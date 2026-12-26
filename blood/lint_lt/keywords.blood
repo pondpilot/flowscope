@@ -1,0 +1,170 @@
+namespace flowscope
+
+priv struct LtKeywordOptions {
+    priv positions: Map<str, str> = []
+    priv exclude_window: bool = false
+    priv exclude_aggregate: bool = false
+}
+
+priv fn lt_keyword_options(doc: LintInput) -> LtKeywordOptions {
+    let options = LtKeywordOptions {}
+    let config = lint_options(doc, "LINT_LT_014")
+    if !config.is_object() { return options }
+    for key in [
+        "select_clause", "from_clause", "where_clause", "join_clause", "join_on_condition",
+        "orderby_clause", "groupby_clause", "partitionby_clause", "qualify_clause", "data_type",
+        "having_clause", "limit_clause"
+    ] {
+        let .Some(clause) = config.get_view(key) else { continue }
+        let position = lt_string(clause, "keyword_line_position")
+        match position {
+            "leading" | "trailing" | "alone" | "none" => options.positions.insert(key.clone(), position),
+            _ => continue,
+        }
+        if key != "orderby_clause" { continue }
+        let exclusions = lt_string(clause, "keyword_line_position_exclusions")
+        for part in exclusions.split(",") {
+            match part.trim_view() {
+                "window_specification" => options.exclude_window = true,
+                "aggregate_order_by" => options.exclude_aggregate = true,
+                "__none__" => {
+                    options.exclude_window = false
+                    options.exclude_aggregate = false
+                    break
+                },
+                _ => (),
+            }
+        }
+    }
+    options
+}
+
+// With no clause policies, only consider a top-level SELECT that starts its
+// line. Its first inline clause is inconsistent if any major clause follows.
+priv fn lt_major_clauses(sql: str, tokens: [Token], st: LtStatement, mut issues: Vec<Issue>) {
+    let select = tokens.len()
+    let first: Option<Span> = .None
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.depth != 0 { continue }
+        if select == tokens.len() {
+            if t.word("SELECT") && lt_whitespace(sql[lt_line_start(sql, t.start, st.start)..t.start]) {
+                select = i
+            }
+            continue
+        }
+        let compound = (t.word("GROUP") || t.word("ORDER")) && i + 1 < tokens.len() && tokens[i + 1].word("BY")
+        if !compound && !t.word("FROM") && !t.word("WHERE") { continue }
+        if first is .Some(span) {
+            let start = st.start + lt_nonspace_end(sql[st.start..span.start])
+            issues.push(lt_issue("LINT_LT_014", "Major clauses should be consistently line-broken.", st.index,
+                .Some(span), [lt_edit(start, span.start, "\n")]))
+            return
+        }
+        if sql[tokens[select].end..t.start].contains("\n") { return }
+        first = .Some(Span { start: t.start, end: if compound { tokens[i + 1].end } else { t.end } })
+    }
+}
+
+priv fn lt_join_modifier(word: str) -> bool {
+    match word {
+        "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS" | "OUTER" => true,
+        _ => false,
+    }
+}
+
+priv fn lt_clause_after(sql: str, start: u64, end: u64) -> bool {
+    let stop = std.bytes.find_byte(sql, start, end, '\n')
+    let first = start + lt_nonspace_start(sql[start..stop])
+    for i in first..stop {
+        let b = sql.byte(i)
+        if b != ')' && b != ']' && !std.text.is_ascii_space(b) { return true }
+    }
+    false
+}
+
+priv fn lt_position_keyword(sql: str, st: LtStatement, position: str, span: Span, mut issues: Vec<Issue>) {
+    if position == "none" { return }
+    let line = lt_line_start(sql, span.start, st.start)
+    let before = !sql[line..span.start].trim_view().is_empty()
+    let edits: Vec<IssuePatchEdit> = []
+    if before != (position == "trailing") {
+        let start = st.start + lt_nonspace_end(sql[st.start..span.start])
+        edits.push(lt_edit(start, span.start, if before { "\n" } else { " " }))
+    }
+    if position != "leading" && lt_clause_after(sql, span.end, st.end) {
+        edits.push(lt_edit(span.end, lt_skip_inline(sql, span.end), "\n"))
+    }
+    if edits.is_empty() { return }
+    issues.push(lt_issue("LINT_LT_014", "Keyword clauses should follow a standard for being before/after newlines.",
+        st.index, .Some(span), move edits))
+}
+
+priv fn lt_keywords(sql: str, tokens: [Token], st: LtStatement, options: LtKeywordOptions, mut issues: Vec<Issue>) {
+    if options.positions.is_empty() {
+        lt_major_clauses(sql, tokens, st, mut issues)
+        return
+    }
+    let window: Option<u64> = .None
+    let calls: Vec<u64> = []
+    let seen_join = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        i += 1
+        if t.text == ")" {
+            if window == .Some(t.depth) { window = .None }
+            if !calls.is_empty() && calls[calls.len() - 1] == t.depth { let _ = calls.pop() ?? 0 }
+        }
+        if !t.ident() { continue }
+        let paren = i < tokens.len() && tokens[i].text == "("
+        if t.word("OVER") {
+            if paren { window = .Some(t.depth) }
+            continue
+        }
+        if lt_join_modifier(t.upper) || t.word("JOIN") { seen_join = true }
+        let start = t.start
+        let end = t.end
+        let clause = match t.upper {
+            "FROM" => "from_clause",
+            "WHERE" => "where_clause",
+            "ON" if seen_join => "join_on_condition",
+            "QUALIFY" => "qualify_clause",
+            "SELECT" => "select_clause",
+            "HAVING" => "having_clause",
+            "LIMIT" => "limit_clause",
+            "JOIN" => {
+                let j = i - 1
+                while j > 0 && lt_join_modifier(tokens[j - 1].upper) &&
+                    !sql[tokens[j - 1].start..start].contains("\n") {
+                    j -= 1
+                    start = tokens[j].start
+                }
+                if paren { calls.push(t.depth) }
+                "join_clause"
+            },
+            "ORDER" | "GROUP" | "PARTITION" => {
+                if i >= tokens.len() || !tokens[i].word("BY") { continue }
+                end = tokens[i].end
+                i += 1
+                if t.word("ORDER") {
+                    if (options.exclude_window && window.is_some()) ||
+                        (options.exclude_aggregate && !calls.is_empty()) { continue }
+                    "orderby_clause"
+                } else if t.word("GROUP") { "groupby_clause" } else { "partitionby_clause" }
+            },
+            "DOUBLE" | "NOT" => {
+                if i >= tokens.len() || !tokens[i].word(if t.word("DOUBLE") { "PRECISION" } else { "NULL" }) { continue }
+                end = tokens[i].end
+                i += 1
+                "data_type"
+            },
+            _ => {
+                if paren { calls.push(t.depth) }
+                continue
+            },
+        }
+        let .Some(position) = options.positions.get_view(clause) else { continue }
+        lt_position_keyword(sql, st, position, Span { start, end }, mut issues)
+    }
+}

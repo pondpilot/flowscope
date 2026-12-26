@@ -1,0 +1,183 @@
+namespace flowscope
+
+// Dispatch the grammar separately from lineage classification. A recognized
+// statement can have no lineage model, whereas an unknown verb is a parse error.
+priv fn val_statement(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    match val_key(p) {
+        "SELECT" | "WITH" | "VALUES" | "FROM" | "(" => val_query(mut p)?,
+        "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "MERGE" => val_dml(mut p)?,
+        "CREATE" => val_create(mut p)?,
+        "ALTER" => val_alter(mut p)?,
+        "DROP" => val_drop(mut p)?,
+        "COPY" | "UNLOAD" => val_copy(mut p)?,
+        "EXPLAIN" | "DESCRIBE" | "DESC" => val_explain(mut p)?,
+        "BEGIN" | "START" | "SAVEPOINT" | "RELEASE" | "COMMIT" | "ROLLBACK" | "END" =>
+            val_transaction(mut p)?,
+        "SET" => val_set(mut p)?,
+        "DECLARE" => val_declare(mut p)?,
+        "LS" | "LIST" | "REMOVE" | "RM" if p.dialect == "snowflake" => {
+            p.i += 1
+            val_stage(mut p)?
+            if val_take(mut p, "PATTERN") {
+                val_need(mut p, "=")?
+                val_literal_string(mut p)?
+            }
+        },
+        "USE" => val_use(mut p)?,
+        "GRANT" | "REVOKE" | "DENY" => val_grant(mut p)?,
+        "COMMENT" if p.dialect == "generic" || p.dialect == "postgres" ||
+            p.dialect == "oracle" || p.dialect == "snowflake" => val_comment(mut p)?,
+        "SHOW" => val_show(mut p)?,
+        "RAISE" | "RETURN" => val_return_or_raise(mut p)?,
+        "RAISERROR" => val_raiserror(mut p)?,
+        "ANALYZE" => val_analyze(mut p)?,
+        "VACUUM" => val_vacuum(mut p)?,
+        "TRUNCATE" => {
+            p.i += 1
+            let _ = val_take(mut p, "TABLE")
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            loop {
+                let _ = val_take(mut p, "ONLY")
+                val_name(mut p)?
+                let _ = val_take(mut p, "*")
+                if !val_take(mut p, ",") { break }
+                if p.dialect == "duckdb" && val_list_end(p) { break }
+            }
+            if val_take(mut p, "PARTITION") {
+                val_need(mut p, "(")?
+                val_expr_list(mut p)?
+                val_need(mut p, ")")?
+            }
+            if p.dialect == "generic" || p.dialect == "postgres" {
+                if !val_pair(mut p, "RESTART", "IDENTITY") { let _ = val_pair(mut p, "CONTINUE", "IDENTITY") }
+                if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+            }
+            if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+        },
+        "CALL" => {
+            p.i += 1
+            val_name(mut p)?
+            if val_key(p) == "(" { val_arguments(mut p)? }
+        },
+        "KILL" => val_kill(mut p)?,
+        "FLUSH" => val_flush(mut p)?,
+        "PRAGMA" => val_pragma(mut p)?,
+        "ASSERT" | "PRINT" => {
+            let assertion = val_key(p) == "ASSERT"
+            p.i += 1
+            val_expr(mut p)?
+            if assertion && val_take(mut p, "AS") { val_expr(mut p)? }
+        },
+        "PREPARE" => {
+            p.i += 1
+            val_ident(mut p)?
+            if val_take(mut p, "(") {
+                val_type(mut p)?
+                while val_take(mut p, ",") {
+                    if p.dialect == "duckdb" && val_list_end(p) { break }
+                    val_type(mut p)?
+                }
+                val_need(mut p, ")")?
+            }
+            val_need(mut p, "AS")?
+            val_statement(mut p)?
+        },
+        "RENAME" => {
+            p.i += 1
+            if !val_take(mut p, "TABLE") { fail val_expected(p, "KEYWORD `TABLE` after RENAME") }
+            loop {
+                val_name(mut p)?
+                val_need(mut p, "TO")?
+                val_name(mut p)?
+                if !val_take(mut p, ",") { break }
+                if p.dialect == "duckdb" && val_list_end(p) { break }
+            }
+        },
+        "IF" | "WHILE" | "CASE" => val_conditional(mut p)?,
+        "LISTEN" | "UNLISTEN" | "NOTIFY" if p.dialect == "postgres" => val_channel(mut p)?,
+        "INSTALL" if p.dialect == "generic" || p.dialect == "duckdb" => {
+            p.i += 1
+            val_ident(mut p)?
+        },
+        "DETACH" if p.dialect == "generic" || p.dialect == "duckdb" => {
+            p.i += 1
+            let _ = val_take(mut p, "DATABASE")
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_ident(mut p)?
+        },
+        "ATTACH" => val_attach(mut p)?,
+        "OPTIMIZE" if p.dialect == "generic" || p.dialect == "clickhouse" => val_optimize(mut p)?,
+        "LOCK" if p.dialect == "mysql" && val_next(p) == "TABLES" => val_lock_tables(mut p)?,
+        "UNLOCK" if p.dialect == "mysql" && val_next(p) == "TABLES" => p.i += 2,
+        "EXEC" | "EXECUTE" => val_execute(mut p)?,
+        "CLOSE" | "OPEN" => {
+            p.i += 1
+            val_ident(mut p)?
+        },
+        "FETCH" => val_fetch_cursor(mut p)?,
+        "DEALLOCATE" => {
+            p.i += 1
+            let _ = val_take(mut p, "PREPARE")
+            val_ident(mut p)?
+        },
+        "RESET" => {
+            p.i += 1
+            if !val_take(mut p, "ALL") { val_name(mut p)? }
+        },
+        "DISCARD" => {
+            p.i += 1
+            if !(val_key(p) is "ALL" | "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY") {
+                fail val_expected(p, "ALL, PLANS, SEQUENCES, TEMP or TEMPORARY after DISCARD")
+            }
+            p.i += 1
+        },
+        "LOAD" => val_load(mut p)?,
+        "CACHE" => val_cache(mut p)?,
+        "UNCACHE" => {
+            p.i += 1
+            val_need(mut p, "TABLE")?
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_name(mut p)?
+        },
+        "MSCK" => val_msck(mut p)?,
+        "EXPORT" => val_export_data(mut p)?,
+        _ => fail val_expected(p, "an SQL statement"),
+    }
+    p.level -= 1
+}
+
+priv fn val_explain(mut p: ValParser) fails { ValError } {
+    let explain = val_key(p) == "EXPLAIN"
+    p.i += 1
+    // DESC and DESCRIBE may take a parenthesized query here. Only EXPLAIN
+    // treats these parentheses as a list of utility options.
+    if explain && (p.dialect is "postgres" | "generic" | "duckdb") && val_take(mut p, "(") {
+        loop {
+            val_ident(mut p)?
+            if val_key(p) != "," && val_key(p) != ")" { val_expr(mut p)? }
+            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        }
+        val_need(mut p, ")")?
+    } else if !val_pair(mut p, "QUERY", "PLAN") && !val_take(mut p, "ESTIMATE") {
+        let _ = val_take(mut p, "ANALYZE")
+        let _ = val_take(mut p, "VERBOSE")
+        if val_take(mut p, "FORMAT") {
+            let _ = val_take(mut p, "=")
+            if !(val_key(p) is "TEXT" | "GRAPHVIZ" | "JSON" | "TREE") { fail val_expected(p, "fileformat") }
+            p.i += 1
+        }
+    }
+    let start = p.i
+    let level = p.level
+    if (try val_statement(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        p.i = start
+        p.level = level
+        if !val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "FORMATTED") }
+        if p.dialect == "snowflake" || p.dialect == "clickhouse" { let _ = val_take(mut p, "TABLE") }
+        val_name(mut p)?
+    } else if p.t[start].word("EXPLAIN") || p.t[start].word("DESC") || p.t[start].word("DESCRIBE") {
+        fail ValError { text: "Explain must be root of the plan" }
+    }
+}

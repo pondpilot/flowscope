@@ -1,0 +1,188 @@
+namespace flowscope
+
+priv fn wildcard_test_star(mut ctx: Context, item: str, target: str) -> Vec<OutputColumn> {
+    let tokens = lex(item, ctx.reg.dialect)
+    expand_wildcard(mut ctx, tokens, 0, tokens.len(), .Some(target.clone()))
+}
+
+priv fn wildcard_test_users() -> SchemaTable {
+    SchemaTable {
+        name: "users"
+        columns: [
+            ColumnSchema { name: "ID", data_type: .Some("int4") },
+            ColumnSchema { name: "email", data_type: .Some("VARCHAR") },
+            ColumnSchema { name: "token" },
+        ]
+    }
+}
+
+test "wildcards use Rust's full schema for BigQuery EXCEPT and REPLACE" {
+    for item in ["* EXCEPT (token)", "u.* REPLACE (UPPER(email) AS email)",
+                 "u.* EXCEPT (token) REPLACE (id * 2 AS id, UPPER(email) AS email)"] {
+        let ctx = wildcard_test_context("bigquery", [wildcard_test_users()])
+        push_scope(mut ctx)
+        ctx.scopes[0].relations = [Relation { id: "users", canonical: "users", alias: .Some("u") }]
+        let outputs = wildcard_test_star(mut ctx, item, "out")
+        assert outputs.len() == 3
+        assert outputs[0].name == "id" && outputs[0].data_type == .Some("INTEGER")
+        assert outputs[1].name == "email" && outputs[1].data_type == .Some("TEXT")
+        assert outputs[2].name == "token" && outputs[2].data_type.is_none()
+        assert ctx.issues.is_empty()
+        assert ctx.wildcards.is_empty()
+        assert ctx.edges.count { e => e.edge_type == "data_flow" && e.expression.is_none() } == 3
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some("users"), "id"), outputs[0].node_id))
+    }
+}
+
+test "bare star visits only distinct current-scope instances and qualified stars honor aliases" {
+    let ctx = wildcard_test_context("postgres", [wildcard_test_users()])
+    push_scope(mut ctx)
+    ctx.scopes[0].relations = [Relation { id: "outer", canonical: "outer" }]
+    push_scope(mut ctx)
+    ctx.scopes[1].relations = [
+        Relation { id: "u1", canonical: "users", alias: .Some("u") },
+        Relation { id: "u2", canonical: "users", alias: .Some("\"Manager\"") },
+    ]
+    let qualified = wildcard_test_star(mut ctx, "\"Manager\" . *", "out")
+    assert qualified.len() == 3
+    let id = qualified[0].node_id
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some("u2"), "id"), id))
+    assert !ctx.edge_ids.contains(edge_id(column_id(.Some("u1"), "id"), id))
+    let all = wildcard_test_star(mut ctx, "*", "out")
+    assert all.len() == 6
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some("u1"), "id"), id))
+    assert ctx.edges.count { e => e.edge_type == "data_flow" } == 6
+    assert ctx.issues.is_empty()
+}
+
+test "an unknown source warns once per star and only a real relation can feed the output" {
+    let ctx = wildcard_test_context("postgres", [])
+    ctx.index = 4
+    push_scope(mut ctx)
+    ctx.scopes[0].relations = [Relation { canonical: "sales.orders", id: "orders", alias: .Some("o") }]
+    let _ = add_node(mut ctx, Node { id: "orders", node_type: "table", label: "orders" })
+    let _ = add_node(mut ctx, Node { id: "sink", node_type: "output", label: "Output" })
+    let tokens = lex("SELECT o.* FROM sales.orders AS o", "postgres")
+    assert expand_wildcard(mut ctx, tokens, 1, 4, .Some("sink")).is_empty()
+    assert ctx.issues == [Issue {
+        severity: "info"
+        code: "APPROXIMATE_LINEAGE"
+        message: "SELECT * from 'sales.orders' - column list unknown without schema metadata"
+        statement_index: .Some(4)
+        span: .Some(Span { start: 16, end: 28 })
+    }]
+    assert ctx.edges.len() == 1 && ctx.edges[0].approximate == .Some(true)
+    assert ctx.edges[0].source == "orders" && ctx.edges[0].target == "sink"
+    assert ctx.wildcards.is_empty()
+    assert wildcard_test_star(mut ctx, "missing.*", "sink").is_empty()
+    assert ctx.issues.len() == 2 && ctx.issues[1].message.contains("'missing'")
+    assert ctx.edges.len() == 1
+    let _ = ctx.scopes[0].subquery_aliases.insert("item")
+    assert wildcard_test_star(mut ctx, "item.*", "sink").is_empty()
+    assert ctx.issues.len() == 2
+}
+
+test "empty imported schema is authoritative and typed derived columns are forwarded" {
+    let ctx = wildcard_test_context("generic", [SchemaTable { name: "empty" }])
+    push_scope(mut ctx)
+    let id = wildcard_test_owned(mut ctx, "derived", "total")
+    ctx.scopes[0].relations = [
+        Relation { canonical: "empty", id: "empty" },
+        Relation { canonical: "q", id: "derived", kind: "cte", columns: [
+            OutputColumn { name: "total", node_id: id.clone(), data_type: .Some("NUMERIC(8,2)") },
+        ] },
+    ]
+    let outputs = wildcard_test_star(mut ctx, "*", "out")
+    assert outputs.len() == 1 && outputs[0].name == "total"
+    assert outputs[0].data_type == .Some("NUMERIC(8,2)")
+    assert ctx.edge_ids.contains(edge_id(id, outputs[0].node_id))
+    assert ctx.implied_columns.is_empty()
+    assert ctx.issues.is_empty()
+}
+
+test "unresolved star in a derived table keeps the FROM edge and propagates later references" {
+    let ctx = wildcard_test_context("generic", [])
+    push_scope(mut ctx)
+    let _ = add_node(mut ctx, Node { id: "raw", node_type: "table", label: "raw" })
+    let _ = add_node(mut ctx, Node { id: "derived", node_type: "cte", label: "q" })
+    ctx.scopes[0].relations = [Relation { canonical: "raw", id: "raw" }]
+    add_edge(mut ctx, Edge { source: "raw", target: "derived", edge_type: "data_flow" })
+    assert wildcard_test_star(mut ctx, "*", "derived").is_empty()
+    assert ctx.wildcards.len() == 1
+    assert ctx.edges.len() == 1 && ctx.edges[0].approximate.is_none()
+    pop_scope(mut ctx)
+    let projected = wildcard_test_owned(mut ctx, "derived", "order_id")
+    propagate_wildcards(mut ctx)
+    let inferred = column_id(.Some("raw"), "order_id")
+    assert ctx.edge_ids.contains(edge_id(inferred, projected))
+    assert ctx.implied_columns.len() == 1
+    assert ctx.implied_columns[0].table == "raw" && ctx.implied_columns[0].column == "order_id"
+}
+
+test "wildcard diagnostics locate qualified and quoted paths in the whole statement" {
+    for pair in [
+        ("SELECT * FROM sales /* namespace */ . users", "sales /* namespace */ . users"),
+        ("SELECT * FROM `sales.users`", "sales.users"),
+        ("SELECT * FROM `sales`.`users`", "`sales`.`users`"),
+        ("SELECT sales.users.* FROM sales.users", "sales.users"),
+    ] {
+        let ctx = wildcard_test_context("bigquery", [])
+        push_scope(mut ctx)
+        ctx.scopes[0].relations = [Relation { id: "users", canonical: "sales.users" }]
+        let tokens = lex(pair.0, "bigquery")
+        let end: u64 = if tokens[1].text == "*" { 2 } else { 6 }
+        let _ = expand_wildcard(mut ctx, tokens, 1, end, .None)
+        assert ctx.issues.len() == 1
+        assert ctx.issues[0].span is .Some(span) && pair.0[span.start..span.end] == pair.1
+        assert ctx.edges.is_empty() && ctx.wildcards.is_empty()
+    }
+}
+
+test "BigQuery expression wildcard uses the displayed qualifier for the issue and span" {
+    for pair in [("ARRAY_CONCAT(a, b).*", true), ("ARRAY_CONCAT(a,b).*", false)] {
+        let ctx = wildcard_test_context("bigquery", [])
+        assert wildcard_test_star(mut ctx, pair.0, "sink").is_empty()
+        assert ctx.issues.len() == 1
+        assert ctx.issues[0].message == "SELECT * from 'array_concat(a, b)' - column list unknown without schema metadata"
+        assert ctx.issues[0].span.is_some() == pair.1
+        if pair.1 { assert ctx.issues[0].span == .Some(Span { start: 0, end: 18 }) }
+    }
+    for pair in [("(u . id).*", true), ("(u /* field */ . id).*", true), ("(u.\"Id\").*", false)] {
+        let ctx = wildcard_test_context("bigquery", [])
+        assert wildcard_test_star(mut ctx, pair.0, "sink").is_empty()
+        assert ctx.issues.len() == 1 && ctx.issues[0].span.is_some() == pair.1
+        if pair.1 { assert ctx.issues[0].span == .Some(Span { start: 0, end: pair.0.len() - 2 }) }
+    }
+}
+
+test "a double-quoted wildcard qualifier can precede the first indexed identifier" {
+    let ctx = wildcard_test_context("bigquery", [])
+    ctx.identifier_spans.insert("u", Span { start: 24, end: 25 })
+    let tokens = lex("SELECT \"u\".* FROM users u", "bigquery")
+    assert expand_wildcard(mut ctx, tokens, 1, 4, .None).is_empty()
+    assert ctx.issues.len() == 1 && ctx.issues[0].span == .Some(Span { start: 7, end: 10 })
+}
+
+test "a projected DDL target needs a source binding before it can feed its own wildcard" {
+    let ctx = wildcard_test_context("generic", [])
+    let id = add_node(mut ctx, Node { id: node_id("table", "v"), node_type: "table", label: "v" })
+    record_produced(mut ctx, "v", "table")
+    push_scope(mut ctx)
+    assert wildcard_test_star(mut ctx, "v.*", id).is_empty()
+    assert ctx.issues.len() == 1 && ctx.edges.is_empty()
+    ctx.scopes[0].relations.push(Relation { id: id.clone(), canonical: "v" })
+    assert wildcard_test_star(mut ctx, "v.*", id).is_empty()
+    assert ctx.edge_ids.contains(edge_id(id, id))
+}
+
+test "a scoped derived alias shadows the CTE column list even through a second alias" {
+    for item in ["a.*", "*"] {
+        let ctx = wildcard_test_context("postgres", [])
+        let _ = wildcard_test_query(mut ctx, "WITH q AS (SELECT 1 AS name) SELECT $item FROM q a, (SELECT 3 AS id) q")
+        let output = column_id(.Some(output_id(0)), "id")
+        let source = column_id(.Some(scoped_id("derived", 0, "q")), "id")
+        assert ctx.edge_ids.contains(edge_id(source, output))
+        assert !ctx.node_index.contains(column_id(.Some(output_id(0)), "name"))
+        assert ctx.issues.is_empty()
+    }
+}

@@ -1,0 +1,135 @@
+namespace flowscope
+
+priv fn st_test_lint(sql: str, dialect: str, config: std.json.Value) -> Vec<Issue> {
+    let doc = LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), config: config.clone(),
+        tokens: lex(sql, dialect), spans: statement_spans(sql, dialect),
+    }
+    let issues: Vec<Issue> = []
+    lint_st(doc, mut issues)
+    move issues
+}
+
+priv fn st_test_rule(sql: str, code: str) -> Vec<Issue> {
+    let result = st_test_lint(sql, "generic", .Null)
+    result.retain { issue => issue.code == code }
+    move result
+}
+
+priv fn st_test_fixed(sql: str, issue: Issue) -> str {
+    let .Some(fix) = issue.autofix else { return sql.clone() }
+    let result = ""
+    let cursor: u64 = 0
+    for edit in fix.edits {
+        result.push(sql[cursor..edit.span.start])
+        result.push(edit.replacement)
+        cursor = edit.span.end
+    }
+    result.push(sql[cursor..sql.len()])
+    move result
+}
+
+test "ST01 removes the whitespace before each redundant ELSE NULL only when all ranges are safe" {
+    let sql = "SELECT CASE WHEN x THEN CASE WHEN y THEN z ELSE NULL END ELSE NULL END"
+    let issues = st_test_rule(sql, "LINT_ST_001")
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 42, end: 52 })
+    assert st_test_fixed(sql, issues[1]) == "SELECT CASE WHEN x THEN CASE WHEN y THEN z ELSE NULL END END"
+    let blocked = st_test_rule("SELECT CASE WHEN x THEN 0 /*keep*/ ELSE NULL END, CASE WHEN y THEN 1 ELSE NULL END", "LINT_ST_001")
+    assert blocked.len() == 2 && blocked[0].autofix.is_none() && blocked[1].span.is_none()
+    assert st_test_rule("SELECT CASE WHEN x THEN 0 ELSE nullif(x, y) END", "LINT_ST_001").is_empty()
+}
+
+test "ST02 simplifies a single searched CASE without losing the original expression" {
+    for example in [
+        ("CASE WHEN cost > 0 THEN TRUE ELSE FALSE END", "coalesce(cost > 0, false)"),
+        ("CASE WHEN cost > 0 THEN FALSE ELSE TRUE END", "not coalesce(cost > 0, false)"),
+        ("CASE WHEN a IS NOT NULL THEN a ELSE 9 END", "coalesce(a, 9)"),
+        ("CASE WHEN a IS NULL THEN 9 ELSE a END", "coalesce(a, 9)"),
+        ("CASE WHEN a IS NULL THEN NULL ELSE a END", "a"),
+        ("CASE WHEN a IS NOT NULL THEN a END", "a"),
+    ] {
+        let sql = "SELECT ${example.0} FROM t"
+        let issues = st_test_rule(sql, "LINT_ST_002")
+        assert issues.len() == 1
+        assert st_test_fixed(sql, issues[0]) == "SELECT ${example.1} FROM t"
+    }
+    assert st_test_rule("SELECT CASE WHEN a THEN TRUE WHEN b THEN TRUE ELSE FALSE END", "LINT_ST_002").is_empty()
+    assert st_test_rule("SELECT CASE WHEN x IS NULL THEN 1 ELSE X END", "LINT_ST_002").is_empty()
+    let commented = st_test_rule("SELECT CASE WHEN x /*keep*/ THEN TRUE ELSE FALSE END", "LINT_ST_002")
+    assert (commented[0].autofix ?? IssueAutofix { applicability: "" }).applicability == "unsafe"
+    let template = st_test_rule("SELECT CASE WHEN x IS NULL THEN {{ fallback }} ELSE x END", "LINT_ST_002")
+    assert template.len() == 1 && template[0].autofix.is_none()
+}
+
+test "ST04 only flattens the nested ELSE when the CASE operands match" {
+    let sql = "SELECT CASE x\n  WHEN 1 THEN 'a'\n  ELSE CASE x\n    WHEN 2 THEN 'b'\n    ELSE 'c'\n  END\nEND"
+    let issues = st_test_rule(sql, "LINT_ST_004")
+    assert issues.len() == 1
+    assert st_test_fixed(sql, issues[0]) == "SELECT CASE x\n  WHEN 1 THEN 'a'\n  WHEN 2 THEN 'b'\n  ELSE 'c'\nEND"
+    assert st_test_rule("SELECT CASE x WHEN 1 THEN 2 ELSE CASE y WHEN 3 THEN 4 END END", "LINT_ST_004").is_empty()
+    let comment = "SELECT CASE WHEN a THEN 1 ELSE /*keep*/ CASE WHEN b THEN 2 END END"
+    let flagged = st_test_rule(comment, "LINT_ST_004")
+    assert st_test_fixed(comment, flagged[0]) == "SELECT CASE WHEN a THEN 1  /*keep*/ WHEN b THEN 2  END"
+}
+
+test "ST02 and ST04 normalize expression keywords without folding identifiers" {
+    let sql = "SELECT CASE WHEN cast(x as int) IS NOT NULL THEN CAST(x AS INT) END"
+    let issues = st_test_rule(sql, "LINT_ST_002")
+    assert issues.len() == 1 && st_test_fixed(sql, issues[0]) == "SELECT CAST(x AS INT)"
+    assert st_test_rule("SELECT CASE WHEN NOT x IS NULL THEN y ELSE NOT x END", "LINT_ST_002").is_empty()
+    let nested = "SELECT CASE CAST(x as int)\n WHEN 1 THEN 2\n ELSE CASE cast(x AS INT) WHEN 3 THEN 4 END\nEND"
+    assert st_test_rule(nested, "LINT_ST_004").len() == 1
+    assert st_test_rule(nested.replace("cast(x", "cast(X"), "LINT_ST_004").is_empty()
+}
+
+test "ST08 preserves grouping, skips tuples and subqueries, and uses UTF-8 source offsets" {
+    let sql = "SELECT '字'; SELECT count(DISTINCT(a)) FROM t"
+    let issues = st_test_rule(sql, "LINT_ST_008")
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert st_test_fixed(sql, issues[0]) == "SELECT '字'; SELECT count(DISTINCT a) FROM t"
+    let grouped = "SELECT DISTINCT(a + b) * c FROM t"
+    assert st_test_fixed(grouped, st_test_rule(grouped, "LINT_ST_008")[0]) == "SELECT DISTINCT (a + b) * c FROM t"
+    for skip in ["SELECT DISTINCT (a, b) FROM t", "SELECT DISTINCT ON (a) b FROM t",
+        "SELECT DISTINCT (a + b) * c FROM t", "SELECT count(DISTINCT(SELECT n FROM t))"] {
+        assert st_test_rule(skip, "LINT_ST_008").is_empty()
+    }
+}
+
+test "ST08 inserts a space in the right statement after a Redshift comment" {
+    let sql = "SELECT '字' AS label;\n-- next query\nCREATE VIEW v AS SELECT distinct(id) table_id FROM t;"
+    let issues = st_test_lint(sql, "redshift", .Null)
+    issues.retain { issue => issue.code == "LINT_ST_008" }
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    let start = sql.find("distinct")?
+    // The Rust rule reports statement-local offsets. Applying those to this
+    // source would change the earlier statement or the intervening comment.
+    assert issues[0].span == .Some(Span { start, end: start + 8 })
+    assert st_test_fixed(sql, issues[0]) == sql.replace("distinct(id)", "distinct (id)")
+}
+
+test "ST12 groups all extra semicolons in one document patch and keeps comments" {
+    let sql = "SELECT ';;'; # keep ;\n; SELECT 2; /* ; */;;"
+    let issues = st_test_lint(sql, "mysql", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_012"
+    assert issues[0].statement_index == .Some(0)
+    assert st_test_fixed(sql, issues[0]) == "SELECT ';;'; # keep ;\n SELECT 2; /* ; */"
+}
+
+test "ST02 and ST04 detect template patterns without any parsed statement spans" {
+    for row in [
+        ("SELECT CASE WHEN x IS NULL THEN {{ fallback }} ELSE X END", "LINT_ST_002"),
+        ("SELECT CASE WHEN a THEN 1 ELSE CASE {{ branches }} END END", "LINT_ST_004"),
+    ] {
+        let doc = LintInput { sql: row.0.clone(), dialect: "ansi", spans: [], tokens: lex(row.0, "ansi") }
+        let issues: Vec<Issue> = []
+        lint_st(doc, mut issues)
+        assert issues.len() == 1 && issues[0].code == row.1
+        assert issues[0].autofix.is_none()
+    }
+    let sql = "SELECT CASE WHEN a THEN TRUE ELSE FALSE END FROM"
+    let doc = LintInput { sql: sql.clone(), dialect: "ansi", spans: [], tokens: lex(sql, "ansi") }
+    let issues: Vec<Issue> = []
+    lint_st(doc, mut issues)
+    assert issues.is_empty()
+}

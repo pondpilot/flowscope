@@ -1,0 +1,246 @@
+namespace flowscope
+
+test "FROM-first scopes visit sources with and without an explicit SELECT" {
+    let cte = "WITH q AS (SELECT a, b FROM t), FROM q SELECT a"
+    assert !st_test_lint(cte, "duckdb", .Null).any { issue => issue.code == "LINT_ST_003" }
+    for (sql, code) in [
+        ("FROM q x JOIN s y ON y.a = x.a", "LINT_ST_009"),
+        ("FROM q x JOIN s AS r USING (b) SELECT a", "LINT_ST_007"),
+        ("FROM q LEFT JOIN s ON q.a = s.a SELECT q.a", "LINT_ST_011"),
+        ("SELECT * FROM (FROM q x JOIN s y ON y.a = x.a SELECT x.a) AS sub", "LINT_ST_009"),
+    ] {
+        let issues = st_test_lint(sql, "duckdb", .Null)
+        assert issues.len() == 1 && issues[0].code == code
+    }
+}
+
+test "ST06 checks the displayed first projection before reordering DuckDB arguments" {
+    for sql in ["SELECT sum(1,), a FROM src", "SELECT count(x, /* trailing */), a FROM src"] {
+        assert st_test_lint(sql, "duckdb", .Null).is_empty()
+    }
+    let valid = "SELECT sum(x, y), a FROM src"
+    let issues = st_test_lint(valid, "duckdb", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_006"
+    assert st_test_fixed(valid, issues[0]) == "SELECT a, sum(x, y) FROM src"
+}
+
+test "ST03 resolves nested and recursive CTE references inside their own WITH clause" {
+    let sql = "WITH a AS (WITH unused AS (SELECT 1) SELECT 1), b AS (SELECT * FROM A) SELECT * FROM b"
+    let issues = st_test_rule(sql, "LINT_ST_003")
+    assert issues.len() == 1 && issues[0].message == "CTE 'unused' is defined but never referenced."
+    assert issues[0].span == .Some(Span { start: 16, end: 22 })
+    let recursive = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT 1"
+    assert st_test_rule(recursive, "LINT_ST_003").is_empty()
+    let dml = "WITH c AS (SELECT id FROM other) UPDATE t SET v = 1 FROM c WHERE c.id = t.id"
+    assert st_test_rule(dml, "LINT_ST_003").is_empty()
+    let quoted = "SELECT 'π'; WITH \"Unused\" AS (SELECT 1) SELECT 2"
+    let named = st_test_rule(quoted, "LINT_ST_003")
+    assert named[0].statement_index == .Some(1)
+    assert named[0].span == .Some(Span { start: 18, end: 26 })
+}
+
+test "ST03 keeps a recovered CTE diagnostic when its local span falls outside the statement" {
+    let sql = "SELECT * FROM; WITH unused AS (SELECT 1) SELECT 2"
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "generic", tokens: lex(sql, "generic"),
+        spans: [Span { start: 15, end: sql.len() }],
+    }
+    let issues: Vec<Issue> = []
+    lint_st(doc, mut issues)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_003" && issues[0].span.is_none()
+    assert issues[0].statement_index == .Some(0)
+}
+
+test "ST05 extracts direct join sources, excludes correlations and respects named options" {
+    let ordinary = "SELECT a.id FROM a JOIN (SELECT id FROM b) AS sub ON a.id = sub.id"
+    let issues = st_test_rule(ordinary, "LINT_ST_005")
+    assert issues.len() == 1 && issues[0].span.is_none()
+    assert (issues[0].autofix ?? IssueAutofix { applicability: "" }).applicability == "unsafe"
+    assert st_test_fixed(ordinary, issues[0]) ==
+        "WITH sub AS (SELECT id FROM b)\nSELECT a.id FROM a JOIN sub ON a.id = sub.id"
+    for prefix in ["pd", "person_dates"] {
+        let correlated = "SELECT pd.* FROM person_dates pd JOIN (SELECT * FROM e WHERE e.name = $prefix.name) s"
+        assert st_test_rule(correlated, "LINT_ST_005").is_empty()
+    }
+    let sql = "select * from (select 1) sub"
+    assert st_test_rule(sql, "LINT_ST_005").is_empty()
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"structure.subquery":{"forbid_subquery_in":"FROM"}}}"#)?
+    let from = st_test_lint(sql, "generic", config)
+    assert from.len() == 1 && st_test_fixed(sql, from[0]) == "with sub as (select 1)\nselect * from sub"
+    assert st_test_lint(ordinary, "generic", config).is_empty()
+}
+
+test "ST05 inserts dependencies before consuming CTEs and claims each alias once" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"ST05":{"forbid_subquery_in":"both"}}}"#)?
+    let sql = "WITH prep_1 AS (SELECT 0), x AS (SELECT * FROM (SELECT * FROM (SELECT 1) y)) SELECT * FROM x"
+    let found = st_test_lint(sql, "generic", config)
+    found.retain { i => i.code == "LINT_ST_005" }
+    assert found.len() == 2 && found[1].autofix.is_none()
+    assert st_test_fixed(sql, found[0]) ==
+        "WITH prep_1 AS (SELECT 0),\ny AS (SELECT 1),\nprep_2 AS (SELECT * FROM y),\nx AS (SELECT * FROM prep_2) SELECT * FROM x"
+    let collision = "WITH x AS (SELECT 0) SELECT * FROM (SELECT 1) AS x"
+    let blocked = st_test_lint(collision, "generic", config)
+    blocked.retain { i => i.code == "LINT_ST_005" }
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    let create = "CREATE TABLE #t WITH (DISTRIBUTION = HASH([id])) AS SELECT * FROM (SELECT 1) b"
+    let tsql = st_test_lint(create, "mssql", config)
+    assert tsql.len() == 1 && st_test_fixed(create, tsql[0]) ==
+        "CREATE TABLE #t WITH (DISTRIBUTION = HASH([id])) AS WITH b AS (SELECT 1)\nSELECT * FROM b"
+}
+
+test "ST05 counts nested join factors and preserves comments after subqueries" {
+    let nested = "SELECT * FROM a JOIN ((SELECT 1) b JOIN (SELECT 2) c ON b.id=c.id) z ON a.id=z.id"
+    assert st_test_rule(nested, "LINT_ST_005").len() == 1
+    let sql = "SELECT * FROM a JOIN (SELECT 1) /*source*/ AS s ON a.id=s.id"
+    let issues = st_test_rule(sql, "LINT_ST_005")
+    assert issues.len() == 1
+    assert st_test_fixed(sql, issues[0]) == "WITH s AS (SELECT 1)\nSELECT * FROM a JOIN s /*source*/ AS s ON a.id=s.id"
+}
+
+test "ST06 partitions projection bands stably and leaves unsafe targets unpatched" {
+    let sql = "SELECT sum(x) AS total, a, b::int, t.*, 2::int + 4, cast(c AS int) FROM t"
+    let issues = st_test_rule(sql, "LINT_ST_006")
+    assert issues.len() == 1
+    assert st_test_fixed(sql, issues[0]) == "SELECT t.*, a, b::int, cast(c AS int), sum(x) AS total, 2::int + 4 FROM t"
+    let multiline = "SELECT\n    -- total\n    sum(a) AS total,\n    a\nFROM t"
+    let order = st_test_rule(multiline, "LINT_ST_006")
+    assert st_test_fixed(multiline, order[0]) == "SELECT\n    -- total\n    a,\n    sum(a) AS total\nFROM t"
+    for blocked in ["SELECT a + 1, a FROM t GROUP BY 1", "SELECT a + 1 /*keep*/, a FROM t"] {
+        let flags = st_test_rule(blocked, "LINT_ST_006")
+        assert flags.len() == 1 && flags[0].autofix.is_none()
+        assert flags[0].span == .Some(Span { start: 7, end: 12 })
+    }
+    assert st_test_lint("SELECT a, x=x, y AS z FROM t", "mssql", .Null).is_empty()
+    assert st_test_lint("SELECT t.v:city::STRING AS x, t.id FROM t", "snowflake", .Null).is_empty()
+}
+
+test "ST06 follows wildcard set dependencies while preserving order-sensitive statements" {
+    let ctes = "WITH a AS (SELECT sum(x), y FROM t), b AS (SELECT * FROM a)"
+    assert st_test_rule("$ctes SELECT * FROM b UNION SELECT * FROM u", "LINT_ST_006").is_empty()
+    assert st_test_rule("$ctes SELECT x, y FROM b UNION SELECT x, y FROM u", "LINT_ST_006").len() == 1
+    assert st_test_rule("INSERT INTO u SELECT sum(a), a FROM t", "LINT_ST_006").is_empty()
+    assert st_test_rule("CREATE TABLE u AS SELECT sum(a), a FROM t", "LINT_ST_006").is_empty()
+    assert st_test_rule("$ctes INSERT INTO u SELECT * FROM b", "LINT_ST_006").len() == 1
+    assert st_test_rule("$ctes (SELECT * FROM b) UNION ALL SELECT * FROM u", "LINT_ST_006").is_empty()
+    for sql in [
+        "SELECT * FROM u UNION ALL (SELECT a+1, b FROM t)",
+        "SELECT DISTINCT ON (a) sum(x), b FROM t",
+        "SELECT TOP (10) PERCENT WITH TIES sum(x), b FROM t",
+        "UPDATE t SET x = (SELECT a+1, b FROM z)",
+    ] { assert st_test_rule(sql, "LINT_ST_006").is_empty() }
+}
+
+test "ST07 uses aliases, preserves column quotes and stops rewriting a merged USING chain" {
+    let sql = "SELECT x.id FROM foo x JOIN bar y USING(id, \"key\") JOIN baz z USING(id)"
+    let issues = st_test_rule(sql, "LINT_ST_007")
+    assert issues.len() == 2 && issues[1].autofix.is_none()
+    assert st_test_fixed(sql, issues[0]) ==
+        "SELECT x.id FROM foo x JOIN bar y ON x.id = y.id AND x.\"key\" = y.\"key\" JOIN baz z USING(id)"
+    let comment = st_test_rule("SELECT * FROM a JOIN b USING (id /*keep*/)", "LINT_ST_007")
+    assert comment.len() == 1 && comment[0].autofix.is_none() && comment[0].span.is_none()
+    let scalar = "SELECT z.id, (SELECT a.id FROM a JOIN b USING(id)) FROM z"
+    assert st_test_rule(scalar, "LINT_ST_007").is_empty()
+}
+
+test "ST09 groups directional swaps for earlier sources and preserves predicate spelling" {
+    let sql = "SELECT a.id FROM db.a a JOIN b ON (b.x <= a.x AND b.z != a.z) LEFT JOIN c ON c.id=a.id"
+    let issues = st_test_rule(sql, "LINT_ST_009")
+    assert issues.len() == 1
+    assert (issues[0].autofix ?? IssueAutofix { applicability: "" }).edits.len() == 2
+    assert st_test_fixed(sql, issues[0]) ==
+        "SELECT a.id FROM db.a a JOIN b ON (a.x >= b.x AND a.z != b.z) LEFT JOIN c ON a.id=c.id"
+    let blocked = st_test_rule("SELECT * FROM a JOIN b ON b.id /*keep*/ = a.id", "LINT_ST_009")
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"ST09":{"preferred_first_table_in_join_clause":"later"}}}"#)?
+    let reversed = st_test_lint("SELECT * FROM a JOIN b ON a.id = b.id", "generic", config)
+    assert reversed.len() == 1 && reversed[0].code == "LINT_ST_009" && reversed[0].autofix.is_none()
+    let casts = "SELECT * FROM a JOIN b ON b.id::numeric(9,2) = a.id::numeric(9,2)"
+    let typed = st_test_rule(casts, "LINT_ST_009")
+    assert st_test_fixed(casts, typed[0]) == "SELECT * FROM a JOIN b ON a.id::numeric(9,2) = b.id::numeric(9,2)"
+    assert typed[0].span == .Some(Span { start: 26, end: 51 })
+}
+
+test "ST10 counts occurrences, omitting accepted generator idioms and non-equality literals" {
+    let sql = "SELECT * FROM t WHERE (a = A OR b + 1 >= b + 1) AND 'a' != 'b' AND 1=1 AND 1=0 AND 1<2"
+    let issues = st_test_rule(sql, "LINT_ST_010")
+    assert issues.len() == 3
+    for issue in issues { assert issue.span.is_none() && issue.autofix.is_none() }
+    assert st_test_rule("UPDATE t SET id = id WHERE x < x", "LINT_ST_010").len() == 1
+    assert st_test_rule("DELETE FROM t WHERE x = x", "LINT_ST_010").len() == 1
+    assert st_test_rule("SELECT * FROM t WHERE 1 + 1 = 2", "LINT_ST_010").is_empty()
+}
+
+test "ST10 respects CASE operands, comparison precedence and truth tests" {
+    let expr = "CASE WHEN b THEN 1 ELSE 0 END"
+    assert st_test_rule("SELECT * FROM t WHERE $expr = $expr", "LINT_ST_010").len() == 1
+    assert st_test_rule("SELECT * FROM t WHERE a=a=a", "LINT_ST_010").len() == 1
+    assert st_test_rule("SELECT * FROM t WHERE (a=a) IS TRUE", "LINT_ST_010").is_empty()
+    let parameters = st_test_lint("SELECT 1 WHERE ?2 = 1 AND :x = 2 AND @x = 3", "sqlite", .Null)
+    assert parameters.len() == 3
+}
+
+test "ST06 and ST10 distinguish outer grouping from adjacent parenthesized operands" {
+    let sql = "SELECT ((a) + (b)), (((c))) FROM t"
+    let order = st_test_rule(sql, "LINT_ST_006")
+    assert order.len() == 1 && st_test_fixed(sql, order[0]) == "SELECT (((c))), ((a) + (b)) FROM t"
+    let predicate = "SELECT 1 WHERE x = x AND ((y = y) OR z = z) IS NOT TRUE"
+    assert st_test_rule(predicate, "LINT_ST_010").len() == 1
+}
+
+test "Semantic ON subquery visits preserve repeated spanless findings" {
+    let sql = "SELECT 1 FROM a JOIN b ON EXISTS (SELECT 1 FROM x JOIN (SELECT 2) y USING(id) WHERE x.z=x.z)"
+    let nested = st_test_rule(sql, "LINT_ST_005")
+    assert nested.len() == 2 && nested[0].autofix.is_some() && nested[1].autofix.is_none()
+    assert st_test_rule(sql, "LINT_ST_010").len() == 2
+    assert st_test_rule(sql, "LINT_ST_007").is_empty()
+}
+
+test "ST11 tracks outer joins through later conditions, nested references, and unqualified names" {
+    let base = "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id"
+    assert st_test_rule(base, "LINT_ST_011").len() == 1
+    assert st_test_rule("$base LEFT JOIN c ON b.x = c.x", "LINT_ST_011").len() == 1
+    for tail in [" ORDER BY b.id", " WHERE id IS NOT NULL", " WHERE EXISTS (SELECT 1 FROM c WHERE c.id = b.id)"] {
+        assert st_test_rule("$base$tail", "LINT_ST_011").is_empty()
+    }
+    let chain = "SELECT a.id, n.val FROM a LEFT JOIN UNNEST(a.arr) g LEFT JOIN UNNEST(g.arr) n"
+    assert st_test_rule(chain, "LINT_ST_011").is_empty()
+    let travel = "SELECT a.*, b.* FROM t BEFORE (STATEMENT => 'x') a FULL OUTER JOIN t AT (STATEMENT => 'y') b ON a.id = b.id"
+    assert st_test_lint(travel, "snowflake", .Null).is_empty()
+}
+
+test "ST11 distinguishes ordinary function arguments from unvisited expression variants" {
+    let source = "FROM a LEFT JOIN b ON a.id = b.id"
+    assert st_test_rule("SELECT coalesce(b.x, 0) $source", "LINT_ST_011").is_empty()
+    for expr in ["STRUCT(b.x AS x)", "b.x IS TRUE", "b.x LIKE 'x'", "ARRAY[b.x]", "(b.x, b.y)"] {
+        assert st_test_rule("SELECT $expr $source", "LINT_ST_011").len() == 1
+    }
+}
+
+test "ST11 distinguishes typed values, parameters, and bare column names" {
+    let source = "FROM a LEFT JOIN b ON a.id = b.id"
+    for expr in ["CURRENT_USER", "DATE '2024-01-01'", "TIMESTAMP '2024-01-01 12:30:00'", ":param",
+        "a.id IS DISTINCT FROM b.id", "b.id IS NOT DISTINCT FROM a.id"] {
+        assert st_test_rule("SELECT $expr $source", "LINT_ST_011").len() == 1
+    }
+    for expr in ["UNKNOWN", "NOT UNKNOWN", "dt", "NOT flag", "user_id"] {
+        assert st_test_rule("SELECT $expr $source", "LINT_ST_011").is_empty()
+    }
+}
+
+test "ST11 skips aggregate argument clauses but visits window and filter expressions" {
+    let source = "FROM a LEFT JOIN b ON a.id = b.id"
+    for expr in [
+        "GROUP_CONCAT(a.x ORDER BY a.y SEPARATOR ', ')",
+        "ARRAY_AGG(a.x ORDER BY b.x)", "ARRAY_AGG(a.x LIMIT 3)",
+        "SUM(ARRAY_AGG(a.x ORDER BY y))",
+    ] {
+        assert st_test_rule("SELECT $expr $source", "LINT_ST_011").len() == 1
+    }
+    for expr in [
+        "GROUP_CONCAT(b.x SEPARATOR ', ')", "GROUP_CONCAT(separator)",
+        "SUM(a.x) OVER (PARTITION BY a.z ORDER BY b.x)",
+        "SUM(a.x) FILTER (WHERE b.x > 1)", "SUM(a.x) WITHIN GROUP (ORDER BY b.x)",
+    ] {
+        assert st_test_rule("SELECT $expr $source", "LINT_ST_011").is_empty()
+    }
+}

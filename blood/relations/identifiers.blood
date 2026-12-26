@@ -1,0 +1,132 @@
+namespace flowscope
+
+// Unquoted literal and bare function keywords can also occur after a dot.
+// sqlparser then produces field access or a function, not an identifier.
+priv fn rel_identifier_expr(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    let i = start
+    while i < end {
+        let word = tokens[i].upper
+        if word == "NULL" || expr_bare_function(word, dialect) ||
+            ((word is "TRUE" | "FALSE") && !(dialect is "oracle" | "mssql")) { return false }
+        i += 2
+    }
+    true
+}
+
+// Window and aggregate suffixes still belong to the function. A binary
+// operator after the closing parenthesis instead starts a larger expression.
+priv fn rel_call_range(tokens: Vec<Token>, open: u64, end: u64, dialect: str) -> Option<(u64, u64)> {
+    let close = matching_paren(tokens, open)
+    if close >= end { return .None }
+    let i = open + 1
+    if close + 1 < end && tokens[close + 1].text == "(" && (dialect is "generic" | "clickhouse") {
+        i = close + 2
+        close = matching_paren(tokens, close + 1)
+    }
+    if close >= end || !expr_call_tail(tokens, close + 1, end) { return .None }
+    .Some((i, close))
+}
+
+// Only unnamed expression arguments belong to the table-function visitor.
+// CAST, EXTRACT and the other special forms have their own AST variants.
+priv fn rel_identifier_call(tokens: Vec<Token>, start: u64, open: u64, end: u64, dialect: str,
+                            mut children: Vec<(u64, u64)>) -> bool {
+    let .Some(args) = rel_call_range(tokens, open, end, dialect) else { return false }
+    let (i, close) = args
+    if open == start + 1 {
+        match tokens[start].upper {
+            "CAST" | "TRY_CAST" | "SAFE_CAST" | "CONVERT" | "EXTRACT" | "CEIL" | "FLOOR" |
+            "SUBSTR" | "SUBSTRING" | "OVERLAY" | "TRIM" => return true
+            "STRUCT" if dialect is "generic" | "bigquery" | "databricks" => return true
+            "TRY_CONVERT" if dialect is "generic" | "mssql" => return true
+            "POSITION" if expr_find(tokens, open + 1, close, "IN") < close => return true
+            _ => ()
+        }
+    }
+    if rel_is_query(tokens, i, close, dialect) { return true }
+    if i < close && (tokens[i].upper is "DISTINCT" | "ALL") { i += 1 }
+    while i < close {
+        let stop = infer_arg_end(tokens, i, close, dialect)
+        if infer_arg_start(tokens, i, stop, dialect) == i { children.push((i, stop)) }
+        if stop >= close || tokens[stop].text != "," { break }
+        i = stop + 1
+    }
+    true
+}
+
+priv fn rel_identifier_children(tokens: Vec<Token>, first: u64, last: u64, dialect: str,
+                                 mut children: Vec<(u64, u64)>) {
+    if first + 1 >= last { return }
+    if tokens[first].text == "(" && matching_paren(tokens, first) == last - 1 {
+        if !rel_is_query(tokens, first + 1, last - 1, dialect) { children.push((first + 1, last - 1)) }
+        return
+    }
+    if tokens[first].word("CASE") && infer_step(tokens, first, last) == last {
+        let part = first + 1
+        let i = part
+        while i < last - 1 {
+            if (tokens[i].upper is "WHEN" | "THEN" | "ELSE") && tokens[i - 1].text != "." {
+                if i > part { children.push((part, i)) }
+                part = i + 1
+            }
+            i = infer_step(tokens, i, last - 1)
+        }
+        children.push((part, last - 1))
+        return
+    }
+    let open = qualified_end(tokens, first)
+    if open > first && open < last && tokens[open].text == "(" && !tokens[first].word("NOT") &&
+        rel_identifier_call(tokens, first, open, last, dialect, mut children) { return }
+
+    let op = infer_root(tokens, first, last, dialect)
+    if op >= last { return }
+    let word = tokens[op].upper
+    if op == first {
+        children.push((first + 1, last))
+    } else if word == "IN" {
+        let i = op + 2
+        if i >= last || tokens[op + 1].text != "(" || rel_is_query(tokens, i, last - 1, dialect) { return }
+        children.push((first, if tokens[op - 1].word("NOT") { op - 1 } else { op }))
+        while i < last - 1 {
+            let stop = expr_find(tokens, i, last - 1, ",")
+            children.push((i, stop))
+            i = stop + 1
+        }
+    } else {
+        if word is "," | "::" | "IS" | "NOT" | "NOTNULL" | "BETWEEN" | "LIKE" | "ILIKE" |
+            "RLIKE" | "SIMILAR" | "AT" | ":" | "COLLATE" | "OVERLAPS" | "MEMBER" { return }
+        if word == "REGEXP" && dialect != "sqlite" { return }
+        if op + 2 < last && (tokens[op + 1].upper is "ANY" | "ALL" | "SOME") && tokens[op + 2].text == "(" { return }
+        children.push((first, op))
+        children.push((op + 1, last))
+    }
+}
+
+// PIVOT and TABLE(expr) only promote known schema identifiers. Visit children
+// in source order, since repeated matches advance a shared occurrence cursor.
+priv fn rel_known_identifiers(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                              target: Option<str>) {
+    if start >= end || ctx.reg.known_tables.is_empty() { return }
+    let pending: Vec<(u64, u64)> = [(start, end)]
+    let children: Vec<(u64, u64)> = []
+    while !pending.is_empty() {
+        let (first, last) = pending.pop() ?? (0, 0)
+        if first >= last { continue }
+        if qualified_end(tokens, first) == last {
+            if !rel_identifier_expr(tokens, first, last, ctx.reg.dialect) { continue }
+            let name = ""
+            let i = first
+            while i < last {
+                if i > first { name.push(".") }
+                name.push(unquote(tokens[i].text))
+                i += 2
+            }
+            if !name.is_empty() && resolve_table(ctx.reg, name).matched {
+                rel_source(mut ctx, tokens, name, .None, target)
+            }
+        } else {
+            rel_identifier_children(tokens, first, last, ctx.reg.dialect, mut children)
+            while !children.is_empty() { pending.push(children.pop() ?? (0, 0)) }
+        }
+    }
+}

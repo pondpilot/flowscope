@@ -1,0 +1,233 @@
+namespace flowscope
+
+priv fn val_if_not_exists(mut p: ValParser) {
+    if val_key(p) == "IF" && val_next(p) == "NOT" && val_at(p.t, p.i + 2) == "EXISTS" {
+        p.i += 3
+    }
+}
+
+priv fn val_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if !val_kind(p, "word") && !val_kind(p, "quoted") {
+            fail val_expected(p, "column name or constraint definition")
+        }
+        if !val_table_constraint(mut p)? { val_column(mut p)? }
+        if val_take(mut p, ")") { break }
+        if !val_take(mut p, ",") { fail val_expected(p, "',' or ')' after column definition") }
+        if (p.dialect == "bigquery" || p.dialect == "duckdb") && val_take(mut p, ")") { break }
+    }
+}
+
+priv fn val_table_constraint(mut p: ValParser) -> bool fails { ValError } {
+    let mysql = p.dialect == "generic" || p.dialect == "mysql"
+    let named = val_take(mut p, "CONSTRAINT")
+    if named && !(mysql && (val_key(p) == "CHECK" || val_key(p) == "UNIQUE" ||
+        val_key(p) == "PRIMARY" || val_key(p) == "FOREIGN")) { val_ident(mut p)? }
+    let foreign = val_key(p) == "FOREIGN"
+    let index = val_key(p) == "KEY" || val_key(p) == "INDEX"
+    let special = val_key(p) == "FULLTEXT" || val_key(p) == "SPATIAL"
+    if val_take(mut p, "PRIMARY") || val_take(mut p, "FOREIGN") {
+        val_need(mut p, "KEY")?
+    } else if val_take(mut p, "UNIQUE") {
+        if (val_take(mut p, "KEY") || val_take(mut p, "INDEX")) && !mysql {
+            fail val_expected(p, "`index_name` or `(column_name [, ...])`")
+        }
+        if val_take(mut p, "NULLS") {
+            let _ = val_take(mut p, "NOT")
+            val_need(mut p, "DISTINCT")?
+        }
+    } else if val_take(mut p, "CHECK") {
+        val_check_expr(mut p)?
+        if !val_pair(mut p, "NOT", "ENFORCED") { let _ = val_take(mut p, "ENFORCED") }
+        return true
+    } else if mysql && special {
+        if named {
+            // sqlparser reports the constraint's name at the index keyword.
+            fail val_error(p, "Expected: FULLTEXT or SPATIAL option without constraint name, found: ${p.t[p.i - 1].text}")
+        }
+        p.i += 1
+        if !val_take(mut p, "KEY") { let _ = val_take(mut p, "INDEX") }
+    } else if mysql && !named && index {
+        p.i += 1
+    } else if named {
+        fail val_expected(p, "PRIMARY, UNIQUE, FOREIGN, or CHECK")
+    } else { return false }
+    if val_ident_at(p) && (!index || val_key(p) != "USING") { p.i += 1 }
+    if !foreign && !special && val_take(mut p, "USING") { val_ident(mut p)? }
+    if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
+    if foreign {
+        val_names(mut p)?
+        val_need(mut p, "REFERENCES")?
+        val_references(mut p)?
+    } else {
+        val_need(mut p, "(")?
+        val_order_terms(mut p, true)?
+        val_need(mut p, ")")?
+        if special { return true }
+        val_index_options(mut p)?
+        if index { return true }
+    }
+    val_constraint_flags(mut p)?
+    true
+}
+
+priv fn val_check_expr(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_references(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if val_key(p) == "(" { val_names(mut p)? }
+    let matched = false
+    let updated = false
+    let deleted = false
+    loop {
+        if !matched && val_take(mut p, "MATCH") {
+            if !val_take(mut p, "FULL") && !val_take(mut p, "PARTIAL") && !val_take(mut p, "SIMPLE") {
+                fail val_expected(p, "one of FULL, PARTIAL or SIMPLE")
+            }
+            matched = true
+            continue
+        }
+        if !updated && val_pair(mut p, "ON", "UPDATE") { updated = true }
+        else if !deleted && val_pair(mut p, "ON", "DELETE") { deleted = true }
+        else { break }
+        if !val_take(mut p, "CASCADE") && !val_take(mut p, "RESTRICT") &&
+            !val_pair(mut p, "SET", "DEFAULT") && !val_pair(mut p, "SET", "NULL") &&
+            !val_pair(mut p, "NO", "ACTION") {
+            fail val_expected(p, "one of RESTRICT, CASCADE, SET NULL, NO ACTION or SET DEFAULT")
+        }
+    }
+}
+
+priv fn val_constraint_flags(mut p: ValParser) fails { ValError } {
+    let deferrable = false
+    let initially = false
+    let enforced = false
+    loop {
+        if !deferrable && (val_pair(mut p, "NOT", "DEFERRABLE") || val_take(mut p, "DEFERRABLE")) {
+            deferrable = true
+        } else if !initially && val_take(mut p, "INITIALLY") {
+            if !val_take(mut p, "DEFERRED") && !val_take(mut p, "IMMEDIATE") {
+                fail val_expected(p, "one of DEFERRED or IMMEDIATE")
+            }
+            initially = true
+        } else if !enforced && (val_pair(mut p, "NOT", "ENFORCED") || val_take(mut p, "ENFORCED")) {
+            enforced = true
+        } else { break }
+    }
+}
+
+priv fn val_sqlite_untyped(p: ValParser) -> bool {
+    if p.dialect != "sqlite" { return false }
+    match val_key(p) {
+        "CONSTRAINT" | "PRIMARY" | "NOT" | "UNIQUE" | "CHECK" | "DEFAULT" | "COLLATE" |
+        "REFERENCES" | "GENERATED" | "AS" => true,
+        _ => !val_kind(p, "word") && !val_kind(p, "quoted"),
+    }
+}
+
+priv fn val_column(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    if !val_sqlite_untyped(p) { val_type(mut p)? }
+    val_column_options(mut p)?
+}
+
+priv fn val_column_options(mut p: ValParser) fails { ValError } {
+    loop {
+        let named = val_take(mut p, "CONSTRAINT")
+        if named { val_ident(mut p)? }
+        if val_column_option(mut p)? { continue }
+        if named { fail val_expected(p, "constraint details after CONSTRAINT <name>") }
+        break
+    }
+}
+
+priv fn val_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect == "snowflake" && val_snow_column_option(mut p)? { return true }
+    let mysql = p.dialect is "mysql" | "generic"
+    let sqlite = p.dialect is "sqlite" | "generic"
+    let clickhouse = p.dialect is "clickhouse" | "generic"
+    if val_pair(mut p, "NOT", "NULL") || val_take(mut p, "NULL") || val_take(mut p, "INVISIBLE") {
+        return true
+    } else if val_pair(mut p, "PRIMARY", "KEY") || val_take(mut p, "UNIQUE") {
+        val_constraint_flags(mut p)?
+    } else if val_take(mut p, "REFERENCES") {
+        val_references(mut p)?
+        val_constraint_flags(mut p)?
+    } else if val_take(mut p, "CHECK") {
+        val_check_expr(mut p)?
+        if !val_take(mut p, "ENFORCED") { let _ = val_pair(mut p, "NOT", "ENFORCED") }
+    } else if val_take(mut p, "COLLATE") || val_pair(mut p, "CHARACTER", "SET") {
+        val_name(mut p)?
+    } else if val_take(mut p, "COMMENT") {
+        val_comment_value(mut p)?
+    } else if val_take(mut p, "DEFAULT") ||
+        (clickhouse && (val_take(mut p, "MATERIALIZED") || val_take(mut p, "ALIAS"))) {
+        val_expr(mut p)?
+    } else if clickhouse && val_take(mut p, "EPHEMERAL") {
+        if val_key(p) != "," && val_key(p) != ")" { val_expr(mut p)? }
+    } else if val_take(mut p, "GENERATED") {
+        return val_generated_column(mut p)?
+    } else if (p.dialect is "generic" | "bigquery") && val_take(mut p, "OPTIONS") {
+        val_sql_options(mut p)?
+    } else if sqlite && val_pair(mut p, "ON", "CONFLICT") {
+        match val_key(p) {
+            "ROLLBACK" | "ABORT" | "FAIL" | "IGNORE" | "REPLACE" => p.i += 1,
+            _ => fail val_expected(p, "one of ROLLBACK or ABORT or FAIL or IGNORE or REPLACE"),
+        }
+    } else if val_take(mut p, "AUTO_INCREMENT") {
+        return mysql
+    } else if val_take(mut p, "AUTOINCREMENT") || val_take(mut p, "ASC") || val_take(mut p, "DESC") {
+        return sqlite
+    } else if val_pair(mut p, "ON", "UPDATE") || val_take(mut p, "SRID") {
+        // sqlparser consumes the keyword before consulting the dialect.
+        if !mysql { return false }
+        val_expr(mut p)?
+    } else if val_take(mut p, "AS") {
+        if !mysql && !sqlite && p.dialect != "duckdb" { return false }
+        val_check_expr(mut p)?
+        if !val_take(mut p, "STORED") { let _ = val_take(mut p, "VIRTUAL") }
+    } else if val_take(mut p, "IDENTITY") {
+        if !(p.dialect is "mssql" | "generic") { return false }
+        val_identity(mut p)?
+    } else { return false }
+    true
+}
+
+priv fn val_generated_column(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "ALWAYS", "AS") {
+        if !val_take(mut p, "IDENTITY") {
+            if val_key(p) != "(" { return false }
+            val_check_expr(mut p)?
+            if p.dialect == "postgres" { val_need(mut p, "STORED")? }
+            else if !val_take(mut p, "STORED") { let _ = val_take(mut p, "VIRTUAL") }
+            return true
+        }
+    } else if val_key(p) == "BY" && val_next(p) == "DEFAULT" &&
+        val_at(p.t, p.i + 2) == "AS" && val_at(p.t, p.i + 3) == "IDENTITY" {
+        p.i += 4
+    } else { return false }
+    val_identity_options(mut p)?
+    true
+}
+
+priv fn val_identity(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_ddl_number(mut p)?
+        val_need(mut p, ",")?
+        val_ddl_number(mut p)?
+        val_need(mut p, ")")?
+    } else if p.dialect == "snowflake" && val_take(mut p, "START") {
+        val_ddl_number(mut p)?
+        val_need(mut p, "INCREMENT")?
+        val_ddl_number(mut p)?
+    }
+    if p.dialect == "snowflake" && !val_take(mut p, "ORDER") {
+        let _ = val_take(mut p, "NOORDER")
+    }
+}

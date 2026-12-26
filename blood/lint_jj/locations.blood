@@ -1,0 +1,77 @@
+namespace flowscope
+
+priv fn jj_violation(doc: LintInput) -> Option<Span> {
+    if doc.rendered_sql is .Some(rendered) {
+        let (mapped, span) = jj_scan(doc.sql, rendered, doc.dialect, true)
+        if mapped { return span }
+    }
+    // The original may fail to tokenize even when its rendered view worked.
+    // In that case only the text-based edits can supply a source location.
+    if doc.tokenizer_fallback || lex_failed(doc.tokens, doc.dialect) { return .None }
+    jj_scan(doc.sql, doc.sql, doc.dialect, false).1
+}
+
+// Delimiters within a token take priority over split pairs, even when the
+// pair occurs first. Keep only the first match of each kind.
+priv fn jj_scan(sql: str, input: str, dialect: str, project: bool) -> (bool, Option<Span>) {
+    let within: Option<Span> = .None
+    let pair: Option<Span> = .None
+    let mapped = false
+    let pos = LintLocation {}
+    let prev: u8 = 0
+    let left: u8 = 0
+    let left_start: u64 = 0
+    let i: u64 = 0
+    let limit = input.len()
+    let resume: u64 = 0
+    let after_hint = LintLocation {}
+    while i < input.len() {
+        if i == limit {
+            i = resume
+            pos = after_hint
+            limit = input.len()
+            resume = 0
+            continue
+        }
+        let b = input.byte(i)
+        let (end, kind) = lint_read_token(input[..limit], i, dialect, prev)
+        if end == limit && lex_unterminated(input[i..end], kind, dialect) { return (false, .None) }
+        // sqlparser tokenizes executable comments at the column of the
+        // opening slash. The version prefix consumes no projected columns.
+        if resume == 0 && kind == "comment" && (dialect == "mysql" || dialect == "generic") &&
+            input[i..end].starts_with("/*!") && input[i..end].ends_with("*/") && end >= i + 5 {
+            after_hint = pos
+            lint_advance_location(sql, input[i..end], mut after_hint)
+            resume = end
+            limit = end - 2
+            i += 3
+            while i < limit && std.text.is_ascii_digit(input.byte(i)) { i += 1 }
+            continue
+        }
+        prev = lex_previous(b, kind)
+        let before = pos
+        if project || resume != 0 {
+            lint_advance_location(sql, input[i..end], mut pos)
+        } else {
+            pos.offset = end
+        }
+        let right: u8 = if end == i + 1 && (kind == "symbol" || kind == "operator") { b } else { 0 }
+        i = end
+        if !before.valid || !pos.valid || before.offset >= pos.offset { continue }
+        mapped = true
+        if within.is_none() {
+            within = jj_token_span(sql, sql[before.offset..pos.offset], before.offset)
+        }
+        if pair.is_none() && left == '{' && (right == '{' || right == '%' || right == '#') &&
+            jj_bad_after(sql, pos.offset) {
+            pair = .Some(Span { start: left_start, end: pos.offset })
+        }
+        if pair.is_none() && right == '}' && (left == '}' || left == '%' || left == '#') &&
+            jj_bad_before(sql, left_start) {
+            pair = .Some(Span { start: left_start, end: pos.offset })
+        }
+        left = right
+        left_start = before.offset
+    }
+    (mapped, if within.is_some() { within } else { pair })
+}

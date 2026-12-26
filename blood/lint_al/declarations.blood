@@ -1,0 +1,146 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct AlDeclaration {
+    priv span: Span
+    priv leading: u64
+    priv explicit: bool
+    priv has_previous: bool = true
+}
+
+priv fn al_batch_go(doc: LintInput, at: u64) -> bool {
+    doc.dialect == "mssql" && at < doc.tokens.len() && doc.tokens[at].word("GO") &&
+        lex_batch_line(doc.sql, doc.tokens[at].start).is_some()
+}
+
+// Significant tokens outside the parsed ranges indicate that the parser
+// retried each statement independently after failing to parse the document.
+// A final GO can be consumed as an alias by a successful whole-file parse
+// even when the range splitter excludes the batch separator.
+priv fn al_separate_statements(doc: LintInput) -> bool {
+    let i: u64 = 0
+    for pos in 0..doc.tokens.len() {
+        if pos + 1 == doc.tokens.len() && al_batch_go(doc, pos) { break }
+        let token = doc.tokens[pos]
+        if token.text == ";" { continue }
+        while i < doc.spans.len() && token.start >= doc.spans[i].end { i += 1 }
+        if i == doc.spans.len() || token.start < doc.spans[i].start { return true }
+    }
+    false
+}
+
+// The parser reports line and Unicode column numbers from its retry input.
+// For a separate statement the line numbers restart at one. Rewritten
+// identifiers also shift later columns on the same line. Rust resolves
+// both kinds of coordinates against the original document.
+priv fn al_recovered_span(doc: LintInput, stmt: AlStatement, alias: u64) -> Option<Span> {
+    let token = doc.tokens[alias]
+    let line = if stmt.reparsed { stmt.offset } else { 0 }
+    let start: u64 = 0
+    while line < token.start {
+        let newline = std.bytes.find_byte(doc.sql, line, token.start, '\n')
+        if newline == token.start { break }
+        line = newline + 1
+        start = if stmt.reparsed { std.bytes.find_byte(doc.sql, start, line, '\n') + 1 } else { line }
+    }
+    let column = doc.sql[line..token.start].char_count()
+    for i in stmt.first..alias {
+        let t = doc.tokens[i]
+        if t.start < line || t.kind != "quoted" { continue }
+        column -= doc.sql[t.start..t.end].char_count()
+        column += t.text.char_count()
+    }
+    let limit = doc.spans[stmt.index].end
+    for _ in 0..column {
+        if start >= limit || doc.sql.byte(start) == '\n' { return .None }
+        start += std.text.decode_char(doc.sql, start).len
+    }
+    if start < stmt.offset { return .None }
+    let end = start
+    for _ in token.text.chars() {
+        if end >= limit || doc.sql.byte(end) == '\n' { return .None }
+        end += std.text.decode_char(doc.sql, end).len
+    }
+    .Some(Span { start, end })
+}
+
+priv fn al_declaration(doc: LintInput, stmt: AlStatement, alias: u64) -> Option<AlDeclaration> {
+    let token = doc.tokens[alias]
+    // SQLParser synthesizes string aliases without a source span.
+    if alias <= stmt.first || alias >= stmt.end || token.kind == "string" || stmt.tokenizer_failed { return .None }
+    // A dialect retry changes the spelling and length of an escaped alias.
+    // Its recovered tokens still point at the complete source identifiers.
+    // A second pass over the original SQL may split one at an escaped quote
+    // and miss the AS immediately before it.
+    if !stmt.reparsed || stmt.original.is_empty() {
+        let explicit = doc.tokens[alias - 1].word("AS")
+        let before = if explicit && alias >= stmt.first + 2 { alias - 2 } else { alias - 1 }
+        return .Some(AlDeclaration { span: token.span(), leading: doc.tokens[before].end, explicit })
+    }
+    let .Some(span) = al_recovered_span(doc, stmt, alias) else { return .None }
+    let tokens = stmt.original
+    let pos: u64 = 0
+    while pos < tokens.len() && tokens[pos].end <= span.start { pos += 1 }
+    if pos == 0 {
+        return .Some(AlDeclaration { span, leading: span.start, explicit: false, has_previous: false })
+    }
+    let previous = tokens[pos - 1]
+    let explicit = previous.word("AS")
+    let leading = if explicit {
+        if pos >= 2 { tokens[pos - 2].end } else { previous.start }
+    } else if pos < tokens.len() && tokens[pos].start < span.start && tokens[pos].start == previous.end {
+        span.start
+    } else {
+        previous.end
+    }
+    .Some(AlDeclaration { span, leading, explicit })
+}
+
+// The table and column rules report absolute alias spans, but their insertion
+// and replacement edits are relative to the statement being linted.
+priv fn al_style(doc: LintInput, stmt: AlStatement, alias: u64, table: bool, implicit: bool, mut issues: Vec<Issue>) {
+    let .Some(decl) = al_declaration(doc, stmt, alias) else { return }
+    if !decl.has_previous || implicit != decl.explicit { return }
+    let at = decl.span.start - stmt.offset
+    let subject = if table { "tables" } else { "columns" }
+    let code = if table { "LINT_AL_001" } else { "LINT_AL_002" }
+    let message = if decl.explicit {
+        "Use implicit aliasing when aliasing $subject (omit AS)."
+    } else {
+        "Use explicit AS when aliasing $subject."
+    }
+    let issue = al_issue(stmt, code, message)
+    issue.span = .Some(decl.span)
+    let edit = if decl.explicit {
+        al_patch(decl.leading - stmt.offset, at, " ")
+    } else {
+        al_patch(at, at, if table && decl.leading == decl.span.start { " AS " } else { "AS " })
+    }
+    if !al_batch_go(doc, alias) { issue.autofix = al_safe([move edit]) }
+    issues.push(move issue)
+}
+
+// The BigQuery and ClickHouse parser retry rewrites escaped delimiters to
+// underscores. Keep the semantic spelling beside the original byte range.
+priv fn al_escaped(t: Token, retry: bool) -> bool {
+    if t.kind != "quoted" || t.text.len() < 3 { return false }
+    let quote = t.text[..1]
+    t.text.contains("\\$quote") || (retry && t.text.contains("$quote$quote"))
+}
+
+priv fn al_recover_identifier(raw: str) -> str {
+    let value = unquote(raw)
+    let normalized = std.bytes.Bytes.new()
+    let alnum = false
+    for c in value.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            normalized.push_byte(std.text.ascii_lower(c.to_u8()))
+            alnum = true
+        } else {
+            normalized.push_byte('_')
+        }
+    }
+    let name = if alnum { normalized.to_str() ?? "" } else { "escaped_identifier" }
+    let delimiter = raw[..1]
+    "$delimiter$name$delimiter"
+}

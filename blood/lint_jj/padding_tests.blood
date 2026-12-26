@@ -1,0 +1,179 @@
+namespace flowscope
+
+priv fn jj_test_issues(sql: str, dialect: str) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    lint_jj(LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), tokens: lex(sql, dialect), spans: []
+    }, mut issues)
+    issues
+}
+
+test "JJ01 checks one document, prioritizing tags inside SQL tokens" {
+    let sql = "SELECT {{bad}}; SELECT '{%for x in y%}'"
+    assert jj_test_issues(sql, "generic") == [Issue {
+        severity: "info", code: "LINT_JJ_001", statement_index: .Some(0),
+        message: "Jinja tag spacing appears inconsistent.",
+        span: .Some(Span { start: 24, end: 26 }),
+        autofix: .Some(IssueAutofix {
+            applicability: "safe",
+            edits: [
+                IssuePatchEdit { span: Span { start: 7, end: 14 }, replacement: "{{ bad }}" },
+                IssuePatchEdit { span: Span { start: 24, end: 38 }, replacement: "{% for x in y %}" }
+            ]
+        })
+    }]
+}
+
+test "JJ01 keeps the independent edit ranges of nested tag kinds" {
+    let issues = jj_test_issues("SELECT '{%if {{foo}}%}'", "mssql")
+    assert issues[0].span == .Some(Span { start: 13, end: 15 })
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            IssuePatchEdit { span: Span { start: 8, end: 22 }, replacement: "{% if {{foo}} %}" },
+            IssuePatchEdit { span: Span { start: 13, end: 20 }, replacement: "{{ foo }}" }
+        ]
+    })
+}
+
+test "JJ01 preserves UTF-8 offsets and orders statement and expression edits" {
+    let sql = "SELECT '🌈', '{%for x in y %}' AS templated; SELECT 1 -- {{　和　}}"
+    let issues = jj_test_issues(sql, "generic")
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: 16, end: 18 })
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            IssuePatchEdit { span: Span { start: 16, end: 31 }, replacement: "{% for x in y %}" },
+            IssuePatchEdit { span: Span { start: sql.find("{{")?, end: sql.len() }, replacement: "{{ 和 }}" }
+        ]
+    })
+}
+
+test "JJ01 points at closing delimiters and preserves plus and minus trim markers" {
+    let close = jj_test_issues("SELECT '{% for x in y%}' AS templated", "generic")
+    assert close[0].span == .Some(Span { start: 21, end: 23 })
+    let sql = "SELECT 1 from {{+ref('foo')-}}\n"
+    let issues = jj_test_issues(sql, "generic")
+    assert issues[0].span == .Some(Span { start: 14, end: 16 })
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [IssuePatchEdit { span: Span { start: 14, end: 30 }, replacement: "{{+ ref('foo') -}}" }]
+    })
+    for ok in [
+        "SELECT '{{ foo }}' AS templated",
+        "SELECT '{{- foo -}}' AS templated",
+        "SELECT '{%+ if x -%}' AS templated",
+        "SELECT 1 from {%+ if true -%} foo {%- endif %}\n",
+        "SELECT '{# comment #}'",
+        "SELECT 1"
+    ] {
+        assert jj_test_issues(ok, "generic").is_empty()
+    }
+}
+
+test "JJ01 falls back to the edit span when token checks cannot locate the padding" {
+    for sql in ["SELECT '{{-  foo   -}}'", "SELECT '{{ -foo- }}'", "SELECT '{{-foo-}}"] {
+        let issues = jj_test_issues(sql, "generic")
+        let span = Span { start: 8, end: sql.find("}}")? + 2 }
+        assert issues[0].span == .Some(span)
+        assert issues[0].autofix == .Some(IssueAutofix {
+            applicability: "safe",
+            edits: [IssuePatchEdit { span, replacement: "{{- foo -}}" }]
+        })
+    }
+}
+
+test "JJ01 reports comment tags, unpaired delimiters and unsupported interiors without edits" {
+    for sql in [
+        "SELECT '{#comment#}' AS templated",
+        "SELECT '{{}}'",
+        "SELECT '{{nested{ok}}}'",
+        "SELECT '{%if a % 2%}'",
+        "SELECT '{{unclosed'",
+        "SELECT 1 /* {#comment#} */"
+    ] {
+        let issues = jj_test_issues(sql, "generic")
+        assert issues.len() == 1
+        assert issues[0].span == .Some(Span {
+            start: sql.find("{")?, end: sql.find("{")? + 2
+        })
+        assert issues[0].autofix.is_none()
+    }
+    assert jj_test_issues("SELECT '{#bad#}", "generic").is_empty()
+    assert jj_test_issues("SELECT {#bad#}", "mssql").is_empty()
+    assert jj_test_issues("SELECT {#bad#}", "ansi")[0].span == .Some(Span { start: 7, end: 9 })
+}
+
+test "JJ01 respects dialect-specific token boundaries before falling back to edits" {
+    assert jj_test_issues("SELECT {{foo + 1}}", "hive")[0].span == .Some(Span { start: 16, end: 18 })
+    assert jj_test_issues("SELECT {%%}", "postgres").is_empty()
+    assert jj_test_issues("SELECT {%-x-%}", "postgres")[0].span == .Some(Span { start: 7, end: 14 })
+    let mixed = jj_test_issues("SELECT {#-comment-#}; SELECT '{{bar}}'", "mssql")
+    assert mixed[0].span == .Some(Span { start: 18, end: 20 })
+    assert jj_test_issues("SELECT #%}", "mssql").is_empty()
+    assert jj_test_issues("SELECT {#{#x{{}} +{%", "redshift")[0].span == .Some(Span { start: 9, end: 11 })
+}
+
+test "JJ01 uses the full tag span when later tokens invalidate the document" {
+    for sql in ["SELECT '{{bad}}', ._x", "SELECT '{{bad}}', x |> y", "SELECT '{{bad}}', x <- y"] {
+        let issues = jj_test_issues(sql, "postgres")
+        assert issues[0].span == .Some(Span { start: 8, end: 15 })
+    }
+    let valid = jj_test_issues("SELECT '{{bad}}', t._x", "postgres")
+    assert valid[0].span == .Some(Span { start: 8, end: 10 })
+}
+
+test "JJ01 uses comment-relative token positions for MySQL executable comments" {
+    for dialect in ["generic", "mysql"] {
+        let hint = jj_test_issues("SELECT /*!50100 {{a}} b */", dialect)
+        assert hint[0].span == .Some(Span { start: 8, end: 10 })
+        assert hint[0].autofix == .Some(IssueAutofix {
+            applicability: "safe",
+            edits: [IssuePatchEdit { span: Span { start: 16, end: 21 }, replacement: "{{ a }}" }]
+        })
+        let following = jj_test_issues("SELECT /*! SELECT {{y}}*/ {{z}}", dialect)
+        assert following[0].span == .Some(Span { start: 26, end: 28 })
+    }
+}
+
+priv fn jj_projected(sql: str, rendered: str) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    lint_jj(LintInput {
+        sql: sql.clone(), dialect: "ansi", tokens: lex(sql, "ansi"), spans: [],
+        is_templated: true, rendered_sql: .Some(rendered.clone())
+    }, mut issues)
+    issues
+}
+
+test "JJ01 projects rendered tokens onto the original source without shifting edits" {
+    let issues = jj_projected("SELECT {{1}}; SELECT 2;", "SELECT 1; SELECT 2;")
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: 10, end: 12 })
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [IssuePatchEdit { span: Span { start: 7, end: 12 }, replacement: "{{ 1 }}" }]
+    })
+    let single = jj_projected("SELECT {{1}};", "SELECT 1;")
+    assert single[0].span == .Some(Span { start: 7, end: 12 })
+    assert jj_projected("SELECT 1 {#no#}", "SELECT 1 ").is_empty()
+}
+
+test "JJ01 maps Unicode columns, line breaks and comment tokens" {
+    let multi = jj_projected("SELECT {{1}} AS x\nFROM {{v}}", "SELECT 1 AS x\nFROM abc")
+    assert multi[0].span == .Some(Span { start: 23, end: 25 })
+    let utf8 = jj_projected("SELECT '🍵', {{1}}; SELECT 2;", "SELECT '🍵', 1; SELECT 2;")
+    assert utf8[0].span == .Some(Span { start: 18, end: 20 })
+    let comment = jj_projected("SELECT 1; -- {#x#}\nSELECT 3;", "SELECT 1; -- \nSELECT 3;")
+    assert comment[0].span == .Some(Span { start: 13, end: 15 })
+    assert comment[0].autofix.is_none()
+}
+
+test "JJ01 skips projected endpoints beyond a line and resumes at the next line" {
+    let longer = jj_projected("SELECT {{v}}\nFROM {{t}}", "SELECT averylongidentifier\nFROM abc")
+    assert longer[0].span == .Some(Span { start: 18, end: 20 })
+    let spaces = jj_projected("SELECT {{1}};   SELECT 2;", "SELECT 1;   SELECT 2;")
+    assert spaces[0].span == .Some(Span { start: 7, end: 12 })
+    let crlf = jj_projected("SELECT {{1}};\r\nSELECT 2;", "SELECT 1;\r\nSELECT 2;")
+    assert crlf[0].span == .Some(Span { start: 10, end: 12 })
+}

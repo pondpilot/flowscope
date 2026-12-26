@@ -4,19 +4,13 @@
 [![Docs](https://img.shields.io/badge/docs-available-brightgreen.svg)](docs/README.md)
 [![codecov](https://codecov.io/gh/pondpilot/flowscope/graph/badge.svg)](https://codecov.io/gh/pondpilot/flowscope)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.82+-orange.svg)](https://www.rust-lang.org)
 [![TypeScript](https://img.shields.io/badge/typescript-5.0+-blue.svg)](https://www.typescriptlang.org)
 [![WebAssembly](https://img.shields.io/badge/wasm-ready-purple.svg)](https://webassembly.org)
-[![Crates.io](https://img.shields.io/crates/v/flowscope-core.svg)](https://crates.io/crates/flowscope-core)
-[![Crates.io](https://img.shields.io/crates/v/flowscope-export.svg)](https://crates.io/crates/flowscope-export)
-[![Crates.io](https://img.shields.io/crates/v/flowscope-cli.svg)](https://crates.io/crates/flowscope-cli)
 [![npm](https://img.shields.io/npm/v/@pondpilot/flowscope-core.svg)](https://www.npmjs.com/package/@pondpilot/flowscope-core)
 
 FlowScope includes a full web application at [flowscope.pondpilot.io](https://flowscope.pondpilot.io) for interactive, multi-file SQL lineage analysis.
 
-Under the hood, it is a client-side SQL lineage engine that runs entirely in the browser. Built with Rust and WebAssembly, it analyzes SQL queries to produce lineage graphs that describe how tables, CTEs, and columns flow through transformations.
-
-The engine is designed for embedding into web apps, browser extensions, and developer tools that need instant lineage analysis without sending SQL to a server.
+The [Blood engine](blood/README.md) tracks how tables, CTEs and columns flow through SQL transformations. It runs natively in the CLI and through WebAssembly in the browser and Node.js. Browser analysis keeps your SQL on your device.
 
 ## Getting Started
 
@@ -44,17 +38,15 @@ For scripting and CI/CD integration, install the CLI:
 [GitHub Releases](https://github.com/pondpilot/flowscope/releases) include prebuilt
 CLI archives for Linux (x86_64 and aarch64), macOS (Intel and Apple Silicon),
 and Windows (x86_64).
-Each archive has a SHA-256 checksum file. See the [CLI installation guide](crates/flowscope-cli/README.md#prebuilt-binaries)
+Each archive has a SHA-256 checksum file. See the [CLI installation guide](cli/README.md#prebuilt-binaries)
 for download and verification steps.
 
-To build from source instead:
+For a source build, install the [development prerequisites](CONTRIBUTING.md#setup)
+and run these commands in the checkout. The CLI includes the local web UI.
 
 ```bash
-# Core CLI (analysis, linting, fixing, exports)
-cargo install flowscope-cli
-
-# With the bundled local web server (see "Serve Mode" below)
-cargo install flowscope-cli --features serve
+just install
+just install-cli  # installs to $HOME/.local/bin by default
 ```
 
 Basic usage:
@@ -76,7 +68,7 @@ flowscope -s schema.sql -f xlsx -o report.xlsx queries/*.sql
 cat query.sql | flowscope -d postgres
 ```
 
-Output formats: `table` (default), `json`, `mermaid`, `html`, `sql`, `csv`, `xlsx`, `duckdb`
+Output formats: `table` (default), `json`, `mermaid`, `html`, `sql`, `csv`, `xlsx`, `duckdb`, `dali`. Live catalogs and DuckDB database files require [client libraries](cli/README.md#live-database-schema-introspection).
 
 ### Linting
 
@@ -93,7 +85,7 @@ flowscope --lint --fix queries/*.sql
 flowscope --lint -f json queries/*.sql
 ```
 
-See [CLI documentation](crates/flowscope-cli/README.md) for all lint options and rule configuration.
+See [CLI documentation](cli/README.md) for all lint options and rule configuration.
 
 ### Serve Mode (Local Web UI)
 
@@ -110,9 +102,9 @@ flowscope --serve --watch ./models -d postgres --metadata-url postgres://user@lo
 flowscope --serve --watch ./sql --open
 ```
 
-The serve mode watches directories for `.sql` file changes and provides the same interactive experience as the hosted web app, with all processing happening locally. Requires building with the `serve` feature.
+The CLI listens on `127.0.0.1` and refreshes `.sql` files when the UI polls the server. With `--metadata-url` it reads the catalog at startup.
 
-See [CLI documentation](crates/flowscope-cli/README.md) for all options.
+See [CLI documentation](cli/README.md) for all options.
 
 ## Key Features
 
@@ -124,13 +116,14 @@ See [CLI documentation](crates/flowscope-cli/README.md) for all options.
 - Auto-fix engine with safe and unsafe fix modes
 - Structured diagnostics with spans for precise highlighting
 - Completion API for SQL authoring workflows
-- TypeScript API and shared React visualization components for the bundled app and extension
+- TypeScript API and shared React visualization components for the web app
 - Librarian AI chat panel for natural-language Q&A over SQL lineage and uploaded PDF documentation (OpenAI, Anthropic, or custom endpoints)
 
 ## Components
 
 - `app/` — the hosted web application at [flowscope.pondpilot.io](https://flowscope.pondpilot.io)
-- `crates/` — Rust engine, WASM bindings, and CLI
+- [`blood/`](blood/README.md) — analysis, completion, lint, fixes and export, with C and WebAssembly interfaces
+- [`cli/`](cli/README.md) — standalone command, live database metadata and embedded web UI
 - `packages/` — published TypeScript API and private React visualization workspace
 
 ## TypeScript API
@@ -193,7 +186,7 @@ console.log(result.items.slice(0, 5));
 
 ## Visualization
 
-The demo app and VS Code extension provide interactive lineage graphs. Their shared React
+The web app provides interactive lineage graphs. The React
 components live in the repository's private `packages/react` workspace and are not published
 to npm. See [docs/guides/quickstart.md](docs/guides/quickstart.md) for a core API walkthrough.
 
@@ -204,13 +197,13 @@ to npm. See [docs/guides/quickstart.md](docs/guides/quickstart.md) for a core AP
 - [docs/guides/quickstart.md](docs/guides/quickstart.md) — TypeScript quickstart guide
 - [docs/guides/schema-metadata.md](docs/guides/schema-metadata.md) — schema metadata setup
 - [docs/dialect-coverage.md](docs/dialect-coverage.md) — dialect and statement coverage
-- [crates/flowscope-cli/README.md](crates/flowscope-cli/README.md) — CLI usage and examples
+- [cli/README.md](cli/README.md) — CLI usage and examples
 - [docs/linter-architecture.md](docs/linter-architecture.md) — linter engine design and rule families
 - [docs/workspace-structure.md](docs/workspace-structure.md) — monorepo layout and build entry points
 
 ## Development
 
-FlowScope uses `just` for common tasks. Run `just build`, `just test`, or `just dev`, and see [docs/workspace-structure.md](docs/workspace-structure.md) for the full command list.
+After [setup](CONTRIBUTING.md#setup), run `just dev` for the web app, `just build` for the complete distribution or `just ci` for the local checks. See the [workspace guide](docs/workspace-structure.md) and [migration notes](blood/PARITY.md).
 
 ## Contributing
 
@@ -218,7 +211,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing expectations, and cont
 
 ## License
 
-The core engine and packages are released under Apache-2.0. See [LICENSE](LICENSE) for details. The `app/` directory uses the O'Saasy License; see [app/LICENSE](app/LICENSE).
+The core engine and packages use [Apache-2.0](LICENSE). The web app, including the copy bundled in the CLI, uses the [O’Saasy License](app/LICENSE).
 
 ---
 

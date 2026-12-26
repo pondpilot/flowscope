@@ -1,0 +1,46 @@
+namespace flowscope
+
+/// Half-open token ranges exclude the enclosing parentheses. Keep the
+/// column list intact because a nested type can contain its own commas.
+@derive(Copy)
+priv struct CteRange {
+    priv name: u64
+    priv columns: Span
+    priv query: Span
+}
+
+/// Lineage, completion and table extraction consume the same validated
+/// WITH declarations. The returned index points to the first body token.
+priv fn query_with_ranges(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, Vec<CteRange>) {
+    let declarations: Vec<CteRange> = []
+    if start >= end || !tokens[start].word("WITH") { return (start, declarations) }
+    let i = start + 1
+    if i < end && tokens[i].word("RECURSIVE") { i += 1 }
+    while i < end {
+        let name = i
+        i += 1
+        let columns = Span { start: i, end: i }
+        if i < end && tokens[i].text == "(" {
+            let close = matching_paren(tokens, i)
+            if close >= end { break }
+            columns = Span { start: i + 1, end: close }
+            i = close + 1
+        }
+        if i >= end || !tokens[i].word("AS") { break }
+        i += 1
+        if i < end && tokens[i].word("NOT") { i += 1 }
+        if i < end && tokens[i].word("MATERIALIZED") { i += 1 }
+        let close = matching_paren(tokens, i)
+        if close + 1 >= end { break }
+        declarations.push(CteRange { name, columns, query: Span { start: i + 1, end: close } })
+        i = close + 1
+        if i + 1 < end && tokens[i].word("FROM") { i += 2 }
+        if i >= end || tokens[i].text != "," { return (i, move declarations) }
+        i += 1
+        if dialect == "duckdb" {
+            let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+            if val_list_end(p) { return (i, move declarations) }
+        }
+    }
+    (end, move declarations)
+}

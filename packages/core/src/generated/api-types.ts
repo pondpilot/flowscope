@@ -1,12 +1,12 @@
 /**
  * GENERATED FILE — DO NOT EDIT.
  *
- * Source: docs/api_schema.json (generated from the authoritative Rust API types).
- * Regenerate with: just generate-ts-types
+ * The public API contract is defined in docs/api_schema.json.
+ * Regenerate with just generate-ts-types.
  *
- * Rust Option<T> fields are represented as optional TypeScript properties. Their
+ * Optional fields are represented as optional TypeScript properties. Their
  * redundant JSON Schema null branch is omitted to preserve the public TS API's
- * ergonomic prop?: T surface; required nullable fields retain | null.
+ * ergonomic prop?: T surface. Required nullable fields retain | null.
  */
 
 /**
@@ -36,6 +36,10 @@ export interface AnalyzeRequest {
    * SQL dialect
    */
   dialect: Dialect;
+  /**
+   * Interpret response spans as UTF-8 byte offsets or UTF-16 code units.
+   */
+  encoding?: 'utf8' | 'utf16';
   /**
    * Optional source name (file path or script identifier) for grouping
    */

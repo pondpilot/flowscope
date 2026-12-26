@@ -2,7 +2,7 @@
 
 React components for visualizing FlowScope lineage results.
 
-This is a private monorepo workspace shared by the FlowScope app and VS Code extension. It is
+This is a private monorepo workspace used by the FlowScope app. It is
 not published to npm.
 
 ## Overview

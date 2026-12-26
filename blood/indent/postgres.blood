@@ -1,0 +1,207 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct IndentPgAnchors {
+    case_width: Option<u64> = .None
+    when_width: Option<u64> = .None
+    predicate: Option<u64> = .None
+    depth: i64 = 0
+}
+
+priv fn indent_pg_case_part(word: str) -> bool {
+    word == "WHEN" || word == "THEN" || word == "ELSE" || word == "END"
+}
+
+// Record anchors after inspecting each line so a CASE can still refer to
+// its enclosing expression. AND/OR depth includes the anchor line itself.
+priv fn indent_pg_advance(mut anchors: IndentPgAnchors, line: IndentLine, index: u64, unit: u64) {
+    if indent_significant(line) {
+        let boundary = indent_boundary(line) && !indent_and_or(line)
+        if line.first == "CASE" { anchors.case_width = .Some(line.width) }
+        else if line.text.contains(" CASE") { anchors.case_width = .Some(line.width + unit) }
+        else if boundary && !indent_pg_case_part(line.first) { anchors.case_width = .None }
+
+        if line.first == "WHEN" { anchors.when_width = .Some(line.width) }
+        else if boundary && line.first != "THEN" && line.first != "ELSE" { anchors.when_width = .None }
+
+        match line.first {
+            "WHERE" | "ON" | "HAVING" | "WHEN" => {
+                anchors.predicate = .Some(index)
+                anchors.depth = 0
+            },
+            _ => if boundary { anchors.predicate = .None },
+        }
+    }
+    anchors.depth += line.parens
+}
+
+priv fn indent_pg_case_target(lines: Vec<IndentLine>, line: IndentLine, anchors: IndentPgAnchors, unit: u64) -> Option<u64> {
+    if line.first == "THEN" {
+        let .Some(p) = line.prev else { return .None }
+        if indent_and_or(lines[p]) { return .Some(lines[p].width + unit) }
+        if lines[p].text.starts_with("=>") { return .Some(lines[p].width) }
+        let width = anchors.case_width ?? anchors.when_width ?? return .None
+        return .Some(width + 2 * unit)
+    }
+    let .Some(base) = anchors.case_width else { return .None }
+    if line.first == "END" { .Some(base) } else { .Some(base + unit) }
+}
+
+priv fn indent_pg_case(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, anchors: IndentPgAnchors, options: IndentOptions) {
+    let target = line.width + options.unit
+    if line.first == "CASE" {
+        let space = line.text.find(" WHEN ") ?? return
+        let when = space + 1
+        plan.extra.push(line.content + when)
+        if line.next is .Some(n) && !indent_boundary(lines[n]) &&
+            indent_pg_content(line.text[when..], "WHEN") is .Some(offset) {
+            let first = indent_text(options, target)
+            let second = indent_text(options, target + options.unit)
+            plan.edits.push(IssuePatchEdit {
+                span: Span { start: line.content + 4, end: line.content + when + offset },
+                replacement: "\n${first}WHEN\n$second",
+            })
+        } else if when > 4 {
+            indent_pg_break(mut plan, line.content + 4, line.content + when, target, options)
+        }
+        return
+    }
+    if line.next is .Some(n) && indent_pg_case_part(lines[n].first) {
+        if (try line.text.find(" CASE")).ok() is .Some(space) {
+            let start = line.content + space
+            plan.extra.push(start + 1)
+            indent_pg_break(mut plan, start, start + 1, target, options)
+        }
+    }
+    if !indent_pg_case_part(line.first) { return }
+    if indent_pg_case_target(lines, line, anchors, options.unit) is .Some(expected) && expected != line.width {
+        plan.extra.push(line.start)
+        indent_pg_prefix(mut plan, line, expected, options)
+    }
+    if (line.first == "WHEN" || line.first == "THEN") && line.words > 1 &&
+        line.next is .Some(n) && !indent_boundary(lines[n]) {
+        let tail = line.text.trim_end_view()
+        if tail.ends_with("/") || tail.ends_with(",") {
+            indent_pg_keyword(mut plan, line, target, options, true)
+        }
+    }
+}
+
+priv fn indent_pg_simple_close(text: str) -> bool {
+    if !text.starts_with(")") { return false }
+    let tail = text[1..].trim_start_view()
+    if tail.is_empty() || tail.starts_with(";") || tail.starts_with("--") { return true }
+    if !tail.starts_with(",") { return false }
+    let rest = tail[1..].trim_start_view()
+    rest.is_empty() || rest.starts_with("--")
+}
+
+priv fn indent_pg_predicate_spans(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, anchors: IndentPgAnchors, unit: u64) {
+    let .Some(anchor) = anchors.predicate else { return }
+    let base = indent_round(lines[anchor].width, unit)
+    let opens = lines[anchor].text.trim_end_view().ends_with("(")
+    let depth = std.num.max(0, anchors.depth).to_u64()
+    let level = if opens && depth > 0 { depth - 1 } else { depth }
+    if indent_and_or(line) && (depth > 0 || lines[anchor].first == "WHEN") &&
+        line.width != base + (level + 1) * unit { plan.extra.push(line.start) }
+    if depth > 0 && indent_pg_simple_close(line.text) && line.prev is .Some(p) &&
+        indent_and_or(lines[p]) && line.width != base + level * unit { plan.extra.push(line.start) }
+}
+
+priv fn indent_pg_select(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, options: IndentOptions) {
+    let continuation = if line.next is .Some(n) { !indent_boundary(lines[n]) } else { false }
+    let star = line.text.starts_with("SELECT *") && !line.text.contains(" FROM ") && continuation
+    let comma = line.text.contains(",")
+    let after_set_op = false
+    if comma && line.prev is .Some(p) {
+        after_set_op = match lines[p].first {
+            "UNION" | "INTERSECT" | "EXCEPT" => true,
+            _ => false,
+        }
+    }
+    if star || (after_set_op && line.words > 1) {
+        indent_pg_keyword(mut plan, line, line.width + options.unit, options, true)
+    } else if after_set_op || (comma && continuation && !line.text.starts_with("SELECT DISTINCT ON")) {
+        if indent_pg_content(line.text, "SELECT") is .Some(offset) { plan.extra.push(line.content + offset) }
+    }
+}
+
+priv fn indent_pg_interval(mut plan: IndentPgPlan, line: IndentLine, next: IndentLine, options: IndentOptions) {
+    if !next.text.starts_with("=>") { return }
+    let open = line.text.find("MAKE_INTERVAL(") ?? return
+    let begin = open + "MAKE_INTERVAL(".len()
+    let arg = indent_skip_space(line.text, begin)
+    if arg == line.text.len() { return }
+    let target = line.width + options.unit
+    plan.extra.push(line.content + arg)
+    indent_pg_break(mut plan, line.content + begin, line.content + arg, target, options)
+    if next.width != target + options.unit { plan.extra.push(next.start) }
+    indent_pg_prefix(mut plan, next, target + options.unit, options)
+    if (try next.text.rfind(")")).ok() is .Some(close) {
+        let offset = next.content + close
+        plan.extra.push(offset)
+        indent_pg_break(mut plan, offset, offset, target, options)
+    }
+}
+
+priv fn indent_pg_expression(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, options: IndentOptions) {
+    let .Some(n) = line.next else { return }
+    let .Some(next) = lines.get_view(n) else { return }
+    let target = line.width + options.unit
+    if line.text.contains(",") && !indent_boundary(next) &&
+        (try line.text.find("PARTITION BY")).ok() is .Some(partition) && !line.text[partition..].contains(")") {
+        let begin = partition + "PARTITION BY".len()
+        let content = indent_skip_space(line.text, begin)
+        if content < line.text.len() {
+            plan.extra.push(line.content + content)
+            if content > begin {
+                indent_pg_break(mut plan, line.content + begin, line.content + content, target, options)
+            }
+        }
+    }
+    if (next.first == "WHERE" || next.first == "LIMIT") && (try line.text.find("(SELECT ")).ok() is .Some(pos) {
+        plan.extra.push(line.content + pos + 1)
+    }
+    if line.text.len() > 3 && line.text.ends_with(" AS") && indent_pg_identifier_end(next.text) == next.text.len() &&
+        next.next is .Some(after) && lines[after].first == "FROM" {
+        let pad = indent_text(options, target)
+        plan.edits.push(IssuePatchEdit {
+            span: Span { start: line.content + line.text.len() - 3, end: next.content },
+            replacement: "\n${pad}AS\n$pad",
+        })
+    }
+    indent_pg_interval(mut plan, line, next, options)
+}
+
+priv fn indent_postgres(lines: Vec<IndentLine>, options: IndentOptions) -> IndentPgPlan {
+    let plan = IndentPgPlan {}
+    let anchors = IndentPgAnchors {}
+    let set_width: Option<u64> = .None
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if indent_significant(line) && !line.marker {
+            if set_width is .Some(width) {
+                if indent_pg_assignment(line.text) {
+                    if line.width != width { plan.extra.push(line.start) }
+                } else if line.first != "SET" && (indent_boundary(line) || line.text.starts_with(";")) {
+                    set_width = .None
+                }
+            }
+            match line.first {
+                "WHERE" | "HAVING" | "WHEN" | "ON" => indent_pg_predicate(mut plan, lines, line, options),
+                "SET" => {
+                    let expected = indent_pg_set(mut plan, lines, line, options)
+                    if line.words > 1 { set_width = .Some(expected) }
+                },
+                "SELECT" => indent_pg_select(mut plan, lines, line, options),
+                _ => (),
+            }
+            if indent_join(line) { indent_pg_join(mut plan, lines, i, options) }
+            indent_pg_case(mut plan, lines, line, anchors, options)
+            indent_pg_predicate_spans(mut plan, lines, line, anchors, options.unit)
+            indent_pg_expression(mut plan, lines, line, options)
+        }
+        indent_pg_advance(mut anchors, line, i, options.unit)
+    }
+    move plan
+}

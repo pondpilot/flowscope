@@ -1,0 +1,269 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum LexMode { Significant, Document, WithComments, Primary, EscapeNames }
+
+/// Lex the SQL without changing source spelling. Keywords are words so that
+/// the consumer can interpret contextual keywords and partial SQL.
+pub fn lex(sql: str, dialect: str) -> Vec<Token> {
+    lex_tokens(sql, dialect, .Significant, { _ => () })
+}
+
+/// Keep original executable-comment boundaries alongside the expanded
+/// token stream. The parser also needs unfinished block comments to report
+/// their EOF positions, including an EOF inside an executable comment.
+/// It must try the original quote boundaries before any dialect recovery.
+pub fn lex_document(sql: str, dialect: str, mut executable: Vec<Span>) -> Vec<Token> {
+    lex_tokens(sql, dialect, .Document) { span => executable.push(span) }
+}
+
+/// Re-scan only the quoted identifiers for the BigQuery and ClickHouse
+/// retry. A statement slice can start anywhere in the original document.
+priv fn lex_escaped_document(sql: str, dialect: str, base: u64) -> Vec<Token> {
+    let tokens = lex_tokens(sql, dialect, .EscapeNames, { _ => () })
+    if base > 0 {
+        for token in mut tokens {
+            token.start += base
+            token.end += base
+        }
+    }
+    move tokens
+}
+
+pub fn lex_with_comments(sql: str, dialect: str) -> Vec<Token> {
+    lex_tokens(sql, dialect, .WithComments, { _ => () })
+}
+
+/// Completion sees the original tokenizer, including comment-relative spans
+/// for MySQL executable comments, before any parser recovery.
+pub fn lex_primary(sql: str, dialect: str) -> Vec<Token> {
+    lex_tokens(sql, dialect, .Primary, { _ => () })
+}
+
+priv fn lex_tokens(sql: str, dialect: str, mode: LexMode, record: Span -> ()) -> Vec<Token> {
+    let primary = mode == .Primary
+    let document = mode == .Document || mode == .EscapeNames
+    let comments = primary || mode == .WithComments
+    let redshift = dialect == "redshift"
+    let after_literal = false
+    let after_line_comment = false
+    let newline = false
+    let tokens: Vec<Token> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    let prev: u8 = 0
+    let limit = sql.len()
+    let resume: u64 = 0
+    let mapped: u64 = 0
+    while i < sql.len() {
+        if i == limit {
+            i = resume
+            mapped = i
+            limit = sql.len()
+            resume = 0
+            continue
+        }
+        let start = i
+        let b = sql.byte(i)
+        let original = primary || mode == .Document || (mode == .EscapeNames && b != '`' && b != '"')
+        let (end, kind) = if redshift && after_literal && lex_ascii_space(b) {
+            // sqlparser consumes a line comment's terminating LF or CRLF.
+            // Our editor spans exclude it. Skip it for concatenation too.
+            let gap = if after_line_comment { i + if b == '\r' { 2 } else { 1 } } else { i }
+            let (end, line) = lex_whitespace(sql, gap)
+            newline = newline || line
+            after_line_comment = false
+            (end, "space")
+        } else {
+            lex_read(sql[..limit], i, dialect, prev, original)
+        }
+        // /*!50110 ... */ is SQL, with the version digits stripped. Limit
+        // the inner scanner to the body. sqlparser expands only one layer.
+        if kind == "comment" && resume == 0 && (dialect == "mysql" || dialect == "generic") &&
+            end >= i + 5 && sql[i..end].starts_with("/*!") && sql[i..end].ends_with("*/") &&
+            lex_block(sql, i, lex_nested_comments(dialect)).closed {
+            record(Span { start, end })
+            resume = end
+            limit = end - 2
+            i += 3
+            while i < limit && std.text.is_ascii_digit(sql.byte(i)) { i += 1 }
+            if !primary { mapped = i }
+            continue
+        }
+        let first = mapped
+        mapped = if mapped == i { end } else { lex_hint_offset(sql, i, end, mapped) }
+        i = end
+        prev = lex_previous(b, kind)
+        // The body of a hint has its own EOF. Preserve a malformed final
+        // token there, including an unfinished nested block comment, so
+        // later outer tokens cannot hide a tokenizer error.
+        let unclosed = end == limit && (resume != 0 || (document && kind == "comment")) &&
+            lex_unterminated(sql[start..end], kind, dialect)
+        let newline_before = newline && b == '\''
+        if redshift && kind != "space" {
+            after_line_comment = kind == "comment" && b == '-'
+            if kind != "comment" {
+                after_literal = b == '\''
+                newline = false
+            }
+        }
+        if kind == "space" || (kind == "comment" && !comments && !(document && unclosed)) { continue }
+        if b == ')' && depth > 0 { depth -= 1 }
+        let text = sql[start..end].clone()
+        let normalized = if kind == "operator" { lex_operator_key(text, dialect) } else { upper(text) }
+        tokens.push(Token { text, upper: normalized, kind, start: first, end: mapped, depth, newline_before })
+        if unclosed { break }
+        if b == '(' { depth += 1 }
+    }
+    move tokens
+}
+
+/// The inner tokenizer starts at the comment's original line and column.
+/// Its columns count Unicode scalars. Offsets realign on the next line.
+priv fn lex_hint_offset(sql: str, start: u64, end: u64, from: u64) -> u64 {
+    let pos = from
+    let i = start
+    while i < end {
+        if sql.byte(i) == '\n' { return end }
+        i += std.text.decode_char(sql, i).len
+        pos += std.text.decode_char(sql, pos).len
+    }
+    pos
+}
+
+/// MySQL and Hive treat digits after a qualified name differently from
+/// decimal fractions. Whitespace resets this context.
+priv fn lex_previous(b: u8, kind: str) -> u8 {
+    if kind == "word" || kind == "quoted" { return 'w' }
+    if kind == "symbol" && b == '.' { return '.' }
+    0
+}
+
+priv fn lex_ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn lex_whitespace(sql: str, start: u64) -> (u64, bool) {
+    let end = start
+    let newline = false
+    while end < sql.len() {
+        let b = sql.byte(end)
+        if !lex_ascii_space(b) { break }
+        if b == '\r' || b == '\n' { newline = true }
+        end += 1
+    }
+    (end, newline)
+}
+
+/// Scan a token without allocating source or normalized text. The batch
+/// splitter and linter reuse this scanner when they only need boundaries.
+priv fn lex_read(sql: str, start: u64, dialect: str, prev: u8, primary: bool) -> (u64, str) {
+    let b = sql.byte(start)
+    let n = sql.len()
+    if lex_ascii_space(b) {
+        let (end, _) = lex_whitespace(sql, start)
+        return (end, "space")
+    }
+    let next: u8 = if start + 1 < n { sql.byte(start + 1) } else { 0 }
+    if (b == '-' && next == '-' && (dialect != "mysql" ||
+        (start + 2 < n && std.text.is_whitespace(std.text.decode_char(sql, start + 2).c)))) ||
+        (b == '#' && (dialect == "mysql" || dialect == "bigquery" || dialect == "snowflake" || dialect == "hive")) ||
+        (b == '/' && next == '/' && dialect == "snowflake") {
+        return (lex_comment_end(sql, start + 1, dialect), "comment")
+    }
+    if b == '/' && next == '*' {
+        return (lex_block(sql, start, lex_nested_comments(dialect)).end, "comment")
+    }
+    if b == '\'' || (b == '"' && (dialect == "mysql" || dialect == "bigquery" || dialect == "databricks")) {
+        return (lex_string(sql, start, dialect).end, "string")
+    }
+    if b == '"' || (b == '`' && dialect != "mssql" && dialect != "oracle" && dialect != "postgres") ||
+        (b == '[' && lex_bracket_name(sql, start, dialect)) {
+        if primary && dialect != "redshift" { return (lex_quoted(sql, start, false).end, "quoted") }
+        return (lex_delimited_name(sql, start, dialect).end, "quoted")
+    }
+    if b == '$' && dialect != "mysql" && dialect != "hive" {
+        if dialect != "sqlite" {
+            let dollar = lex_dollar(sql, start, true)
+            if dollar.end != start { return (dollar.end, "string") }
+        }
+        return (lex_parameter_end(sql, start, dialect == "sqlite"), "string")
+    }
+    // A qualified ._name must immediately follow a word token. Record a
+    // malformed prefix here while the scanner still knows about whitespace
+    // and executable comments, which can leave gaps in the reported spans.
+    if b == '.' && next == '_' && prev != 'w' { return (start + 2, "symbol") }
+    if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(next)) {
+        return lex_numeric(sql, start, dialect, prev)
+    }
+    if lex_word_start(sql, start, dialect) {
+        if next == '\'' || next == '"' || next == '&' || next == 'q' || next == 'Q' {
+            let literal = lex_string(sql, start, dialect)
+            if !primary && dialect == "bigquery" && std.text.ascii_upper(b) == 'R' &&
+                next == '"' && literal.end > start + 3 && sql.byte(literal.end - 2) == '\\' {
+                // The BigQuery parser retries a raw double-quoted literal
+                // containing an escaped quote before giving up.
+                let recovered = lex_quoted(sql, start + 1, true)
+                if recovered.closed { return (recovered.end, "string") }
+            }
+            if literal.end != start { return (literal.end, "string") }
+        }
+        return (lex_word_end(sql, start, dialect), "word")
+    }
+    if b >= 128 {
+        let ch = std.text.decode_char(sql, start)
+        if std.text.is_whitespace(ch.c) { return (start + ch.len, "space") }
+        return (start + ch.len, "symbol")
+    }
+    match b {
+        '(' | ')' | ';' | ',' | '[' | ']' | '{' | '}' | '.' | '`' => (start + 1, "symbol"),
+        _ => (lex_operator_end(sql, start, dialect), "operator"),
+    }
+}
+
+/// Decode a single identifier. Read doubled delimiters and backslash escapes
+/// in one pass so a literal backslash before a doubled quote is preserved.
+pub fn unquote(name: str) -> str {
+    if name.len() < 2 { return name.clone() }
+    let last = name.len() - 1
+    let first = name.byte(0)
+    let close = if first == '[' { ']' } else { first }
+    if name.byte(last) != close || (first != '[' && first != '"' && first != '`' && first != '\'') {
+        return name.clone()
+    }
+    let backslash = first == '"' || first == '`'
+    let out = ""
+    let start: u64 = 1
+    let i: u64 = 1
+    while i + 1 < last {
+        if name.byte(i + 1) == close {
+            if name.byte(i) == close {
+                out.push(name[start..i + 1])
+                i += 2
+                start = i
+                continue
+            }
+            if backslash && name.byte(i) == '\\' && (i + 2 == last || name.byte(i + 2) != close) {
+                out.push(name[start..i])
+                i += 1
+                start = i
+            }
+        }
+        i += 1
+    }
+    out.push(name[start..last])
+    move out
+}
+
+pub fn matching_paren(tokens: Vec<Token>, open: u64) -> u64 {
+    if open >= tokens.len() || tokens[open].text != "(" { return tokens.len() }
+    for i in open + 1..tokens.len() {
+        if tokens[i].text == ")" && tokens[i].depth == tokens[open].depth { return i }
+    }
+    tokens.len()
+}
+
+pub fn qualified_end(tokens: Vec<Token>, start: u64) -> u64 {
+    if start >= tokens.len() || !tokens[start].ident() { return start }
+    let i = start + 1
+    while i + 1 < tokens.len() && tokens[i].text == "." && tokens[i + 1].ident() { i += 2 }
+    i
+}

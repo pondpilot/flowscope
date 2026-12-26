@@ -1,0 +1,85 @@
+namespace flowscope
+
+// EXTERNAL selects the shared Hive storage grammar, including in dialects
+// such as Snowflake that otherwise have their own CREATE TABLE parser.
+priv fn val_external_table(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    if val_key(p) == "(" { val_columns(mut p)? }
+    val_partition_columns(mut p)?
+    val_hive_formats(mut p)?
+    if val_take(mut p, "TBLPROPERTIES") { val_sql_options(mut p)? }
+}
+
+priv fn val_partition_columns(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "PARTITIONED", "BY") {
+        val_need(mut p, "(")?
+        val_column(mut p)?
+        while val_take(mut p, ",") {
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+            val_column(mut p)?
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_hive_distribution(mut p: ValParser) fails { ValError } {
+    val_partition_columns(mut p)?
+    if (p.dialect == "hive" || p.dialect == "generic") && val_pair(mut p, "CLUSTERED", "BY") {
+        if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
+        val_names(mut p)?
+        if val_pair(mut p, "SORTED", "BY") {
+            val_need(mut p, "(")?
+            val_order_list(mut p)?
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "INTO")?
+        val_ddl_number(mut p, false)?
+        val_need(mut p, "BUCKETS")?
+    }
+}
+
+priv fn val_hive_formats(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "STORED") {
+            val_need(mut p, "AS")?
+            if val_take(mut p, "INPUTFORMAT") {
+                val_expr(mut p)?
+                val_need(mut p, "OUTPUTFORMAT")?
+                val_expr(mut p)?
+            } else { val_file_format(mut p)? }
+        } else if val_take(mut p, "ROW") {
+            val_need(mut p, "FORMAT")?
+            if val_take(mut p, "SERDE") { val_literal_string(mut p)? }
+            else { val_delimited_row(mut p)? }
+        } else if val_take(mut p, "LOCATION") {
+            val_literal_string(mut p)?
+        } else if val_pair(mut p, "WITH", "SERDEPROPERTIES") {
+            val_sql_options(mut p)?
+        } else { break }
+    }
+}
+
+priv fn val_file_format(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "AVRO" | "JSONFILE" | "ORC" | "PARQUET" | "RCFILE" | "SEQUENCEFILE" | "TEXTFILE" => p.i += 1,
+        _ => fail val_expected(p, "fileformat"),
+    }
+}
+
+priv fn val_delimited_row(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "DELIMITED")
+    loop {
+        if val_take(mut p, "NULL") {
+            if !val_pair(mut p, "DEFINED", "AS") { break }
+            val_ident(mut p)?
+            continue
+        }
+        let fields = val_take(mut p, "FIELDS")
+        if !fields && !val_take(mut p, "LINES") && !val_pair(mut p, "COLLECTION", "ITEMS") &&
+            !val_pair(mut p, "MAP", "KEYS") { break }
+        if !val_pair(mut p, "TERMINATED", "BY") { break }
+        val_ident(mut p)?
+        if fields && val_pair(mut p, "ESCAPED", "BY") { val_ident(mut p)? }
+    }
+}

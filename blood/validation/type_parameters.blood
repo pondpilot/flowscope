@@ -1,0 +1,103 @@
+namespace flowscope
+
+// Required type arguments consume one token even when the literal is
+// invalid. A surrounding STRUCT still inspects the following delimiter.
+priv fn val_type_parameter(mut p: ValParser, string: bool = false) fails { ValError } {
+    let result = if string { try val_literal_string(mut p) } else { try val_uint(mut p) }
+    if result is .Err(e) {
+        if p.i < p.t.len() { p.i += 1 }
+        fail e
+    }
+}
+
+priv fn val_type_parameters(mut p: ValParser, start: u64) fails { ValError } {
+    match p.t[start].upper {
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" => {
+            val_precision(mut p)?
+            if !val_take(mut p, "UNSIGNED") && (p.dialect == "mysql" || p.dialect == "generic") {
+                let _ = val_take(mut p, "SIGNED")
+            }
+        },
+        "INT2" | "INT4" | "INT8" => {
+            val_precision(mut p)?
+            let _ = val_take(mut p, "UNSIGNED")
+        },
+        "DEC" | "DECIMAL" | "FLOAT" | "DOUBLE" | "REAL" => {
+            if !p.t[start].word("REAL") && !(p.t[start].word("DOUBLE") && val_take(mut p, "PRECISION")) {
+                val_numeric_precision(mut p)?
+            }
+            let _ = val_take(mut p, "UNSIGNED")
+        },
+        "NUMERIC" | "BIGNUMERIC" | "BIGDECIMAL" => val_numeric_precision(mut p)?,
+        "CHAR" | "CHARACTER" => {
+            if val_pair(mut p, "LARGE", "OBJECT") { val_precision(mut p)? }
+            else {
+                let _ = val_take(mut p, "VARYING")
+                val_type_length(mut p, false)?
+            }
+        },
+        "VARCHAR" | "NVARCHAR" => val_type_length(mut p, false)?,
+        "VARBINARY" => val_type_length(mut p, true)?,
+        "BIT" => {
+            let _ = val_take(mut p, "VARYING")
+            val_precision(mut p)?
+        },
+        "CLOB" | "BINARY" | "BLOB" | "BYTES" | "VARBIT" | "DATETIME" | "TIMESTAMPTZ" |
+        "TIMESTAMP_NTZ" | "TIMETZ" | "STRING" => val_precision(mut p)?,
+        "TIMESTAMP" | "TIME" => {
+            val_precision(mut p)?
+            if val_take(mut p, "WITH") || val_take(mut p, "WITHOUT") {
+                val_need(mut p, "TIME")?
+                val_need(mut p, "ZONE")?
+            }
+        },
+        "DATETIME64" | "FIXEDSTRING" => {
+            val_need(mut p, "(")?
+            val_type_parameter(mut p)?
+            if p.t[start].word("DATETIME64") && val_take(mut p, ",") { val_type_parameter(mut p, true)? }
+            val_need(mut p, ")")?
+        },
+        _ => (),
+    }
+}
+
+priv fn val_type_length(mut p: ValParser, binary: bool) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    if !val_take(mut p, "MAX") {
+        val_type_parameter(mut p)?
+        if !binary && !val_take(mut p, "CHARACTERS") { let _ = val_take(mut p, "OCTETS") }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_numeric_precision(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    val_type_parameter(mut p)?
+    if val_take(mut p, ",") {
+        if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+        let n = val_number_digits(p, "number")?
+        let value: Option<i64> = try std.num.parse_i64(n)
+        if value.is_none() {
+            for i in 0..n.len() {
+                if !std.text.is_ascii_digit(n.byte(i)) {
+                    fail val_error(p, "Could not parse '$n' as i64: invalid digit found in string")
+                }
+            }
+            fail val_error(p, "Could not parse '$n' as i64: number too large to fit in target type")
+        }
+        p.i += 1
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_type_modifiers(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    while !val_take(mut p, ")") {
+        if val_take(mut p, ",") { continue }
+        if !val_kind(p, "word") && !val_kind(p, "quoted") && !val_kind(p, "number") &&
+            !(val_plain_literal(p) && p.t[p.i].text.starts_with("'")) {
+            fail val_read_expected(mut p, "type modifiers")
+        }
+        p.i += 1
+    }
+}

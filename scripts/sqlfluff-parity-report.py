@@ -9,7 +9,7 @@ Usage:
                   variable or ../tries/2026-01-20-sqlfluff relative to this repo.
 
 The script:
-  1. Builds FlowScope CLI in release mode (cargo build -p flowscope-cli --release)
+  1. Builds FlowScope CLI in release mode (just build-cli)
   2. Iterates through every SQLFluff YAML fixture in
      SQLFLUFF_DIR/test/fixtures/rules/std_rule_cases/*.yml
   3. For each test case:
@@ -21,7 +21,7 @@ The script:
 Requirements:
   - Python 3.10+
   - PyYAML (pip install pyyaml) — or use the SQLFluff venv which includes it
-  - Rust toolchain (for cargo build)
+  - Blood, Node, Yarn and just
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FLOWSCOPE_BIN = REPO_ROOT / "target" / "release" / "flowscope"
+FLOWSCOPE_BIN = REPO_ROOT / "cli" / "flowscope"
 
 # Map SQLFluff dialect names → FlowScope dialect names.
 # None means "not supported by FlowScope — skip".
@@ -125,7 +125,7 @@ def build_flowscope() -> None:
     """Build FlowScope CLI in release mode."""
     print("Building FlowScope CLI (release)…", flush=True)
     result = subprocess.run(
-        ["cargo", "build", "-p", "flowscope-cli", "--release"],
+        ["just", "build-cli"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,

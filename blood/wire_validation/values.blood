@@ -1,0 +1,121 @@
+namespace flowscope
+
+priv struct WireProblem {
+    priv at: u64
+    priv message: str
+}
+
+priv fn wire_problem(at: u64, move message: str) -> WireProblem {
+    WireProblem { at, message }
+}
+
+// serde_json's column is the number of UTF-8 bytes consumed on this line.
+priv fn wire_message(src: [u8], at: u64, message: str) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    let end = std.num.min(at, src.len())
+    for i in 0..end {
+        if src[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    "Invalid request format: $message at line $line column ${end - start}"
+}
+
+priv fn wire_unexpected(mut p: WireReader, expected: str) fails { WireProblem } {
+    let start = p.at
+    let found = match wire_peek(p)? {
+        '[' => "sequence"
+        '{' => "map"
+        '"' => {
+            wire_string(mut p, false)?
+            let value = std.json.key_str(p.src[start + 1..p.at - 1]) catch {
+                std.json.Bad { .. } => fail wire_string_syntax(p.src, start, false)
+            }
+            wire_debug_string(value)
+        }
+        'n' => {
+            wire_scalar(mut p, false)?
+            "null"
+        }
+        't' | 'f' => {
+            wire_scalar(mut p, false)?
+            if p.src[start] == 't' { "boolean `true`" } else { "boolean `false`" }
+        }
+        _ => wire_number_label(wire_number(mut p)?)
+    }
+    fail wire_problem(p.at, "invalid type: $found, expected $expected")
+}
+
+// Unexpected::Str uses Rust's quoted Debug representation. Serde inserts
+// variant names literally in unknown_variant messages.
+priv fn wire_debug_string(value: str) -> str {
+    let out = "string "
+    let debug = RustDebug {}
+    let _ = rust_debug_push_quoted(mut debug, mut out, value, std.u64.MAX)
+    out
+}
+
+priv fn wire_variant(key: [u8], choices: [str], at: u64) fails { WireProblem } {
+    for name in choices {
+        if std.json.key_eq(key, name) { return }
+    }
+    let value = std.json.key_str(key) catch {
+        std.json.Bad { .. } => fail wire_problem(at, "invalid escape")
+    }
+    let wanted = if choices.len() == 2 { "" } else { "one of " }
+    for i in 0..choices.len() {
+        if i > 0 { wanted.push(if choices.len() == 2 { " or " } else { ", " }) }
+        wanted.push("`${choices[i]}`")
+    }
+    fail wire_problem(at, "unknown variant `$value`, expected $wanted")
+}
+
+priv fn wire_enum(mut p: WireReader, mode: WireMode, choices: [str]) fails { WireProblem } {
+    let c = wire_peek(p)?
+    if c == '"' {
+        let start = p.at + 1
+        wire_string(mut p, false)?
+        wire_variant(p.src[start..p.at - 1], choices, p.at)?
+        return
+    }
+    if c != '{' {
+        if mode is .Buffered { wire_unexpected(mut p, "string or map")? }
+        fail wire_problem(p.at + 1, "expected value")
+    }
+
+    // Serde also accepts externally tagged unit variants, e.g. {"utf8":null}.
+    let object = p.at
+    p.at = std.json.skip_ws(p.src, p.at + 1)
+    if mode is .Buffered && wire_peek(p)? == '}' {
+        fail wire_problem(p.at, "invalid value: map, expected map with a single key")
+    }
+    if wire_peek(p)? != '"' { wire_unexpected(mut p, "variant identifier")? }
+    let start = p.at + 1
+    wire_string(mut p, false)?
+    let end = p.at
+    if mode is .Direct { wire_variant(p.src[start..end - 1], choices, end)? }
+    wire_colon(mut p)?
+    let value = p.at
+    if mode is .Direct && wire_peek(p)? != 'n' { wire_unexpected(mut p, "unit")? }
+    let _ = wire_dynamic(mut p, false)?
+    p.at = std.json.skip_ws(p.src, p.at)
+    if p.at == p.src.len() { fail wire_problem(p.at, "EOF while parsing an object") }
+    if p.src[p.at] != '}' {
+        if mode is .Direct { fail wire_problem(p.at, "expected value") }
+        fail wire_problem(p.at, "invalid value: map, expected map with a single key")
+    }
+    if mode is .Buffered {
+        wire_variant(p.src[start..end - 1], choices, end)?
+        let empty = p.src[value] == '{' && p.src[std.json.skip_ws(p.src, value + 1)] == '}'
+        if p.src[value] != 'n' && !empty {
+            p.at = value
+            wire_unexpected(mut p, "unit")?
+        }
+    }
+    p.at += 1
+    // Keep the quoted key verbatim, including its JSON escape spelling.
+    wire_replace(mut p, object, start - 1, "")
+    wire_replace(mut p, end, p.at, "")
+}

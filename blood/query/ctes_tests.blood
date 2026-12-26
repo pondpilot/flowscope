@@ -1,0 +1,172 @@
+namespace flowscope
+
+test "query capped CTE alias reuse keeps the first owner and the latest materialized column" {
+    let sql = "WITH c AS (SELECT id FROM t) SELECT a.id FROM "
+    for i in 0..499 { sql.push("src$i, ") }
+    sql.push("c a, c a")
+    let ctx = query_test_context("postgres")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.len() == 1 && columns[0].name == "id"
+    finish_relation_warnings(mut ctx)
+    assert ctx.issues.len() == 1 && ctx.issues[0].code == "MEMORY_LIMIT_EXCEEDED"
+    let first = scoped_id("cte", 3, "c")
+    let second = node_id("cte", "statement_3::scope_1::c::a")
+    let source = column_id(.Some(second.clone()), "id")
+    assert ctx.edges.any { e => e.source == second && e.target == source && e.edge_type == "ownership" }
+    assert ctx.edges.any { e => e.source == first && e.target == source && e.edge_type == "ownership" }
+    assert ctx.edges.any { e => e.source == source && e.target == columns[0].node_id && e.edge_type == "data_flow" }
+}
+
+test "query unbound CTE still contributes its type and filters before the statement limit warning" {
+    let sql = "WITH extra AS (SELECT 1 AS id) SELECT id FROM "
+    for i in 0..500 { sql.push("src$i, ") }
+    sql.push("extra WHERE id > 0")
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "postgres" }, 0)
+    assert result.issues.len() == 2
+    assert result.issues[0].code == "UNRESOLVED_REFERENCE"
+    assert result.issues[0].message.starts_with("Column 'id' exists in multiple tables in scope: src0, ")
+    assert result.issues[1] == Issue {
+        code: "MEMORY_LIMIT_EXCEEDED", severity: "warning", statement_index: .Some(0)
+        message: "Alias instance limit reached; lineage for some self-join aliases may be incomplete"
+    }
+    let cte = scoped_id("cte", 0, "extra")
+    let output = column_id(.Some(output_id(0)), "id")
+    let data_type = std.json.Value.parse(r#"{"data_type":"FLOAT"}"#)?
+    assert result.nodes.any { node => node.id == output && node.metadata == .Some(data_type.clone()) }
+    assert result.nodes.any { node => node.id == cte &&
+        node.filters == [FilterPredicate { expression: "id > 0", clause_type: "WHERE" }] }
+    assert !(result.edges.any { edge => edge.target == output && edge.edge_type == "data_flow" })
+}
+
+// Exercise the same retained statement slice as the analysis pipeline.
+priv fn query_test_source(mut ctx: Context, sql: str) -> Vec<OutputColumn> {
+    let tokens = lex(sql, ctx.reg.dialect)
+    ctx.diagnostic_offset = tokens[0].start
+    ctx.diagnostic_sql = sql[tokens[0].start..tokens[tokens.len() - 1].end].clone()
+    analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+}
+
+test "query nested WITH searches after the containing derived alias" {
+    let sql = "SELECT s.n FROM (WITH c AS (SELECT n FROM t) SELECT n FROM c) s"
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, sql)
+    let c = ctx.node_index.get(scoped_id("cte", 3, "c"))?
+    assert ctx.nodes[c].span.is_none() && ctx.nodes[c].body_span.is_none()
+    let first = sql.find("c AS")?
+    assert ctx.nodes[c].name_spans == [Span { start: first, end: first + 1 }]
+    assert ctx.ctes.get_view("c") is .Some(cte) && cte.columns.len() == 1
+}
+
+test "query repeated definitions advance the shared cursor even when a node is reused" {
+    for sql in [
+        "WITH a AS (SELECT max(id) AS z FROM t), a AS (SELECT 2) SELECT 1 FROM (SELECT 1) z",
+        "SELECT 1 FROM (SELECT 1) a, (SELECT max(id) AS z FROM t) a, (SELECT 2) z",
+        "  SELECT 1 FROM (SELECT 1 AS x) a,(SELECT 'before ) AS z' AS n) a,(SELECT 2 AS x) z",
+    ] {
+        let ctx = query_test_context("generic")
+        if sql.contains("'") { let _ = query_test_source(mut ctx, sql) }
+        else { let _ = query_test_sql(mut ctx, sql) }
+        let z = ctx.node_index.get(scoped_id("derived", 3, "z"))?
+        let span = Span { start: sql.len() - 1, end: sql.len() }
+        assert ctx.nodes[z].span == .Some(span) && ctx.nodes[z].name_spans == [span]
+        assert ctx.span_search_cursor == sql.len()
+    }
+}
+
+test "query span cursor follows WITH anchors before comma-separated names" {
+    let sql = "WITH a AS (SELECT x FROM t), b AS (WITH c AS (SELECT z FROM v) SELECT z FROM c) SELECT * FROM b"
+    let ctx = query_test_context("postgres")
+    let cols = query_test_sql(mut ctx, sql)
+    let b = ctx.node_index.get(scoped_id("cte", 3, "b"))?
+    let c = ctx.node_index.get(scoped_id("cte", 3, "c"))?
+    assert ctx.nodes[b].span.is_none() && ctx.nodes[b].name_spans.len() == 1
+    assert ctx.nodes[c].span.is_some() && ctx.nodes[c].name_spans.len() == 2
+    assert cols.len() == 1 && cols[0].name == "z"
+}
+
+test "query CTE relation search accounts for a nonzero statement offset" {
+    let sql = "-- Leading comment longer than the entire CTE body and its reference\nWITH c AS (SELECT 1 AS x) SELECT c.x FROM c"
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, sql)
+    let c = ctx.node_index.get(scoped_id("cte", 3, "c"))?
+    assert ctx.nodes[c].name_spans.len() == 1
+    assert ctx.nodes[c].span == .Some(ctx.nodes[c].name_spans[0])
+    assert ctx.nodes[c].body_span is .Some(body) && sql[body.start..body.end] == "(SELECT 1 AS x)"
+}
+
+test "query CTE relation searches require a UTF-8 byte boundary" {
+    // The statement starts 14 bytes in. Adding that offset to the absolute
+    // definition end puts the relation cursor on the second byte of é.
+    let sql = "              WITH a AS (SELECT 'é' AS v) SELECT v FROM a"
+    let ctx = query_test_context("postgres")
+    let _ = query_test_source(mut ctx, sql)
+    let a = ctx.node_index.get(scoped_id("cte", 3, "a"))?
+    assert ctx.nodes[a].name_spans == [Span { start: 19, end: 20 }]
+    assert ctx.nodes[a].body_span == .Some(Span { start: 24, end: 42 })
+    let plain = query_test_context("postgres")
+    let _ = query_test_sql(mut plain, "             WITH a AS (SELECT é AS n FROM source) SELECT n FROM a")
+    let name = plain.node_index.get(scoped_id("cte", 3, "a"))?
+    assert plain.nodes[name].name_spans == [Span { start: 18, end: 19 }]
+}
+
+test "query ephemeral dbt sink does not advance the CTE definition search" {
+    let ctx = query_test_context("postgres")
+    let id = add_node(mut ctx, Node {
+        id: node_id("cte", "model"), node_type: "cte", label: "model"
+        span: .Some(Span { start: 0, end: 84 })
+    })
+    ctx.sink = .Some(id.clone())
+    let tokens = lex(" WITH c AS (SELECT x FROM src) SELECT x FROM c", "postgres")
+    let _ = analyze_query(mut ctx, tokens, 0, tokens.len(), .Some(id))
+    let c = ctx.node_index.get(scoped_id("cte", 3, "c"))?
+    assert ctx.nodes[c].span == .Some(Span { start: 6, end: 7 })
+    assert ctx.nodes[c].body_span == .Some(Span { start: 11, end: 30 })
+}
+
+test "query CTE source spans are independent of the visited query bodies" {
+    let sql = "WITH t AS (SELECT 'with q as (select k from y)' AS sql), q AS (SELECT x FROM t) SELECT * FROM q"
+    let ctx = query_test_context("postgres")
+    let columns = query_test_source(mut ctx, sql)
+    let q = ctx.node_index.get(scoped_id("cte", 3, "q"))?
+    assert ctx.nodes[q].span is .Some(span) && span.start == sql.find("q as")?
+    assert ctx.nodes[q].body_span is .Some(body) && sql[body.start..body.end] == "(select k from y)"
+    assert ctx.nodes[q].name_spans.len() == 1
+    assert !ctx.node_index.contains(node_id("table", "y"))
+    assert columns.len() == 1 && columns[0].name == "x"
+}
+
+test "query definition highlights can occur in comments without introducing spurious sources" {
+    let sql = "   WITH c AS (SELECT x /* WITH d AS (SELECT y FROM ignored) */ FROM t), d AS (SELECT x FROM c) SELECT x FROM d"
+    let ctx = query_test_context("postgres")
+    let columns = query_test_source(mut ctx, sql)
+    let d = ctx.node_index.get(scoped_id("cte", 3, "d"))?
+    assert ctx.nodes[d].span is .Some(span) && span.start == sql.find("d AS")?
+    assert ctx.nodes[d].body_span is .Some(body) && sql[body.start..body.end] == "(SELECT y FROM ignored)"
+    assert columns.len() == 1 && columns[0].name == "x"
+    assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "t"
+}
+
+test "query quoted parentheses affect CTE highlighting independently of traversal" {
+    let sql = r#"WITH c AS (SELECT ")" AS n FROM src) SELECT n FROM c"#
+    let ctx = query_test_context("postgres")
+    let columns = query_test_source(mut ctx, sql)
+    let c = ctx.node_index.get(scoped_id("cte", 3, "c"))?
+    assert ctx.nodes[c].body_span == .Some(Span { start: 10, end: 20 })
+    assert columns.len() == 1 && columns[0].name == "n"
+    assert ctx.node_index.contains(node_id("table", "src"))
+}
+
+test "query bracketed CTE names use the same escaping as their references" {
+    let ctx = query_test_context("mssql")
+    let columns = query_test_source(mut ctx, "WITH [a]]b] AS (SELECT 1 AS n) SELECT n FROM [a]]b]")
+    let c = ctx.node_index.get(scoped_id("cte", 3, "[a]b]"))?
+    assert ctx.nodes[c].span.is_none() && ctx.tracker.consumed.is_empty()
+    assert columns.len() == 1 && columns[0].name == "n"
+}
+
+test "query CTE names may be quoted like string literals in MySQL" {
+    let ctx = query_test_context("mysql")
+    let columns = query_test_sql(mut ctx, r#"WITH "B" AS (SELECT n FROM nums) SELECT * FROM "B""#)
+    assert columns.len() == 1 && columns[0].name == "n"
+    assert ctx.ctes.contains("\"B\"")
+}

@@ -1,0 +1,60 @@
+namespace flowscope
+
+priv const COMPLEXITY_JOIN_WEIGHT: u64 = 10
+priv const COMPLEXITY_FILTER_WEIGHT: u64 = 2
+
+priv fn complexity_relation_weight(kind: str) -> u64 {
+    match kind {
+        "table" | "view" => 5
+        "cte" => 8
+        _ => 0
+    }
+}
+
+/// Score the original statement graph before CTEs are hidden. Each joined
+/// relation has a single entry, even if several edges carry its join metadata.
+pub fn statement_metrics(nodes: Vec<Node>, joins: Map<str, str>, mut meta: StatementMeta) {
+    let score: u64 = 0
+    for node in nodes {
+        let weight = complexity_relation_weight(node.node_type)
+        if weight == 0 { continue }
+        score += weight + node.filters.len() * COMPLEXITY_FILTER_WEIGHT
+        if joins.get_view(node.id) is .Some(kind) {
+            score += if kind == "CROSS" || kind == "FULL" { 15 } else { COMPLEXITY_JOIN_WEIGHT }
+        }
+    }
+    meta.join_count = joins.len()
+    meta.complexity_score = std.num.clamp(score, 1, 100)
+}
+
+/// Count visible relations and columns in the flattened graph. The caller
+/// sums filters across all original statement nodes before hiding or merging.
+pub fn build_summary(result: AnalyzeResult, filter_count: u64) -> Summary {
+    let summary = Summary { statement_count: result.statements.len() }
+    let score = filter_count * COMPLEXITY_FILTER_WEIGHT
+    for node in result.nodes {
+        let weight = complexity_relation_weight(node.node_type)
+        if weight > 0 {
+            summary.table_count += 1
+            score += weight
+        } else if node.node_type == "column" {
+            summary.column_count += 1
+        }
+    }
+    for statement in result.statements {
+        summary.join_count += statement.join_count
+    }
+    // All join types have the same weight at project level.
+    score += summary.join_count * COMPLEXITY_JOIN_WEIGHT
+    summary.complexity_score = std.num.clamp(score, 1, 100)
+    for issue in result.issues {
+        match issue.severity {
+            "error" => { summary.issue_count.errors += 1 }
+            "warning" => { summary.issue_count.warnings += 1 }
+            "info" => { summary.issue_count.infos += 1 }
+            _ => ()
+        }
+    }
+    summary.has_errors = summary.issue_count.errors > 0
+    summary
+}

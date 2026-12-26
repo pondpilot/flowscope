@@ -1,0 +1,153 @@
+namespace flowscope
+
+/// Return the analyzer's wire label for a parsed statement. A leading WITH
+/// owns the query, even when the body is a set operation or a modification.
+pub fn statement_type(tokens: Vec<Token>) -> str {
+    val_statement_type(tokens, "generic")
+}
+
+// The strict parser knows the effective grammar, including PostgreSQL
+// retries. Some dialects map the same SQL keywords to different AST nodes.
+priv fn val_statement_type(tokens: [Token], dialect: str) -> str {
+    let head = val_at(tokens, 0)
+    match head {
+        "WITH" | "UPDATE" | "DELETE" | "MERGE" | "GRANT" | "REVOKE" |
+        "SET" | "TRUNCATE" | "COMMENT" | "ANALYZE" | "CALL" | "USE" | "COPY" |
+        "UNLOAD" => head.to_owned(),
+        "SELECT" | "(" | "FROM" | "VALUES" => val_query_type(tokens, dialect),
+        "INSERT" | "REPLACE" => {
+            let p = ValParser { t: tokens, sql: "", dialect, i: 1 }
+            val_insert_prefix(mut p)
+            if val_key(p) == "DIRECTORY" { "UNKNOWN" } else { "INSERT" }
+        },
+        "EXPLAIN" | "DESC" | "DESCRIBE" => "EXPLAIN",
+        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" => "TRANSACTION",
+        "CREATE" => val_create_type(tokens, dialect),
+        "ALTER" => match val_at(tokens, 1) {
+            "TABLE" | "ICEBERG" | "DYNAMIC" | "EXTERNAL" => "ALTER_TABLE",
+            "INDEX" | "VIEW" | "ROLE" | "SCHEMA" => "ALTER_${tokens[1].upper}",
+            _ => "UNKNOWN",
+        },
+        "DROP" => {
+            let p = ValParser { t: tokens, sql: "", dialect, i: 1 }
+            let _ = val_drop_prefix(mut p)
+            match val_key(p) {
+                "FUNCTION" | "PROCEDURE" | "TRIGGER" => "DROP_${val_key(p)}",
+                "CONNECTOR" | "POLICY" | "SECRET" | "EXTENSION" | "OPERATOR" | "DOMAIN" => "UNKNOWN",
+                _ => "DROP",
+            }
+        },
+        "SHOW" => {
+            let p = ValParser { t: tokens, sql: "", dialect }
+            match try val_show_kind(mut p) {
+                .Ok(kind) if kind is "VARIABLE" | "VARIABLES" => "SHOW",
+                _ => "UNKNOWN",
+            }
+        },
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn val_at(t: [Token], i: u64) -> view str {
+    if i < t.len() { t[i].upper } else { "" }
+}
+
+priv fn val_query_type(t: [Token], dialect: str) -> str {
+    // Most statements need no additional parsing. A possible operator
+    // can also be a column, an alias, or a wildcard EXCEPT list. Use the
+    // same query grammar to decide which operator owns the outer body.
+    for i in 1..t.len() {
+        if t[i].depth != t[0].depth { continue }
+        if t[i].text == "|>" { break }
+        if !(t[i].upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { continue }
+        if t[i - 1].text == "." { continue }
+        let p = ValParser { t, sql: "", dialect }
+        let root = val_set_body(mut p) ?? 0
+        if root > 0 { return t[root].upper.clone() }
+        break
+    }
+    if val_at(t, 0) == "VALUES" { "VALUES" } else { "SELECT" }
+}
+
+// DROP SECRET rejects the combination of both modifiers after parsing
+// the object name. Other DROP forms only need the resulting cursor.
+priv fn val_drop_prefix(mut p: ValParser) -> bool {
+    let temporary = (p.dialect is "mysql" | "generic" | "duckdb") && val_take(mut p, "TEMPORARY")
+    let persistent = p.dialect == "duckdb" && val_take(mut p, "PERSISTENT")
+    temporary && persistent
+}
+
+priv fn val_create_prefix(mut p: ValParser) fails { ValError } {
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    let _ = val_pair(mut p, "OR", "ALTER")
+    while val_key(p) is "TEMP" | "TEMPORARY" | "TRANSIENT" | "GLOBAL" | "LOCAL" |
+        "PERSISTENT" | "ICEBERG" | "VOLATILE" | "DYNAMIC" {
+        p.i += 1
+    }
+    val_create_view_params(mut p)?
+    // Object-specific modifiers follow the optional view parameters.
+    while val_key(p) is "SECURE" | "MATERIALIZED" | "EXTERNAL" | "UNIQUE" | "CONSTRAINT" {
+        p.i += 1
+    }
+}
+
+// MySQL view options are parsed before the object kind across dialects.
+// A definer can itself be a keyword such as TABLE or VIEW.
+priv fn val_create_view_params(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ALGORITHM") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "UNDEFINED") && !val_take(mut p, "MERGE") && !val_take(mut p, "TEMPTABLE") {
+            fail val_expected(p, "one of UNDEFINED or MERGE or TEMPTABLE")
+        }
+    }
+    if val_take(mut p, "DEFINER") {
+        val_need(mut p, "=")?
+        let name = p.i
+        val_name(mut p)?
+        if (p.dialect == "generic" || p.dialect == "mysql") && p.i == name + 1 &&
+            val_take(mut p, "@") { val_ident(mut p)? }
+    }
+    if val_pair(mut p, "SQL", "SECURITY") {
+        if !val_take(mut p, "DEFINER") && !val_take(mut p, "INVOKER") {
+            fail val_expected(p, "one of DEFINER or INVOKER")
+        }
+    }
+}
+
+priv fn val_create_type(t: [Token], dialect: str) -> str {
+    let p = ValParser { t, sql: "", dialect, i: 1 }
+    if (try val_create_prefix(mut p)).is_err() { return "UNKNOWN" }
+    let obj = p.i
+    match val_at(t, obj) {
+        "TABLE" => {
+            p.i += 1
+            val_table_type(mut p, t[obj].depth)
+        },
+        "FUNCTION" if dialect == "duckdb" => "UNKNOWN",
+        "INDEX" | "VIEW" | "SCHEMA" | "DATABASE" | "ROLE" | "FUNCTION" | "PROCEDURE" |
+        "TRIGGER" | "TYPE" | "SEQUENCE" | "EXTENSION" => "CREATE_${t[obj].upper}",
+        _ => "UNKNOWN",
+    }
+}
+
+// An option or an expression can use AS or SELECT as an identifier.
+// Only revisit the table grammar if a possible query marker is present.
+priv fn val_table_type(mut p: ValParser, depth: u64) -> str {
+    for i in p.i..p.t.len() {
+        if p.t[i].depth != depth || !(p.t[i].upper is "AS" | "SELECT") { continue }
+        if p.dialect == "snowflake" {
+            // Snowflake permits options after the query. Forms such as
+            // CREATE OR ALTER fall through to the ordinary table grammar.
+            let snow = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i }
+            val_if_not_exists(mut snow)
+            if (try val_name(mut snow)).is_ok() {
+                if (try val_snow_table(mut snow, false)) is .Ok(has_query) {
+                    return if has_query { "CREATE_TABLE_AS" } else { "CREATE_TABLE" }
+                }
+            }
+        }
+        if val_create_table_head(mut p) ?? false { return "CREATE_TABLE_AS" }
+        break
+    }
+    "CREATE_TABLE"
+}

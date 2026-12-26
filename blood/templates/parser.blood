@@ -1,0 +1,488 @@
+namespace flowscope
+
+// Parse the entire template before evaluating it. Skipped branches still
+// have to be syntactically valid, but must never resolve names or call macros.
+priv struct TmplExpr {
+    op: str
+    line: u64
+    text: str = ""
+    args: Vec<TmplExpr> = []
+}
+
+priv struct TmplStmt {
+    kind: str
+    line: u64
+    expr: TmplExpr = TmplExpr { op: "empty", line: 0 }
+    target: TmplExpr = TmplExpr { op: "empty", line: 0 }
+    filter: TmplExpr = TmplExpr { op: "empty", line: 0 }
+    recursive: bool = false
+    body: Vec<TmplStmt> = []
+    otherwise: Vec<TmplStmt> = []
+}
+
+priv struct TmplParser {
+    tokens: Vec<TmplToken>
+    pos: u64 = 0
+}
+
+priv fn TmplParser.at(p: TmplParser, text: str) -> bool {
+    p.tokens[p.pos].kind != "string" && p.tokens[p.pos].kind != "text" && p.tokens[p.pos].text == text
+}
+
+priv fn TmplParser.accept(mut p: TmplParser, text: str) -> bool {
+    if !p.at(text) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn TmplParser.line(p: TmplParser) -> u64 { p.tokens[p.pos].line }
+
+priv fn TmplParser.unexpected(p: TmplParser, expected: str) -> TmplError {
+    let kind = p.tokens[p.pos].kind
+    if kind == "end of input" && !p.tokens[p.pos].text.is_empty() {
+        return TmplError { message: p.tokens[p.pos].text.clone() }
+    }
+    tmpl_syntax(p.line(), "unexpected $kind, expected $expected")
+}
+
+priv fn TmplParser.expect(mut p: TmplParser, text: str, expected: str) fails { TmplError } {
+    if !p.accept(text) { fail p.unexpected(expected) }
+}
+
+priv fn TmplParser.name(mut p: TmplParser) -> str fails { TmplError } {
+    if p.tokens[p.pos].kind != "identifier" { fail p.unexpected("identifier") }
+    p.pos += 1
+    p.tokens[p.pos - 1].text.clone()
+}
+
+priv fn tmpl_parse_guard(depth: u64, line: u64) fails { TmplError } {
+    if depth > 150 { fail tmpl_syntax(line, "template exceeds maximum recursion limits") }
+}
+
+// Parentheses can join many independently short chains into a single
+// deeply nested tree. Bound its height before returning it to the caller,
+// including branches skipped at runtime and eventually dropped on WASM.
+priv fn tmpl_check_tree(expr: TmplExpr, depth: u64) fails { TmplError } {
+    tmpl_parse_guard(depth, expr.line)?
+    for child in expr.args { tmpl_check_tree(child, depth + 1)? }
+}
+
+priv fn TmplParser.collection(mut p: TmplParser, open: str, line: u64, depth: u64) -> TmplExpr fails { TmplError } {
+    let close = match open { "(" => ")", "[" => "]", _ => "}" }
+    let op = if open == "{" { "map" } else { "list" }
+    let args: Vec<TmplExpr> = []
+    while !p.accept(close) {
+        if !args.is_empty() {
+            p.expect(",", "`,`")?
+            if p.accept(close) { break }
+        }
+        let item = p.expr(0, depth + 2)?
+        if open == "(" && args.is_empty() && !p.at(",") {
+            p.expect(")", "`)`")?
+            return item
+        }
+        args.push(item)
+        if open == "{" {
+            p.expect(":", "`:`")?
+            args.push(p.expr(0, depth + 2)?)
+        }
+    }
+    TmplExpr { op, line, args }
+}
+
+priv fn TmplParser.primary(mut p: TmplParser, depth: u64) -> TmplExpr fails { TmplError } {
+    let line = p.line()
+    tmpl_parse_guard(depth + 1, line)?
+    if p.at("-") {
+        p.pos += 1
+        return TmplExpr { op: "neg", line, args: [p.primary(depth + 1)?] }
+    }
+    if p.tokens[p.pos].kind == "end of input" { fail p.unexpected("expression") }
+    let t = p.tokens[p.pos].clone()
+    p.pos += 1
+    let op = match t.kind {
+        "identifier" => match t.text {
+            "true" | "True" | "false" | "False" | "none" | "None" => "constant"
+            _ => "var"
+        }
+        "integer" | "float" => "number"
+        "string" => {
+            while p.tokens[p.pos].kind == "string" {
+                t.text.push(p.tokens[p.pos].text)
+                p.pos += 1
+            }
+            "string"
+        }
+        _ => {
+            if t.text == "(" || t.text == "[" || t.text == "{" {
+                return p.collection(t.text, line, depth)?
+            }
+            fail tmpl_syntax(line, "unexpected ${t.kind}")
+        }
+    }
+    TmplExpr { op, line, text: t.text }
+}
+
+priv fn TmplParser.arguments(mut p: TmplParser, mut args: Vec<TmplExpr>, depth: u64) fails { TmplError } {
+    let keywords = false
+    let count: u64 = 0
+    while !p.accept(")") {
+        if count > 0 {
+            p.expect(",", "`,`")?
+            if p.accept(")") { break }
+        }
+        let line = p.line()
+        if p.accept("**") {
+            keywords = true
+            args.push(TmplExpr { op: "kwargs", line, args: [p.expr(0, depth + 1)?] })
+        } else if p.accept("*") {
+            args.push(TmplExpr { op: "splat", line, args: [p.expr(0, depth + 1)?] })
+        } else {
+            let arg = p.expr(0, depth + 1)?
+            if arg.op == "var" && p.accept("=") {
+                keywords = true
+                args.push(TmplExpr { op: "kwarg", text: arg.text, line, args: [p.expr(1, depth + 1)?] })
+            } else {
+                if keywords { fail tmpl_syntax(p.tokens[p.pos - 1].line, "non-keyword arg after keyword arg") }
+                args.push(arg)
+            }
+        }
+        count += 1
+        if count > 2000 { fail tmpl_syntax(p.tokens[p.pos - 1].line, "Too many arguments in function call") }
+    }
+}
+
+priv fn TmplParser.subscript(mut p: TmplParser, move base: TmplExpr, depth: u64) -> TmplExpr fails { TmplError } {
+    let line = base.line
+    let args: Vec<TmplExpr> = [base]
+    if p.at(":") {
+        args.push(TmplExpr { op: "empty", line })
+    } else {
+        args.push(p.expr(0, depth + 1)?)
+    }
+    if !p.accept(":") {
+        p.expect("]", "`]`")?
+        return TmplExpr { op: "item", line, args }
+    }
+    if p.at(":") || p.at("]") {
+        args.push(TmplExpr { op: "empty", line })
+    } else {
+        args.push(p.expr(0, depth + 1)?)
+    }
+    if p.accept(":") && !p.at("]") {
+        args.push(p.expr(0, depth + 1)?)
+    }
+    p.expect("]", "`]`")?
+    TmplExpr { op: "slice", line, args }
+}
+
+priv fn TmplParser.postfix(mut p: TmplParser, depth: u64) -> TmplExpr fails { TmplError } {
+    let base = p.primary(depth)?
+    let chain: u64 = 0
+    while p.at(".") || p.at("[") || p.at("(") {
+        chain += 1
+        let line = base.line
+        tmpl_parse_guard(depth + chain, line)?
+        if p.accept(".") {
+            let text = p.name()?
+            base = TmplExpr { op: "attr", text, line, args: [base] }
+        } else if p.accept("[") {
+            base = p.subscript(move base, depth)?
+        } else {
+            p.pos += 1
+            let args: Vec<TmplExpr> = [base]
+            p.arguments(mut args, depth)?
+            base = TmplExpr { op: "call", line, args }
+        }
+    }
+    base
+}
+
+priv fn TmplParser.test_arg(p: TmplParser) -> bool {
+    match p.tokens[p.pos].kind {
+        "identifier" => !p.at("and") && !p.at("or") && !p.at("else") && !p.at("is")
+        "string" | "integer" | "float" => true
+        _ => p.at("+") || p.at("-") || p.at("[") || p.at("{")
+    }
+}
+
+priv fn TmplParser.filter_expr(mut p: TmplParser, move base: TmplExpr, is_test: bool, depth: u64) -> TmplExpr fails { TmplError } {
+    let negate = is_test && p.accept("not")
+    let line = p.line()
+    let text = p.name()?
+    let args: Vec<TmplExpr> = [base]
+    if p.accept("(") {
+        p.arguments(mut args, depth)?
+    } else if is_test && p.test_arg() {
+        args.push(p.postfix(depth + 1)?)
+    }
+    let op = if is_test { "test" } else { "filter" }
+    let result = TmplExpr { op, text, line, args }
+    if negate { TmplExpr { op: "not", line, args: [result] } } else { result }
+}
+
+priv fn tmpl_precedence(op: str) -> u64 {
+    match op {
+        "or" => 1
+        "and" => 2
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not" => 4
+        "+" | "-" => 5
+        "~" => 6
+        "*" | "/" | "//" | "%" => 7
+        "**" => 8
+        _ => 0
+    }
+}
+
+// Precedence climbing keeps the common case (one name or function call)
+// shallow. A minimum precedence of one omits inline conditionals, as needed
+// in a for-loop header where 'if' starts a filter.
+priv fn TmplParser.expr(mut p: TmplParser, minimum: u64, depth: u64) -> TmplExpr fails { TmplError } {
+    let line = p.line()
+    tmpl_parse_guard(depth, line)?
+    let left = if minimum <= 3 && p.accept("not") {
+        TmplExpr { op: "not", line, args: [p.expr(3, depth + 1)?] }
+    } else { p.postfix(depth)? }
+    let chain: u64 = 0
+    while p.at("|") || p.at("is") {
+        chain += 1
+        tmpl_parse_guard(depth + chain, line)?
+        let is_test = p.at("is")
+        p.pos += 1
+        left = p.filter_expr(move left, is_test, depth)?
+    }
+    while p.tokens[p.pos].kind != "string" {
+        let prec = tmpl_precedence(p.tokens[p.pos].text)
+        if prec == 0 || prec < minimum { break }
+        chain += 1
+        tmpl_parse_guard(depth + chain, line)?
+        let op = p.tokens[p.pos].text.clone()
+        p.pos += 1
+        if op == "not" {
+            p.expect("in", "in")?
+            op = "not in"
+        }
+        let right = p.expr(prec + 1, depth + 1)?
+        left = TmplExpr { op: "binary", text: op, line, args: [left, right] }
+    }
+    while minimum == 0 && p.accept("if") {
+        chain += 1
+        tmpl_parse_guard(depth + chain, line)?
+        let test_expr = p.expr(1, depth + 1)?
+        let args: Vec<TmplExpr> = [test_expr, left]
+        if p.accept("else") { args.push(p.expr(0, depth + 1)?) }
+        left = TmplExpr { op: "conditional", line, args }
+    }
+    // Looking ahead for another operator also surfaces any pending lexer
+    // failure before statement-specific checks (do, keyword args, etc.).
+    if p.tokens[p.pos].kind == "end of input" && !p.tokens[p.pos].text.is_empty() {
+        fail TmplError { message: p.tokens[p.pos].text.clone() }
+    }
+    if !left.args.is_empty() { tmpl_check_tree(left, 1)? }
+    left
+}
+
+priv fn TmplParser.assign_name(mut p: TmplParser, dotted: bool) -> TmplExpr fails { TmplError } {
+    let line = p.line()
+    let text = p.name()?
+    match text {
+        "true" | "True" | "false" | "False" | "none" | "None" | "loop" | "self" =>
+            fail tmpl_syntax(line, "cannot assign to reserved variable name $text")
+        _ => ()
+    }
+    let target = TmplExpr { op: "var", text, line }
+    let depth: u64 = 0
+    while dotted && p.accept(".") {
+        depth += 1
+        tmpl_parse_guard(depth, line)?
+        target = TmplExpr { op: "attr", text: p.name()?, line, args: [target] }
+    }
+    target
+}
+
+priv fn TmplParser.target(mut p: TmplParser, dotted: bool, depth: u64) -> TmplExpr fails { TmplError } {
+    let line = p.line()
+    tmpl_parse_guard(depth, line)?
+    let args: Vec<TmplExpr> = []
+    while !p.at(")") && !p.at("%}") && !p.at("in") {
+        let target = if p.accept("(") {
+            let nested = p.target(dotted, depth + 1)?
+            p.expect(")", "`)`")?
+            nested
+        } else { p.assign_name(dotted)? }
+        let comma = p.accept(",")
+        if args.is_empty() && !comma { return target }
+        args.push(target)
+        if !comma { break }
+    }
+    TmplExpr { op: "list", line, args }
+}
+
+priv fn TmplParser.filters(mut p: TmplParser, depth: u64) -> TmplExpr fails { TmplError } {
+    let line = p.line()
+    if p.at("%}") { fail tmpl_syntax(line, "expected a filter") }
+    let expr = TmplExpr { op: "capture", line }
+    let count: u64 = 0
+    while !p.at("%}") {
+        if count > 0 { p.expect("|", "`|`")? }
+        count += 1
+        tmpl_parse_guard(depth + count, line)?
+        expr = p.filter_expr(move expr, false, depth)?
+    }
+    expr
+}
+
+priv fn TmplParser.set_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
+    let target = p.target(true, depth)?
+    if p.at("%}") || p.at("|") {
+        let expr = if p.accept("|") { p.filters(depth)? } else { TmplExpr { op: "capture", line } }
+        p.expect("%}", "end of block")?
+        return TmplStmt { kind: "capture", line, target, expr }
+    }
+    p.expect("=", "assignment operator")?
+    let expr = p.expr(0, depth)?
+    if p.accept(",") {
+        let args: Vec<TmplExpr> = [expr]
+        while !p.at("%}") {
+            args.push(p.expr(0, depth)?)
+            if !p.accept(",") { break }
+        }
+        expr = TmplExpr { op: "list", line, args }
+    }
+    p.expect("%}", "end of block")?
+    TmplStmt { kind: "set", line, target, expr }
+}
+
+priv fn TmplParser.with_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
+    let body: Vec<TmplStmt> = []
+    while !p.at("%}") {
+        if !body.is_empty() { p.expect(",", "comma")? }
+        let target = if p.accept("(") {
+            let nested = p.target(false, depth)?
+            p.expect(")", "`)`")?
+            nested
+        } else { p.assign_name(false)? }
+        p.expect("=", "assignment operator")?
+        let expr = p.expr(0, depth)?
+        body.push(TmplStmt { kind: "set", line, target, expr })
+    }
+    p.expect("%}", "end of block")?
+    TmplStmt { kind: "with", line, body }
+}
+
+priv fn TmplParser.branch(mut p: TmplParser, kind: str, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
+    tmpl_parse_guard(depth, line)?
+    let step = TmplStmt { kind: kind.clone(), line }
+    if kind == "for" {
+        step.target = p.target(false, depth)?
+        p.expect("in", "in")?
+    }
+    step.expr = p.expr(1, depth)?
+    if kind == "for" {
+        if p.accept("if") { step.filter = p.expr(0, depth)? }
+        step.recursive = p.accept("recursive")
+    }
+    p.expect("%}", "end of block")?
+    step
+}
+
+priv fn tmpl_expr_name(expr: TmplExpr) -> str {
+    match expr.op {
+        "var" => "variable"
+        "number" | "string" | "constant" => "constant"
+        "list" => "list literal"
+        "map" => "map literal"
+        "test" => "test expression"
+        "filter" => "filter expression"
+        _ => "expression"
+    }
+}
+
+priv fn TmplParser.statement(mut p: TmplParser, depth: u64) -> TmplStmt fails { TmplError } {
+    let line = p.line()
+    let kind = p.tokens[p.pos].kind
+    if kind == "end of input" { fail p.unexpected("keyword") }
+    if kind != "identifier" { fail tmpl_syntax(line, "unknown $kind, expected statement") }
+    let name = p.name()?
+    match name {
+        "if" | "for" => p.branch(name, line, depth)?
+        "with" => p.with_stmt(line, depth)?
+        "set" => p.set_stmt(line, depth)?
+        "autoescape" | "filter" => {
+            let expr = if name == "filter" { p.filters(depth)? } else { p.expr(0, depth)? }
+            p.expect("%}", "end of block")?
+            TmplStmt { kind: name, line, expr }
+        }
+        "do" => {
+            let expr = p.expr(0, depth)?
+            if expr.op != "call" {
+                fail tmpl_syntax(p.tokens[p.pos - 1].line, "expected call expression in call block, got ${tmpl_expr_name(expr)}")
+            }
+            p.expect("%}", "end of block")?
+            TmplStmt { kind: name, line, expr }
+        }
+        _ => fail tmpl_syntax(line, "unknown statement $name")
+    }
+}
+
+// Finish parsing each header before descending into its body. This keeps
+// expression parsing frames off the stack when blocks nest deeply on WASM.
+priv fn TmplParser.children(mut p: TmplParser, mut step: TmplStmt, depth: u64) fails { TmplError } {
+    let close = match step.kind {
+        "capture" => "endset"
+        "for" | "if" | "autoescape" | "filter" | "with" => "end${step.kind}"
+        _ => return
+    }
+    let branch = step.kind == "if" || step.kind == "for"
+    let children = p.block(close, branch, depth)?
+    // A with statement already contains the assignments from its header.
+    if step.body.is_empty() { step.body = children }
+    else { for item in move children { step.body.push(item) } }
+    if !branch { return }
+    if p.accept("else") {
+        p.expect("%}", "end of block")?
+        step.otherwise = p.block(close, false, depth)?
+    } else if step.kind == "if" && p.accept("elif") {
+        let line = p.tokens[p.pos - 1].line
+        let next = p.branch("if", line, depth)?
+        p.children(mut next, depth + 1)?
+        step.otherwise.push(next)
+    }
+}
+
+// The parser consumes a closing statement but leaves else/elif for the
+// enclosing branch, which owns the condition and the optional alternate.
+priv fn TmplParser.block(mut p: TmplParser, close: str, branch: bool, depth: u64) -> Vec<TmplStmt> fails { TmplError } {
+    let body: Vec<TmplStmt> = []
+    while p.tokens[p.pos].kind != "end of input" {
+        let line = p.line()
+        tmpl_parse_guard(depth, line)?
+        if p.tokens[p.pos].kind == "text" {
+            let text = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            body.push(TmplStmt { kind: "text", line, expr: TmplExpr { op: "string", text, line } })
+        } else if p.accept("{{") {
+            let expr = p.expr(0, depth + 1)?
+            p.expect("}}", "end of variable block")?
+            body.push(TmplStmt { kind: "print", line, expr })
+        } else {
+            p.expect("{%", "start of block")?
+            if !close.is_empty() && p.accept(close) {
+                p.expect("%}", "end of block")?
+                return body
+            }
+            if branch && (p.at("else") || (close == "endif" && p.at("elif"))) { return body }
+            tmpl_parse_guard(depth + 1, line)?
+            let step = p.statement(depth + 1)?
+            p.children(mut step, depth + 1)?
+            body.push(step)
+        }
+    }
+    if !close.is_empty() || !p.tokens[p.pos].text.is_empty() { fail p.unexpected("end of block") }
+    body
+}
+
+priv fn tmpl_parse(s: str) -> Vec<TmplStmt> fails { TmplError } {
+    let parser = TmplParser { tokens: tmpl_lex(s) }
+    parser.block("", false, 0)?
+}

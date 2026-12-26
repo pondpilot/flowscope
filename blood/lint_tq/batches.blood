@@ -1,0 +1,69 @@
+namespace flowscope
+
+priv fn tq_batches(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback || !doc.sql.contains("\n") || !tq_repeated_go(doc.sql, doc.tokens) { return }
+    // Comments can only invalidate a candidate. Check the full token stream
+    // when a pair appeared adjacent with comments omitted.
+    if (doc.sql.contains("--") || doc.sql.contains("/*")) &&
+        !tq_repeated_go(doc.sql, lex_with_comments(doc.sql, doc.dialect)) { return }
+    let issue = Issue {
+        severity: "warning", code: "LINT_TQ_003", statement_index: .Some(0),
+        message: "Empty TSQL batch detected between GO separators."
+    }
+    let edits = tq_go_edits(doc.sql)
+    if !edits.is_empty() {
+        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits })
+    }
+    issues.push(issue)
+}
+
+// Two adjacent tokens, each alone on its line, also cover whitespace-only
+// lines between GO separators. SQL Server delimited identifiers are words.
+priv fn tq_repeated_go(sql: str, tokens: Vec<Token>) -> bool {
+    if tokens.len() < 2 { return false }
+    let last_end: u64 = 0
+    let last_go = false
+    let pair = false
+    for t in tokens {
+        let new_line = last_end == 0 || sql[last_end..t.start].contains("\n")
+        // Wait for a line break or EOF before accepting the second GO.
+        if pair && new_line { break }
+        let go = new_line && (t.upper == "GO" || t.upper == "[GO]" || t.upper == "\"GO\"")
+        pair = last_go && go
+        last_go = go
+        last_end = t.end
+    }
+    pair && !lex_failed(tokens, "mssql")
+}
+
+priv fn tq_go_space(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() && sql.byte(i) != '\n' && std.text.is_ascii_space(sql.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// Rust collects edits from the raw text after verifying a real batch.
+// This can also match GO inside strings. Blank lines break an edit run.
+priv fn tq_go_edits(sql: str) -> Vec<IssuePatchEdit> {
+    let edits: Vec<IssuePatchEdit> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        i = std.bytes.find_byte(sql, i, sql.len(), '\n')
+        if i == sql.len() { break }
+        let cursor = i
+        let count: u64 = 0
+        while cursor < sql.len() && sql.byte(cursor) == '\n' {
+            let start = tq_go_space(sql, cursor + 1)
+            if !tq_keyword(sql, start, "GO") { break }
+            cursor = tq_go_space(sql, start + 2)
+            count += 1
+        }
+        if count >= 2 {
+            edits.push(IssuePatchEdit { span: Span { start: i, end: cursor }, replacement: "\nGO" })
+        }
+        i = if count == 0 { i + 1 } else { cursor }
+    }
+    edits
+}

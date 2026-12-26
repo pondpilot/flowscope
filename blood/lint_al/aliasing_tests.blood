@@ -1,0 +1,111 @@
+namespace flowscope
+
+priv fn al_test_config(sql: str, dialect: str, config: std.json.Value) -> Vec<Issue> {
+    let spans = split_statements(StatementSplitRequest { sql: sql.clone(), dialect: dialect.clone() }).statements
+    let doc = LintInput { sql: sql.clone(), dialect: dialect.clone(), tokens: lex(sql, dialect), spans, config: config.clone() }
+    let issues: Vec<Issue> = []
+    lint_al(doc, mut issues)
+    move issues
+}
+
+priv fn al_test(sql: str, dialect: str, code: str) -> Vec<Issue> {
+    let issues = al_test_config(sql, dialect, .Null)
+    issues.retain { issue => issue.code == code }
+    move issues
+}
+
+priv fn al_test_fix(sql: str, issue: Issue) -> str {
+    let .Some(fix) = issue.autofix else { return sql.clone() }
+    assert fix.applicability == "safe"
+    let edits = fix.edits.clone()
+    edits.sort_by_key { edit => edit.span.start }
+    let pos: u64 = 0
+    let out = ""
+    for edit in edits {
+        assert pos <= edit.span.start && edit.span.start <= edit.span.end && edit.span.end <= sql.len()
+        out.push(sql[pos..edit.span.start])
+        out.push(edit.replacement)
+        pos = edit.span.end
+    }
+    out.push(sql[pos..])
+    move out
+}
+
+test "alias style preserves the spelling and byte positions of identifiers" {
+    let sql = "SELECT café label FROM (SELECT 1)src"
+    let columns = al_test(sql, "generic", "LINT_AL_002")
+    assert columns.len() == 1
+    assert columns[0].severity == "info"
+    assert columns[0].span == .Some(Span { start: 13, end: 18 })
+    assert al_test_fix(sql, columns[0]) == "SELECT café AS label FROM (SELECT 1)src"
+    let tables = al_test(sql, "generic", "LINT_AL_001")
+    assert tables.len() == 1
+    assert tables[0].severity == "warning"
+    assert al_test_fix(sql, tables[0]) == "SELECT café label FROM (SELECT 1) AS src"
+}
+
+test "implicit alias preference replaces AS and neighboring space" {
+    let sql = "SELECT a  AS  b FROM s.t AS x"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"aliasing.table":{"aliasing":"implicit"},"AL02":{"aliasing":"IMPLICIT"}}}"#)?
+    let issues = al_test_config(sql, "generic", config)
+    assert issues.len() == 3
+    for issue in issues {
+        if issue.code == "LINT_AL_001" { assert al_test_fix(sql, issue) == "SELECT a  AS  b FROM s.t x" }
+        if issue.code == "LINT_AL_002" { assert al_test_fix(sql, issue) == "SELECT a b FROM s.t AS x" }
+    }
+}
+
+test "computed outputs distinguish casts, functions, literals and column macros" {
+    let sql = "SELECT foo::INT::VARCHAR, (bar::INT), 'v', MIN(COLUMNS('abc')), CAST(col AS INT), a+b FROM t"
+    let issues = al_test(sql, "generic", "LINT_AL_003")
+    assert issues.len() == 2
+    assert issues[0].message == "Expression 'CAST(col AS INT)' has no explicit alias. Add AS <name>."
+    assert issues[1].message == "Expression 'a + b' has no explicit alias. Add AS <name>."
+}
+
+test "table uniqueness includes parents but excludes a derived table's own name" {
+    let code = "LINT_AL_004"
+    assert al_test("SELECT * FROM x p WHERE EXISTS (SELECT * FROM y p)", "generic", code).len() == 1
+    assert al_test("SELECT * FROM (SELECT * FROM y p) p", "generic", code).is_empty()
+    assert al_test("SELECT * FROM aa.t JOIN bb.t ON TRUE", "generic", code).len() == 1
+    assert al_test("WITH a AS (SELECT * FROM bar t) SELECT * FROM foo t", "generic", code).is_empty()
+}
+
+test "unused aliases share one removal patch and skip generated aliases" {
+    let sql = "SELECT * FROM users AS u JOIN orders o ON users.id = orders.user_id"
+    let issues = al_test(sql, "generic", "LINT_AL_005")
+    assert issues.len() == 2
+    assert al_test_fix(sql, issues[0]) == "SELECT * FROM users JOIN orders ON users.id = orders.user_id"
+    assert issues[1].autofix.is_none()
+    let generated = al_test("SELECT * FROM users t1", "generic", "LINT_AL_005")
+    assert generated.len() == 1 && generated[0].autofix.is_none()
+}
+
+test "forbidden aliases replace qualified references but exempt self joins" {
+    let sql = "SELECT u.id, p.name FROM users u JOIN users v ON u.id = v.id JOIN app.person AS p ON p.id = u.id"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let issues = al_test_config(sql, "generic", config)
+    issues.retain { issue => issue.code == "LINT_AL_007" }
+    assert issues.len() == 1
+    assert al_test_fix(sql, issues[0]) ==
+        "SELECT u.id, app.person.name FROM users u JOIN users v ON u.id = v.id JOIN app.person ON app.person.id = u.id"
+}
+
+test "duplicate output names count inferred columns once per statement" {
+    let issues = al_test("SELECT a.x, b.x, c AS x FROM tab; SELECT 1 a, 2 A", "generic", "LINT_AL_008")
+    assert issues.len() == 2
+    assert issues[0].statement_index == .Some(0)
+    assert issues[1].statement_index == .Some(1)
+}
+
+test "self aliases respect dialect quoting and preserve comments" {
+    let code = "LINT_AL_009"
+    let sql = "SELECT (u.id) AS id FROM users AS u"
+    let issues = al_test(sql, "generic", code)
+    assert issues.len() == 1
+    assert al_test_fix(sql, issues[0]) == "SELECT (u.id) FROM users AS u"
+    assert al_test("SELECT id AS ID FROM t", "clickhouse", code).is_empty()
+    assert al_test("SELECT id AS \"id\" FROM t", "generic", code).is_empty()
+    let commented = al_test("SELECT id /* keep */ AS id FROM t", "generic", code)
+    assert commented.len() == 1 && commented[0].autofix.is_none()
+}

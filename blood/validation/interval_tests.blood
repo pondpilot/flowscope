@@ -1,0 +1,36 @@
+namespace flowscope
+
+test "an interval type may precede the literal value and its units" {
+    for dialect in ["generic", "postgres"] {
+        for sql in [
+            "SELECT INTERVAL DAY -1 DAY AS r FROM t",
+            "SELECT INTERVAL (3) x DAY AS r FROM t",
+            "SELECT INTERVAL DAY TO SECOND(3) '2' DAY(3) TO SECOND(4) AS r FROM t",
+            "SELECT INTERVAL '4' SECOND(3,1) FROM t",
+            "SELECT CAST(x AS INTERVAL YEAR TO MONTH) FROM t"
+        ] {
+            assert parse_completion_statement(sql, lex_primary(sql, dialect), dialect)
+        }
+    }
+    let question = "SELECT interval (3) ? AS result FROM tbl t"
+    assert parse_completion_statement(question, lex_primary(question, "generic"), "generic")
+    assert !parser_fallback_used(question, lex(question, "generic"), "generic")
+    check_val_error("SELECT INTERVAL '1' DAY(2,3) FROM t", "generic", "Expected: ), found: ,")
+    check_val_error("SELECT x::INTERVAL HOUR TO DAY", "postgres", "Expected: one of MINUTE or SECOND")
+    check_val_error("SELECT INTERVAL '1' SECOND(3,-1)", "generic", "Expected: literal int, found: -")
+}
+
+test "interval qualifier requirements and identifier fallbacks follow the dialect" {
+    check_val_accept("SELECT INTERVAL 1 + 2 DAY AS d", "mysql")
+    check_val_error("SELECT INTERVAL '1'", "mysql", "INTERVAL requires a unit")
+    check_val_accept("SELECT INTERVAL DAY TO SECOND(3) * 2 AS d", "duckdb")
+    check_val_accept("SELECT f(interval = t.a, t.b) FROM tbl t", "duckdb")
+    check_val_accept("SELECT COUNT(DISTINCT interval = t.a) FROM tbl t", "duckdb")
+    check_val_accept("SELECT MAX(interval), interval::int, interval(*), interval() FROM tbl", "snowflake")
+    check_val_error("SELECT MAX(interval) FROM tbl", "generic", "Expected: an expression, found: )")
+    check_val_error("SELECT : name", "generic", "Expected: placeholder, found:   at Line: 1, Column: 9")
+    let sql = "SELECT "
+    for _ in 0..20 { sql.push("interval(") }
+    sql.push("1")
+    check_val_error(sql, "snowflake", "Expected: ), found: EOF")
+}

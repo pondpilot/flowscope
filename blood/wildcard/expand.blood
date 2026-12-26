@@ -1,0 +1,158 @@
+namespace flowscope
+
+/// Extract just the qualifier. The Rust SELECT visitor discards the option
+/// payload on both forms of wildcard, including BigQuery EXCEPT and REPLACE.
+priv fn wildcard_qualifier(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<str> {
+    for star in start + 2..end {
+        if tokens[star].depth != tokens[start].depth || tokens[star].text != "*" ||
+            tokens[star - 1].text != "." { continue }
+        let stop = star - 1
+        if qualified_end(tokens, start) != stop {
+            return .Some(format_sql(tokens, start, stop, dialect))
+        }
+        let name = ""
+        for i in start..stop { name.push(tokens[i].text) }
+        return .Some(move name)
+    }
+    .None
+}
+
+// BigQuery permits an expression before .*. A difference in displayed
+// spacing such as f(a,b) -> f(a, b) can prevent a match within a component.
+priv fn wildcard_part_end(tokens: Vec<Token>, start: u64, expected: str) -> u64 {
+    if start >= tokens.len() { return start }
+    if tokens[start].kind is "quoted" | "string" {
+        if rel_part_upper(tokens[start].text) == expected { return start + 1 }
+        return start
+    }
+    if !expected.starts_with(tokens[start].upper) { return start }
+    let offset = tokens[start].start
+    for j in start..tokens.len() {
+        let a = tokens[j].start - offset
+        let b = tokens[j].end - offset
+        if b > expected.len() || !expected.is_char_boundary(a) || !expected.is_char_boundary(b) ||
+            expected[a..b] != tokens[j].upper { break }
+        if b == expected.len() { return j + 1 }
+    }
+    start
+}
+
+priv fn wildcard_span(ctx: Context, tokens: Vec<Token>, name: str) -> Option<Span> {
+    let span = rel_issue_span(ctx, tokens, name)
+    if span.is_some() || (!name.contains("(") && !name.contains("[")) { return span }
+    // Rust allows whitespace and comments around the dots of a path.
+    let parts = split_qualified_identifiers(name).map { part => rel_part_upper(part) }
+    for i in 0..tokens.len() {
+        let next = i
+        for p in 0..parts.len() {
+            let end = wildcard_part_end(tokens, next, parts[p])
+            if end == next { break }
+            if p + 1 == parts.len() {
+                return .Some(Span { start: tokens[i].start, end: tokens[end - 1].end })
+            }
+            if end >= tokens.len() || tokens[end].text != "." { break }
+            next = end + 1
+        }
+    }
+    .None
+}
+
+priv fn wildcard_registered(ctx: Context, relation: Relation) -> bool {
+    if ctx.table_node_ids.contains(relation.canonical) || ctx.ctes.contains(relation.canonical) {
+        return true
+    }
+    // An unaliased table can also be referenced by its simple name.
+    for scope in ctx.scopes {
+        for item in scope.relations {
+            if item.id == relation.id { return true }
+        }
+    }
+    false
+}
+
+priv fn wildcard_unknown(mut ctx: Context, tokens: Vec<Token>, relation: Relation, target: Option<str>) {
+    let name = relation.canonical
+    let span = wildcard_span(ctx, tokens, name)
+    ctx.issues.push(Issue {
+        severity: "info"
+        code: "APPROXIMATE_LINEAGE"
+        message: "SELECT * from '$name' - column list unknown without schema metadata"
+        statement_index: .Some(ctx.index)
+        span
+    })
+
+    // A qualified star can name an unbound relation or a DDL target. A
+    // node in the graph is a valid source only if it was registered as one.
+    let .Some(owner) = target else { return }
+    if !ctx.node_index.contains(relation.id) || !wildcard_registered(ctx, relation) { return }
+    add_edge(mut ctx, Edge {
+        source: relation.id.clone()
+        target: owner.clone()
+        edge_type: "data_flow"
+        approximate: .Some(true)
+    })
+    // A FROM edge to a CTE may already exist and takes precedence over the
+    // approximate edge. The pending star is needed in either case.
+    let .Some(i) = ctx.node_index.lookup(owner) else { return }
+    if ctx.nodes[i].node_type == "cte" && ctx.sink != target {
+        ctx.wildcards.push(PendingWildcard {
+            source_id: relation.id.clone(), source_name: name.clone(), target_id: owner.clone()
+        })
+    }
+}
+
+priv fn wildcard_output(mut ctx: Context, target: Option<str>, qualifier: str, name: str,
+                        data_type: Option<str>, mut outputs: Vec<OutputColumn>) {
+    let refs: Vec<ColumnRef> = [ColumnRef { table: .Some(qualifier.clone()), column: name.clone() }]
+    if add_output(mut ctx, target, name, refs, .None, data_type, .None, false) is .Some(output) {
+        outputs.push(move output)
+    }
+}
+
+priv fn wildcard_expand_relation(mut ctx: Context, tokens: Vec<Token>, move relation: Relation,
+                                 qualifier: str, target: Option<str>, mut outputs: Vec<OutputColumn>) {
+    // An explicitly empty schema entry is authoritative. Empty CTE output,
+    // in contrast, can be the result of an unexpandable SELECT *.
+    if schema_lookup(ctx.reg, relation.canonical) is .Some(table) {
+        for column in table.columns {
+            let data_type = column.data_type.map { move t => normalize_schema_type(t) }
+            wildcard_output(mut ctx, target, qualifier, column.name, data_type, mut outputs)
+        }
+        return
+    }
+    // The scoped column list is keyed by canonical name. A derived alias
+    // can shadow a WITH item even when the star uses the WITH item's alias.
+    if column_named_outputs(ctx, relation.canonical) is .Some(projected) && projected.id != relation.id {
+        relation.columns = projected.columns.clone()
+    }
+    if relation.columns.is_empty() {
+        wildcard_unknown(mut ctx, tokens, relation, target)
+        return
+    }
+    for column in relation.columns {
+        wildcard_output(mut ctx, target, qualifier, column.name, column.data_type, mut outputs)
+    }
+}
+
+/// Expand a projection item in its SELECT scope. Retain the qualifier as
+/// written for add_output so self-join aliases bind to distinct source IDs.
+pub fn expand_wildcard(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                       target: Option<str>) -> Vec<OutputColumn> {
+    if start >= end || end > tokens.len() { return [] }
+    let outputs: Vec<OutputColumn> = []
+    if tokens[start].text == "*" {
+        if ctx.scopes.is_empty() { return [] }
+        let depth = ctx.scopes.len() - 1
+        for i in column_instances(ctx.scopes[depth]) {
+            let relation = ctx.scopes[depth].relations[i].clone()
+            let qualifier = relation.alias.clone() ?? relation.canonical.clone()
+            wildcard_expand_relation(mut ctx, tokens, move relation, qualifier, target, mut outputs)
+        }
+    } else if wildcard_qualifier(tokens, start, end, ctx.reg.dialect) is .Some(qualifier) {
+        let reference = ColumnRef { table: .Some(qualifier.clone()), column: "*" }
+        if resolve_column(ctx, reference) is .Some(relation) {
+            wildcard_expand_relation(mut ctx, tokens, move relation, qualifier, target, mut outputs)
+        }
+    }
+    outputs
+}

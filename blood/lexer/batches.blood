@@ -1,0 +1,85 @@
+namespace flowscope
+
+/// SQL Server batch splitting runs after semicolon splitting. The parser
+/// recognizes a separator only on a complete token stream and only when the
+/// line contains a single GO word, possibly surrounded by Unicode whitespace.
+priv fn lex_mssql_batches(sql: str, move spans: Vec<Span>) -> Vec<Span> {
+    if spans.is_empty() || !lex_possible_go(sql) { return move spans }
+    let lines = lex_batch_lines(sql)
+    if lines.is_empty() { return move spans }
+    let out: Vec<Span> = []
+    let next: u64 = 0
+    for span in spans {
+        let cursor = span.start
+        while next < lines.len() && lines[next].end <= cursor { next += 1 }
+        while next < lines.len() && lines[next].start < span.end {
+            lex_push_span(mut out, sql, cursor, lines[next].start)
+            cursor = lex_after_batch(sql, std.num.min(lines[next].end, span.end), span.end)
+            next += 1
+        }
+        lex_push_span(mut out, sql, cursor, span.end)
+    }
+    move out
+}
+
+priv fn lex_possible_go(sql: str) -> bool {
+    let i = std.bytes.find_byte2(sql, 0, sql.len(), 'G', 'g')
+    while i + 1 < sql.len() {
+        if std.text.ascii_upper(sql.byte(i + 1)) == 'O' { return true }
+        i = std.bytes.find_byte2(sql, i + 1, sql.len(), 'G', 'g')
+    }
+    false
+}
+
+priv fn lex_batch_lines(sql: str) -> Vec<Span> {
+    let lines: Vec<Span> = []
+    let i: u64 = 0
+    let prev: u8 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        let (end, kind) = lex_read(sql, i, "mssql", prev, true)
+        if kind == "symbol" && b == '.' && end == i + 2 { return [] }
+        if end == sql.len() && lex_unterminated(sql[i..end], kind, "mssql") { return [] }
+        if kind == "word" && end == i + 2 && std.text.eq_ignore_ascii_case(sql[i..end], "GO") {
+            if lex_batch_line(sql, i) is .Some(line) { lines.push(line) }
+        }
+        prev = lex_previous(b, kind)
+        i = end
+    }
+    move lines
+}
+
+priv fn lex_batch_line(sql: str, at: u64) -> Option<Span> {
+    let start = at
+    while start > 0 && sql.byte(start - 1) != '\n' {
+        start = sql.floor_char_boundary(start - 1)
+        if !std.text.is_whitespace(std.text.decode_char(sql, start).c) { return .None }
+    }
+    let end = at + 2
+    while end < sql.len() && sql.byte(end) != '\n' {
+        let ch = std.text.decode_char(sql, end)
+        if !std.text.is_whitespace(ch.c) { return .None }
+        end += ch.len
+    }
+    if end < sql.len() { end += 1 }
+    .Some(Span { start, end })
+}
+
+/// Reapply leading-trivia trimming to the newly exposed statement.
+priv fn lex_after_batch(sql: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = sql.byte(i)
+        let next: u8 = if i + 1 < end { sql.byte(i + 1) } else { 0 }
+        if lex_trim_byte(b) {
+            i += 1
+        } else if b == '#' || (b == '-' && next == '-') {
+            i = lex_line_end(sql[..end], i + 1)
+        } else if b == '/' && next == '*' {
+            i = lex_block(sql[..end], i, false).end
+        } else {
+            break
+        }
+    }
+    i
+}

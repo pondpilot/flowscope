@@ -1,0 +1,163 @@
+namespace flowscope
+
+priv struct ItemList {
+    priv entries: Vec<CompletionItem> = []
+    priv seen: Set<str> = []
+}
+
+// First occurrence wins. Functions come before hints to keep their signatures,
+// and clause hints come before the global set to preserve the clause bonus.
+priv fn ItemList.add(mut list: ItemList, move item: CompletionItem) {
+    let key = "${item.category}:${item.label}:${item.insert_text}"
+    if list.seen.insert(key) { list.entries.push(item) }
+}
+
+priv fn ItemList.hint(mut list: ItemList, category: str, move label: str, specific: bool) {
+    let aggregate = category == "aggregate"
+    let insert_text = if aggregate { "$label(" } else { label.clone() }
+    list.add(CompletionItem {
+        label, insert_text,
+        kind: if aggregate { "function" } else { category.clone() },
+        category: category.clone(), score: 0, clause_specific: specific,
+    })
+}
+
+priv fn ItemList.hints(mut list: ItemList, hints: CompletionKeywordSet, specific: bool) {
+    for word in hints.keywords { list.hint("keyword", upper(word), specific) }
+    for op in hints.operators { list.hint("operator", op.clone(), specific) }
+    for name in hints.aggregates { list.hint("aggregate", upper(name), specific) }
+    for snippet in hints.snippets { list.hint("snippet", snippet.clone(), specific) }
+}
+
+priv fn ItemList.functions(
+    mut list: ItemList, request: CompletionRequest, context: CompletionContext, tokens: Vec<Token>, text: str,
+) {
+    let grouped = items_has_group_by(tokens)
+    let window = context.clause == "window" || items_in_over(tokens, request.cursor_offset)
+    let prefix = if context.token is .Some(t) && (t.kind is "identifier" | "keyword" | "quotedIdentifier") {
+        upper(text)
+    } else { "" }
+    let functions = completion_functions(request.dialect)
+    for item in move functions {
+        if !item.label.starts_with(prefix) { continue }
+        item.score = items_function_adjustment(item, context.clause, grouped, window)
+        item.clause_specific = item.score > 0
+        list.add(item)
+    }
+}
+
+priv fn ItemList.columns(mut list: ItemList, move columns: Vec<CompletionColumn>, restricted: bool) {
+    for column in move columns {
+        let label = if !restricted && column.is_ambiguous && column.table is .Some(table) {
+            "$table.${column.name}"
+        } else { column.name.clone() }
+        list.add(CompletionItem {
+            insert_text: label.clone(), label, kind: "column", category: "column",
+            score: 0, clause_specific: true, detail: column.data_type,
+        })
+    }
+}
+
+priv fn ItemList.tables(mut list: ItemList, tables: Vec<CompletionTable>) {
+    for table in tables {
+        let label = if table.alias is .Some(alias) { "$alias (${table.name})" } else { table.name.clone() }
+        list.add(CompletionItem {
+            label, insert_text: table.alias.clone() ?? table.name.clone(),
+            kind: "table", category: "table", score: 0, clause_specific: true,
+            detail: if table.canonical.is_empty() { .None } else { .Some(table.canonical.clone()) },
+        })
+    }
+}
+
+priv fn ItemList.schema_tables(
+    mut list: ItemList, schema: SchemaMetadata, reg: Registry, qualifier: ItemQualifier,
+) {
+    for table in schema.tables {
+        let label = table.name.clone()
+        if qualifier is .Namespace(key) {
+            if table.schema is .Some(name) && normalize_identifier(reg, name) == key {
+                label = "$name.${table.name}"
+            } else if table.catalog is .Some(catalog) && normalize_identifier(reg, catalog) == key {
+                label = "$catalog.${table.name}"
+            } else { continue }
+        } else if table.schema is .Some(name) {
+            label = "$name.${table.name}"
+        }
+        let insert_text = if qualifier is .Namespace { table.name.clone() } else { label.clone() }
+        list.add(CompletionItem { label, insert_text, kind: "schemaTable", category: "schemaTable", score: 0 })
+    }
+}
+
+priv fn items_visible_columns(
+    request: CompletionRequest, context: CompletionContext, reg: Registry,
+    qualifier: ItemQualifier, mut tables: Vec<CompletionTable>,
+) -> Vec<CompletionColumn> {
+    if qualifier is .Namespace { return [] }
+    if qualifier is .SchemaTable {
+        let .Some(schema) = request.schema else { return [] }
+        return items_schema_columns(schema, reg, qualifier)
+    }
+
+    let columns = if qualifier is .ColumnLabel {
+        completion_columns(tables, reg)
+    } else { context.columns_in_scope.clone() }
+    if columns.is_empty() && context.clause == "select" && request.schema is .Some(schema) {
+        columns = items_schema_columns(schema, reg, qualifier)
+    }
+    let lateral = context.clause == "select" && qualifier is .Unqualified &&
+        (request.dialect is "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive" | "snowflake")
+    completion_enrich(request, context, mut tables, mut columns, lateral)
+    if qualifier is .ColumnLabel(key) {
+        columns.retain { column => items_matches(reg, column.table, key) }
+    }
+    columns
+}
+
+/// Turn a completion context into the ordered items for the editor. A resolved
+/// qualifier limits the whole result to the selected table or namespace.
+pub fn completion_items_from_context(
+    request: CompletionRequest, context: CompletionContext,
+) -> CompletionItemsResult {
+    let result = CompletionItemsResult {
+        clause: context.clause.clone(), token: context.token.clone(), error: context.error.clone(),
+    }
+    let cursor = request.cursor_offset
+    if result.error.is_some() { return result }
+    let .Some(text) = items_trigger_text(request.sql, cursor, context.token) else { return result }
+
+    let warnings: Vec<Issue> = []
+    let reg = schema_new(request.schema, request.dialect, mut warnings)
+    let tokens = completion_tokens(request, context)
+    let qualifier: ItemQualifier = .Unqualified
+    let tables: Vec<CompletionTable> = []
+    if items_qualifier(request.sql, cursor) is .Some(value) {
+        let end = std.num.max(context.statement_span.end, cursor)
+        tables = completion_scoped_tables(tokens, cursor, end, reg)
+        qualifier = items_resolve_qualifier(value, tables, request.schema, reg)
+    }
+    let restricted = !(qualifier is .Unqualified)
+    if !restricted { tables = context.tables_in_scope.clone() }
+    let columns = items_visible_columns(request, context, reg, qualifier, mut tables)
+    let selecting = context.clause == "select"
+    let has_columns = !columns.is_empty()
+    if selecting && !restricted && !has_columns && request.schema.is_some() { return result }
+
+    let list = ItemList {}
+    if !restricted {
+        list.functions(request, context, tokens, text)
+        list.hints(context.keyword_hints.clause, true)
+        list.hints(context.keyword_hints.global, false)
+    }
+    list.columns(move columns, restricted)
+    let show_tables = !restricted && !(selecting && has_columns)
+    if show_tables { list.tables(tables) }
+    if (show_tables || qualifier is .Namespace) && request.schema is .Some(schema) {
+        list.schema_tables(schema, reg, qualifier)
+    }
+
+    let expected = items_expected_type(tokens, cursor, context, reg)
+    items_rank(mut list.entries, context.clause, unicode_lower(text), expected)
+    result.items = list.entries
+    result.should_show = true
+    result
+}

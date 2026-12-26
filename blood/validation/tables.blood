@@ -1,0 +1,355 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct ValFactorInfo {
+    priv joined: bool = false
+    priv wrapped: bool = false
+    priv derived: bool = false
+    priv alias: Option<Span> = .None
+}
+
+priv fn val_tables(mut p: ValParser) fails { ValError } {
+    val_visit_tables(mut p, { _ => () })?
+}
+
+// Visit only immediate factors. Subqueries and parenthesized joins use
+// their own cursors in the extractor and should not be reported twice.
+priv fn val_visit_tables(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    val_walk_tables(mut p, { range, _ => visit(range) })?
+}
+
+// The lineage table visitor treats PIVOT, UNPIVOT and MATCH_RECOGNIZE as
+// opaque factors. Completion still needs the full, unfiltered factor list.
+priv fn val_visit_sources(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    val_walk_tables(mut p, { range, wrapped => if !wrapped { visit(range) } })?
+}
+
+priv fn val_walk_tables(mut p: ValParser, visit: (Span, bool) -> ()) fails { ValError } {
+    loop {
+        let _ = val_walk_joins(mut p, visit)?
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "snowflake" && val_snow_table_end(p) { break }
+    }
+}
+
+priv fn val_joins(mut p: ValParser) -> bool fails { ValError } {
+    val_visit_joins(mut p, { _ => () })?
+}
+
+priv fn val_visit_joins(mut p: ValParser, visit: Span -> ()) -> bool fails { ValError } {
+    let info = val_walk_joins(mut p, { range, _ => visit(range) })?
+    info.joined
+}
+
+priv fn val_walk_joins(mut p: ValParser, visit: (Span, bool) -> ()) -> ValFactorInfo fails { ValError } {
+    let first = p.i
+    let info = val_factor(mut p)?
+    visit(Span { start: first, end: p.i }, info.wrapped)
+    if val_join_tail(mut p, visit)? > 0 { info.joined = true }
+    info
+}
+
+// A normal FROM list accepts a chain of joins. Each JOIN in a pipe must
+// instead be its own operator, so also report how many were parsed.
+priv fn val_join_tail(mut p: ValParser, visit: (Span, bool) -> ()) -> u64 fails { ValError } {
+    let count: u64 = 0
+    let pending: u64 = 0
+    loop {
+        let _ = val_take(mut p, "GLOBAL")
+        let natural = val_take(mut p, "NATURAL")
+        let asof = val_key(p) == "ASOF"
+        let constrained = !natural
+        match val_key(p) {
+            "CROSS" | "ASOF" if natural => fail val_expected(p, "a join type after NATURAL"),
+            "OUTER" if natural => fail val_expected(p, "LEFT, RIGHT, or FULL"),
+            "CROSS" => {
+                p.i += 1
+                if val_take(mut p, "JOIN") {
+                    constrained = p.dialect == "mysql"
+                } else if val_take(mut p, "APPLY") {
+                    constrained = false
+                } else { fail val_expected(p, "JOIN or APPLY after CROSS") }
+            },
+            "OUTER" => {
+                p.i += 1
+                val_need(mut p, "APPLY")?
+                constrained = false
+            },
+            "LEFT" | "RIGHT" => {
+                let side = p.i
+                p.i += 1
+                match val_key(p) {
+                    "OUTER" | "SEMI" | "ANTI" => p.i += 1,
+                    "JOIN" => (),
+                    _ => fail ValError { text: "expected OUTER, SEMI, ANTI or JOIN after ${p.t[side].upper}" },
+                }
+                val_need(mut p, "JOIN")?
+            },
+            "INNER" | "ASOF" | "FULL" | "SEMI" | "ANTI" => {
+                let full = val_key(p) == "FULL"
+                p.i += 1
+                if full { let _ = val_take(mut p, "OUTER") }
+                val_need(mut p, "JOIN")?
+            },
+            "JOIN" | "STRAIGHT_JOIN" => p.i += 1,
+            _ if natural => fail val_expected(p, "a join type after NATURAL"),
+            _ => break,
+        }
+        count += 1
+        let start = p.i
+        let right = val_factor(mut p)?
+        visit(Span { start, end: p.i }, right.wrapped)
+        if asof {
+            val_need(mut p, "MATCH_CONDITION")?
+            val_need(mut p, "(")?
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        }
+        // Snowflake groups a JOIN b JOIN c from the right. Track each
+        // omitted constraint until the nested join finishes, without
+        // recursing once per join in a long chain.
+        if constrained && !asof && p.dialect == "snowflake" &&
+            (val_key(p) is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL") {
+            pending += 1
+            continue
+        }
+        if constrained { let _ = val_join_constraint(mut p)? }
+        while pending > 0 && val_join_constraint(mut p)? { pending -= 1 }
+    }
+    count
+}
+
+priv fn val_join_constraint(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "ON") { val_expr(mut p)? }
+    else if val_take(mut p, "USING") {
+        if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
+        val_table_name(mut p)?
+        while val_take(mut p, ",") {
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+            val_table_name(mut p)?
+        }
+        val_need(mut p, ")")?
+    } else { return false }
+    true
+}
+
+priv fn val_derived(mut p: ValParser) fails { ValError } {
+    val_query(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_derived_factor(mut p: ValParser, lateral: bool) -> ValFactorInfo fails { ValError } {
+    if lateral { val_derived(mut p)? } else { val_query_alternative(mut p, true)? }
+    let info = ValFactorInfo { derived: true }
+    val_factor_alias(mut p, mut info)?
+    val_table_sample(mut p)?
+    info
+}
+
+priv fn val_nested_table(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    // The same parentheses may start a derived table or a grouped join. Try
+    // the query first, rewinding the cursor if it doesn't consume the group.
+    if val_query_start(p) {
+        let start = p.i
+        let level = p.level
+        let connect_by = p.connect_by
+        let filters = p.partial_filters.len()
+        match try val_derived_factor(mut p, false) {
+            .Ok(info) => return info,
+            .Err(e) => { if e.text == "recursion limit exceeded" { fail e } },
+        }
+        p.i = start
+        p.level = level
+        p.connect_by = connect_by
+        p.partial_filters.truncate(filters)
+    }
+    let nested = val_walk_joins(mut p, { _, _ => () })?
+    if !nested.joined && p.dialect != "generic" && p.dialect != "snowflake" {
+        fail val_expected(p, "joined table")
+    }
+    val_need(mut p, ")")?
+    nested.derived = false
+    // A pair of parentheses around a single relation preserves its alias.
+    // The aliases of individual members of a join stay inside that join.
+    if nested.joined { ValFactorInfo { joined: true } } else { nested }
+}
+
+priv fn val_query_start(p: ValParser) -> bool {
+    match val_key(p) {
+        "WITH" | "SELECT" | "VALUE" | "VALUES" | "TABLE" | "(" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" => true,
+        "FROM" => p.dialect == "duckdb" || p.dialect == "clickhouse" || p.dialect == "generic",
+        _ => false,
+    }
+}
+
+priv fn val_table_name(mut p: ValParser) fails { ValError } {
+    if p.dialect != "bigquery" {
+        val_name(mut p)?
+        return
+    }
+    loop {
+        let unquoted = val_kind(p, "word")
+        val_ident(mut p)?
+        let period = false
+        let numeric = false
+        while unquoted && val_key(p) == "-" && p.t[p.i - 1].end == p.t[p.i].start {
+            let after = p.t[p.i].end
+            p.i += 1
+            if p.i < p.t.len() && after < p.t[p.i].start && after < p.sql.len() {
+                let suffix = after + std.text.decode_char(p.sql, after).len
+                fail ValError {
+                    text: "Expected: continuation of hyphenated identifier, found: ${p.sql[after..suffix]}"
+                    offset: .Some(after)
+                }
+            }
+            numeric = val_kind(p, "number")
+            if numeric {
+                // BigQuery accepts numeric project suffixes. A decimal
+                // token may already contain the separating dot in p-1.ds.
+                period = p.t[p.i].text.ends_with(".")
+                p.i += 1
+                if period { break }
+            } else if val_kind(p, "word") { p.i += 1 }
+            else { fail val_expected(p, "continuation of hyphenated identifier") }
+        }
+        if numeric && !period && p.i < p.t.len() && val_key(p) != "." {
+            fail val_expected(p, "whitespace following hyphenated identifier")
+        }
+        if !val_take(mut p, ".") && !period { break }
+    }
+}
+
+priv fn val_factor(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    val_enter(mut p)?
+    let info = ValFactorInfo {}
+    let lateral = val_take(mut p, "LATERAL")
+    let ordinary = false
+    let unnest = !lateral && val_key(p) == "UNNEST" &&
+        (p.dialect == "generic" || p.dialect == "bigquery" || p.dialect == "postgres")
+    if val_take(mut p, "(") {
+        info = if lateral { val_derived_factor(mut p, true)? } else { val_nested_table(mut p)? }
+    } else if lateral {
+        val_name(mut p)?
+        val_table_arguments(mut p, false)?
+    } else if val_take(mut p, "TABLE") {
+        val_need(mut p, "(")?
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+    } else if val_key(p) == "XMLTABLE" && val_next(p) == "(" {
+        p.i += 1
+        val_xml_table(mut p)?
+    } else if val_key(p) == "OPENJSON" && val_next(p) == "(" {
+        p.i += 1
+        val_open_json(mut p)?
+    } else if val_pair(mut p, "JSON_TABLE", "(") {
+        val_expr(mut p)?
+        val_need(mut p, ",")?
+        val_value(mut p)?
+        val_json_columns(mut p)?
+        val_need(mut p, ")")?
+    } else if p.dialect == "snowflake" && val_key(p) == "SEMANTIC_VIEW" && val_next(p) == "(" {
+        val_semantic_view(mut p)?
+    } else if unnest {
+        p.i += 1
+        val_need(mut p, "(")?
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+        let _ = val_pair(mut p, "WITH", "ORDINALITY")
+    } else if val_key(p) == "VALUES" && val_next(p) == "(" &&
+        (p.dialect == "generic" || p.dialect == "snowflake" || p.dialect == "databricks") {
+        p.i += 1
+        val_values(mut p)?
+    } else if !val_ident_at(p) {
+        fail val_read_expected(mut p, "identifier")
+    } else {
+        ordinary = true
+        val_table_name(mut p)?
+        if (p.dialect == "redshift" || p.dialect == "snowflake") && val_key(p) == "[" {
+            val_json_path(mut p)?
+        }
+        if (p.dialect == "mysql" || p.dialect == "generic") && val_take(mut p, "PARTITION") {
+            if !val_pair(mut p, "(", ")") { val_names(mut p)? }
+        }
+        if p.dialect is "snowflake" | "bigquery" | "databricks" | "mssql" { val_table_version(mut p)? }
+        if val_key(p) == "(" { val_table_arguments(mut p, true)? }
+        let _ = val_pair(mut p, "WITH", "ORDINALITY")
+        if p.dialect == "hive" { val_table_sample(mut p)? }
+    }
+    if !info.derived { val_factor_alias(mut p, mut info)? }
+    if ordinary && p.dialect == "mysql" && (val_key(p) is "FORCE" | "IGNORE" | "USE") {
+        let start = p.i
+        if (try val_index_hints(mut p)).is_err() { p.i = start }
+    }
+    if unnest && val_take(mut p, "WITH") && val_take(mut p, "OFFSET") { val_alias(mut p, false, true)? }
+    if ordinary && val_pair(mut p, "WITH", "(") {
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+    }
+    if ordinary && p.dialect != "hive" { val_table_sample(mut p)? }
+    if ordinary || (info.derived && !lateral) {
+        while val_key(p) == "PIVOT" || val_key(p) == "UNPIVOT" {
+            if val_take(mut p, "PIVOT") { val_pivot(mut p)? }
+            else { val_unpivot(mut p)? }
+            info = val_wrapped_factor(mut p)?
+        }
+    }
+    if ordinary && (p.dialect is "generic" | "oracle" | "snowflake") && val_take(mut p, "MATCH_RECOGNIZE") {
+        val_match_recognize(mut p)?
+        info = val_wrapped_factor(mut p)?
+    }
+    p.level -= 1
+    info
+}
+
+priv fn val_factor_alias(mut p: ValParser, mut info: ValFactorInfo) fails { ValError } {
+    let start = p.i
+    val_alias(mut p, true)?
+    if p.i == start { return }
+    if info.alias is .Some(previous) {
+        fail ValError { text: "duplicate alias ${val_alias_text(p.t, previous, p.dialect)}" }
+    }
+    info.alias = .Some(Span { start, end: p.i })
+}
+
+priv fn val_wrapped_factor(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    let info = ValFactorInfo { wrapped: true }
+    val_factor_alias(mut p, mut info)?
+    info
+}
+
+// The duplicate-alias diagnostic includes the original column names
+// and the canonical SQL spelling of any types attached to those names.
+priv fn val_alias_text(t: [Token], alias: Span, dialect: str) -> str {
+    let name = alias.start
+    let text = ""
+    if t[name].word("AS") { text.push("AS "); name += 1 }
+    text.push(t[name].text)
+    if name + 1 == alias.end { return move text }
+    let columns: Vec<Token> = []
+    for i in name + 2..alias.end - 1 { columns.push(t[i].clone()) }
+    text.push(" (")
+    let i: u64 = 0
+    while i < columns.len() {
+        if i > 0 { text.push(", ") }
+        text.push(columns[i].text)
+        let end = fmt_type_end(columns, i + 1, columns.len(), dialect)
+        if end > i + 1 {
+            text.push(" ")
+            text.push(format_data_type(columns, i + 1, end, dialect))
+        }
+        i = end + 1
+    }
+    text.push(")")
+    move text
+}
+
+priv fn val_index_hints(mut p: ValParser) fails { ValError } {
+    while val_take(mut p, "USE") || val_take(mut p, "IGNORE") || val_take(mut p, "FORCE") {
+        if !val_take(mut p, "INDEX") { val_need(mut p, "KEY")? }
+        if val_take(mut p, "FOR") && !val_take(mut p, "JOIN") {
+            if !val_take(mut p, "ORDER") { val_need(mut p, "GROUP")? }
+            val_need(mut p, "BY")?
+        }
+        if !val_pair(mut p, "(", ")") { val_names(mut p)? }
+    }
+}

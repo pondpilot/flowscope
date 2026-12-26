@@ -1,0 +1,165 @@
+namespace flowscope_cli
+
+// All catalog queries return schema, table, column, type and a primary-key
+// flag, ordered by table and ordinal position. Table names are always data.
+priv fn sqlite_catalog() -> str {
+    """
+    SELECT '', t.name, c.name, c.type, c.pk > 0
+    FROM sqlite_master AS t JOIN pragma_table_info(t.name) AS c
+    WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%'
+    ORDER BY t.name, c.cid
+    """
+}
+
+priv fn postgres_catalog() -> str {
+    """
+    SELECT c.table_schema, c.table_name, c.column_name, c.data_type,
+           CASE WHEN pk.column_name IS NOT NULL THEN '1' ELSE '0' END
+    FROM information_schema.columns AS c
+    LEFT JOIN (
+        SELECT k.table_schema, k.table_name, k.column_name
+        FROM information_schema.table_constraints AS t
+        JOIN information_schema.key_column_usage AS k
+          USING (constraint_catalog, constraint_schema, constraint_name, table_schema, table_name)
+        WHERE t.constraint_type = 'PRIMARY KEY'
+    ) AS pk USING (table_schema, table_name, column_name)
+    WHERE c.table_schema = $1
+    ORDER BY c.table_schema, c.table_name, c.ordinal_position
+    """
+}
+
+priv fn mysql_catalog(schema: Option<str>) -> str {
+    // A hex literal is independent of the server's quoting and escape modes.
+    let filter = if schema is .Some(name) { "CONVERT(X'${std.enc.hex_str(name)}' USING utf8mb4)" } else { "DATABASE()" }
+    """
+    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_KEY = 'PRI'
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = $filter
+    ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+    """
+}
+
+priv fn db_decode(value: str) -> str fails { Problem } {
+    let out = ""
+    if (try std.url.decode_segment(value, mut out)) is .Err(_) {
+        fail Problem { message: "Invalid percent encoding in metadata URL" }
+    }
+    out
+}
+
+priv struct MySqlOptions {
+    host: str
+    port: u32
+    user: str
+    password: str
+    database: str
+    socket: str = ""
+    tls: i32 = 1
+    ca: str = ""
+}
+
+priv fn mysql_options(value: str) -> MySqlOptions fails { Problem } {
+    let .Ok(url) = try std.url.parse(value) else { fail Problem { message: "Invalid MySQL metadata URL" } }
+    let host = if url.host.starts_with("[") && url.host.ends_with("]") { url.host[1..url.host.len() - 1] } else { url.host }
+    let path = if url.path.starts_with("/") { url.path[1..url.path.len()] } else { url.path }
+    let options = MySqlOptions {
+        host: db_decode(host)?, port: (url.port ?? 3306u16).to_u32(), database: db_decode(path)?,
+        user: db_decode(url.username())?, password: db_decode(url.password())?
+    }
+    let query = url.query ?? ""
+    let at: u64 = 0
+    while at < query.len() {
+        let parsed: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(param) = parsed else { fail Problem { message: "Invalid MySQL connection options" } }
+        match param.key {
+            "socket" => options.socket = param.value.clone()
+            "ssl-ca" | "ssl_ca" => options.ca = param.value.clone()
+            "ssl-mode" | "sslmode" => {
+                options.tls = match flowscope.lower(param.value) {
+                    "disabled" => 0
+                    "preferred" => 1
+                    "required" => 2
+                    "verify-ca" | "verify-identity" => 3
+                    _ => fail Problem { message: "Invalid MySQL ssl-mode" }
+                }
+            }
+            _ => fail Problem { message: "Unsupported MySQL connection option" }
+        }
+    }
+    options
+}
+
+priv fn live_schema(url: str, filter: Option<str>) -> flowscope.SchemaMetadata needs { Database } fails { Problem } {
+    let rows = CatalogRows {}
+    defer Database.free(mut rows)
+    let default_schema = filter.clone()
+    provide { std.mem.Arena } {
+        if url.starts_with("sqlite:") {
+            let start: u64 = if url.starts_with("sqlite://") { 9 } else { 7 }
+            let end = url.find("?") ?? url.len()
+            let path = db_decode(url[start..end])?
+            if path.is_empty() { fail Problem { message: "Missing SQLite database path" } }
+            db_status("SQLite (libsqlite3)", Database.sqlite(db_string(path)?, db_string(sqlite_catalog())?, mut rows))?
+        } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            // Resolve unqualified references in the same schema we imported.
+            let namespace_name = filter ?? "public"
+            default_schema = .Some(namespace_name.clone())
+            db_status("PostgreSQL (libpq)", Database.postgres(db_string(url)?, db_string(namespace_name)?,
+                db_string(postgres_catalog())?, mut rows))?
+        } else if url.starts_with("mysql://") || url.starts_with("mariadb://") {
+            let opt = mysql_options(url)?
+            if default_schema.is_none() && !opt.database.is_empty() { default_schema = .Some(opt.database.clone()) }
+            db_status("MySQL (MariaDB Connector/C)", Database.mysql(db_string(opt.host)?, opt.port,
+                db_string(opt.user)?, db_string(opt.password)?, db_string(opt.database)?, db_string(opt.socket)?,
+                opt.tls, db_string(opt.ca)?, db_string(mysql_catalog(filter))?, mut rows))?
+        } else { fail Problem { message: "Expected a PostgreSQL, MySQL, MariaDB or SQLite metadata URL" } }
+    }
+    let bytes = Vec.zeroed_u8(rows.size)
+    let out = bytes.view_of_mut()
+    Database.copy(rows, mut out)
+    let .Ok(data) = try std.text.from_utf8(bytes) else { fail Problem { message: "Invalid UTF-8 in database catalog" } }
+    catalog_schema(data, default_schema)?
+}
+
+priv fn catalog_schema(data: str, default_schema: Option<str>) -> flowscope.SchemaMetadata fails { Problem } {
+    let schema = flowscope.SchemaMetadata { allow_implied: false, default_schema: default_schema.clone() }
+    let fields = data.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        if i + 4 >= fields.len() { fail Problem { message: "Truncated database catalog row" } }
+        let namespace_name: Option<str> = if fields[i].is_empty() { .None } else { .Some(fields[i].clone()) }
+        let name = fields[i + 1]
+        let n = schema.tables.len()
+        if n == 0 || schema.tables[n - 1].name != name || schema.tables[n - 1].schema != namespace_name {
+            schema.tables.push(flowscope.SchemaTable { name: name.clone(), schema: namespace_name })
+        }
+        let at = schema.tables.len() - 1
+        schema.tables[at].columns.push(flowscope.ColumnSchema {
+            name: fields[i + 2].clone(),
+            data_type: if fields[i + 3].is_empty() { .None } else { .Some(fields[i + 3].clone()) },
+            is_primary_key: if fields[i + 4] == "1" { .Some(true) } else { .None }
+        })
+        i += 5
+    }
+    schema
+}
+
+test "catalog rows preserve column order, namespaces and composite keys" {
+    let schema = catalog_schema("a\0t\0x\0int\01\0a\0t\0y\0int\01\0b\0t\0z\0\00\0", .Some("a"))?
+    assert schema.tables.len() == 2
+    assert schema.tables[0].columns[1].name == "y"
+    assert schema.tables[0].columns[1].is_primary_key == .Some(true)
+    assert schema.tables[1].columns[0].data_type.is_none()
+    assert !schema.allow_implied
+}
+
+test "MySQL URL handles escaped credentials and IPv6 and rejects unknown TLS settings" {
+    let opts = mysql_options("mysql://a%2Bb:p%40ss@[::1]:3307/d%20b?ssl-mode=required")?
+    assert opts.user == "a+b"
+    assert opts.password == "p@ss"
+    assert opts.host == "::1"
+    assert opts.port == 3307
+    assert opts.database == "d b"
+    assert opts.tls == 2
+    assert (try mysql_options("mysql://db/x?ssl-mode=unknown")).is_err()
+}

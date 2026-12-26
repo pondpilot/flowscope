@@ -1,0 +1,95 @@
+namespace flowscope_cli
+
+@derive(std.Json)
+priv struct Violation {
+    line: u64 = 1
+    column: u64 = 1
+    code: str
+    message: str
+    severity: str
+}
+
+@derive(std.Json)
+priv struct FileReport {
+    file: str
+    violations: Vec<Violation> = []
+}
+
+priv fn display_rule(code: str) -> str {
+    let .Some(key) = flowscope.canonicalize_rule_code(code) else { return code.clone() }
+    if key.len() != 11 { return code.clone() }
+    let digits = if key.byte(8) == '0' { 9u64 } else { 8u64 }
+    "${key[5..7]}${key[digits..11]}"
+}
+
+priv fn lint_report(source: flowscope.FileSource, issues: Vec<flowscope.Issue>, table: bool) -> FileReport {
+    let report = FileReport { file: source.name.clone() }
+    let offsets: Vec<(u64, u64)> = []
+    for issue in issues {
+        if !issue.code.starts_with("LINT_") && issue.severity != "error" { continue }
+        let offset = if issue.span is .Some(span) { span.start } else { 0u64 }
+        offsets.push((offset, report.violations.len()))
+        report.violations.push(Violation {
+            code: display_rule(issue.code), message: issue.message.clone(), severity: issue.severity.clone()
+        })
+    }
+
+    // Walk the input once in byte order, counting Unicode scalar values for
+    // display. JSON consumers retain the engine's diagnostic ordering.
+    offsets.sort()
+    let at: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    for (offset, i) in offsets {
+        while at < offset && at < source.content.len() {
+            let b = source.content.byte(at)
+            if b == '\n' { line += 1; col = 1 }
+            else if b & 192 != 128 { col += 1 }
+            at += 1
+        }
+        report.violations[i].line = line
+        report.violations[i].column = col
+    }
+    if table { report.violations.sort_by { a, b => a.line.cmp(b.line).then(a.column.cmp(b.column)) } }
+    report
+}
+
+priv fn elapsed(start: u64) -> str {
+    let ns = std.perf.now_ns() - start
+    if ns < 1000000 { return "${ns / 1000}us" }
+    if ns < 1000000000 { return "${ns / 1000000}ms" }
+    let rounded = (ns + 5000000) / 10000000
+    "${rounded / 100}.${rounded / 10 % 10}${rounded % 10}s"
+}
+
+priv fn pad_position(n: u64) -> str {
+    let num = "$n"
+    if num.len() >= 4 { return num }
+    "${"    "[num.len()..4]}$num"
+}
+
+priv fn file_count(n: u64) -> str {
+    if n == 1 { "1 file" } else { "$n files" }
+}
+
+priv fn lint_text(reports: Vec<FileReport>, colors: bool, time: str) -> str {
+    let out = ""
+    let passed: u64 = 0
+    let count: u64 = 0
+    for report in reports {
+        let status = if report.violations.is_empty() {
+            passed += 1
+            color("PASS", "32", colors)
+        } else { color("FAIL", "31", colors) }
+        out.push("== [${report.file}] $status\n")
+        count += report.violations.len()
+        for v in report.violations {
+            let shade = match v.severity { "error" => "31", "warning" => "33", _ => "34" }
+            out.push("L:${pad_position(v.line)} | P:${pad_position(v.column)} | ${color(v.code, shade, colors)} | ${v.message}\n")
+        }
+    }
+    let pass = color(file_count(passed), "32", colors)
+    let failed = color(file_count(reports.len() - passed), "31", colors)
+    out.push("All Finished in $time!\n  $pass passed. $failed failed. $count violations found.\n")
+    out
+}

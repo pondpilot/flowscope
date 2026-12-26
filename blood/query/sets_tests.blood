@@ -1,0 +1,128 @@
+namespace flowscope
+
+test "query registers forward and recursive CTE references before visiting bodies" {
+    let ctx = query_test_context("postgres")
+    let columns = query_test_sql(mut ctx, "WITH RECURSIVE a AS (SELECT n FROM b), b(n) AS (SELECT 1 AS n UNION ALL SELECT n + 1 AS n FROM b WHERE n < 10) SELECT n FROM a")
+    let a = scoped_id("cte", 3, "a")
+    let b = scoped_id("cte", 3, "b")
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.is_empty()
+    assert ctx.edges.any { e => e.source == b && e.target == a && e.edge_type == "data_flow" }
+    assert ctx.edges.any { e => e.source == b && e.target == b && e.edge_type == "data_flow" }
+    assert ctx.ctes.get_view("b") is .Some(cte) && cte.columns.len() == 2
+    assert columns.len() == 1 && columns[0].node_id == column_id(.Some(output_id(3)), "n")
+    assert ctx.next_scope_id == 4 && ctx.scopes.is_empty()
+}
+
+test "query set operations follow precedence and retain every branch projection" {
+    let ctx = query_test_context("generic")
+    let sql = "WITH combined AS (SELECT a FROM t UNION SELECT b FROM u INTERSECT SELECT c FROM v EXCEPT SELECT d FROM w) SELECT * FROM combined"
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { col => col.name.clone() } == ["a", "b", "c", "d"]
+    assert ctx.operation == .Some("EXCEPT")
+    let owner = scoped_id("cte", 3, "combined")
+    let inputs = ctx.edges.filter { e => e.target == owner }
+    assert inputs.len() == 4
+    assert inputs[0].operation.is_none() && inputs[1].operation.is_none() && inputs[2].operation.is_none()
+    assert inputs[3].source == node_id("table", "w") && inputs[3].operation == .Some("UNION")
+    assert ctx.next_scope_id == 5
+}
+
+test "query wildcard exclusions and identifiers are not set operators" {
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, "SELECT d.* EXCEPT (value, name) FROM data d")
+    assert ctx.next_scope_id == 1 && ctx.node_index.contains(node_id("table", "data"))
+    let cols = query_test_sql(mut ctx, "SELECT t.minus FROM t UNION ALL BY NAME SELECT x AS minus FROM u")
+    assert cols.len() == 2 && cols[0].name == "minus" && cols[1].name == "minus"
+    assert ctx.next_scope_id == 3 && ctx.operation.is_none()
+    let ordinary = query_test_context("postgres")
+    let _ = query_test_sql(mut ordinary, "SELECT * EXCEPT (SELECT x FROM t)")
+    assert ordinary.next_scope_id == 2 && ordinary.node_index.contains(node_id("table", "t"))
+}
+
+test "query contextual keywords distinguish set operands and clauses from names" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT DISTINCT limit FROM where UNION SELECT x * having AS y FROM src"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { col => col.name.clone() } == ["limit", "y"]
+    assert ctx.node_index.contains(node_id("table", "where"))
+    assert ctx.node_index.contains(column_id(.Some(node_id("table", "src")), "having"))
+    assert ctx.next_scope_id == 2 && ctx.issues.is_empty()
+}
+
+test "query clause pairs can name a field and its implicit alias before a real query tail" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT t.order by, t.fetch first, t.for update FROM tbl t ORDER BY (SELECT x FROM audit)"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["by", "first", "update", "x"]
+    assert ctx.table_aliases.lookup("t") == .Some("tbl")
+    assert ctx.node_index.contains(node_id("table", "audit")) && ctx.issues.is_empty()
+    let list = query_test_context("postgres")
+    let items = query_test_sql(mut list, "SELECT x, order by, for share FROM tbl")
+    assert items.map { c => c.name.clone() } == ["x", "by", "share"]
+    assert list.issues.is_empty()
+}
+
+test "query a table called group with alias by does not hide a following UNION" {
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, "SELECT * FROM group by UNION ALL SELECT * FROM another")
+    assert ctx.table_aliases.lookup("by") == .Some("group")
+    assert ctx.node_index.contains(node_id("table", "another"))
+    assert ctx.next_scope_id == 2 && ctx.issues.len() == 2
+    assert ctx.issues[0].code == "APPROXIMATE_LINEAGE" && ctx.issues[1].code == "APPROXIMATE_LINEAGE"
+}
+
+test "query FETCH without FIRST or NEXT terminates a filter" {
+    for tail in ["FETCH 2 ROWS ONLY", "FETCH ROWS ONLY", "FETCH 10 PERCENT ROWS WITH TIES"] {
+        let ctx = query_test_context("postgres")
+        let _ = query_test_sql(mut ctx, "SELECT x FROM tbl WHERE x>0 $tail")
+        finish_filters(mut ctx)
+        let table = ctx.node_index.get(node_id("table", "tbl"))?
+        assert ctx.nodes[table].filters == [FilterPredicate { expression: "x > 0", clause_type: "WHERE" }]
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "query flat UNION chains do not consume the nested query budget" {
+    let sql = "SELECT 0 AS n"
+    for i in 1..112 { sql.push(" UNION ALL SELECT $i AS n") }
+    let ctx = query_test_context("postgres")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.len() == 112 && ctx.next_scope_id == 112
+    assert !ctx.depth_warned && ctx.issues.is_empty() && ctx.query_depth == 0
+}
+
+test "query VALUES visits nested expressions and WITH INSERT records only its target" {
+    let ctx = query_test_context("postgres")
+    let cols = query_test_sql(mut ctx, "VALUES (1, (SELECT id FROM t)), (2, (SELECT n FROM u))")
+    assert cols.map { col => col.name.clone() } == ["id", "n"]
+    assert ctx.next_scope_id == 2 && ctx.scopes.is_empty()
+    let _ = query_test_sql(mut ctx, "WITH c AS (SELECT x FROM src) INSERT INTO dst SELECT x FROM ignored")
+    assert ctx.node_index.contains(node_id("table", "src"))
+    assert ctx.node_index.contains(node_id("table", "dst"))
+    assert !ctx.node_index.contains(node_id("table", "ignored"))
+}
+
+test "query TABLE operands register the table component of sqlparser's three-token range" {
+    for body in ["TABLE schema_name.src", "TABLE src other words"] {
+        let ctx = query_test_context("generic")
+        let _ = query_test_sql(mut ctx, "SELECT x FROM ($body) d")
+        assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "src"
+        assert ctx.node_index.contains(scoped_id("derived", 3, "d"))
+    }
+}
+
+test "query WITH INSERT distinguishes modifiers from target names and directory exports" {
+    for pair in [
+        ("sqlite", "INSERT OR REPLACE INTO dst"),
+        ("mysql", "INSERT HIGH_PRIORITY IGNORE INTO dst"),
+        ("postgres", "INSERT INTO TABLE dst"),
+    ] {
+        let ctx = query_test_context(pair.0)
+        let _ = query_test_sql(mut ctx, "WITH c AS (SELECT 1) ${pair.1} SELECT n FROM ignored")
+        assert ctx.node_index.contains(node_id("table", "dst"))
+        assert !ctx.node_index.contains(node_id("table", "ignored"))
+    }
+    let ctx = query_test_context("hive")
+    let _ = query_test_sql(mut ctx, "WITH c AS (SELECT 1) INSERT OVERWRITE LOCAL DIRECTORY 'out' SELECT * FROM c")
+    assert ctx.tracker.consumed.is_empty()
+}

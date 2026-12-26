@@ -27,8 +27,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--flowscope-bin",
         type=Path,
-        default=Path("target/release/flowscope"),
-        help="Path to flowscope binary (default: target/release/flowscope).",
+        default=Path("cli/flowscope"),
+        help="Path to flowscope binary (default: cli/flowscope).",
     )
     parser.add_argument("--dialect", default="postgres", help="SQL dialect (default: postgres).")
     parser.add_argument(

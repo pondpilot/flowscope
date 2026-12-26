@@ -1,8 +1,8 @@
 # Error Code Catalog
 
-This document lists the issue codes emitted by FlowScope. Codes are defined in:
-- `crates/flowscope-core/src/types/common.rs`
-- `packages/core/src/types.ts`
+The [engine](../blood/model.blood) reports issues in `AnalyzeResult.issues`.
+The [TypeScript API](../packages/core/src/types.ts) exposes common codes.
+Lint rules have their own [`LINT_` codes](linter-architecture.md).
 
 ## Error Codes
 

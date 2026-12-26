@@ -1,0 +1,220 @@
+namespace flowscope
+
+// RF04 uses sqlparser's complete keyword set, including contextual keywords.
+// Compound function names and dialect-specific parser tokens are exceptions.
+priv fn rf_keyword(value: str) -> bool {
+    let word = upper(value.trim())
+    if word == "COST" { return true }
+    if word == "METADATA" || word == "CHANNEL" || word == "STATUS" || word == "GENERATED" {
+        return false
+    }
+    if word.contains("_") && !word.starts_with("CURRENT_") && !word.starts_with("LOCAL_") &&
+        !word.starts_with("SESSION_") && !word.starts_with("SYSTEM_") {
+        return false
+    }
+    completion_keyword(word)
+}
+
+// RF06 deliberately uses a smaller reserved list. A keyword is never
+// unnecessarily quoted, including when prefer_quoted_keywords is false.
+priv fn rf_quote_keyword(value: str) -> bool {
+    match upper(value) {
+        "ALL" | "AND" | "AS" | "ASC" | "BETWEEN" | "BY" | "CASE" | "CROSS" | "DEFAULT" |
+        "DELETE" | "DESC" | "DISTINCT" | "ELSE" | "END" | "EXISTS" | "FALSE" | "FOR" |
+        "FROM" | "FULL" | "GROUP" | "HAVING" | "IF" | "IN" | "INNER" | "INSERT" | "INTO" |
+        "IS" | "JOIN" | "LEFT" | "LIKE" | "LIMIT" | "METADATA" | "NOT" | "NULL" | "OFFSET" |
+        "ON" | "OR" | "ORDER" | "OUTER" | "RECURSIVE" | "RIGHT" | "SELECT" | "SET" |
+        "SUM" | "TABLE" | "THEN" | "TRUE" | "UNION" | "UPDATE" | "USER" | "USING" |
+        "VALUES" | "WHEN" | "WHERE" | "WITH" | "DATETIME" => true,
+        _ => false,
+    }
+}
+
+priv fn rf_bare(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn rf_unnecessary(name: str, rules: RfOptions) -> bool {
+    if !rf_bare(name) || rf_quote_keyword(name) { return false }
+    if !rules.case_sensitive { return true }
+    match rules.dialect {
+        "postgres" => name == lower(name),
+        "snowflake" | "oracle" | "ansi" => name == upper(name),
+        _ => true,
+    }
+}
+
+priv fn rf_disallowed(name: str, allowed: Set<u64>, extras: str) -> bool {
+    for ch in name.chars() {
+        if ch < 128 && (std.text.is_ascii_alnum(ch.to_u8()) || ch == '_') { continue }
+        if allowed.contains(ch.to_u64()) { continue }
+        if extras.is_empty() || !extras.contains(std.text.from_scalar(ch)) { return true }
+    }
+    false
+}
+
+priv fn rf_special_name(name: str, quote: u8, rules: RfOptions) -> bool {
+    if quote != 0 && name.starts_with("'") && name.ends_with("'") { return false }
+    if quote == '`' && rules.dialect == "databricks" { return false }
+    if quote == '`' && rules.dialect == "bigquery" {
+        let star = name.find("*") ?? name.len()
+        return star + 1 < name.len() || rf_disallowed(name, rules.allowed, "-.*")
+    }
+    let extras = if quote == 0 && rules.dialect == "bigquery" {
+        "-."
+    } else if quote == 0 && rules.dialect == "snowflake" {
+        r"$"
+    } else { "" }
+    rf_disallowed(name, rules.allowed, extras)
+}
+
+priv fn rf_applies(filter: RfFilter, kind: RfKind, quoted: bool, name: str) -> bool {
+    let policy = if quoted { filter.quoted } else { filter.unquoted }
+    rf_allows(policy, kind) && !rf_ignored(filter, name, false)
+}
+
+priv fn rf_candidate(token: Token, kind: RfKind, rules: RfOptions, mut out: RfFindings) {
+    let quoted = token.kind == "quoted" || token.kind == "string"
+    rf_identifier(unquote(token.text), if quoted { token.text.byte(0) } else { 0 }, kind, rules, mut out)
+}
+
+priv fn rf_identifier(name: str, quote: u8, kind: RfKind, rules: RfOptions, mut out: RfFindings) {
+    let quoted = quote != 0
+    if !out.keyword && name.len() > 1 && rf_applies(rules.keywords, kind, quoted, name) &&
+        rf_keyword(name) {
+        out.keyword = true
+    }
+    if !out.special && rf_applies(rules.special, kind, quoted, name) &&
+        rf_special_name(name, quote, rules) {
+        out.special = true
+    }
+    if !out.quoting && rules.prefer_quoted != quoted && rf_applies(rules.quoting, kind, quoted, name) &&
+        (!quoted || rf_unnecessary(name, rules)) {
+        out.quoting = true
+    }
+}
+
+priv fn rf_property_key(sql: str, rules: RfOptions) -> bool {
+    if rules.dialect != "databricks" || !lower(sql).contains("show tblproperties") { return false }
+    let open = sql.find("(") ?? return false
+    let close = sql.find_from(")", open + 1) ?? return false
+    let value = sql[open + 1..close].trim()
+    if value.len() < 2 || !value.starts_with("'") || !value.ends_with("'") { return false }
+    let key = unquote(value)
+    !rf_ignored(rules.special, key, false) && rf_disallowed(key, rules.allowed, ".")
+}
+
+// The Rust rule edits only simple, explicit FROM/JOIN aliases. Keep the
+// original spelling of the clause and the source, including schema qualifiers.
+priv fn rf_keyword_edits(doc: LintInput, start: u64, end: u64, rules: RfOptions) -> Vec<IssuePatchEdit> {
+    let edits: Vec<IssuePatchEdit> = []
+    if !rf_allows(rules.keywords.unquoted, .TableAlias) { return [] }
+    let tokens = doc.tokens
+    let i = start
+    while i + 1 < end {
+        let clause = i
+        i += 1
+        if !tokens[clause].word("FROM") && !tokens[clause].word("JOIN") { continue }
+        let table = i
+        if !tokens[i].ident() || !rf_bare(unquote(tokens[i].text)) { continue }
+        let cursor = table + 1
+        while cursor + 1 < end && tokens[cursor].text == "." && tokens[cursor + 1].ident() &&
+            rf_bare(unquote(tokens[cursor + 1].text)) {
+            cursor += 2
+        }
+        if cursor >= end { continue }
+        let explicit = tokens[cursor].word("AS")
+        let alias = if explicit { cursor + 1 } else { cursor }
+        if alias >= end || !tokens[alias].ident() { continue }
+        let name = unquote(tokens[alias].text)
+        if !rf_bare(name) { continue }
+        i = alias + 1
+        if !explicit || !rf_keyword(name) || rf_ignored(rules.keywords, name, false) { continue }
+        let source = doc.sql[tokens[table].start..tokens[cursor - 1].end]
+        edits.push(IssuePatchEdit {
+            span: Span { start: tokens[clause].start, end: tokens[alias].end },
+            replacement: "${tokens[clause].text} $source AS alias_${lower(name)}",
+        })
+    }
+    move edits
+}
+
+priv fn rf_quote_char(dialect: str, ch: u8) -> bool {
+    match dialect {
+        "mssql" => ch == '"' || ch == '[',
+        "bigquery" | "databricks" | "hive" | "mysql" => ch == '`',
+        _ => ch == '"',
+    }
+}
+
+priv fn rf_spark_options(sql: str, rules: RfOptions) -> bool {
+    if rules.dialect != "databricks" { return false }
+    let text = upper(sql)
+    text.contains("INSERT OVERWRITE DIRECTORY") && text.contains("USING") && text.contains("OPTIONS")
+}
+
+priv fn rf_option_key(sql: str, start: u64, end: u64) -> bool {
+    let left = start
+    while left > 0 && std.text.is_ascii_space(sql.byte(left - 1)) { left -= 1 }
+    let right = end
+    while right < sql.len() && std.text.is_ascii_space(sql.byte(right)) { right += 1 }
+    left > 0 && (sql.byte(left - 1) == '(' || sql.byte(left - 1) == ',') &&
+        right < sql.len() && sql.byte(right) == '='
+}
+
+// RF06 detects violations on semantic identifiers but scans original statement
+// bytes for fixes. Parser recovery can change identifier spellings and lengths.
+priv fn rf_scan_quotes(
+    original: str, span: Span, rules: RfOptions, option_keys: bool, mut edits: Vec<IssuePatchEdit>
+) {
+    let sql = original[span.start..span.end]
+    let i: u64 = 0
+    let in_literal = false
+    while i < sql.len() {
+        let start = i
+        let b = sql.byte(i)
+        i += 1
+        if option_keys {
+            if b != '"' { continue }
+        } else {
+            if b == '\'' {
+                in_literal = !in_literal
+                continue
+            }
+            if in_literal || !rf_quote_char(rules.dialect, b) { continue }
+        }
+        let close = if b == '[' { ']' } else { b }
+        while i < sql.len() {
+            if sql.byte(i) != close {
+                i += 1
+            } else if !option_keys && close != ']' && i + 1 < sql.len() && sql.byte(i + 1) == close {
+                i += 2
+            } else { break }
+        }
+        if i >= sql.len() { break }
+        let name = sql[start + 1..i]
+        i += 1
+        if option_keys && !rf_option_key(sql, start, i) { continue }
+        if rf_unnecessary(name, rules) && !rf_ignored(rules.quoting, name, false) {
+            edits.push(IssuePatchEdit {
+                span: Span { start: span.start + start, end: span.start + i }, replacement: name.clone(),
+            })
+        }
+    }
+}
+
+priv fn rf_quote_edits(sql: str, span: Span, rules: RfOptions, spark: bool) -> Vec<IssuePatchEdit> {
+    if rules.prefer_quoted || !rf_allows(rules.quoting.quoted, .Other) { return [] }
+    let edits: Vec<IssuePatchEdit> = []
+    rf_scan_quotes(sql, span, rules, false, mut edits)
+    if spark {
+        rf_scan_quotes(sql, span, rules, true, mut edits)
+        edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
+    }
+    move edits
+}

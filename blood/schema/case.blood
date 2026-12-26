@@ -1,0 +1,180 @@
+namespace flowscope
+
+// Unicode character data © 1991–2026 Unicode, Inc. See UNICODE-LICENSE.txt.
+
+/// Unicode 17.0 SpecialCasing uppercase expansions, grouped by result.
+/// Blood's standard upper_char supplies the single-scalar mappings.
+priv fn schema_upper_expansion(c: u32) -> str {
+    match c {
+        0x00DF => "SS",
+        0x0149 => "ʼN",
+        0x01F0 => "J̌",
+        0x0390 | 0x1FD3 => "Ϊ́",
+        0x03B0 | 0x1FE3 => "Ϋ́",
+        0x0587 => "ԵՒ",
+        0x1E96 => "H̱",
+        0x1E97 => "T̈",
+        0x1E98 => "W̊",
+        0x1E99 => "Y̊",
+        0x1E9A => "Aʾ",
+        0x1F50 => "Υ̓",
+        0x1F52 => "Υ̓̀",
+        0x1F54 => "Υ̓́",
+        0x1F56 => "Υ̓͂",
+        0x1F80 | 0x1F88 => "ἈΙ",
+        0x1F81 | 0x1F89 => "ἉΙ",
+        0x1F82 | 0x1F8A => "ἊΙ",
+        0x1F83 | 0x1F8B => "ἋΙ",
+        0x1F84 | 0x1F8C => "ἌΙ",
+        0x1F85 | 0x1F8D => "ἍΙ",
+        0x1F86 | 0x1F8E => "ἎΙ",
+        0x1F87 | 0x1F8F => "ἏΙ",
+        0x1F90 | 0x1F98 => "ἨΙ",
+        0x1F91 | 0x1F99 => "ἩΙ",
+        0x1F92 | 0x1F9A => "ἪΙ",
+        0x1F93 | 0x1F9B => "ἫΙ",
+        0x1F94 | 0x1F9C => "ἬΙ",
+        0x1F95 | 0x1F9D => "ἭΙ",
+        0x1F96 | 0x1F9E => "ἮΙ",
+        0x1F97 | 0x1F9F => "ἯΙ",
+        0x1FA0 | 0x1FA8 => "ὨΙ",
+        0x1FA1 | 0x1FA9 => "ὩΙ",
+        0x1FA2 | 0x1FAA => "ὪΙ",
+        0x1FA3 | 0x1FAB => "ὫΙ",
+        0x1FA4 | 0x1FAC => "ὬΙ",
+        0x1FA5 | 0x1FAD => "ὭΙ",
+        0x1FA6 | 0x1FAE => "ὮΙ",
+        0x1FA7 | 0x1FAF => "ὯΙ",
+        0x1FB2 => "ᾺΙ",
+        0x1FB3 | 0x1FBC => "ΑΙ",
+        0x1FB4 => "ΆΙ",
+        0x1FB6 => "Α͂",
+        0x1FB7 => "Α͂Ι",
+        0x1FC2 => "ῊΙ",
+        0x1FC3 | 0x1FCC => "ΗΙ",
+        0x1FC4 => "ΉΙ",
+        0x1FC6 => "Η͂",
+        0x1FC7 => "Η͂Ι",
+        0x1FD2 => "Ϊ̀",
+        0x1FD6 => "Ι͂",
+        0x1FD7 => "Ϊ͂",
+        0x1FE2 => "Ϋ̀",
+        0x1FE4 => "Ρ̓",
+        0x1FE6 => "Υ͂",
+        0x1FE7 => "Ϋ͂",
+        0x1FF2 => "ῺΙ",
+        0x1FF3 | 0x1FFC => "ΩΙ",
+        0x1FF4 => "ΏΙ",
+        0x1FF6 => "Ω͂",
+        0x1FF7 => "Ω͂Ι",
+        0xFB00 => "FF",
+        0xFB01 => "FI",
+        0xFB02 => "FL",
+        0xFB03 => "FFI",
+        0xFB04 => "FFL",
+        0xFB05 | 0xFB06 => "ST",
+        0xFB13 => "ՄՆ",
+        0xFB14 => "ՄԵ",
+        0xFB15 => "ՄԻ",
+        0xFB16 => "ՎՆ",
+        0xFB17 => "ՄԽ",
+        _ => "",
+    }
+}
+
+/// A titlecase letter changes under both mappings but triggers neither of
+/// Rust's is_uppercase / is_lowercase guards on its own.
+priv fn schema_titlecase(c: u32) -> bool {
+    c == 0x01C5 || c == 0x01C8 || c == 0x01CB || c == 0x01F2 ||
+        (c >= 0x1F88 && c <= 0x1FAF && c % 16 >= 8) ||
+        c == 0x1FBC || c == 0x1FCC || c == 0x1FFC
+}
+
+// The reference normalizer uses Unicode 17.0. Blood 0.0.23 ships Unicode
+// 18.0 scalar mappings and regex.ucd ships 16.0 binary properties. Keep the
+// version differences here so a toolchain update can replace them together.
+priv fn schema_unicode18_mapping(c: u32) -> bool {
+    c == 0x0277 || c == 0x027C || c == 0xA7DD || c == 0xA7E2 ||
+        c == 0xAB4B || c == 0xAB4C || c == 0xAB6C || c == 0xAB6D ||
+        (c >= 0x1DF40 && c <= 0x1DF7F)
+}
+
+priv fn schema_case_property(property: str, c: u32) -> bool {
+    if c == 0x0295 { return false }
+    if c == 0xA7CE || c == 0xA7D2 || c == 0xA7D4 || (c >= 0x16EA0 && c <= 0x16EB8) {
+        return property == "Uppercase" || property == "Cased"
+    }
+    if c == 0xA7CF || c == 0xA7F1 || (c >= 0x16EBB && c <= 0x16ED3) {
+        return property == "Lowercase" || property == "Cased"
+    }
+    regex.ucd.in_script(property, c)
+}
+
+priv fn schema_case_ignorable(c: u32) -> bool {
+    (c >= 0x1ACF && c <= 0x1ADD) || (c >= 0x1AE0 && c <= 0x1AEB) ||
+        c == 0xA7F1 || c == 0x10EC5 || c == 0x10EFA || c == 0x10EFB ||
+        c == 0x11B60 || (c >= 0x11B62 && c <= 0x11B64) || c == 0x11B66 ||
+        c == 0x11DD9 || c == 0x16FF2 || c == 0x16FF3 || c == 0x1E6E3 ||
+        c == 0x1E6E6 || c == 0x1E6EE || c == 0x1E6EF || c == 0x1E6F5 ||
+        c == 0x1E6FF || regex.ucd.in_script("Case_Ignorable", c)
+}
+
+/// Final sigma depends on the preceding and following cased characters in the
+/// original spelling, skipping case-ignorable characters such as accents.
+priv fn schema_final_sigma(name: str, offset: u64) -> bool {
+    let i = offset
+    while i > 0 {
+        i = std.text.char_start_before(name, i)
+        let c = std.text.scalar_at(name, i)
+        if schema_case_ignorable(c) { continue }
+        if !schema_case_property("Cased", c) { return false }
+        let after: view str = name[offset + 2..name.len()]
+        for following in after.chars() {
+            if !schema_case_ignorable(following) {
+                return !schema_case_property("Cased", following)
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Full Unicode lowercase for callers that do not use the registry's
+/// dialect-specific case sensitivity or titlecase guard.
+pub fn unicode_lower(name: str) -> str {
+    schema_case(name, false, false)
+}
+
+priv fn schema_case(name: str, to_upper: bool, guard_titlecase: bool) -> str {
+    if std.text.is_ascii(name) {
+        return if to_upper { upper(name) } else { lower(name) }
+    }
+    let out = ""
+    let has_titlecase = false
+    for (offset, c) in name.char_indices() {
+        if schema_unicode18_mapping(c) {
+            out.push_char(c)
+            continue
+        }
+        if guard_titlecase && schema_titlecase(c) { has_titlecase = true }
+        if to_upper {
+            let expansion = schema_upper_expansion(c)
+            if expansion.is_empty() { out.push_char(std.text.upper_char(c)) }
+            else { out.push(expansion) }
+        } else if c == 0x0130 {
+            out.push("i̇")
+        } else if c == 0x03A3 && schema_final_sigma(name, offset) {
+            out.push("ς")
+        } else {
+            out.push_char(std.text.lower_char(c))
+        }
+    }
+    if has_titlecase {
+        let property = if to_upper { "Lowercase" } else { "Uppercase" }
+        for c in name.chars() {
+            if schema_case_property(property, c) { return out }
+        }
+        return name.clone()
+    }
+    out
+}

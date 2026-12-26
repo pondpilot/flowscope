@@ -1,0 +1,206 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum CpPolicy {
+    Consistent
+    Upper
+    Lower
+    Capitalise
+    Pascal
+    Camel
+    Snake
+}
+
+priv struct CpRule {
+    priv code: str
+    priv policy: CpPolicy
+    priv ignored: Set<str>
+    priv pattern: Option<Box<regex.Matcher>>
+}
+
+priv fn cp_rule(doc: LintInput, code: str) -> CpRule {
+    let options = lint_options(doc, code)
+    let extended = (options.get("extended_capitalisation_policy") ?? .Null).as_str()
+    let raw = if code == "LINT_CP_001" || (code == "LINT_CP_004" && extended.is_none()) {
+        (options.get("capitalisation_policy") ?? .Null).as_str() ?? ""
+    } else {
+        extended ?? ""
+    }
+    let policy: CpPolicy = match lower(raw) {
+        "upper" | "uppercase" => .Upper,
+        "lower" | "lowercase" => .Lower,
+        "capitalise" | "capitalize" => .Capitalise,
+        "pascal" | "pascalcase" => .Pascal,
+        "camel" | "camelcase" => .Camel,
+        "snake" | "snake_case" => .Snake,
+        _ => .Consistent,
+    }
+    let pattern = (options.get("ignore_words_regex") ?? .Null).as_str() ?? ""
+    CpRule {
+        code: code.clone(),
+        policy,
+        ignored: cp_ignored_words(options.get("ignore_words") ?? .Null),
+        pattern: cp_ignore_regex(pattern.trim()),
+    }
+}
+
+priv fn cp_ignored_words(raw: std.json.Value) -> Set<str> {
+    let ignored: Set<str> = []
+    let words: Vec<str> = []
+    if raw.is_array() {
+        for i in 0..raw.len() {
+            let .Some(item) = raw.at_view(i) else { return [] }
+            let .Some(word) = item.as_str() else { return [] }
+            words.push(word)
+        }
+    } else if raw.is_str() || raw.is_number() || raw.is_bool() {
+        words = (raw.as_str() ?? raw.encode()).split(",")
+    }
+    for word in words {
+        let normalized = upper(word.trim())
+        if !normalized.is_empty() { let _ = ignored.insert(normalized) }
+    }
+    move ignored
+}
+
+priv fn cp_ignore_regex(pattern: str) -> Option<Box<regex.Matcher>> {
+    if pattern.is_empty() { return .None }
+    let parsed = regex.parse_runtime("(?i)$pattern") catch { regex.Refused { .. } => return .None }
+    // Rust's regex crate rejects lookaround. Invalid patterns disable the filter.
+    if parsed.info().has_lookaround { return .None }
+    let matcher = regex.Matcher.from_parsed(parsed, budget: .Runtime) catch {
+        regex.Refused { .. } => return .None
+    }
+    .Some(Box.new(matcher))
+}
+
+priv fn cp_ignored(rule: CpRule, value: str) -> bool {
+    if rule.ignored.len() > 0 && rule.ignored.contains(upper(value)) { return true }
+    if rule.pattern is .Some(pattern) { return regex.is_match(pattern.view(), value) }
+    false
+}
+
+priv const CP_UPPER: u8 = 1
+priv const CP_LOWER: u8 = 2
+priv const CP_CAPITALISE: u8 = 4
+
+// A single uppercase letter fits both upper and capitalise. Keep both options
+// open until another token determines which style the document uses.
+priv fn cp_styles(value: str) -> u8 {
+    let seen = false
+    let styles = CP_UPPER | CP_LOWER | CP_CAPITALISE
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_upper(b) {
+            styles &= CP_UPPER | CP_CAPITALISE
+            if seen { styles &= CP_UPPER }
+        } else if std.text.is_ascii_lower(b) {
+            styles &= CP_LOWER | CP_CAPITALISE
+            if !seen { styles &= CP_LOWER }
+        } else {
+            continue
+        }
+        seen = true
+    }
+    if seen { styles } else { CP_UPPER | CP_LOWER }
+}
+
+priv fn cp_value(token: Token) -> str {
+    if token.kind == "quoted" { unquote(token.text) } else { token.text.clone() }
+}
+
+priv fn cp_refutes(value: str, policy: CpPolicy, mut possible: u8) -> bool {
+    match policy {
+        .Consistent => {
+            possible &= cp_styles(value)
+            possible == 0
+        },
+        .Capitalise => cp_styles(value) & CP_CAPITALISE == 0,
+        _ => value != cp_transform(value, policy),
+    }
+}
+
+priv fn cp_violates(tokens: [Token], indices: Vec<u64>, policy: CpPolicy) -> bool {
+    let possible = CP_UPPER | CP_LOWER | CP_CAPITALISE
+    for i in indices {
+        if cp_refutes(cp_value(tokens[i]), policy, mut possible) { return true }
+    }
+    false
+}
+
+priv fn cp_target(tokens: [Token], indices: Vec<u64>, rule: CpRule) -> CpPolicy {
+    if rule.policy != .Consistent { return rule.policy }
+    if rule.code == "LINT_CP_004" {
+        for i in indices {
+            let styles = cp_styles(cp_value(tokens[i]))
+            if styles & CP_UPPER != 0 { return .Upper }
+            if styles & CP_LOWER != 0 { return .Lower }
+        }
+        return .Lower
+    }
+
+    // Resolve the last possible style before the first contradiction. CP02's
+    // refutation uses the first character, even for identifiers beginning '_'.
+    let possible = CP_UPPER | CP_LOWER | CP_CAPITALISE
+    let last: CpPolicy = .Upper
+    for i in indices {
+        let value = cp_value(tokens[i])
+        let styles = cp_styles(value)
+        if styles == (CP_UPPER | CP_LOWER) { styles = CP_UPPER | CP_CAPITALISE }
+        if rule.code == "LINT_CP_002" && !value.is_empty() && !std.text.is_ascii_alpha(value.byte(0)) {
+            let end = std.text.decode_char(value, 0).len
+            if std.text.upper(value[..end]) != value[..end] || lower(value[end..].clone()) != value[end..] {
+                styles &= CP_UPPER | CP_LOWER
+            }
+        }
+        possible &= styles
+        if possible == 0 { break }
+        last = if possible & CP_UPPER != 0 {
+            .Upper
+        } else if possible & CP_LOWER != 0 {
+            .Lower
+        } else {
+            .Capitalise
+        }
+    }
+    last
+}
+
+priv fn cp_transform(value: str, policy: CpPolicy) -> str {
+    if policy == .Upper { return upper(value) }
+    if policy == .Lower { return lower(value) }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let all_upper = policy == .Snake && upper(value) == value
+    let first = true
+    let prev: u8 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let next = b
+        match policy {
+            .Capitalise => if std.text.is_ascii_alpha(b) {
+                next = if first { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }
+                first = false
+            },
+            .Pascal | .Camel => if !std.text.is_ascii_alnum(prev) {
+                next = if policy == .Pascal { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }
+            },
+            .Snake => {
+                // Rust applies these boundaries independently, so a digit
+                // before a capital in mixed case can introduce two underscores.
+                if !all_upper && std.text.is_ascii_upper(b) &&
+                    (std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev)) {
+                    out.push_byte('_')
+                }
+                if (std.text.is_ascii_digit(b) && std.text.is_ascii_alpha(prev)) ||
+                    (std.text.is_ascii_alpha(b) && std.text.is_ascii_digit(prev)) {
+                    out.push_byte('_')
+                }
+                next = std.text.ascii_lower(b)
+            },
+            _ => (),
+        }
+        out.push_byte(next)
+        prev = b
+    }
+    out.to_str() ?? value.clone()
+}

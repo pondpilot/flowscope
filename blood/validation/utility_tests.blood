@@ -1,0 +1,221 @@
+namespace flowscope
+
+// Many utility statements are valid SQL without a lineage model. Exercise
+// the parser independently of the analyzer's UNSUPPORTED_SYNTAX warning.
+priv fn check_utility(sql: str, dialect: str) fails { ValError } {
+    val_parse_once(sql, lex(sql, dialect), dialect)?
+}
+
+test "SHOW distinguishes scoped filters, SHOW CREATE and the variable form" {
+    check_utility("SHOW EXTENDED FULL COLUMNS FROM t FROM db LIKE 'a%'", "mysql")?
+    check_utility("SHOW SESSION STATUS WHERE variable_name LIKE 'Com_%'", "mysql")?
+    check_utility("SHOW CREATE EVENT db.refresh", "mysql")?
+    check_utility("SHOW FUNCTIONS 'tri*'", "databricks")?
+    check_utility("SHOW TIME ZONE; SHOW search_path", "postgres")?
+    check_utility("SHOW USER FUNCTIONS salesdb.max", "databricks")?
+    check_val_error("SHOW PARTITIONS t PARTITION (s = 4)", "databricks", "end of statement, found: =")
+    check_val_error("SHOW FUNCTIONS trim", "databricks", "end of statement, found: trim")
+    check_val_error("SHOW FUNCTIONS LIKE", "generic", "Expected: literal string, found: EOF")
+    check_val_error("SHOW FULL DATABASES", "mysql", "EXTENDED/FULL are not supported")
+    check_val_error("SHOW CREATE USER john", "mysql", "one of TABLE or TRIGGER or FUNCTION or PROCEDURE or EVENT or VIEW")
+}
+
+test "Snowflake SHOW filters precede IN and pagination follows the scope" {
+    check_utility("SHOW TERSE OBJECTS LIKE 'dim%' IN SCHEMA sales.staging STARTS WITH 'D' LIMIT 10 FROM 'E'", "snowflake")?
+    check_utility("SHOW SCHEMAS HISTORY IN DATABASE LIMIT 2", "snowflake")?
+    check_utility("SHOW MATERIALIZED VIEWS IN DATABASE STARTS WITH 'a'", "snowflake")?
+    check_utility("SHOW TABLES FROM db LIKE 'a%' LIMIT 5", "mysql")?
+    check_val_error("SHOW TABLES IN SCHEMA mine LIKE 'd%'", "snowflake", "end of statement, found: LIKE")
+    check_val_error("SHOW EXTERNAL TABLES HISTORY", "snowflake", "end of statement, found: HISTORY")
+    check_val_error("SHOW TABLES LIKE 'x' FROM db", "mysql", "a concrete value, found: db")
+    check_val_error("SHOW TABLES STARTS WITH :123L", "generic", "Expected: placeholder, found: 123L")
+}
+
+test "cursor commands consume a single cursor and FETCH checks direction and destination" {
+    check_utility("OPEN cur; FETCH NEXT FROM cur INTO rec.item; CLOSE cur; DEALLOCATE cur", "mssql")?
+    check_utility(r"FETCH BACKWARD ALL IN c; FETCH RELATIVE $1 FROM c; FETCH 2 FROM c; CLOSE ALL", "postgres")?
+    check_utility("FETCH FORWARD :count FROM cur; DEALLOCATE PREPARE p", "generic")?
+    check_val_error("FETCH FROM complex_cursor", "mssql", "a concrete value, found: FROM at Line: 1, Column: 7")
+    check_val_error("FETCH c INTO x", "mysql", "a concrete value, found: c")
+    check_val_error("FETCH FIRST c", "mssql", "Expected FROM or IN")
+    check_val_error("FETCH RELATIVE -2 FROM c", "mssql", "a value, found: -")
+    check_val_error("FETCH FORWARD FROM c", "postgres", "a concrete value, found: FROM")
+    check_val_error("FETCH :0xFF FROM c", "generic", "Expected: placeholder, found: X'FF'")
+    check_val_error("FETCH NEXT FROM c INTO @a, @b", "mssql", "end of statement, found: ,")
+    check_val_error("CLOSE GLOBAL pointy", "mssql", "end of statement, found: pointy")
+    check_val_error("OPEN cur FOR SELECT a FROM t", "oracle", "end of statement, found: FOR")
+    check_val_error("DEALLOCATE PREPARE", "mysql", "identifier, found: EOF")
+}
+
+test "PRAGMA distinguishes SQL values from its supported argument types" {
+    check_utility("PRAGMA db.cache_size = 22; PRAGMA main.table_info('t'); PRAGMA schema_version", "sqlite")?
+    check_utility(r"PRAGMA x=?3; PRAGMA x(:param); PRAGMA x=@param; PRAGMA x=$name", "sqlite")?
+    check_utility("PRAGMA encoding = \"UTF-8\"", "sqlite")?
+    check_val_error("PRAGMA x = ON", "sqlite", "a concrete value, found: ON")
+    check_val_error("PRAGMA x = -5", "sqlite", "a value, found: -")
+    check_val_error("PRAGMA x = TRUE", "sqlite", "number or string or ? placeholder, found: TRUE")
+    check_val_error("PRAGMA x = 0xff", "sqlite", "number or string or ? placeholder, found: X'ff'")
+    check_val_error("PRAGMA a=:/*bind*/p", "generic", "placeholder, found: /*bind*/ at Line: 1, Column: 11")
+    check_val_error(r"PRAGMA x = $$body$$", "postgres", r"number or string or ? placeholder, found: $$body$$")
+    check_val_error("PRAGMA x(1,2)", "sqlite", "Expected: ), found: ,")
+}
+
+test "T-SQL statement bodies own the semicolons after RETURN, RAISERROR and FETCH" {
+    check_utility("CREATE FUNCTION f(@x int) RETURNS int AS BEGIN RAISERROR ('msg', 16, 2); RETURN @x + 1; END", "mssql")?
+    check_utility("WHILE @@FETCH_STATUS = 0 BEGIN FETCH NEXT FROM @cur; END", "mssql")?
+    check_utility("RAISERROR ('%s', 10, 1, @msg) WITH LOG, NOWAIT, SETERROR; RETURN", "mssql")?
+    check_val_error("CREATE FUNCTION f() RETURNS int AS BEGIN RETURN @x + @y END", "mssql", "Expected: ;, found: END at Line: 1, Column: 57")
+    check_val_error("CREATE FUNCTION f() RETURNS int AS BEGIN RAISERROR ('boom', 16, 2) END", "mssql", "Expected: ;, found: END")
+    check_val_error("WHILE @@FETCH_STATUS = 0 BEGIN FETCH NEXT FROM @cur END", "mssql", "Expected: ;, found: END")
+    check_val_error("RAISERROR ('msg', 16)", "mssql", "Expected: ,, found: )")
+    check_val_error("RAISERROR (5, 0, 0) WITH x", "mssql", "one of LOG or NOWAIT or SETERROR, found: x")
+    check_val_error("RAISERROR (5, 0, 0) ROLLBACK", "mssql", "end of statement, found: ROLLBACK")
+    check_val_error("RETURN value +", "mssql", "end of statement, found: value")
+}
+
+test "RAISE and PRINT leave trailing tokens to the outer parser" {
+    check_utility("RAISE; RAISE USING MESSAGE = 'problem'; RAISE error_code", "bigquery")?
+    check_utility("ASSERT x = 1 AS 'message'; PRINT 'ok'", "generic")?
+    check_val_error("RAISE USING MESSAGE 4", "generic", "Expected: =, found: 4")
+    check_val_error("RAISE EXCEPTION 'err'", "postgres", "end of statement, found: 'err'")
+    check_val_error("PRINT 1 AS message", "mssql", "end of statement, found: AS")
+}
+
+test "bare RETURN and RAISE probe the expression within the shared recursion limit" {
+    let prefix = ""
+    for _ in 0..48 { prefix.push("PREPARE s AS ") }
+    check_utility("${prefix}RETURN;", "generic")?
+    prefix.push("PREPARE s AS ")
+    check_val_error("${prefix}RETURN;", "generic", "recursion limit exceeded")
+    check_val_error("${prefix}RAISE", "generic", "recursion limit exceeded")
+}
+
+test "RESET and DISCARD stop at the requested session setting" {
+    check_utility("RESET ALL; RESET app.setting; DISCARD PLANS; DISCARD TEMPORARY", "postgres")?
+    check_val_error("RESET SESSION AUTHORIZATION", "postgres", "end of statement, found: AUTHORIZATION")
+    check_val_error("RESET MASTER TO 1234", "mysql", "end of statement, found: TO")
+    check_val_error("DISCARD unknown", "postgres", "ALL, PLANS, SEQUENCES, TEMP or TEMPORARY after DISCARD")
+}
+
+test "ANALYZE supports column lists and Hive clauses with optional table names" {
+    check_utility("ANALYZE; ANALYZE TABLE; ANALYZE public.t (a, b)", "postgres")?
+    check_utility("ANALYZE TABLE sales PARTITION (ds='today') COMPUTE STATISTICS FOR COLUMNS x, y NOSCAN CACHE METADATA", "hive")?
+    check_utility("ANALYZE TABLE students COMPUTE STATISTICS FOR COLUMNS", "databricks")?
+    check_utility("ANALYZE t(a,)", "duckdb")?
+    check_val_error("ANALYZE TABLE a, b", "mysql", "end of statement, found: ,")
+    check_val_error("ANALYZE VERBOSE foo", "postgres", "end of statement, found: foo")
+    check_val_error("ANALYZE (VERBOSE) t", "postgres", "end of statement, found: (")
+    check_val_error("ANALYZE t (col,)", "postgres", "identifier, found: )")
+    check_val_error("ANALYZE t FOR COLUMNS col,", "hive", "end of statement, found: col")
+    check_val_error("ANALYZE t FOR ALL COLUMNS", "databricks", "COLUMNS, found: ALL")
+    check_val_error("ANALYZE t COMPUTE", "hive", "STATISTICS, found: EOF")
+    check_val_error("ANALYZE t.", "generic", "end of statement, found: t")
+}
+
+test "VACUUM and OPTIMIZE consume their ordered maintenance clauses" {
+    check_utility("VACUUM; VACUUM FULL; VACUUM FULL ANALYZE", "postgres")?
+    check_utility("VACUUM SORT ONLY db.t TO 95 PERCENT BOOST; VACUUM DELETE ONLY", "redshift")?
+    check_utility("VACUUM REINDEX a; VACUUM RECLUSTER b", "redshift")?
+    check_val_error("VACUUM (FULL, FREEZE) t", "postgres", "end of statement, found: (")
+    check_val_error("VACUUM t1, t2", "postgres", "end of statement, found: ,")
+    check_val_error("VACUUM t TO 95", "redshift", "PERCENT, found: EOF")
+    check_val_error("VACUUM events DRY RUN", "databricks", "end of statement, found: DRY")
+    check_utility("OPTIMIZE TABLE logs ON CLUSTER cl PARTITION ID 'q1' FINAL DEDUPLICATE BY x", "clickhouse")?
+    check_utility("OPTIMIZE TABLE t PARTITION toYYYYMM(d) DEDUPLICATE", "generic")?
+    check_val_error("OPTIMIZE TABLE t DEDUPLICATE BY", "clickhouse", "an expression, found: EOF")
+}
+
+test "ATTACH accepts a file expression or DuckDB extension options by dialect" {
+    check_utility("ATTACH DATABASE 'base' || '.db' AS aux", "sqlite")?
+    check_utility("ATTACH ? AS aux", "generic")?
+    check_utility("ATTACH DATABASE IF NOT EXISTS 'disk.db' AS aux (TYPE sqlite, READ_ONLY TRUE); DETACH DATABASE IF EXISTS aux", "duckdb")?
+    check_utility("ATTACH 'disk.db' (READ_ONLY); DETACH aux", "duckdb")?
+    check_val_error("ATTACH 'disk.db'", "sqlite", "Expected: AS, found: EOF")
+    check_val_error("ATTACH RLS POLICY policy_name ON TABLE t TO PUBLIC", "redshift", "Expected: AS, found: POLICY")
+    check_val_error("ATTACH 'db' (READ_ONLY=TRUE)", "duckdb", "expected one of: ')', ',', found: =")
+    check_val_error("ATTACH 'db' (TYPE)", "duckdb", "identifier, found: )")
+    check_val_error("ATTACH 'db' (READ_ONLY,)", "duckdb", "READ_ONLY, TYPE, found: )")
+    check_val_error("DETACH DATABASE aux", "sqlite", "an SQL statement, found: DETACH")
+}
+
+test "LOAD parses extensions or the Hive file import grammar" {
+    check_utility("INSTALL httpfs; LOAD httpfs", "duckdb")?
+    check_utility(r"LOAD '$libdir/module'", "postgres")?
+    check_utility("LOAD DATA LOCAL INPATH 'src' OVERWRITE INTO TABLE db.t PARTITION (x=1) INPUTFORMAT 'fmt' SERDE 'serde'", "hive")?
+    check_val_error("LOAD DATA INFILE 'a' INTO TABLE t", "mysql", "an extension name after `LOAD`, found: INFILE")
+    check_val_error("LOAD DATA INTO t FROM FILES(format='AVRO')", "bigquery", "an extension name after `LOAD`, found: INTO")
+    check_val_error("LOAD DATA LOCAL INPATH 'a' INTO TABLE t", "generic", "end of statement, found: LOCAL")
+    check_val_error("LOAD DATA INPATH 'a' INTO TABLE t INPUTFORMAT 'fmt'", "hive", "SERDE, found: EOF")
+    check_val_error("INSTALL httpfs FROM core", "duckdb", "end of statement, found: FROM")
+    check_val_error("EXPLAIN LOAD DATA LOCAL INPATH 'x' INTO TABLE t", "databricks", "end of statement, found: DATA")
+    check_utility("MSCK REPAIR TABLE example SYNC PARTITIONS; MSCK TABLE db.t PARTITIONS", "hive")?
+    check_val_error("MSCK TABLE example ADD", "hive", "end of statement, found: ADD")
+}
+
+test "CACHE and EXPORT DATA check options and validate the query body" {
+    check_utility("CACHE LAZY TABLE db.cached OPTIONS ('storageLevel' = 'DISK_ONLY') AS SELECT a FROM t", "databricks")?
+    check_utility("CACHE TABLE t SELECT 1; UNCACHE TABLE IF EXISTS db.t", "databricks")?
+    check_utility("CACHE TABLE existing", "generic")?
+    check_val_error("CACHE TABLE t; SELECT 2", "generic", "a QUERY statement, found: ;")
+    check_utility("CACHE TABLE t OPTIONS (,) SELECT 2", "duckdb")?
+    check_val_error("CACHE TABLE t OPTIONS (,) SELECT 2", "generic", "identifier, found: ,")
+    check_val_error("CACHE TABLE t OPTIONS ('storageLevel' 'DISK_ONLY') SELECT a FROM t", "databricks", "Expected: =, found: 'DISK_ONLY'")
+    check_val_error("CACHE LAZY", "generic", "a `TABLE` keyword, found: LAZY")
+    check_val_error("CACHE TABLE t AS", "generic", "a subquery in the query body, found: EOF")
+    check_val_error("UNCACHE IF EXISTS t", "databricks", "TABLE, found: IF")
+    check_utility("EXPORT DATA WITH CONNECTION project.region.conn OPTIONS(uri='gs://dir/*',format='PARQUET') AS SELECT a FROM t", "bigquery")?
+    check_val_error("EXPORT DATA OPTIONS() AS SELECT 1", "bigquery", "identifier, found: )")
+    check_val_error("EXPORT DATA OPTIONS(format='CSV') SELECT 1", "bigquery", "AS, found: SELECT")
+}
+
+test "FLUSH allows one target and the special TABLES list in MySQL and generic" {
+    check_utility("FLUSH NO_WRITE_TO_BINLOG BINARY LOGS; FLUSH LOCAL RELAY LOGS FOR CHANNEL my_channel", "mysql")?
+    check_utility("FLUSH TABLES table1, `foo`.`bar` WITH READ LOCK", "mysql")?
+    check_utility("FLUSH TABLES db.foo, bar FOR EXPORT", "generic")?
+    check_utility("FLUSH LOGS; SELECT 2", "mysql")?
+    check_val_error("FLUSH TABLES a; SELECT 2", "mysql", "end of statement, found: SELECT")
+    // sqlparser 0.61 unwraps the channel name. A missing name should
+    // surface the identifier error without terminating the host.
+    check_val_error("FLUSH RELAY LOGS FOR CHANNEL", "mysql", "identifier, found: EOF")
+    check_val_error("FLUSH LOCAL PRIVILEGES, OPTIMIZER_COSTS", "mysql", "end of statement, found: ,")
+    check_val_error("FLUSH TABLES foo,", "generic", "identifier, found: EOF")
+    check_val_error("FLUSH SLOW", "mysql", "BINARY LOGS, ENGINE LOGS, ERROR LOGS")
+    check_val_error("FLUSH LOGS", "postgres", "Unsupported statement FLUSH at Line: 1, Column: 7")
+}
+
+test "MySQL table locks and KILL enforce dialect, modifiers and target" {
+    check_utility("LOCK TABLES t a READ LOCAL, u AS v LOW_PRIORITY WRITE; UNLOCK TABLES", "mysql")?
+    check_val_error("LOCK TABLES t", "mysql", "an lock type in LOCK TABLES, found: EOF")
+    check_val_error("LOCK TABLES t AS", "mysql", "an identifier after AS, found: EOF")
+    check_val_error("LOCK TABLES t READ", "generic", "an SQL statement, found: LOCK")
+    check_val_error("UNLOCK TABLES t", "mysql", "end of statement, found: t")
+    check_utility("KILL MUTATION 42", "clickhouse")?
+    check_utility("KILL 1; KILL QUERY 2; KILL CONNECTION 3", "mysql")?
+    check_utility("KILL CONNECTION 12L", "generic")?
+    check_val_error("KILL MUTATION 42", "mysql", "Unsupported type for KILL, allowed: CONNECTION | QUERY")
+    check_val_error("KILL QUERY 1.2", "mysql", "Could not parse '1.2' as u64")
+    check_val_error("KILL QUERY 0xAF", "generic", "Expected: literal int, found: X'AF'")
+}
+
+test "stage patterns and notification payloads require literal strings" {
+    check_utility("LIST @db.stage/path PATTERN='.*csv'", "snowflake")?
+    check_val_error(r"RM @foo.foo PATTERN=$bar", "snowflake", r"Expected: literal string, found: $bar at Line: 1, Column: 21")
+    check_utility("LISTEN events; NOTIFY events, 'ready'; UNLISTEN *", "postgres")?
+    check_val_error("LISTEN *", "postgres", "identifier, found: *")
+    check_val_error("UNLISTEN 123", "postgres", "wildcard or identifier, found: 123")
+    check_val_error("NOTIFY events, NULL", "postgres", "literal string, found: NULL")
+}
+
+test "EXPLAIN options, PREPARE signatures and RENAME use typed lists" {
+    check_utility("EXPLAIN (ANALYZE, BUFFERS, COSTS false, FORMAT JSON) SELECT * FROM t", "postgres")?
+    check_utility("EXPLAIN FORMAT=JSON SELECT 1; EXPLAIN ANALYZE VERBOSE FORMAT TREE SELECT 2", "mysql")?
+    check_utility("DESCRIBE (SELECT x FROM t); DESC (SELECT 1)", "duckdb")?
+    check_val_error("EXPLAIN FORMAT XML SELECT 1", "mysql", "fileformat, found: XML")
+    check_val_error("EXPLAIN (ANALYZE, FORMAT = JSON) SELECT 1", "postgres", "an expression, found: =")
+    check_val_error("EXPLAIN (ANALYZE,) SELECT 1", "postgres", "identifier, found: )")
+    check_utility("EXPLAIN (ANALYZE,) SELECT 1", "duckdb")?
+    check_utility(r"PREPARE p(int, text) AS SELECT $1, $2; DEALLOCATE p", "postgres")?
+    check_val_error("PREPARE p() AS SELECT 1", "postgres", "a data type name, found: )")
+    check_utility("RENAME TABLE a TO b, x TO y,", "duckdb")?
+    check_val_error("RENAME TABLE a TO b,", "mysql", "identifier, found: EOF")
+}

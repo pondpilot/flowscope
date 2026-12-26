@@ -1,0 +1,55 @@
+namespace flowscope
+
+/// Split without allocating a token for each input character. This scan is
+/// deliberately permissive across dialects, even for incomplete editor text.
+pub fn split_statements(request: StatementSplitRequest) -> StatementSplitResult {
+    let n = request.sql.len()
+    if n > 10_485_760 {
+        return StatementSplitResult {
+            error: .Some("SQL exceeds maximum length of 10485760 bytes ($n bytes provided)")
+        }
+    }
+    StatementSplitResult { statements: statement_spans(request.sql, request.dialect) }
+}
+
+pub fn statement_spans(sql: str, dialect: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let n = sql.len()
+    let start = n
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        let next: u8 = if i + 1 < n { sql.byte(i + 1) } else { 0 }
+        if lex_trim_byte(b) {
+            i += 1
+        } else if b == '#' || (b == '-' && next == '-') {
+            i = lex_line_end(sql, i + 1)
+        } else if b == '/' && next == '*' {
+            i = lex_block(sql, i, false).end
+        } else if b == ';' {
+            lex_push_span(mut spans, sql, start, i)
+            start = n
+            i += 1
+        } else {
+            if start == n { start = i }
+            match b {
+                '\'' | '"' | '`' | '[' => i = lex_quoted(sql, i, false).end,
+                '$' => i = std.num.max(i + 1, lex_dollar(sql, i, false).end),
+                _ => i += 1,
+            }
+        }
+    }
+    lex_push_span(mut spans, sql, start, n)
+    if dialect == "mssql" { return lex_mssql_batches(sql, move spans) }
+    move spans
+}
+
+priv fn lex_trim_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn lex_push_span(mut spans: Vec<Span>, sql: str, start: u64, limit: u64) {
+    let end = limit
+    while start < end && lex_trim_byte(sql.byte(end - 1)) { end -= 1 }
+    if start < end { spans.push(Span { start, end }) }
+}

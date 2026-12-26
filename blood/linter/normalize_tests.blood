@@ -1,0 +1,48 @@
+namespace flowscope
+
+priv fn lint_test_issue(code: str, index: u64, span: Option<Span>) -> Issue {
+    Issue { code: code.clone(), severity: "warning", message: "test", statement_index: .Some(index), span }
+}
+
+test "lint aggregation orders located diagnostics and retains distinct spanless findings" {
+    let span = Span { start: 1, end: 4 }
+    let a = lint_test_issue("LINT_AL_001", 0, .Some(span))
+    let b = lint_test_issue("LINT_ST_002", 0, .Some(span))
+    let c = lint_test_issue("LINT_ST_002", 0, .None)
+    let d = lint_test_issue("LINT_CV_001", 1, .Some(span))
+    let e = lint_test_issue("LINT_LT_001", 0, .Some(span))
+    e.severity = "error"
+    let issues: Vec<Issue> = [d.clone(), c.clone(), b.clone(), a.clone(), e.clone(), a.clone(), c.clone()]
+    lint_normalize(mut issues)
+    assert issues == [e, a, b, c.clone(), c, d]
+}
+
+test "lint aggregation compares fix safety and every edit before deduplicating" {
+    let span = Span { start: 2, end: 3 }
+    let issue = lint_test_issue("LINT_CV_001", 0, .Some(span))
+    let issues: Vec<Issue> = []
+    for applicability in ["unsafe", "safe", "displayOnly", "safe"] {
+        for replacement in ["y", "x"] {
+            let fixed = issue.clone()
+            fixed.autofix = .Some(IssueAutofix {
+                applicability: applicability.clone(),
+                edits: [
+                    IssuePatchEdit { span, replacement: "prefix" },
+                    IssuePatchEdit { span, replacement: replacement.clone() },
+                ],
+            })
+            issues.push(fixed)
+        }
+    }
+    issues.push(issue.clone())
+    lint_normalize(mut issues)
+    assert issues.len() == 7
+    assert issues[0] == issue
+    let kinds: Vec<str> = ["safe", "unsafe", "displayOnly"]
+    for i in 1..issues.len() {
+        let fix = issues[i].autofix.clone().get()?
+        assert fix.applicability == kinds[(i - 1) / 2]
+        assert fix.edits[0].replacement == "prefix"
+        assert fix.edits[1].replacement == (if i % 2 == 1 { "x" } else { "y" })
+    }
+}

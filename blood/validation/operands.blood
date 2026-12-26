@@ -1,0 +1,380 @@
+namespace flowscope
+
+priv fn val_prefix(mut p: ValParser) fails { ValError } {
+    if p.i >= p.t.len() || val_backtick_unsupported(p.t[p.i], p.dialect) {
+        fail val_expected(p, "an expression")
+    }
+    match val_key(p) {
+        "(" => {
+            p.i += 1
+            if val_key(p) == "SELECT" || val_key(p) == "WITH" {
+                val_query(mut p)?
+            } else { val_expr_list(mut p)? }
+            val_need(mut p, ")")?
+        },
+        "[" => val_array(mut p, false)?,
+        "{" => val_brace(mut p)?,
+        "NULL" => p.i += 1,
+        "TRUE" | "FALSE" if p.dialect != "mssql" && p.dialect != "oracle" => p.i += 1,
+        "USER" | "CURRENT_USER" | "SESSION_USER" | "CURRENT_CATALOG"
+            if p.dialect == "generic" || p.dialect == "postgres" => p.i += 1,
+        "+" | "-" | "~" => {
+            p.i += 1
+            val_subexpr(mut p, 40)?
+        },
+        "!" if p.dialect == "hive" => {
+            p.i += 1
+            val_subexpr(mut p, 15)?
+        },
+        "@" | "|/" | "||/" | "!!" if p.dialect == "postgres" => {
+            p.i += 1
+            val_subexpr(mut p, 30)?
+        },
+        "#" | "@-@" | "@@" | "?-" | "?|" if p.dialect == "postgres" || p.dialect == "redshift" => {
+            p.i += 1
+            val_subexpr(mut p, 30)?
+        },
+        _ if val_question_param(p) => p.i += 1,
+        ":" | "@" => val_value(mut p)?,
+        "NOT" => {
+            p.i += 1
+            if val_key(p) == "(" && ((val_next(p) is ")" | "DISTINCT" | "ALL") || val_call_only_star(p)) {
+                val_arguments(mut p)?
+            } else if p.i < p.t.len() && val_key(p) != "," && val_key(p) != ")" {
+                let start = p.i
+                let level = p.level
+                if (try val_not_operand(mut p)) is .Err(e) {
+                    if e.text == "recursion limit exceeded" { fail e }
+                    p.level = level
+                    if p.t[start].text == "(" {
+                        if !(val_group_call_tail(mut p, start) ?? false) { fail e }
+                    } else { p.i = start }
+                }
+            }
+        },
+        "PRIOR" if p.connect_by => {
+            p.i += 1
+            let start = p.i
+            let level = p.level
+            if (try val_subexpr(mut p, 30)) is .Err(error) {
+                if error.text == "recursion limit exceeded" { fail error }
+                p.level = level
+                p.i = start
+            }
+        },
+        "EXISTS" if p.dialect != "databricks" || (val_at(p.t, p.i + 2) is "SELECT" | "WITH") => {
+            p.i += 1
+            val_need(mut p, "(")?
+            val_derived(mut p)?
+        },
+        "CASE" if val_next(p) == "(" && !val_case_ahead(p) => {
+            p.i += 1
+            val_arguments(mut p)?
+        },
+        "CASE" => {
+            let start = p.i
+            let level = p.level
+            if (try val_case(mut p)) is .Err(e) {
+                if e.text == "recursion limit exceeded" { fail e }
+                // A failed special-expression parse may instead be the
+                // unquoted identifier CASE, as in SELECT t.case FROM t.
+                p.level = level
+                if val_at(p.t, start + 1) == "(" {
+                    if !(val_case_call(mut p, start) ?? false) { fail e }
+                } else { p.i = start + 1 }
+            }
+        },
+        "INTERVAL" => {
+            val_interval(mut p)?
+            return
+        },
+        "TRIM" if val_next(p) != "(" => {
+            p.i += 1
+            fail val_expected(p, "(")
+        },
+        _ if p.dialect == "redshift" && p.t[p.i].upper.starts_with("E'") => fail val_expected(p, "an expression"),
+        "LAMBDA" if p.dialect is "generic" | "duckdb" | "clickhouse" | "databricks" => {
+            p.i += 1
+            let start = p.i
+            let level = p.level
+            if (try val_lambda(mut p)) is .Err(e) {
+                if e.text == "recursion limit exceeded" { fail e }
+                p.i = start
+                p.level = level
+                if val_key(p) == "(" { val_arguments(mut p)? }
+            }
+        },
+        _ if (p.dialect == "mysql" || p.dialect == "redshift") && val_plain_literal(p) => {
+            p.i += 1
+            val_concat_literals(mut p)
+        },
+        _ if val_kind(p, "number") || val_kind(p, "string") => p.i += 1,
+        _ if val_ident_at(p) => { if val_word_operand(mut p)? { return } },
+        _ => fail val_expected(p, "an expression"),
+    }
+    // Only an ordinary expression prefix can acquire a collation. Typed
+    // literals, compound fields and subscripts need enclosing parentheses.
+    if val_take(mut p, "COLLATE") { val_name(mut p)? }
+}
+
+// NOT EXISTS introduces a subquery even in Databricks, where an
+// unnegated EXISTS may instead call a higher-order array function.
+priv fn val_not_operand(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "EXISTS") {
+        val_need(mut p, "(")?
+        val_derived(mut p)?
+    } else { val_subexpr(mut p, 15)? }
+}
+
+priv fn val_lambda(mut p: ValParser) fails { ValError } {
+    if val_key(p) == "(" { val_names(mut p)? }
+    else {
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+    }
+    val_need(mut p, ":")?
+    val_expr(mut p)?
+}
+
+priv fn val_concat_literals(mut p: ValParser) {
+    while val_plain_literal(p) && (p.dialect == "mysql" || p.t[p.i].newline_before) { p.i += 1 }
+}
+
+priv fn val_case(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_key(p) != "WHEN" { val_expr(mut p)? }
+    val_need(mut p, "WHEN")?
+    loop {
+        val_expr(mut p)?
+        val_need(mut p, "THEN")?
+        val_expr(mut p)?
+        if !val_take(mut p, "WHEN") { break }
+    }
+    if val_take(mut p, "ELSE") { val_expr(mut p)? }
+    val_need(mut p, "END")?
+}
+
+priv fn val_question_param(p: ValParser) -> bool {
+    p.dialect != "postgres" && p.dialect != "redshift" && val_key(p).starts_with("?")
+}
+
+// A typed literal takes a SQL value, including a parameter. A type name
+// by itself can still be a column or a function such as DATE(created_at).
+priv fn val_take_value(mut p: ValParser) -> bool {
+    if val_kind(p, "string") || val_kind(p, "number") || val_question_param(p) ||
+        (val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"")) ||
+        val_key(p) == "NULL" || ((val_key(p) == "TRUE" || val_key(p) == "FALSE") &&
+            p.dialect != "oracle" && p.dialect != "mssql") {
+        let concat = (p.dialect == "mysql" || p.dialect == "redshift") && val_plain_literal(p)
+        p.i += 1
+        if concat { val_concat_literals(mut p) }
+        return true
+    }
+    if (val_key(p) == ":" || val_key(p) == "@") && p.i + 1 < p.t.len() &&
+        p.t[p.i].end == p.t[p.i + 1].start &&
+        (p.t[p.i + 1].ident() || (p.t[p.i + 1].kind == "number" &&
+            !p.t[p.i + 1].text.ends_with("L") && !p.t[p.i + 1].text.starts_with("0x"))) {
+        p.i += 2
+        return true
+    }
+    false
+}
+
+priv fn val_value(mut p: ValParser) fails { ValError } {
+    if val_take_value(mut p) { return }
+    if val_kind(p, "word") { fail val_expected(p, "a concrete value") }
+    if val_kind(p, "quoted") { fail val_expected(p, "A value?") }
+    if val_take(mut p, ":") || val_take(mut p, "@") {
+        let after = p.t[p.i - 1].end
+        if after < p.sql.len() && (p.i == p.t.len() || p.t[p.i].start > after) &&
+            p.sql.is_char_boundary(after) {
+            // Placeholder names must be adjacent. Restore the first
+            // skipped trivia token so errors point to it, not the name.
+            let (end, kind) = lex_read(p.sql, after, p.dialect, 0, true)
+            if kind == "space" {
+                let found = match p.sql.byte(after) {
+                    '\r' | '\n' => "\n",
+                    '\t' => "\t",
+                    _ => " ",
+                }
+                fail ValError { text: "Expected: placeholder, found: $found", offset: .Some(after) }
+            }
+            if kind == "comment" {
+                if !p.sql[after..end].starts_with("/*") {
+                    if end < p.sql.len() && p.sql.byte(end) == '\r' { end += 1 }
+                    if end < p.sql.len() && p.sql.byte(end) == '\n' { end += 1 }
+                }
+                fail ValError { text: "Expected: placeholder, found: ${p.sql[after..end]}", offset: .Some(after) }
+            }
+        }
+        fail val_expected(p, "placeholder")
+    }
+    fail val_expected(p, "a value")
+}
+
+// On a failed prefix probe leave the cursor immediately after the name.
+priv fn val_typed_prefix(mut p: ValParser, start: u64) -> bool {
+    if !val_type_candidate(p, start) { return false }
+    p.i = start
+    if (val_checked_type(mut p) ?? false) && val_take_value(mut p) { return true }
+    p.i = start + 1
+    false
+}
+
+priv fn val_geometric(token: Token, dialect: str) -> bool {
+    (dialect == "postgres" || dialect == "redshift") &&
+        (token.upper is "CIRCLE" | "BOX" | "PATH" | "LINE" | "LSEG" | "POINT" | "POLYGON")
+}
+
+// Return true if this prefix terminates before a possible COLLATE.
+priv fn val_word_operand(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    p.i += 1
+    if p.t[start].text.starts_with("_") && (val_plain_literal(p) ||
+        (val_kind(p, "string") && val_key(p).starts_with("X'")) ||
+        (val_kind(p, "number") && p.t[p.i].text.starts_with("0x"))) {
+        p.i += 1
+        return false
+    }
+    // MySQL's BINARY prefix takes a full expression. Only try a precision
+    // for a numeric argument, leaving ordinary BINARY(expr) calls intact.
+    if p.dialect == "mysql" && p.t[start].word("BINARY") {
+        let level = p.level
+        if (try val_precision(mut p)).is_ok() {
+            let .Err(e) = try val_expr(mut p) else { return true }
+            if e.text == "recursion limit exceeded" { fail e }
+        }
+        p.i = start + 1
+        p.level = level
+    } else if val_typed_prefix(mut p, start) { return true }
+    // PostgreSQL geometry names introduce value expressions, distinct
+    // from ordinary type prefixes. POINT(x, y) remains a regular call.
+    if val_geometric(p.t[start], p.dialect) {
+        if val_take_value(mut p) { return false }
+        if val_key(p) == "(" {
+            let _ = val_regular_call(mut p, val_expected(p, "a value"), true)?
+        }
+        return true
+    }
+    if p.t[start].word("STRUCT") &&
+        (p.dialect == "bigquery" || p.dialect == "generic" || p.dialect == "databricks") {
+        val_struct_literal(mut p)?
+        return false
+    }
+    if p.t[start].word("ARRAY") && val_key(p) == "[" {
+        val_array(mut p, true)?
+    } else if p.t[start].word("MAP") && val_key(p) == "{" && (p.dialect == "generic" || p.dialect == "duckdb") {
+        let level = p.level
+        if (try val_dictionary(mut p, true)) is .Err(error) {
+            if error.text == "recursion limit exceeded" { fail error }
+            // MAP is also an identifier. If the literal is incomplete,
+            // leave the opening brace for the enclosing syntax check.
+            p.i = start + 1
+            p.level = level
+        }
+    } else if val_key(p) == "(" {
+        if val_outer_join(mut p) { return false }
+        let _ = val_invocation(mut p, start)?
+        if p.t[start].word("MATCH") && (p.dialect == "mysql" || p.dialect == "generic") &&
+            val_key(p) == "AGAINST" {
+            let before = p.i
+            if (try val_against(mut p)).is_err() { p.i = before }
+        }
+    }
+    false
+}
+
+priv fn val_array(mut p: ValParser, named: bool) fails { ValError } {
+    val_need(mut p, "[")?
+    if val_take(mut p, "]") || (p.dialect == "duckdb" && val_pair(mut p, ",", "]")) { return }
+    if !named {
+        val_expr(mut p)?
+        val_array_tail(mut p)?
+        return
+    }
+    // ARRAY can itself be an identifier with a subscript. The two parses
+    // share their first operand up to the colon's binding power. Keep that
+    // boundary so a failed array does not reparse a nested expression.
+    let path = p.dialect == "redshift" || p.dialect == "snowflake"
+    let omitted = !path && val_key(p) == ":"
+    if omitted {
+        let start = p.i
+        if !val_take_value(mut p) {
+            val_slice_suffix(mut p)?
+            return
+        }
+        let call = val_key(p) == "("
+        p.i = start
+        if call {
+            val_slice_suffix(mut p)?
+            return
+        }
+    }
+    val_subexpr(mut p, if path { 0 } else { val_slice_power(p) })?
+    if val_take(mut p, "]") { return }
+    let first_end = p.i
+    let level = p.level
+    if (try val_array_rest(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        p.i = first_end
+        p.level = level
+        if path { fail val_expected(p, "]") }
+        if omitted { val_slice_stride(mut p)? } else { val_slice_suffix(mut p)? }
+    }
+}
+
+priv fn val_array_rest(mut p: ValParser) fails { ValError } {
+    if val_key(p) != "," {
+        val_enter(mut p)?
+        let _ = val_infix(mut p, 0)?
+        p.level -= 1
+    }
+    val_array_tail(mut p)?
+}
+
+priv fn val_array_tail(mut p: ValParser) fails { ValError } {
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_expr(mut p)?
+    }
+    val_need(mut p, "]")?
+}
+
+priv fn val_dictionary(mut p: ValParser, map: bool) fails { ValError } {
+    val_need(mut p, "{")?
+    if !val_take(mut p, "}") {
+        loop {
+            if map { val_subexpr(mut p, 21)? } else { val_ident(mut p)? }
+            val_need(mut p, ":")?
+            val_expr(mut p)?
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+        val_need(mut p, "}")?
+    }
+}
+
+priv fn val_interval_unit(p: ValParser) -> bool {
+    match val_key(p) {
+        "YEAR" | "YEARS" | "MONTH" | "MONTHS" | "WEEK" | "WEEKS" | "DAY" | "DAYS" |
+        "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS" | "MILLISECOND" |
+        "MILLISECONDS" | "MICROSECOND" | "MICROSECONDS" | "NANOSECOND" | "NANOSECONDS" |
+        "QUARTER" | "CENTURY" | "DECADE" | "EPOCH" | "MILLENIUM" | "MILLENNIUM" |
+        "DOW" | "DOY" | "ISODOW" | "ISOYEAR" | "JULIAN" | "TIMEZONE" |
+        "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" => true,
+        _ => false,
+    }
+}
+
+priv fn val_cast_type(mut p: ValParser) fails { ValError } {
+    val_type(mut p)?
+    let _ = val_take(mut p, "ARRAY")
+    if val_take(mut p, "FORMAT") {
+        val_value(mut p)?
+        if val_key(p) == "AT" && val_next(p) == "TIME" && val_at(p.t, p.i + 2) == "ZONE" {
+            p.i += 3
+            val_value(mut p)?
+        }
+    }
+    val_need(mut p, ")")?
+}

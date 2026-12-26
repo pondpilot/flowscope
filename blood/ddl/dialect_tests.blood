@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "DDL separates nested BigQuery types and locates the last quoted path component" {
+    let ctx = ddl_test_context("bigquery", .None)
+    let sql = "CREATE TABLE `Project.Events.Üsers` (items ARRAY<STRUCT<id INT64, name STRING, qty NUMERIC(8,2)>>, type INT64)"
+    let tokens = lex(sql, "bigquery")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "Project.Events.Üsers") ?? ResolvedSchemaTable { name: "" }
+    assert table.catalog == .Some("Project") && table.schema == .Some("Events") && table.name == "Üsers"
+    assert table.columns == [
+        ColumnSchema { name: "items", data_type: .Some("ARRAY<STRUCT<id INT64, name STRING, qty NUMERIC(8,2)>>") },
+        ColumnSchema { name: "type", data_type: .Some("INT64") },
+    ]
+    let span = ctx.nodes[0].name_spans[0]
+    assert ctx.nodes[0].label == "`Üsers`" && sql[span.start..span.end] == "Üsers"
+}
+
+test "Snowflake object-name functions format arguments before assigning identities" {
+    for input in ["IDENTIFIER('a' || 'b')", "IDENTIFIER('a'||'b')"] {
+        let ctx = ddl_test_context("snowflake", .None)
+        let sql = "CREATE TABLE db.$input (id INT)"
+        let tokens = lex(sql, "snowflake")
+        precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+        analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+        let canonical = "DB.IDENTIFIER('A' || 'B')"
+        assert schema_is_ddl_seeded(ctx.reg, canonical) && ctx.nodes[0].id == node_id("table", canonical)
+        assert ctx.nodes[0].label == "IDENTIFIER('a' || 'b')"
+        if input == ctx.nodes[0].label {
+            let span = ctx.nodes[0].name_spans[0]
+            assert sql[span.start..span.end] == input
+        } else {
+            assert ctx.nodes[0].name_spans.is_empty()
+        }
+    }
+}
+
+test "SQLite typeless columns retain their key constraints and an empty data type" {
+    let ctx = ddl_test_context("sqlite", .None)
+    let tokens = lex("CREATE TABLE t (id PRIMARY KEY, name, value DEFAULT 3, other REFERENCES parent(id))", "sqlite")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [
+        ColumnSchema { name: "id", data_type: .Some(""), is_primary_key: .Some(true) },
+        ColumnSchema { name: "name", data_type: .Some("") },
+        ColumnSchema { name: "value", data_type: .Some("") },
+        ColumnSchema {
+            name: "other", data_type: .Some("")
+            foreign_key: .Some(ForeignKeyRef { table: "parent", column: "id" })
+        },
+    ]
+}
+
+test "DDL excludes clone and partition options from the declared column list" {
+    for (dialect, sql) in [
+        ("redshift", "CREATE TABLE t (LIKE source INCLUDING DEFAULTS)"),
+        ("snowflake", "CREATE TABLE t CLONE db.IDENTIFIER('source') BEFORE (STATEMENT => 's')"),
+    ] {
+        let tokens = lex(sql, dialect)
+        assert ddl_column_list(tokens, 3, dialect) == tokens.len()
+    }
+    for (dialect, sql) in [
+        ("redshift", "CREATE TABLE t (LIKE source EXCLUDING DEFAULTS) (id INT)"),
+        ("snowflake", "CREATE TABLE t WITH TAG (v='x') CLUSTER BY (id) (id INT)"),
+        ("generic", "CREATE TABLE t PARTITION OF s.parent ON CLUSTER y (id INT) FOR VALUES IN (1)"),
+        ("generic", "CREATE TABLE t ILIKE other (id INT)"),
+    ] {
+        let tokens = lex(sql, dialect)
+        let open = ddl_column_list(tokens, 3, dialect)
+        assert ddl_identifiers(tokens, open, dialect) == ["id"]
+    }
+}
+
+test "Snowflake external storage properties never replace the declared columns" {
+    for columns in ["", " (id INT)"] {
+        let ctx = ddl_test_context("snowflake", .None)
+        let sql = "CREATE TEMP EXTERNAL TABLE t$columns TBLPROPERTIES ('comment'='value')"
+        let tokens = lex(sql, "snowflake")
+        precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+        analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+        if columns.is_empty() {
+            assert schema_lookup(ctx.reg, "T").is_none() && ctx.nodes.len() == 1
+        } else {
+            let table = schema_lookup(ctx.reg, "T") ?? ResolvedSchemaTable { name: "" }
+            assert table.temporary.is_none()
+            assert table.columns == [ColumnSchema { name: "id", data_type: .Some("INT") }]
+        }
+    }
+}
+
+test "DDL retains index expressions without operator classes or sort options" {
+    let ctx = ddl_test_context("generic", .None)
+    let sql = r#"CREATE TABLE t (id INT, code TEXT,
+        CONSTRAINT PRIMARY KEY (id pg_catalog.int4_ops DESC NULLS LAST),
+        CONSTRAINT UNIQUE (lower(code) text_pattern_ops, id WITH FILL FROM 1 TO 10,
+            code COLLATE "en_US", code::text, id IS NOT NULL, t.desc, id + desc),
+        CONSTRAINT FOREIGN KEY (id) REFERENCES parent(id))"#
+    precollect_ddl(mut ctx, lex(sql, "generic"), "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.len() == 2 && table.columns[0].is_primary_key == .Some(true)
+    assert table.constraints == [
+        TableConstraintInfo { constraint_type: "primary_key", columns: ["id"] },
+        TableConstraintInfo {
+            constraint_type: "unique"
+            columns: ["lower(code)", "id", r#"code COLLATE "en_US""#, "code::TEXT", "id IS NOT NULL", "t.desc", "id + desc"]
+        },
+        TableConstraintInfo {
+            constraint_type: "foreign_key", columns: ["id"]
+            referenced_table: .Some("parent"), referenced_columns: .Some(["id"])
+        },
+    ]
+}
+
+test "DDL separates comparisons from type parameters in defaults and index expressions" {
+    let ctx = ddl_test_context("postgres", .None)
+    let sql = r#"CREATE TABLE t (
+        array INT, flag BOOL DEFAULT array < 3, a INT DEFAULT struct < b, c BOOL DEFAULT b > (10),
+        filtered BOOL DEFAULT flag::struct < high,
+        code INT, UNIQUE (array < 5, struct < a, b > (0), code)
+    )"#
+    precollect_ddl(mut ctx, lex(sql, "postgres"), "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.len() == 6 && table.columns[3].name == "c" && table.columns[5].name == "code"
+    assert table.constraints == [
+        TableConstraintInfo { constraint_type: "unique", columns: ["array < 5", "struct < a", "b > (0)", "code"] },
+    ]
+    let bq = ddl_test_context("bigquery", .None)
+    let typed = "CREATE TABLE t (pair STRUCT<a INT64, b INT64> DEFAULT STRUCT<a INT64, b INT64>(1,2), code STRING)"
+    precollect_ddl(mut bq, lex(typed, "bigquery"), "CREATE_TABLE")
+    let fields = schema_lookup(bq.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert fields.columns.len() == 2 && fields.columns[1].name == "code"
+}

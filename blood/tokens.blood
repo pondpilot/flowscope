@@ -1,0 +1,30 @@
+namespace flowscope
+
+/// A significant SQL token. Offsets are half-open UTF-8 byte ranges into the
+/// source. Parentheses have the depth of their enclosing expression.
+@derive(Eq)
+pub struct Token {
+    pub text: str
+    pub upper: str
+    pub kind: str
+    pub start: u64
+    pub end: u64
+    pub depth: u64 = 0
+    // Redshift joins adjacent strings only across a newline outside comments.
+    pub newline_before: bool = false
+}
+
+pub fn Token.span(t: Token) -> Span {
+    Span { start: t.start, end: t.end }
+}
+
+pub fn Token.ident(t: Token) -> bool {
+    t.kind == "word" || t.kind == "quoted"
+}
+
+pub fn Token.word(t: Token, keyword: str) -> bool {
+    t.kind == "word" && t.upper == keyword
+}
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+pub fn upper(s: str) -> str { std.text.ascii_upper_str(s) }

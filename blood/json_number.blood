@@ -1,0 +1,78 @@
+namespace flowscope
+
+@derive(Copy)
+priv enum SerdeNumber { Unsigned(u64), Signed(i64), Float(f64) }
+
+@derive(Copy)
+priv struct NumberOutOfRange { offset: u64 }
+
+// The caller has already validated the JSON syntax. The WASM build of
+// serde_json accumulates a u64 significand, then scales its f64 conversion
+// by a rounded power of ten. Direct decimal-to-f64 conversion can differ by
+// one ULP, even for common decimal values.
+priv fn serde_number(raw: [u8]) -> SerdeNumber fails { NumberOutOfRange } {
+    let negative = raw[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    let significand: u64 = 0
+    let exponent: i64 = 0
+    let fraction = false
+    let full = false
+    while i < raw.len() && raw[i] != 'e' && raw[i] != 'E' {
+        let c = raw[i]
+        i += 1
+        if c == '.' {
+            fraction = true
+            full = false
+            continue
+        }
+        let digit = (c - '0').to_u64()
+        if full || significand > (std.u64.MAX - digit) / 10 {
+            full = true
+            if !fraction { exponent += 1 }
+        } else {
+            significand = significand * 10 + digit
+            if fraction { exponent -= 1 }
+        }
+    }
+    // Preserve integers in i64/u64 range, except for negative zero.
+    if !fraction && !full && i == raw.len() {
+        if !negative { return .Unsigned(significand) }
+        if significand == std.i64.MAX.to_u64() + 1 { return .Signed(std.i64.MIN) }
+        if significand != 0 && significand <= std.i64.MAX.to_u64() {
+            return .Signed(-significand.to_i64())
+        }
+    }
+    let zero: SerdeNumber = .Float(if negative { -0.0 } else { 0.0 })
+    if significand == 0 { return zero }
+    if i < raw.len() {
+        i += 1
+        let down = raw[i] == '-'
+        if down || raw[i] == '+' { i += 1 }
+        let power: i64 = 0
+        while i < raw.len() {
+            power = power * 10 + (raw[i] - '0').to_i64()
+            i += 1
+            if power > 2_147_483_647 {
+                if down { return zero }
+                fail NumberOutOfRange { offset: i }
+            }
+        }
+        exponent += if down { -power } else { power }
+    }
+    let value = significand.to_f64()
+    if exponent > 308 { fail NumberOutOfRange { offset: raw.len() } }
+    while exponent < -308 && value != 0.0 {
+        value /= 1.0e308
+        exponent += 308
+    }
+    if value == 0.0 { return zero }
+    if exponent != 0 {
+        let magnitude = if exponent < 0 { -exponent } else { exponent }
+        let factor = std.num.parse_f64("1e$magnitude") catch {
+            std.Malformed {} => fail NumberOutOfRange { offset: raw.len() }
+        }
+        if exponent < 0 { value /= factor } else { value *= factor }
+        if !value.is_finite() { fail NumberOutOfRange { offset: raw.len() } }
+    }
+    .Float(if negative { -value } else { value })
+}

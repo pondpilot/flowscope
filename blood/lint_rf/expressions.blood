@@ -1,0 +1,441 @@
+namespace flowscope
+
+priv struct RfPiece {
+    priv start: u64
+    priv end: u64
+    priv walk: RfWalk
+    priv params: Vec<str> = []
+}
+
+priv fn rf_date_part(function: str, word: str) -> bool {
+    match function {
+        "DATEDIFF" | "DATE_DIFF" | "DATEADD" | "DATE_ADD" | "DATE_PART" | "DATETIME_TRUNC" |
+        "TIME_TRUNC" | "TIMESTAMP_TRUNC" | "TIMESTAMP_DIFF" | "TIMESTAMPDIFF" => (),
+        _ => return false,
+    }
+    match word {
+        "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "DOW" | "DOY" | "HOUR" | "MINUTE" |
+        "SECOND" | "MILLISECOND" | "MICROSECOND" | "NANOSECOND" => true,
+        _ => false,
+    }
+}
+
+priv fn rf_syntax(tokens: Vec<Token>, i: u64, dialect: str, standalone: bool = false) -> bool {
+    match tokens[i].upper {
+        "NULL" | "INTERVAL" | "NOT" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" |
+        "LOCALTIME" | "LOCALTIMESTAMP" => true,
+        "TRUE" | "FALSE" => !(dialect is "mssql" | "oracle") || lint_truth_suffix(tokens, i),
+        "USER" | "CURRENT_USER" | "SESSION_USER" | "CURRENT_CATALOG" =>
+            dialect == "generic" || dialect == "postgres",
+        // The parser accepts contextual keywords as a bare SELECT item.
+        _ if standalone => false,
+        "ALL" | "AND" | "ANY" | "AS" | "ASC" | "BETWEEN" | "BY" | "CASE" | "COLLATE" |
+        "DESC" | "DISTINCT" | "ELSE" | "END" | "ESCAPE" | "EXISTS" |
+        "GROUP" | "HAVING" | "IN" | "IS" | "LIKE" | "ILIKE" | "OR" | "ORDER" | "OVER" |
+        "PARTITION" | "SOME" | "THEN" | "WHEN" | "WHERE" | "WITHIN" => true,
+        "NOTNULL" => dialect is "postgres" | "duckdb" | "sqlite",
+        "FROM" => (i == 0 || tokens[i - 1].text != "*") &&
+            !(dialect == "mysql" && rf_binary_operand(tokens, i)),
+        "IGNORE" | "RESPECT" => i + 1 < tokens.len() && tokens[i + 1].word("NULLS"),
+        "NULLS" => (i > 0 && (tokens[i - 1].upper is "IGNORE" | "RESPECT")) ||
+            (i + 1 < tokens.len() && (tokens[i + 1].upper is "FIRST" | "LAST")),
+        "UNKNOWN" => lint_truth_suffix(tokens, i),
+        "FIRST" | "LAST" => i > 0 && tokens[i - 1].word("NULLS"),
+        _ => false,
+    }
+}
+
+// MySQL BINARY[(length)] casts the following expression. Even a bare
+// contextual keyword such as FROM may be its first operand.
+priv fn rf_binary_operand(tokens: Vec<Token>, i: u64) -> bool {
+    if i == 0 { return false }
+    let at = if i >= 4 && tokens[i - 1].text == ")" { i - 4 } else { i - 1 }
+    tokens[at].word("BINARY") && !fmt_name_part(tokens, at, i + 1) && fmt_binary_arg(tokens, at, i + 1) == i
+}
+
+priv fn rf_accessor(tokens: Vec<Token>, after: u64, end: u64, dialect: str) -> bool {
+    let next = after
+    while next + 1 < end && tokens[next].text == "::" {
+        next = fmt_type_end(tokens, next + 1, end, dialect)
+        if dialect == "snowflake" && tokens[next - 1].text == "]" { return true }
+    }
+    next < end && (tokens[next].text is "[" | ":" | ".")
+}
+
+priv fn rf_interval_unit(word: str) -> bool {
+    fmt_date_field(word) && !(word is "DAYOFWEEK" | "DAYOFYEAR" | "DATE" | "DATETIME" |
+        "ISOWEEK" | "TIME" | "TIMEZONE_ABBR" | "TIMEZONE_REGION")
+}
+
+// The interval type, value and trailing unit are all outside the reference
+// walk. Dialects that require a unit take an entire expression as the value.
+priv fn rf_interval_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let i = infer_interval_value(tokens, start, end, dialect)
+    if i > start + 1 && !fmt_starts_value(tokens, i, end, dialect) { i = start + 1 }
+    if i < end && (tokens[i].text is "+" | "-") { i += 1 }
+    if i >= end { return end }
+    let required = dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql"
+    if tokens[i].ident() {
+        let stop = std.num.min(qualified_end(tokens, i), end)
+        // Without a required unit the parser consumes just a prefix. Field
+        // access then applies to the interval itself, leaving any alias.
+        if !required && stop > i + 1 {
+            if stop < end && tokens[stop].text == "(" { return std.num.min(rf_close(tokens, stop, end) + 1, end) }
+            return stop
+        }
+        i = stop
+    } else if tokens[i].text != "(" { i += 1 }
+    if i < end && tokens[i].text == "(" { i = std.num.min(rf_close(tokens, i, end) + 1, end) }
+    if required {
+        while i < end && (tokens[i].depth != tokens[start].depth || tokens[i - 1].text == "." ||
+            !rf_interval_unit(tokens[i].upper)) { i += 1 }
+    }
+    if i < end && rf_interval_unit(tokens[i].upper) {
+        i += 1
+        if i < end && tokens[i].text == "(" { i = std.num.min(rf_close(tokens, i, end) + 1, end) }
+    }
+    if i + 1 < end && tokens[i].word("TO") && fmt_date_field(tokens[i + 1].upper) {
+        i = fmt_after_precision(tokens, i + 2, end)
+    }
+    i
+}
+
+// The lexer combines a literal prefix and its value only in dialects that
+// recognize it. A separate word before a string can instead be a column
+// with a quoted alias, unless the word starts a built-in SQL type.
+priv fn rf_literal_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start + 1 >= end || tokens[start].kind != "word" { return start }
+    if tokens[start].word("INTERVAL") { return rf_interval_end(tokens, start, end, dialect) }
+    if dialect == "mysql" && tokens[start].word("BINARY") { return fmt_binary_arg(tokens, start, end) }
+    let next = tokens[start + 1]
+    if tokens[start].word("STRUCT") && (next.text is "<" | "(") &&
+        (dialect is "generic" | "bigquery" | "databricks") {
+        let open = if next.text == "(" { start + 1 } else { fmt_type_end(tokens, start, end, dialect) }
+        if open < end && tokens[open].text == "(" { return std.num.min(rf_close(tokens, open, end) + 1, end) }
+    }
+    if !fmt_typed_value(tokens, start + 1, end, dialect) &&
+        !(next.upper is "WITH" | "WITHOUT" | "PRECISION" | "VARYING" | "LARGE" | "INTEGER" | "UNSIGNED" | "(") {
+        return start
+    }
+    if next.text == "(" && (start + 2 >= end || tokens[start + 2].kind != "number" ||
+        tokens[start].word("DATE")) { return start }
+    if fmt_type_name(tokens[start].upper, dialect).is_empty() { return start }
+    let stop = fmt_type_end(tokens, start, end, dialect)
+    if fmt_typed_value(tokens, stop, end, dialect) { stop + 1 } else { start }
+}
+
+priv fn rf_piece(
+    mut pending: Vec<RfPiece>, start: u64, end: u64, walk: RfWalk, params: Vec<str>
+) {
+    if start < end && (walk.source || walk.multi || walk.style || walk.identifiers) {
+        pending.push(RfPiece { start, end, walk, params: params.clone() })
+    }
+}
+
+// SQLParser has dedicated expression variants for these functions. Only
+// RF02 traverses their argument expression, and it skips format/type names.
+priv fn rf_group(
+    tokens: Vec<Token>, open: u64, close: u64, parent: RfPiece, rules: RfOptions,
+    mut pending: Vec<RfPiece>, mut out: RfFindings
+) {
+    let first = open + 1
+    if first >= close { return }
+    let dialect = rules.dialect
+    let function = if open > parent.start && tokens[open - 1].ident() && !tokens[open - 1].word("OVERLAPS") {
+        tokens[open - 1].upper.clone()
+    } else { "" }
+    // Parameterized aggregates expose the second argument list only.
+    let parametric = dialect == "clickhouse" || dialect == "generic"
+    if parametric && close + 1 < parent.end && tokens[close + 1].text == "(" { return }
+    let arguments = !function.is_empty() || (parametric && open > parent.start && tokens[open - 1].text == ")")
+    let depth = tokens[first].depth
+    let walk = parent.walk
+    let end = close
+    if rf_accessor(tokens, close + 1, parent.end, dialect) {
+        walk = RfWalk { source: false, multi: walk.multi, style: false, identifiers: false }
+    }
+    match function {
+        "CONVERT" | "OPERATOR" | "OVERLAY" => return,
+        "TRY_CONVERT" if dialect == "generic" || dialect == "mssql" => return,
+        "CAST" | "TRY_CAST" | "SAFE_CAST" => end = rf_next_keyword(tokens, first, end, depth, "AS"),
+        "EXTRACT" | "SUBSTR" | "SUBSTRING" | "TRIM" | "CEIL" | "FLOOR" | "POSITION" => {
+            if !walk.multi { return }
+            walk = RfWalk { source: false, style: false, identifiers: false }
+            let from = rf_next_keyword(tokens, first, end, depth, "FROM")
+            if (function == "EXTRACT" || function == "TRIM") && from < end {
+                first = from + 1
+            } else {
+                end = rf_next_keyword(tokens, first, from, depth, if function == "POSITION" { "IN" } else { "TO" })
+                for i in first..end {
+                    if tokens[i].depth == depth && tokens[i].text == "," {
+                        end = i
+                        break
+                    }
+                }
+            }
+        },
+        "OVER" | "FILTER" | "GROUP" => {
+            walk.identifiers = false
+            if function == "OVER" {
+                if tokens[first].ident() && !tokens[first].word("PARTITION") && !tokens[first].word("ORDER") {
+                    first += 1
+                }
+                for i in first..end {
+                    if tokens[i].depth == depth && (tokens[i].word("ROWS") || tokens[i].word("RANGE") ||
+                        tokens[i].word("GROUPS")) {
+                        end = i
+                        break
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    let arg = first
+    let ordinal: u64 = 0
+    let delimiters = RfDelimiters {}
+    for i in first..=end {
+        if i != end && (tokens[i].depth != depth || rf_delimited(tokens, i, end, dialect, mut delimiters)) { continue }
+        if i != end && (tokens[i].word("RETURNING") ||
+            ((tokens[i].upper is "ABSENT" | "NULL") && i + 2 < end && tokens[i + 1].word("ON") &&
+                tokens[i + 2].word("NULL"))) {
+            rf_piece(mut pending, arg, i, walk, parent.params)
+            break
+        }
+        if i != end && function != "OVER" && function != "GROUP" &&
+            (tokens[i].word("ORDER") || tokens[i].word("LIMIT") || tokens[i].word("HAVING") ||
+                (function == "GROUP_CONCAT" && tokens[i].word("SEPARATOR"))) {
+            rf_piece(mut pending, arg, i, walk, parent.params)
+            walk = RfWalk { source: false, multi: false, style: false, identifiers: walk.identifiers }
+            arg = i + 1
+            if tokens[i].word("HAVING") && arg < end &&
+                (tokens[arg].word("MAX") || tokens[arg].word("MIN")) { arg += 1 }
+            continue
+        }
+        if i != end && tokens[i].text != "," { continue }
+        if i != end && !arguments { return }
+        let flags = walk
+        if arguments && arg + 2 < i && rf_alias_token(tokens[arg]) {
+            let operator = tokens[arg + 1].upper
+            let expr_name = dialect == "postgres" || dialect == "mssql"
+            if (operator is "VALUE" | "=>") || (operator == ":=" && (dialect is "generic" | "duckdb")) ||
+                (operator == ":" && expr_name) ||
+                (operator == "=" && dialect == "duckdb") {
+                // PostgreSQL and T-SQL keys are expressions. Literal keys
+                // there are values, and RF03 skips expression-named arguments.
+                if flags.identifiers && (!expr_name || tokens[arg].ident()) {
+                    rf_candidate(tokens[arg], .Other, rules, mut out)
+                }
+                if expr_name { flags.style = false }
+                arg += 2
+            }
+        }
+        if ordinal < 2 && i == arg + 1 && tokens[arg].kind == "word" && rf_date_part(function, tokens[arg].upper) {
+            flags.multi = false
+            flags.style = false
+        }
+        rf_piece(mut pending, arg, i, flags, parent.params)
+        arg = i + 1
+        ordinal += 1
+    }
+}
+
+// The lambda body extends to the end of its argument, including boolean and
+// CASE branches. Only RF02 descends into it, with the parameters in scope.
+priv fn rf_lambda(
+    tokens: Vec<Token>, first: u64, separator: u64, piece: RfPiece, mut pending: Vec<RfPiece>
+) -> bool {
+    if first >= separator { return false }
+    let start = first
+    if tokens[separator].text == ":" {
+        if !tokens[first].word("LAMBDA") { return false }
+        start += 1
+    } else if first + 1 < separator && tokens[separator - 1].ident() &&
+        tokens[separator - 2].kind == "operator" {
+        start = separator - 1
+    }
+    let stop = separator
+    if tokens[start].text == "(" && tokens[separator - 1].text == ")" {
+        start += 1
+        stop -= 1
+    } else if tokens[separator].text == "->" && start + 1 != stop { return false }
+    let params = piece.params.clone()
+    for j in start..stop {
+        if tokens[j].text == "," { continue }
+        if !tokens[j].ident() { return false }
+        params.push(upper(unquote(tokens[j].text)))
+    }
+    if params.len() == piece.params.len() { return false }
+    if start > first && tokens[start - 1].kind == "operator" {
+        rf_piece(mut pending, first, start - 1, piece.walk, piece.params)
+    }
+    let walk = RfWalk { source: false, multi: piece.walk.multi, style: false, identifiers: false }
+    rf_piece(mut pending, separator + 1, piece.end, walk, params)
+    true
+}
+
+// Limit unsupported predicates to their own boolean term. For example,
+// SQLParser's LIKE variant is not traversed by the Rust reference visitors.
+priv fn rf_split_piece(tokens: Vec<Token>, mut piece: RfPiece, mut pending: Vec<RfPiece>, dialect: str) -> bool {
+    let depth = tokens[piece.start].depth
+    let delimiters = RfDelimiters {}
+    let first = piece.start
+    for i in piece.start..piece.end {
+        if tokens[i].depth != depth || rf_delimited(tokens, i, piece.end, dialect, mut delimiters) ||
+            (i > first && tokens[i - 1].text == ".") { continue }
+        match tokens[i].upper {
+            "->" | ":" if dialect is "clickhouse" | "databricks" | "duckdb" | "generic" => {
+                if rf_lambda(tokens, first, i, piece, mut pending) { return true }
+            },
+            "," | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" => {
+                rf_piece(mut pending, first, i, piece.walk, piece.params)
+                first = i + 1
+            },
+            "IS" => {
+                let rhs = if i + 1 < piece.end && tokens[i + 1].word("NOT") { i + 2 } else { i + 1 }
+                // sqlparser reads the entire RHS of DISTINCT FROM as an expression.
+                if rhs < piece.end && tokens[rhs].word("DISTINCT") { break }
+            },
+            _ => (),
+        }
+    }
+    if first != piece.start {
+        rf_piece(mut pending, first, piece.end, piece.walk, piece.params)
+        return true
+    }
+    delimiters = RfDelimiters {}
+    for i in piece.start..piece.end {
+        if tokens[i].depth != depth || rf_delimited(tokens, i, piece.end, dialect, mut delimiters) ||
+            (i > piece.start && tokens[i - 1].text == ".") { continue }
+        match tokens[i].upper {
+            // SQLite's positive REGEXP is a binary operator. NOT REGEXP
+            // has the same non-traversed pattern form as RLIKE.
+            "REGEXP" if dialect == "sqlite" && (i == piece.start || !tokens[i - 1].word("NOT")) => (),
+            "LIKE" | "ILIKE" | "SIMILAR" | "RLIKE" | "REGEXP" => return true,
+            "IN" if i + 1 < piece.end && tokens[i + 1].word("UNNEST") => {
+                piece.walk.source = false
+                piece.walk.style = false
+                piece.walk.identifiers = false
+            },
+            "IS" => {
+                let j = i + 1
+                if j < piece.end && tokens[j].word("NOT") { j += 1 }
+                if j < piece.end && !tokens[j].word("NULL") {
+                    piece.walk.source = false
+                    piece.walk.style = false
+                    piece.walk.identifiers = false
+                }
+            },
+            "AT" if i + 2 < piece.end && tokens[i + 1].word("TIME") && tokens[i + 2].word("ZONE") => {
+                // AT TIME ZONE binds more tightly than arithmetic. Adjacent
+                // operands outside it retain the ordinary expression walk.
+                let start = piece.start
+                for j in piece.start..piece.end {
+                    if tokens[j].depth != depth || tokens[j].kind != "operator" || tokens[j].text == "::" { continue }
+                    if j < i { start = j + 1 }
+                    if j > i + 3 {
+                        rf_piece(mut pending, j + 1, piece.end, piece.walk, piece.params)
+                        break
+                    }
+                }
+                if start > piece.start { rf_piece(mut pending, piece.start, start - 1, piece.walk, piece.params) }
+                piece.start = start
+                piece.end = i
+                piece.walk.source = false
+                piece.walk.style = false
+                piece.walk.identifiers = false
+                break
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn rf_expression(
+    doc: LintInput, rules: RfOptions, scope: RfScope, expr: RfRange, flags: RfWalk,
+    mut check: RfStyleCheck, mut out: RfFindings
+) {
+    let tokens = doc.tokens
+    let standalone = expr.role == .Projection && expr.end == expr.start + 1
+    let pending: Vec<RfPiece> = [RfPiece { start: expr.start, end: expr.end, walk: flags }]
+    while !pending.is_empty() {
+        let piece = pending.pop() ?? break
+        if !standalone && rf_split_piece(tokens, mut piece, mut pending, rules.dialect) { continue }
+        let i = piece.start
+        let end = piece.end
+        let brackets: u64 = 0
+        while i < end {
+            if rf_in_array(tokens[i], mut brackets) {
+                i += 1
+                continue
+            }
+            if tokens[i].text == "::" {
+                i = fmt_type_end(tokens, i + 1, end, rules.dialect)
+                continue
+            }
+            if tokens[i].text == "(" {
+                let close = rf_close(tokens, i, end)
+                if rf_query_at(tokens, i + 1, close) || lint_grouped_query(tokens, i + 1, close, rules.dialect) {
+                    // A direct subquery argument is visited for expression
+                    // identifiers, but not as a scalar subquery.
+                    let argument = i > piece.start && (tokens[i - 1].word("ARRAY") ||
+                        (rules.dialect == "snowflake" && tokens[i - 1].ident() && !rf_syntax(tokens, i - 1, rules.dialect)))
+                    let child = if argument {
+                        rf_child(scope, .Expressions, rules, RfWalk {
+                            source: false, multi: false, style: false, identifiers: piece.walk.identifiers,
+                        })
+                    } else { rf_child(scope, expr.role, rules, piece.walk) }
+                    out.pending.push(RfTask { start: i + 1, end: close, scope: child })
+                } else {
+                    rf_group(tokens, i, close, piece, rules, mut pending, mut out)
+                }
+                i = close + 1
+                continue
+            }
+            if !tokens[i].ident() {
+                if tokens[i].text == "*" && i == expr.start && expr.role == .Projection { break }
+                i += 1
+                continue
+            }
+            let start = i
+            if tokens[i].word("CONNECT_BY_ROOT") && i + 1 < end &&
+                (rules.dialect is "oracle" | "snowflake" | "generic") {
+                i += 1
+                if tokens[i].text == "(" { i = rf_close(tokens, i, end) + 1 }
+                else { i = std.num.max(i + 1, qualified_end(tokens, i)) }
+                continue
+            }
+            let literal = rf_literal_end(tokens, start, end, rules.dialect)
+            if literal > start {
+                i = literal
+                continue
+            }
+            i = std.num.min(qualified_end(tokens, start), end)
+            if i < end && tokens[i].text == "(" { continue }
+            if start > piece.start && (tokens[start - 1].text == "." ||
+                lint_parameter_prefix(tokens[start - 1], rules.dialect) || tokens[start - 1].word("COLLATE") ||
+                tokens[start - 1].word("OVER") || tokens[start - 1].word("AS")) { continue }
+            if i < end && (tokens[i].word("COLLATE") ||
+                (tokens[i].text == "[" && tokens[start].word("ARRAY"))) { continue }
+            let wildcard = i + 1 < end && tokens[i].text == "." && tokens[i + 1].text == "*"
+            if start > piece.start && i < end && ((tokens[start].upper is "OVERLAPS" | "XOR" | "DIV") ||
+                (rules.dialect == "sqlite" && (tokens[start].upper is "MATCH" | "REGEXP"))) { continue }
+            if !wildcard && i == start + 1 && rf_syntax(tokens, start, rules.dialect, standalone) { continue }
+            let walk = piece.walk
+            if wildcard && start != expr.start { walk.style = false }
+            if !piece.params.is_empty() && piece.params.contains(upper(unquote(tokens[start].text))) { continue }
+            let reference_end = i
+            if !wildcard && rf_accessor(tokens, i, end, rules.dialect) {
+                walk.source = false
+                walk.style = false
+                walk.identifiers = false
+                // CompoundFieldAccess exposes only the root identifier to RF02.
+                // Snowflake JsonAccess retains the entire qualified root.
+                if tokens[i].text == "[" && rules.dialect != "snowflake" { reference_end = start + 1 }
+            }
+            rf_reference(doc, rules, scope, expr.role, start, reference_end, wildcard, walk, mut check, mut out)
+            if wildcard { break }
+        }
+    }
+}

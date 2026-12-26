@@ -43,7 +43,7 @@ const wasmModuleMock = vi.hoisted(() => ({
   set_panic_hook: vi.fn(() => undefined),
 }));
 
-vi.mock('../src/wasm/flowscope_wasm', () => wasmModuleMock);
+vi.mock('../wasm/flowscope_wasm.js', () => wasmModuleMock);
 
 async function loadAnalyzer() {
   return import('../src/analyzer');

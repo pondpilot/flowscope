@@ -1,0 +1,80 @@
+namespace flowscope
+
+// Group a multi-column foreign key by destination. A single sorted traversal
+// keeps source and referenced column arrays in matching order.
+priv fn source_constraints(keys: Map<str, ForeignKeyRef>, table: str) -> Vec<TableConstraintInfo> {
+    let prefix = foreign_key_id(table, "")
+    let groups: Map<str, Vec<str>> = Map.new()
+    for key in keys.keys_view() {
+        if key.starts_with(prefix) && keys.get_view(key) is .Some(fk) {
+            groups.push_entry(fk.table.clone(), key[prefix.len()..key.len()].clone())
+        }
+    }
+    let tables = groups.keys()
+    tables.sort()
+    let constraints: Vec<TableConstraintInfo> = []
+    for target in tables {
+        let columns = groups.take_or(target, [])
+        columns.sort()
+        let referenced: Vec<str> = []
+        for column in columns {
+            if keys.get_view(foreign_key_id(table, column)) is .Some(fk) {
+                referenced.push(fk.column.clone())
+            }
+        }
+        constraints.push(TableConstraintInfo {
+            constraint_type: "foreign_key", columns: move columns
+            referenced_table: .Some(target.clone()), referenced_columns: .Some(move referenced)
+        })
+    }
+    constraints
+}
+
+/// Queries contribute partial schemas. Never overwrite imported or complete DDL
+/// definitions with a subset of the columns observed in a later statement.
+priv fn register_sources(mut ctx: Context) {
+    if !ctx.reg.allow_implied || ctx.implied_columns.is_empty() { return }
+    let grouped: Map<str, Vec<ColumnSchema>> = Map.new()
+    let seen: Set<str> = Set.new()
+    let types: Map<str, str> = Map.new()
+    for source in ctx.implied_columns {
+        let table = source.table
+        if ctx.ctes.contains(table) || ctx.subquery_aliases.contains(table)
+            || schema_is_imported(ctx.reg, table) || schema_is_ddl_seeded(ctx.reg, table) { continue }
+        let key = foreign_key_id(table, source.column)
+        if source.data_type is .Some(kind) && !types.contains(key) { types.insert(key.clone(), kind.clone()) }
+        if seen.insert(key.clone()) {
+            grouped.push_entry(table.clone(), ColumnSchema {
+                name: source.column.clone(), foreign_key: ctx.foreign_keys.get_cloned(key)
+            })
+        }
+    }
+    for table in grouped.keys() {
+        let columns = grouped.take_or(table, [])
+        columns.sort_by { a, b => a.name.cmp(b.name) }
+        for column in mut columns {
+            column.data_type = types.get_cloned(foreign_key_id(table, column.name))
+        }
+        let entry = ResolvedSchemaTable {
+            name: table.clone(), columns: move columns, source_statement_index: .Some(ctx.index)
+            constraints: source_constraints(ctx.foreign_keys, table)
+        }
+        schema_register_as(mut ctx.reg, entry, false, "SELECT", mut ctx.issues)
+    }
+}
+
+priv fn cross_statement_edges(tracker: Tracker) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    for use_site in tracker.consumed {
+        let name = use_site.canonical
+        let .Some(producer) = tracker.produced.lookup(name) else { continue }
+        if use_site.index <= producer { continue }
+        let id = node_id(relation_kind(tracker, name), name)
+        edges.push(Edge {
+            id: cross_edge_id(name, producer, use_site.index)
+            source: id.clone(), target: id, edge_type: "cross_statement"
+            statement_ids: [producer, use_site.index]
+        })
+    }
+    edges
+}

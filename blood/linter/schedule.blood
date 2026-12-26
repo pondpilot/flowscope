@@ -1,0 +1,121 @@
+namespace flowscope
+
+priv struct LintSchedule {
+    priv rules: Map<str, LintRule> = []
+    priv groups: Set<str> = []
+}
+
+priv fn lint_disabled(config: std.json.Value) -> Set<str> {
+    let disabled: Set<str> = []
+    if config.get_view("disabledRules") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            let .Some(value) = list.at_view(i) else { continue }
+            let .Some(name) = value.as_str_view() else { continue }
+            if canonicalize_rule_code(name) is .Some(code) {
+                let _ = disabled.insert(code)
+            }
+        }
+    }
+    disabled
+}
+
+priv fn lint_supports_dialect(code: str, dialect: str) -> bool {
+    if code.starts_with("LINT_TQ_") { return dialect == "mssql" }
+    if code != "LINT_AM_007" { return true }
+    match dialect {
+        "generic" | "ansi" | "bigquery" | "clickhouse" | "databricks" |
+        "hive" | "mysql" | "redshift" | "snowflake" => true,
+        _ => false,
+    }
+}
+
+priv fn lint_document_scope(rule: LintRule) -> bool {
+    rule.source is .MaskedDocument | .OriginalDocument
+}
+
+priv fn lint_schedule(config: std.json.Value, dialect: str, has_statements: bool) -> LintSchedule {
+    let plan = LintSchedule {}
+    if config.get_view("enabled") is .Some(toggle) && toggle.as_bool() == .Some(false) {
+        return plan
+    }
+    let disabled = lint_disabled(config)
+    for rule in LINT_RULES {
+        if disabled.contains(rule.code) || !lint_supports_dialect(rule.code, dialect) { continue }
+        if !has_statements && !rule.fallback && !lint_document_scope(rule) { continue }
+        let _ = plan.groups.insert(rule.code[5..7].clone())
+        plan.rules.insert(rule.code.clone(), rule.clone())
+    }
+    plan
+}
+
+@derive(Copy)
+priv struct LintProvenance {
+    priv parser_fallback: bool = false
+    priv tokenizer_fallback: bool = false
+}
+
+priv fn lint_annotate(mut issue: Issue, rule: LintRule, provenance: LintProvenance) {
+    issue.sqlfluff_name = .Some(rule.name.clone())
+    issue.lint_engine = .Some(match rule.kind {
+        .Ast | .SemanticHeuristic => "semantic",
+        .Lexical => "lexical",
+        .Document => "document",
+    })
+    if provenance.parser_fallback {
+        issue.lint_confidence = .Some("medium")
+        issue.lint_fallback_source = .Some("parser_fallback")
+    } else if provenance.tokenizer_fallback && (rule.kind is .Lexical | .Document) {
+        issue.lint_confidence = .Some("medium")
+        issue.lint_fallback_source = .Some("tokenizer_fallback")
+    } else if rule.kind == .Ast {
+        issue.lint_confidence = .Some("high")
+        issue.lint_fallback_source = .None
+    } else {
+        issue.lint_confidence = .Some("low")
+        issue.lint_fallback_source = .Some("heuristic_rule")
+    }
+}
+
+priv fn lint_statement_index(issue: Issue, rule: LintRule, spans: Vec<Span>) -> u64 {
+    if lint_document_scope(rule) { return 0 }
+    if issue.statement_index is .Some(index) { return index }
+    let .Some(span) = issue.span else { return 0 }
+    let start: u64 = 0
+    let end = spans.len()
+    while start < end {
+        let mid = start + (end - start) / 2
+        if spans[mid].start <= span.start { start = mid + 1 } else { end = mid }
+    }
+    if start > 0 { start - 1 } else { 0 }
+}
+
+priv fn lint_finish(
+    doc: LintInput, plan: LintSchedule, provenance: LintProvenance, noqa: Vec<LintNoqaRange>,
+    first_index: u64, source: Option<str>, move findings: Vec<Issue>,
+) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    for issue in move findings {
+        let .Some(rule) = plan.rules.get_view(issue.code) else { continue }
+        let index = lint_statement_index(issue, rule, doc.spans)
+        // Suppress against rendered SQL before applying the enclosing batch index.
+        // Spanless findings on statementless input have no line to suppress.
+        if !noqa.is_empty() {
+            let offset: Option<u64> = if issue.span is .Some(span) {
+                .Some(span.start)
+            } else if index < doc.spans.len() {
+                .Some(doc.spans[index].start)
+            } else {
+                .None
+            }
+            if offset is .Some(pos) && lint_noqa_suppressed(noqa, std.num.min(pos, doc.sql.len()), issue.code) {
+                continue
+            }
+        }
+        issue.statement_index = .Some(first_index + index)
+        issue.source_name = source.clone()
+        lint_annotate(mut issue, rule, provenance)
+        issues.push(move issue)
+    }
+    lint_normalize(mut issues)
+    move issues
+}

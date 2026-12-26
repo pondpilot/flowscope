@@ -1,0 +1,105 @@
+namespace flowscope
+
+test "PIVOT has aggregate functions, bounded keys and one value source" {
+    check_val_accept("SELECT * FROM s PIVOT (sum(v) AS n, max(v) AS m FOR (k, j) IN (('a', 1) AS a, ('b', 2) AS b)) p", "databricks")
+    check_val_accept("SELECT * FROM s PIVOT (count(*) FOR k IN (ANY ORDER BY k) DEFAULT ON NULL (0))", "snowflake")
+    check_val_accept("SELECT * FROM (SELECT * FROM s) t PIVOT (sum(v) FOR k IN (SELECT k FROM ref)) p", "generic")
+    check_val_error("SELECT * FROM s PIVOT (sum(v) FOR k, j IN (1, 2))", "databricks", "Expected: IN, found: ,")
+    check_val_error("FROM s PIVOT (sum(v) FOR k IN (1, 2) GROUP BY j)", "duckdb", "Expected: ), found: GROUP")
+    check_val_error("SELECT * FROM s PIVOT (v FOR k IN (1, 2))", "generic", "Expected: (, found: FOR")
+}
+
+test "UNPIVOT column aliases are identifiers" {
+    check_val_accept("SELECT * FROM s UNPIVOT INCLUDE NULLS ((x, y) FOR t IN ((a, b) AS first, (c, d) AS second)) q", "bigquery")
+    check_val_error("SELECT * FROM s UNPIVOT (x FOR k IN (a AS 1, b AS 2))", "bigquery", "Expected: identifier, found: 1")
+    check_val_error("SELECT * FROM s UNPIVOT (x FOR k IN a)", "generic", "Expected: a list of columns in parentheses, found: a")
+    check_val_error("FROM s UNPIVOT (x FOR k IN (COLUMNS (* EXCLUDE (a, b))))", "duckdb", "Expected: ), found: EXCLUDE")
+}
+
+test "MATCH_RECOGNIZE distinguishes pattern symbols, alternatives and repetitions" {
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (^ (A+ B{2,3} | C?) PERMUTE(A, B) $) DEFINE A AS true)", "snowflake")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN ({- A -} B{,4} C{1,}) DEFINE A AS true)", "generic")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A {- B+ C+ -} D+) DEFINE A AS true)", "snowflake", "Expected: quantifier range, found: -")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (PERMUTE(A+, B*?)) DEFINE A AS true)", "snowflake", "Expected: ), found: +")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A{1,4294967296}) DEFINE A AS true)", "snowflake", "as u32: number too large")
+}
+
+test "derived factor aliases participate in the grouped join alternative" {
+    check_val_error("SELECT * FROM (VALUES (1,2), (3,4)) AS (a, b)", "databricks", "Expected: joined table, found: )")
+    check_val_accept("SELECT * FROM (SELECT a FROM t) AS q (b) SAMPLE (10)", "generic")
+    check_val_error("SELECT * FROM a NATURAL CROSS JOIN b", "databricks", "Expected: a join type after NATURAL, found: CROSS")
+    check_val_accept("SELECT * FROM a NATURAL LEFT JOIN b", "databricks")
+    check_val_accept("SELECT * FROM t CROSS JOIN UNNEST(t.arr) AS item WITH", "generic")
+}
+
+test "query tail leaves the next statement and enforces fetch and limit boundaries" {
+    check_val_accept("SELECT id FROM t FOR XML PATH('row'), BINARY BASE64, ROOT('all'), TYPE", "mssql")
+    check_val_accept("SELECT id FROM t FOR JSON AUTO, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER", "mssql")
+    check_val_error("SELECT 0 ErrorCode FOR XML PATH('Result'), TYPE SELECT 1", "mssql", "end of statement, found: SELECT")
+    check_val_error("SELECT a FROM t FOR JSON", "mssql", "Expected FOR JSON [AUTO | PATH ]")
+    check_val_error("SELECT * FROM t FETCH FIRST amount ROWS ONLY", "generic", "Expected: a concrete value, found: amount")
+    check_val_accept("SELECT * FROM t LIMIT 2 BY id OFFSET 3", "clickhouse")
+    check_val_error("SELECT * FROM t LIMIT 1, 2 BY id", "clickhouse", "end of statement, found: BY")
+    check_val_error("SELECT * FROM t LIMIT 1, 2 OFFSET 3", "mysql", "end of statement, found: OFFSET")
+}
+
+test "wildcard renames require source and target identifiers" {
+    check_val_accept("SELECT * RENAME (x AS y, a AS b) FROM t", "snowflake")
+    check_val_error("SELECT * RENAME (x y) FROM t", "snowflake", "Expected: AS, found: y")
+    check_val_error("SELECT MAP {'k': 1", "generic", "end of statement, found: {")
+}
+
+test "query pipes validate one operator at a time" {
+    check_val_accept("FROM src |> SET x = x + 1 |> RENAME y AS z |> EXTEND x + z AS total |> SELECT x, total", "generic")
+    check_val_accept("SELECT * FROM t |> JOIN u USING (id) |> AGGREGATE sum(x) AS total GROUP BY k DESC |> ORDER BY k |> LIMIT 5 OFFSET 2", "bigquery")
+    check_val_accept("SELECT x FROM t |> UNION ALL BY NAME (SELECT 1 AS x), (SELECT 2 AS x) |> INTERSECT DISTINCT (SELECT x FROM q)", "generic")
+    check_val_accept("SELECT * FROM t |> TABLESAMPLE SYSTEM (1 PERCENT) |> CALL f(x) AS q |> SELECT q.x", "bigquery")
+    check_val_error("FROM Produce |> AGGREGATE SUM(sales) AS total_sales GROUP AND ORDER BY category, item DESC", "generic", "end of statement, found: GROUP at Line: 1, Column: 53")
+    check_val_error("SELECT x FROM t |> EXCEPT ALL (SELECT x FROM u)", "bigquery", "EXCEPT pipe operator requires DISTINCT modifier")
+    check_val_error("SELECT * FROM t |> JOIN u ON x=y JOIN v ON y=z", "generic", "Join pipe operator must have a single join")
+    check_val_error("SELECT * FROM t |> ORDER", "bigquery", "Expected: one of BY, found: EOF")
+    check_val_error("SELECT * FROM t |> WHERE x =", "generic", "Expected: an expression, found: EOF")
+    check_val_error("SELECT 8 | > 4", "ansi", "Expected: an expression, found: >")
+    check_val_error("SELECT 8 |> SELECT *", "mysql", "Expected: an expression, found: >")
+}
+
+test "pipe pivots use column names and the regular wrapper uses key expressions" {
+    check_val_accept("SELECT * FROM t |> PIVOT (sum(v) FOR t.k IN ('a', 'b')) p |> UNPIVOT (v FOR k IN (a,b)) q", "generic")
+    check_val_error("SELECT * FROM t |> PIVOT (sum(v) FOR (x,y) IN ((1,2)))", "generic", "Expected: identifier, found: (")
+    check_val_error("SELECT * FROM t |> UNPIVOT (v FOR k IN (a AS x, b AS y))", "generic", "Expected: ), found: AS")
+}
+
+test "DuckDB permits a trailing comma in CTE and wildcard replacement lists" {
+    check_val_accept("WITH q AS (SELECT 1 AS x), SELECT * REPLACE (x + 1 AS x,) FROM q", "duckdb")
+    check_val_accept("WITH q AS (VALUES (1), (2),) SELECT * FROM q", "duckdb")
+    check_val_accept("SELECT * FROM (VALUES ROW(1), ROW(2),) AS q", "duckdb")
+    check_val_accept("SELECT * FROM t LATERAL VIEW explode(xs) e AS x, ORDER BY x", "duckdb")
+    check_val_error("VALUES (1),", "postgres", "Expected: (, found: EOF")
+    check_val_error("SELECT * REPLACE (movie_count+3 AS movie_count,", "duckdb", "Expected: ), found: EOF")
+    check_val_error("SELECT * REPLACE (x AS x,) FROM t", "generic", "Expected: an expression, found: )")
+}
+
+test "ORDER BY ALL has one direction and no following sort keys" {
+    for dialect in ["duckdb", "clickhouse"] {
+        check_val_accept("SELECT * FROM sales ORDER BY ALL DESC NULLS LAST LIMIT 3", dialect)
+        check_val_error("SELECT * FROM sales ORDER BY ALL, n", dialect, "end of statement, found: ,")
+        check_val_accept("SELECT sum(x) OVER (ORDER BY ALL, n) FROM sales", dialect)
+    }
+    check_val_accept("SELECT * FROM sales ORDER BY ALL, n", "generic")
+    check_val_error("SELECT * FROM sales ORDER BY ALL WITH FILL", "clickhouse", "end of statement, found: WITH")
+}
+
+test "Snowflake row counts distinguish parameters from quoted data" {
+    check_val_accept("SELECT * FROM t FETCH ?10 ROWS ONLY", "snowflake")
+    check_val_accept(r"SELECT 1 LIMIT $arg OFFSET ?1 ROWS", "snowflake")
+    check_val_accept(r"SELECT 1 LIMIT $tag$$tag$", "snowflake")
+    check_val_error("SELECT 1 FROM t LIMIT 0x41", "snowflake", "end of statement, found: X'41'")
+    check_val_error(r"SELECT 1 OFFSET $tag$12$tag$", "snowflake", r"end of statement, found: $tag$12$tag$")
+}
+
+test "Snowflake semantic views and hierarchical clauses have distinct scopes" {
+    check_val_accept("SELECT * FROM SEMANTIC_VIEW(my_view DIMENSIONS shop.name METRICS sales.total WHERE sales.qty > 0)", "snowflake")
+    check_val_error("SELECT * FROM SEMANTIC_VIEW(my_view DIMENSIONS shop.id DIMENSIONS shop.name)", "snowflake", "DIMENSIONS clause can only be specified once")
+    check_val_accept("SELECT * FROM t CONNECT BY PRIOR", "snowflake")
+    check_val_error("SELECT * FROM t START WITH PRIOR id = pid", "snowflake", "end of statement, found: id")
+}

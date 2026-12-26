@@ -1,0 +1,72 @@
+namespace flowscope
+
+/// CTEs and derived tables own the projection they produce. Earlier SELECTs
+/// remain visible for alias diagnostics until their enclosing query returns.
+pub fn analyze_query(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                     target: Option<str>) -> Vec<OutputColumn> {
+    let checkpoint = ctx.query_columns.len()
+    query_visit(mut ctx, tokens, start, end, target)
+    if checkpoint == 0 { return std.mem.take(mut ctx.query_columns) }
+    let columns = ctx.query_columns.slice(checkpoint, ctx.query_columns.len())
+    ctx.query_columns.truncate(checkpoint)
+    columns
+}
+
+/// Expression subqueries share the enclosing projection buffer. They still
+/// have independent SELECT scopes and never inherit a relation target.
+pub fn analyze_expression_subquery(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) {
+    query_visit(mut ctx, tokens, start, end, .None)
+}
+
+priv fn query_visit(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                    target: Option<str>) {
+    if start >= end || end > tokens.len() { return }
+    if ctx.query_depth > EXPR_MAX_DEPTH {
+        expr_warn_depth(mut ctx)
+        return
+    }
+    ctx.query_depth += 1
+    let body = if tokens[start].word("WITH") {
+        query_with(mut ctx, tokens, start, end)
+    } else { start }
+    if body < end {
+        match tokens[body].upper {
+            "INSERT" => query_insert_source(mut ctx, tokens, body + 1, end, target),
+            "UPDATE" | "DELETE" | "MERGE" => (),
+            _ => query_set(mut ctx, tokens, body, end, target),
+        }
+    }
+    ctx.query_depth -= 1
+}
+
+// In a WITH ... INSERT query the visitor treats the insertion table as a
+// source. Ordinary INSERT statements go through the separate DML analyzer.
+priv fn query_insert_source(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                            target: Option<str>) {
+    let i = start
+    if i + 1 < end && tokens[i].word("OR") &&
+        tokens[i + 1].upper is "ABORT" | "ROLLBACK" | "FAIL" | "IGNORE" | "REPLACE" {
+        i += 2
+    } else if i < end && tokens[i].word("REPLACE") { i += 1 }
+    if ctx.reg.dialect is "generic" | "mysql" {
+        if i < end && tokens[i].upper is "LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY" { i += 1 }
+        if i < end && tokens[i].word("IGNORE") { i += 1 }
+    }
+    if i < end && tokens[i].word("OVERWRITE") { i += 1 }
+    if i < end && tokens[i].word("INTO") { i += 1 }
+    if i < end && tokens[i].word("LOCAL") { i += 1 }
+    if i < end && tokens[i].word("DIRECTORY") { return }
+    if i < end && tokens[i].word("TABLE") { i += 1 }
+    if i >= end || !rel_name_part(tokens[i]) { return }
+    if ctx.reg.dialect == "clickhouse" && tokens[i].word("FUNCTION") && i + 1 < end {
+        let open = rel_name_end(tokens, i + 1, end, ctx.reg.dialect)
+        let close = matching_paren(tokens, open)
+        if close >= end { return }
+        let raw = "FUNCTION ${format_sql(tokens, i + 1, close + 1, ctx.reg.dialect)}"
+        rel_source(mut ctx, tokens, raw, .None, target)
+        return
+    }
+    let stop = rel_name_end(tokens, i, end, ctx.reg.dialect)
+    let raw = rel_table_name(tokens, i, stop, ctx.reg.dialect)
+    rel_source(mut ctx, tokens, raw, .None, target)
+}

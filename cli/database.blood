@@ -1,0 +1,75 @@
+namespace flowscope_cli
+
+@repr(C)
+@derive(Copy)
+priv struct CatalogRows {
+    data: u64 = 0
+    size: u64 = 0
+    capacity: u64 = 0
+}
+
+priv extern service Database {
+    fn sqlite(path: std.ffi.CStr, query: std.ffi.CStr, mut rows: CatalogRows) -> i32 = "fs_sqlite";
+    fn postgres(url: std.ffi.CStr, schema: std.ffi.CStr, query: std.ffi.CStr, mut rows: CatalogRows) -> i32 = "fs_postgres";
+    fn mysql(host: std.ffi.CStr, port: u32, user: std.ffi.CStr, password: std.ffi.CStr,
+             db: std.ffi.CStr, socket: std.ffi.CStr, tls: i32, ca: std.ffi.CStr,
+             query: std.ffi.CStr, mut rows: CatalogRows) -> i32 = "fs_mysql";
+    fn copy(rows: CatalogRows, mut output: [u8]) = "fs_rows_copy";
+    fn free(mut rows: CatalogRows) = "fs_rows_free";
+    fn duckdb(path: std.ffi.CStr, sql: std.ffi.CStr) -> i32 = "fs_duckdb";
+}
+
+priv fn db_string(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
+    match try std.ffi.CStr.from_str(value) {
+        .Ok(s) => s
+        .Err(_) => fail Problem { message: "Database arguments cannot contain NUL bytes" }
+    }
+}
+
+priv fn db_status(driver: str, status: i32) fails { Problem } {
+    // Driver errors can contain credentials, paths or complete queries.
+    if status == 0 { return }
+    let reason = match status {
+        1 => "client library missing or incompatible"
+        2 => "connection failed"
+        3 => "query failed"
+        _ => "catalog exceeds available memory"
+    }
+    fail Problem { message: "$driver: $reason" }
+}
+
+priv fn database_export(result: flowscope.AnalyzeResult, now: i64) -> Vec<u8>
+    needs { Database, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let sql = match try flowscope.export_sql(result, "", now) {
+        .Ok(text) => text
+        .Err(e) => fail Problem { message: e.message }
+    }
+    // DuckDB creates its own database and sometimes a sibling WAL. Keep both
+    // private until the handle is closed, even if an export fails midway.
+    let (pid, nonce) = std.sys.Fs.temp_seed("flowscope")
+    let dir = std.path.join(std.sys.temp_dir(), "flowscope-$pid-$nonce")
+    if (try std.sys.Fs.create_dir_mode(dir, 448u32)) is .Err(e) {
+        fail Problem { message: "Cannot create DuckDB work directory (${e.kind})" }
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let path = std.path.join(dir, "lineage.duckdb")
+    provide { std.mem.Arena } {
+        db_status("DuckDB (libduckdb)", Database.duckdb(db_string(path)?, db_string(sql)?))?
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(e) => fail Problem { message: "Cannot read DuckDB export (${e.kind})" }
+    }
+}
+
+priv fn load_schema(args: Args) -> Option<flowscope.SchemaMetadata>
+    needs { Database, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.metadata_url is .Some(url) {
+        if !args.quiet && url.contains("@") && !url.starts_with("sqlite:") {
+            std.sys.Stdio.eprintln("flowscope: warning: database credentials in --metadata-url may appear in shell history")
+        }
+        return .Some(live_schema(url, args.metadata_schema)?)
+    }
+    if args.schema is .Some(path) { return .Some(schema_from_ddl(read_file(path)?, args.dialect)?) }
+    .None
+}

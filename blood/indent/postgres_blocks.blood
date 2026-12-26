@@ -1,0 +1,216 @@
+namespace flowscope
+
+// PostgreSQL may identify additional report-only locations. Keep those
+// separate until the generic and dialect-specific fixes have been merged.
+priv struct IndentPgPlan {
+    edits: Vec<IssuePatchEdit> = []
+    extra: Vec<u64> = []
+}
+
+priv fn indent_pg_prefix(mut plan: IndentPgPlan, line: IndentLine, target: u64, options: IndentOptions) {
+    if line.width == target { return }
+    let edit = indent_prefix_edit(line, target, options)
+    if line.wrong_style || edit.replacement.len() != line.content - line.start {
+        plan.edits.push(move edit)
+    }
+}
+
+priv fn indent_pg_break(mut plan: IndentPgPlan, start: u64, end: u64, target: u64, options: IndentOptions) {
+    plan.edits.push(IssuePatchEdit {
+        span: Span { start, end }, replacement: "\n${indent_text(options, target)}",
+    })
+}
+
+priv fn indent_pg_content(text: str, keyword: str) -> Option<u64> {
+    if !text.starts_with(keyword) { return .None }
+    let offset = indent_skip_space(text, keyword.len())
+    if offset <= keyword.len() || offset == text.len() { return .None }
+    .Some(offset)
+}
+
+priv fn indent_pg_keyword(mut plan: IndentPgPlan, line: IndentLine, target: u64, options: IndentOptions, report: bool) {
+    if indent_pg_content(line.text, line.first) is .Some(offset) {
+        indent_pg_break(mut plan, line.content + line.first.len(), line.content + offset, target, options)
+        if report { plan.extra.push(line.content + offset) }
+    }
+}
+
+priv fn indent_pg_identifier_end(text: str) -> u64 {
+    if text.is_empty() || !(std.text.is_ascii_alpha(text.byte(0)) || text.starts_with("_")) { return 0 }
+    let i: u64 = 1
+    while i < text.len() && indent_word_byte(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn indent_pg_assignment(text: str) -> bool {
+    let i = indent_pg_identifier_end(text)
+    if i == 0 { return false }
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i < text.len() && text.byte(i) == '='
+}
+
+priv fn indent_pg_operator(text: str) -> bool {
+    if text.is_empty() { return false }
+    match text.byte(0) {
+        '=' | '+' | '*' | '/' | '%' => true,
+        '|' => text.starts_with("||"),
+        '-' => text.len() == 1 || !std.text.is_ascii_alnum(text.byte(1)),
+        _ => false,
+    }
+}
+
+priv fn indent_pg_continuation(line: IndentLine) -> bool {
+    indent_and_or(line) || line.first == "NOT" || line.first == "EXISTS" || indent_pg_operator(line.text)
+}
+
+priv fn indent_pg_condition_block(mut plan: IndentPgPlan, lines: Vec<IndentLine>, start: u64, base: u64, options: IndentOptions) {
+    let depth: i64 = 0
+    let suspended: Option<i64> = .None
+    for i in start..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.text.is_empty() || line.marker { continue }
+        let current = depth
+        if !line.comment { depth = std.num.max(0, depth + line.parens) }
+        let boundary = indent_boundary(line)
+        if suspended is .Some(at) {
+            if at != current || !boundary { continue }
+            suspended = .None
+        }
+        // Nested standalone predicates own their content until a clause
+        // boundary at the same depth returns control to this block.
+        if current > 0 && line.words == 1 && (line.first == "WHERE" || line.first == "HAVING") {
+            suspended = .Some(current)
+            continue
+        }
+        if current == 0 && boundary && !line.comment && !indent_pg_continuation(line) { break }
+        let level = current.to_u64()
+        if level > 0 && line.text.starts_with(")") { level -= 1 }
+        indent_pg_prefix(mut plan, line, base + level * options.unit, options)
+    }
+}
+
+priv fn indent_pg_assignment_block(mut plan: IndentPgPlan, lines: Vec<IndentLine>, start: u64, target: u64, options: IndentOptions) {
+    for i in start..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if !indent_significant(line) || line.marker { continue }
+        if !indent_pg_assignment(line.text) && !indent_and_or(line) {
+            if indent_boundary(line) || line.text.starts_with(";") { break }
+            let .Some(p) = line.prev else { break }
+            if !lines[p].text.trim_end_view().ends_with(",") { break }
+        }
+        indent_pg_prefix(mut plan, line, target, options)
+    }
+}
+
+priv fn indent_pg_set(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, options: IndentOptions) -> u64 {
+    let expected = line.width
+    if line.prev is .Some(p) && (lines[p].text.contains(" DO UPDATE") || lines[p].text.starts_with("ON CONFLICT")) {
+        expected = indent_round(lines[p].width, options.unit) + options.unit
+    }
+    indent_pg_prefix(mut plan, line, expected, options)
+    let target = expected + options.unit
+    let continuation = false
+    if line.next is .Some(n) {
+        continuation = indent_pg_assignment(lines[n].text)
+        if continuation || line.text.trim_end_view().ends_with(",") {
+            indent_pg_assignment_block(mut plan, lines, n, target, options)
+        }
+    }
+    if line.words > 1 {
+        let report = continuation && line.width == expected && !line.text.starts_with("SET STATUS ")
+        indent_pg_keyword(mut plan, line, target, options, report)
+        if line.width != expected { plan.extra.push(line.start) }
+    }
+    target
+}
+
+priv fn indent_pg_inline_on(lines: Vec<IndentLine>, line: IndentLine) -> Option<u64> {
+    if !line.text.ends_with(" ON") && !line.text.ends_with(" ON (") {
+        if line.first != "JOIN" { return .None }
+        let .Some(p) = line.prev else { return .None }
+        if !indent_join_modifier(lines[p].first) || lines[p].second == "JOIN" || lines[p].second == "APPLY" {
+            return .None
+        }
+    }
+    let space = line.text.find(" ON ") ?? {
+        if !line.text.ends_with(" ON") { return .None }
+        line.text.len() - 3
+    }
+    .Some(line.content + space + 1)
+}
+
+// The report pass counts the opening parenthesis on the JOIN line. Fixes
+// count only parentheses in the following lines, as for standalone ON.
+priv fn indent_pg_join_spans(mut plan: IndentPgPlan, lines: Vec<IndentLine>, index: u64, unit: u64) {
+    let base = indent_round(lines[index].width, unit) + unit
+    let opening: i64 = if lines[index].text.ends_with(" ON (") { 1 } else { 0 }
+    let depth = opening
+    for i in index + 1..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        if !indent_significant(line) || line.marker { continue }
+        if depth == 0 && indent_boundary(line) && !indent_pg_continuation(line) { break }
+        let level = depth + 1 - opening
+        if line.text.starts_with(")") && level > 0 { level -= 1 }
+        if line.width != base + level.to_u64() * unit { plan.extra.push(line.start) }
+        depth = std.num.max(0, depth + line.parens)
+    }
+}
+
+priv fn indent_pg_join(mut plan: IndentPgPlan, lines: Vec<IndentLine>, index: u64, options: IndentOptions) {
+    let target = lines[index].width + options.unit
+    if indent_pg_inline_on(lines, lines[index]) is .Some(on_offset) {
+        plan.extra.push(on_offset)
+        indent_pg_break(mut plan, on_offset - 1, on_offset, target, options)
+        indent_pg_join_spans(mut plan, lines, index, options.unit)
+        if lines[index].next is .Some(n) {
+            indent_pg_condition_block(mut plan, lines, n, target + options.unit, options)
+        }
+    }
+    if lines[index].next is .Some(n) && lines[n].first == "ON" && lines[n].second != "CONFLICT" {
+        indent_pg_prefix(mut plan, lines[n], target, options)
+    }
+}
+
+priv fn indent_pg_predicate(mut plan: IndentPgPlan, lines: Vec<IndentLine>, line: IndentLine, options: IndentOptions) {
+    let unit = options.unit
+    let base = line.width
+    if line.first == "ON" && line.second != "CONFLICT" {
+        base = indent_round(line.width, unit)
+        if line.join_parent is .Some(parent) { indent_pg_prefix(mut plan, line, parent + unit, options) }
+    }
+    let .Some(n) = line.next else { return }
+    let logical = indent_and_or(lines[n])
+    let operator = indent_pg_operator(lines[n].text)
+    if line.first == "ON" && line.second == "CONFLICT" {
+        if logical && indent_pg_content(line.text, "ON") is .Some(offset) {
+            plan.extra.push(line.content + offset)
+        }
+        return
+    }
+    if line.first == "WHERE" {
+        if line.width % unit != 0 { base = line.width - line.width % unit + unit }
+        if line.prev is .Some(p) {
+            let parent = match lines[p].first {
+                "FROM" | "WHERE" | "HAVING" | "ON" => true,
+                _ => indent_join(lines[p]),
+            }
+            if parent {
+                base = lines[p].width
+                indent_pg_prefix(mut plan, line, base, options)
+            }
+        }
+    }
+    let target = base + unit
+    if line.words > 1 {
+        if logical || ((line.first == "WHERE" || line.first == "WHEN") && operator) {
+            indent_pg_keyword(mut plan, line, target, options, true)
+        }
+        if logical || (line.first == "WHERE" && operator) {
+            indent_pg_condition_block(mut plan, lines, n, target, options)
+        }
+        if line.first == "WHEN" && logical && lines[n].width != target { plan.extra.push(lines[n].start) }
+    } else if line.first != "WHEN" &&
+        (line.first == "ON" || !indent_boundary(lines[n]) || indent_pg_continuation(lines[n])) {
+        indent_pg_condition_block(mut plan, lines, n, target, options)
+    }
+}

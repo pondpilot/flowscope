@@ -1,0 +1,190 @@
+namespace flowscope
+
+priv fn st_join_rules(
+    doc: LintInput, start: u64, scopes: StScopes, index: u64, later: bool, mut issues: Vec<Issue>
+) {
+    for query in scopes.selects {
+        if query.sources.len() < 2 { continue }
+        if st_using_scope(doc.tokens, start, query, scopes) {
+            st_using(doc, query, index, mut issues)
+        }
+        st_join_order(doc, query, index, later, mut issues)
+    }
+}
+
+// The USING visitor walks query bodies, CTEs and derived relations. Scalar
+// subqueries and DML conditions are not part of that traversal.
+priv fn st_using_scope(t: Vec<Token>, start: u64, query: StSelect, scopes: StScopes) -> bool {
+    if !(t[start].upper is "SELECT" | "FROM" | "WITH" | "CREATE" | "INSERT" | "(") { return false }
+    if query.scope > start {
+        for parent in scopes.selects {
+            if parent.at >= query.scope { break }
+            for source in parent.sources {
+                if source.derived && source.start == query.scope { return true }
+            }
+        }
+        return t[query.scope - 1].upper is "AS" | "MATERIALIZED" | "(" | "ALL" | "UNION" | "INTERSECT" | "EXCEPT"
+    }
+    if t[start].word("WITH") {
+        for i in start + 1..query.at {
+            if t[i].depth == t[start].depth && (t[i].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") { return false }
+        }
+    }
+    true
+}
+
+priv fn st_using(doc: LintInput, query: StSelect, index: u64, mut issues: Vec<Issue>) {
+    let left: Map<u64, str> = Map.new()
+    for source in query.sources {
+        let at = source.constraint
+        if !source.join || at >= source.limit || !doc.tokens[at].word("USING") {
+            if !source.name.is_empty() { left.insert(source.root, source.name.clone()) }
+            continue
+        }
+        if at + 1 >= source.limit || doc.tokens[at + 1].text != "(" { continue }
+        let close = matching_paren(doc.tokens, at + 1)
+        if close >= source.limit { continue }
+        let issue = st_issue(index, "LINT_ST_007", "Avoid JOIN ... USING (...); prefer explicit ON conditions.")
+        // A USING join merges both inputs. Until a new ON join supplies a
+        // named left relation, later USING joins cannot be rewritten safely.
+        let previous = left.remove(source.root)
+        if previous is .Some(name) {
+            if !source.name.is_empty() && !st_comments(doc.sql, doc.tokens, at, close + 1) {
+                let text = st_using_text(doc.tokens, at + 2, close, name, source.name)
+                if !text.is_empty() {
+                    let span = st_span(doc.tokens, at, close + 1)
+                    st_fix(mut issue, span, "safe", [st_edit(span, move text)])
+                }
+            }
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_using_text(t: Vec<Token>, start: u64, end: u64, left: str, right: str) -> str {
+    let columns: Vec<str> = []
+    let i = start
+    while i < end {
+        let last = qualified_end(t, i)
+        if last == i || last > end { return "" }
+        let field = t[last - 1].text
+        columns.push("$left.$field = $right.$field")
+        if last < end && t[last].text != "," { return "" }
+        i = last + 1
+    }
+    if columns.is_empty() { return "" }
+    let joined = std.text.join(columns, " AND ")
+    "ON $joined"
+}
+
+priv fn st_join_order(doc: LintInput, query: StSelect, index: u64, later: bool, mut issues: Vec<Issue>) {
+    let seen: Set<str> = []
+    let issue = st_issue(index, "LINT_ST_009", "Join condition ordering appears inconsistent with configured preference.")
+    let edits: Vec<IssuePatchEdit> = []
+    let first_root: Option<u64> = .None
+    for source in query.sources {
+        if first_root is .Some(root) {
+            if root != source.root { break }
+        }
+        if !source.join && !source.nested && !source.name.is_empty() { seen = [] }
+        if source.name.is_empty() { continue }
+        let current = upper(source.name)
+        if source.join && !seen.is_empty() && source.constraint + 1 < source.limit &&
+            doc.tokens[source.constraint].word("ON") {
+            let start = source.constraint + 1
+            let pairs = st_comparisons(doc.tokens, start, source.limit)
+            let replacements: Vec<IssuePatchEdit> = []
+            let found = false
+            for pair in pairs {
+                let (a, b) = st_unwrap(doc.tokens, pair.start, pair.op)
+                let (x, y) = st_unwrap(doc.tokens, pair.op + 1, pair.end)
+                if a + 2 >= b || x + 2 >= y || qualified_end(doc.tokens, a) != b ||
+                    qualified_end(doc.tokens, x) != y { continue }
+                let left = st_key(doc.tokens[b - 3])
+                let right = st_key(doc.tokens[y - 3])
+                let reversed = current == left && seen.contains(right)
+                if (later && current == right && seen.contains(left)) || (!later && reversed) { found = true }
+                // The configured preference changes detection. Rust emits
+                // source swaps only for pairs with the new table on the left.
+                if !reversed { continue }
+                let lhs = st_span(doc.tokens, a, b)
+                let rhs = st_span(doc.tokens, x, y)
+                let gap = doc.sql[lhs.end..rhs.start]
+                if gap.contains("--") || gap.contains("/*") { continue }
+                let op = doc.tokens[pair.op]
+                let flipped = match op.text {
+                    ">" => "<", "<" => ">", "<=" => ">=", ">=" => "<=",
+                    _ => op.text.clone(),
+                }
+                let swap = doc.sql[rhs.start..rhs.end].clone()
+                swap.push(doc.sql[lhs.end..op.start])
+                swap.push(flipped)
+                swap.push(doc.sql[op.end..rhs.start])
+                swap.push(doc.sql[lhs.start..lhs.end])
+                replacements.push(st_edit(Span { start: lhs.start, end: rhs.end }, move swap))
+            }
+            if found {
+                let span = st_expr_span(doc.tokens, start, source.limit)
+                if issue.span.is_none() {
+                    issue.span = .Some(span)
+                    first_root = .Some(source.root)
+                }
+                if !replacements.is_empty() {
+                    let text = st_apply(doc.sql, span, replacements)
+                    if !text.is_empty() { edits.push(st_edit(span, move text)) }
+                }
+            }
+        }
+        let _ = seen.insert(move current)
+    }
+    if issue.span is .Some(span) {
+        st_fix(mut issue, span, "safe", move edits)
+        issues.push(move issue)
+    }
+}
+
+// SQLParser spans for nested expressions, unary operators, casts and IS NULL
+// are bounded by their child expressions rather than the wrapping keywords.
+priv fn st_expr_span(t: Vec<Token>, start: u64, end: u64) -> Span {
+    let a = start
+    let b = end
+    while a + 1 < b && (t[a].upper is "(" | "NOT" | "+" | "-" | "CAST" | "TRY_CAST" | "SAFE_CAST") {
+        a += 1
+    }
+    while a + 1 < b {
+        if t[b - 1].text == ")" {
+            // In ::varchar(50) and AS decimal(9, 2), the arguments belong
+            // to the type. Skip the entire suffix, including its opening '('.
+            if t[b - 2].text != ")" {
+                let open = b - 1
+                while open > a && t[open - 1].depth > t[b - 1].depth { open -= 1 }
+                if open > a + 3 && t[open - 1].text == "(" && (t[open - 3].upper is "::" | "AS") {
+                    b = open - 3
+                    continue
+                }
+            }
+            b -= 1
+        } else if b > a + 2 && (t[b - 2].upper is "::" | "AS") {
+            b -= 2
+        } else if b > a + 2 && (t[b - 1].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") && t[b - 2].word("IS") {
+            b -= 2
+        } else if b > a + 3 && (t[b - 1].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") &&
+            t[b - 2].word("NOT") && t[b - 3].word("IS") {
+            b -= 3
+        } else { break }
+    }
+    st_span(t, a, b)
+}
+
+priv fn st_apply(sql: str, span: Span, edits: Vec<IssuePatchEdit>) -> str {
+    let cursor = span.start
+    let text = ""
+    for edit in edits {
+        if edit.span.start < cursor || edit.span.end > span.end { return "" }
+        text.push(sql[cursor..edit.span.start])
+        text.push(edit.replacement)
+        cursor = edit.span.end
+    }
+    text.push(sql[cursor..span.end])
+    move text
+}

@@ -1,0 +1,83 @@
+namespace flowscope
+
+// AS (name type, ...) defines a composite, while bare (name = value, ...)
+// defines a base type. Both allow empty lists, as do ENUM and RANGE.
+priv fn val_create_user_type(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    let definition = !val_take(mut p, "AS")
+    let labels = !definition && val_take(mut p, "ENUM")
+    let range = !definition && !labels && val_take(mut p, "RANGE")
+    if definition && val_key(p) != "(" { return }
+    if !definition && !labels && !range && val_key(p) != "(" {
+        fail val_expected(p, "ENUM, RANGE, or '(' after AS")
+    }
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    if p.dialect == "duckdb" && (definition || labels || range) && val_pair(mut p, ",", ")") { return }
+    loop {
+        if definition { val_base_type_option(mut p)? }
+        else if range { val_range_type_option(mut p)? }
+        else {
+            val_ident(mut p)?
+            if !labels {
+                val_type(mut p)?
+                if val_take(mut p, "COLLATE") { val_name(mut p)? }
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && (definition || labels || range) && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_range_type_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SUBTYPE") {
+        val_need(mut p, "=")?
+        val_type(mut p)?
+        return
+    }
+    if !(val_key(p) is "SUBTYPE_OPCLASS" | "COLLATION" | "CANONICAL" | "SUBTYPE_DIFF" | "MULTIRANGE_TYPE_NAME") {
+        fail val_expected(p, "range option keyword")
+    }
+    p.i += 1
+    val_need(mut p, "=")?
+    val_name(mut p)?
+}
+
+priv fn val_base_type_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "PASSEDBYVALUE") { return }
+    let key = p.i
+    match val_key(p) {
+        "INPUT" | "OUTPUT" | "RECEIVE" | "SEND" | "TYPMOD_IN" | "TYPMOD_OUT" | "ANALYZE" |
+        "SUBSCRIPT" | "INTERNALLENGTH" | "ALIGNMENT" | "STORAGE" | "LIKE" | "CATEGORY" |
+        "PREFERRED" | "DEFAULT" | "ELEMENT" | "DELIMITER" | "COLLATABLE" => p.i += 1,
+        _ => fail val_expected(p, "SQL definition option keyword"),
+    }
+    val_need(mut p, "=")?
+    match p.t[key].upper {
+        "INTERNALLENGTH" => { if !val_take(mut p, "VARIABLE") { val_uint(mut p)? } },
+        "ALIGNMENT" => {
+            if !(val_key(p) is "CHAR" | "INT2" | "INT4" | "DOUBLE") {
+                fail val_expected(p, "alignment value (char, int2, int4, or double)")
+            }
+            p.i += 1
+        },
+        "STORAGE" => {
+            if !(val_key(p) is "PLAIN" | "EXTERNAL" | "EXTENDED" | "MAIN") {
+                fail val_expected(p, "storage value (plain, external, extended, or main)")
+            }
+            p.i += 1
+        },
+        "CATEGORY" => {
+            val_literal_string(mut p)?
+            if p.t[p.i - 1].upper is "''" | "\"\"" | "E''" | "U&''" {
+                fail ValError { text: "CATEGORY value must be a single character" }
+            }
+        },
+        "DELIMITER" => val_literal_string(mut p)?,
+        "PREFERRED" | "COLLATABLE" => { if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") } },
+        "DEFAULT" => val_expr(mut p)?,
+        "ELEMENT" => val_type(mut p)?,
+        _ => val_name(mut p)?,
+    }
+}

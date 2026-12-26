@@ -1,0 +1,179 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LtTarget {
+    priv first: u64
+    priv last: u64
+}
+
+priv fn lt_multiple_wildcard(doc: LintInput) -> bool {
+    match lt_string(lint_options(doc, "LINT_LT_009"), "wildcard_policy") {
+        "multiple" | "multi" | "allow_multiple" => true,
+        _ => false,
+    }
+}
+
+priv fn lt_target_boundary(t: Token) -> bool {
+    match t.upper {
+        ";" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT" |
+        "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" | "WINDOW" | "INTO" | "PREWHERE" |
+        "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT" => true,
+        _ => false,
+    }
+}
+
+priv fn lt_first_target(tokens: [Token], select: u64, end: u64) -> u64 {
+    let i = select + 1
+    while i < end && (tokens[i].word("DISTINCT") || tokens[i].word("ALL")) {
+        if tokens[i].word("DISTINCT") && i + 2 < end && tokens[i + 1].word("ON") {
+            let close = lt_close(tokens, i + 2)
+            if close < end { i = close }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lt_targets(tokens: [Token], select: u64, end: u64) -> Vec<LtTarget> {
+    let targets: Vec<LtTarget> = []
+    let start = lt_first_target(tokens, select, end)
+    for i in start..end {
+        if tokens[i].text == "," && tokens[i].depth == tokens[select].depth {
+            if i > start { targets.push(LtTarget { first: start, last: i - 1 }) }
+            start = i + 1
+        }
+    }
+    if start < end { targets.push(LtTarget { first: start, last: end - 1 }) }
+    targets
+}
+
+priv fn lt_wildcard(tokens: [Token], target: LtTarget) -> bool {
+    let i = target.first
+    while i + 1 <= target.last && tokens[i].ident() && tokens[i + 1].text == "." { i += 2 }
+    if i > target.last || tokens[i].text != "*" { return false }
+    if i == target.last { return true }
+    // A wildcard with projection options is still one wildcard select item.
+    match tokens[i + 1].upper {
+        "EXCLUDE" | "EXCEPT" | "REPLACE" | "RENAME" | "ILIKE" => true,
+        _ => false,
+    }
+}
+
+priv fn lt_target_comment(sql: str, tokens: [Token], target: LtTarget, end: u64) -> Option<u64> {
+    let offset = tokens[target.last].end
+    for i in target.last + 1..=tokens.len() {
+        let next = if i == tokens.len() { end } else { tokens[i].start }
+        let first = offset + lt_nonspace_start(sql[offset..std.bytes.find_byte(sql, offset, next, '\n')])
+        if first < next {
+            if sql.byte(first) == '\n' || sql.byte(first) == '\r' { return .None }
+            return .Some(first)
+        }
+        if i == tokens.len() || lt_newline(tokens[i].text) { break }
+        offset = tokens[i].end
+    }
+    .None
+}
+
+priv fn lt_comment_end(sql: str, start: u64, end: u64) -> u64 {
+    let last = start + lt_nonspace_end(sql[start..end])
+    if sql[start..last].ends_with("*/") { return last }
+    // A line comment's token owns its terminating newline.
+    let next = std.bytes.find_byte(sql, last, end, '\n')
+    if next < end { next + 1 } else { last }
+}
+
+priv fn lt_collapse_target(sql: str, tokens: [Token], st: LtStatement, target: LtTarget, has_from: bool) -> Vec<IssuePatchEdit> {
+    let gap_start = tokens[target.first - 1].end
+    let start = tokens[target.first].start
+    let end = tokens[target.last].end
+    let gap = sql[gap_start..start]
+    let first_comment = gap_start + lt_nonspace_start(gap)
+    let trailing = lt_target_comment(sql, tokens, target, st.end)
+    if first_comment == start && trailing.is_none() {
+        if gap.contains("\n") { return [lt_edit(gap_start, start, " ")] }
+        return []
+    }
+    let indent = lt_indent(sql, start, st.start)
+    if first_comment == start {
+        return [lt_edit(gap_start, start, " "), lt_append_after(sql, end, true, "\n$indent")]
+    }
+    let text = sql[start..end]
+    let last_comment_end = lt_comment_end(sql, first_comment, start)
+    if trailing is .Some(tail) {
+        return [
+            lt_edit(gap_start, first_comment, " $text\n$indent"),
+            lt_edit(last_comment_end, tail, indent)
+        ]
+    }
+    let subsequent = has_from || lt_newline(sql[end..tokens[tokens.len() - 1].end])
+    if !subsequent {
+        return [lt_edit(gap_start, first_comment, " $text "), lt_edit(last_comment_end, end, "")]
+    }
+    let line = lt_line_start(sql, start, st.start)
+    let remove = if line > st.start && first_comment < line { line - 1 } else { last_comment_end }
+    [lt_edit(gap_start, first_comment, " $text\n$indent"), lt_edit(remove, end, "")]
+}
+
+priv fn lt_reflow_targets(sql: str, tokens: [Token], st: LtStatement, select: u64, targets: [LtTarget],
+    from: u64, only_from: bool) -> Vec<IssuePatchEdit> {
+    if from >= tokens.len() || !tokens[from].word("FROM") { return [] }
+    let first = targets[0].first
+    let comments = for i in first..=from {
+        if !lt_whitespace(sql[tokens[i - 1].end..tokens[i].start]) { break true }
+    } else { false }
+    let end = tokens[from].start
+    if targets.len() < 2 || comments {
+        let last = tokens[targets[targets.len() - 1].last].end
+        if only_from && lt_whitespace(sql[last..end]) && !lt_newline(sql[last..end]) {
+            return [lt_edit(last, end, "\n")]
+        }
+        return []
+    }
+    let base = lt_indent(sql, tokens[select].start, st.start)
+    let replacement = "\n"
+    for i in 0..targets.len() {
+        let target = targets[i]
+        replacement.push(base)
+        replacement.push("    ")
+        replacement.push(sql[tokens[target.first].start..tokens[target.last].end])
+        if i + 1 < targets.len() { replacement.push(",") }
+        replacement.push("\n")
+    }
+    replacement.push(base)
+    [lt_edit(tokens[first - 1].end, end, replacement)]
+}
+
+priv fn lt_select_targets(sql: str, tokens: [Token], st: LtStatement, multiple: bool, mut issues: Vec<Issue>) {
+    for i in 0..tokens.len() {
+        let select = tokens[i]
+        if !select.word("SELECT") { continue }
+        let end = i + 1
+        while end < tokens.len() {
+            let t = tokens[end]
+            if t.depth < select.depth || (t.depth == select.depth && lt_target_boundary(t)) { break }
+            end += 1
+        }
+        let targets = lt_targets(tokens, i, end)
+        if targets.is_empty() { continue }
+        let has_from = end < tokens.len() && tokens[end].word("FROM")
+        let edits: Vec<IssuePatchEdit> = []
+        if targets.len() == 1 && !(multiple && lt_wildcard(tokens, targets[0])) {
+            let target = targets[0]
+            let start = tokens[target.first].start
+            if !sql[select.start..start].contains("\n") || sql[start..tokens[target.last].end].contains("\n") { continue }
+            edits = lt_collapse_target(sql, tokens, st, target, has_from)
+        } else {
+            let same_line = for target in targets {
+                let prev = target.first - 1
+                while prev > i && tokens[prev].text == "," { prev -= 1 }
+                if !sql[tokens[prev].end..tokens[target.first].start].contains("\n") { break true }
+            } else { false }
+            let last = targets[targets.len() - 1]
+            let shares_from = has_from && !sql[tokens[last.first].start..tokens[end].start].contains("\n")
+            if !same_line && !shares_from { continue }
+            edits = lt_reflow_targets(sql, tokens, st, i, targets, end, !same_line && shares_from)
+        }
+        issues.push(lt_issue("LINT_LT_009", "Select targets should be on a new line unless there is only one target.",
+            st.index, .Some(select.span()), move edits))
+    }
+}

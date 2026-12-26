@@ -1,0 +1,29 @@
+namespace flowscope
+
+pub struct ExportError {
+    pub message: str
+}
+
+pub fn export_filename(project: str, format: str, mode: str, now_ns: i64) -> str fails { ExportError } {
+    let base = ""
+    let dash = false
+    for c in project.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            if dash && !base.is_empty() { base.push("-") }
+            base.push_char(std.text.Char(std.text.ascii_lower(c.to_u8()).to_u32()))
+            dash = false
+        } else if c is '-' | '_' | ' ' { dash = true }
+    }
+    if base.is_empty() { base = "lineage" }
+    let stamp = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now_ns }), "%Y%m%d-%H%M%S")
+    let suffix = match format {
+        "sql" => "duckdb.sql"
+        "html" => "report.html"
+        "csv" => "csv.zip"
+        "json" | "xlsx" | "duckdb" | "png" => "$format.$format"
+        "mermaid" if mode == "all" => "mermaid.md"
+        "mermaid" if mode is "table" | "script" | "column" | "hybrid" => "mermaid-$mode.md"
+        _ => fail ExportError { message: "Unknown export format or view" }
+    }
+    "$base-$stamp-$suffix"
+}

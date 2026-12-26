@@ -1,0 +1,409 @@
+namespace flowscope
+
+priv fn val_transaction(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SAVEPOINT") {
+        val_ident(mut p)?
+    } else if val_take(mut p, "RELEASE") {
+        let _ = val_take(mut p, "SAVEPOINT")
+        val_ident(mut p)?
+    } else if val_key(p) == "BEGIN" || val_key(p) == "START" {
+        let begin = val_key(p) == "BEGIN"
+        p.i += 1
+        let after_begin = p.i
+        if begin && (p.dialect == "generic" || p.dialect == "sqlite" || p.dialect == "mssql") {
+            match val_key(p) {
+                "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE" | "TRY" | "CATCH" => p.i += 1,
+                _ => (),
+            }
+        }
+        let block = p.i == after_begin && p.i < p.t.len() && val_key(p) != ";" &&
+            val_key(p) != "TRANSACTION" && (p.dialect == "bigquery" ||
+            (p.dialect == "mssql" && val_key(p) != "WORK"))
+        if begin && (p.dialect == "snowflake" || block) {
+            val_begin_block(mut p)?
+            return
+        }
+        if !begin { val_need(mut p, "TRANSACTION")? }
+        else if !val_take(mut p, "TRANSACTION") { let _ = val_take(mut p, "WORK") }
+        val_transaction_modes(mut p)?
+    } else {
+        let rollback = val_key(p) == "ROLLBACK"
+        let end = val_key(p) == "END"
+        p.i += 1
+        if end && p.dialect == "mssql" && !val_take(mut p, "TRY") { let _ = val_take(mut p, "CATCH") }
+        if !val_take(mut p, "TRANSACTION") { let _ = val_take(mut p, "WORK") }
+        if val_take(mut p, "AND") {
+            let _ = val_take(mut p, "NO")
+            val_need(mut p, "CHAIN")?
+        }
+        if rollback && val_take(mut p, "TO") {
+            let _ = val_take(mut p, "SAVEPOINT")
+            val_ident(mut p)?
+        }
+    }
+}
+
+priv fn val_begin_block(mut p: ValParser) fails { ValError } {
+    while p.i < p.t.len() && val_key(p) != "END" && val_key(p) != "EXCEPTION" {
+        val_statement(mut p)?
+        val_need(mut p, ";")?
+    }
+    if val_take(mut p, "EXCEPTION") {
+        while val_key(p) != "END" {
+            val_need(mut p, "WHEN")?
+            while !val_take(mut p, "THEN") {
+                val_ident(mut p)?
+                let _ = val_take(mut p, "OR")
+            }
+            while p.i < p.t.len() && val_key(p) != "END" && val_key(p) != "WHEN" {
+                val_statement(mut p)?
+                val_need(mut p, ";")?
+            }
+        }
+    }
+    val_need(mut p, "END")?
+}
+
+priv fn val_transaction_modes(mut p: ValParser) fails { ValError } {
+    let required = false
+    loop {
+        if val_pair(mut p, "ISOLATION", "LEVEL") {
+            if !val_pair(mut p, "READ", "UNCOMMITTED") && !val_pair(mut p, "READ", "COMMITTED") &&
+                !val_pair(mut p, "REPEATABLE", "READ") && !val_take(mut p, "SERIALIZABLE") &&
+                !val_take(mut p, "SNAPSHOT") { fail val_expected(p, "isolation level") }
+        } else if !val_pair(mut p, "READ", "ONLY") && !val_pair(mut p, "READ", "WRITE") {
+            if required { fail val_expected(p, "transaction mode") }
+            break
+        }
+        required = val_take(mut p, ",")
+    }
+}
+
+priv fn val_use(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "hive" && val_take(mut p, "DEFAULT") { return }
+    if p.dialect == "snowflake" {
+        match val_key(p) {
+            "DATABASE" | "SCHEMA" | "WAREHOUSE" | "ROLE" => p.i += 1,
+            "SECONDARY" => {
+                p.i += 1
+                if !val_take(mut p, "ROLES") && !val_take(mut p, "ROLE") {
+                    fail val_expected(p, "one of ROLES or ROLE")
+                }
+                if val_take(mut p, "NONE") || val_take(mut p, "ALL") { return }
+                val_ident(mut p)?
+                while val_take(mut p, ",") { val_ident(mut p)? }
+                return
+            },
+            _ => (),
+        }
+    } else if p.dialect == "databricks" {
+        match val_key(p) {
+            "DATABASE" | "SCHEMA" | "CATALOG" => p.i += 1,
+            _ => (),
+        }
+    }
+    val_name(mut p)?
+}
+
+priv fn val_set(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let scoped = val_key(p) is "LOCAL" | "SESSION" | "GLOBAL"
+    if scoped { p.i += 1 }
+    else if val_take(mut p, "HIVEVAR") { val_need(mut p, ":")? }
+
+    // ROLE can itself be the variable name. The role form wins only when
+    // followed by an identifier.
+    if val_take(mut p, "ROLE") {
+        if val_ident_at(p) {
+            p.i += 1
+            return
+        }
+        p.i -= 1
+    }
+    if val_pair(mut p, "TIME", "ZONE") || val_take(mut p, "TIMEZONE") {
+        if val_take(mut p, "=") || val_take(mut p, "TO") { val_assignment_values(mut p, false)? }
+        else { val_expr(mut p)? }
+        return
+    }
+    if (p.dialect is "generic" | "mysql" | "postgres") && val_take(mut p, "NAMES") {
+        if val_take(mut p, "DEFAULT") { return }
+        val_ident(mut p)?
+        if val_take(mut p, "COLLATE") { val_literal_string(mut p)? }
+        return
+    }
+    if val_take(mut p, "CHARACTERISTICS") {
+        val_need(mut p, "AS")?
+        val_need(mut p, "TRANSACTION")?
+        val_transaction_modes(mut p)?
+        return
+    }
+    if val_take(mut p, "TRANSACTION") {
+        if val_take(mut p, "SNAPSHOT") { val_value(mut p)? } else { val_transaction_modes(mut p)? }
+        return
+    }
+    if val_take(mut p, "AUTHORIZATION") {
+        // sqlparser unwraps the scope here. Keep malformed input recoverable.
+        if !scoped {
+            p.i -= 1
+            fail val_error(p, "SET AUTHORIZATION requires a scope")
+        }
+        val_ident(mut p)?
+        return
+    }
+
+    // In MySQL a comma can start the next assignment or another value of
+    // this variable. Retry the value-list grammar from the same cursor.
+    if p.dialect == "generic" || p.dialect == "mysql" {
+        if scoped { p.i -= 1 }
+        let start = p.i
+        let level = p.level
+        if (try val_setting_assignments(mut p)) is .Ok { return }
+        p.i = start
+        p.level = level
+    }
+
+    let grouped = val_key(p) == "(" && (p.dialect is "generic" | "snowflake" | "bigquery")
+    if grouped { val_names(mut p)? } else { val_name(mut p)? }
+    if val_take(mut p, "=") || val_take(mut p, "TO") {
+        val_assignment_values(mut p, grouped)?
+    } else if p.dialect == "mssql" || p.dialect == "oracle" {
+        p.i -= 1
+        val_session_parameter(mut p)?
+    } else {
+        fail val_expected(p, "equals sign or TO")
+    }
+}
+
+priv fn val_setting_assignments(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_key(p) is "LOCAL" | "SESSION" | "GLOBAL" { p.i += 1 }
+        val_name(mut p)?
+        if !val_take(mut p, "=") && !val_take(mut p, "TO") { fail val_expected(p, "assignment operator") }
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_assignment_values(mut p: ValParser, grouped: bool) fails { ValError } {
+    if grouped { val_need(mut p, "(")? }
+    loop {
+        if val_key(p) is "SELECT" | "WITH" {
+            val_query(mut p)?
+        } else {
+            if (try val_expr(mut p)) is .Err(e) {
+                if e.text == "recursion limit exceeded" { fail e }
+                fail val_expected(p, "variable value")
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+priv fn val_session_parameter(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IDENTITY_INSERT") {
+        val_name(mut p)?
+    } else if val_take(mut p, "STATISTICS") {
+        if !(val_key(p) is "IO" | "PROFILE" | "TIME" | "XML") {
+            fail val_expected(p, "IO, PROFILE, TIME or XML")
+        }
+        p.i += 1
+    } else {
+        let offsets = val_take(mut p, "OFFSETS")
+        loop {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") {
+                fail val_expected(p, if offsets { "SQL keyword" } else { "Session param name" })
+            }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+        if !offsets {
+            val_expr(mut p)?
+            return
+        }
+    }
+    if !val_take(mut p, "ON") && !val_take(mut p, "OFF") { fail val_expected(p, "ON or OFF") }
+}
+
+priv fn val_execute(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !(p.dialect is "bigquery" | "snowflake" | "oracle") || !val_take(mut p, "IMMEDIATE") {
+        let grouped = val_take(mut p, "(")
+        val_name(mut p)?
+        if grouped { val_need(mut p, ")")? }
+    }
+    let grouped_args = val_take(mut p, "(")
+    let end = if grouped_args { ")" } else { ";" }
+    if p.dialect == "duckdb" && val_key(p) == "," && val_next(p) == end { p.i += 1 }
+    if val_key(p) != end && (grouped_args || !(val_key(p) is "" | "USING" | "OUTPUT" | "DEFAULT")) {
+        val_expr_list(mut p)?
+    }
+    if grouped_args { val_need(mut p, ")")? }
+    if val_take(mut p, "INTO") {
+        val_ident(mut p)?
+        while val_take(mut p, ",") {
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+            val_ident(mut p)?
+        }
+    }
+    if val_take(mut p, "USING") {
+        loop {
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+    }
+    let _ = val_take(mut p, "OUTPUT")
+    let _ = val_take(mut p, "DEFAULT")
+}
+
+priv fn val_comment(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_need(mut p, "ON")?
+    match val_key(p) {
+        "COLUMN" | "TABLE" | "SCHEMA" | "DATABASE" | "EXTENSION" | "ROLE" | "USER" => p.i += 1,
+        _ => fail val_expected(p, "comment object_type"),
+    }
+    val_name(mut p)?
+    val_need(mut p, "IS")?
+    if val_take(mut p, "NULL") { return }
+    val_literal_string(mut p)?
+}
+
+priv fn val_literal_string(mut p: ValParser) fails { ValError } {
+    let prefixed = val_kind(p, "string") && (val_key(p).starts_with("U&'") ||
+        ((p.dialect == "postgres" || p.dialect == "generic") && val_key(p).starts_with("E'")))
+    if (!prefixed && !val_ident_at(p)) || (val_kind(p, "word") && completion_keyword(val_key(p))) {
+        fail val_expected(p, "literal string")
+    }
+    p.i += 1
+}
+
+priv fn val_conditional(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    if p.t[start].word("CASE") {
+        if val_key(p) != "WHEN" { val_expr(mut p)? }
+        val_need(mut p, "WHEN")?
+    }
+    val_expr(mut p)?
+    if p.t[start].word("IF") && p.dialect == "mssql" {
+        val_mssql_branch(mut p)?
+        // Separators preceding ELSE belong to IF. Otherwise leave the
+        // delimiter for the surrounding statement list.
+        let end = p.i
+        while val_take(mut p, ";") {}
+        if val_take(mut p, "ELSE") { val_mssql_branch(mut p)? }
+        else { p.i = end }
+        return
+    }
+    if p.t[start].word("WHILE") {
+        val_body(mut p)?
+        return
+    }
+    let branch = if p.t[start].word("IF") { "ELSEIF" } else { "WHEN" }
+    val_need(mut p, "THEN")?
+    val_branch_body(mut p, branch)?
+    while val_take(mut p, branch) {
+        val_expr(mut p)?
+        val_need(mut p, "THEN")?
+        val_branch_body(mut p, branch)?
+    }
+    if val_take(mut p, "ELSE") { val_body(mut p)? }
+    val_need(mut p, "END")?
+    if p.t[start].word("IF") { val_need(mut p, "IF")? } else { let _ = val_take(mut p, "CASE") }
+}
+
+priv fn val_mssql_branch(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "BEGIN") {
+        val_statement(mut p)?
+        return
+    }
+    while p.i < p.t.len() && val_key(p) != "END" {
+        val_statement(mut p)?
+        while val_take(mut p, ";") {}
+    }
+    val_need(mut p, "END")?
+}
+
+priv fn val_body(mut p: ValParser) fails { ValError } {
+    val_branch_body(mut p, "")?
+}
+
+// A branch owns its optional BEGIN/END pair. Only its parent can start
+// another arm, so IF, CASE and a final ELSE have different terminators.
+priv fn val_branch_body(mut p: ValParser, branch: str) fails { ValError } {
+    let block = val_take(mut p, "BEGIN")
+    while p.i < p.t.len() && val_key(p) != "END" {
+        if !branch.is_empty() && (val_key(p) == branch || val_key(p) == "ELSE") { break }
+        val_statement(mut p)?
+        // The splitter removes the outer delimiter, which doubles as the
+        // final statement terminator in a body without BEGIN/END.
+        if !block && p.i == p.t.len() && val_has_delimiter(p) { break }
+        val_need(mut p, ";")?
+    }
+    if block { val_need(mut p, "END")? }
+}
+
+priv fn val_declare(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "mssql" {
+        loop {
+            val_ident(mut p)?
+            if !val_take(mut p, "CURSOR") {
+                if !unquote(p.t[p.i - 1].text).starts_with("@") {
+                    fail ValError { text: "Invalid MsSql variable declaration." }
+                }
+                let _ = val_take(mut p, "AS")
+                val_type(mut p)?
+            }
+            if val_take(mut p, "FOR") { val_query(mut p)? }
+            else if val_take(mut p, "=") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        return
+    }
+    if p.dialect == "snowflake" {
+        loop {
+            val_snowflake_declaration(mut p)?
+            // Snowflake separates declarations with semicolons. A keyword
+            // after the delimiter starts a new statement instead.
+            if val_key(p) != ";" || p.i + 1 >= p.t.len() || !p.t[p.i + 1].ident() ||
+                completion_keyword(unquote(p.t[p.i + 1].text)) { break }
+            p.i += 1
+        }
+        return
+    }
+    val_ident(mut p)?
+    if p.dialect == "bigquery" {
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        if val_key(p) != "DEFAULT" { val_type(mut p)? }
+        if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+    } else {
+        let _ = val_take(mut p, "BINARY")
+        if !val_take(mut p, "INSENSITIVE") { let _ = val_take(mut p, "ASENSITIVE") }
+        if !val_take(mut p, "SCROLL") { let _ = val_pair(mut p, "NO", "SCROLL") }
+        val_need(mut p, "CURSOR")?
+        if val_take(mut p, "WITH") || val_take(mut p, "WITHOUT") { val_need(mut p, "HOLD")? }
+        val_need(mut p, "FOR")?
+        val_query(mut p)?
+    }
+}
+
+priv fn val_snowflake_declaration(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    if val_take(mut p, "CURSOR") {
+        val_need(mut p, "FOR")?
+        if val_key(p) == "SELECT" { val_query(mut p)? } else { val_expr(mut p)? }
+    } else if val_take(mut p, "EXCEPTION") {
+        if val_key(p) == "(" { val_expr(mut p)? }
+    } else {
+        if !val_take(mut p, "RESULTSET") && p.i < p.t.len() && p.t[p.i].ident() && val_key(p) != "DEFAULT" {
+            val_type(mut p)?
+        }
+        if val_take(mut p, "DEFAULT") || val_take(mut p, ":=") { val_expr(mut p)? }
+    }
+}

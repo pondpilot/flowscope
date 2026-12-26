@@ -1,0 +1,34 @@
+namespace flowscope
+
+test "schema type lookup and validation use the first normalized name and preserve diagnostic order" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        tables: [
+            SchemaTable {
+                name: "Public.Users"
+                columns: [
+                    ColumnSchema { name: "UserName", data_type: .Some("text") },
+                    ColumnSchema { name: "ID" },
+                    ColumnSchema { name: "id", data_type: .Some("integer") },
+                    ColumnSchema { name: "[MiXeD]", data_type: .Some("jsonb") },
+                ]
+            },
+            SchemaTable { name: "empty" },
+        ]
+    }), "postgres", mut issues)
+    assert schema_lookup_column_type(reg, "public.users", "USERNAME") == .Some("text")
+    assert schema_lookup_column_type(reg, "public.users", "id").is_none()
+    assert schema_lookup_column_type(reg, "public.users", "missing").is_none()
+    assert schema_lookup_column_type(reg, "missing", "UserName").is_none()
+    assert schema_lookup_column_type(reg, "public.users", "\"MiXeD\"") == .Some("jsonb")
+    assert schema_validate_column(reg, "public.users", "id", 0).is_none()
+    assert schema_validate_column(reg, "missing", "anything", 0).is_none()
+    assert schema_validate_column(reg, "empty", "id", 1) is .Some(warning) &&
+        warning.message == "Column 'id' not found in table 'empty'. Available columns: "
+    assert schema_validate_column(reg, "public.users", "MiXeD", 4) == .Some(Issue {
+        severity: "warning"
+        code: "UNKNOWN_COLUMN"
+        message: "Column 'MiXeD' not found in table 'public.users'. Available columns: UserName, ID, id, [MiXeD]"
+        statement_index: .Some(4)
+    })
+}

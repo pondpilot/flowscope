@@ -1,0 +1,132 @@
+namespace flowscope
+
+priv fn items_category_order(clause: str) -> Vec<str> {
+    match clause {
+        "select" => [
+            "column", "function", "aggregate", "table", "keyword", "operator", "snippet", "schemaTable",
+        ],
+        "from" | "join" | "delete" => [
+            "table", "schemaTable", "keyword", "column", "function", "operator", "aggregate", "snippet",
+        ],
+        "on" | "where" | "having" | "qualify" => [
+            "column", "operator", "function", "aggregate", "keyword", "table", "schemaTable", "snippet",
+        ],
+        "groupBy" | "orderBy" => [
+            "column", "function", "aggregate", "keyword", "table", "schemaTable", "operator", "snippet",
+        ],
+        "limit" => [
+            "keyword", "column", "function", "aggregate", "table", "schemaTable", "operator", "snippet",
+        ],
+        "window" => [
+            "function", "column", "keyword", "aggregate", "table", "schemaTable", "operator", "snippet",
+        ],
+        "insert" | "update" => [
+            "table", "schemaTable", "column", "keyword", "function", "operator", "aggregate", "snippet",
+        ],
+        "with" => [
+            "keyword", "table", "schemaTable", "column", "function", "operator", "aggregate", "snippet",
+        ],
+        _ => [
+            "column", "table", "schemaTable", "keyword", "function", "operator", "aggregate", "snippet",
+        ],
+    }
+}
+
+priv fn items_category_score(order: Vec<str>, category: str) -> i32 {
+    let score: i32 = 1000
+    for name in order {
+        if name == category { break }
+        score -= 100
+    }
+    score
+}
+
+priv fn items_has_group_by(tokens: Vec<Token>) -> bool {
+    for i in 1..tokens.len() {
+        if tokens[i - 1].word("GROUP") && tokens[i].word("BY") { return true }
+    }
+    false
+}
+
+// The first still-open OVER is enough to detect window context, even if
+// another OVER or a function call is nested inside its parentheses.
+priv fn items_in_over(tokens: Vec<Token>, cursor: u64) -> bool {
+    let pending = false
+    let depth: u64 = 0
+    let over_depth: u64 = 0
+    for token in tokens {
+        if token.start >= cursor { break }
+        if token.kind == "comment" { continue }
+        if token.kind == "word" {
+            pending = token.word("OVER") || (pending && completion_keyword(token.upper))
+            continue
+        }
+        if token.text == "(" {
+            depth += 1
+            if pending && over_depth == 0 { over_depth = depth }
+        } else if token.text == ")" && depth > 0 {
+            if depth == over_depth { over_depth = 0 }
+            depth -= 1
+        }
+        pending = false
+    }
+    over_depth != 0
+}
+
+priv fn items_function_adjustment(
+    item: CompletionItem, clause: str, grouped: bool, window: bool,
+) -> i32 {
+    if item.category == "aggregate" {
+        let adjustment: i32 = if grouped { 200 } else { -100 }
+        if clause == "where" { adjustment -= 300 }
+        if clause == "having" { adjustment += 200 }
+        return adjustment
+    }
+    if window && completion_is_window(item.label) { return 150 }
+    0
+}
+
+priv fn items_prefix_score(label: str, token: str) -> i32 {
+    if label == token { return 300 }
+    if label.starts_with(token) { return 200 }
+    if label.contains(token) { return 100 }
+    0
+}
+
+priv fn items_match_score(item: CompletionItem, label: str, token: str) -> i32 {
+    let prefix = items_prefix_score(label, token)
+    if item.category != "column" { return prefix }
+    // Disambiguation adds a table prefix. Keep the original column searchable
+    // and favor a name match over a match on the table.
+    let dot = item.label.rfind(".") ?? item.label.len()
+    let name_score = if dot < item.label.len() {
+        let name = item.label[dot + 1..item.label.len()].clone()
+        items_prefix_score(unicode_lower(name), token)
+    } else { prefix }
+    if name_score > 0 { std.num.max(prefix, name_score + 150) } else { prefix }
+}
+
+priv fn items_from_adjustment(item: CompletionItem, label: str) -> i32 {
+    if item.category == "keyword" { return if label == "from" { 800 } else { -200 } }
+    if item.kind == "function" && label.starts_with("from_") { return -300 }
+    if item.kind == "function" && label.starts_with("f") { return -250 }
+    0
+}
+
+priv fn items_rank(mut items: Vec<CompletionItem>, clause: str, token: str, expected: Option<str>) {
+    let order = items_category_order(clause)
+    let prefer_from = clause == "select" && token.starts_with("f")
+    for item in mut items {
+        let score = item.score.saturating_add(items_category_score(order, item.category))
+        let special: i32 = 0
+        if !token.is_empty() {
+            let label = unicode_lower(item.label)
+            score = score.saturating_add(items_match_score(item, label, token))
+            if prefer_from { special = items_from_adjustment(item, label) }
+        }
+        if item.clause_specific { score = score.saturating_add(50) }
+        if item.category == "column" { score = score.saturating_add(items_type_score(item.detail, expected)) }
+        item.score = score.saturating_add(special)
+    }
+    items.sort_by_key { item => (-item.score.to_i64(), unicode_lower(item.label)) }
+}

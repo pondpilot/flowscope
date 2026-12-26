@@ -1,0 +1,159 @@
+namespace flowscope
+
+// In an operator name each component is a single token. This includes
+// punctuation such as >=, and preserves where a second operator starts.
+priv fn val_operator_name(mut p: ValParser) {
+    loop {
+        if p.i < p.t.len() { p.i += 1 }
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+priv fn val_operator_signature(mut p: ValParser) fails { ValError } {
+    val_operator_name(mut p)
+    val_need(mut p, "(")?
+    if !val_take(mut p, "NONE") { val_type(mut p)? }
+    val_need(mut p, ",")?
+    val_type(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_operator_options(mut p: ValParser, creating: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen: Set<str> = Set.new()
+    loop {
+        let key = p.i
+        match val_key(p) {
+            "FUNCTION" | "PROCEDURE" | "LEFTARG" | "RIGHTARG" if creating => p.i += 1,
+            "COMMUTATOR" | "NEGATOR" | "RESTRICT" | "JOIN" | "HASHES" | "MERGES" => p.i += 1,
+            _ if creating => fail val_expected(p, "one of FUNCTION or PROCEDURE or LEFTARG or RIGHTARG or COMMUTATOR or NEGATOR or RESTRICT or JOIN or HASHES or MERGES"),
+            _ => fail val_expected(p, "one of RESTRICT or JOIN or COMMUTATOR or NEGATOR or HASHES or MERGES"),
+        }
+        if creating {
+            let option = if p.t[key].word("PROCEDURE") { "FUNCTION" } else { p.t[key].upper.clone() }
+            if !seen.insert(move option) {
+                fail ValError { text: "Duplicate or unexpected keyword ${p.t[key].upper} in CREATE OPERATOR" }
+            }
+        }
+        if !(p.t[key].upper is "HASHES" | "MERGES") {
+            val_need(mut p, "=")?
+            match p.t[key].upper {
+                "LEFTARG" | "RIGHTARG" => val_type(mut p)?,
+                "COMMUTATOR" | "NEGATOR" => {
+                    let wrapped = creating && val_take(mut p, "OPERATOR")
+                    if wrapped { val_need(mut p, "(")? }
+                    val_operator_name(mut p)
+                    if wrapped { val_need(mut p, ")")? }
+                },
+                _ => val_name(mut p)?,
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    if creating && !seen.contains("FUNCTION") {
+        fail ValError { text: "CREATE OPERATOR requires FUNCTION parameter" }
+    }
+}
+
+priv fn val_create_operator(mut p: ValParser) fails { ValError } {
+    let class = val_take(mut p, "CLASS")
+    if !class && !val_take(mut p, "FAMILY") {
+        val_operator_name(mut p)
+        val_operator_options(mut p, true)?
+        return
+    }
+    val_name(mut p)?
+    if class {
+        let _ = val_take(mut p, "DEFAULT")
+        val_need(mut p, "FOR")?
+        val_need(mut p, "TYPE")?
+        val_type(mut p)?
+    }
+    val_need(mut p, "USING")?
+    val_ident(mut p)?
+    if !class { return }
+    if val_take(mut p, "FAMILY") { val_name(mut p)? }
+    val_need(mut p, "AS")?
+    while val_key(p) is "OPERATOR" | "FUNCTION" | "STORAGE" {
+        if val_take(mut p, "STORAGE") { val_type(mut p)? }
+        else { val_operator_member(mut p, false, false)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_alter_operator(mut p: ValParser) fails { ValError } {
+    let family = val_take(mut p, "FAMILY")
+    let class = !family && val_take(mut p, "CLASS")
+    if family || class {
+        val_name(mut p)?
+        val_need(mut p, "USING")?
+        val_ident(mut p)?
+    } else { val_operator_signature(mut p)? }
+    if val_pair(mut p, "OWNER", "TO") {
+        if class || family { val_ddl_owner(mut p)? }
+        else { val_ident(mut p)? }
+    } else if val_pair(mut p, "SET", "SCHEMA") || ((class || family) && val_pair(mut p, "RENAME", "TO")) {
+        val_name(mut p)?
+    } else if family && (val_key(p) is "ADD" | "DROP") {
+        let drop = val_key(p) == "DROP"
+        p.i += 1
+        loop {
+            val_operator_member(mut p, true, drop)?
+            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        }
+    } else if family {
+        fail val_expected(p, "ADD, DROP, RENAME TO, OWNER TO, or SET SCHEMA after ALTER OPERATOR FAMILY")
+    } else if class {
+        fail val_expected(p, "RENAME TO, OWNER TO, or SET SCHEMA after ALTER OPERATOR CLASS")
+    } else if val_take(mut p, "SET") {
+        val_operator_options(mut p, false)?
+    } else { fail val_expected(p, "OWNER TO, SET SCHEMA, or SET after ALTER OPERATOR") }
+}
+
+priv fn val_operator_types(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_type(mut p)?
+    while val_take(mut p, ",") { val_type(mut p)? }
+    val_need(mut p, ")")?
+}
+
+// Families require operand types on operators and DROP items. A class
+// instead allows an optional pair of operand types on each operator.
+priv fn val_operator_member(mut p: ValParser, family: bool, drop: bool) fails { ValError } {
+    let operator = val_take(mut p, "OPERATOR")
+    if !operator && !val_take(mut p, "FUNCTION") { fail val_expected(p, "OPERATOR or FUNCTION") }
+    val_uint(mut p)?
+    if drop {
+        val_operator_types(mut p)?
+    } else if operator {
+        val_operator_name(mut p)
+        if family { val_operator_types(mut p)? }
+        else if val_take(mut p, "(") {
+            val_type(mut p)?
+            val_need(mut p, ",")?
+            val_type(mut p)?
+            val_need(mut p, ")")?
+        }
+        if val_take(mut p, "FOR") && !val_take(mut p, "SEARCH") {
+            if !val_pair(mut p, "ORDER", "BY") { fail val_expected(p, "SEARCH or ORDER BY after FOR") }
+            val_name(mut p)?
+        }
+    } else {
+        if val_key(p) == "(" {
+            if val_next(p) == ")" { p.i += 1 }
+            else { val_operator_types(mut p)? }
+        }
+        val_name(mut p)?
+        if val_take(mut p, "(") {
+            while val_key(p) != ")" {
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+                if family && p.dialect != "duckdb" && val_key(p) == ")" {
+                    fail val_expected(p, "a data type name")
+                }
+            }
+            val_need(mut p, ")")?
+        }
+    }
+}

@@ -1,0 +1,411 @@
+namespace flowscope
+
+// VALUES(...) can be a call or a query, and a parenthesized table can
+// be a subquery or a grouped join. Replaying every alternative at each
+// nesting level is exponential. Reuse failed probes only at the same
+// recursion depth and with the same enclosing grammar.
+priv fn val_query_alternative(mut p: ValParser, close: bool) fails { ValError } {
+    let probe = ValQueryProbe { start: p.i, level: p.level, connect_by: p.connect_by, close }
+    if p.failed_queries.get_cloned(probe) is .Some(error) { fail error }
+    let filters = p.partial_filters.len()
+    let result = if close { try val_derived(mut p) } else { try val_query(mut p) }
+    let .Err(error) = result else { return }
+    if error.text == "recursion limit exceeded" { fail error }
+    if p.i > probe.start + 2 { p.failed_queries.insert(probe, error.clone()) }
+    p.i = probe.start
+    p.level = probe.level
+    p.connect_by = probe.connect_by
+    p.partial_filters.truncate(filters)
+    fail error
+}
+
+priv fn val_query(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    if val_take(mut p, "WITH") {
+        let _ = val_take(mut p, "RECURSIVE")
+        loop {
+            val_ident(mut p)?
+            val_alias_columns(mut p)?
+            val_need(mut p, "AS")?
+            if p.dialect == "postgres" && !val_take(mut p, "MATERIALIZED") {
+                let _ = val_pair(mut p, "NOT", "MATERIALIZED")
+            }
+            val_need(mut p, "(")?
+            val_query(mut p)?
+            val_need(mut p, ")")?
+            if val_take(mut p, "FROM") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+    }
+    match val_key(p) {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" => val_dml(mut p)?,
+        _ => {
+            let _ = val_set_body(mut p)?
+            val_query_tail(mut p)?
+        },
+    }
+    p.level -= 1
+}
+
+// Return the first operand's index for a plain query, otherwise the
+// rightmost set operator with the weakest binding power.
+priv fn val_set_body(mut p: ValParser) -> u64 fails { ValError } {
+    let first = p.i
+    let root = first
+    val_set_operand(mut p)?
+    while val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" {
+        if root == first || val_key(p) != "INTERSECT" { root = p.i }
+        p.i += 1
+        if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+        let _ = val_pair(mut p, "BY", "NAME")
+        val_set_operand(mut p)?
+    }
+    root
+}
+
+priv fn val_set_operand(mut p: ValParser) fails { ValError } {
+    let from_first = val_key(p) == "FROM" &&
+        (p.dialect == "generic" || p.dialect == "duckdb" || p.dialect == "clickhouse")
+    if from_first {
+        p.i += 1
+        val_tables(mut p)?
+        if val_key(p) != "SELECT" { return }
+    }
+    if val_take(mut p, "SELECT") {
+        val_select(mut p, from_first)?
+    } else if val_take(mut p, "(") {
+        val_query(mut p)?
+        val_need(mut p, ")")?
+    } else if val_take(mut p, "VALUES") || val_take(mut p, "VALUE") {
+        val_values(mut p)?
+    } else if val_take(mut p, "TABLE") {
+        val_table_operand(mut p)?
+    } else {
+        fail val_expected(p, "SELECT, VALUES, or a subquery in the query body")
+    }
+}
+
+// sqlparser's TABLE set operand reads a fixed name / dot / name triple.
+// Even an unqualified table consumes the two lookahead tokens when present.
+priv fn val_table_operand(mut p: ValParser) fails { ValError } {
+    let qualified = val_next(p) == "."
+    if !val_kind(p, "word") && !val_kind(p, "quoted") {
+        fail val_expected(p, if qualified { "Schema name" } else { "Table name" })
+    }
+    if qualified {
+        p.i += 2
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "Table name") }
+        p.i += 1
+    } else { p.i = std.num.min(p.i + 3, p.t.len()) }
+}
+
+priv fn val_values(mut p: ValParser) fails { ValError } {
+    loop {
+        let _ = val_take(mut p, "ROW")
+        val_need(mut p, "(")?
+        if p.dialect != "mysql" || val_key(p) != ")" { val_expr_list(mut p)? }
+        val_need(mut p, ")")?
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+}
+
+priv fn val_top(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "TOP") { return }
+    if val_take(mut p, "(") {
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+    } else { val_uint(mut p)? }
+    let _ = val_take(mut p, "PERCENT")
+    let _ = val_pair(mut p, "WITH", "TIES")
+}
+
+priv fn val_distinct(mut p: ValParser) fails { ValError } {
+    if val_key(p) == "DISTINCT" && val_next(p) == "ALL" {
+        fail val_error(p, "Cannot specify DISTINCT then ALL")
+    }
+    if val_key(p) == "ALL" && val_next(p) == "DISTINCT" {
+        fail val_error(p, "Cannot specify ALL then DISTINCT")
+    }
+    if val_take(mut p, "ALL") { return }
+    if val_take(mut p, "DISTINCT") && val_take(mut p, "ON") {
+        val_need(mut p, "(")?
+        if val_key(p) != ")" { val_expr_list(mut p)? }
+        val_need(mut p, ")")?
+    }
+}
+
+// The cursor starts immediately after SELECT. The extractor uses the same
+// grammar to locate FROM without guessing where the projection ends.
+priv fn val_select_head(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" {
+        if (val_key(p) == "ALL" || val_key(p) == "DISTINCT") && val_next(p) == "AS" &&
+            (val_at(p.t, p.i + 2) == "VALUE" || val_at(p.t, p.i + 2) == "STRUCT") {
+            p.i += 1
+        }
+        if val_take(mut p, "AS") && !val_take(mut p, "STRUCT") && !val_take(mut p, "VALUE") {
+            fail val_expected(p, "VALUE or STRUCT")
+        }
+    }
+    let distinct = false
+    if p.dialect == "mysql" {
+        loop {
+            match val_key(p) {
+                "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
+                "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" => p.i += 1,
+                "ALL" | "DISTINCT" | "DISTINCTROW" => {
+                    if distinct {
+                        fail val_expected(p, "HIGH_PRIORITY, STRAIGHT_JOIN, or other MySQL select modifier")
+                    }
+                    if !val_take(mut p, "DISTINCTROW") { val_distinct(mut p)? }
+                    distinct = true
+                },
+                _ => break,
+            }
+        }
+    }
+    if p.dialect == "redshift" { val_top(mut p)? }
+    if !distinct { val_distinct(mut p)? }
+    if p.dialect != "redshift" { val_top(mut p)? }
+    if val_key(p) != "FROM" || (p.dialect != "generic" && p.dialect != "postgres") {
+        val_projection(mut p)?
+    }
+    if p.dialect == "redshift" && val_take(mut p, "EXCLUDE") {
+        if val_key(p) == "(" { val_names(mut p)? } else { val_ident(mut p)? }
+    }
+    if val_take(mut p, "INTO") {
+        if !val_take(mut p, "TEMP") { let _ = val_take(mut p, "TEMPORARY") }
+        let _ = val_take(mut p, "UNLOGGED")
+        let _ = val_take(mut p, "TABLE")
+        val_name(mut p)?
+    }
+}
+
+priv fn val_select(mut p: ValParser, from_first: bool) fails { ValError } {
+    val_select_head(mut p)?
+    if !from_first && val_take(mut p, "FROM") { val_tables(mut p)? }
+    while val_pair(mut p, "LATERAL", "VIEW") {
+        let _ = val_take(mut p, "OUTER")
+        val_expr(mut p)?
+        val_name(mut p)?
+        loop {
+            if val_take(mut p, "AS") {
+                if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+                p.i += 1
+            } else if val_ident_at(p) && !(val_key(p) is "WHERE" | "GROUP" | "CLUSTER" | "HAVING" | "LATERAL") {
+                p.i += 1
+            }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+    }
+    if (p.dialect == "clickhouse" || p.dialect == "generic") &&
+        val_take(mut p, "PREWHERE") { val_expr(mut p)? }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    while val_key(p) == "START" || val_key(p) == "CONNECT" {
+        if val_pair(mut p, "START", "WITH") {
+            val_expr(mut p)?
+            continue
+        }
+        if !val_pair(mut p, "CONNECT", "BY") { break }
+        let previous = p.connect_by
+        p.connect_by = true
+        let _ = val_take(mut p, "NOCYCLE")
+        val_expr_list(mut p)?
+        p.connect_by = previous
+    }
+    if val_pair(mut p, "GROUP", "BY") { val_group_by(mut p)? }
+    if val_pair(mut p, "CLUSTER", "BY") { val_expr_list(mut p)? }
+    if val_pair(mut p, "DISTRIBUTE", "BY") { val_expr_list(mut p)? }
+    if val_pair(mut p, "SORT", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "HAVING") { val_expr(mut p)? }
+    let window_first = val_take(mut p, "WINDOW")
+    if window_first { val_windows(mut p)? }
+    if val_take(mut p, "QUALIFY") { val_expr(mut p)? }
+    if !window_first && val_take(mut p, "WINDOW") { val_windows(mut p)? }
+}
+
+priv fn val_group_by(mut p: ValParser) fails { ValError } {
+    let grouping = p.dialect is "generic" | "bigquery" | "clickhouse" | "databricks" |
+        "duckdb" | "oracle" | "postgres" | "snowflake"
+    if !val_take(mut p, "ALL") {
+        loop {
+            if grouping && val_pair(mut p, "GROUPING", "SETS") {
+                val_group_tuples(mut p, true)?
+            } else if grouping && (val_take(mut p, "CUBE") || val_take(mut p, "ROLLUP")) {
+                val_group_tuples(mut p, false)?
+            } else if !grouping || !val_pair(mut p, "(", ")") {
+                val_expr(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+    }
+    if p.dialect is "generic" | "databricks" | "clickhouse" | "hive" {
+        while val_take(mut p, "WITH") {
+            match val_key(p) {
+                "ROLLUP" | "CUBE" | "TOTALS" => p.i += 1,
+                _ => fail val_expected(p, "one of ROLLUP or CUBE or TOTALS"),
+            }
+        }
+    }
+    if val_pair(mut p, "GROUPING", "SETS") { val_group_tuples(mut p, false)? }
+}
+
+priv fn val_group_tuples(mut p: ValParser, require_tuple: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if require_tuple || val_key(p) == "(" {
+            val_need(mut p, "(")?
+            if !val_take(mut p, ")") {
+                val_expr_list(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_windows(mut p: ValParser) fails { ValError } {
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "AS")?
+        if val_key(p) == "(" { val_window(mut p)? }
+        else if p.dialect == "generic" || p.dialect == "bigquery" { val_ident(mut p)? }
+        else { fail val_expected(p, "(") }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+}
+
+priv fn val_order_list(mut p: ValParser) fails { ValError } {
+    val_order_terms(mut p, false)?
+}
+
+priv fn val_order_options(mut p: ValParser) {
+    if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+    if !val_pair(mut p, "NULLS", "FIRST") { let _ = val_pair(mut p, "NULLS", "LAST") }
+}
+
+priv fn val_order_terms(mut p: ValParser, index: bool) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        // Index expressions may be followed by a qualified operator class.
+        if index && val_ident_at(p) && val_key(p) != "ASC" && val_key(p) != "DESC" &&
+            val_key(p) != "NULLS" && val_key(p) != "WITH" {
+            val_name(mut p)?
+        }
+        val_order_options(mut p)
+        if (p.dialect == "generic" || p.dialect == "clickhouse") && val_pair(mut p, "WITH", "FILL") {
+            if val_take(mut p, "FROM") { val_expr(mut p)? }
+            if val_take(mut p, "TO") { val_expr(mut p)? }
+            if val_take(mut p, "STEP") { val_expr(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+}
+
+priv fn val_offset(mut p: ValParser) fails { ValError } {
+    val_expr(mut p)?
+    if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+}
+
+priv fn val_query_order(mut p: ValParser) fails { ValError } {
+    // ORDER BY ALL applies one direction to every column. It cannot
+    // be followed by another expression, WITH FILL, or INTERPOLATE.
+    if (p.dialect == "clickhouse" || p.dialect == "duckdb") && val_take(mut p, "ALL") {
+        val_order_options(mut p)
+        return
+    }
+    val_order_list(mut p)?
+    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "INTERPOLATE") &&
+        val_take(mut p, "(") && !val_take(mut p, ")") {
+        loop {
+            val_ident(mut p)?
+            if val_take(mut p, "AS") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_query_tail(mut p: ValParser) fails { ValError } {
+    let click = p.dialect == "generic" || p.dialect == "clickhouse"
+    if val_pair(mut p, "ORDER", "BY") { val_query_order(mut p)? }
+    let offset = val_take(mut p, "OFFSET")
+    if offset { val_offset(mut p)? }
+    if val_take(mut p, "LIMIT") {
+        let comma = false
+        if !val_take(mut p, "ALL") {
+            val_expr(mut p)?
+            if !offset && (p.dialect == "generic" || p.dialect == "mysql" ||
+                p.dialect == "sqlite" || p.dialect == "clickhouse") && val_take(mut p, ",") {
+                comma = true
+                val_expr(mut p)?
+            }
+        }
+        if !comma && click && val_take(mut p, "BY") { val_expr_list(mut p)? }
+        if !comma && !offset && val_take(mut p, "OFFSET") { val_offset(mut p)? }
+    }
+    let _ = val_settings(mut p)?
+    if val_take(mut p, "FETCH") {
+        if !val_take(mut p, "FIRST") { let _ = val_take(mut p, "NEXT") }
+        if !val_take(mut p, "ROW") && !val_take(mut p, "ROWS") {
+            val_value(mut p)?
+            let _ = val_take(mut p, "PERCENT")
+            if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+        }
+        if !val_take(mut p, "ONLY") { let _ = val_pair(mut p, "WITH", "TIES") }
+    }
+    while val_take(mut p, "FOR") {
+        if val_take(mut p, "BROWSE") { break }
+        if val_key(p) == "XML" || val_key(p) == "JSON" {
+            val_for_output(mut p)?
+            break
+        }
+        if !val_take(mut p, "UPDATE") && !val_take(mut p, "SHARE") {
+            fail val_expected(p, "one of UPDATE or SHARE")
+        }
+        if val_take(mut p, "OF") { val_name(mut p)? }
+        if !val_take(mut p, "NOWAIT") { let _ = val_pair(mut p, "SKIP", "LOCKED") }
+    }
+    if click && val_take(mut p, "FORMAT") { val_ident(mut p)? }
+    if p.dialect == "generic" || p.dialect == "bigquery" {
+        while val_take(mut p, "|>") { val_pipe_operator(mut p)? }
+    }
+}
+
+priv fn val_for_output(mut p: ValParser) fails { ValError } {
+    let xml = val_take(mut p, "XML")
+    if xml {
+        if val_take(mut p, "PATH") || val_take(mut p, "RAW") {
+            if val_take(mut p, "(") {
+                val_literal_string(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else if !val_take(mut p, "AUTO") && !val_take(mut p, "EXPLICIT") {
+            fail ValError { text: "Expected FOR XML [RAW | AUTO | EXPLICIT | PATH ]" }
+        }
+    } else {
+        val_need(mut p, "JSON")?
+        if !val_take(mut p, "AUTO") && !val_take(mut p, "PATH") {
+            fail ValError { text: "Expected FOR JSON [AUTO | PATH ]" }
+        }
+    }
+    while val_take(mut p, ",") {
+        if val_take(mut p, "ROOT") {
+            val_need(mut p, "(")?
+            val_literal_string(mut p)?
+            val_need(mut p, ")")?
+        } else if xml {
+            if val_take(mut p, "BINARY") { val_need(mut p, "BASE64")? }
+            else if !val_take(mut p, "ELEMENTS") { let _ = val_take(mut p, "TYPE") }
+        } else if !val_take(mut p, "INCLUDE_NULL_VALUES") {
+            let _ = val_take(mut p, "WITHOUT_ARRAY_WRAPPER")
+        }
+    }
+}

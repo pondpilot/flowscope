@@ -1,0 +1,162 @@
+namespace flowscope
+
+// A malformed multipart name must leave the entire optional clause unread.
+// Snowflake IDENTIFIER(...) can consume an expression recursion level.
+priv fn val_optional_name(mut p: ValParser) -> bool fails { ValError } {
+    if !val_ident_at(p) { return false }
+    let start = p.i
+    let level = p.level
+    if (try val_name(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        p.i = start
+        p.level = level
+        return false
+    }
+    true
+}
+
+priv fn val_analyze(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "TABLE")
+    if val_optional_name(mut p)? && val_key(p) == "(" { val_names(mut p)? }
+    loop {
+        if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
+        else if val_take(mut p, "FOR") {
+            val_need(mut p, "COLUMNS")?
+            // FOR COLUMNS without a list is valid. A partial list is
+            // rewound as a unit so the first invalid clause is reported.
+            let start = p.i
+            if (try val_ddl_ident_list(mut p)).is_err() { p.i = start }
+        } else if val_take(mut p, "CACHE") { val_need(mut p, "METADATA")? }
+        else if val_take(mut p, "COMPUTE") { val_need(mut p, "STATISTICS")? }
+        else if !val_take(mut p, "NOSCAN") { break }
+    }
+}
+
+priv fn val_vacuum(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "FULL")
+    let _ = val_pair(mut p, "SORT", "ONLY")
+    let _ = val_pair(mut p, "DELETE", "ONLY")
+    let _ = val_take(mut p, "REINDEX")
+    let _ = val_take(mut p, "RECLUSTER")
+    if val_optional_name(mut p)? {
+        if val_take(mut p, "TO") {
+            val_value(mut p)?
+            val_need(mut p, "PERCENT")?
+        }
+        let _ = val_take(mut p, "BOOST")
+    }
+}
+
+priv fn val_optimize(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "TABLE")?
+    val_name(mut p)?
+    if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+    if val_take(mut p, "PARTITION") {
+        if val_take(mut p, "ID") { val_ident(mut p)? }
+        else { val_expr(mut p)? }
+    }
+    let _ = val_take(mut p, "FINAL")
+    if val_take(mut p, "DEDUPLICATE") && val_take(mut p, "BY") { val_expr(mut p)? }
+}
+
+priv fn val_msck(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "REPAIR")
+    val_need(mut p, "TABLE")?
+    val_name(mut p)?
+    if (val_key(p) is "ADD" | "DROP" | "SYNC") && val_next(p) == "PARTITIONS" { p.i += 1 }
+    let _ = val_take(mut p, "PARTITIONS")
+}
+
+priv fn val_attach(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "DATABASE")
+    if p.dialect != "duckdb" {
+        val_expr(mut p)?
+        val_need(mut p, "AS")?
+        val_ident(mut p)?
+        return
+    }
+    val_if_not_exists(mut p)
+    val_ident(mut p)?
+    if val_take(mut p, "AS") { val_ident(mut p)? }
+    if !val_take(mut p, "(") { return }
+    loop {
+        if val_take(mut p, "READ_ONLY") {
+            if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") }
+        } else if val_take(mut p, "TYPE") {
+            val_ident(mut p)?
+        } else { fail val_expected(p, "expected one of: ), READ_ONLY, TYPE") }
+        if val_take(mut p, ")") { return }
+        if !val_take(mut p, ",") { fail val_expected(p, "expected one of: ')', ','") }
+    }
+}
+
+priv fn val_load(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect is "generic" | "postgres" | "duckdb" {
+        val_ident(mut p)?
+        return
+    }
+    if !val_take(mut p, "DATA") || p.dialect != "hive" {
+        fail val_expected(p, "`DATA` or an extension name after `LOAD`")
+    }
+    let _ = val_take(mut p, "LOCAL")
+    val_need(mut p, "INPATH")?
+    val_literal_string(mut p)?
+    let _ = val_take(mut p, "OVERWRITE")
+    val_need(mut p, "INTO")?
+    val_need(mut p, "TABLE")?
+    val_name(mut p)?
+    if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
+    if val_take(mut p, "INPUTFORMAT") {
+        val_expr(mut p)?
+        val_need(mut p, "SERDE")?
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_cache(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !val_take(mut p, "TABLE") {
+        val_name(mut p)?
+        if !val_take(mut p, "TABLE") {
+            if p.i == p.t.len() { p.i -= 1 }
+            fail val_expected(p, "a `TABLE` keyword")
+        }
+    }
+    val_name(mut p)?
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    // Only EOF ends a query-less CACHE in the strict parser. The analyzer
+    // retries individual statement slices without their final semicolons.
+    if p.i == p.t.len() { return }
+    if !p.t[p.i].ident() { fail val_expected(p, "a QUERY statement") }
+    let _ = val_take(mut p, "AS")
+    val_query(mut p)?
+}
+
+priv fn val_export_data(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "DATA")?
+    if val_pair(mut p, "WITH", "CONNECTION") { val_name(mut p)? }
+    val_need(mut p, "OPTIONS")?
+    val_sql_options(mut p, false)?
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+}
+
+priv fn val_channel(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "UNLISTEN") {
+        if val_take(mut p, "*") { return }
+        if !val_ident_at(p) { fail val_expected(p, "wildcard or identifier") }
+        p.i += 1
+        return
+    }
+    let notify = val_key(p) == "NOTIFY"
+    p.i += 1
+    val_ident(mut p)?
+    if notify && val_take(mut p, ",") { val_literal_string(mut p)? }
+}

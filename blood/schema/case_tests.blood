@@ -1,0 +1,28 @@
+namespace flowscope
+
+test "schema case folding handles Unicode expansions and preserves quoted spellings" {
+    let issues: Vec<Issue> = []
+    let pg = schema_new(.None, "postgres", mut issues)
+    let oracle = schema_new(.None, "oracle", mut issues)
+    assert normalize_identifier(oracle, "Straße_ﬁle_և") == "STRASSE_FILE_ԵՒ"
+    assert normalize_identifier(oracle, "ᾶ_ᾀ") == "Α\u{342}_ἈΙ"
+    assert normalize_identifier(pg, "İstanbul") == "i\u{307}stanbul"
+    assert normalize_identifier(pg, "\u{b}\u{a0}\"İstanbul\"\u{3000}") == "İstanbul"
+    assert normalize_table(pg, "\u{2003}PUBLIC\u{a0}.\u{205f}\"Straße\"") == "public.Straße"
+    assert normalize_identifier(oracle, "\u{277}_\u{1df41}") == "\u{277}_\u{1df41}"
+}
+
+test "Unicode lowercase handles contextual final sigma and accepts titlecase without a registry guard" {
+    assert unicode_lower("Σ ΣΣ ΟΣΑ ΟΣ_ΟΣ") == "σ σς οσα ος_ος"
+    assert unicode_lower("A\u{301}Σ AΣ\u{301}B") == "a\u{301}ς aσ\u{301}b"
+    assert unicode_lower("A\u{1acf}Σ") == "a\u{1acf}ς"
+    assert unicode_lower("\u{295}Σ") == "\u{295}σ"
+    assert unicode_lower("ǅ") == "ǆ"
+    let issues: Vec<Issue> = []
+    let pg = schema_new(.None, "postgres", mut issues)
+    let ansi = schema_new(.None, "ansi", mut issues)
+    assert normalize_identifier(pg, "ǅ") == "ǅ"
+    assert normalize_identifier(pg, "ǅA") == "ǆa"
+    assert normalize_identifier(ansi, "ǅ") == "ǅ"
+    assert normalize_identifier(ansi, "ǅa") == "ǄA"
+}

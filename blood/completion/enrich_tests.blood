@@ -1,0 +1,562 @@
+namespace flowscope
+
+priv fn completion_test_enrich(marked: str, dialect: str, lateral: bool) -> CompletionContext {
+    let request = completion_test_request(marked)
+    request.dialect = dialect.clone()
+    let context = completion_context(request)
+    let tables = context.tables_in_scope.clone()
+    let columns = context.columns_in_scope.clone()
+    completion_enrich(request, context, mut tables, mut columns, lateral)
+    context.tables_in_scope = tables
+    context.columns_in_scope = columns
+    context
+}
+
+test "completion projects recursive CTEs and prefers declared column names" {
+    let cte = completion_test_enrich(
+        "WITH RECURSIVE nums AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM nums) SELECT nums.| FROM nums",
+        "generic", false,
+    )
+    assert cte.columns_in_scope == [CompletionColumn {
+        name: "n", data_type: .Some("FLOAT"), table: .Some("nums"), canonical_table: .Some("nums"),
+    }]
+    let named = completion_test_enrich(
+        "WITH q(\"Key\", amount) AS (SELECT 1, 2), b AS (SELECT foo FROM bar) SELECT q.| FROM q",
+        "postgres", false,
+    )
+    assert named.columns_in_scope.len() == 3
+    assert named.columns_in_scope[0].name == "Key" && named.columns_in_scope[0].data_type.is_none()
+    assert named.columns_in_scope[1].name == "amount" && named.columns_in_scope[1].data_type.is_none()
+    assert named.columns_in_scope[2].name == "foo" && named.columns_in_scope[2].table == .Some("b")
+    assert named.tables_in_scope[named.tables_in_scope.len() - 1].name == "b"
+}
+
+test "completion derives names, types and distinct columns for a qualified subquery" {
+    let q = completion_test_enrich(
+        r#"SELECT * FROM (
+            SELECT t.id, ID, *, x AS label, COUNT(*), CAST(n AS int), CASE WHEN x THEN y END
+            FROM t
+        ) AS sub WHERE sub.|"#,
+        "generic", false,
+    )
+    assert q.columns_in_scope.len() == 5
+    for col in q.columns_in_scope { assert col.table == .Some("sub") && col.canonical_table == .Some("sub") }
+    assert q.columns_in_scope[0].name == "id" && q.columns_in_scope[1].name == "label"
+    assert q.columns_in_scope[2].name == "count" && q.columns_in_scope[2].data_type == .Some("INTEGER")
+    assert q.columns_in_scope[3].name == "col_5" && q.columns_in_scope[3].data_type == .Some("INTEGER")
+    assert q.columns_in_scope[4].name == "case_6"
+    let dangling = completion_test_enrich("SELECT sub.| FROM (SELECT a, b FROM t) AS sub", "generic", false)
+    assert dangling.columns_in_scope.is_empty()
+    let prefix = completion_test_enrich("SELECT sub.a| FROM (SELECT a, b FROM t) AS sub", "generic", false)
+    assert prefix.columns_in_scope.len() == 2
+}
+
+test "completion adds previous lateral aliases only to their statement and SELECT" {
+    let q = completion_test_enrich(
+        "SELECT id AS unrelated; SELECT a AS x, b AS \"My Total\", c AS X, d| AS later FROM t",
+        "duckdb", true,
+    )
+    assert q.columns_in_scope == [
+        CompletionColumn { name: "x", data_type: .Some("lateral alias") },
+        CompletionColumn { name: "My Total", data_type: .Some("lateral alias") },
+    ]
+    let disabled = completion_test_enrich("SELECT a AS x, |", "postgres", false)
+    assert disabled.columns_in_scope.is_empty()
+    let string_alias = completion_test_enrich("SELECT a AS \"My Total\", |", "bigquery", true)
+    assert string_alias.columns_in_scope.is_empty()
+    let nested = completion_test_enrich("SELECT * FROM (SELECT a AS hidden, b| FROM t) s", "duckdb", true)
+    for column in nested.columns_in_scope { assert column.data_type != .Some("lateral alias") }
+}
+
+test "completion recovery respects empty projections and partial clause boundaries" {
+    let generic = completion_test_enrich("WITH q AS (SELECT 1 AS n) SELECT | FROM q", "generic", false)
+    assert generic.columns_in_scope.len() == 1
+    let duckdb = completion_test_enrich("WITH q AS (SELECT 1 AS n) SELECT | FROM q", "duckdb", true)
+    assert duckdb.columns_in_scope.is_empty()
+    let complete = completion_test_enrich("SELECT x AS total, CASE WHEN a THEN b END | FROM t", "duckdb", true)
+    assert complete.columns_in_scope.len() == 1 && complete.columns_in_scope[0].name == "total"
+    for (sql, name) in [
+        ("SELECT id, ROW_NUMBER() OVER (PARTITION BY |) FROM t", "OVE"),
+        ("SELECT CASE WHEN id > 1 THEN | END FROM t", "WHEN"),
+        ("SELECT CASE id WHEN | THEN 1 END FROM t", "id"),
+        ("SELECT 1 GROUP /*comment*/ BY |", "GROU"),
+        ("SELECT 1 UNION SELECT |", "UNIO"),
+        ("SELECT id AS |", "A"),
+        ("SELECT x, b X'01' |", "X"),
+    ] {
+        let q = completion_test_enrich(sql, "duckdb", true)
+        assert q.columns_in_scope == [CompletionColumn { name: name.clone(), data_type: .Some("lateral alias") }]
+    }
+}
+
+test "completion waits for a complete WITH list and honors PostgreSQL materialization" {
+    let partial = completion_test_enrich("WITH a AS (SELECT 1 AS x), b AS (SELECT |", "generic", false)
+    assert partial.columns_in_scope.is_empty() && partial.tables_in_scope.is_empty()
+    let query = "WITH x AS NOT MATERIALIZED (SELECT 1 AS n) SELECT x.| FROM x"
+    let postgres = completion_test_enrich(query, "postgres", false)
+    assert postgres.columns_in_scope.len() == 1 && postgres.columns_in_scope[0].name == "n"
+    assert completion_test_enrich(query, "generic", false).columns_in_scope.is_empty()
+    let declared = completion_test_enrich("WITH x(\"*\", id) AS (SELECT 1,2) SELECT x.| FROM x", "generic", false)
+    assert declared.columns_in_scope.len() == 2 && declared.columns_in_scope[0].name == "*"
+    let typed = completion_test_enrich(
+        "WITH x(id DECIMAL(10,2), title VARCHAR(20)) AS (SELECT a,b FROM t) SELECT x.| FROM x",
+        "generic", false,
+    )
+    assert typed.columns_in_scope.len() == 2
+    assert typed.columns_in_scope[0].name == "id" && typed.columns_in_scope[1].name == "title"
+    let nested = completion_test_enrich(
+        "WITH q(payload STRUCT<a INT, b STRING>, code INT) AS (SELECT a,b FROM t) SELECT q.| FROM q",
+        "bigquery", false,
+    )
+    assert nested.columns_in_scope.len() == 2
+    assert nested.columns_in_scope[0].name == "payload" && nested.columns_in_scope[1].name == "code"
+}
+
+test "DuckDB completion follows the query after a trailing WITH comma" {
+    let outer = completion_test_enrich(
+        "WITH q AS (SELECT 1 AS n), SELECT n AS answer, an| FROM q", "duckdb", true,
+    )
+    assert outer.columns_in_scope.len() == 2
+    assert outer.columns_in_scope[0].name == "n"
+    assert outer.columns_in_scope[1] == CompletionColumn { name: "answer", data_type: .Some("lateral alias") }
+    let nested = completion_test_enrich(
+        "WITH q AS (WITH src AS (SELECT 1 AS x), SELECT x AS n FROM src) SELECT q.n| FROM q",
+        "duckdb", false,
+    )
+    assert nested.columns_in_scope.len() == 1 && nested.columns_in_scope[0].name == "n"
+}
+
+test "completion preserves empty quoted owners and CTE source clauses" {
+    for sql in [
+        r#"WITH "" AS (SELECT 1 AS n) SELECT n| FROM """#,
+        r#"SELECT n| FROM (SELECT 1 AS n) """#,
+    ] {
+        let q = completion_test_enrich(sql, "generic", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].table == .Some("")
+        assert q.columns_in_scope[0].name == "n" && q.columns_in_scope[0].data_type == .Some("FLOAT")
+    }
+    let sources = completion_test_enrich(
+        "WITH c AS (SELECT 1 AS foo) FROM tbl, d AS (SELECT 2 AS bar) SELECT d.| FROM d", "generic", false,
+    )
+    assert sources.columns_in_scope.len() == 2 && sources.columns_in_scope[1].name == "bar"
+    let insert = completion_test_enrich(
+        "WITH q AS (SELECT foo FROM t) INSERT INTO dst SELECT x AS x1, x| FROM q", "duckdb", true,
+    )
+    assert insert.columns_in_scope.len() == 1 && insert.columns_in_scope[0].name == "foo"
+}
+
+test "completion uses the left operand of the outer set operation" {
+    let left = completion_test_enrich(
+        "WITH z AS (SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 3) SELECT z.| FROM z", "generic", false,
+    )
+    assert left.columns_in_scope.len() == 1 && left.columns_in_scope[0].name == "n"
+    let nested = completion_test_enrich(
+        "WITH z AS (SELECT 1 AS n INTERSECT SELECT 2 UNION SELECT 3) SELECT z.| FROM z", "generic", false,
+    )
+    assert nested.columns_in_scope.is_empty()
+    let wrapped = completion_test_enrich(
+        "WITH a AS (WITH d AS (SELECT id FROM t) (SELECT id FROM d) UNION SELECT other FROM t) SELECT a.| FROM a",
+        "generic", false,
+    )
+    assert wrapped.columns_in_scope.is_empty()
+    let minus = completion_test_enrich(
+        "WITH q AS (SELECT a FROM t MINUS SELECT b FROM u UNION SELECT c FROM x) SELECT q.| FROM q",
+        "generic", false,
+    )
+    assert minus.columns_in_scope.is_empty()
+}
+
+test "completion traverses parenthesized queries in statements and set branches" {
+    for sql in [
+        "CREATE VIEW v WITH (security_barrier=true) AS WITH q AS (SELECT foo FROM t) SELECT q.f| FROM q",
+        "INSERT INTO dst (x) (WITH q AS (SELECT foo FROM t) SELECT q.f| FROM q)",
+        "SELECT 1 UNION ALL (WITH q AS (SELECT foo FROM t) SELECT q.f| FROM q)",
+        "SELECT * FROM ((SELECT q.f| FROM (SELECT foo FROM t) AS q)) AS sub",
+    ] {
+        let request = completion_test_request(sql)
+        let context = completion_context(request)
+        let tables = completion_test_tables(sql)
+        let columns: Vec<CompletionColumn> = []
+        completion_enrich(request, context, mut tables, mut columns, false)
+        assert columns.len() == 1 && columns[0].name == "foo"
+    }
+    let inner = completion_test_enrich("WITH q AS ((SELECT a AS foo, f| FROM t)) SELECT * FROM q", "duckdb", true)
+    assert inner.columns_in_scope == [CompletionColumn { name: "foo", data_type: .Some("lateral alias") }]
+}
+
+test "completion distinguishes query sources from destination names and function bodies" {
+    let source = "WITH q AS (SELECT foo FROM t) SELECT q.f| FROM q"
+    for prefix in [
+        "CREATE TEMP VIEW db.with AS", "CREATE TABLE db.from AS", "INSERT INTO select (with, id)",
+    ] {
+        let q = completion_test_enrich("$prefix $source", "generic", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "foo"
+    }
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT AS ($source)",
+        "CREATE MACRO f() AS TABLE $source",
+        "INSERT OVERWRITE LOCAL DIRECTORY 'out' $source",
+    ] {
+        assert completion_test_enrich(sql, "generic", false).columns_in_scope.is_empty()
+    }
+    let hive = completion_test_enrich(
+        "INSERT OVERWRITE TABLE dst PARTITION (p=1) (select, id) $source", "hive", false,
+    )
+    assert hive.columns_in_scope.len() == 1 && hive.columns_in_scope[0].name == "foo"
+}
+
+test "completion recovers top-level queries after procedural bodies" {
+    let source = "WITH q AS (SELECT foo FROM t) SELECT q.f| FROM q"
+    for prefix in [
+        "CREATE PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END;",
+        "CREATE TRIGGER t AFTER UPDATE ON users BEGIN SELECT 1; END;",
+        "IF active THEN SELECT 1; END IF;",
+    ] {
+        let q = completion_test_enrich("$prefix $source", "generic", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "foo"
+    }
+    for sql in ["CREATE PROCEDURE p AS BEGIN SELECT 1; $source; END", "SELECT 1 END; $source"] {
+        assert completion_test_enrich(sql, "generic", false).columns_in_scope.is_empty()
+    }
+}
+
+test "completion extracts derived factors but skips tables wrapped in pivots" {
+    let query = "(SELECT foo, b FROM t) AS q"
+    let plain = completion_test_enrich("SELECT q.f| FROM $query", "generic", false)
+    assert plain.columns_in_scope.len() == 2 && plain.columns_in_scope[0].name == "foo"
+    for suffix in [
+        "PIVOT (SUM(foo) FOR b IN (1,2)) AS p",
+        "UNPIVOT (x FOR y IN (foo,b)) AS p",
+    ] {
+        let derived = completion_test_enrich("SELECT q.f| FROM $query $suffix", "generic", false)
+        assert derived.columns_in_scope.is_empty()
+    }
+    let joined = completion_test_enrich(
+        "SELECT q.f| FROM (SELECT 1 AS a) AS x JOIN $query ON x.a=q.b", "generic", false,
+    )
+    assert joined.columns_in_scope.len() == 3
+}
+
+test "completion separates dialect-specific SELECT modifiers from the first expression" {
+    for (modifier, dialect) in [
+        ("ALL AS STRUCT", "bigquery"),
+        ("DISTINCT AS VALUE", "bigquery"),
+        ("HIGH_PRIORITY DISTINCTROW SQL_CALC_FOUND_ROWS", "mysql"),
+        ("TOP (5) PERCENT WITH TIES DISTINCT", "redshift"),
+        ("DISTINCT TOP 5", "mssql"),
+        ("DISTINCT ON (id)", "postgres"),
+    ] {
+        let sql = "WITH q AS (SELECT $modifier t.id FROM t) SELECT q.| FROM q"
+        let q = completion_test_enrich(sql, dialect, false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "id"
+    }
+    let from_first = completion_test_enrich("FROM (SELECT id AS foo FROM users) q SELECT q.f|", "duckdb", false)
+    assert from_first.columns_in_scope.len() == 1 && from_first.columns_in_scope[0].name == "foo"
+    let ctas = completion_test_enrich(
+        "CREATE TABLE dst AS (WITH q AS (SELECT a AS result FROM t) SELECT q.r| FROM q)", "generic", false,
+    )
+    assert ctas.columns_in_scope.len() == 1 && ctas.columns_in_scope[0].name == "result"
+}
+
+test "completion derives names and types for window expressions and SQL Server assignments" {
+    let q = completion_test_enrich(
+        r#"WITH q AS (
+            SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x), COUNT(*) OVER () + 1, SUM(x) OVER ()
+            FROM t
+        ) SELECT q.| FROM q"#,
+        "generic", false,
+    )
+    assert q.columns_in_scope.len() == 3 && q.columns_in_scope[0].name == "listagg"
+    assert q.columns_in_scope[1].name == "col_1" && q.columns_in_scope[1].data_type == .Some("FLOAT")
+    assert q.columns_in_scope[2].name == "sum" && q.columns_in_scope[2].data_type == .Some("FLOAT")
+    let sql = "WITH q AS (SELECT amount = 1, stamp = CURRENT_TIMESTAMP FROM t) SELECT q.| FROM q"
+    let assigned = completion_test_enrich(sql, "mssql", false)
+    assert assigned.columns_in_scope[0].name == "amount" && assigned.columns_in_scope[0].data_type == .Some("FLOAT")
+    assert assigned.columns_in_scope[1].name == "stamp" && assigned.columns_in_scope[1].data_type == .Some("TIMESTAMP")
+    let compared = completion_test_enrich(sql, "generic", false)
+    assert compared.columns_in_scope[0].name == "col_0" && compared.columns_in_scope[0].data_type == .Some("BOOLEAN")
+    let equality = completion_test_enrich(
+        "WITH q AS (SELECT [Alias] == 1, NULL = 2, CURRENT_DATE = 3) SELECT q.| FROM q", "mssql", false,
+    )
+    assert equality.columns_in_scope[0].name == "Alias" && equality.columns_in_scope[0].data_type == .Some("FLOAT")
+    assert equality.columns_in_scope[1].name == "col_1" && equality.columns_in_scope[1].data_type == .Some("BOOLEAN")
+    assert equality.columns_in_scope[2].name == "col_2" && equality.columns_in_scope[2].data_type == .Some("BOOLEAN")
+    let quantified = completion_test_enrich(
+        "WITH q AS (SELECT x = ANY (SELECT y FROM u)) SELECT q.| FROM q", "mssql", false,
+    )
+    assert quantified.columns_in_scope[0].name == "col_0"
+}
+
+test "completion distinguishes projection aliases from predicate and cast operands" {
+    let q = completion_test_enrich(
+        r#"WITH q AS (
+            SELECT x IS NOT DISTINCT FROM y, a::DOUBLE PRECISION, b::TIMESTAMP WITH TIME ZONE,
+                   t.'field', (WITH sub AS (SELECT x FROM t) SELECT x FROM sub), x RLIKE y
+            FROM t
+        ) SELECT q.| FROM q"#,
+        "generic", false,
+    )
+    assert q.columns_in_scope.len() == 6 && q.columns_in_scope[0].name == "col_0"
+    assert q.columns_in_scope[1].name == "col_1" && q.columns_in_scope[1].data_type == .Some("FLOAT")
+    assert q.columns_in_scope[2].name == "col_2" && q.columns_in_scope[2].data_type == .Some("TIMESTAMP")
+    assert q.columns_in_scope[3].name == "field" && q.columns_in_scope[4].name == "subquery_4"
+    assert q.columns_in_scope[5].name == "col_5"
+    let predicate = completion_test_enrich(
+        "SELECT x IS DISTINCT FROM (SELECT z AS foo FROM t) q, f| FROM t", "generic", false,
+    )
+    assert predicate.columns_in_scope.is_empty()
+}
+
+test "completion recognizes dialect-specific call syntax and compound CASE expressions" {
+    let q = completion_test_enrich(
+        "WITH q AS (SELECT groupArray(2)(x), quantile(0.99)(y) FROM t) SELECT q.| FROM q", "clickhouse", false,
+    )
+    assert q.columns_in_scope[0].name == "grouparray" && q.columns_in_scope[1].name == "quantile"
+    let exists = completion_test_enrich(
+        "WITH q AS (SELECT exists(a,b) FROM t) SELECT q.| FROM q", "databricks", false,
+    )
+    assert exists.columns_in_scope[0].name == "exists"
+    let comparison = completion_test_enrich(
+        "WITH q AS (SELECT CASE WHEN a THEN x END = CASE WHEN b THEN y END FROM t) SELECT q.| FROM q",
+        "generic", false,
+    )
+    assert comparison.columns_in_scope[0].name == "col_0"
+    assert comparison.columns_in_scope[0].data_type == .Some("BOOLEAN")
+}
+
+test "completion gives ordinary calls and dedicated expressions different names" {
+    let q = completion_test_enrich(
+        r#"WITH q AS (
+            SELECT CAST(CAST(x AS INT)), TRY_CAST(x, y), SAFE_CAST(), CAST(y AS INT),
+                   SUBSTRING(), CEIL(), FLOOR(x), NOT(x)
+            FROM t
+        ) SELECT q.| FROM q"#,
+        "generic", false,
+    )
+    assert q.columns_in_scope.len() == 8
+    assert q.columns_in_scope[0].name == "cast" && q.columns_in_scope[1].name == "try_cast"
+    assert q.columns_in_scope[2].name == "safe_cast" && q.columns_in_scope[3].name == "col_3"
+    assert q.columns_in_scope[3].data_type == .Some("INTEGER")
+    assert q.columns_in_scope[4].name == "substring" && q.columns_in_scope[4].data_type == .Some("TEXT")
+    assert q.columns_in_scope[5].name == "ceil" && q.columns_in_scope[6].name == "col_6"
+    assert q.columns_in_scope[7].name == "col_7" && q.columns_in_scope[7].data_type == .Some("BOOLEAN")
+    let exists = completion_test_enrich(
+        "WITH q AS (SELECT EXISTS(WITH x AS (SELECT a FROM t) SELECT a FROM x)) SELECT q.| FROM q",
+        "databricks", false,
+    )
+    assert exists.columns_in_scope[0].name == "col_0"
+}
+
+test "completion uses function names for ODBC escapes and Unicode identifiers" {
+    let q = completion_test_enrich(
+        r#"WITH q AS (
+            SELECT {fn UPPER(name)}, {fn FLOOR(x)}, {fn db.Foo(x)}, {fn AVG(x)} + 1, "ΟΣ"(x), "İ"(x)
+            FROM t
+        ) SELECT q.| FROM q"#,
+        "generic", false,
+    )
+    assert q.columns_in_scope.len() == 6
+    assert q.columns_in_scope[0].name == "upper" && q.columns_in_scope[0].data_type == .Some("TEXT")
+    assert q.columns_in_scope[1].name == "floor" && q.columns_in_scope[2].name == "db.foo"
+    assert q.columns_in_scope[3].name == "col_3" && q.columns_in_scope[3].data_type == .Some("FLOAT")
+    assert q.columns_in_scope[4].name == "\"ος\"" && q.columns_in_scope[5].name == "\"i̇\""
+}
+
+test "completion preserves qualified expression wildcards and projection operators" {
+    let wildcard = completion_test_enrich(
+        "WITH q AS (SELECT *, f().*, (x).*, t.*, struct(1,2).* FROM t) SELECT q.| FROM q", "bigquery", false,
+    )
+    assert wildcard.columns_in_scope.len() == 4
+    assert wildcard.columns_in_scope[0].name == "f().*.*" && wildcard.columns_in_scope[1].name == "(x).*.*"
+    assert wildcard.columns_in_scope[2].name == "t.*.*" && wildcard.columns_in_scope[3].name == "STRUCT(1, 2).*.*"
+    let root = completion_test_enrich(
+        "WITH q AS (SELECT CONNECT_BY_ROOT 1 AS n, CONNECT_BY_ROOT t.id, other FROM t) SELECT q.| FROM q",
+        "oracle", false,
+    )
+    assert root.columns_in_scope.len() == 3 && root.columns_in_scope[0].name == "n"
+    assert root.columns_in_scope[0].data_type.is_none() && root.columns_in_scope[1].name == "col_1"
+    assert root.columns_in_scope[2].name == "other"
+}
+
+test "completion recovery respects comments and does not combine independent repairs" {
+    let sql = "WITH q AS (SELECT 1 AS n) |SELECT x "
+    for ending in [", FROM q", "FROM", "FROM q WHERE s = 'abc", ", (SELECT a FROM q"] {
+        let q = completion_test_enrich("$sql$ending", "postgres", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "n"
+    }
+    for ending in [", /**/ FROM q", "FROM /*x*/", "FROM q WHERE s IN ('abc", ", (SELECT a FROM q --x"] {
+        let q = completion_test_enrich("$sql$ending", "postgres", false)
+        assert q.columns_in_scope.is_empty()
+    }
+    let earlier = completion_test_enrich(
+        "WITH q AS (SELECT 1 AS n) SELECT *; SELECT |", "generic", false,
+    )
+    assert earlier.columns_in_scope.len() == 1 && earlier.columns_in_scope[0].name == "n"
+}
+
+test "completion prefix recovery preserves block boundaries and reclassifies cut literals" {
+    let sql = "WITH q AS (SELECT 1 AS n) SELECT "
+    // A cut inside a block leaves an unclosed comment even if a closing
+    // delimiter appears later. The preceding ß is not an ASCII candidate.
+    for suffix in [
+        "ß /*x*/| )",
+        "ß /* a /* b */ c */| )",
+        "/*!40000 +1 */ /* open t foo.bar|",
+        "x /* abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz */| )",
+    ] {
+        assert completion_test_enrich("$sql$suffix", "generic", false).columns_in_scope.is_empty()
+    }
+    for suffix in [r#"$v|ar )"#, r#"$foo$abc$foo$| )"#, "'a''b ) |", "x -- y|\n )"] {
+        let q = completion_test_enrich("$sql$suffix", "generic", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "n"
+    }
+}
+
+test "completion searches for clause boundaries only in text before the cursor" {
+    let sql = "WITH q AS (SELECT 1 AS n) SELECT * "
+    for suffix in ["|WHERE )", "WH|ERE )", "WHEREz| )"] {
+        assert completion_test_enrich("$sql$suffix", "generic", false).columns_in_scope.is_empty()
+    }
+    for suffix in ["WHERE|z )", "\"WHERE\"| )", "WHEREz /* incomplete |"] {
+        let q = completion_test_enrich("$sql$suffix", "generic", false)
+        assert q.columns_in_scope.len() == 1 && q.columns_in_scope[0].name == "n"
+    }
+}
+
+test "lateral aliases use the last projection span when the relation has no span" {
+    for suffix in [
+        "x | FROM users",
+        "x| FROM UNNEST(arr)",
+        "* | FROM UNNEST(arr)",
+        "SUM(x|) FROM TABLE(f())",
+    ] {
+        let q = completion_test_enrich("SELECT 1 AS foo, $suffix", "bigquery", true)
+        assert q.columns_in_scope == [CompletionColumn { name: "foo", data_type: .Some("lateral alias") }]
+    }
+    for suffix in [
+        "x | FROM UNNEST(arr)",
+        "SUM(x)| FROM TABLE(f())",
+        "CAST(x AS INT)| FROM TABLE(f())",
+        "x IS NOT NULL| FROM (a JOIN b ON a.id=b.id)",
+        "t.*| FROM t PIVOT (SUM(v) FOR x IN (1,2))",
+    ] {
+        let q = completion_test_enrich("SELECT 1 AS foo, $suffix", "bigquery", true)
+        assert q.columns_in_scope.is_empty()
+    }
+}
+
+test "file relations and special factors bound aliases by the last positioned operand" {
+    let file = completion_test_enrich("SELECT amount AS total, COUNT(*)| FROM 'events.parquet'", "duckdb", true)
+    assert file.columns_in_scope.is_empty()
+    let table = completion_test_enrich("SELECT amount AS total, COUNT(*)| FROM events", "duckdb", true)
+    assert table.columns_in_scope == [CompletionColumn { name: "total", data_type: .Some("lateral alias") }]
+    for expr in [
+        "CAST(a AS INT |FORMAT 'DD')", "CAST(FLOOR(x, |2) AS INT)", "CEIL(x |TO YEAR)",
+        "x IS NOT NFC |NORMALIZED", "payload:key|", "x LIKE y |ESCAPE '~'", "{fn COUNT(*)}|",
+        "1 + INTERVAL '1' |DAY", "INTERVAL '1' DAY |TO SECOND(2)", "x |NOT NULL", "COUNT(ALL| *)",
+    ] {
+        let q = completion_test_enrich("SELECT 1 AS foo, $expr FROM TABLE(f())", "bigquery", true)
+        assert q.columns_in_scope.is_empty()
+    }
+    // Empty expression spans leave the projection open.
+    for (expr, dialect) in [
+        ("STRUCT<a INT>(1)", "bigquery"), ("ARRAY[]", "duckdb"), ("x -> x + 1", "duckdb"),
+        ("{a: 1}", "duckdb"), ("x RLIKE y", "hive"), ("(x NOT RLIKE y)", "hive"),
+    ] {
+        let q = completion_test_enrich("SELECT 1 AS foo, $expr | FROM TABLE(f())", dialect, true)
+        assert q.columns_in_scope == [CompletionColumn { name: "foo", data_type: .Some("lateral alias") }]
+    }
+}
+
+test "derived table lookup searches back from the query body after a WITH list" {
+    let q = completion_test_enrich(
+        "SELECT 1 AS foo FROM (WITH c AS (SELECT y AS bar, b| FROM t) SELECT * FROM c) q",
+        "duckdb", true,
+    )
+    assert q.columns_in_scope.len() == 3 && q.columns_in_scope[2].name == "foo"
+    let nested = completion_test_enrich(
+        "SELECT 1 AS foo FROM (WITH c AS (SELECT 1 AS bar, b|) SELECT * FROM c) q",
+        "duckdb", true,
+    )
+    assert nested.columns_in_scope.len() == 2
+}
+
+test "completion enrichment preserves schema columns and skips duplicate aliases" {
+    let request = completion_test_request("SELECT id AS ID, x AS v, v| FROM users")
+    request.dialect = "duckdb"
+    request.schema = .Some(completion_test_schema())
+    let context = completion_context(request)
+    let columns = context.columns_in_scope.clone()
+    let tables = context.tables_in_scope.clone()
+    completion_enrich(request, context, mut tables, mut columns, true)
+    assert columns.len() == 3
+    assert columns[0].name == "id" && columns[0].data_type == .Some("int")
+    assert columns[2] == CompletionColumn { name: "v", data_type: .Some("lateral alias") }
+}
+
+test "completion bounds parser recovery and lateral alias growth" {
+    let short = completion_test_enrich(
+        "SELECT 1 AS prev, CASE WHEN abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw |", "duckdb", true,
+    )
+    assert short.columns_in_scope.len() == 2
+    let long = completion_test_enrich(
+        "SELECT 1 AS prev, CASE WHEN abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx |", "duckdb", true,
+    )
+    assert long.columns_in_scope.is_empty()
+    let comment = completion_test_enrich(
+        "WITH q AS (SELECT 1 AS n) SELECT x /* abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz |",
+        "generic", false,
+    )
+    assert comment.columns_in_scope.is_empty()
+    let sql = "SELECT "
+    for i in 0..1001 { sql.push("x AS a$i, ") }
+    sql.push("|")
+    let many = completion_test_enrich(sql, "duckdb", true)
+    assert many.columns_in_scope.len() == 1000
+    assert many.columns_in_scope[999].name == "a999"
+    let earlier = "SELECT "
+    earlier.push("1 AS old, ".repeat(1000))
+    earlier.push("1; SELECT x AS current_name, c| FROM t")
+    assert completion_test_enrich(earlier, "duckdb", true).columns_in_scope.is_empty()
+}
+
+test "completion honors the AST depth limit across left-associated set operations" {
+    let sql = "SELECT 0 AS a0"
+    for i in 1..52 { sql.push(" UNION ALL SELECT $i AS a$i") }
+    let aliases = completion_test_enrich("$sql, x|", "duckdb", true)
+    assert aliases.columns_in_scope.len() == 50
+    assert aliases.columns_in_scope[0].name == "a2" && aliases.columns_in_scope[49].name == "a51"
+    let source = "SELECT q.f| FROM (SELECT foo FROM t) q"
+    let tail = " UNION SELECT 2".repeat(49)
+    let inside = completion_test_enrich("$source$tail", "generic", false)
+    assert inside.columns_in_scope.len() == 1 && inside.columns_in_scope[0].name == "foo"
+    let outside = completion_test_enrich("$source$tail UNION SELECT 3", "generic", false)
+    assert outside.columns_in_scope.is_empty()
+}
+
+test "completion decodes escaped aliases and distinguishes dotted functions from fields" {
+    let q = completion_test_enrich(
+        r#"WITH q AS (SELECT x AS 'it\'s', t.'child\'s' FROM t) SELECT q.| FROM q"#, "mysql", false,
+    )
+    assert q.columns_in_scope.len() == 2
+    assert q.columns_in_scope[0].name == "it's" && q.columns_in_scope[1].name == "child's"
+    let p = completion_test_enrich(
+        r#"WITH q AS (SELECT t.USER, t.current_date, t."user", t.NULL, t.user.id FROM t) SELECT q.| FROM q"#,
+        "postgres", false,
+    )
+    assert p.columns_in_scope.len() == 5
+    assert p.columns_in_scope[0].name == "t.user" && p.columns_in_scope[1].name == "t.current_date"
+    assert p.columns_in_scope[2].name == "user" && p.columns_in_scope[3].name == "col_3"
+    assert p.columns_in_scope[4].name == "col_4"
+}
+
+test "set branches retain lateral aliases after VALUES and nested CTEs" {
+    for sql in [
+        "VALUES (1,2) UNION ALL SELECT x AS foo, f| FROM t",
+        "FROM t SELECT a,b UNION ALL SELECT x AS foo, f| FROM t",
+        "WITH z AS (VALUES (1,2) UNION (WITH q AS (SELECT x AS foo, f| FROM t) SELECT * FROM q)) SELECT * FROM z",
+    ] {
+        let q = completion_test_enrich(sql, "duckdb", true)
+        assert q.columns_in_scope == [CompletionColumn { name: "foo", data_type: .Some("lateral alias") }]
+    }
+}

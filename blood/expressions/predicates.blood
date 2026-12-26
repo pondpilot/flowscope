@@ -1,0 +1,131 @@
+namespace flowscope
+
+/// Analyze nested queries before validating the outer expression. Only
+/// qualified references participate in validation and implied schema capture.
+pub fn analyze_expression(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, clause: str) {
+    if start >= end || end > tokens.len() { return }
+    let scan = expr_scan(tokens, start, end, ctx.reg.dialect, .Subqueries)
+    // Preserve the position of a depth warning relative to diagnostics
+    // raised inside earlier and later subqueries of the same expression.
+    for i in 0..=scan.queries.len() {
+        if scan.limited_after == .Some(i) { expr_warn_depth(mut ctx) }
+        if i == scan.queries.len() { break }
+        let query = scan.queries[i]
+        analyze_expression_subquery(mut ctx, tokens, query.start, query.end)
+    }
+    let refs = column_refs_with_warning(mut ctx, tokens, start, end)
+    for reference in refs {
+        if reference.table.is_none() { continue }
+        let .Some(relation) = resolve_column(ctx, reference) else { continue }
+        if schema_validate_column(ctx.reg, relation.canonical, reference.column, ctx.index) is .Some(issue) {
+            ctx.issues.push(issue)
+        }
+        record_source_column(mut ctx, relation.canonical, reference.column, .None)
+    }
+    check_expr_types(tokens, start, end, ctx.reg.dialect, ctx.index, mut ctx.issues, ctx.requested_dialect)
+    if !(clause is "WHERE" | "HAVING" | "JOIN_ON") { return }
+    let predicates = expr_predicates(tokens, start, end, ctx.reg.dialect)
+    if predicates.len() == 1 {
+        expr_capture(mut ctx, tokens, predicates[0], refs, clause)
+        return
+    }
+    // The full expression was already checked for recursion depth. After
+    // splitting, each predicate gets a fresh budget starting at its root.
+    for predicate in predicates {
+        let sources = column_refs(tokens, predicate.start, predicate.end, ctx.reg.dialect, ctx.requested_dialect)
+        expr_capture(mut ctx, tokens, predicate, sources, clause)
+    }
+}
+
+// Use the expression grammar to distinguish logical operators from bare
+// operands such as "z = and", and the delimiter belonging to BETWEEN.
+priv fn expr_conjunctions(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<u64> {
+    let ops: Vec<u64> = []
+    let root = infer_scan(tokens, start, end, dialect, .Conjunction, mut ops)
+    if root >= end || !(tokens[root].word("AND") || (dialect == "mysql" && tokens[root].text == "&&")) {
+        return []
+    }
+    ops.push(root)
+    ops
+}
+
+priv fn expr_predicates(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<ExprRange> {
+    let ranges: Vec<ExprRange> = []
+    let ops = expr_conjunctions(tokens, start, end, dialect)
+    // MySQL represents && as AND, but gives it a higher binding power.
+    // It can form a second level inside any operand of the ordinary AND.
+    let mixed = dialect == "mysql" && !ops.is_empty() && tokens[ops[0]].word("AND") &&
+        expr_find(tokens, start, end, "&&") < end
+    let part = start
+    ops.push(end)
+    for stop in ops {
+        if mixed {
+            for op in expr_conjunctions(tokens, part, stop, dialect) {
+                ranges.push(ExprRange { start: part, end: op })
+                part = op + 1
+            }
+        }
+        if part < stop { ranges.push(ExprRange { start: part, end: stop }) }
+        part = stop + 1
+    }
+    ranges
+}
+
+priv fn expr_only_table(ctx: Context) -> Option<str> {
+    if ctx.scopes.is_empty() { return .None }
+    let relations = ctx.scopes[ctx.scopes.len() - 1].relations
+    if relations.is_empty() { return .None }
+    for relation in relations {
+        if relation.canonical != relations[0].canonical { return .None }
+    }
+    .Some(relations[0].canonical.clone())
+}
+
+priv fn expr_capture(mut ctx: Context, tokens: Vec<Token>, predicate: ExprRange, refs: Vec<ColumnRef>, clause: str) {
+    if refs.is_empty() { return }
+    let canonical: Option<str> = .None
+    let instances: Set<str> = []
+    let broadcast = false
+    let cross_table = false
+    for reference in refs {
+        let .Some(relation) = resolve_filter_column(mut ctx, reference) else { continue }
+        if canonical is .Some(name) && name != relation.canonical { cross_table = true }
+        canonical = .Some(relation.canonical)
+        if reference.table.is_none() || !ctx.node_index.contains(relation.id) {
+            broadcast = true
+        } else {
+            let _ = instances.insert(relation.id)
+        }
+    }
+    // Even a cross-table expression needs the diagnostics from every
+    // reference. Decide whether to attach it only after resolution.
+    if cross_table { return }
+    if canonical.is_none() {
+        canonical = expr_only_table(ctx)
+        broadcast = true
+    }
+    let .Some(table) = canonical else { return }
+    let filter = FilterPredicate {
+        expression: format_sql(tokens, predicate.start, predicate.end, ctx.reg.dialect)
+        clause_type: clause.clone()
+    }
+    if broadcast {
+        ctx.pending_filters.push_entry(table, filter)
+    } else {
+        for id in instances.items_view() {
+            if ctx.node_index.lookup(id) is .Some(i) { ctx.nodes[i].filters.push(filter.clone()) }
+        }
+    }
+}
+
+/// A bare reference applies once to every instance of its canonical relation,
+/// including those created later. Instance-targeted filters always come first.
+pub fn finish_filters(mut ctx: Context) {
+    if ctx.pending_filters.is_empty() { return }
+    let pending = std.mem.take(mut ctx.pending_filters)
+    for node in mut ctx.nodes {
+        let .Some(name) = node.qualified_name else { continue }
+        let .Some(filters) = pending.lookup(name) else { continue }
+        node.filters.append_move(move filters)
+    }
+}

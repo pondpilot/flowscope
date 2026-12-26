@@ -1,0 +1,144 @@
+namespace flowscope
+
+priv const TMPL_LOOP_KEYS: [str; 9] = [
+    "index0", "index", "length", "revindex", "revindex0", "first", "last", "depth", "depth0",
+]
+
+// Ordinary loop attributes are lazy. Only materialize the map when a
+// comparison or keyword expansion needs all the current iteration values.
+priv fn tmpl_map_object(mut env: TmplEnv, id: u64) -> u64 fails { TmplError } {
+    if env.values[id].kind != "loop" { return id }
+    let fields: Vec<TmplPair> = []
+    for name in TMPL_LOOP_KEYS {
+        let key = tmpl_string(mut env, name.clone())?
+        let value = tmpl_attr(mut env, id, name, env.line)?
+        fields.push(TmplPair { key, value })
+    }
+    tmpl_map(mut env, move fields)?
+}
+
+priv fn tmpl_attr(mut env: TmplEnv, id: u64, key: str, line: u64) -> u64 fails { TmplError } {
+    if tmpl_missing(id) { fail tmpl_undefined(env, line) }
+    if env.values[id].kind == "relation" { return tmpl_relation_field(env.values[id], key) }
+    if env.values[id].kind == "loop" {
+        let loop_id = env.values[id].loop_id
+        let index = env.loops[loop_id].index
+        let length = env.loops[loop_id].length
+        let depth = env.loops[loop_id].depth
+        let number = match key {
+            "index" => index + 1
+            "index0" => index
+            "revindex" => if length is .Some(n) { n - index } else { return TMPL_UNDEFINED }
+            "revindex0" => {
+                let .Some(n) = length else { return TMPL_UNDEFINED }
+                if index < n { n - index - 1 } else { 0 }
+            }
+            "first" => return tmpl_bool(index == 0)
+            "last" => return tmpl_bool(length == .Some(index + 1))
+            "length" => if length is .Some(n) { n } else { return TMPL_UNDEFINED }
+            "depth" => depth + 1
+            "depth0" => depth
+            _ => return TMPL_UNDEFINED
+        }
+        return tmpl_number(mut env, "$number")?
+    }
+    tmpl_field(env, id, key) ?? TMPL_UNDEFINED
+}
+
+priv fn tmpl_item(mut env: TmplEnv, base: u64, key: u64, line: u64) -> u64 fails { TmplError } {
+    if tmpl_missing(base) { fail tmpl_undefined(env, line) }
+    if env.values[key].kind == "string" {
+        let name = env.values[key].text.clone()
+        return tmpl_attr(mut env, base, name, line)?
+    }
+    if env.values[base].kind == "map" {
+        for i in 0..env.values[base].fields.len() {
+            let field = env.values[base].fields[i]
+            if tmpl_compare(mut env, key, field.key, 0, true)? is .Equal { return field.value }
+        }
+        return TMPL_UNDEFINED
+    }
+    let .Some(index) = tmpl_as_int(env.values[key]) else { return TMPL_UNDEFINED }
+    if tmpl_sequence(env.values[base]) {
+        let n = env.values[base].items.len().to_i64()
+        let pos = if index < 0 { index + n } else { index }
+        if pos >= 0 && pos < n { return env.values[base].items[pos.to_u64()] }
+    } else if env.values[base].kind == "string" {
+        tmpl_spend(mut env, env.values[base].text.len() / 64)?
+        let text = env.values[base].text
+        let pos = if index < 0 { index + text.char_count().to_i64() } else { index }
+        if pos < 0 || pos >= text.len().to_i64() { return TMPL_UNDEFINED }
+        let at: u64 = 0
+        let result = ""
+        for c in text.chars() {
+            if at == pos.to_u64() {
+                result.push_scalar(c)
+                break
+            }
+            at += 1
+        }
+        if !result.is_empty() { return tmpl_string(mut env, move result)? }
+    }
+    TMPL_UNDEFINED
+}
+
+priv fn tmpl_slice_index(n: i64, index: Option<i64>, default_value: i64) -> i64 {
+    let .Some(i) = index else { return default_value }
+    if i < 0 { std.num.max(0, n + i) } else { std.num.min(n, i) }
+}
+
+priv fn tmpl_slice(mut env: TmplEnv, args: Vec<u64>, line: u64) -> u64 fails { TmplError } {
+    let base = args[0]
+    if tmpl_missing(base) && !env.dbt { fail tmpl_undefined(env, line) }
+    let bounds: [Option<i64>; 3] = [.None, .None, .None]
+    for i in 1..args.len() {
+        let id = args[i]
+        if id == TMPL_NONE { continue }
+        let .Some(n) = tmpl_as_int(env.values[id]) else {
+            fail tmpl_invalid(line, "cannot convert ${tmpl_kind(env.values[id])} to i64")
+        }
+        bounds[i - 1] = .Some(n)
+    }
+    let step = bounds[2] ?? 1
+    if step == 0 { fail tmpl_invalid(line, "cannot slice by step size of 0") }
+    if base == TMPL_NONE || tmpl_missing(base) { return tmpl_list(mut env, [])? }
+    let string = env.values[base].kind == "string"
+    if !string && !tmpl_sequence(env.values[base]) {
+        fail tmpl_invalid(line, "value of type ${tmpl_kind(env.values[base])} cannot be sliced")
+    }
+    let n = if string {
+        tmpl_spend(mut env, env.values[base].text.len() / 64)?
+        env.values[base].text.char_count().to_i64()
+    } else { env.values[base].items.len().to_i64() }
+    let start = tmpl_slice_index(n, bounds[0], if step > 0 { 0 } else { n - 1 })
+    let stop = tmpl_slice_index(n, bounds[1], if step > 0 { n } else { 0 })
+    if step < 0 {
+        start = std.num.min(start, n - 1)
+        // MiniJinja's reverse slice treats a zero stop as inclusive.
+        if stop == 0 { stop = -1 }
+    }
+    let text = ""
+    let items: Vec<u64> = []
+    // Walk UTF-8 boundaries in the slice direction. A short slice of a long
+    // string should not allocate a second buffer of every decoded scalar.
+    let source: view str = env.values[base].text
+    let byte_pos = if step > 0 { 0 } else { source.len() }
+    let char_pos = if step > 0 { 0 } else { n.to_u64() }
+    let i = start
+    while (step > 0 && i < stop) || (step < 0 && i > stop) {
+        if string {
+            while char_pos < i.to_u64() {
+                byte_pos += std.text.decode_char(source, byte_pos).len
+                char_pos += 1
+            }
+            while char_pos > i.to_u64() {
+                byte_pos = source.char_start_before(byte_pos)
+                char_pos -= 1
+            }
+            text.push_scalar(std.text.decode_char(source, byte_pos).c)
+        } else { items.push(env.values[base].items[i.to_u64()]) }
+        if step >= n || step <= -n { break }
+        i += step
+    }
+    if string { tmpl_string(mut env, move text)? } else { tmpl_iterator(mut env, move items)? }
+}

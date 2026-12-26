@@ -1,0 +1,264 @@
+namespace flowscope
+
+test "text searches retain quoted alias anchors and comment-like PostgreSQL operators" {
+    let alias = analyze_at(AnalyzeRequest {
+        sql: "SELECT ') AS m' AS result FROM (SELECT id FROM t) AS m", dialect: "postgres"
+    }, 0)
+    let nested = alias.nodes.filter { n => n.node_type == "cte" }
+    assert nested.len() == 1 && nested[0].span == .Some(Span { start: 13, end: 14 })
+    for op in ["<--", "</*"] {
+        let query = analyze_at(AnalyzeRequest { sql: "SELECT a $op b AS col FROM tbl", dialect: "postgres" }, 0)
+        let tables = query.nodes.filter { n => n.node_type == "table" }
+        assert tables.len() == 1 && tables[0].name_spans.is_empty()
+    }
+}
+
+test "recovered T-SQL shares one diagnostic slice and resets its occurrence cursors" {
+    let request = AnalyzeRequest {
+        sql: "CREATE TABLE #t(i INT); CREATE TABLE X(i INT);\nSELECT i from X"
+        dialect: "mssql"
+    }
+    let work = prepare_workload(request, AnalysisOptions {})
+    assert work.statements.len() == 3
+    assert work.statements[0].diagnostic_sql == request.sql
+    assert work.statements[1].reuse_source && work.statements[1].diagnostic_sql.is_empty()
+    assert work.statements[2].reuse_source && work.statements[2].diagnostic_sql.is_empty()
+    let result = analyze_at(request, 0)
+    let tables = result.nodes.filter { n => n.node_type == "table" }
+    assert tables.len() == 2
+    assert tables[0].name_spans.is_empty()
+    assert tables[1].name_spans == [Span { start: 61, end: 62 }]
+}
+
+test "PostgreSQL retries change expression grammar only within the parsed document" {
+    let request = AnalyzeRequest {
+        dialect: "generic", sql: "SELECT flag::struct AS normal FROM t"
+        files: .Some([FileSource {
+            name: "retry.sql"
+            content: "SELECT flag::struct AS custom FROM t; SELECT value ? 'field' AS present FROM t"
+        }])
+    }
+    let result = analyze_at(request, 0)
+    assert !result.summary.has_errors && result.statements.len() == 3
+    let outputs = result.nodes.filter { n => n.expression.is_some() }
+    assert outputs.len() == 3
+    assert outputs[0].expression == .Some("flag::struct")
+    assert outputs[1].expression == .Some("value ? 'field'")
+    assert outputs[2].expression == .Some("flag::STRUCT")
+}
+
+test "workload validates byte limits before rendering and attributes named sources" {
+    let total: u64 = 0
+    assert input_size_issue(MAX_SOURCE_BYTES, .None, mut total).is_none()
+    let .Some(invalid) = input_size_issue(MAX_SOURCE_BYTES + 1, .Some("bad.sql"), mut total) else { assert false }
+    assert invalid.code == "INVALID_REQUEST"
+    assert invalid.source_name == .Some("bad.sql")
+    assert invalid.message == "SQL source \"bad.sql\" exceeds the maximum analysis source size of 10485760 bytes (10485761 bytes provided)"
+    total = MAX_WORKLOAD_BYTES
+    let .Some(combined) = input_size_issue(1, .None, mut total) else { assert false }
+    assert combined.message == "Aggregate SQL input exceeds the maximum analysis size of 104857600 bytes (104857601 bytes provided)"
+    let result = analyze_at(AnalyzeRequest { sql: " \n", dialect: "generic" }, 0)
+    assert result.summary.has_errors && result.summary.issue_count.errors == 1
+    assert result.summary.complexity_score == 1 && result.statements.is_empty()
+}
+
+test "failed statements retain source spans without consuming indices" {
+    let request = AnalyzeRequest {
+        sql: "SELECT id FROM users; SELECT * FROM; SELECT 2"
+        dialect: "generic", source_name: .Some("b.sql")
+    }
+    let result = analyze_at(request, 0)
+    assert result.statements.len() == 2
+    assert result.statements[1].statement_index == 1
+    assert result.statements[1].span == .Some(Span { start: 37, end: 45 })
+    assert result.issues == [Issue {
+        severity: "error", code: "PARSE_ERROR", source_name: .Some("b.sql")
+        message: "Parse error in b.sql: Parse error: sql parser error: Expected: identifier, found: EOF"
+        span: .Some(Span { start: 22, end: 35 })
+    }]
+}
+
+test "DDL definitions stay authoritative across statement resets" {
+    let request = AnalyzeRequest {
+        sql: "CREATE TABLE t (id INT COMMENT 'id'); CREATE VIEW v AS SELECT id FROM t"
+        dialect: "snowflake"
+    }
+    let result = analyze_at(request, 0)
+    assert result.summary.table_count == 2 && result.summary.column_count == 2
+    assert result.nodes[1].qualified_name == .Some("T.id")
+    let .Some(schema) = result.resolved_schema else { assert false }
+    assert schema.tables.len() == 2
+    assert schema.tables[0].columns[0].data_type == .Some("INT")
+    assert schema.tables[1].columns[0].name == "ID"
+    assert schema.tables[0].updated_at == "1970-01-01T00:00:00Z"
+}
+
+test "files precede inline queries and share producer identity across dbt refs" {
+    let request = AnalyzeRequest {
+        dialect: "generic", sql: "SELECT * FROM {{ ref('a') }}", source_name: .Some("b.sql")
+        files: .Some([FileSource { name: "a.sql", content: "SELECT 1 AS a" }])
+        template_config: .Some(std.json.Value.parse(r#"{"mode":"dbt"}"#)?)
+    }
+    let result = analyze_at(request, 0)
+    assert result.statements.len() == 2
+    assert result.statements[0].source_name == .Some("a.sql")
+    assert result.statements[1].resolved_sql == .Some("SELECT * FROM a")
+    let cross = result.edges.filter { e => e.edge_type == "cross_statement" }
+    assert cross.len() == 1
+    assert cross[0].statement_ids == [0, 1]
+    assert cross[0].source == node_id("table", "a") && cross[0].target == cross[0].source
+}
+
+test "join predicates populate reciprocal constraints and workload complexity" {
+    let request = AnalyzeRequest {
+        sql: "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE a.id > 1", dialect: "generic"
+    }
+    let result = analyze_at(request, 0)
+    let .Some(schema) = result.resolved_schema else { assert false }
+    let tables = schema.tables
+    assert tables.len() == 2
+    assert tables[0].columns[0].foreign_key == .Some(ForeignKeyRef { table: "b", column: "a_id" })
+    assert tables[1].constraints == [TableConstraintInfo {
+        constraint_type: "foreign_key", columns: ["a_id"]
+        referenced_table: .Some("a"), referenced_columns: .Some(["id"])
+    }]
+    assert result.summary.join_count == 1 && result.summary.complexity_score == 22
+}
+
+test "qualified names in one quoted identifier use inner diagnostic offsets" {
+    let request = AnalyzeRequest {
+        sql: "SELECT * FROM `sales.users`", dialect: "bigquery"
+        schema: .Some(SchemaMetadata { tables: [SchemaTable { name: "users" }] })
+    }
+    let result = analyze_at(request, 0)
+    assert result.issues[0].code == "UNRESOLVED_REFERENCE"
+    assert result.issues[0].span == .Some(Span { start: 15, end: 26 })
+}
+
+test "wire encoding handles non-BMP text and retains structured errors" {
+    let input = r#"{"sql":"SELECT '😀'; SELECT 2","encoding":"utf16"}"#
+    let result = std.json.decode<StatementSplitResult>(request_json(SPLIT, 0, input))?
+    assert result.statements == [Span { start: 0, end: 11 }, Span { start: 13, end: 21 }]
+    let invalid = std.json.decode<AnalyzeResult>(request_json(ANALYZE, 0, "{}"))?
+    assert invalid.issues[0].code == "INVALID_REQUEST" && invalid.summary.has_errors
+    let response = request_json(EXTRACT_TABLES, 0, r#"{"sql":"SELECT 1 FROM foo"}"#)
+    assert response == r#"{"tables":["foo"]}"#
+}
+
+test "strict procedure grouping falls back when no candidate has a final terminator" {
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "mssql", sql: "CREATE PROCEDURE p AS SELECT 1; SELECT 2;"
+    }, 0)
+    assert result.statements.len() == 1
+    assert result.statements[0].statement_type == "SELECT"
+    assert result.statements[0].span == .Some(Span { start: 32, end: 40 })
+    assert result.issues.len() == 2
+    assert result.issues[0].severity == "warning" && result.issues[0].code == "PARSE_ERROR"
+    assert result.issues[0].message.ends_with("failed to merge ranges to match statement count")
+    assert result.issues[1].message.ends_with("Expected: ;, found: EOF")
+    assert result.issues[1].span == .Some(Span { start: 0, end: 30 })
+}
+
+test "a failed split range is a single unit of recovery" {
+    let sql = "SELECT {#foo#}; SELECT 2;"
+    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql: sql.clone() }, 0)
+    assert result.statements.is_empty() && result.issues.len() == 1
+    assert result.issues[0].code == "PARSE_ERROR"
+    assert result.issues[0].span == .Some(Span { start: 0, end: sql.len() })
+}
+
+test "fallback recovers statements after carriage returns in comments" {
+    let sql = "SELECT 1;; -- noqa \rSELECT 2;;\nSELECT 3;;"
+    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql }, 0)
+    assert result.statements.len() == 3
+    assert result.statements[1].span == .Some(Span { start: 20, end: 28 })
+    assert result.statements[2].span == .Some(Span { start: 31, end: 39 })
+    assert result.issues.len() == 1 && result.issues[0].severity == "warning"
+}
+
+test "a discarded FILTER opener does not synthesize a balanced CTE source span" {
+    let sql = "WITH q AS (SELECT n, sum(w) FILTER ( FROM z) SELECT * FROM q"
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "postgres" }, 0)
+    assert result.issues.is_empty()
+    assert result.nodes.any { n => n.node_type == "cte" && n.label == "q" && n.body_span.is_none() }
+    assert result.nodes.any { n => n.node_type == "table" && n.label == "z" }
+}
+
+test "a trailing DuckDB WITH comma preserves the source and the projected column" {
+    let sql = "WITH q AS (SELECT amount FROM sales), SELECT amount AS total FROM q"
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "duckdb" }, 0)
+    assert result.issues.is_empty()
+    assert result.nodes.any { n => n.node_type == "table" && n.label == "sales" }
+    assert result.nodes.any { n => n.node_type == "column" && n.label == "total" }
+    assert result.edges.filter { e => e.edge_type == "data_flow" }.len() == 3
+}
+
+test "recovered statements locate projection commas relative to each parse slice" {
+    let request = AnalyzeRequest {
+        dialect: "bigquery", sql: "SELECT 1; SELECT a, FROM t"
+        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+    }
+    let whole = analyze_at(request, 0)
+    assert whole.issues.filter { i => i.code == "LINT_CV_003" }.is_empty()
+    request.sql.push("; SELECT * FROM")
+    let recovered = analyze_at(request, 0)
+    let warnings = recovered.issues.filter { i => i.code == "LINT_CV_003" }
+    assert warnings.len() == 1 && warnings[0].statement_index == .Some(1)
+    assert warnings[0].span == .Some(Span { start: 18, end: 19 })
+    let fix = warnings[0].autofix ?? IssueAutofix { applicability: "" }
+    assert fix.edits.len() == 1 && fix.edits[0].span == Span { start: 18, end: 19 }
+    assert fix.edits[0].replacement == ""
+}
+
+test "semantic lint rules visit each query once when recovery shares its source range" {
+    let sql = "SELECT ARRAY[[1, 2]]; SELECT count (a.x) AS y, FROM a LEFT JOIN b ON b.id = a.id; CREATE TABLE sink (i int);"
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "postgres", sql: sql.clone()
+        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+    }, 0)
+    assert result.statements.len() == 3
+    for stmt in result.statements { assert stmt.span == .Some(Span { start: 0, end: sql.len() }) }
+    for code in ["LINT_LT_006", "LINT_CV_003", "LINT_ST_009", "LINT_ST_011"] {
+        let findings = result.issues.filter { issue => issue.code == code }
+        assert findings.len() == 1 && findings[0].statement_index == .Some(1)
+    }
+}
+
+test "lint documents combine only adjacent equal sources" {
+    let file = FileSource { name: "duplicate.sql", content: "SELECT 1;;" }
+    let request = AnalyzeRequest {
+        dialect: "generic", sql: " \n", files: .Some([file.clone(), file.clone()])
+        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+    }
+    let grouped = analyze_at(request, 0)
+    assert grouped.statements.len() == 2
+    assert grouped.issues.len() == 1 && grouped.issues[0].code == "LINT_ST_012"
+    request.files = .Some([file.clone(), FileSource { name: "other.sql", content: "SELECT 1;;" }, file])
+    let separate = analyze_at(request, 0)
+    assert separate.issues.len() == 3
+    for issue in separate.issues { assert issue.statement_index == .Some(0) }
+    let star = FileSource { name: "a.sql", content: "SELECT * FROM x" }
+    request.files = .Some([star.clone(), star])
+    let twice = analyze_at(request, 0)
+    let stars = twice.issues.filter { issue => issue.code == "LINT_AM_004" }
+    assert stars.len() == 2 && stars[0].statement_index == .Some(0) && stars[1].statement_index == .Some(1)
+}
+
+test "layout checks preserve both ranges when a multi-statement file repeats" {
+    let file = FileSource { name: "a.sql", content: "SELECT 1; SELECT  2 \n" }
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "generic", sql: "", files: .Some([file.clone(), file])
+        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+    }, 0)
+    assert result.statements.len() == 4
+    let gaps = result.issues.filter { issue => issue.code == "LINT_LT_001" }
+    assert gaps.len() == 5
+    assert gaps[2].statement_index == .Some(1) && gaps[2].span == .Some(Span { start: 16, end: 18 })
+    assert gaps[3].statement_index == .Some(3) && gaps[3].span == gaps[2].span
+    assert gaps[4].statement_index == .Some(3) && gaps[4].span == .Some(Span { start: 19, end: 20 })
+}
+
+test "Unicode whitespace alone does not count as an inline source" {
+    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql: " \t　\n" }, 0)
+    assert result.issues.len() == 1 && result.issues[0].code == "INVALID_REQUEST"
+}

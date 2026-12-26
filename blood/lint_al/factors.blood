@@ -1,0 +1,258 @@
+namespace flowscope
+
+// A regular function call in FROM is a Table with arguments in sqlparser.
+// TableFunction covers the distinct TABLE(expr), UNNEST and JSON variants.
+@derive(Copy, Eq)
+priv enum AlFactorKind { Table, Call, TableFunction, Lateral, Derived, Values, Nested, Wrapper }
+
+// Token ranges are half-open. end precedes the optional AS and alias, next
+// follows the alias and any column list. name_end stops before function args.
+@derive(Copy)
+priv struct AlFactor {
+    priv start: u64
+    priv name_end: u64
+    priv end: u64
+    priv alias: Option<u64> = .None
+    priv next: u64
+    priv kind: AlFactorKind
+    priv lateral: bool = false
+    priv nested_member: bool = false
+}
+
+priv fn al_table_reserved(token: Token, dialect: str, last: bool) -> bool {
+    if dialect == "snowflake" {
+        match token.upper {
+            "RETURNING" | "PIVOT" | "UNPIVOT" | "EXCEPT" | "MATCH_RECOGNIZE" |
+            "LIMIT" | "OFFSET" | "FETCH" | "SEMI" | "ANTI" | "GLOBAL" => return !last,
+            "EXPLAIN" | "ANALYZE" | "SORT" | "TOP" | "VIEW" | "CLUSTER" | "DISTRIBUTE" | "OUTER" |
+            "WINDOW" | "END" | "PARTITION" | "PREWHERE" | "SETTINGS" | "FORMAT" | "OPEN" => return false,
+            _ => {},
+        }
+    }
+    if dialect == "mysql" && (token.upper is "USE" | "IGNORE" | "FORCE" | "STRAIGHT_JOIN") { return true }
+    if al_clause(token) { return !token.word("INTO") }
+    if lint_set_operator(token) { return true }
+    match token.upper {
+        "WITH" | "EXPLAIN" | "ANALYZE" | "SELECT" | "PIVOT" | "UNPIVOT" | "TOP" | "LATERAL" |
+        "VIEW" | "ON" | "JOIN" | "INNER" | "CROSS" | "FULL" | "LEFT" |
+        "RIGHT" | "NATURAL" | "USING" | "GLOBAL" | "ANTI" | "SEMI" | "ASOF" | "MATCH_CONDITION" |
+        "OUTER" | "END" | "PARTITION" | "MATCH_RECOGNIZE" | "SAMPLE" | "TABLESAMPLE" | "OPEN" => true,
+        _ => false,
+    }
+}
+
+priv fn al_object_end(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) -> u64 {
+    if start >= limit || !al_alias_token(tokens[start]) { return start }
+    let end = start + 1
+    while end + 1 < limit {
+        if tokens[end].text == "." && al_alias_token(tokens[end + 1]) {
+            end += 2
+        } else if dialect == "mssql" && tokens[end].text == "." && tokens[end + 1].text == "." {
+            end += 1
+        } else if dialect == "bigquery" && tokens[end].text == "-" &&
+            tokens[end - 1].end == tokens[end].start && tokens[end].end == tokens[end + 1].start &&
+            (tokens[end + 1].kind is "word" | "number") {
+            end += 2
+            if end < limit && tokens[end - 1].text.ends_with(".") && tokens[end].ident() { end += 1 }
+        } else {
+            break
+        }
+    }
+    end
+}
+
+// Table version selectors, partitions and samples precede the alias. The
+// source name used for AL07 replacements does not include these modifiers.
+priv fn al_after_modifiers(tokens: Vec<Token>, start: u64, limit: u64) -> u64 {
+    let i = start
+    if i + 1 < limit && tokens[i].word("FOR") && tokens[i + 1].word("SYSTEM_TIME") { i += 1 }
+    if i + 3 < limit && (tokens[i].upper is "SYSTEM_TIME" | "TIMESTAMP" | "VERSION") &&
+        tokens[i + 1].word("AS") && tokens[i + 2].word("OF") {
+        i += 3
+        if i + 1 < limit && (tokens[i].upper is "TIMESTAMP" | "DATE") && tokens[i + 1].kind == "string" { i += 1 }
+        if tokens[i].text != "(" { i += 1 }
+        if i < limit && tokens[i].text == "(" { i = matching_paren(tokens, i) + 1 }
+    }
+    if i + 1 < limit && (tokens[i].upper is "PARTITION" | "AT" | "BEFORE") && tokens[i + 1].text == "(" {
+        i = matching_paren(tokens, i + 1) + 1
+    }
+    if i < limit && (tokens[i].upper is "SAMPLE" | "TABLESAMPLE") {
+        i += 1
+        if i < limit && (tokens[i].upper is "BERNOULLI" | "ROW" | "SYSTEM" | "BLOCK") { i += 1 }
+        if i < limit && tokens[i].text == "(" { i = matching_paren(tokens, i) + 1 }
+        if i + 1 < limit && (tokens[i].upper is "REPEATABLE" | "SEED") && tokens[i + 1].text == "(" {
+            i = matching_paren(tokens, i + 1) + 1
+        }
+    }
+    std.num.min(i, limit)
+}
+
+priv fn al_factor(tokens: Vec<Token>, pos: u64, limit: u64, dialect: str) -> Option<AlFactor> {
+    if pos >= limit { return .None }
+    let lateral = tokens[pos].word("LATERAL")
+    let start = if lateral { pos + 1 } else { pos }
+    if start >= limit { return .None }
+    let name_end = al_object_end(tokens, start, limit, dialect)
+    let end = name_end
+    if tokens[start].word("UNPIVOT") && end + 2 < limit && (tokens[end].upper is "INCLUDE" | "EXCLUDE") &&
+        tokens[end + 1].word("NULLS") { end += 2 }
+    let kind: AlFactorKind = .Table
+    let inner_alias: Option<u64> = .None
+    if tokens[start].text == "(" {
+        let close = matching_paren(tokens, start)
+        if close >= limit { return .None }
+        end = close + 1
+        let inner = start + 1
+        let inner_limit = close
+        // A join may start with a parenthesized subquery. Only unwrap full
+        // groups and the left branch of a set operation.
+        while inner < inner_limit && tokens[inner].text == "(" {
+            let next = matching_paren(tokens, inner) + 1
+            if next != inner_limit && (next > inner_limit || !lint_set_operator(tokens[next])) { break }
+            inner += 1
+            inner_limit = next - 1
+        }
+        let inner_end = qualified_end(tokens, inner)
+        let alias = if inner_end < close && tokens[inner_end].word("AS") { inner_end + 1 } else { inner_end }
+        kind = if inner < close && tokens[inner].word("VALUES") {
+            .Values
+        } else if inner < close && (al_query_start(tokens[inner]) || lint_merge_query(tokens, inner, close)) {
+            .Derived
+        } else if inner_end > inner && (inner_end == inner_limit || (alias + 1 == inner_limit && al_alias_token(tokens[alias]))) {
+            // A lone table in parentheses is still a base table. Its alias
+            // may be inside or outside the closing parenthesis.
+            start = inner
+            name_end = inner_end
+            if alias < inner_limit { inner_alias = .Some(alias) }
+            .Table
+        } else {
+            .Nested
+        }
+    } else if name_end == start {
+        return .None
+    } else if end < limit && tokens[end].text == "(" {
+        let close = matching_paren(tokens, end)
+        if close >= limit { return .None }
+        end = close + 1
+        kind = match tokens[start].upper {
+            _ if lateral => .Lateral,
+            "VALUES" if dialect is "snowflake" | "databricks" | "generic" => .Values,
+            "UNNEST" if dialect is "generic" | "bigquery" | "postgres" => .TableFunction,
+            "TABLE" | "JSON_TABLE" | "OPENJSON" | "XMLTABLE" | "SEMANTIC_VIEW" => .TableFunction,
+            "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => .Wrapper,
+            _ => .Call,
+        }
+        if kind == .Values {
+            while end + 1 < limit && tokens[end].text == "," && tokens[end + 1].text == "(" {
+                let row = matching_paren(tokens, end + 1)
+                if row >= limit { return .None }
+                end = row + 1
+            }
+        }
+        if end + 1 < limit && tokens[end].word("WITH") {
+            if tokens[end + 1].word("ORDINALITY") {
+                end += 2
+            } else if tokens[start].word("OPENJSON") && tokens[end + 1].text == "(" {
+                let columns = matching_paren(tokens, end + 1)
+                if columns >= limit { return .None }
+                end = columns + 1
+            }
+        }
+    }
+    end = al_after_modifiers(tokens, end, limit)
+    let factor = AlFactor { start, name_end, end, next: end, kind, lateral, alias: inner_alias }
+    let explicit = end < limit && tokens[end].word("AS")
+    let alias = if explicit { end + 1 } else { end }
+    if alias < limit && al_alias_token(tokens[alias]) && (explicit || !al_table_reserved(tokens[alias], dialect, alias + 1 == limit)) {
+        factor.alias = .Some(alias)
+        factor.next = alias + 1
+        if factor.next < limit && tokens[factor.next].text == "(" {
+            factor.next = std.num.min(matching_paren(tokens, factor.next) + 1, limit)
+        }
+    }
+    .Some(move factor)
+}
+
+priv fn al_factors(tokens: Vec<Token>, query: AlQuery, dialect: str) -> Vec<AlFactor> {
+    let factors: Vec<AlFactor> = []
+    let first = tokens[query.start]
+    let merge = first.word("MERGE")
+    let delete = first.word("DELETE")
+    let pending: Vec<(u64, u64, bool)> = [(query.start + 1, query.end, false)]
+    while pending.try_pop() is .Some(range) {
+        let i = range.0
+        let end = range.1
+        let nested = range.2
+        if i >= end { continue }
+        let depth = tokens[i].depth
+        let expect = nested || merge || first.word("FROM") ||
+            (delete && dialect == "bigquery" && !tokens[i].word("FROM"))
+        let active = expect || first.word("UPDATE")
+        if merge && tokens[i].word("INTO") { i += 1 }
+        while i < end {
+            let t = tokens[i]
+            if t.depth != depth {
+                i += 1
+                continue
+            }
+            let wrapper = t.word("PIVOT") || t.word("UNPIVOT") || t.word("MATCH_RECOGNIZE")
+            if expect || (active && wrapper) {
+                expect = false
+                if al_factor(tokens, i, end, dialect) is .Some(parsed) {
+                    let factor = parsed
+                    factor.nested_member = nested
+                    if factor.kind == .Nested {
+                        pending.push((factor.start + 1, factor.end - 1, true))
+                    }
+                    i = factor.next
+                    factors.push(factor)
+                    continue
+                }
+            }
+            if (t.word("FROM") && tokens[i - 1].text != ":" && tokens[i - 1].text != "." &&
+                !(i >= 2 && tokens[i - 1].word("DISTINCT") &&
+                (tokens[i - 2].word("IS") || tokens[i - 2].word("NOT")))) ||
+                ((delete || merge) && t.word("USING") && (merge || i + 1 >= end || tokens[i + 1].text != "(" ||
+                    (i + 2 < end && al_query_start(tokens[i + 2])))) {
+                active = true
+                expect = true
+            } else if active && (t.word("JOIN") || t.word("STRAIGHT_JOIN") || t.word("APPLY") || t.text == ",") {
+                expect = true
+            } else if al_clause(t) || t.word("SELECT") || (merge && t.word("WHEN")) {
+                active = false
+            }
+            i += 1
+        }
+    }
+    move factors
+}
+
+priv fn al_base(factor: AlFactor) -> bool {
+    factor.kind == .Table || factor.kind == .Call
+}
+
+@derive(Copy)
+priv struct AlTableName {
+    priv index: u64
+    priv inferred: bool = false
+}
+
+priv fn al_table_name(factor: AlFactor) -> Option<AlTableName> {
+    if factor.alias is .Some(index) { return .Some(AlTableName { index }) }
+    if al_base(factor) { return .Some(AlTableName { index: factor.name_end - 1, inferred: true }) }
+    .None
+}
+
+priv fn al_object(doc: LintInput, factor: AlFactor) -> str {
+    let name = ""
+    for i in factor.start..factor.name_end {
+        let t = doc.tokens[i]
+        if doc.dialect == "bigquery" && (t.kind is "quoted" | "string") {
+            let quote = t.text[..1]
+            name.push(t.text.replace(".", "$quote.$quote"))
+        } else {
+            name.push(t.text)
+        }
+    }
+    move name
+}

@@ -1,56 +1,47 @@
-# Architecture Overview
+# Architecture overview
 
-## Component Summary
-
-FlowScope is a Rust + TypeScript monorepo with a WASM boundary and optional UI layers.
-
-1. **Core Engine (Rust)**
-   - `flowscope-core`: SQL parsing and lineage analysis.
-   - `flowscope-wasm`: WASM bindings exposing JSON APIs.
-   - `flowscope-export`: Export helpers (DuckDB/SQL text) used by CLI and JS tooling.
-   - `flowscope-cli`: CLI wrapper around the core engine.
-
-2. **JS/TS Runtime Layer**
-   - `@pondpilot/flowscope-core`: TypeScript API + WASM loader.
-
-3. **UI & Integrations**
-   - `@pondpilot/flowscope-react`: Private React visualization workspace shared by the app and extension.
-   - `app/`: Demo Vite app.
-   - `vscode/`: VS Code extension + webview UI.
-
-## Data Flow
+[FlowScope](../blood/README.md) is a Blood library compiled for native
+callers and WebAssembly. All analysis, linting, completion, splitting and
+report formatting use that library. Neither consumer needs another engine.
 
 ```text
-[Host App] --(SQL + schema + options)--> [@pondpilot/flowscope-core]
-    --(JSON)--> [flowscope-wasm]
-        --(Rust analysis)--> [flowscope-core]
-        --(JSON result)--> [@pondpilot/flowscope-core]
-            --(typed result)--> [Host App / @pondpilot/flowscope-react]
+Web app / Node.js
+    @pondpilot/flowscope-core
+        JavaScript adapter → FlowScope WASM
+CLI / embedded HTTP API
+    flowscope_cli → FlowScope native library
+C host
+    flowscope_request / flowscope_export → FlowScope native library
 ```
 
-## Responsibilities
+## Analysis
 
-### Core Engine (`flowscope-core`)
-- Parses SQL with `sqlparser-rs`.
-- Produces statement-level lineage graphs and a global graph.
-- Emits structured issues for unsupported syntax and partial lineage.
-- Uses dialect semantics generated from `crates/flowscope-core/specs/dialect-semantics/`.
+The [pipeline](../blood/pipeline/) validates input size, renders configured
+templates and works with dialect-specific tokens and validated statement
+ranges. Scopes, aliases, projections and schema resolution feed a shared
+lineage graph. A source can produce diagnostics and useful lineage together.
+The [engine spec](core-engine-spec.md) covers the result and limits.
 
-### WASM Boundary (`flowscope-wasm`)
-- Bridges JSON request/response payloads.
-- Avoids exposing Rust internals to JS consumers.
+## Browser and Node.js
 
-### TypeScript Wrapper (`@pondpilot/flowscope-core`)
-- Initializes WASM modules.
-- Provides `analyzeSql`, `splitStatements`, and completion APIs.
-- Exposes strongly typed results and issue codes.
+The [TypeScript package](../packages/core/README.md) owns the adapter,
+binary and generated types. The adapter loads a single module per instance,
+encodes UTF-8 JSON requests and copies binary reports out of WASM memory.
+Workers can instantiate a shared compiled module independently. The private
+React package consumes typed graph results. The app versions its analysis
+cache independently of saved SQL projects.
 
-### UI Layer (`@pondpilot/flowscope-react`)
-- Renders lineage graphs and diagnostics.
-- Consumes typed results without re-running analysis.
+## CLI and local server
 
-## Related Docs
+The [CLI](../cli/README.md) owns files, stdin, arguments, output, optional
+database clients and the local HTTP server. It calls typed Blood functions.
+The server binds to loopback, serves the prebuilt app and handles API requests
+in a worker pool. The app polls for watched SQL files. The web assets and
+their license are embedded at build time.
 
-- API shape: `api-types.md`
-- Engine behavior: `core-engine-spec.md`
-- Workspace layout: `workspace-structure.md`
+## Contracts
+
+[JSON Schema](api_schema.json) defines analysis requests and results. The
+[TypeScript layer](api-types.md) adds typed editor and export APIs. The
+[C host tests](../blood/embedding.test.c) exercise the native thread,
+buffer and error conventions. See [build and test instructions](workspace-structure.md).

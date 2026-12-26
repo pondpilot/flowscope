@@ -1,0 +1,164 @@
+namespace flowscope
+
+// Clause boundaries depend on whether the parser is considering an implicit
+// column alias or a table alias. An explicit AS permits reserved words.
+priv fn val_reserved(p: ValParser, table: bool, offset_alias: bool = false) -> bool {
+    let key = val_key(p)
+    if p.dialect == "snowflake" { return val_snow_reserved(p, table) }
+    // UNNEST's WITH OFFSET uses the standard column keyword list even
+    // when ordinary projection aliases follow BigQuery's shorter list.
+    let bigquery = p.dialect == "bigquery" && !offset_alias
+    match key {
+        "WITH" | "SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "UNION" |
+        "INTERSECT" | "FROM" => true,
+        "EXCEPT" | "LIMIT" | "OFFSET" | "FETCH" | "RETURNING" => {
+            table || !bigquery || (key != "OFFSET" && key != "RETURNING")
+        },
+        "LATERAL" | "END" => true,
+        "EXPLAIN" | "ANALYZE" | "SORT" | "TOP" | "VIEW" | "CLUSTER" | "DISTRIBUTE" |
+        "MINUS" => table || !bigquery,
+        "INTO" => !table,
+        "EXCLUDE" => !table && !bigquery,
+        "PIVOT" | "UNPIVOT" | "ON" | "JOIN" | "INNER" | "CROSS" | "FULL" | "LEFT" |
+        "RIGHT" | "NATURAL" | "USING" | "GLOBAL" | "ANTI" | "SEMI" | "ASOF" |
+        "MATCH_CONDITION" | "OUTER" | "SET" | "QUALIFY" | "WINDOW" | "FOR" |
+        "PARTITION" | "PREWHERE" | "SETTINGS" | "FORMAT" | "START" | "CONNECT" |
+        "MATCH_RECOGNIZE" | "SAMPLE" | "TABLESAMPLE" | "OPEN" => table,
+        "STRAIGHT_JOIN" | "FORCE" | "USE" | "IGNORE" => table && p.dialect == "mysql",
+        _ => false,
+    }
+}
+
+priv fn val_alias(mut p: ValParser, table: bool, offset_alias: bool = false) fails { ValError } {
+    let explicit = val_take(mut p, "AS")
+    if !val_ident_at(p) || (p.dialect == "mssql" && (val_key(p) == "IF" || val_key(p) == "ELSE")) {
+        if explicit { fail val_expected(p, "an identifier after AS") }
+        return
+    }
+    if !explicit && val_reserved(p, table, offset_alias) { return }
+    p.i += 1
+    if table { val_alias_columns(mut p)? }
+}
+
+// Unlike INSERT columns, both a CTE and a table alias can attach a type
+// to any individual column. An incomplete type leaves the token unconsumed.
+priv fn val_alias_columns(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    loop {
+        val_ident(mut p)?
+        if val_kind(p, "word") || val_kind(p, "quoted") {
+            let start = p.i
+            let level = p.level
+            if (try val_type(mut p)).is_err() {
+                p.i = start
+                p.level = level
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_list_end(p: ValParser) -> bool {
+    match val_key(p) {
+        "" | ")" | "]" | "}" | ";" => true,
+        _ => val_reserved(p, false),
+    }
+}
+
+// BigQuery and Snowflake allow a wildcard after an arbitrary expression
+// only in the SELECT list. Function arguments use the narrower grammar.
+priv fn val_wildcard_expr(mut p: ValParser) -> bool fails { ValError } {
+    if val_argument_expr(mut p)? { return true }
+    (p.dialect == "bigquery" || p.dialect == "snowflake") && val_pair(mut p, ".", "*")
+}
+
+// Qualified wildcards, including the distinct diagnostic for a dangling
+// dot, are only allowed at the start of a projection or function argument.
+priv fn val_argument_expr(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "*") { return true }
+    if val_key(p) == "(" && val_next(p) == "*" && val_at(p.t, p.i + 2) == ")" {
+        p.i += 3
+        return true
+    }
+    if val_next(p) == "." && (p.t[p.i].ident() || p.t[p.i].text.starts_with("'")) {
+        let start = p.i
+        p.i += 1
+        while val_take(mut p, ".") {
+            if val_take(mut p, "*") { return true }
+            if !val_ident_at(p) || (val_kind(p, "string") && !p.t[p.i].text.starts_with("'")) {
+                fail val_expected(p, "an identifier or a '*' after '.'")
+            }
+            p.i += 1
+        }
+        p.i = start
+    }
+    val_expr(mut p)?
+    false
+}
+
+priv fn val_projection_item(mut p: ValParser) fails { ValError } {
+    if p.dialect == "oracle" || p.dialect == "snowflake" { let _ = val_take(mut p, "CONNECT_BY_ROOT") }
+    let start = p.i
+    if p.dialect == "mssql" && (val_next(p) is "=" | "==") && val_identifier_expr(p.t[start], p.dialect) {
+        if val_expr_root(mut p, 0)? != start + 1 || (val_at(p.t, start + 2) is "ANY" | "ALL" | "SOME") {
+            val_alias(mut p, false)?
+        }
+        return
+    }
+    if val_wildcard_expr(mut p)? {
+        val_wildcard(mut p)?
+    } else {
+        if p.i == start + 1 && p.t[start].word("FROM") {
+            fail val_error(p, "Expected an expression, found: ${p.t[start].text}")
+        }
+        val_alias(mut p, false)?
+    }
+}
+
+priv fn val_projection(mut p: ValParser) fails { ValError } {
+    let trailing = p.dialect == "generic" || p.dialect == "bigquery" ||
+        p.dialect == "duckdb" || p.dialect == "snowflake"
+    loop {
+        val_projection_item(mut p)?
+        if !val_take(mut p, ",") { break }
+        if trailing && val_list_end(p) { break }
+    }
+}
+
+priv fn val_wildcard(mut p: ValParser) fails { ValError } {
+    let generic = p.dialect == "generic"
+    let snow = generic || p.dialect == "snowflake"
+    if snow && val_take(mut p, "ILIKE") {
+        if !val_kind(p, "string") { fail val_expected(p, "ilike pattern") }
+        p.i += 1
+    }
+    if ((snow || p.dialect == "duckdb" || p.dialect == "redshift") && val_take(mut p, "EXCLUDE")) ||
+       ((generic || p.dialect == "bigquery" || p.dialect == "clickhouse" ||
+         p.dialect == "databricks") && val_take(mut p, "EXCEPT")) {
+        if val_key(p) == "(" { val_names(mut p)? } else { val_ident(mut p)? }
+    }
+    if (snow || p.dialect == "duckdb" || p.dialect == "bigquery" ||
+        p.dialect == "clickhouse") && val_take(mut p, "REPLACE") {
+        if !val_take(mut p, "(") { fail val_expected(p, "( after REPLACE but") }
+        loop {
+            val_expr(mut p)?
+            let _ = val_take(mut p, "AS")
+            val_ident(mut p)?
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if snow && val_take(mut p, "RENAME") {
+        let group = val_take(mut p, "(")
+        loop {
+            val_ident(mut p)?
+            val_need(mut p, "AS")?
+            val_ident(mut p)?
+            if !group || !val_take(mut p, ",") { break }
+        }
+        if group { val_need(mut p, ")")? }
+    }
+}

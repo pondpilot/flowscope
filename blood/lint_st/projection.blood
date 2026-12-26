@@ -1,0 +1,157 @@
+namespace flowscope
+
+priv fn st_item_hint(text: str) -> str {
+    let compact = ""
+    for ch in text.chars() {
+        if !std.text.is_whitespace(ch) { compact.push_scalar(ch) }
+    }
+    upper(compact)
+}
+
+priv fn st_column_order(
+    doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mut issues: Vec<Issue>
+) {
+    if scopes.selects.is_empty() || (doc.tokens[start].upper is "INSERT" | "MERGE" | "DELETE" | "REPLACE") { return }
+    let last = end
+    for i in start + 1..end {
+        let token = doc.tokens[i]
+        if token.depth != doc.tokens[start].depth { continue }
+        if doc.tokens[start].word("CREATE") && token.word("TABLE") { return }
+        if token.word("SELECT") { break }
+        if doc.tokens[start].word("WITH") && (token.upper is "INSERT" | "MERGE" | "UPDATE" | "DELETE") {
+            last = i
+            break
+        }
+    }
+    let sensitive = st_sensitive_ctes(doc.tokens, scopes)
+    let blocked: u64 = 0
+    let violations: Vec<u64> = []
+    let fixable = true
+    for i in 0..scopes.selects.len() {
+        let query = scopes.selects[i]
+        if query.at >= last { break }
+        if query.at < blocked { continue }
+        if query.in_set || (query.context is .Projection | .JoinCondition | .Other) {
+            blocked = query.end
+            continue
+        }
+        if !sensitive.is_empty() {
+            if st_enclosing_cte(scopes.ctes, query.at) is .Some(cte) {
+                if sensitive.contains(cte.name) {
+                    blocked = cte.close
+                    continue
+                }
+            }
+        }
+        // The order visitor enters FROM and WHERE subqueries, but does not
+        // visit scalar subqueries in the projection.
+        blocked = query.from_at
+        if !st_out_of_order(query.items) { continue }
+        if query.from_at >= query.tail || query.items.is_empty() { return }
+        let first = query.items[0]
+        // The projection scanner can only align the first AST target after
+        // a plain SELECT, ALL or DISTINCT. It leaves TOP and DISTINCT ON
+        // attached to the first target, so no reliable rewrite is possible.
+        if (doc.tokens[first.start].word("TOP") && first.start + 1 < first.end &&
+            (doc.tokens[first.start + 1].kind == "number" || doc.tokens[first.start + 1].text == "(")) ||
+            doc.tokens[first.start - 1].text == ")" { return }
+        if first.expr_start != first.start || (first.expr_end < first.end && !doc.tokens[first.expr_end].word("AS")) ||
+            st_comments(doc.sql, doc.tokens, first.start, first.end) { return }
+        // The parser can discard syntax such as a trailing argument
+        // comma. Match the displayed first target before reordering a
+        // source segment whose items may differ from the parsed ones.
+        let span = st_span(doc.tokens, first.start, first.end)
+        let rendered = format_sql(doc.tokens, first.start, first.end, doc.dialect)
+        if st_item_hint(doc.sql[span.start..span.end]) != st_item_hint(rendered) { return }
+        violations.push(i)
+        if st_numeric_references(doc.tokens, query) || st_inline_comment(doc, query) { fixable = false }
+    }
+    // Rust only attaches edits when it can resolve the complete batch.
+    for i in violations {
+        let query = scopes.selects[i]
+        let first = query.items[0]
+        let issue = st_issue(index, "LINT_ST_006", "Prefer simple columns before complex expressions in SELECT.")
+        if fixable {
+            let final_item = query.items[query.items.len() - 1]
+            let span = st_span(doc.tokens, first.start, final_item.end)
+            let replacement = st_reorder(doc, query, span)
+            st_fix(mut issue, span, "safe", [st_edit(span, move replacement)])
+        } else {
+            issue.span = .Some(st_span(doc.tokens, first.start, first.end))
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_out_of_order(items: Vec<StItem>) -> bool {
+    let previous: u64 = 0
+    for item in items {
+        if item.band < previous { return true }
+        previous = item.band
+    }
+    false
+}
+
+priv fn st_numeric_references(t: Vec<Token>, query: StSelect) -> bool {
+    let in_list = false
+    let first = false
+    for i in query.tail..query.end {
+        if t[i].depth != t[query.at].depth { continue }
+        if st_tail_word(t, i, query.end) {
+            in_list = t[i].upper is "GROUP" | "SORT"
+            first = false
+        } else if in_list {
+            if first && t[i].kind == "number" && (i + 1 == query.end || t[i + 1].text == "," ||
+                (t[i + 1].upper is "ASC" | "DESC" | "NULLS") || st_tail_word(t, i + 1, query.end)) {
+                return true
+            }
+            first = t[i].word("BY") || t[i].text == ","
+        }
+    }
+    false
+}
+
+priv fn st_inline_comment(doc: LintInput, query: StSelect) -> bool {
+    for item in query.items {
+        if item.end >= query.from_at { continue }
+        let start = doc.tokens[item.end - 1].end
+        let end = doc.tokens[item.end].start
+        for i in start..end {
+            let byte = doc.sql.byte(i)
+            if byte == '\n' || byte == '\r' { break }
+            if !std.text.is_ascii_space(byte) { return true }
+        }
+    }
+    false
+}
+
+priv fn st_reorder(doc: LintInput, query: StSelect, span: Span) -> str {
+    let original = doc.sql[span.start..span.end]
+    let multiline = original.contains("\n") || original.contains("\r")
+    let indent = st_indent(doc.sql, 0, span.start)
+    let replacement = ""
+    // A stable partition retains the original order within each band. For
+    // multiline projections each target carries its own separator trivia.
+    for band in 0..3 {
+        for item in query.items {
+            if item.band != band { continue }
+            let core = st_span(doc.tokens, item.start, item.end)
+            if !replacement.is_empty() {
+                replacement.push(",")
+                if !multiline {
+                    replacement.push(" ")
+                } else if core.start > span.start && doc.tokens[item.start - 1].end < core.start {
+                    replacement.push(doc.sql[doc.tokens[item.start - 1].end..core.start])
+                } else {
+                    replacement.push("\n")
+                    replacement.push(indent)
+                }
+            }
+            replacement.push(doc.sql[core.start..core.end])
+            if multiline && item.end < query.from_at {
+                replacement.push(doc.sql[core.end..doc.tokens[item.end].start])
+            }
+        }
+    }
+    move replacement
+}

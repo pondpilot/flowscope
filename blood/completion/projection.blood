@@ -1,0 +1,91 @@
+namespace flowscope
+
+/// Completion gives CASE and scalar subqueries their own positional names.
+/// All other expressions follow the analyzer's naming rules.
+priv fn completion_projected_name(tokens: Vec<Token>, start: u64, end: u64, index: u64, dialect: str) -> str {
+    if tokens[start].word("CASE") && tokens[end - 1].word("END") &&
+        infer_step(tokens, start, end) == end { return "case_$index" }
+    if tokens[start].text == "(" && expr_is_query(tokens, start + 1, end) &&
+        matching_paren(tokens, start) + 1 == end { return "subquery_$index" }
+    derive_column_name(tokens, start, end, index, dialect)
+}
+
+/// Use the same parser cursor as recovery to get expression boundaries.
+/// This keeps commas in arrays, function arguments and type declarations
+/// inside their expressions and preserves multiword casts and predicates.
+priv fn completion_projection(
+    tokens: Vec<Token>, select: u64, end: u64, request: CompletionRequest,
+    owner: Option<str>, lateral: bool, mut aliases: CompletionAliases,
+) -> Vec<CompletionColumn> {
+    if owner.is_none() && (!lateral || aliases.count >= 1000) { return [] }
+    let columns: Vec<CompletionColumn> = []
+    let first = query_projection_start(tokens, select + 1, end, request.dialect)
+    if first >= end || (tokens[first].word("FROM") && (request.dialect is "generic" | "postgres")) {
+        return columns
+    }
+    let p = ValParser { t: tokens.view_of()[..end], i: first, sql: request.sql, dialect: request.dialect }
+    let previous = aliases.names.len()
+    let candidates = lateral && aliases.active && request.cursor_offset >= tokens[first].start
+    let trailing = request.dialect is "generic" | "bigquery" | "duckdb" | "snowflake"
+    while p.i < end {
+        let prefixed = (request.dialect is "oracle" | "snowflake") && val_take(mut p, "CONNECT_BY_ROOT")
+        let start = p.i
+        let .Ok(wildcard) = try val_wildcard_expr(mut p) else { break }
+        let stop = p.i
+        if stop <= start { break }
+        if wildcard {
+            if (try val_wildcard(mut p)).is_err() { break }
+        } else if (try val_alias(mut p, false)).is_err() { break }
+        let alias = !wildcard && stop < p.i
+        // String-literal aliases have no identifier span in sqlparser.
+        if lateral && alias && tokens[p.i - 1].kind != "string" && aliases.count < 1000 {
+            aliases.count += 1
+            if candidates && tokens[p.i - 1].end < request.cursor_offset {
+                aliases.names.push(projection_alias_name(tokens[p.i - 1], request.dialect))
+            }
+        }
+        if owner is .Some(table) {
+            // Only a top-level SQL Server equality can assign an alias.
+            let assignment = request.dialect == "mssql" && start + 2 < stop &&
+                (tokens[start + 1].text is "=" | "==") &&
+                projection_item(tokens, start, stop, request.dialect).alias == .Some(start)
+            let expr_start = if assignment { start + 2 } else { start }
+            let name = if assignment {
+                unquote(tokens[start].text)
+            } else if alias {
+                projection_alias_name(tokens[p.i - 1], request.dialect)
+            } else if wildcard {
+                // QualifiedWildcard's own display already includes ".*".
+                // Its qualifier may be an expression in BigQuery or Snowflake.
+                if stop >= start + 3 && tokens[stop - 2].text == "." {
+                    let qualifier = format_sql(tokens, start, stop - 2, request.dialect)
+                    "$qualifier.*.*"
+                } else { "*" }
+            } else if prefixed {
+                let index = columns.len()
+                "col_$index"
+            } else {
+                completion_projected_name(tokens, start, stop, columns.len(), request.dialect)
+            }
+            columns.push(CompletionColumn {
+                name,
+                table: .Some(table.clone()),
+                canonical_table: .Some(table.clone()),
+                data_type: if prefixed || wildcard {
+                    .None
+                } else { infer_expr_type(tokens, expr_start, stop, request.dialect) },
+            })
+        }
+        let item_end = p.i
+        if val_take(mut p, ",") && !(trailing && val_list_end(p)) { continue }
+        // Without FROM the projection extends to the end of the statement.
+        if aliases.names.len() > previous && val_key(p) == "FROM" {
+            let at: Option<u64> = if alias { .Some(item_end - 1) } else { .None }
+            let from = completion_from_span(tokens, mut p, request)
+            let limit = from ?? completion_last_item_end(tokens, start, stop, at, wildcard, request)
+            if request.cursor_offset > limit { aliases.names.truncate(previous) }
+        }
+        break
+    }
+    move columns
+}

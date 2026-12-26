@@ -1,0 +1,210 @@
+namespace flowscope
+
+// AM03 and AM06 share ORDER BY item boundaries. A positional reference
+// consists of a single numeric literal.
+@derive(Copy)
+priv struct AmReferences {
+    implicit: bool = false
+    explicit: bool = false
+}
+
+priv fn am_numeric_reference(token: Token) -> bool {
+    // sqlparser parses 0x... as a hex string literal.
+    token.kind == "number" && !token.upper.starts_with("0X")
+}
+
+priv fn am_apply_refs(refs: AmReferences, mut checks: AmChecks) {
+    if !refs.implicit && !refs.explicit { return }
+    let style = if refs.implicit { "implicit" } else { "explicit" }
+    if (refs.implicit && refs.explicit) ||
+        (!checks.reference_style.is_empty() && checks.reference_style != style) {
+        checks.mixed_refs += 1
+    } else if checks.reference_style.is_empty() {
+        // Consistent mode records only the first unmixed clause. An offending
+        // clause doesn't change the precedent for subsequent subqueries.
+        checks.reference_style = style
+    }
+}
+
+priv fn am_item_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start >= end { return end }
+    let depth = tokens[start].depth
+    let brackets: u64 = 0
+    for i in start..end {
+        if tokens[i].depth != depth { continue }
+        match tokens[i].text {
+            "[" | "{" => brackets += 1,
+            "]" | "}" if brackets > 0 => brackets -= 1,
+            "," if brackets == 0 => return i,
+            _ => (),
+        }
+    }
+    end
+}
+
+priv fn am_grouping_dialect(dialect: str) -> bool {
+    match dialect {
+        "generic" | "bigquery" | "clickhouse" | "databricks" | "duckdb" | "oracle" |
+        "postgres" | "snowflake" => true,
+        _ => false,
+    }
+}
+
+priv fn am_group_items(tokens: Vec<Token>, start: u64, end: u64, grouping: bool,
+    inside_set: bool, mut refs: AmReferences) {
+    let i = start
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        let open = i
+        if grouping && (tokens[i].word("ROLLUP") || tokens[i].word("CUBE")) {
+            open += 1
+        } else if grouping && am_pair(tokens, i, stop, "GROUPING", "SETS") {
+            open += 2
+        }
+        if (open > i || inside_set) && open < stop && tokens[open].text == "(" &&
+            matching_paren(tokens, open) == stop - 1 && tokens[open].depth < AM_MAX_DEPTH {
+            am_group_items(tokens, open + 1, stop - 1, false, open > i, mut refs)
+        } else if stop == i + 1 && am_numeric_reference(tokens[i]) {
+            refs.implicit = true
+        } else if stop > i {
+            refs.explicit = true
+        }
+        i = stop + 1
+    }
+}
+
+priv fn am_group_refs(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
+    if start >= end || doc.tokens[start].word("ALL") { return }
+    let refs = AmReferences {}
+    let stop = end
+    for i in start + 1..end {
+        if doc.tokens[i].depth != doc.tokens[start].depth { continue }
+        if doc.tokens[i].word("WITH") { stop = std.num.min(stop, i) }
+        if am_pair(doc.tokens, i, end, "GROUPING", "SETS") && doc.tokens[i - 1].text != "," {
+            stop = std.num.min(stop, i)
+            am_group_items(doc.tokens, i, end, true, false, mut refs)
+            break
+        }
+    }
+    am_group_items(doc.tokens, start, stop, am_grouping_dialect(doc.dialect), false, mut refs)
+    am_apply_refs(refs, mut checks)
+}
+
+priv fn am_group_clause(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) {
+    if scope.refs { am_group_refs(doc, start, end, mut checks) }
+    // AM06 classifies grouping sets, but the expression visitors don't
+    // descend into those AST nodes or group modifiers.
+    let grouping = am_grouping_dialect(doc.dialect)
+    let i = start
+    while i < end {
+        let stop = am_item_end(doc.tokens, i, end)
+        if !grouping || !(doc.tokens[i].word("ROLLUP") || doc.tokens[i].word("CUBE") ||
+            am_pair(doc.tokens, i, stop, "GROUPING", "SETS")) {
+            am_expr_queries(doc, i, stop, ctes, AmScope { refs: false, ..scope }, mut checks)
+        }
+        i = stop + 1
+    }
+}
+
+priv struct AmOrder {
+    refs: AmReferences = AmReferences {}
+    directed: bool = false
+    undirected: bool = false
+    edits: Vec<IssuePatchEdit> = []
+}
+
+// The AM03 patch scanner tracks only parentheses. The semantic clause
+// walk also respects array and struct delimiters in am_item_end.
+priv fn am_fix_item_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    for i in start..end {
+        if tokens[i].depth == tokens[start].depth && tokens[i].text == "," { return i }
+    }
+    end
+}
+
+priv fn am_order_items(tokens: Vec<Token>, start: u64, end: u64, fixes: bool) -> AmOrder {
+    let order = AmOrder {}
+    let i = start
+    while i < end {
+        let stop = if fixes { am_fix_item_end(tokens, i, end) } else { am_item_end(tokens, i, end) }
+        if stop == i {
+            i += 1
+            continue
+        }
+        let expr_end = stop
+        let insert = tokens[stop - 1].end
+        let directed = false
+        for p in i..stop {
+            if tokens[p].depth != tokens[i].depth { continue }
+            if tokens[p].word("ASC") || tokens[p].word("DESC") {
+                if fixes || (p > i && tokens[p - 1].text != "." &&
+                    (p + 1 == stop || tokens[p + 1].word("NULLS") || tokens[p + 1].word("WITH"))) {
+                    directed = true
+                    expr_end = std.num.min(expr_end, p)
+                }
+            } else if p > i && tokens[p].word("NULLS") {
+                insert = tokens[p - 1].end
+                expr_end = std.num.min(expr_end, p)
+            } else if am_pair(tokens, p, stop, "WITH", "FILL") {
+                expr_end = std.num.min(expr_end, p)
+            }
+        }
+        if directed {
+            order.directed = true
+        } else {
+            order.undirected = true
+            if fixes {
+                order.edits.push(IssuePatchEdit { span: Span { start: insert, end: insert }, replacement: " ASC" })
+            }
+        }
+        if expr_end == i + 1 && am_numeric_reference(tokens[i]) {
+            order.refs.implicit = true
+        } else {
+            order.refs.explicit = true
+        }
+        i = stop + 1
+    }
+    move order
+}
+
+priv fn am_order_clause(doc: LintInput, start: u64, end: u64, refs: bool, mut checks: AmChecks) {
+    if start >= end { return }
+    if (doc.dialect == "duckdb" || doc.dialect == "clickhouse") && doc.tokens[start].word("ALL") { return }
+    let order = am_order_items(doc.tokens, start, end, false)
+    if order.directed && order.undirected { checks.mixed_order += 1 }
+    if refs { am_apply_refs(order.refs, mut checks) }
+}
+
+priv fn am_order_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start >= end { return end }
+    for i in start..end {
+        if tokens[i].depth < tokens[start].depth { return i }
+        if tokens[i].depth != tokens[start].depth { continue }
+        match tokens[i].upper {
+            ";" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" |
+            "WINDOW" | "INTO" | "FOR" => return i,
+            _ => (),
+        }
+    }
+    end
+}
+
+priv fn am_order_fixes(tokens: Vec<Token>, start: u64, end: u64) -> Vec<AmFix> {
+    let fixes: Vec<AmFix> = []
+    let i = start
+    while i + 2 < end {
+        if !am_pair(tokens, i, end, "ORDER", "BY") {
+            i += 1
+            continue
+        }
+        let stop = am_order_end(tokens, i + 2, end)
+        let order = am_order_items(tokens, i + 2, stop, true)
+        if order.directed && order.undirected {
+            let span = Span { start: tokens[i].start, end: tokens[stop - 1].end }
+            fixes.push(AmFix { span, edits: order.edits })
+        }
+        i = stop
+    }
+    move fixes
+}

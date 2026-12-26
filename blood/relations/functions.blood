@@ -1,0 +1,117 @@
+namespace flowscope
+
+priv fn rel_subquery_alias(mut ctx: Context, tokens: Vec<Token>, alias: Option<u64>) {
+    let .Some(index) = alias else { return }
+    let name = ""
+    fmt_literal(mut name, tokens[index], ctx.reg.dialect)
+    let _ = ctx.subquery_aliases.insert(name.clone())
+    if !ctx.scopes.is_empty() {
+        let last = ctx.scopes.len() - 1
+        let _ = ctx.scopes[last].subquery_aliases.insert(name.clone())
+    }
+}
+
+priv fn rel_value_function(name: str, dialect: str) -> bool {
+    if name is "UNNEST" | "GENERATE_SERIES" | "JSON_TABLE" { return true }
+    match dialect {
+        "postgres" => name is "GENERATE_SUBSCRIPTS" | "REGEXP_MATCHES",
+        "snowflake" => name is "FLATTEN" | "SPLIT_TO_TABLE" | "STRTOK_SPLIT_TO_TABLE",
+        "mssql" => name is "OPENJSON" | "STRING_SPLIT",
+        "duckdb" => name == "RANGE",
+        "clickhouse" => name == "ARRAY_JOIN",
+        "databricks" => name is "EXPLODE" | "EXPLODE_OUTER" | "POSEXPLODE" | "POSEXPLODE_OUTER" |
+            "INLINE" | "INLINE_OUTER",
+        "hive" => name is "EXPLODE" | "POSEXPLODE" | "INLINE" | "JSON_TUPLE" | "PARSE_URL_TUPLE",
+        _ => false,
+    }
+}
+
+priv fn rel_best_effort_issue(mut ctx: Context, form: str) {
+    ctx.issues.push(Issue {
+        severity: if form == "Table function" { "info" } else { "warning" }
+        code: "UNSUPPORTED_SYNTAX"
+        message: "$form lineage extracted with best-effort identifier matching"
+        statement_index: .Some(ctx.index)
+    })
+}
+
+priv fn rel_arguments(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                      target: Option<str>, unnest: bool) {
+    let part = start
+    let i = start
+    while i <= end {
+        if i == end || tokens[i].text == "," {
+            if unnest {
+                let refs = column_refs_with_warning(mut ctx, tokens, part, i)
+                for reference in refs {
+                    let resolved = column_match(ctx, reference, false)
+                    if resolved is .Bound(owner) {
+                        rel_source(mut ctx, tokens, owner.canonical, .None, target)
+                    } else {
+                        column_report(mut ctx, reference, resolved)
+                    }
+                }
+            } else if part < i {
+                let stop = if i >= part + 2 && tokens[i - 2].word("AS") { i - 2 } else { i }
+                rel_known_identifiers(mut ctx, tokens, part, stop, target)
+            }
+            if i == end { break }
+            part = i + 1
+        }
+        i = infer_step(tokens, i, end)
+    }
+}
+
+priv fn rel_function(mut ctx: Context, tokens: Vec<Token>, start: u64, close: u64,
+                     alias: Option<u64>, target: Option<str>) {
+    let first = start + 2
+    if tokens[start].word("UNNEST") {
+        rel_arguments(mut ctx, tokens, first, close, target, true)
+    } else {
+        rel_known_identifiers(mut ctx, tokens, first, close, target)
+        if !ctx.scopes.is_empty() && first + 1 < close && rel_value_function(tokens[first].upper, ctx.reg.dialect) &&
+            tokens[first + 1].text == "(" && rel_call_range(tokens, first + 1, close, ctx.reg.dialect).is_some() {
+            let index = ctx.scopes.len() - 1
+            ctx.scopes[index].has_table_function = true
+        }
+        rel_best_effort_issue(mut ctx, "Table function")
+    }
+    rel_subquery_alias(mut ctx, tokens, alias)
+}
+
+priv fn rel_pivot(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    let pivot = tokens[start].word("PIVOT")
+    let open = start + 1
+    if !pivot && open < end && (tokens[open].upper is "INCLUDE" | "EXCLUDE") { open += 2 }
+    let close = matching_paren(tokens, open)
+    if close >= end { return }
+    let i = open + 1
+    let part = i
+    while i < close {
+        if tokens[i].word("FOR") {
+            if pivot { rel_arguments(mut ctx, tokens, part, i, target, false) }
+            part = i + 1
+        } else if tokens[i].word("IN") && i + 1 < close && tokens[i + 1].text == "(" {
+            if pivot {
+                if part < i && tokens[part].text == "(" && matching_paren(tokens, part) == i - 1 {
+                    rel_arguments(mut ctx, tokens, part + 1, i - 1, target, false)
+                } else {
+                    rel_known_identifiers(mut ctx, tokens, part, i, target)
+                }
+            }
+            let first = i + 2
+            let stop = matching_paren(tokens, i + 1)
+            if first >= stop || stop >= close { break }
+            if pivot && rel_is_query(tokens, first, stop, ctx.reg.dialect) {
+                let columns = analyze_query(mut ctx, tokens, first, stop, target)
+                ctx.query_columns.append_move(move columns)
+            } else if !pivot || !tokens[first].word("ANY") {
+                rel_arguments(mut ctx, tokens, first, stop, target, false)
+            }
+            break
+        }
+        i = infer_step(tokens, i, close)
+    }
+    rel_subquery_alias(mut ctx, tokens, rel_alias_at(tokens, close + 1, end))
+    rel_best_effort_issue(mut ctx, tokens[start].upper)
+}

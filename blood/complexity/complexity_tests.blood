@@ -1,0 +1,135 @@
+namespace flowscope
+
+test "statement complexity counts tables, views, and CTEs before hiding" {
+    let nodes: Vec<Node> = [
+        Node { id: "t1", node_type: "table", label: "users" },
+        Node { id: "t2", node_type: "table", label: "orders" },
+        Node { id: "v", node_type: "view", label: "products" },
+        Node { id: "c", node_type: "cte", label: "active_users" },
+    ]
+    let joins: Map<str, str> = Map.new()
+    joins.insert("t2", "LEFT")
+    joins.insert("v", "INNER")
+    let meta = StatementMeta { statement_index: 7, statement_type: "WITH" }
+    statement_metrics(nodes, joins, mut meta)
+    assert meta.statement_index == 7
+    assert meta.statement_type == "WITH"
+    assert meta.join_count == 2
+    assert meta.complexity_score == 43
+}
+
+test "only CROSS and FULL have extra statement weight, including self joins" {
+    let result = AnalyzeResult {
+        nodes: [
+            Node { id: "a", node_type: "table", label: "dates" },
+            Node { id: "b", node_type: "table", label: "dates" },
+        ],
+    }
+    let joins: Map<str, str> = Map.new()
+    let meta = StatementMeta { statement_index: 0, statement_type: "SELECT" }
+    for kind in ["INNER", "CROSS_APPLY", "AS_OF", "LEFT_SEMI"] {
+        joins.insert("b", kind.clone())
+        statement_metrics(result.nodes, joins, mut meta)
+        assert meta.join_count == 1
+        assert meta.complexity_score == 20
+    }
+    for kind in ["CROSS", "FULL"] {
+        joins.insert("b", kind.clone())
+        statement_metrics(result.nodes, joins, mut meta)
+        assert meta.join_count == 1
+        assert meta.complexity_score == 25
+    }
+    result.statements.push(meta)
+    let summary = build_summary(result, 0)
+    assert summary.table_count == 2
+    assert summary.join_count == 1
+    assert summary.complexity_score == 20
+}
+
+test "a join inside a correlated assignment can have no projected edge" {
+    // Oracle update_join_correlated.sql uses st only in the join and filter.
+    let nodes: Vec<Node> = [
+        Node { id: "t", node_type: "table", label: "REG_SUBJECT" },
+        Node { id: "s", node_type: "table", label: "REG_SUBJECT" },
+        Node {
+            id: "st", node_type: "table", label: "REG_SUBJECTTYPE",
+            filters: [FilterPredicate { expression: "st.is_active = 1", clause_type: "WHERE" }],
+        },
+    ]
+    let joins: Map<str, str> = Map.new()
+    joins.insert("st", "INNER")
+    let meta = StatementMeta { statement_index: 0, statement_type: "UPDATE" }
+    statement_metrics(nodes, joins, mut meta)
+    assert meta.join_count == 1
+    assert meta.complexity_score == 27
+}
+
+test "statement filters apply only to table-like nodes and survive CTE hiding in the summary" {
+    let predicate = FilterPredicate { expression: "id = 42", clause_type: "WHERE" }
+    let visible = AnalyzeResult {
+        nodes: [
+            Node { id: "t", node_type: "table", label: "users", filters: [predicate.clone()] },
+            Node { id: "o", node_type: "output", label: "Output", filters: [predicate.clone()] },
+            Node { id: "x", node_type: "column", label: "id" },
+        ],
+    }
+    let all = visible.nodes.clone()
+    all.push(Node { id: "c", node_type: "cte", label: "active", filters: [predicate] })
+    let meta = StatementMeta { statement_index: 0, statement_type: "WITH" }
+    statement_metrics(all, Map.new(), mut meta)
+    assert meta.complexity_score == 17
+    visible.statements.push(meta)
+    let summary = build_summary(visible, 3)
+    assert summary.table_count == 1
+    assert summary.column_count == 1
+    assert summary.complexity_score == 11
+}
+
+test "summary counts shared nodes once but aggregates joins and filters per statement" {
+    let result = AnalyzeResult {
+        statements: [
+            StatementMeta { statement_index: 0, statement_type: "SELECT", join_count: 1 },
+            StatementMeta { statement_index: 1, statement_type: "WITH", join_count: 2 },
+        ],
+        nodes: [
+            Node { id: "t", node_type: "view", label: "sales", statement_ids: [0, 1] },
+            Node { id: "c", node_type: "cte", label: "recent" },
+            Node { id: "x", node_type: "column", label: "total", statement_ids: [0, 1] },
+        ],
+        issues: [
+            Issue { severity: "warning", code: "W", message: "warning" },
+            Issue { severity: "info", code: "I", message: "info" },
+            Issue { severity: "warning", code: "W", message: "warning" },
+        ],
+    }
+    let summary = build_summary(result, 2)
+    assert summary.statement_count == 2
+    assert summary.table_count == 2
+    assert summary.column_count == 1
+    assert summary.join_count == 3
+    assert summary.complexity_score == 47
+    assert summary.issue_count.warnings == 2
+    assert summary.issue_count.infos == 1
+    assert summary.issue_count.errors == 0
+    assert !summary.has_errors
+}
+
+test "empty and large scores stay in range and errors are reported without statements" {
+    let result = AnalyzeResult {
+        issues: [Issue { severity: "error", code: "PARSE_ERROR", message: "invalid SQL" }],
+    }
+    let empty = build_summary(result, 0)
+    assert empty.has_errors
+    assert empty.issue_count.errors == 1
+    assert empty.statement_count == 0
+    assert empty.complexity_score == 1
+    let meta = StatementMeta { statement_index: 0, statement_type: "SELECT" }
+    statement_metrics(result.nodes, Map.new(), mut meta)
+    assert meta.complexity_score == 1
+    for i in 0..21 {
+        result.nodes.push(Node { id: "t$i", node_type: "table", label: "table$i" })
+    }
+    statement_metrics(result.nodes, Map.new(), mut meta)
+    assert meta.complexity_score == 100
+    assert build_summary(result, 0).complexity_score == 100
+}

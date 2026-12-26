@@ -1,0 +1,82 @@
+namespace flowscope
+
+priv struct QueryCte {
+    priv name: str
+    priv query: Span
+    priv id: str
+}
+
+priv fn query_cte_open(tokens: Vec<Token>, name: u64, end: u64) -> u64 {
+    let i = name + 1
+    if i < end && tokens[i].text == "(" { i = matching_paren(tokens, i) + 1 }
+    if i >= end || !tokens[i].word("AS") { return end }
+    i += 1
+    if i < end && tokens[i].word("NOT") { i += 1 }
+    if i < end && tokens[i].word("MATERIALIZED") { i += 1 }
+    if i < end && tokens[i].text == "(" { i } else { end }
+}
+
+priv fn query_cte_node(mut ctx: Context, tokens: Vec<Token>, raw: str,
+                       anchors: Vec<u64>, mut next: u64) -> str {
+    let node = Node {
+        id: scoped_id("cte", ctx.index, raw)
+        node_type: "cte"
+        label: raw.clone()
+        qualified_name: .Some(raw.clone())
+    }
+    let key = upper(raw)
+    for j in next..anchors.len() {
+        let at = anchors[j]
+        let span = if ctx.diagnostic_sql.is_empty() {
+            if tokens[at].upper != key { continue }
+            let open = query_cte_open(tokens, at, tokens.len())
+            let close = matching_paren(tokens, open)
+            if close < tokens.len() {
+                node.body_span = .Some(Span { start: tokens[open].start, end: tokens[close].end })
+            }
+            tokens[at].span()
+        } else {
+            let .Some(local) = rel_definition_name(ctx.diagnostic_sql, at, raw) else { continue }
+            let base = ctx.diagnostic_offset
+            node.body_span = query_cte_text_body(ctx.diagnostic_sql, local.end, base)
+            Span { start: base + local.start, end: base + local.end }
+        }
+        ctx.span_search_cursor = span.end
+        node.span = .Some(span)
+        node.name_spans.push(span)
+        let cursor = ctx.relation_cursors.get(raw) ?? 0
+        let offset = query_cte_occurrence_start(ctx, tokens, span)
+        ctx.relation_cursors.insert(raw.clone(), std.num.max(cursor, offset))
+        next = j + 1
+        break
+    }
+    add_node(mut ctx, move node)
+}
+
+/// Register every definition before walking the first body. This lets a
+/// recursive reference (or a reference to a later CTE) reuse its node.
+priv fn query_with(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    let items: Vec<QueryCte> = []
+    let anchors: Vec<u64> = []
+    let next: u64 = 0
+    let (body, declarations) = query_with_ranges(tokens, start, end, ctx.reg.dialect)
+    for cte in declarations {
+        let raw = ""
+        fmt_literal(mut raw, tokens[cte.name], ctx.reg.dialect)
+        if items.is_empty() {
+            // A singleton may stop at its first matching WITH, without
+            // scanning unrelated subsequent set operands for comma anchors.
+            anchors = query_cte_anchors(ctx, tokens, if declarations.len() > 1 { "" } else { raw })
+        }
+        let id = query_cte_node(mut ctx, tokens, raw, anchors, mut next)
+        ctx.ctes.insert(raw.clone(), Relation { canonical: raw.clone(), kind: "cte", id: id.clone() })
+        items.push(QueryCte { name: move raw, query: cte.query, id })
+    }
+    for item in move items {
+        let columns = analyze_query(mut ctx, tokens, item.query.start, item.query.end, .Some(item.id.clone()))
+        ctx.ctes.insert(item.name.clone(), Relation {
+            canonical: item.name, kind: "cte", id: item.id, columns
+        })
+    }
+    body
+}

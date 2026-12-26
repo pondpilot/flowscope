@@ -1,0 +1,20 @@
+namespace flowscope
+
+test "column policies and SRID expressions cannot declare or hide keys" {
+    let sql = "CREATE TABLE t (a INT WITH MASKING POLICY db.references USING(a), b INT PROJECTION POLICY s.default PRIMARY KEY, c INT MASKING POLICY references REFERENCES parent(id))"
+    let t = lex(sql, "snowflake")
+    let table = ResolvedSchemaTable { name: "t" }
+    ddl_columns(mut table, t, 3, "snowflake")
+    assert table.columns == [
+        ColumnSchema { name: "a", data_type: .Some("INT") },
+        ColumnSchema { name: "b", data_type: .Some("INT"), is_primary_key: .Some(true) },
+        ColumnSchema {
+            name: "c", data_type: .Some("INT")
+            foreign_key: .Some(ForeignKeyRef { table: "parent", column: "id" })
+        },
+    ]
+    let geo = lex("CREATE TABLE geo (p GEOMETRY SRID references + 1 REFERENCES coords(id))", "mysql")
+    let coords = ResolvedSchemaTable { name: "geo" }
+    ddl_columns(mut coords, geo, 3, "mysql")
+    assert coords.columns[0].foreign_key == .Some(ForeignKeyRef { table: "coords", column: "id" })
+}

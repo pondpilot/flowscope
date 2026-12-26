@@ -1,0 +1,161 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv struct QueryRange {
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+priv struct QuerySelect {
+    priv projection: QueryRange = QueryRange {}
+    priv source: QueryRange = QueryRange {}
+    priv selection: QueryRange = QueryRange {}
+    priv grouping: QueryRange = QueryRange {}
+    priv having: QueryRange = QueryRange {}
+}
+
+priv fn query_select(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                     target: Option<str>) {
+    let parts = query_select_parts(tokens, start, end, ctx.reg.dialect)
+    push_scope(mut ctx)
+    if parts.source.start < parts.source.end {
+        analyze_from(mut ctx, tokens, parts.source.start, parts.source.end, target)
+    }
+    if ctx.column_lineage {
+        // Grouping belongs to the most recently visited SELECT. A subquery
+        // inside GROUP BY can replace these keys before the outer projection.
+        ctx.grouping_columns.clear()
+        let group = parts.grouping
+        query_expression_list(mut ctx, tokens, group.start, group.end, "GROUP BY")
+        let projection = parts.projection
+        if projection.start < projection.end {
+            let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+            let groups = std.mem.take(mut ctx.grouping_columns)
+            let columns = analyze_projection_grouped(mut ctx, tokens, projection.start, projection.end,
+                                                     groups, sink)
+            ctx.grouping_columns = move groups
+            ctx.query_columns.append_move(move columns)
+        }
+        if parts.selection.start < parts.selection.end {
+            analyze_expression(mut ctx, tokens, parts.selection.start, parts.selection.end, "WHERE")
+        }
+        let having = parts.having
+        if having.start < having.end {
+            query_having_aliases(mut ctx, tokens, having.start, having.end)
+            analyze_expression(mut ctx, tokens, having.start, having.end, "HAVING")
+        }
+    }
+    pop_scope(mut ctx)
+}
+
+// Only the outermost words delimit clauses. Modifiers, named windows and
+// dialect clauses that do not affect lineage still terminate their neighbors.
+priv fn query_select_parts(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> QuerySelect {
+    let parts = QuerySelect {}
+    let head = start
+    while head < end {
+        let first = match tokens[head].upper {
+            "SELECT" => query_projection_start(tokens, head + 1, end, dialect),
+            "GROUP" => head + 2,
+            _ => head + 1,
+        }
+        let i = first
+        while i < end {
+            if tokens[i].depth == tokens[start].depth &&
+                query_clause(tokens, head, first, i, end, tokens[start].word("FROM"), dialect) { break }
+            i = query_step(tokens, i, end, dialect)
+        }
+        let range = QueryRange { start: first, end: i }
+        match tokens[head].upper {
+            "SELECT" => parts.projection = range,
+            "FROM" => parts.source = range,
+            "WHERE" => parts.selection = range,
+            "GROUP" => parts.grouping = range,
+            "HAVING" => parts.having = range,
+            _ => (),
+        }
+        head = i
+    }
+    parts
+}
+
+priv fn query_clause(tokens: Vec<Token>, head: u64, first: u64, i: u64, end: u64,
+                     from_first: bool, dialect: str) -> bool {
+    if tokens[i].kind != "word" || i + 1 >= end { return false }
+    // A clause keyword can be a name when the parser expects an operand.
+    // Only PostgreSQL and Generic allow an empty projection before FROM.
+    if i == first {
+        return tokens[head].word("SELECT") && tokens[i].word("FROM") &&
+            (dialect is "generic" | "postgres")
+    }
+    let boundary = match tokens[i].upper {
+        "SELECT" => from_first && tokens[head].word("FROM"),
+        "FROM" => !from_first && tokens[head].upper is "SELECT" | "INTO" | "EXCLUDE",
+        "INTO" => tokens[head].upper is "SELECT" | "EXCLUDE",
+        "WHERE" => !(tokens[head].upper is "WHERE" | "GROUP" | "HAVING"),
+        "HAVING" => !tokens[head].word("HAVING"),
+        "GROUP" | "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT" => tokens[i + 1].word("BY"),
+        "GROUPING" => tokens[head].word("GROUP") && tokens[i + 1].word("SETS"),
+        "LATERAL" => tokens[i + 1].word("VIEW"),
+        // Redshift consumes a wildcard's EXCLUDE as part of that item.
+        // A comma after it introduces another projection. A SELECT-level
+        // exclusion following an ordinary expression ends the whole list.
+        "EXCLUDE" => dialect == "redshift" && tokens[head].word("SELECT") &&
+            tokens[i - 1].text != "*" && !(i >= first + 3 && tokens[i - 1].text == ")" &&
+                tokens[i - 2].text == "*" && tokens[i - 3].text == "(" &&
+                (i == first + 3 || tokens[i - 4].text == ",")),
+        "START" => tokens[i + 1].word("WITH"),
+        "PREWHERE" | "QUALIFY" => (tokens[i].word("QUALIFY") || (dialect is "clickhouse" | "generic")) &&
+            !(tokens[head].word("SELECT") && (tokens[i + 1].text == "," || tokens[i + 1].word("FROM"))),
+        "WINDOW" => i + 2 < end && tokens[i + 1].ident() && tokens[i + 2].word("AS"),
+        "WITH" => tokens[i + 1].upper is "ROLLUP" | "CUBE" | "TOTALS",
+        _ => false,
+    }
+    if !boundary { return false }
+    if tokens[i - 1].text == "," {
+        if dialect == "snowflake" && tokens[head].word("FROM") {
+            return tokens[i].upper is "WHERE" | "HAVING" | "QUALIFY" | "GROUP" | "CONNECT" | "START"
+        }
+        if !tokens[head].word("SELECT") { return false }
+        // Most dialects retry an invalid trailing comma before FROM. A
+        // valid expression such as "from + n" keeps the identifier.
+        if tokens[i].word("FROM") {
+            return query_trailing_comma(dialect) || (tokens[i + 1].kind != "operator" &&
+                !(tokens[i + 1].text is "." | ":"))
+        }
+        let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+        return query_trailing_comma(dialect) && val_list_end(p)
+    }
+    if tokens[i].word("FROM") && tokens[i - 1].word("JOIN") { return true }
+    query_after_value(tokens, i, first, dialect)
+}
+
+priv fn query_projection_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let i = start
+    let quantifier = false
+    while i < end {
+        match tokens[i].upper {
+            "ALL" | "DISTINCT" if !quantifier => {
+                quantifier = true
+                i += 1
+                if i + 1 < end && tokens[i - 1].word("DISTINCT") &&
+                    tokens[i].word("ON") && tokens[i + 1].text == "(" {
+                    i = matching_paren(tokens, i + 1) + 1
+                }
+            },
+            "AS" if dialect == "bigquery" && i + 1 < end &&
+                tokens[i + 1].upper is "STRUCT" | "VALUE" => i += 2,
+            "TOP" if i + 1 < end && (tokens[i + 1].kind == "number" || tokens[i + 1].text == "(") => {
+                i = if tokens[i + 1].text == "(" { matching_paren(tokens, i + 1) + 1 } else { i + 2 }
+                if i < end && tokens[i].word("PERCENT") { i += 1 }
+                if i + 1 < end && tokens[i].word("WITH") && tokens[i + 1].word("TIES") { i += 2 }
+                if dialect != "redshift" { break }
+            },
+            "DISTINCTROW" | "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" |
+            "SQL_BIG_RESULT" | "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS"
+                if dialect == "mysql" => i += 1,
+            _ => break,
+        }
+    }
+    std.num.min(i, end)
+}

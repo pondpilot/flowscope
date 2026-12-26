@@ -1,0 +1,202 @@
+namespace flowscope
+
+// Statement ranges exclude the terminator. Keep indices into the shared token
+// stream so the rules can borrow slices and still emit document byte offsets.
+@derive(Copy)
+priv struct LtStatement {
+    priv index: u64
+    priv start: u64
+    priv end: u64
+    priv first: u64
+    priv limit: u64
+    priv failed: bool
+}
+
+priv fn lt_statements(doc: LintInput) -> Vec<LtStatement> {
+    if doc.spans.is_empty() {
+        return [LtStatement { index: 0, start: 0, end: doc.sql.len(), first: 0,
+            limit: doc.tokens.len(), failed: doc.tokenizer_fallback }]
+    }
+    let statements: Vec<LtStatement> = []
+    let i: u64 = 0
+    for index in 0..doc.spans.len() {
+        let span = doc.spans[index]
+        // A parser retry can map several statements to one source range.
+        i = lint_seek(doc.tokens, span.start, i)
+        let first = i
+        while i < doc.tokens.len() && doc.tokens[i].end <= span.end { i += 1 }
+        // Only retry a smaller slice if lexing the entire document failed.
+        // A malformed tail must not hide valid earlier statements.
+        let failed = doc.tokenizer_fallback && ((span.start == 0 && span.end == doc.sql.len()) ||
+            lex_failed(lex_primary(doc.sql[span.start..span.end], doc.dialect), doc.dialect))
+        statements.push(LtStatement { index, start: span.start, end: span.end, first, limit: i, failed })
+    }
+    statements
+}
+
+pub fn lint_lt(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.sql.is_empty() { return }
+    // Executable MySQL comments expand into SQL. The primary tokenizer
+    // projects their tokens onto the opener, including the version number.
+    // Layout edits need the physical byte positions inside the comment.
+    if (doc.dialect is "mysql" | "generic") && doc.sql.contains("/*!") {
+        let source = doc.clone()
+        source.tokens = lex(doc.sql, doc.dialect)
+        lt_document(source, mut issues)
+    } else {
+        lt_document(doc, mut issues)
+    }
+}
+
+priv fn lt_document(doc: LintInput, mut issues: Vec<Issue>) {
+    let statements = lt_statements(doc)
+    let spacing = lt_spacing_config(doc)
+    for st in statements {
+        if !st.failed { lt_spacing(doc, st, spacing, mut issues) }
+    }
+    lint_indent(doc, mut issues)
+    lt_long_lines(doc, mut issues)
+    let newlines = lint_options(doc, "LINT_LT_015")
+    let positions = lt_positions(doc)
+    let multiple = lt_multiple_wildcard(doc)
+    let keywords = lt_keyword_options(doc)
+    let ranges = lint_query_ranges(doc)
+    for st in statements {
+        let tokens = doc.tokens.view_of()[st.first..st.limit]
+        if st.failed {
+            if positions.operators_leading { lt_template_operators(doc.sql, st, mut issues) }
+            if !doc.spans.is_empty() { lt_newlines(doc, st, [], newlines, mut issues) }
+            continue
+        }
+        lt_operators(doc, tokens, st.index, positions.operators_leading, mut issues)
+        if !doc.spans.is_empty() {
+            lt_commas(doc, st, tokens, positions.commas_leading, mut issues)
+            let (first, end) = ranges[st.index]
+            lt_functions(doc, tokens, doc.tokens.view_of()[first..end], st.index, mut issues)
+            lt_ctes(doc, tokens, st.index, positions.cte_commas_leading, mut issues)
+            lt_select_targets(doc.sql, tokens, st, multiple, mut issues)
+            lt_modifiers(doc.sql, tokens, st, mut issues)
+            lt_set_operators(doc.sql, tokens, st.index, positions.set_position, mut issues)
+            lt_keywords(doc.sql, tokens, st, keywords, mut issues)
+            lt_newlines(doc, st, tokens, newlines, mut issues)
+        }
+    }
+    lt_file_edges(doc, statements, mut issues)
+}
+
+priv fn lt_edit(start: u64, end: u64, replacement: str) -> IssuePatchEdit {
+    IssuePatchEdit { span: Span { start, end }, replacement: replacement.clone() }
+}
+
+priv fn lt_issue(code: str, message: str, index: u64, span: Option<Span>, move edits: Vec<IssuePatchEdit>) -> Issue {
+    let issue = Issue {
+        severity: "info", code: code.clone(), message: message.clone(),
+        statement_index: .Some(index), span
+    }
+    if !edits.is_empty() {
+        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: move edits })
+    }
+    issue
+}
+
+priv fn lt_field(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+
+priv fn lt_string(obj: std.json.Value, key: str) -> str {
+    lower(lt_field(obj, key).as_str() ?? "")
+}
+
+// Layout rules also use named SQLFluff sections. A section lookup does not
+// expand rule aliases (e.g. LT04 affects commas but not LT08's layout.commas).
+priv fn lt_section(doc: LintInput, name: str) -> std.json.Value {
+    let .Some(configs) = doc.config.get_view("ruleConfigs") else { return .Null }
+    let .Object { keys, values } = configs else { return .Null }
+    for i in 0..keys.len() {
+        if std.text.eq_ignore_ascii_case(keys.get(i), name) { return values.get(i).clone() }
+    }
+    .Null
+}
+
+priv fn lt_inline(byte: u8) -> bool {
+    byte == ' ' || byte == '\t'
+}
+
+priv fn lt_skip_inline(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() && lt_inline(sql.byte(i)) { i += 1 }
+    i
+}
+
+priv fn lt_before_inline(sql: str, from: u64, floor: u64) -> u64 {
+    let i = from
+    while i > floor && lt_inline(sql.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn lt_line_start(sql: str, at: u64, floor: u64) -> u64 {
+    if std.bytes.rfind_byte(sql[floor..at], '\n') is .Some(i) { return floor + i + 1 }
+    floor
+}
+
+priv fn lt_indent(sql: str, at: u64, floor: u64) -> str {
+    let start = lt_line_start(sql, at, floor)
+    sql[start..start + lt_nonspace_start(sql[start..at])].clone()
+}
+
+priv fn lt_newline(text: str) -> bool {
+    text.contains("\n") || text.contains("\r")
+}
+
+priv fn lt_whitespace(text: str) -> bool {
+    lt_nonspace_start(text) == text.len()
+}
+
+// Physical lines can cross literals, quoted identifiers and block comments.
+// Treat a line comment's trailing padding as part of the following whitespace.
+priv fn lt_whitespace_spans(doc: LintInput, start: u64, end: u64, visit: Span -> ()) {
+    let i = start
+    let prev: u8 = 0
+    while i < end {
+        let (next, kind) = lex_read(doc.sql[..end], i, doc.dialect, prev, true)
+        if kind == "space" { visit(Span { start: i, end: next }) }
+        if kind == "comment" && !doc.sql[i..next].starts_with("/*") {
+            let trimmed = lt_before_inline(doc.sql, next, i)
+            // A bare MySQL -- at EOF would become two minus tokens.
+            if !(doc.dialect == "mysql" && next == doc.sql.len() && trimmed == i + 2 &&
+                doc.sql.byte(i) == '-') { next = trimmed }
+        }
+        prev = lex_previous(doc.sql.byte(i), kind)
+        i = next
+    }
+}
+
+priv fn lt_nonspace_start(text: str) -> u64 {
+    let rest = text.trim_start_view()
+    for (at, ch) in rest.char_indices() {
+        if !std.text.is_whitespace(ch) { return text.len() - rest.len() + at }
+    }
+    text.len()
+}
+
+priv fn lt_nonspace_end(text: str) -> u64 {
+    let end = text.trim_end_view().len()
+    while end > 0 {
+        let at = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    end
+}
+
+priv fn lt_template(text: str) -> bool {
+    text.contains("{{") || text.contains("{%") || text.contains("{#")
+}
+
+priv fn lt_close(tokens: [Token], open: u64) -> u64 {
+    if open >= tokens.len() || tokens[open].text != "(" { return tokens.len() }
+    for i in open + 1..tokens.len() {
+        if tokens[i].text == ")" && tokens[i].depth == tokens[open].depth { return i }
+    }
+    tokens.len()
+}

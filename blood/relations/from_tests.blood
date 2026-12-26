@@ -1,0 +1,211 @@
+namespace flowscope
+
+priv fn rel_from(sql: str, dialect: str, target: Option<str>) -> Context {
+    let ctx = rel_context(dialect)
+    let tokens = lex(sql, dialect)
+    analyze_from(mut ctx, tokens, 0, tokens.len(), target)
+    ctx
+}
+
+test "FROM binds comma sources, joined views and correlated ON clauses in order" {
+    let ctx = rel_context("generic")
+    ctx.tracker.kinds.insert("my_view", "view")
+    let tokens = lex("orders o LEFT OUTER JOIN my_view AS v ON o.id=v.oid AND v.x IN (1, 2), other AS extra", "generic")
+    analyze_from(mut ctx, tokens, 0, tokens.len(), .Some("target"))
+    assert ctx.scopes[0].relations.len() == 3
+    assert ctx.scopes[0].relations[1].alias == .Some("v")
+    assert ctx.nodes[1].id == node_id("view", "my_view")
+    assert ctx.table_aliases.lookup("v") == .Some("my_view")
+    assert ctx.table_node_ids.lookup("my_view") == .Some(ctx.nodes[1].id.clone())
+    assert ctx.edges.len() == 3
+    assert ctx.edges[0].operation.is_none()
+    assert ctx.edges[1].operation == .Some("LEFT_JOIN")
+    assert ctx.edges[1].join_type == .Some("LEFT")
+    assert ctx.edges[1].join_condition == .Some("o.id = v.oid AND v.x IN (1, 2)")
+    assert ctx.edges[2].join_type.is_none()
+    assert ctx.current_join.is_none() && ctx.current_condition.is_none()
+    assert ctx.joins.len() == 1
+    assert ctx.foreign_keys.len() == 2
+    assert ctx.nodes[1].filters.is_empty()
+}
+
+test "JOIN expressions in derived tables use the enclosing join until an inner join overrides it" {
+    let ctx = rel_from("accounts a LEFT JOIN (SELECT b.id FROM bills b JOIN prices p ON p.id=b.pid) AS d ON a.id=d.id", "generic", .None)
+    let derived = scoped_id("derived", 0, "d")
+    assert ctx.scopes.len() == 1
+    assert ctx.scopes[0].relations.len() == 2
+    assert ctx.scopes[0].relations[1].id == derived
+    assert ctx.scopes[0].relations[1].columns.len() == 1
+    assert ctx.scopes[0].relations[1].columns[0].name == "id"
+    assert ctx.ctes.is_empty()
+    assert ctx.joins.lookup(node_id("table", "bills")) == .Some("LEFT")
+    assert ctx.joins.lookup(node_id("table", "prices")) == .Some("INNER")
+    assert ctx.edges[0].source == node_id("table", "bills") && ctx.edges[0].target == derived
+    assert ctx.edges[0].join_condition == .Some("a.id = d.id")
+    assert ctx.edges[1].join_condition == .Some("p.id = b.pid")
+}
+
+test "a repeated derived alias keeps its identity and exposes only the last projection" {
+    let ctx = rel_from("(SELECT aa FROM a) x, (SELECT bb FROM b) x, c y", "generic", .None)
+    assert ctx.scopes[0].relations.len() == 2
+    let derived = ctx.scopes[0].relations[0]
+    assert derived.id == scoped_id("derived", 0, "x")
+    assert derived.columns.len() == 1 && derived.columns[0].name == "bb"
+    assert ctx.table_aliases.lookup("x") == .Some("x")
+    assert ctx.table_node_ids.lookup("x") == .Some(derived.id.clone())
+    assert resolve_column(ctx, ColumnRef { column: "aa" }).is_none()
+    assert resolve_column(ctx, ColumnRef { column: "bb" }) is .Some(owner) && owner.id == derived.id
+}
+
+test "join variants map to the same operation and predicate strings on source edges" {
+    let variants = [
+        ("JOIN", "INNER"), ("STRAIGHT_JOIN", "INNER"), ("GLOBAL LEFT JOIN", "LEFT"),
+        ("RIGHT OUTER JOIN", "RIGHT"), ("FULL OUTER JOIN", "FULL"),
+        ("SEMI JOIN", "LEFT_SEMI"), ("RIGHT SEMI JOIN", "RIGHT_SEMI"),
+        ("ANTI JOIN", "LEFT_ANTI"), ("RIGHT ANTI JOIN", "RIGHT_ANTI")
+    ]
+    for pair in variants {
+        let (operator, kind) = pair
+        let ctx = rel_from("a $operator b USING(id, \"Region\")", "generic", .Some("sink"))
+        assert ctx.joins.lookup(node_id("table", "b")) == .Some(kind.clone())
+        assert ctx.edges.len() == 2
+        assert ctx.edges[1].operation == .Some("${kind}_JOIN")
+        assert ctx.edges[1].join_condition == .Some("USING (id, \"Region\")")
+        assert ctx.foreign_keys.is_empty()
+    }
+    for kind in ["CROSS", "OUTER"] {
+        let ctx = rel_from("a $kind APPLY b", "mssql", .Some("sink"))
+        assert ctx.edges[1].join_type == .Some("${kind}_APPLY")
+        assert ctx.edges[1].operation == ctx.edges[1].join_type
+        assert ctx.edges[1].join_condition.is_none()
+    }
+    let crossed = rel_from("a CROSS JOIN b ON a.id=b.x", "mysql", .Some("sink"))
+    assert crossed.edges[1].operation == .Some("CROSS_JOIN")
+    assert crossed.edges[1].join_condition.is_none() && crossed.foreign_keys.is_empty()
+    let natural = rel_from("a NATURAL LEFT JOIN b", "generic", .Some("sink"))
+    assert natural.edges[1].join_condition == .Some("NATURAL")
+    let asof = rel_from("a ASOF JOIN b MATCH_CONDITION(a.ts>=b.ts) ON a.uid=b.id", "generic", .Some("sink"))
+    assert asof.edges[1].operation == .Some("AS_OF_JOIN")
+    assert asof.edges[1].join_condition == .Some("a.uid = b.id")
+    assert asof.foreign_keys.len() == 2
+}
+
+test "JOIN keywords can be explicit aliases and operands of an ON expression" {
+    let ctx = rel_from("orders AS join JOIN items AS on ON join.id=on.id AND on.flag=left JOIN customers c ON c.id=on.customer_id", "postgres", .Some("sink"))
+    assert ctx.table_aliases.lookup("join") == .Some("orders")
+    assert ctx.table_aliases.lookup("on") == .Some("items")
+    assert ctx.edges.len() == 3
+    assert ctx.edges[1].join_condition == .Some("join.id = on.id AND on.flag = left")
+    assert ctx.edges[2].join_type == .Some("INNER")
+    assert ctx.edges[2].join_condition == .Some("c.id = on.customer_id")
+    let bare = rel_from("t AS for JOIN u ON t.id=u.id AND t.x=join", "postgres", .Some("sink"))
+    assert bare.edges.len() == 2
+    assert bare.edges[1].join_condition == .Some("t.id = u.id AND t.x = join")
+}
+
+test "nested joined factors and Snowflake chained ON clauses retain their predicates" {
+    let grouped = rel_from("a LEFT JOIN (b INNER JOIN c ON b.cid=c.id) g ON a.bid=b.id", "snowflake", .Some("sink"))
+    let nested = rel_from("a LEFT JOIN b INNER JOIN c ON b.cid=c.id ON a.bid=b.id", "snowflake", .Some("sink"))
+    assert grouped.edges == nested.edges
+    assert grouped.edges[1].join_type == .Some("LEFT")
+    assert grouped.edges[1].join_condition == .Some("a.bid = b.id")
+    assert grouped.edges[2].join_condition == .Some("b.cid = c.id")
+    assert grouped.foreign_keys.len() == 4 && nested.foreign_keys.len() == 4
+    assert !grouped.table_aliases.contains("g")
+}
+
+test "Oracle DUAL is a pseudo-table and alias maps survive a popped scope" {
+    let dual = rel_from("dual x", "oracle", .Some("sink"))
+    assert dual.nodes.is_empty() && dual.tracker.consumed.is_empty()
+    let ctx = rel_from("dual x", "generic", .Some("sink"))
+    pop_scope(mut ctx)
+    assert ctx.table_aliases.lookup("x") == .Some("dual")
+    assert ctx.table_node_ids.lookup("dual") == .Some(node_id("table", "dual"))
+}
+
+test "Snowflake dynamic object names retain formatted arguments and exact source spans" {
+    let sql = "db.IDENTIFIER('table' || '_name') x"
+    let ctx = rel_from(sql, "snowflake", .None)
+    assert ctx.table_aliases.lookup("x") == .Some("DB.IDENTIFIER('TABLE' || '_NAME')")
+    let name = ctx.nodes[0].name_spans[0]
+    assert sql[name.start..name.end] == "IDENTIFIER('table' || '_name')"
+    let spaced = rel_from("IDENTIFIER ( 'orders' ) o", "snowflake", .None)
+    assert spaced.nodes[0].qualified_name == .Some("IDENTIFIER('ORDERS')")
+    assert spaced.nodes[0].name_spans.is_empty()
+    let escaped = rel_from("[sales]]orders] o", "mssql", .None)
+    assert escaped.nodes[0].qualified_name == .Some("sales]orders")
+    assert escaped.nodes[0].name_spans.is_empty()
+}
+
+test "partitions, time travel and PartiQL paths stop before the alias" {
+    let cases = [
+        ("mysql", "orders PARTITION (p0, p1) AS x USE INDEX FOR JOIN (idx)"),
+        ("databricks", "orders VERSION AS OF 3 x"),
+        ("bigquery", "orders FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) AS x"),
+        ("redshift", "orders[0].items[2] AS x")
+    ]
+    for pair in cases {
+        let (dialect, source) = pair
+        let ctx = rel_from(source, dialect, .None)
+        assert ctx.scopes[0].relations.len() == 1
+        assert ctx.table_aliases.lookup("x") == .Some("orders")
+    }
+    let keyword = rel_from("orders force", "generic", .None)
+    assert keyword.table_aliases.lookup("force") == .Some("orders")
+}
+
+test "derived aliases share the forward cursor with earlier parenthesized expressions" {
+    let ctx = rel_context("generic")
+    let tokens = lex("(SELECT min(k) AS x FROM t) x", "generic")
+    analyze_from(mut ctx, tokens, 0, tokens.len(), .None)
+    assert ctx.nodes[0].span == .Some(tokens[7].span())
+    let nested = rel_from("(SELECT k FROM (SELECT k FROM t) AS a) AS b", "generic", .None)
+    assert nested.nodes[0].span.is_some() && nested.nodes[1].span.is_none()
+}
+
+test "parenthesized DML uses the derived query's alias and visitor" {
+    let merge = rel_from("(MERGE s USING t ON s.x=t.y WHEN MATCHED THEN UPDATE SET x=t.y OUTPUT inserted.x) AS upd", "mssql", .None)
+    assert merge.nodes.len() == 1 && merge.nodes[0].id == scoped_id("derived", 0, "upd")
+    assert merge.tracker.consumed.is_empty() && merge.table_aliases.lookup("upd") == .Some("upd")
+    for body in ["UPDATE src SET x=1 RETURNING x", "DELETE FROM src RETURNING x"] {
+        let ctx = rel_from("($body) d", "postgres", .None)
+        assert ctx.nodes.len() == 1 && ctx.nodes[0].id == scoped_id("derived", 0, "d")
+    }
+    let insert = rel_from("(INSERT INTO src SELECT y FROM ignored) d", "postgres", .None)
+    assert insert.tracker.consumed.len() == 1 && insert.tracker.consumed[0].canonical == "src"
+    let joined = rel_from("(merge JOIN x ON merge.x=x.y) u", "postgres", .None)
+    assert joined.tracker.consumed.len() == 2 && joined.joins.len() == 1
+}
+
+test "query keywords name grouped tables only when a complete query cannot consume the group" {
+    for body in ["DELETE t RETURNING x", "MERGE s USING src ON s.id=src.id", "VALUE (1), (2)"] {
+        let ctx = rel_from("($body) d", "generic", .None)
+        assert ctx.nodes.len() == 1 && ctx.nodes[0].id == scoped_id("derived", 0, "d")
+        assert ctx.tracker.consumed.is_empty()
+    }
+    let insert = rel_from("(INSERT t (x) (SELECT x FROM src)) d", "generic", .None)
+    assert insert.tracker.consumed.len() == 1 && insert.tracker.consumed[0].canonical == "t"
+    for name in ["select", "from", "with", "delete", "values"] {
+        let ctx = rel_from("($name a JOIN b ON a.id=b.id) d", "postgres", .None)
+        assert ctx.table_aliases.lookup("a") == .Some(name.clone())
+        assert ctx.tracker.consumed.len() == 2 && !ctx.table_aliases.contains("d")
+        assert ctx.joins.lookup(node_id("table", "b")) == .Some("INNER")
+    }
+    let derived = rel_from("(FROM join AS j SELECT x) d", "duckdb", .None)
+    assert derived.nodes[0].id == scoped_id("derived", 0, "d")
+    assert derived.table_aliases.lookup("j") == .Some("join")
+}
+
+test "derived aliases in a retained SQL slice use the first closing parenthesis anchor" {
+    let ctx = rel_context("postgres")
+    ctx.diagnostic_offset = 37
+    ctx.diagnostic_sql = "SELECT ') AS shadow' AS note FROM (SELECT 1 AS x) AS shadow"
+    let tokens = lex(ctx.diagnostic_sql, "postgres")
+    for token in mut tokens {
+        token.start += ctx.diagnostic_offset
+        token.end += ctx.diagnostic_offset
+    }
+    analyze_from(mut ctx, tokens, 5, tokens.len(), .None)
+    let start = ctx.diagnostic_offset + ctx.diagnostic_sql.find("shadow")?
+    assert ctx.nodes[0].span == .Some(Span { start, end: start + 6 })
+}

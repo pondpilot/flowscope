@@ -1,0 +1,303 @@
+namespace flowscope
+
+/// Definitions used by completion outlive their SELECT scope. Names are kept
+/// as written, and the last definition of a repeated name takes precedence.
+priv struct CompletionDefinitions {
+    priv ctes: Map<str, Vec<CompletionColumn>> = Map.new()
+    priv derived: Map<str, Vec<CompletionColumn>> = Map.new()
+    priv aliases: CompletionAliases = CompletionAliases {}
+}
+
+/// The 1000-alias budget is shared by all statements. Only retain names
+/// whose definition and projection both match the current cursor.
+priv struct CompletionAliases {
+    priv active: bool = false
+    priv count: u64 = 0
+    priv names: Vec<str> = []
+}
+
+/// Project the first SELECT of a query, including the base case of a
+/// recursive CTE. A nested left operand has no projected names, but every
+/// branch within the extraction limit may supply lateral aliases.
+priv fn completion_query_columns(
+    tokens: Vec<Token>, start: u64, end: u64, request: CompletionRequest,
+    owner: Option<str>, lateral: bool, depth: u64, mut aliases: CompletionAliases, nested: bool = false,
+) -> Vec<CompletionColumn> {
+    if depth > 50 { return [] }
+    let (body, declarations) = query_with_ranges(tokens, start, end, request.dialect)
+    // A parenthesized set operand is a new query. The lateral visitor
+    // descends into its CTE bodies, without exposing their names outside.
+    if nested && lateral {
+        for cte in declarations {
+            let _ = completion_query_columns(
+                tokens, cte.query.start, cte.query.end, request, .None, true, depth, mut aliases,
+            )
+        }
+    }
+    let columns: Vec<CompletionColumn> = []
+    for branch in completion_operands(tokens, body, end, request) {
+        let first = owner.is_some() && branch.start == body && branch.depth <= 1
+        let visible = lateral && depth + branch.depth <= 50
+        if !visible && !first { continue }
+        let i = branch.start
+        if tokens[i].text == "(" && visible {
+            let close = matching_paren(tokens, i)
+            if close < branch.end {
+                let _ = completion_query_columns(
+                    tokens, i + 1, close, request, .None, true, depth + branch.depth + 1, mut aliases, true,
+                )
+            }
+            continue
+        }
+        let from_first = tokens[i].word("FROM")
+        if from_first && first {
+            let p = ValParser {
+                t: tokens.view_of()[..branch.end], i: i + 1, sql: request.sql, dialect: request.dialect,
+            }
+            if (try val_tables(mut p)).is_err() { continue }
+            i = p.i
+        }
+        if i >= branch.end || !tokens[i].word("SELECT") { continue }
+        if first {
+            columns = completion_projection(
+                tokens, i, branch.end, request, owner, visible && !from_first, mut aliases,
+            )
+            columns.retain { column => column.name != "*" }
+            if !lateral { break }
+        } else {
+            let _ = completion_projection(tokens, i, branch.end, request, .None, true, mut aliases)
+        }
+    }
+    move columns
+}
+
+priv fn completion_cte(
+    tokens: Vec<Token>, cte: CteRange, request: CompletionRequest,
+    lateral: bool, depth: u64, mut defs: CompletionDefinitions,
+) {
+    let name = projection_alias_name(tokens[cte.name], request.dialect)
+    let declared: Vec<CompletionColumn> = []
+    let p = ValParser {
+        t: tokens.view_of()[..cte.columns.end], i: cte.columns.start, sql: request.sql, dialect: request.dialect,
+    }
+    while val_ident_at(p) {
+        declared.push(CompletionColumn {
+            name: projection_alias_name(tokens[p.i], request.dialect),
+            table: .Some(name.clone()), canonical_table: .Some(name.clone()),
+        })
+        p.i += 1
+        // Declared types never supply completion details. Consume the whole
+        // type so nested commas do not become columns.
+        if val_kind(p, "word") || val_kind(p, "quoted") {
+            if (try val_type(mut p)).is_err() { break }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if declared.is_empty() {
+        declared = completion_query_columns(
+            tokens, cte.query.start, cte.query.end, request, .Some(name.clone()), lateral, depth, mut defs.aliases,
+        )
+    } else if lateral {
+        let _ = completion_query_columns(
+            tokens, cte.query.start, cte.query.end, request, .None, true, depth, mut defs.aliases,
+        )
+    }
+    defs.ctes.insert(name, declared)
+}
+
+/// A derived relation projects columns under its alias. A grouped join
+/// instead exposes the factors inside its parentheses. PIVOT, UNPIVOT and
+/// MATCH_RECOGNIZE wrap the relation, so its original alias is not visited.
+priv fn completion_factor(
+    tokens: Vec<Token>, factor: Span, request: CompletionRequest, depth: u64, mut defs: CompletionDefinitions,
+) {
+    if depth > 50 || factor.start >= factor.end { return }
+    let p = ValParser {
+        t: tokens.view_of()[..factor.end], i: factor.start, sql: request.sql, dialect: request.dialect,
+    }
+    let _ = val_take(mut p, "LATERAL")
+    if !val_take(mut p, "(") { return }
+    let start = p.i
+    let close = matching_paren(tokens, start - 1)
+    if start >= close || close >= factor.end { return }
+    let query = val_query_start(p) && (try val_derived(mut p)).is_ok()
+    p.i = close + 1
+    let _ = val_pair(mut p, "WITH", "ORDINALITY")
+    let alias = if val_key(p) == "AS" { p.i + 1 } else { p.i }
+    if (try val_alias(mut p, true)).is_err() { return }
+    if val_key(p) is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" { return }
+    if !query {
+        let group = ValParser { t: tokens.view_of()[..close], i: start, sql: request.sql, dialect: request.dialect }
+        let factors: Vec<Span> = []
+        let visited = try val_visit_joins(mut group) { inner => factors.push(inner) }
+        if visited.is_err() { return }
+        for inner in factors {
+            completion_factor(tokens, inner, request, depth + 1, mut defs)
+        }
+        return
+    }
+    if alias < p.i {
+        let name = projection_alias_name(tokens[alias], request.dialect)
+        let columns = completion_query_columns(
+            tokens, start, close, request, .Some(name.clone()), false, 0, mut defs.aliases,
+        )
+        defs.derived.insert(name, columns)
+    }
+    completion_query(tokens, start, close, request, false, depth + 1, mut defs)
+}
+
+/// Follow only table factors. Scalar subqueries and predicates do not
+/// introduce visible derived-table columns in the enclosing query.
+priv fn completion_query(
+    tokens: Vec<Token>, start: u64, end: u64, request: CompletionRequest,
+    lateral: bool, depth: u64, mut defs: CompletionDefinitions,
+) {
+    if depth > 50 || start >= end { return }
+    let (body, declarations) = query_with_ranges(tokens, start, end, request.dialect)
+    for cte in declarations { completion_cte(tokens, cte, request, lateral, depth, mut defs) }
+    for branch in completion_operands(tokens, body, end, request) {
+        let level = depth + branch.depth
+        if level > 50 { continue }
+        if tokens[branch.start].text == "(" {
+            let close = matching_paren(tokens, branch.start)
+            if close < branch.end {
+                completion_query(tokens, branch.start + 1, close, request, lateral, level + 1, mut defs)
+            }
+            continue
+        }
+        let p = ValParser {
+            t: tokens.view_of()[..branch.end], i: branch.start, sql: request.sql, dialect: request.dialect,
+        }
+        if val_take(mut p, "SELECT") {
+            if lateral {
+                let _ = completion_projection(tokens, branch.start, branch.end, request, .None, true, mut defs.aliases)
+            }
+            if (try val_select_head(mut p)).is_err() { continue }
+        }
+        // The table visitor counts the enclosing query as a level. The
+        // lateral visitor starts at the set expression itself.
+        if level < 50 && val_take(mut p, "FROM") {
+            let factors: Vec<Span> = []
+            let visited = try val_visit_tables(mut p) { factor => factors.push(factor) }
+            if visited.is_err() { continue }
+            for factor in factors {
+                completion_factor(tokens, factor, request, level + 1, mut defs)
+            }
+        }
+    }
+}
+
+/// Only SELECT sources of INSERT, CREATE TABLE and CREATE VIEW are visited.
+/// Consume the destination first. A keyword in a qualified object name or
+/// INSERT column list must not be mistaken for the start of the source.
+priv fn completion_query_start(tokens: Vec<Token>, start: u64, end: u64, request: CompletionRequest) -> u64 {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: request.sql, dialect: request.dialect }
+    if val_take(mut p, "CREATE") {
+        if (try val_create_prefix(mut p)).is_err() || (!val_take(mut p, "TABLE") && !val_take(mut p, "VIEW")) {
+            return end
+        }
+        val_if_not_exists(mut p)
+        if (try val_table_name(mut p)).is_err() { return end }
+        while p.i < end {
+            if tokens[p.i].depth == tokens[start].depth {
+                if val_take(mut p, "AS") {
+                    if val_query_start(p) { return p.i }
+                    continue
+                }
+                if val_key(p) == "SELECT" && (p.dialect == "mysql" || p.dialect == "oracle") { return p.i }
+            }
+            p.i += 1
+        }
+    } else if val_take(mut p, "INSERT") || val_take(mut p, "REPLACE") {
+        val_insert_prefix(mut p)
+        if val_key(p) == "DIRECTORY" { return end }
+        let _ = val_take(mut p, "TABLE")
+        let function = p.dialect == "clickhouse" && val_take(mut p, "FUNCTION")
+        if (try val_name(mut p)).is_err() { return end }
+        if function && (try val_group(mut p)).is_err() { return end }
+        if p.dialect == "postgres" && val_take(mut p, "AS") { p.i += 1 }
+        let columns = val_key(p) == "(" && val_next(p) != "SELECT"
+        if columns && (try val_group(mut p)).is_err() { return end }
+        let partition = val_take(mut p, "PARTITION")
+        if partition && (try val_group(mut p)).is_err() { return end }
+        if p.dialect == "hive" && (columns || partition) && val_key(p) == "(" &&
+            (try val_group(mut p)).is_err() { return end }
+    }
+    if val_query_start(p) { p.i } else { end }
+}
+
+priv fn completion_definitions(
+    request: CompletionRequest, context: CompletionContext, lateral: bool,
+) -> CompletionDefinitions {
+    let defs = CompletionDefinitions {}
+    let .Some(parsed) = completion_recover(request, lateral) else { return defs }
+    let tokens = parsed.tokens
+    for stmt in parsed.statements {
+        let query = completion_query_start(tokens, stmt.start, stmt.end, request)
+        let standalone = query == stmt.start
+        defs.aliases.active = context.statement_span.start <= tokens[stmt.start].start &&
+            context.statement_span.end > tokens[stmt.start].start
+        completion_query(tokens, query, stmt.end, request, lateral && standalone, 0, mut defs)
+    }
+    move defs
+}
+
+priv fn completion_column_key(owner: str, name: str) -> (str, str) {
+    (unicode_lower(owner), unicode_lower(name))
+}
+
+priv fn completion_add_columns(
+    source: Vec<CompletionColumn>, owner: str, mut seen: Set<(str, str)>, mut columns: Vec<CompletionColumn>,
+) {
+    for column in source {
+        if seen.insert(completion_column_key(owner, column.name)) {
+            columns.push(column.clone())
+        }
+    }
+}
+
+/// Add projected names after the initial schema lookup, before qualifier
+/// filtering. A declared CTE column wins over an expression-derived name.
+pub fn completion_enrich(
+    request: CompletionRequest, context: CompletionContext,
+    mut tables: Vec<CompletionTable>, mut columns: Vec<CompletionColumn>, lateral: bool,
+) {
+    if context.error.is_some() || (!lateral && !request.sql.contains("(")) { return }
+    let defs = completion_definitions(request, context, lateral)
+    if !defs.ctes.is_empty() || !defs.derived.is_empty() {
+        let names: Set<str> = Set.new()
+        let labels: Set<str> = Set.new()
+        let seen: Set<(str, str)> = Set.new()
+        for table in tables {
+            let _ = names.insert(lower(table.name))
+            if table.alias is .Some(alias) { let _ = labels.insert(lower(alias)) }
+        }
+        for column in columns {
+            if column.table is .Some(table) { let _ = seen.insert(completion_column_key(table, column.name)) }
+        }
+        for name in defs.ctes.keys_view() {
+            if names.insert(lower(name)) {
+                tables.push(CompletionTable { name: name.clone(), canonical: name.clone() })
+            }
+            if defs.ctes.get_view(name) is .Some(source) {
+                completion_add_columns(source, name, mut seen, mut columns)
+            }
+        }
+        for name in defs.derived.keys_view() {
+            let key = lower(name)
+            if !names.contains(key) && !labels.contains(key) { continue }
+            if defs.derived.get_view(name) is .Some(source) {
+                completion_add_columns(source, name, mut seen, mut columns)
+            }
+        }
+    }
+    if !defs.aliases.names.is_empty() {
+        let existing: Set<str> = Set.new()
+        for column in columns { let _ = existing.insert(lower(column.name)) }
+        for alias in defs.aliases.names {
+            if existing.insert(lower(alias)) {
+                columns.push(CompletionColumn { name: alias.clone(), data_type: .Some("lateral alias") })
+            }
+        }
+    }
+}

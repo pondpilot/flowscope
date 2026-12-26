@@ -1,0 +1,38 @@
+namespace flowscope
+
+test "dbt names keep case and only strip the recognized suffixes" {
+    assert dbt_model_name("models/staging/stg_users.sql") == "stg_users"
+    assert dbt_model_name(r"models/staging\Events.sql.jinja") == "Events"
+    assert dbt_model_name("café.report.sql") == "café.report"
+    assert dbt_model_name("m.SQL") == "m.SQL"
+    assert dbt_model_name("m.jinja") == "m.jinja"
+    assert dbt_model_name("") == ""
+}
+
+test "dbt materialization comes from balanced config bodies in source order" {
+    assert dbt_materialization("-- materialized='view'\nselect 1") == ""
+    assert dbt_materialization("reconfig(materialized='view')") == ""
+    assert dbt_materialization("config(materialized='view'") == ""
+    assert dbt_materialization("config(tags=['daily'])") == ""
+    assert dbt_materialization(r#"{{ CONFIG ( MATERIALIZED = "VIEW" ) }}"#) == "view"
+    assert dbt_materialization(r"config(alias='don\'t )', materialized='ephemeral')") == "ephemeral"
+    assert dbt_materialization("config(materialized='table') config(materialized='materialized_view', key=f(x))") == "view"
+    assert dbt_materialization("config(materialized='view') config(materialized='snapshot')") == "table"
+    assert dbt_materialization("config(materialized='incremental')") == "table"
+    assert dbt_materialization("config(materialized=var('mat'))") == "unknown"
+    assert dbt_materialization("config(materialized='dynamic_table')") == "unknown"
+    assert dbt_materialization(r"config(materialized='it\'s_a_view')") == "unknown"
+    assert dbt_materialization("config(materialized='view') config(materialized=mode)") == "view"
+    assert dbt_materialization("config(materialized='view') config(materialized='e\u{301}')") == "unknown"
+    assert dbt_materialization("config(pre_materialized=var('name'))") == ""
+    assert dbt_materialization("config(materialized=('view' if target.dev else 'table'))") == "unknown"
+}
+
+test "dbt config detection stops at excessive nesting without dropping earlier settings" {
+    let source = "config(materialized='view') config(materialized='table', value="
+    source.push("(".repeat(256))
+    source.push("x")
+    source.push(")".repeat(257))
+    source.push(" config(materialized='ephemeral')")
+    assert dbt_materialization(source) == "view"
+}

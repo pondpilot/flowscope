@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Blood invokes Clang for LLVM IR and C, then links via a response file.
+# Use Zig's glibc 2.31 sysroot only for that link, on each native runner.
+set -euo pipefail
+if [[ $1 != @* ]]; then
+    exec clang "$@"
+fi
+
+target="$(uname -m)-linux-gnu.2.31"
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        # Zig manages library state and defaults to unpacked relocations.
+        -Wl,--push-state|-Wl,--pop-state|-Wl,--as-needed|-Wl,-z,nopack-relative-relocs) ;;
+        --target=x86_64-unknown-linux-gnu) target=x86_64-linux-gnu.2.31 ;;
+        --target=aarch64-unknown-linux-gnu) target=aarch64-linux-gnu.2.31 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -target "$target" "${args[@]}"

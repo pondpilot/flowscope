@@ -1,0 +1,92 @@
+namespace flowscope
+
+test "statement type follows the root query operation" {
+    assert statement_type([]) == "UNKNOWN"
+    assert statement_type(lex("WITH t AS (SELECT 1) INSERT INTO u SELECT * FROM t", "generic")) == "WITH"
+    assert statement_type(lex("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3", "generic")) == "UNION"
+    assert statement_type(lex("SELECT 1 EXCEPT SELECT 2 UNION ALL SELECT 3", "generic")) == "UNION"
+    assert statement_type(lex("(SELECT 1 UNION SELECT 2)", "generic")) == "SELECT"
+    assert statement_type(lex("SELECT * EXCEPT (s) FROM t", "bigquery")) == "SELECT"
+    assert statement_type(lex("VALUES (1), (2)", "postgres")) == "VALUES"
+    assert statement_type(lex("SELECT t.minus, t.union FROM t", "generic")) == "SELECT"
+    assert val_statement_type(lex("SELECT * EXCEPT (SELECT x FROM t)", "postgres"), "postgres") == "EXCEPT"
+    assert val_statement_type(lex("SELECT x minus FROM t", "bigquery"), "bigquery") == "SELECT"
+    assert statement_type(lex("SELECT x MINUS FROM t", "generic")) == "MINUS"
+    assert statement_type(lex("SELECT d.* EXCEPT (value, name) FROM data d", "generic")) == "SELECT"
+    assert statement_type(lex("SELECT minus FROM t", "generic")) == "SELECT"
+    let trailing = lex("SELECT x, union FROM t", "generic")
+    assert val_statement_type(trailing, "postgres") == "SELECT"
+    assert val_statement_type(trailing, "generic") == "UNION"
+    assert statement_type(lex("SELECT as UNION SELECT y FROM t", "generic")) == "UNION"
+    assert statement_type(lex("SELECT x FROM t |> UNION DISTINCT (SELECT 1)", "bigquery")) == "SELECT"
+    assert statement_type(lex("VALUES (1) UNION ALL BY NAME SELECT 2", "duckdb")) == "UNION"
+}
+
+test "statement type distinguishes DDL, administrative and unknown statements" {
+    assert statement_type(lex("create or replace temporary table t as (select 1)", "generic")) == "CREATE_TABLE_AS"
+    assert statement_type(lex("CREATE TABLE t (id INT, k INT AS (id * 2))", "generic")) == "CREATE_TABLE"
+    assert statement_type(lex("CREATE MATERIALIZED VIEW t AS SELECT 1", "generic")) == "CREATE_VIEW"
+    assert statement_type(lex("CREATE UNIQUE INDEX i ON t (a)", "generic")) == "CREATE_INDEX"
+    let function = lex("CREATE FUNCTION main.my_avg(x) AS sum(x) / count(x)", "duckdb")
+    assert val_statement_type(function, "duckdb") == "UNKNOWN"
+    assert val_statement_type(function, "generic") == "CREATE_FUNCTION"
+    assert statement_type(lex("DROP MATERIALIZED VIEW t", "generic")) == "DROP"
+    assert statement_type(lex("DROP FUNCTION f(int)", "postgres")) == "DROP_FUNCTION"
+    assert statement_type(lex("ALTER TABLE t RENAME TO u", "generic")) == "ALTER_TABLE"
+    assert statement_type(lex("REPLACE INTO t VALUES (1)", "mysql")) == "INSERT"
+    assert statement_type(lex("INSERT OVERWRITE LOCAL DIRECTORY '/out' SELECT * FROM t", "hive")) == "UNKNOWN"
+    assert statement_type(lex("INSERT INTO directory_data SELECT * FROM t", "generic")) == "INSERT"
+    assert statement_type(lex("SHOW VARIABLES", "mysql")) == "SHOW"
+    assert statement_type(lex("SHOW TABLES", "generic")) == "UNKNOWN"
+    assert statement_type(lex("ROLLBACK TO SAVEPOINT s", "generic")) == "TRANSACTION"
+}
+
+test "SHOW labels follow the variable or structured form selected by the dialect" {
+    for dialect in ["snowflake", "postgres", "mysql", "generic"] {
+        let objects = if dialect == "snowflake" { "UNKNOWN" } else { "SHOW" }
+        let status = if dialect is "mysql" | "generic" { "UNKNOWN" } else { "SHOW" }
+        assert val_statement_type(lex("SHOW OBJECTS", dialect), dialect) == objects
+        assert val_statement_type(lex("SHOW TERSE OBJECTS", dialect), dialect) == objects
+        assert val_statement_type(lex("SHOW SESSION STATUS", dialect), dialect) == status
+        assert val_statement_type(lex("SHOW VARIABLES", dialect), dialect) == "SHOW"
+    }
+    assert val_statement_type(lex("SHOW STATUS DATABASES", "postgres"), "postgres") == "UNKNOWN"
+    assert statement_type(lex("SHOW GLOBAL SESSION TABLES", "generic")) == "SHOW"
+}
+
+test "DROP labels use the object type after dialect-specific modifiers" {
+    for dialect in ["generic", "mysql", "duckdb"] {
+        assert val_statement_type(lex("DROP TEMPORARY SECRET x", dialect), dialect) == "UNKNOWN"
+        assert val_statement_type(lex("DROP TEMPORARY TABLE t", dialect), dialect) == "DROP"
+    }
+    let secret = lex("DROP PERSISTENT SECRET x FROM vault", "duckdb")
+    assert val_statement_type(secret, "duckdb") == "UNKNOWN"
+    assert statement_type(lex("DROP TEMPORARY FUNCTION f(int)", "generic")) == "DROP_FUNCTION"
+    assert val_statement_type(lex("DROP TEMPORARY TRIGGER tr", "mysql"), "mysql") == "DROP_TRIGGER"
+    assert val_statement_type(lex("DROP PERSISTENT PROCEDURE p", "duckdb"), "duckdb") == "DROP_PROCEDURE"
+}
+
+test "CREATE labels consume both OR clauses and object modifiers after view parameters" {
+    let prefix = "CREATE OR REPLACE OR ALTER TABLE t"
+    assert statement_type(lex("$prefix(i INT)", "generic")) == "CREATE_TABLE"
+    assert statement_type(lex("$prefix AS SELECT i FROM x", "generic")) == "CREATE_TABLE_AS"
+    let options = "CREATE ALGORITHM=MERGE DEFINER=user SQL SECURITY INVOKER"
+    assert statement_type(lex("$options SECURE MATERIALIZED VIEW v AS SELECT 1", "generic")) == "CREATE_VIEW"
+    assert statement_type(lex("CREATE DEFINER=def UNIQUE INDEX ix ON t(i)", "generic")) == "CREATE_INDEX"
+    let external = "CREATE DEFINER=def EXTERNAL TABLE t(i INT) STORED AS TEXTFILE LOCATION 'path'"
+    assert statement_type(lex(external, "generic")) == "CREATE_TABLE"
+}
+
+test "CREATE TABLE query markers are distinct from storage and ordering expressions" {
+    for option in ["ORDER BY select", "PRIMARY KEY as", "ROW FORMAT DELIMITED FIELDS TERMINATED BY as",
+                   "STORED AS INPUTFORMAT select OUTPUTFORMAT 'fmt'"] {
+        let sql = "CREATE TABLE t $option"
+        assert statement_type(lex(sql, "generic")) == "CREATE_TABLE"
+        assert statement_type(lex("$sql AS SELECT i FROM s", "generic")) == "CREATE_TABLE_AS"
+    }
+    let snow = "CREATE DYNAMIC TABLE t TARGET_LAG = '5 minutes' WAREHOUSE = select"
+    assert val_statement_type(lex(snow, "snowflake"), "snowflake") == "CREATE_TABLE"
+    assert val_statement_type(lex("$snow AS SELECT 1 AS x COPY GRANTS", "snowflake"), "snowflake") == "CREATE_TABLE_AS"
+    let mysql = "CREATE TABLE t SELECT * FROM source_table"
+    assert val_statement_type(lex(mysql, "mysql"), "mysql") == "CREATE_TABLE_AS"
+}

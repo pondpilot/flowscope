@@ -1,0 +1,267 @@
+namespace flowscope
+
+// AM04 needs every branch to be resolvable. AM07 uses the first branch
+// when expanding a CTE or a derived table, then compares known widths.
+@derive(Copy)
+priv struct AmWidth {
+    first: Option<u64> = .None
+    strict: Option<u64> = .None
+}
+
+priv struct AmShape {
+    result_set: bool = true
+    select_one: bool = false
+    width: AmWidth = AmWidth {}
+    names: Vec<str> = []
+    named: bool = false
+}
+
+priv struct AmSource {
+    name: str = ""
+    shape: AmShape = AmShape {}
+}
+
+priv fn am_known_width(n: u64) -> AmWidth {
+    AmWidth { first: .Some(n), strict: .Some(n) }
+}
+
+priv fn am_sum(a: Option<u64>, b: Option<u64>, overlap: u64) -> Option<u64> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    if x > std.u64.MAX - y || x + y < overlap { return .None }
+    .Some(x + y - overlap)
+}
+
+priv fn am_join_width(a: AmWidth, b: AmWidth, overlap: u64) -> AmWidth {
+    AmWidth { first: am_sum(a.first, b.first, overlap), strict: am_sum(a.strict, b.strict, overlap) }
+}
+
+priv fn am_list_len(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    let i = start
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        if stop > i { count += 1 }
+        i = stop + 1
+    }
+    count
+}
+
+priv fn am_column_list(tokens: Vec<Token>, start: u64, end: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let i = start
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        if stop > i { names.push(am_identifier(tokens[i])) }
+        i = stop + 1
+    }
+    move names
+}
+
+priv fn am_identifier(token: Token) -> str {
+    am_normalize_name(unquote(token.text))
+}
+
+priv fn am_normalize_name(name: str) -> str {
+    if !name.contains(".") { return upper(name) }
+    let parts = name.split(".")
+    upper(unquote(parts[parts.len() - 1]))
+}
+
+priv fn am_projection_name(tokens: Vec<Token>, start: u64, end: u64) -> str {
+    let i = start
+    let stop = end
+    if tokens[end - 1].ident() && end >= start + 2 &&
+        (tokens[end - 2].word("AS") || (tokens[end - 2].kind != "operator" &&
+        tokens[end - 2].text != "." && !tokens[end - 1].word("END"))) {
+        return am_identifier(tokens[end - 1])
+    }
+    while i < stop {
+        if tokens[i].text == "(" && matching_paren(tokens, i) == stop - 1 {
+            i += 1
+            stop -= 1
+        } else if tokens[i].text == "-" || tokens[i].text == "+" || tokens[i].word("NOT") {
+            i += 1
+        } else if (tokens[i].word("CAST") || tokens[i].word("TRY_CAST") || tokens[i].word("SAFE_CAST")) &&
+            i + 1 < stop && tokens[i + 1].text == "(" && matching_paren(tokens, i + 1) == stop - 1 {
+            i += 2
+            stop -= 1
+            for j in i..stop {
+                if tokens[j].depth == tokens[i].depth && tokens[j].word("AS") {
+                    stop = j
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if i >= stop { return "" }
+    let name_end = qualified_end(tokens, i)
+    if name_end > i && (name_end == stop || (name_end < stop && tokens[name_end].text == "::")) {
+        return am_identifier(tokens[name_end - 1])
+    }
+    let expression = ""
+    for j in i..stop { expression.push(tokens[j].upper) }
+    am_normalize_name(expression)
+}
+
+priv fn am_wildcard_width(sources: Vec<AmSource>, qualifier: str) -> AmWidth {
+    if !qualifier.is_empty() {
+        for source in sources {
+            if source.name == qualifier { return source.shape.width }
+        }
+        // RF01 handles unresolved qualifiers. AM04 counts one column.
+        return am_known_width(1)
+    }
+    if sources.is_empty() { return AmWidth {} }
+    let width = am_known_width(0)
+    for source in sources { width = am_join_width(width, source.shape.width, 0) }
+    width
+}
+
+priv fn am_projection(tokens: Vec<Token>, start: u64, end: u64, sources: Vec<AmSource>) -> AmShape {
+    let shape = AmShape { width: am_known_width(0), named: true }
+    let i = start
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        if stop == i {
+            i += 1
+            continue
+        }
+        let name_end = qualified_end(tokens, i)
+        let qualified = name_end > i && name_end + 1 < stop && tokens[name_end].text == "." &&
+            tokens[name_end + 1].text == "*"
+        if tokens[i].text == "*" || qualified {
+            let qualifier = if qualified { am_identifier(tokens[name_end - 1]) } else { "" }
+            shape.width = am_join_width(shape.width, am_wildcard_width(sources, qualifier), 0)
+            shape.named = false
+            shape.names.clear()
+        } else {
+            shape.width = am_join_width(shape.width, am_known_width(1), 0)
+            if shape.named { shape.names.push(am_projection_name(tokens, i, stop)) }
+        }
+        i = stop + 1
+    }
+    move shape
+}
+
+priv fn am_skip_top(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start + 1 >= end || !tokens[start].word("TOP") { return start }
+    let i = start + 1
+    if tokens[i].text == "(" {
+        i = std.num.min(matching_paren(tokens, i) + 1, end)
+    } else if tokens[i].kind == "number" {
+        i += 1
+    } else {
+        return start
+    }
+    if i < end && tokens[i].word("PERCENT") { i += 1 }
+    if am_pair(tokens, i, end, "WITH", "TIES") { i += 2 }
+    i
+}
+
+priv fn am_projection_start(doc: LintInput, start: u64, end: u64) -> (u64, bool) {
+    if start >= end { return (end, false) }
+    let i = start + 1
+    let distinct = false
+    if doc.dialect == "bigquery" {
+        // DISTINCT AS STRUCT/VALUE is a value-table mode in sqlparser.
+        let mode = if i < end && (doc.tokens[i].word("DISTINCT") || doc.tokens[i].word("ALL")) { i + 1 } else { i }
+        if am_pair(doc.tokens, mode, end, "AS", "STRUCT") || am_pair(doc.tokens, mode, end, "AS", "VALUE") {
+            i = mode + 2
+        }
+    }
+    if doc.dialect == "redshift" { i = am_skip_top(doc.tokens, i, end) }
+    while i < end {
+        match doc.tokens[i].upper {
+            "ALL" => i += 1,
+            "DISTINCT" => {
+                distinct = true
+                i += 1
+                if i + 1 < end && doc.tokens[i].word("ON") && doc.tokens[i + 1].text == "(" {
+                    i = std.num.min(matching_paren(doc.tokens, i + 1) + 1, end)
+                }
+            },
+            "DISTINCTROW" if doc.dialect == "mysql" => {
+                distinct = true
+                i += 1
+            },
+            "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
+            "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" if doc.dialect == "mysql" => i += 1,
+            _ => break,
+        }
+        if doc.dialect != "mysql" { break }
+    }
+    if doc.dialect != "redshift" { i = am_skip_top(doc.tokens, i, end) }
+    (i, distinct)
+}
+
+priv fn am_select(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    let select = start
+    let from = end
+    let from_end = end
+    let from_first = doc.tokens[start].word("FROM")
+    if from_first {
+        from = start + 1
+        while select < end && (doc.tokens[select].depth != doc.tokens[start].depth ||
+            !doc.tokens[select].word("SELECT")) { select += 1 }
+        from_end = select
+    }
+    let (projection, distinct) = am_projection_start(doc, select, end)
+    let projection_end = end
+    let clauses: Vec<u64> = []
+    let has_where = false
+    let grouped = false
+    for i in projection..end {
+        if doc.tokens[i].depth != doc.tokens[start].depth { continue }
+        if doc.tokens[i].word("FROM") && from == end && doc.tokens[i - 1].text != "." &&
+            !(i >= 2 && doc.tokens[i - 1].word("DISTINCT") &&
+            (doc.tokens[i - 2].word("IS") || doc.tokens[i - 2].word("NOT"))) {
+            projection_end = std.num.min(projection_end, i)
+            from = i + 1
+        } else if am_operand_position(doc.tokens, i) {
+            continue
+        } else if doc.tokens[i].word("INTO") {
+            projection_end = std.num.min(projection_end, i)
+        } else {
+            match doc.tokens[i].upper {
+                "WHERE" => has_where = true,
+                "HAVING" => grouped = true,
+                "GROUP" if am_pair(doc.tokens, i, end, "GROUP", "BY") => grouped = true,
+                "PREWHERE" | "QUALIFY" | "WINDOW" | "CONNECT" | "START" | "CLUSTER" |
+                "DISTRIBUTE" | "SORT" => (),
+                _ => continue,
+            }
+            projection_end = std.num.min(projection_end, i)
+            from_end = std.num.min(from_end, i)
+            clauses.push(i)
+        }
+    }
+    clauses.push(end)
+    am_expr_queries(doc, projection, projection_end, ctes, scope, mut checks)
+    // AM06 visits PREWHERE before the FROM sources when recording style.
+    if clauses.len() > 1 && doc.tokens[clauses[0]].word("PREWHERE") {
+        am_expr_queries(doc, clauses[0] + 1, clauses[1], ctes, scope, mut checks)
+    }
+    let (sources, _) = am_sources(doc, from, from_end, ctes, scope, .Select, has_where, mut checks)
+    for j in 1..clauses.len() {
+        let at = clauses[j - 1]
+        let stop = clauses[j]
+        match doc.tokens[at].upper {
+            "GROUP" if at + 2 < stop => {
+                if scope.distinct && distinct { checks.distinct += 1 }
+                am_group_clause(doc, at + 2, stop, ctes, scope, mut checks)
+            },
+            "WHERE" | "HAVING" | "QUALIFY" | "SORT" =>
+                am_expr_queries(doc, at + 1, stop, ctes, scope, mut checks),
+            _ => (),
+        }
+    }
+    let shape = am_projection(doc.tokens, projection, projection_end, sources)
+    // AM04 tests the parsed statement shape before its CTE fallback.
+    shape.select_one = projection_end == projection + 1 && doc.tokens[projection].text == "1" &&
+        from == end && !has_where && !grouped
+    move shape
+}

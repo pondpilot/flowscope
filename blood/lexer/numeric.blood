@@ -1,0 +1,43 @@
+namespace flowscope
+
+priv fn lex_digits(sql: str, start: u64, hex: bool, separators: bool) -> u64 {
+    let i = start
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if std.text.is_ascii_digit(b) || (hex && std.text.is_ascii_hexdigit(b)) {
+            i += 1
+        } else if separators && b == '_' && i + 1 < sql.len() && std.text.is_ascii_hexdigit(sql.byte(i + 1)) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn lex_numeric(sql: str, start: u64, dialect: str, prev: u8) -> (u64, str) {
+    let n = sql.len()
+    let separators = dialect == "postgres" || dialect == "clickhouse"
+    let prefix = dialect == "mysql" || dialect == "hive"
+    if start + 1 < n && sql.byte(start) == '0' && sql.byte(start + 1) == 'x' {
+        return (lex_digits(sql, start + 2, true, separators), "number")
+    }
+    let i = lex_digits(sql, start, false, separators)
+    if i < n && sql.byte(i) == '.' {
+        if i == start && prefix && prev == 'w' { return (i + 1, "symbol") }
+        i = lex_digits(sql, i + 1, false, separators)
+    }
+    if i < n && std.text.ascii_lower(sql.byte(i)) == 'e' {
+        let exponent = i + 1
+        if exponent < n && (sql.byte(exponent) == '+' || sql.byte(exponent) == '-') { exponent += 1 }
+        if exponent < n && std.text.is_ascii_digit(sql.byte(exponent)) {
+            i = lex_digits(sql, exponent, false, false)
+        }
+        if prefix && prev == '.' { return (i, "word") }
+    } else if prefix {
+        let end = lex_word_tail(sql, i, dialect)
+        if end > i { return (end, "word") }
+    }
+    if i < n && sql.byte(i) == 'L' { i += 1 }
+    (i, "number")
+}

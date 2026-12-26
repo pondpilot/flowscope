@@ -1,0 +1,184 @@
+namespace flowscope
+
+// Relations retain the three original attributes, independent of dots in
+// identifiers or the qualified string that appears in rendered SQL.
+priv fn tmpl_relation(mut env: TmplEnv, identifier: u64, schema: u64, database: u64) -> u64 fails { TmplError } {
+    let text = ""
+    if database != TMPL_UNDEFINED {
+        text.push(env.values[database].text)
+        text.push(".")
+    }
+    if schema != TMPL_UNDEFINED {
+        text.push(env.values[schema].text)
+        text.push(".")
+    }
+    text.push(env.values[identifier].text)
+    tmpl_store(mut env, TmplValue { kind: "relation", text, items: [identifier, schema, database] })?
+}
+
+priv fn tmpl_relation_field(value: TmplValue, key: str) -> u64 {
+    match key {
+        "identifier" | "name" | "table" => value.items[0]
+        "schema" => value.items[1]
+        "database" => value.items[2]
+        "is_table" | "is_view" | "is_cte" => TMPL_TRUE
+        _ => TMPL_UNDEFINED
+    }
+}
+
+priv fn tmpl_context_string(env: TmplEnv, context: u64, key: str) -> u64 {
+    let id = tmpl_field(env, context, key) ?? TMPL_UNDEFINED
+    if env.values[id].kind == "string" { id } else { TMPL_UNDEFINED }
+}
+
+priv fn tmpl_global(mut env: TmplEnv, kind: str, name: str) fails { TmplError } {
+    let id = tmpl_store(mut env, TmplValue { kind: kind.clone(), text: name.clone() })?
+    env.globals.insert(name.clone(), id)
+}
+
+priv fn tmpl_register_dbt(mut env: TmplEnv, context: u64) fails { TmplError } {
+    env.vars = tmpl_field(env, context, "vars") ?? TMPL_NONE
+    // env_var reads only explicitly supplied values, never the host environment.
+    env.env_vars = tmpl_field(env, context, "env_vars") ?? TMPL_NONE
+    let model = tmpl_context_string(env, context, "model_name")
+    let current = TMPL_UNDEFINED
+    if model != TMPL_UNDEFINED {
+        let schema = tmpl_context_string(env, context, "schema")
+        let database = if schema == TMPL_UNDEFINED { TMPL_UNDEFINED }
+            else { tmpl_context_string(env, context, "database") }
+        current = tmpl_relation(mut env, model, schema, database)?
+    }
+    env.globals.insert("this", current)
+    env.globals.insert("execute", TMPL_FALSE)
+    for name in ["ref", "source", "config", "var", "env_var", "is_incremental", "run_query", "zip", "zip_strict"] {
+        tmpl_global(mut env, "function", name)?
+    }
+    for name in ["dbt_utils", "dbt_expectations", "dbt_date", "audit_helper", "codegen", "metrics", "elementary", "fivetran_utils"] {
+        tmpl_global(mut env, "package", name)?
+    }
+    let packages = tmpl_field(env, context, "dbt_packages") ?? TMPL_NONE
+    for i in 0..env.values[packages].items.len() {
+        let id = env.values[packages].items[i]
+        if env.values[id].kind == "string" {
+            let name = env.values[id].text.clone()
+            tmpl_global(mut env, "package", name)?
+        }
+    }
+}
+
+priv fn tmpl_arity(args: Vec<u64>, count: u64, line: u64) fails { TmplError } {
+    if args.len() < count { fail tmpl_error(line, "missing argument") }
+    if args.len() > count { fail tmpl_error(line, "too many arguments") }
+}
+
+priv fn tmpl_name_arg(mut env: TmplEnv, id: u64, fallback: str) -> u64 fails { TmplError } {
+    if env.values[id].kind == "string" { return id }
+    tmpl_string(mut env, fallback.clone())?
+}
+
+priv fn tmpl_iter(mut env: TmplEnv, id: u64, line: u64) -> Vec<u64> fails { TmplError } {
+    if id == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+    let length = env.values[id].items.len() + env.values[id].fields.len()
+    tmpl_spend(mut env, length)?
+    let items: Vec<u64> = []
+    match env.values[id].kind {
+        "undefined" | "none" | "relation" | "package" => ()
+        "sequence" | "iterator" => return env.values[id].items.clone()
+        "map" => {
+            for pair in env.values[id].fields { items.push(pair.key) }
+        }
+        "loop" => {
+            for name in TMPL_LOOP_KEYS { items.push(tmpl_string(mut env, name.clone())?) }
+        }
+        "string" => {
+            let text = env.values[id].text.clone()
+            for c in text.chars() {
+                items.push(tmpl_string(mut env, std.text.from_scalar(c))?)
+            }
+        }
+        _ => fail tmpl_invalid(line, "${tmpl_kind(env.values[id])} is not iterable")
+    }
+    items
+}
+
+priv fn tmpl_zip(mut env: TmplEnv, args: Vec<u64>, strict: bool, line: u64) -> u64 fails { TmplError } {
+    if args.is_empty() { return tmpl_list(mut env, [])? }
+    if args.len() > 100 { fail tmpl_invalid(line, "zip: too many sequences (${args.len()}, max: 100)") }
+    let sequences: Vec<Vec<u64>> = []
+    let length: u64 = 10_000
+    for id in args {
+        if env.values[id].kind == "string" && env.values[id].text.len() > 10_000 {
+            let n = env.values[id].text.char_count()
+            if n > 10_000 { fail tmpl_invalid(line, "zip: sequence too long ($n elements, max: 10000)") }
+        }
+        let items = tmpl_iter(mut env, id, line)?
+        let n = items.len()
+        if n > 10_000 { fail tmpl_invalid(line, "zip: sequence too long ($n elements, max: 10000)") }
+        length = std.num.min(length, n)
+        sequences.push(items)
+    }
+    if strict {
+        let expected = sequences[0].len()
+        for i in 1..sequences.len() {
+            let n = sequences[i].len()
+            if n != expected {
+                fail tmpl_invalid(line, "zip_strict: argument $i has length $n but argument 0 has length $expected")
+            }
+        }
+    }
+    let rows: Vec<u64> = []
+    for i in 0..length {
+        let row: Vec<u64> = []
+        for seq in sequences { row.push(seq[i]) }
+        rows.push(tmpl_list(mut env, move row)?)
+    }
+    tmpl_list(mut env, move rows)?
+}
+
+priv fn tmpl_passthrough(mut env: TmplEnv, args: Vec<u64>, name: str) -> u64 fails { TmplError } {
+    if !args.is_empty() && !tmpl_missing(args[0]) && args[0] != TMPL_NONE {
+        let value = tmpl_display(mut env, args[0])?
+        return tmpl_string(mut env, move value)?
+    }
+    tmpl_string(mut env, "__${name}__")?
+}
+
+priv fn tmpl_dbt_call(mut env: TmplEnv, name: str, args: Vec<u64>, line: u64) -> u64 fails { TmplError } {
+    if (name == "ref" || name == "var" || name == "env_var") && (args.is_empty() || args.len() > 2) {
+        fail tmpl_invalid(line, "$name() expects 1 or 2 arguments")
+    }
+    match name {
+        "ref" => {
+            let project = if args.len() == 2 { tmpl_name_arg(mut env, args[0], "project")? }
+                else { TMPL_UNDEFINED }
+            let model = tmpl_name_arg(mut env, args[args.len() - 1], "model")?
+            tmpl_relation(mut env, model, project, TMPL_UNDEFINED)?
+        }
+        "source" => {
+            tmpl_arity(args, 2, line)?
+            let schema = tmpl_name_arg(mut env, args[0], "schema")?
+            let table = tmpl_name_arg(mut env, args[1], "table")?
+            tmpl_relation(mut env, table, schema, TMPL_UNDEFINED)?
+        }
+        "config" => tmpl_string(mut env, "")?
+        "var" | "env_var" => {
+            let key_id = tmpl_name_arg(mut env, args[0], "")?
+            let map = if name == "var" { env.vars } else { env.env_vars }
+            if tmpl_field(env, map, env.values[key_id].text) is .Some(value) { return value }
+            if args.len() == 2 { return args[1] }
+            if name == "var" { return key_id }
+            let placeholder = "__ENV_VAR_${env.values[key_id].text}__"
+            tmpl_string(mut env, move placeholder)?
+        }
+        "is_incremental" => {
+            tmpl_arity(args, 0, line)?
+            TMPL_FALSE
+        }
+        "run_query" => {
+            tmpl_arity(args, 1, line)?
+            tmpl_list(mut env, [])?
+        }
+        "zip" | "zip_strict" => tmpl_zip(mut env, args, name == "zip_strict", line)?
+        _ => tmpl_passthrough(mut env, args, name)?
+    }
+}

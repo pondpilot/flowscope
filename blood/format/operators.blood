@@ -1,0 +1,107 @@
+namespace flowscope
+
+// Relative binding powers from sqlparser's default and PostgreSQL dialects.
+// Include operators without a type rule so they still separate their operands.
+priv fn fmt_precedence(op: str, dialect: str) -> u64 {
+    let pg = dialect == "postgres"
+    match op {
+        "OR" => 5,
+        "AND" => 10,
+        "IS" | "NOTNULL" => 17,
+        "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" | "MATCH" | "MEMBER" =>
+            if pg { 21 } else { 19 },
+        "IN" | "BETWEEN" | "OVERLAPS" | "OPERATOR" => if pg { 21 } else { 20 },
+        "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>" | ":=" |
+        "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" => 20,
+        "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "#-" | "@?" | "@@" |
+        "?" | "?&" => if pg { 23 } else { 16 },
+        ":" => if dialect == "snowflake" { 50 } else { 21 },
+        "|" | "&&" | "?|" | "##" | "&<" | "&>" | "&<|" | "|&>" | "<->" | "<^" |
+        ">^" | "?-" | "?-|" | "?#" | "?||" | "~=" | "@" | "<<|" | "|>>" =>
+            if pg { 23 } else { 21 },
+        "#" | "<<" | ">>" => if pg { 23 } else { 22 },
+        "^" => if pg { 42 } else { 22 },
+        "&" => 23,
+        "XOR" => 24,
+        "+" | "-" => 30,
+        "||" => if pg { 23 } else if dialect == "oracle" { 30 } else { 40 },
+        "*" | "/" | "%" | "DIV" | "//" => 40,
+        "AT" => 43,
+        "COLLATE" => 44,
+        "^@" | "!" => if pg { 23 } else { 50 },
+        "::" => 50,
+        _ => 0,
+    }
+}
+
+priv fn fmt_comparison(op: str) -> bool {
+    op is "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=" |
+        "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*"
+}
+
+priv fn fmt_quantified(tokens: Vec<Token>, i: u64, end: u64, scope: FmtScope, dialect: str) -> bool {
+    if i <= scope.start || !(tokens[i].upper is "ANY" | "ALL" | "SOME") ||
+        !fmt_comparison(tokens[i - 1].upper) { return false }
+    !(i >= scope.start + 2 && fmt_argument_start(tokens, i - 2, scope) &&
+        fmt_named_argument(tokens, i - 2, end, dialect))
+}
+
+// ANY(SELECT ...), ALL and SOME use the subquery's parentheses. When
+// another operator binds to that subquery, Display surrounds the entire
+// right operand with one extra pair, e.g. x = ANY((SELECT v FROM t) + 1).
+priv fn fmt_quantified_precedence(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if i >= end { return 0 }
+    let token = tokens[i]
+    if token.text is "." | "[" { return 50 }
+    if token.text == ":" && (dialect is "postgres" | "mssql") { return 1 }
+    if token.word("NOT") && i + 1 < end {
+        return if tokens[i + 1].word("NULL") { 17 } else { fmt_precedence(tokens[i + 1].upper, dialect) }
+    }
+    if (dialect == "postgres" && lex_pg_custom_operator(token)) ||
+        (dialect == "generic" && token.text == "?") { return 23 }
+    fmt_precedence(token.upper, dialect)
+}
+
+@derive(Copy, Eq)
+priv enum FmtSuffix {
+    Binary
+    Quantified
+    Between
+}
+
+@derive(Copy)
+priv struct FmtPending {
+    priv start: u64
+    priv cases: u64
+    priv suffix: FmtSuffix
+}
+
+// MySQL BINARY wraps a full expression. Quantifiers stop before the next
+// operator at or below comparison precedence. Both stay open inside nested
+// groups and CASE arms, and close in reverse order at expression boundaries.
+priv fn fmt_close_pending(
+    mut out: str, mut pending: Vec<FmtPending>, tokens: Vec<Token>, i: u64, end: u64,
+    scope: FmtScope, after: FmtAfter, dialect: str,
+) {
+    while !pending.is_empty() {
+        let last = pending.len() - 1
+        let top = pending[last]
+        if top.start != scope.start || top.cases != scope.cases { break }
+        if i < end && !fmt_operand_end(tokens, i, end, scope, after) {
+            if top.suffix == .Binary { break }
+            let token = tokens[i]
+            if after != .Value && !(i > scope.start && tokens[i - 1].word("NOT")) { break }
+            if top.suffix == .Between && token.word("AND") {
+                pending[last].suffix = .Quantified
+                break
+            }
+            let prec = fmt_quantified_precedence(tokens, i, end, dialect)
+            if prec == 0 || prec > 20 {
+                if token.word("BETWEEN") { pending[last].suffix = .Between }
+                break
+            }
+        }
+        let _ = pending.try_pop()
+        out.push(if top.suffix == .Binary { " AS BINARY)" } else { ")" })
+    }
+}

@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "schema aliases and unknown type names follow separate display and scoring rules" {
+    assert normalize_schema_type("int4") == "INTEGER"
+    assert normalize_schema_type("VARCHAR") == "TEXT"
+    assert normalize_schema_type("timestamp_NTZ") == "TIMESTAMP"
+    assert normalize_schema_type("float8") == "FLOAT"
+    assert normalize_schema_type("bytes") == "BINARY"
+    assert normalize_schema_type("bool") == "BOOLEAN"
+    assert normalize_schema_type("variant") == "JSON"
+    assert normalize_schema_type("timetz") == "TIME"
+    assert normalize_schema_type("varchar(16)") == "varchar(16)"
+    assert normalize_schema_type("my.Type") == "my.Type"
+    assert normalize_type_name("my.Type").is_none()
+}
+
+test "implicit casts are directional and do not compose" {
+    assert types_compatible("int64", "double")
+    assert !types_compatible("double", "int64")
+    assert types_compatible("bool", "integer")
+    assert !types_compatible("bool", "float")
+    assert types_compatible("date", "timestamptz")
+    assert !types_compatible("timestamp", "date")
+    assert types_compatible("jsonb", "string")
+    assert !types_compatible("text", "JSON")
+    assert types_compatible("blob", "varbinary")
+    assert !types_compatible("binary", "text")
+    assert !types_compatible("array", "text")
+    assert !types_compatible("custom", "custom")
+}
+
+test "aggregate classification uses the case insensitive complete function name" {
+    assert aggregate_function("SuM", "postgres")
+    assert aggregate_function("array_concat_agg", "mysql")
+    assert aggregate_function("approx_top_k_combine", "snowflake")
+    assert aggregate_function("count_if", "generic")
+    assert !aggregate_function("ROW_NUMBER", "generic")
+    assert !aggregate_function("custom.sum", "postgres")
+    assert !aggregate_function("\"MAX\"", "postgres")
+    assert !aggregate_function("unknown_function", "generic")
+}

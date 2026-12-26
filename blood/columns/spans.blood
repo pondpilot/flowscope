@@ -1,0 +1,195 @@
+namespace flowscope
+
+/// Ordinary names use the first token occurrence. With retained source,
+/// index likely starting points only for statements large enough to benefit.
+/// A small recovered statement can share a much larger source with its peers.
+pub fn index_column_identifiers(mut ctx: Context, tokens: Vec<Token>) {
+    if !ctx.diagnostic_sql.is_empty() {
+        if tokens.len() >= 64 {
+            column_index_text(ctx.diagnostic_sql, ctx.diagnostic_offset, mut ctx.identifier_spans)
+        }
+        return
+    }
+    for token in tokens {
+        if !token.ident() { continue }
+        let _ = ctx.identifier_spans.ensure(lower(unquote(token.text)), token.span())
+    }
+}
+
+// Rust skips comments and string literals while looking for an occurrence.
+// Around a dot it skips only whitespace, line comments and block comments.
+priv fn column_span_skip(text: str, start: u64, separator: bool) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if text[i..].starts_with("/*") {
+            i = lex_block(text, i, false).end
+        } else if text[i..].starts_with("--") || (!separator && b == '#') {
+            i = std.bytes.find_byte(text, i, text.len(), '\n')
+        } else if separator {
+            let ch = std.text.decode_char(text, i)
+            if !std.text.is_whitespace(ch.c) { break }
+            i += ch.len
+        } else if b == '\'' {
+            i = lex_quoted(text, i, false).end
+        } else if b == '$' {
+            let next = lex_dollar(text, i, false).end
+            if next == i { break }
+            i = next
+        } else { break }
+    }
+    i
+}
+
+priv fn column_span_word(c: std.text.Char) -> bool {
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+priv fn column_word_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if !column_span_word(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn column_next_part(text: str, start: u64) -> u64 {
+    let dot = column_span_skip(text, start, true)
+    if dot >= text.len() || text.byte(dot) != '.' { return text.len() }
+    column_span_skip(text, dot + 1, true)
+}
+
+// Index the next word when many names share a prefix. Dots separate path
+// components and allow comments. Hyphens and doubled delimiters belong to
+// one component and must match the source exactly.
+priv fn column_word_pair(text: str, key: str, end: u64) -> Option<(str, u64)> {
+    if end >= text.len() { return .None }
+    let tail = end
+    let b = text.byte(end)
+    let separator = if b == '-' && !text[end..].starts_with("--") {
+        tail += 1
+        "-"
+    } else if (b is '"' | '`' | ']') && end + 1 < text.len() && text.byte(end + 1) == b {
+        tail += 2
+        text[end..tail].clone()
+    } else {
+        if b is '"' | '`' | ']' { tail += 1 }
+        tail = column_next_part(text, tail)
+        if tail < text.len() && text.byte(tail) is '"' | '\'' | '`' | '[' { tail += 1 }
+        "."
+    }
+    let stop = column_word_end(text, tail)
+    if stop == tail { return .None }
+    let name = lower(text[tail..stop].clone())
+    .Some(("$key$separator$name", stop))
+}
+
+// A quoted name can contain several searchable words. Save the earliest
+// candidate for each, including its opening delimiter at a word boundary.
+// The full matcher still decides whether the path and delimiters agree.
+priv fn column_index_text(text: str, base: u64, mut index: Map<str, Span>) {
+    let i: u64 = 0
+    let boundary = true
+    while i < text.len() {
+        let next = column_span_skip(text, i, false)
+        if next != i { boundary = true; i = next; continue }
+        let start = i
+        if boundary && (text.byte(i) is '"' | '`' | '[') {
+            i += 1
+            if i == text.len() || !column_span_word(std.text.decode_char(text, i).c) { continue }
+        }
+        let word = i
+        i = column_word_end(text, word)
+        if i == word {
+            i += std.text.decode_char(text, i).len
+            boundary = true
+        } else {
+            let key = lower(text[word..i].clone())
+            if column_word_pair(text, key, i) is .Some(pair) {
+                let (path, end) = pair
+                let _ = index.ensure(move path, Span { start: base + start, end: base + end })
+            }
+            let _ = index.ensure(move key, Span { start: base + start, end: base + i })
+            boundary = false
+        }
+    }
+}
+
+// Only searches from the start of the statement may use this index. A
+// later cursor can resume partway through a comment, string or identifier.
+priv fn column_text_start(ctx: Context, parts: Vec<str>) -> u64 {
+    // A dot inside one quoted component is distinct from a path separator.
+    if ctx.identifier_spans.is_empty() || parts.is_empty() || parts[0].contains(".") { return 0 }
+    let key = if parts.len() > 1 { lower("${parts[0]}.${parts[1]}") } else { lower(parts[0]) }
+    if ctx.identifier_spans.lookup(key) is .Some(span) && span.start >= ctx.diagnostic_offset {
+        return span.start - ctx.diagnostic_offset
+    }
+    0
+}
+
+/// Match one sequence at a word boundary. Return the exclusive end and
+/// the content range of its final part, without any enclosing delimiters.
+pub fn column_span_match(text: str, start: u64, parts: Vec<str>) -> Option<(u64, u64, u64)> {
+    if parts.is_empty() || start >= text.len() || !text.is_char_boundary(start) { return .None }
+    let i = start
+    let tail_start = start
+    let tail_end = start
+    for p in 0..parts.len() {
+        if p > 0 { i = column_next_part(text, i) }
+        if i >= text.len() { return .None }
+        let part = parts[p]
+        if part.is_empty() { return .None }
+        let quoted = text.byte(i) is '"' | '\'' | '`' | '['
+        tail_start = if quoted { i + 1 } else { i }
+        tail_end = tail_start + part.len()
+        if tail_end > text.len() || !std.bytes.eq_ignore_ascii_case(text, tail_start, tail_end, part) {
+            return .None
+        }
+        if quoted {
+            let extent = lex_quoted(text, i, false)
+            if !extent.closed || extent.end != tail_end + 1 { return .None }
+            i = extent.end
+        } else { i = tail_end }
+    }
+    if i < text.len() && column_span_word(std.text.decode_char(text, i).c) { return .None }
+    .Some((i, tail_start, tail_end))
+}
+
+/// Locate the first occurrence at or after start, returning the full span
+/// and the final name's content span. Both ranges are relative to text.
+pub fn column_find_span(text: str, start: u64, parts: Vec<str>) -> Option<(Span, Span)> {
+    if start >= text.len() || !text.is_char_boundary(start) || parts.is_empty() { return .None }
+    let i = start
+    let boundary = true
+    while i < text.len() {
+        let next = column_span_skip(text, i, false)
+        if next != i { boundary = true }
+        i = next
+        if i == text.len() { break }
+        if boundary && column_span_match(text, i, parts) is .Some(found) {
+            let (end, tail_start, tail_end) = found
+            return .Some((Span { start: i, end }, Span { start: tail_start, end: tail_end }))
+        }
+        let ch = std.text.decode_char(text, i)
+        boundary = !column_span_word(ch.c)
+        i += ch.len
+    }
+    .None
+}
+
+// An earlier occurrence may span tokens or match a component inside a
+// quoted name. Keep doubled delimiters intact when comparing the spelling.
+priv fn column_issue_span(ctx: Context, column: str) -> Option<Span> {
+    if column.is_empty() { return .None }
+    if ctx.diagnostic_sql.is_empty() { return ctx.identifier_spans.lookup(lower(column)) }
+    let parts = split_qualified_identifiers(column)
+    for part in mut parts {
+        if schema_quoted(part) { part = part[1..part.len() - 1].clone() }
+        if part.is_empty() { return .None }
+    }
+    let start = column_text_start(ctx, parts)
+    let .Some(found) = column_find_span(ctx.diagnostic_sql, start, parts) else { return .None }
+    .Some(Span { start: ctx.diagnostic_offset + found.0.start, end: ctx.diagnostic_offset + found.0.end })
+}

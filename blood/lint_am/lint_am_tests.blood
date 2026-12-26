@@ -1,0 +1,371 @@
+namespace flowscope
+
+priv fn am_test_issues(sql: str, dialect: str, config: std.json.Value) -> Vec<Issue> {
+    let tokens = lex_primary(sql, dialect)
+    tokens.retain { token => token.kind != "comment" }
+    let doc = LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), tokens: move tokens,
+        spans: statement_spans(sql, dialect), config: config.clone(),
+    }
+    let issues: Vec<Issue> = []
+    lint_am(doc, mut issues)
+    move issues
+}
+
+test "AM rules examine each statement using original byte offsets" {
+    let issues = am_test_issues("SELECT 1; SELECT 'é' union SELECT 2", "generic", .Null)
+    assert issues.len() == 1
+    assert issues[0].code == "LINT_AM_002"
+    assert issues[0].statement_index == .Some(1)
+    assert issues[0].span == .Some(Span { start: 22, end: 27 })
+}
+
+test "AM04 visits only the wildcard statement of a recovered T-SQL batch" {
+    let sql = "CREATE TABLE #temp (id INT); SELECT id FROM #temp; SELECT * FROM #temp;"
+    let span = Span { start: 0, end: sql.len() }
+    let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"), spans: [span, span, span] }
+    let issues: Vec<Issue> = []
+    lint_am(doc, mut issues)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_004"
+    assert issues[0].statement_index == .Some(2)
+}
+
+priv fn am_test_rule(sql: str, code: str) -> Vec<Issue> {
+    let issues = am_test_issues(sql, "generic", .Null)
+    issues.retain { issue => issue.code == code }
+    move issues
+}
+
+priv fn am_test_apply(sql: str, issue: Issue) -> str {
+    let .Some(fix) = issue.autofix else { return "" }
+    if fix.applicability != "safe" { return "" }
+    let out = ""
+    let pos: u64 = 0
+    for edit in fix.edits {
+        out.push(sql[pos..edit.span.start])
+        out.push(edit.replacement)
+        pos = edit.span.end
+    }
+    out.push(sql[pos..])
+    move out
+}
+
+test "AM01 removes DISTINCT ON through the start of the first projection" {
+    let sql = "CREATE VIEW v AS SELECT DISTINCT ON (a, coalesce(b, 0))  a, b FROM t GROUP BY a, b"
+    let issues = am_test_rule(sql, "LINT_AM_001")
+    assert issues.len() == 1
+    assert am_test_apply(sql, issues[0]) == "CREATE VIEW v AS SELECT a, b FROM t GROUP BY a, b"
+    let ambiguous = am_test_rule("SELECT DISTINCT count(DISTINCT a) FROM t GROUP BY x", "LINT_AM_001")
+    assert ambiguous.len() == 1
+    assert ambiguous[0].span.is_none() && ambiguous[0].autofix.is_none()
+}
+
+test "AM01 follows derived queries but skips scalar subqueries" {
+    let sql = "SELECT (SELECT DISTINCT a FROM u GROUP BY a) FROM (SELECT DISTINCT b FROM t GROUP BY b) s"
+    let issues = am_test_rule(sql, "LINT_AM_001")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    assert am_test_rule("SELECT DISTINCT a FROM t UNION ALL SELECT a FROM t GROUP BY a", "LINT_AM_001").is_empty()
+}
+
+test "AM01 recognizes FROM-first and MySQL DISTINCTROW syntax" {
+    let sql = "FROM foo SELECT DISTINCT a GROUP BY a"
+    let issues = am_test_rule(sql, "LINT_AM_001")
+    assert issues.len() == 1 && am_test_apply(sql, issues[0]) == "FROM foo SELECT a GROUP BY a"
+    let mysql = am_test_issues("SELECT DISTINCTROW x FROM foo GROUP BY x", "mysql", .Null)
+    assert mysql.len() == 1 && mysql[0].code == "LINT_AM_001"
+    assert mysql[0].span.is_none() && mysql[0].autofix.is_none()
+}
+
+test "AM02 quantifiers consume union spans and preserve keyword case" {
+    let sql = "WITH c AS (SELECT 1 UNION ALL SELECT 2) SELECT 1 union /*keep*/ SELECT 2 UnIon BY NAME SELECT 3"
+    let issues = am_test_rule(sql, "LINT_AM_002")
+    assert issues.len() == 2
+    assert am_test_apply(sql, issues[0]) == sql.replace("union /*", "union distinct /*")
+    assert am_test_apply(sql, issues[1]) == sql.replace("UnIon BY", "UnIon DISTINCT BY")
+    assert am_test_issues(sql, "postgres", .Null).is_empty()
+    assert am_test_rule("SELECT * FROM (SELECT 1 UNION SELECT 2) q", "LINT_AM_002").is_empty()
+}
+
+test "AM02 and AM08 use tokenizer positions in MySQL executable comments" {
+    let sql = "SELECT 1 /*! UNION */ SELECT 2"
+    let issues = am_test_issues(sql, "mysql", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_002"
+    let span = Span { start: 10, end: 15 }
+    let edit = IssuePatchEdit { span, replacement: "${sql[span.start..span.end]} DISTINCT" }
+    assert issues[0].autofix == .Some(IssueAutofix { applicability: "safe", edits: [edit] })
+    let joins = am_test_issues("SELECT x FROM t LEFT /*! JOIN */ y", "mysql", .Null)
+    assert joins.len() == 1 && joins[0].code == "LINT_AM_008"
+    assert joins[0].span == .Some(Span { start: 16, end: 26 })
+}
+
+test "AM03 inserts ASC before comments and NULLS in every undirected item" {
+    let sql = "SELECT a,b FROM t ORDER BY coalesce(a,b) /*tail*/, b DESC, a NULLS LAST LIMIT 4"
+    let issues = am_test_rule(sql, "LINT_AM_003")
+    assert issues.len() == 1
+    let expected = Span { start: sql.find("ORDER")?, end: sql.find(" LIMIT")? }
+    assert issues[0].span == .Some(expected)
+    assert am_test_apply(sql, issues[0]) ==
+        "SELECT a,b FROM t ORDER BY coalesce(a,b) ASC /*tail*/, b DESC, a ASC NULLS LAST LIMIT 4"
+}
+
+test "AM03 never rewrites window orderings" {
+    let window = "SELECT sum(c) OVER (ORDER BY a, b DESC) FROM t"
+    assert am_test_rule(window, "LINT_AM_003").is_empty()
+    let issues = am_test_rule("$window ORDER BY x, y DESC", "LINT_AM_003")
+    assert issues.len() == 1
+    assert issues[0].autofix.is_none() && issues[0].span.is_none()
+}
+
+test "AM03 distinguishes contextual keywords from clauses after parameters" {
+    let sql = "SELECT t.limit, t.offset FROM t WHERE t.group=? ORDER BY a,b DESC LIMIT ?"
+    let issues = am_test_issues(sql, "generic", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_003"
+    assert am_test_apply(sql, issues[0]) == sql.replace("a,b", "a ASC,b")
+    assert am_test_rule("SELECT ? UNION SELECT 1", "LINT_AM_002").len() == 1
+    assert am_test_rule("SELECT ?123 LIMIT ?", "LINT_AM_009").len() == 1
+    assert am_test_rule("SELECT t.by ORDER BY x, y DESC", "LINT_AM_003").len() == 1
+    assert am_test_rule("SELECT 1 AS where UNION SELECT 2", "LINT_AM_002").len() == 1
+}
+
+test "AM04 differentiates unknown widths from unresolved qualifiers" {
+    assert am_test_rule("SELECT u.* FROM t", "LINT_AM_004").is_empty()
+    assert am_test_rule("SELECT t.* FROM t", "LINT_AM_004").len() == 1
+    assert am_test_rule("WITH a AS (SELECT * FROM t) SELECT 1 FROM a", "LINT_AM_004").is_empty()
+    assert am_test_rule("SELECT count(*), a * b FROM t", "LINT_AM_004").is_empty()
+    let unknown = "WITH a AS (SELECT * FROM t), b AS (SELECT * FROM a) SELECT * FROM b"
+    assert am_test_rule(unknown, "LINT_AM_004").len() == 1
+    let doc = LintInput { sql: unknown, dialect: "generic", tokens: [], spans: [] }
+    let fallback: Vec<Issue> = []
+    lint_am(doc, mut fallback)
+    assert fallback.len() == 1 && fallback[0].code == "LINT_AM_004"
+    let chain = "WITH a AS (SELECT * FROM t), b AS (SELECT * FROM a), c AS (SELECT * FROM b)"
+    assert am_test_rule("$chain SELECT 1", "LINT_AM_004").len() == 1
+    for body in ["SELECT 2", "SELECT 1 AS id", "SELECT 1 FROM c", "SELECT 1 UNION ALL SELECT 2", "(SELECT 1)"] {
+        assert am_test_rule("$chain $body", "LINT_AM_004").is_empty()
+    }
+}
+
+test "AM04 and AM07 use different set width rules for CTEs" {
+    let sql = "WITH a AS (SELECT x FROM t UNION ALL SELECT * FROM u) SELECT * FROM a UNION ALL SELECT 1, 2"
+    assert am_test_rule(sql, "LINT_AM_004").len() == 1
+    assert am_test_rule(sql, "LINT_AM_007").len() == 1
+    let declared = sql.replace("WITH a AS", "WITH a(x,y) AS")
+    assert am_test_issues(declared, "generic", .Null).is_empty()
+    let derived = "SELECT q.* FROM (SELECT * FROM u) AS q(a,b) UNION ALL SELECT 1"
+    assert am_test_rule(derived, "LINT_AM_004").is_empty()
+    assert am_test_rule(derived, "LINT_AM_007").len() == 1
+}
+
+test "AM05 join configuration changes only the JOIN token" {
+    let sql = "SELECT x FROM a join b ON a.id=b.id LEFT /*keep*/ JOIN c USING(id) FULL OUTER JOIN d ON true"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"ambiguous.join":{"fully_qualify_join_types":"Both"}}}"#)?
+    let issues = am_test_issues(sql, "generic", config)
+    assert issues.len() == 2
+    assert issues[0].code == "LINT_AM_005" && issues[1].code == "LINT_AM_005"
+    assert am_test_apply(sql, issues[0]) == sql.replace("join b", "inner join b")
+    assert am_test_apply(sql, issues[1]) == sql.replace("JOIN c", "OUTER JOIN c")
+    let outer = std.json.Value.parse(r#"{"ruleConfigs":{"AM05":{"fully_qualify_join_types":"outer"}}}"#)?
+    assert am_test_issues(sql, "generic", outer) == [issues[1].clone()]
+    assert am_test_issues(sql, "generic", .Null) == [issues[0].clone()]
+}
+
+test "AM05 counts only actual join modifiers while matching edits lexically" {
+    for sql in ["SELECT x FROM schema.left JOIN u", "SELECT x FROM t AS cross JOIN u"] {
+        let issues = am_test_rule(sql, "LINT_AM_005")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    let chained = am_test_rule("SELECT x FROM t JOIN u ON t.id=u.right JOIN b", "LINT_AM_005")
+    assert chained.len() == 2 && chained[0].span.is_none() && chained[1].span.is_none()
+}
+
+test "AM06 preserves the first style across nested clauses and resets at a statement boundary" {
+    let sql = "SELECT a FROM (SELECT a FROM t GROUP BY a) q GROUP BY 1 ORDER BY 1; SELECT a FROM t GROUP BY 1"
+    let issues = am_test_rule(sql, "LINT_AM_006")
+    assert issues.len() == 2
+    assert issues[0].statement_index == .Some(0) && issues[1].statement_index == .Some(0)
+    let mixed = "SELECT a,b FROM t GROUP BY GROUPING SETS ((1,b), ()) ORDER BY 1"
+    assert am_test_rule(mixed, "LINT_AM_006").len() == 1
+    let uniform = "SELECT a,b FROM t GROUP BY ROLLUP((1,2), 1) ORDER BY 2 DESC NULLS LAST"
+    assert am_test_rule(uniform, "LINT_AM_006").is_empty()
+}
+
+test "AM06 explicit and implicit policies inspect expressions but skip window clauses" {
+    let numeric = "SELECT sum(c) OVER (ORDER BY a) FROM t GROUP BY 1 ORDER BY 1"
+    let named = "SELECT a FROM t GROUP BY a ORDER BY abs(a)"
+    let explicit = std.json.Value.parse(r#"{"ruleConfigs":{"AM06":{"group_by_and_order_by_style":"EXPLICIT"}}}"#)?
+    let implicit = std.json.Value.parse(r#"{"ruleConfigs":{"LINT_AM_006":{"group_by_and_order_by_style":"implicit"}}}"#)?
+    assert am_test_issues(numeric, "generic", explicit).len() == 2
+    assert am_test_issues(numeric, "generic", implicit).is_empty()
+    assert am_test_issues(named, "generic", explicit).is_empty()
+    assert am_test_issues(named, "generic", implicit).len() == 2
+}
+
+test "AM06 recognizes decimal positions and treats hex strings as expressions" {
+    assert am_test_rule("SELECT x FROM t GROUP BY 0xA, x ORDER BY x", "LINT_AM_006").is_empty()
+    assert am_test_rule("SELECT x FROM t GROUP BY 1 ORDER BY 0xA", "LINT_AM_006").len() == 1
+    assert am_test_rule("SELECT x FROM t GROUP BY 1 ORDER BY .5,10L", "LINT_AM_006").is_empty()
+}
+
+test "AM07 compares resolved subtrees and respects INTERSECT precedence" {
+    let sql = "SELECT 1 UNION ALL SELECT 2,3 INTERSECT SELECT 4"
+    assert am_test_rule(sql, "LINT_AM_007").len() == 2
+    assert am_test_rule("$sql,5", "LINT_AM_007").len() == 1
+    assert am_test_rule("SELECT 1 UNION ALL SELECT * FROM t", "LINT_AM_007").is_empty()
+    assert am_test_rule("WITH x AS (SELECT 1 UNION SELECT 1,2) SELECT * FROM x", "LINT_AM_007").is_empty()
+    assert am_test_rule("SELECT * FROM (SELECT 1 UNION SELECT 1,2) x", "LINT_AM_007").len() == 1
+}
+
+test "AM07 merges column names only inside a nested USING or NATURAL join" {
+    for join in ["JOIN (SELECT id, b FROM u) y USING(id)", "NATURAL JOIN (SELECT id, b FROM u) y"] {
+        let sql = "SELECT j.* FROM ((SELECT id, a FROM t) x $join) j UNION ALL SELECT 1,2,3"
+        assert am_test_rule(sql, "LINT_AM_007").is_empty()
+        assert am_test_rule("$sql,4", "LINT_AM_007").len() == 1
+    }
+    let unknown = "SELECT j.* FROM ((SELECT * FROM t) x NATURAL JOIN (SELECT id FROM u) y) j UNION SELECT 1"
+    assert am_test_rule(unknown, "LINT_AM_004").len() == 1
+    assert am_test_rule(unknown, "LINT_AM_007").is_empty()
+    let calculated = "SELECT j.* FROM ((SELECT a.x+a.id FROM a) l NATURAL JOIN (SELECT id FROM b) r) j"
+    assert am_test_rule("$calculated UNION ALL SELECT 1", "LINT_AM_007").is_empty()
+    let duplicate = "SELECT j.* FROM ((SELECT a,a,b FROM l) l NATURAL JOIN (SELECT a,a,c FROM r) r) j"
+    assert am_test_rule("$duplicate UNION ALL SELECT 1,2,3,4,5", "LINT_AM_007").is_empty()
+    assert am_test_rule("$duplicate UNION ALL SELECT 1,2,3,4", "LINT_AM_007").len() == 1
+}
+
+test "AM04 and AM07 use the first VALUES row unless alias columns supply the width" {
+    let values = "SELECT q.* FROM VALUES (1,2), (3,4) AS q"
+    let mismatch = am_test_issues("$values UNION ALL SELECT 1", "generic", .Null)
+    assert mismatch.len() == 1 && mismatch[0].code == "LINT_AM_007"
+    assert am_test_issues("$values UNION ALL SELECT 1,2", "generic", .Null).is_empty()
+    assert am_test_issues("$values(a,b,c) UNION ALL SELECT 1,2,3", "generic", .Null).is_empty()
+}
+
+test "AM08 replaces full operators and protects internal comments" {
+    let sql = "SELECT x FROM a left outer join b JOIN c ON b.id=c.id"
+    let issues = am_test_rule(sql, "LINT_AM_008")
+    assert issues.len() == 1
+    assert am_test_apply(sql, issues[0]) == sql.replace("left outer join", "CROSS JOIN")
+    let ambiguous = am_test_rule("SELECT x FROM a JOIN b LEFT /*keep*/ JOIN c", "LINT_AM_008")
+    assert ambiguous.len() == 2
+    for issue in ambiguous { assert issue.span.is_none() && issue.autofix.is_none() }
+    let unicode = "SELECT x FROM t LEFT JOIN u"
+    let spaced = am_test_rule(unicode, "LINT_AM_008")
+    assert spaced.len() == 1 && am_test_apply(unicode, spaced[0]) == "SELECT x FROM t CROSS JOIN u"
+    let chain = "SELECT x FROM t JOIN u ON u.id=? JOIN v"
+    let missing = am_test_rule(chain, "LINT_AM_008")
+    assert missing.len() == 1 && am_test_apply(chain, missing[0]) == chain.replace("JOIN v", "CROSS JOIN v")
+}
+
+test "AM08 defers WHERE filters and exempts explicit and positional joins" {
+    for tail in ["JOIN u WHERE t.x=u.x", "NATURAL JOIN u", "JOIN u USING(id)", "CROSS JOIN u",
+        "JOIN UNNEST(t.items) AS item", "POSITIONAL JOIN u", "INNER JOIN u ON u.y=t.y"] {
+        assert am_test_rule("SELECT t.x FROM t $tail", "LINT_AM_008").is_empty()
+    }
+    let sql = "SELECT t.id FROM t INNER JOIN UNNEST(t.items) AS item"
+    let issues = am_test_issues(sql, "duckdb", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_008" && issues[0].span.is_none()
+}
+
+test "AM09 counts each unordered query independently and ignores FETCH TOP and LIMIT ALL" {
+    let sql = "SELECT f((SELECT a FROM x LIMIT 1), (SELECT b FROM y OFFSET 2)) ORDER BY 1 LIMIT 3"
+    assert am_test_rule(sql, "LINT_AM_009").len() == 2
+    let cte = "WITH c AS (SELECT * FROM t LIMIT 1) SELECT row_number() OVER (ORDER BY x) FROM c LIMIT 1 OFFSET 2"
+    assert am_test_rule(cte, "LINT_AM_009").len() == 2
+    for query in ["SELECT x FROM t FETCH FIRST 1 ROW ONLY", "SELECT TOP 5 * FROM t",
+        "SELECT x FROM t LIMIT ALL", "SELECT x FROM t ORDER BY x LIMIT 1"] {
+        assert am_test_rule(query, "LINT_AM_009").is_empty()
+    }
+}
+
+test "AM rules distinguish UPDATE assignments from FROM and MERGE source queries" {
+    let sql = "UPDATE t SET id=(SELECT a FROM a JOIN b LIMIT 1) FROM (SELECT 1 UNION SELECT 1,2) x"
+    assert am_test_rule(sql, "LINT_AM_005").len() == 1
+    assert am_test_rule(sql, "LINT_AM_007").len() == 1
+    assert am_test_rule(sql, "LINT_AM_008").len() == 1
+    assert am_test_rule(sql, "LINT_AM_009").is_empty()
+    assert am_test_rule(sql, "LINT_AM_002").is_empty()
+    let merge = "MERGE INTO t USING (SELECT a.id FROM a JOIN b ON a.id=b.id) s ON t.id=s.id WHEN MATCHED THEN DELETE"
+    let issues = am_test_issues(merge, "oracle", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_005"
+    let returning = "INSERT INTO t SELECT a FROM u RETURNING (SELECT 1 FROM a JOIN b LIMIT 1)"
+    let insert = am_test_issues(returning, "generic", .Null)
+    assert insert.len() == 2 && insert[0].code == "LINT_AM_005" && insert[1].code == "LINT_AM_008"
+}
+
+test "AM rules respect Snowflake time travel aliases and right nested joins" {
+    let sql = "SELECT t.* FROM events AT (TIMESTAMP => '2024-01-01') AS t"
+    let width = am_test_issues(sql, "snowflake", .Null)
+    assert width.len() == 1 && width[0].code == "LINT_AM_004"
+    let joins = am_test_issues("SELECT a.x FROM a JOIN b JOIN c ON b.id=c.id", "snowflake", .Null)
+    assert joins.len() == 2
+    assert joins[0].code == "LINT_AM_005" && joins[0].span.is_none()
+    assert joins[1].code == "LINT_AM_008" && joins[1].span == .Some(Span { start: 18, end: 22 })
+}
+
+test "AM rules distinguish MySQL assignment subqueries from table definitions" {
+    let assignment = "INSERT INTO result SET v=(SELECT DISTINCT a FROM x JOIN y GROUP BY a LIMIT 2)"
+    let insert = am_test_issues(assignment, "mysql", .Null)
+    assert insert.len() == 2 && insert[0].code == "LINT_AM_005" && insert[1].code == "LINT_AM_008"
+    let create = am_test_issues("CREATE TABLE result SELECT DISTINCT x FROM t GROUP BY 1 LIMIT 1", "mysql", .Null)
+    assert create.len() == 2 && create[0].code == "LINT_AM_001" && create[1].code == "LINT_AM_009"
+}
+
+test "AM04 distinguishes the optional target TABLE from a TABLE source" {
+    let sql = "INSERT INTO TABLE dst SELECT id FROM t; INSERT OVERWRITE TABLE dst TABLE src; INSERT INTO dst (id) TABLE src"
+    let issues = am_test_issues(sql, "databricks", .Null)
+    assert issues.len() == 2
+    assert issues[0].code == "LINT_AM_004" && issues[0].statement_index == .Some(1)
+    assert issues[1].code == "LINT_AM_004" && issues[1].statement_index == .Some(2)
+    for prefix in ["REPLACE dst", "REPLACE DELAYED dst PARTITION (p)", "REPLACE LOW_PRIORITY INTO dst (id)"] {
+        let table = am_test_issues("$prefix TABLE src", "mysql", .Null)
+        assert table.len() == 1 && table[0].code == "LINT_AM_004"
+        assert am_test_issues("$prefix VALUES (1)", "mysql", .Null).is_empty()
+    }
+    assert am_test_issues("INSERT INTO db.table SELECT 1", "mysql", .Null).is_empty()
+    assert am_test_issues("INSERT INTO dst DEFAULT VALUES", "generic", .Null).is_empty()
+    let qualified = am_test_issues("INSERT INTO dst TABLE db.src LIMIT 2", "mysql", .Null)
+    assert qualified.len() == 2 && qualified[1].code == "LINT_AM_009"
+    assert am_test_issues("REPLACE dst TABLE src LIMIT 2", "mysql", .Null).len() == 1
+}
+
+test "AM skips DuckDB macro bodies and directory exports but visits CTAS" {
+    let source = "SELECT * FROM tab JOIN t LIMIT 2"
+    assert am_test_issues("CREATE OR REPLACE TEMP MACRO f(i) AS TABLE $source", "duckdb", .Null).is_empty()
+    assert am_test_issues("INSERT OVERWRITE LOCAL DIRECTORY 'out' STORED AS ORC $source", "databricks", .Null).is_empty()
+    let table = am_test_issues("CREATE TABLE macro AS SELECT * FROM tab", "duckdb", .Null)
+    assert table.len() == 1 && table[0].code == "LINT_AM_004"
+}
+
+test "AM visiting query arguments differs from visiting scalar subqueries and MERGE sources" {
+    let inner = "SELECT x.id FROM t x JOIN u ON x.id=u.id LIMIT 1"
+    assert am_test_issues("SELECT f($inner)", "snowflake", .Null).is_empty()
+    assert am_test_issues("SELECT f(($inner))", "snowflake", .Null).len() == 2
+    assert am_test_issues("SELECT ARRAY(($inner))", "bigquery", .Null).is_empty()
+    assert am_test_issues("SELECT ARRAY(($inner))", "databricks", .Null).len() == 2
+    let merge = "SELECT d.id FROM (MERGE INTO t USING ($inner) s ON t.id=s.id WHEN MATCHED THEN DELETE OUTPUT deleted.id) AS d"
+    let issues = am_test_issues(merge, "mssql", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_005"
+}
+
+test "AM rules distinguish table modifiers from aliases and query clauses" {
+    let temporal = "SELECT x.* FROM t FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR) x LIMIT 1"
+    let issues = am_test_issues(temporal, "bigquery", .Null)
+    assert issues.len() == 2 && issues[0].code == "LINT_AM_004" && issues[1].code == "LINT_AM_009"
+    for sql in ["SELECT x.* FROM t PARTITION(p0) x", "SELECT x.* FROM OPENJSON(txt) WITH (id int) x"] {
+        assert am_test_rule(sql, "LINT_AM_004").len() == 1
+    }
+    let inner = "SELECT DISTINCT k,v FROM t JOIN s GROUP BY k,v LIMIT 1"
+    let pivot = am_test_issues("SELECT x FROM ($inner) src PIVOT (SUM(v) FOR k IN (1,2)) x", "generic", .Null)
+    assert pivot.len() == 3 && pivot[0].code == "LINT_AM_005"
+    assert pivot[1].code == "LINT_AM_008" && pivot[2].code == "LINT_AM_009"
+}
+
+test "AM subquery visitors respect window definitions and grouping sets" {
+    let subquery = "(SELECT x FROM a JOIN b LIMIT 1)"
+    for clause in ["WINDOW w AS (PARTITION BY $subquery)", "GROUP BY CUBE(($subquery))", "CLUSTER BY $subquery"] {
+        assert am_test_issues("SELECT 1 FROM t $clause", "generic", .Null).is_empty()
+    }
+    for clause in ["SORT BY", "GROUP BY"] {
+        let issues = am_test_issues("SELECT 1 FROM t $clause $subquery", "generic", .Null)
+        assert issues.len() == 3 && issues[2].code == "LINT_AM_009"
+    }
+}

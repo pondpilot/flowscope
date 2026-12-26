@@ -1,0 +1,118 @@
+namespace flowscope
+
+priv fn st_key(token: Token) -> str {
+    upper(unquote(token.text))
+}
+
+// Non-delimiter tokens outside all parsed statements indicate individual
+// statement parsing, e.g. recovery after a syntax error or a T-SQL GO batch.
+priv fn st_separate_statements(doc: LintInput) -> bool {
+    let index: u64 = 0
+    for t in doc.tokens {
+        if t.text == ";" { continue }
+        while index < doc.spans.len() && t.start >= doc.spans[index].end { index += 1 }
+        if index == doc.spans.len() || t.start < doc.spans[index].start { return true }
+    }
+    false
+}
+
+// Each WITH clause sees references from its body and all its CTE definitions,
+// including recursive and nested subqueries. Match only relation names.
+priv fn st_unused_ctes(
+    t: Vec<Token>, start: u64, end: u64, scopes: StScopes, index: u64, reparsed: bool, mut issues: Vec<Issue>
+) {
+    if !(t[start].upper is "WITH" | "SELECT" | "FROM" | "INSERT" | "CREATE" | "DELETE" | "(") { return }
+    let refs: Map<str, Vec<u64>> = Map.new()
+    for query in scopes.selects {
+        for source in query.sources {
+            if source.end < source.constraint && (t[source.end].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") {
+                continue
+            }
+            if !source.table.is_empty() { refs.push_entry(upper(source.table), source.start) }
+        }
+    }
+    // WITH may prefix an UPDATE or DELETE, whose FROM/USING relations
+    // belong to the DML statement itself rather than a SELECT.
+    let dml = false
+    for i in start..end {
+        if t[i].depth != t[start].depth { continue }
+        if t[i].upper is "UPDATE" | "DELETE" { dml = true }
+        if !dml || !(t[i].upper is "UPDATE" | "FROM" | "JOIN" | "USING") { continue }
+        let last = qualified_end(t, i + 1)
+        if last > i + 1 && last <= end { refs.push_entry(st_key(t[last - 1]), i + 1) }
+    }
+    for cte in scopes.ctes {
+        if cte.context is .JoinCondition | .Other { continue }
+        if t[start].word("DELETE") && cte.context != .Relation { continue }
+        let name = unquote(t[cte.name].text)
+        let used = false
+        if refs.get_view(upper(name)) is .Some(positions) {
+            for pos in positions.view_of() {
+                if pos > cte.with_at && pos < cte.scope_end {
+                    used = true
+                    break
+                }
+            }
+        }
+        if used { continue }
+        let issue = st_issue(index, "LINT_ST_003", "CTE '$name' is defined but never referenced.")
+        // In recovery mode the parser's local identifier offsets can fail
+        // Rust's statement-range guard. Such findings have no source span.
+        let offset = t[start].start
+        if !reparsed || t[cte.name].start - offset >= offset {
+            issue.span = .Some(t[cte.name].span())
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_enclosing_cte(ctes: Vec<StCte>, pos: u64) -> Option<StCte> {
+    let found: Option<StCte> = .None
+    for cte in ctes {
+        if cte.open < pos && pos < cte.close { found = .Some(cte) }
+    }
+    found
+}
+
+// Order flows backwards from a wildcard set operation through the CTE graph.
+// Key by the declaration token so nested WITH scopes can shadow a name.
+priv fn st_sensitive_ctes(t: Vec<Token>, scopes: StScopes) -> Set<u64> {
+    let wildcard_sets: Set<u64> = []
+    for query in scopes.selects {
+        if !query.in_set { continue }
+        for item in query.items {
+            if item.band == 0 { let _ = wildcard_sets.insert(query.scope) }
+        }
+    }
+    if wildcard_sets.is_empty() || scopes.ctes.is_empty() { return [] }
+    let declarations: Map<str, Vec<StCte>> = Map.new()
+    for cte in scopes.ctes {
+        declarations.push_entry(st_key(t[cte.name]), cte)
+    }
+    let dependencies: Map<u64, Vec<u64>> = Map.new()
+    let pending: Vec<u64> = []
+    let set_end: u64 = 0
+    for query in scopes.selects {
+        if query.in_set && wildcard_sets.contains(query.scope) { set_end = std.num.max(query.end, set_end) }
+        let owner = st_enclosing_cte(scopes.ctes, query.at)
+        for source in query.sources {
+            if source.table.is_empty() { continue }
+            let .Some(candidates) = declarations.get_view(upper(source.table)) else { continue }
+            let target: Option<u64> = .None
+            for cte in candidates.view_of() {
+                if cte.with_at < query.at && query.at < cte.scope_end { target = .Some(cte.name) }
+            }
+            let .Some(name) = target else { continue }
+            if query.at < set_end { pending.push(name) }
+            if owner is .Some(cte) { dependencies.push_entry(cte.name, name) }
+        }
+    }
+    let sensitive: Set<u64> = []
+    while pending.try_pop() is .Some(name) {
+        if !sensitive.insert(name) { continue }
+        if dependencies.get_view(name) is .Some(deps) {
+            for dep in deps.view_of() { pending.push(dep) }
+        }
+    }
+    move sensitive
+}

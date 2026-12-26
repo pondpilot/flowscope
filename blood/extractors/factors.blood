@@ -1,0 +1,55 @@
+namespace flowscope
+
+// The grammar omits PIVOT, UNPIVOT and MATCH_RECOGNIZE wrappers. Derived
+// queries and parenthesized joins start a new traversal at their own level.
+priv fn extract_sources(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) -> u64 {
+    if start >= end { return end }
+    let p = extract_cursor(s, start, end)
+    let before = tables.len()
+    let visited = try val_visit_sources(mut p) { factor =>
+        extract_factor(s, factor.start, factor.end, mut tables)
+    }
+    // A caller can construct a ParsedStatement with incomplete tokens.
+    // Never return a partial list or continue from inside a failed clause.
+    if visited.is_err() { tables.truncate(before); return end }
+    p.i
+}
+
+priv fn extract_factor(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    if start >= end { return }
+    let t = s.tokens
+    let lateral = t[start].word("LATERAL")
+    let first = if lateral { start + 1 } else { start }
+    if first >= end { return }
+    if t[first].text == "(" {
+        let left = first + 1
+        let right = std.num.min(end, matching_paren(t, first))
+        if left >= right { return }
+        if extract_group_is_query(s, left, right) {
+            extract_body(s, left, right, mut tables)
+        } else {
+            let _ = extract_sources(s, left, right, mut tables)
+        }
+        return
+    }
+    if lateral { return }
+    // A plain name(args) is Table { args: ... } in sqlparser. Only the
+    // dedicated table-function variants are omitted by extract_tables.
+    if extract_key(t, first + 1, end) == "(" {
+        match t[first].upper {
+            "TABLE" | "JSON_TABLE" | "OPENJSON" | "XMLTABLE" => return
+            "UNNEST" if s.dialect is "generic" | "bigquery" | "postgres" => return
+            "VALUES" if s.dialect is "generic" | "snowflake" | "databricks" => return
+            "SEMANTIC_VIEW" if s.dialect == "snowflake" => return
+            _ => ()
+        }
+    }
+    let _ = extract_object(s, first, end, mut tables)
+}
+
+priv fn extract_group_is_query(s: ParsedStatement, start: u64, end: u64) -> bool {
+    // A joined table can itself be named SELECT, UPDATE, etc. As in
+    // val_nested_table, a query must consume the entire parenthesized group.
+    let p = extract_cursor(s, start, end)
+    val_query_start(p) && (try val_query(mut p)).is_ok() && p.i == end
+}

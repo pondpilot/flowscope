@@ -1,5 +1,5 @@
-import { initWasm } from './wasm-loader';
-import { VALID_DIALECTS } from './types';
+import { initWasm } from './wasm-loader.js';
+import { VALID_DIALECTS } from './types.js';
 import type {
   AnalyzeRequest,
   AnalyzeResult,
@@ -10,10 +10,10 @@ import type {
   MermaidView,
   StatementSplitRequest,
   StatementSplitResult,
-} from './types';
+} from './types.js';
 
-// Shared reserved keywords (single source of truth for Rust and TypeScript)
-import reservedKeywordsJson from './reserved-keywords.json';
+// Shared reserved keywords (single source of truth for Blood and TypeScript)
+import reservedKeywordsJson from './reserved-keywords.json' with { type: 'json' };
 
 /** Maximum length for schema identifiers (PostgreSQL/DuckDB limit). */
 const MAX_SCHEMA_NAME_LENGTH = 63;
@@ -61,7 +61,7 @@ function validateSqlInput(sql: unknown, allowEmpty = false): asserts sql is stri
 
 /**
  * SQL reserved keywords that cannot be used as unquoted schema names.
- * Loaded from shared JSON file to keep Rust and TypeScript in sync.
+ * Loaded from shared JSON file to keep Blood and TypeScript in sync.
  */
 const RESERVED_KEYWORDS = new Set(reservedKeywordsJson.keywords);
 
@@ -197,7 +197,7 @@ export async function completionItems(request: CompletionRequest): Promise<Compl
     throw new Error('WASM module not properly initialized');
   }
 
-  // Validate SQL input (allow empty - Rust handles empty SQL gracefully)
+  // Validate SQL input (allow empty - the engine handles empty SQL gracefully)
   validateSqlInput(request.sql, true);
   validateDialect(request.dialect);
 
@@ -208,7 +208,7 @@ export async function completionItems(request: CompletionRequest): Promise<Compl
   if (request.cursorOffset < 0) {
     throw new Error(`Invalid request: cursorOffset cannot be negative (${request.cursorOffset})`);
   }
-  // Note: Rust validates that cursorOffset doesn't exceed SQL length and lands on UTF-8 boundary
+  // The engine validates that cursorOffset doesn't exceed SQL length and lands on UTF-8 boundary
 
   const requestJson = JSON.stringify(request);
   const resultJson = completionItemsJson(requestJson);
@@ -232,10 +232,10 @@ export async function splitStatements(
     throw new Error('WASM module not properly initialized');
   }
 
-  // Validate SQL input (allow empty - Rust returns empty array for empty SQL)
+  // Validate SQL input (allow empty - the engine returns empty array for empty SQL)
   validateSqlInput(request.sql, true);
 
-  // Dialect is optional for splitStatements (defaults to 'generic' in Rust)
+  // Dialect is optional for splitStatements (defaults to 'generic')
   // but if provided, it must be valid
   if (request.dialect !== undefined) {
     validateDialect(request.dialect);

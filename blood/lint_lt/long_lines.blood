@@ -1,0 +1,159 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LtLongOptions {
+    priv limit: u64
+    priv ignore_lines: bool
+    priv ignore_clauses: bool
+    priv comments_after: bool
+}
+
+priv fn lt_long_options(doc: LintInput) -> LtLongOptions {
+    let config = lint_options(doc, "LINT_LT_005")
+    let limit: u64 = if config.get_view("max_line_length") is .Some(value) { value.as_u64() ?? 0 } else { 80 }
+    LtLongOptions {
+        limit
+        ignore_lines: lt_field(config, "ignore_comment_lines").as_bool() ?? false
+        ignore_clauses: lt_field(config, "ignore_comment_clauses").as_bool() ?? false
+        comments_after: lt_string(lint_options(doc, "indentation"), "trailing_comments") == "after"
+    }
+}
+
+// Comment clauses use the tokenizer's rendered line and character columns,
+// even though length and edits refer to the original template.
+priv fn lt_projected_tokens(sql: str, rendered: str, dialect: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let pos = LintLocation {}
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < rendered.len() {
+        let (end, kind) = lint_read_token(rendered, i, dialect, prev)
+        prev = lex_previous(rendered.byte(i), kind)
+        let start = pos
+        lint_advance_location(sql, rendered[i..end], mut pos)
+        if kind != "space" && start.valid && pos.valid {
+            let text = rendered[i..end].clone()
+            tokens.push(Token { upper: upper(text), text, kind, start: start.offset, end: pos.offset })
+        }
+        i = end
+    }
+    move tokens
+}
+
+// Blank Jinja comments before lexing while retaining source offsets, including
+// multibyte content. This scan is needed only for the comment-ignore options.
+priv fn lt_long_tokens(doc: LintInput, mut jinja: Vec<Span>) -> Vec<Token> {
+    let sql = doc.sql
+    if !sql.contains("{#") {
+        if doc.rendered_sql is .Some(rendered) && !rendered.is_empty() && rendered != sql {
+            return lt_projected_tokens(sql, rendered, doc.dialect)
+        }
+        return lex_primary(sql, doc.dialect)
+    }
+    let masked = std.bytes.of_str(sql)
+    let cursor: u64 = 0
+    while cursor < sql.len() {
+        let start = sql.find_from("{#", cursor) ?? sql.len()
+        if start == sql.len() { break }
+        let end = std.num.min((sql.find_from("#}", start + 2) ?? sql.len()) + 2, sql.len())
+        jinja.push(Span { start, end })
+        for i in start..end {
+            if sql.byte(i) != '\n' { masked[i] = ' ' }
+        }
+        cursor = end
+    }
+    lex_primary(std.text.from_utf8(masked) ?? sql.clone(), doc.dialect)
+}
+
+priv fn lt_effective_line_end(sql: str, line: Span, tokens: [Token], jinja: [Span], opts: LtLongOptions) -> u64 {
+    let end = line.end
+    if !jinja.is_empty() && jinja[0].start < line.end {
+        if opts.ignore_clauses { end = std.num.max(line.start, jinja[0].start) }
+        if opts.ignore_lines && (tokens.is_empty() || (tokens.len() == 1 && tokens[0].text == ",")) {
+            return line.start
+        }
+    }
+    let saw_comment = false
+    let only_comments = true
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind == "comment" {
+            saw_comment = true
+            if opts.ignore_clauses && (!t.text.starts_with("/*") || i + 1 == tokens.len()) {
+                end = std.num.min(end, std.num.max(line.start, t.start))
+            }
+        } else {
+            if opts.ignore_clauses && (t.word("COMMENT") ||
+                (t.kind == "quoted" && upper(unquote(t.text)) == "COMMENT")) {
+                end = std.num.min(end, std.num.max(line.start, t.start))
+            }
+            if i != 0 || t.text != "," || !sql[line.start..t.start].trim_view().is_empty() {
+                only_comments = false
+            }
+        }
+    }
+    if opts.ignore_lines && saw_comment && only_comments { line.start } else { end }
+}
+
+priv fn lt_overflow(sql: str, start: u64, end: u64, limit: u64) -> Option<Span> {
+    if end - start <= limit { return .None }
+    let col: u64 = 0
+    for (offset, _) in sql[start..end].char_indices() {
+        if col == limit {
+            let at = start + offset
+            return .Some(Span { start: at, end: at + std.text.decode_char(sql, at).len })
+        }
+        col += 1
+    }
+    .None
+}
+
+priv fn lt_long_lines(doc: LintInput, mut issues: Vec<Issue>) {
+    let opts = lt_long_options(doc)
+    let sql = doc.sql
+    if opts.limit == 0 || opts.limit >= sql.len() { return }
+    let jinja: Vec<Span> = []
+    let inspect_comments = opts.ignore_lines || opts.ignore_clauses
+    let tokens: Vec<Token> = if inspect_comments { lt_long_tokens(doc, mut jinja) } else { [] }
+    let fallback = if jinja.is_empty() {
+        doc.tokenizer_fallback && doc.rendered_sql.is_none()
+    } else { lex_failed(tokens, doc.dialect) }
+    let first = issues.len()
+    let edits: Vec<IssuePatchEdit> = []
+    let cursor: u64 = 0
+    let token: u64 = 0
+    let comment: u64 = 0
+    while cursor < sql.len() {
+        let start = cursor
+        let end = sql.find_from("\n", start) ?? sql.len()
+        cursor = end + 1
+        if end > start && sql.byte(end - 1) == '\r' { end -= 1 }
+        if end - start <= opts.limit && end - start <= 300 { continue }
+        let line = sql[start..end]
+        let effective = end
+        if fallback {
+            let text = line.trim_start_view()
+            if opts.ignore_lines && (text.starts_with("--") || text.starts_with("/*") || text.starts_with("{#")) {
+                effective = start
+            }
+        } else if inspect_comments {
+            while token < tokens.len() && tokens[token].end <= start { token += 1 }
+            while comment < jinja.len() && jinja[comment].end <= start { comment += 1 }
+            let limit = token
+            while limit < tokens.len() && tokens[limit].start < end { limit += 1 }
+            effective = lt_effective_line_end(sql, Span { start, end }, tokens.view_of()[token..limit],
+                jinja.view_of()[comment..], opts)
+        }
+        if lt_overflow(sql, start, effective, opts.limit) is .Some(span) {
+            issues.push(lt_issue("LINT_LT_005", "SQL contains excessively long lines.", 0, .Some(span), []))
+        }
+        if lt_rewrite_line(line, opts) is .Some(replacement) && replacement != line {
+            edits.push(IssuePatchEdit { span: Span { start, end }, replacement })
+        }
+    }
+    // LT05 reports every overflow at its first excess character, but attaches
+    // the document's complete set of safe rewrites to the first issue only.
+    if issues.len() > first && !edits.is_empty() {
+        issues[first].autofix = .Some(IssueAutofix { applicability: "safe", edits: move edits })
+    }
+}

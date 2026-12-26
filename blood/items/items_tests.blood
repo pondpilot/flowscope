@@ -1,0 +1,166 @@
+namespace flowscope
+
+priv fn items_fixture(sql: str) -> CompletionItemsResult fails { NotFound } {
+    let schema = SchemaMetadata {
+        default_schema: .Some("public"),
+        tables: [
+            SchemaTable { name: "users", schema: .Some("public"), columns: [
+                ColumnSchema { name: "id", data_type: .Some("integer") },
+                ColumnSchema { name: "age", data_type: .Some("int64") },
+                ColumnSchema { name: "email", data_type: .Some("varchar") },
+                ColumnSchema { name: "email_verified", data_type: .Some("bool") },
+            ] },
+            SchemaTable { name: "orders", schema: .Some("public"), columns: [
+                ColumnSchema { name: "id", data_type: .Some("integer") },
+                ColumnSchema { name: "total", data_type: .Some("decimal") },
+            ] },
+        ],
+    }
+    let request = CompletionRequest {
+        sql: sql.replace("|", ""), dialect: "duckdb", cursor_offset: sql.find("|")?, schema: .Some(schema),
+    }
+    completion_items_from_context(request, completion_context(request))
+}
+
+priv fn items_find(result: CompletionItemsResult, label: str) -> CompletionItem fails { NotFound } {
+    for item in result.items {
+        if item.label == label { return item.clone() }
+    }
+    fail NotFound {}
+}
+
+test "completion items distinguish table aliases, scoped names and schema qualifiers" {
+    let alias = items_fixture("SELECT U.em| FROM users u JOIN orders o ON u.id = o.id")?
+    assert alias.should_show && alias.items.len() == 4
+    assert alias.items[0].label == "email" && alias.items[0].score == 1400
+    assert alias.items[0].detail == .Some("varchar")
+    for item in alias.items { assert item.category == "column" && item.label == item.insert_text }
+    let nested = items_fixture("SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders u WHERE u.|)")?
+    assert nested.items.len() == 2
+    assert nested.items[1].label == "total"
+    let standalone = items_fixture("SELECT public.orders.|")?
+    assert standalone.items == nested.items
+    let schema = items_fixture("SELECT * FROM public.|")?
+    assert schema.items.len() == 2
+    assert schema.items[0] == CompletionItem {
+        label: "public.orders", insert_text: "orders", kind: "schemaTable", category: "schemaTable", score: 1000,
+    }
+}
+
+test "column matches retain unfiltered alternatives and break ties by label" {
+    let fallback = items_fixture("SELECT email|")?
+    assert fallback.items[0].label == "email" && fallback.items[0].score == 1500
+    assert fallback.items[1].label == "email_verified" && fallback.items[1].score == 1400
+    assert items_find(fallback, "orders.id")?.score == 1050
+    for item in fallback.items { assert !(item.category is "table" | "schemaTable") }
+    let joined = items_fixture("SELECT id| FROM users u JOIN orders o ON u.id = o.id")?
+    assert joined.items[0].label == "o.id" && joined.items[0].score == 1500
+    assert joined.items[1].label == "u.id" && joined.items[1].score == 1500
+}
+
+test "completion matches use full Unicode lowercasing and preserve tied input order" {
+    let schema = SchemaMetadata { tables: [SchemaTable {
+        name: "names",
+        columns: [
+            ColumnSchema { name: "İ" }, ColumnSchema { name: "i" }, ColumnSchema { name: "İsim" },
+            ColumnSchema { name: "ΟΔΟΣ" }, ColumnSchema { name: "οδος" }, ColumnSchema { name: "οδοσ" },
+        ],
+    }] }
+    let request = CompletionRequest {
+        sql: "SELECT n.İ FROM names n", dialect: "postgres", cursor_offset: "SELECT n.İ".len(), schema: .Some(schema),
+    }
+    let dotted = completion_items_from_context(request, completion_context(request))
+    assert dotted.items[0].label == "İ" && dotted.items[0].score == 1500
+    assert dotted.items[1].label == "İsim" && dotted.items[1].score == 1400
+    assert items_find(dotted, "i")?.score == 1050
+    request.sql = "SELECT n.ΟΔΟΣ FROM names n"
+    request.cursor_offset = "SELECT n.ΟΔΟΣ".len()
+    let sigma = completion_items_from_context(request, completion_context(request))
+    assert sigma.items[0].label == "ΟΔΟΣ" && sigma.items[0].score == 1500
+    assert sigma.items[1].label == "οδος" && sigma.items[1].score == 1500
+    assert items_find(sigma, "οδοσ")?.score == 1050
+}
+
+test "table candidates display aliases and insert only the missing part of a catalog name" {
+    let result = items_fixture("SELECT * FROM users u JOIN |")?
+    let alias = items_find(result, "u (users)")?
+    assert alias.insert_text == "u" && alias.detail == .Some("public.users") && alias.score == 1050
+    assert items_find(result, "public.orders")?.insert_text == "public.orders"
+    let request = CompletionRequest {
+        sql: "SELECT * FROM sales.", dialect: "duckdb", cursor_offset: 20,
+        schema: .Some(SchemaMetadata { tables: [
+            SchemaTable { catalog: .Some("sales"), schema: .Some("public"), name: "customers" },
+            SchemaTable { catalog: .Some("ops"), schema: .Some("public"), name: "logs" },
+        ] }),
+    }
+    let catalog = completion_items_from_context(request, completion_context(request))
+    assert catalog.items.len() == 1
+    assert catalog.items[0].label == "sales.customers" && catalog.items[0].insert_text == "customers"
+}
+
+test "completion includes derived columns and checks the dialect and qualifier for lateral aliases" {
+    let derived = items_fixture("SELECT * FROM (SELECT id AS order_id, total FROM orders) s WHERE s.|")?
+    assert derived.items.len() == 2
+    assert derived.items[0].label == "order_id" && derived.items[1].label == "total"
+    let request = CompletionRequest {
+        sql: "SELECT 1 AS amount, ", dialect: "duckdb", cursor_offset: 20,
+    }
+    let duckdb = completion_items_from_context(request, completion_context(request))
+    assert items_find(duckdb, "amount")?.detail == .Some("lateral alias")
+    request.dialect = "postgres"
+    let postgres = completion_items_from_context(request, completion_context(request))
+    assert postgres.should_show && !postgres.items.is_empty()
+    for item in postgres.items { assert item.label != "amount" }
+    let qualified = items_fixture("SELECT age AS years, u.| FROM users u")?
+    assert qualified.items.len() == 4
+    for item in qualified.items { assert item.label != "years" }
+}
+
+test "function signatures win deduplication and scores are statement-local" {
+    let plain = items_fixture("SELECT COUNT(*) FROM orders GROUP BY total; SELECT | FROM users")?
+    let sum = items_find(plain, "SUM")?
+    assert sum.score == 700 && !sum.clause_specific
+    assert sum.detail == .Some("SUM(this) → NUMERIC")
+    let seen: Set<str> = []
+    for item in plain.items { assert seen.insert("${item.category}:${item.label}:${item.insert_text}") }
+    let grouped = items_fixture("SELECT | FROM users GROUP BY 1")?
+    assert items_find(grouped, "SUM")?.score == 1050
+    let having = items_fixture("SELECT * FROM users GROUP BY 1 HAVING |")?
+    assert items_find(having, "SUM")?.score == 1150
+    let predicate = items_fixture("SELECT * FROM users WHERE ((age)) >= |")?
+    assert items_find(predicate, "SUM")?.score == 300
+    assert items_find(predicate, "email_verified")?.score == 1150
+    assert items_find(predicate, "email")?.score == 1000
+}
+
+test "window functions and FROM keyword respond to cursor position" {
+    let window = items_fixture("SELECT SUM(id) OVER (ORDER BY |) FROM users")?
+    assert items_find(window, "ROW_NUMBER")?.score == 1100
+    assert items_find(window, "ABS")?.score == 900
+    let after = items_fixture("SELECT SUM(id) OVER (PARTITION BY age), | FROM users")?
+    assert items_find(after, "ROW_NUMBER")?.score == 900
+    let prefix = items_fixture("SELECT f|")?
+    assert prefix.items[0].label == "FROM" && prefix.items[0].score == 1600
+    assert items_find(prefix, "FLOOR")?.score == 850
+    assert items_find(prefix, "FROM_BASE")?.score == 800
+    assert items_find(prefix, "SUM")?.detail.is_none()
+    for item in prefix.items {
+        if item.kind == "function" && item.detail.is_some() { assert item.label.starts_with("F") }
+    }
+}
+
+test "completion items propagate context errors and suppress empty schemas and token interiors" {
+    let request = CompletionRequest {
+        sql: "SELECT ", dialect: "generic", cursor_offset: 7, schema: .Some(SchemaMetadata {}),
+    }
+    let empty = completion_items_from_context(request, completion_context(request))
+    assert !empty.should_show && empty.items.is_empty() && empty.error.is_none()
+    request.cursor_offset = 8
+    let invalid = completion_items_from_context(request, completion_context(request))
+    assert !invalid.should_show && invalid.items.is_empty()
+    assert invalid.error == .Some("cursor_offset (8) exceeds SQL length (7)")
+    for sql in ["SELECT 'ab|c'", "SELECT 12|34", "SELECT /* a|b */", "SELECT \"My T|able\""] {
+        let result = items_fixture(sql)?
+        assert !result.should_show && result.items.is_empty() && result.token.is_some()
+    }
+}

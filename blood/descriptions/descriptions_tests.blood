@@ -1,0 +1,182 @@
+namespace flowscope
+
+priv fn desc_test_apply(mut result: AnalyzeResult, reg: Registry, statements: Vec<str>) {
+    let comments = Descriptions {}
+    for sql in statements { collect_descriptions(mut comments, lex(sql, reg.dialect), reg) }
+    apply_descriptions(mut result, comments, reg)
+}
+
+priv fn desc_test_customers(dialect: str, statements: Vec<str>) -> Vec<Option<str>> {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, dialect, mut issues)
+    let graph = AnalyzeResult {
+        nodes: [
+            Node { id: "t", node_type: "table", label: "customers" },
+            Node { id: "id", node_type: "column", label: "id" },
+            Node { id: "email", node_type: "column", label: "email" },
+        ]
+        edges: [
+            Edge { source: "t", target: "id", edge_type: "ownership" },
+            Edge { source: "t", target: "email", edge_type: "ownership" },
+        ]
+    }
+    desc_test_apply(mut graph, reg, statements)
+    graph.nodes.map { node => node.description.clone() }
+}
+
+test "descriptions follow source order across declarations and COMMENT ON statements" {
+    let descriptions = desc_test_customers("postgres", [
+        "COMMENT ON TABLE Customers IS '  Current state. '",
+        "CREATE TABLE customers (id INT, email VARCHAR(80) COMMENT 'outdated')",
+        "COMMENT IF EXISTS ON COLUMN customers.email IS 'Address; NULL means unset.'",
+    ])
+    assert descriptions == [.Some("Current state."), .None, .Some("Address; NULL means unset.")]
+}
+
+test "descriptions clear only the target of a NULL or Unicode blank comment" {
+    let descriptions = desc_test_customers("generic", [
+        "CREATE TABLE customers (id INT COMMENT 'ID', email TEXT COMMENT 'address') COMMENT='old'",
+        "COMMENT ON TABLE customers IS 'replacement'",
+        "COMMENT ON COLUMN customers.id IS NULL",
+        "COMMENT ON COLUMN customers.email IS '\u{a0} \u{3000}'",
+    ])
+    assert descriptions == [.Some("replacement"), .None, .None]
+    let cleared = desc_test_customers("postgres", [
+        "COMMENT ON TABLE customers IS 'deleted'",
+        "COMMENT ON TABLE customers IS NULL",
+        "COMMENT ON COLUMN customers.id IS '\u{2003}Key\u{3000}'",
+    ])
+    assert cleared == [.None, .Some("Key"), .None]
+}
+
+test "descriptions use the first table option and last column option within CREATE TABLE" {
+    let values = desc_test_customers("mysql", [
+        r#"CREATE TEMPORARY TABLE IF NOT EXISTS customers (
+            id DECIMAL(12,2) COMMENT 'old' COMMENT 'key',
+            email VARCHAR(80) COMMENT 'O''Brien'
+        ) ENGINE=InnoDB COMMENT='First' COMMENT 'Ignored'"#,
+    ])
+    assert values == [.Some("First"), .Some("key"), .Some("O'Brien")]
+    let escaped = desc_test_customers("mysql", [
+        r"CREATE TABLE customers (email TEXT COMMENT '100\% \_ok') COMMENT 'it\'s a\nline'",
+    ])
+    assert escaped == [.Some("it's a\nline"), .None, .Some(r"100\% \_ok")]
+}
+
+test "descriptions decode PostgreSQL escape strings, Unicode and literal dollar bodies" {
+    let values = desc_test_customers("postgres", [
+        r"CREATE TABLE customers (id INT COMMENT $note$ raw; \n $note$, email TEXT)",
+        r"COMMENT ON COLUMN customers.email IS U&'\+01F642'",
+        r"COMMENT ON TABLE customers IS E'It\'s \x61\012new \u00E9\U+0000021'",
+    ])
+    assert values == [.Some("It's a\nnew é!"), .Some(r"raw; \n"), .Some("🙂")]
+}
+
+test "descriptions ignore non-column SQL and preserve nested type boundaries" {
+    let values = desc_test_customers("generic", [
+        r#"-- COMMENT ON TABLE customers IS 'none'
+        CREATE TABLE customers (
+            id ARRAY<STRUCT<a INT, b TEXT>> COMMENT 'nested',
+            email TEXT DEFAULT 'COMMENT ''bogus'''
+        )"#,
+        "CREATE TABLE customers (id INT, email TEXT, INDEX idx (id) COMMENT 'index') WITH (comment='ignored')",
+        "/* COMMENT 'ignored' */ COMMENT ON SCHEMA customers IS 'ignored'",
+        "COMMENT ON COLUMN email IS 'unqualified'",
+        "COMMENT ON COLUMN other.email IS 'unrelated'",
+        "SELECT 'COMMENT ON TABLE customers IS ''string'''",
+    ])
+    assert values == [.None, .Some("nested"), .None]
+}
+
+test "descriptions preserve quoted COMMENT ON targets and normalize inline column labels" {
+    let values = desc_test_customers("postgres", [
+        r#"CREATE TABLE customers ("id" INT COMMENT 'inline', "email" TEXT COMMENT 'old')"#,
+        r#"COMMENT ON COLUMN customers."ID" IS 'other case'"#,
+        r#"COMMENT ON COLUMN customers."email" IS 'new'"#,
+    ])
+    assert values == [.None, .Some("inline"), .Some("new")]
+}
+
+test "descriptions allow table options after storage and row format clauses" {
+    let values = desc_test_customers("generic", [
+        r#"CREATE TABLE customers (id INT COMMENT 'id')
+            ROW FORMAT DELIMITED NULL DEFINED AS 'unknown'
+            STORED AS PARQUET COMMENT 'table'"#,
+    ])
+    assert values == [.Some("table"), .Some("id"), .None]
+}
+
+test "descriptions distinguish Snowflake column groups from tags and clustering" {
+    let values = desc_test_customers("snowflake", [
+        r"CREATE TABLE customers WITH TAG (tag='x') CLUSTER BY (id) (id INT COMMENT $$id$$) COMMENT=$$table$$",
+        "CREATE VIEW customers COMMENT='view' AS SELECT 1 AS id",
+    ])
+    assert values == [.Some("table"), .Some("id"), .None]
+}
+
+test "Snowflake CTAS descriptions resume after the query and skip comment predicates" {
+    let values = desc_test_customers("snowflake", [
+        "CREATE TABLE customers AS SELECT 1 AS id FROM src WHERE comment='filter' COMMENT='table'",
+    ])
+    assert values == [.Some("table"), .None, .None]
+    let query_only = desc_test_customers("snowflake", [
+        "CREATE TABLE customers AS SELECT 1 AS id FROM src WHERE comment='filter'",
+    ])
+    assert query_only == [.None, .None, .None]
+    let both = desc_test_customers("snowflake", [
+        r#"CREATE TABLE customers (id INT COMMENT 'old') COMMENT='first'
+            AS SELECT 1 AS id (id INT COMMENT 'new') COMMENT='second'"#,
+    ])
+    assert both == [.Some("first"), .Some("new"), .None]
+}
+
+test "descriptions match Snowflake identifier expressions as a single path segment" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, "snowflake", mut issues)
+    let graph = AnalyzeResult {
+        nodes: [
+            Node { id: "t", node_type: "table", label: "t" },
+            Node { id: "x", node_type: "column", label: "IDENTIFIER('X' || 'Y')" },
+        ]
+        edges: [Edge { source: "t", target: "x", edge_type: "ownership" }]
+    }
+    desc_test_apply(mut graph, reg, ["COMMENT ON COLUMN t.IDENTIFIER('X'||'Y') IS 'field'"])
+    assert graph.nodes[1].description == .Some("field")
+}
+
+test "descriptions resolve schema search paths and follow only relation ownership" {
+    let issues: Vec<Issue> = []
+    let schema = SchemaMetadata {
+        tables: [
+            SchemaTable { name: "orders", schema: .Some("public") },
+            SchemaTable { name: "orders", schema: .Some("archive") },
+        ]
+        search_path: .Some([SchemaNamespaceHint { schema: "archive" }])
+    }
+    let reg = schema_new(.Some(schema), "postgres", mut issues)
+    let graph = AnalyzeResult {
+        nodes: [
+            Node { id: "a", node_type: "table", label: "orders", qualified_name: .Some("public.orders") },
+            Node { id: "b", node_type: "view", label: "orders", qualified_name: .Some("archive.orders") },
+            Node { id: "c", node_type: "cte", label: "orders" },
+            Node { id: "x", node_type: "column", label: "id" },
+            Node { id: "y", node_type: "column", label: "id" },
+            Node { id: "z", node_type: "column", label: "id" },
+            Node { id: "saved", node_type: "column", label: "id", description: .Some("existing") },
+        ]
+        edges: [
+            Edge { source: "a", target: "x", edge_type: "ownership" },
+            Edge { source: "b", target: "y", edge_type: "ownership" },
+            Edge { source: "c", target: "z", edge_type: "ownership" },
+            Edge { source: "b", target: "z", edge_type: "derivation" },
+            Edge { source: "b", target: "saved", edge_type: "ownership" },
+        ]
+    }
+    desc_test_apply(mut graph, reg, [
+        "COMMENT ON TABLE orders IS 'history'",
+        "COMMENT ON COLUMN public /*qualified*/ . orders . ID IS 'current id'",
+        "COMMENT ON COLUMN orders.id IS 'old id'",
+    ])
+    let values = graph.nodes.map { node => node.description.clone() }
+    assert values == [.None, .Some("history"), .None, .Some("current id"), .Some("old id"), .None, .Some("existing")]
+}

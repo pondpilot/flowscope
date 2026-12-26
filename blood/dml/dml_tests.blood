@@ -1,0 +1,415 @@
+namespace flowscope
+
+priv fn dml_test_context(dialect: str, schema: Option<SchemaMetadata>) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(schema, dialect, mut issues)
+    Context { reg, issues, index: 3 }
+}
+
+priv fn dml_test_sql(mut ctx: Context, sql: str, kind: str) {
+    let tokens = lex(sql, ctx.reg.dialect)
+    analyze_dml(mut ctx, tokens, kind)
+    assert ctx.scopes.is_empty()
+}
+
+test "DML rename inherits catalog and schema, retaining the original spelling and name spans" {
+    let ctx = dml_test_context("generic", .None)
+    dml_test_sql(mut ctx, "ALTER TABLE Catalog.Sales.OldName RENAME TO NewName", "ALTER_TABLE")
+    assert ctx.nodes.len() == 2
+    assert ctx.nodes[0].qualified_name == .Some("catalog.sales.oldname")
+    assert ctx.nodes[0].label == "OldName"
+    assert ctx.nodes[0].name_spans == [Span { start: 26, end: 33 }]
+    assert ctx.nodes[1].qualified_name == .Some("catalog.sales.newname")
+    assert ctx.nodes[1].label == "NewName"
+    assert ctx.nodes[1].name_spans == [Span { start: 44, end: 51 }]
+    assert ctx.edges.len() == 1
+    assert ctx.edges[0].source == ctx.nodes[0].id
+    assert ctx.edges[0].target == ctx.nodes[1].id
+    assert ctx.edges[0].operation == .Some("RENAME")
+    assert ctx.tracker.consumed[0].canonical == "catalog.sales.oldname"
+    assert ctx.tracker.produced.lookup("catalog.sales.newname") == .Some(3)
+}
+
+test "DML COPY distinguishes direction, stage paths, and optional columns" {
+    let ctx = dml_test_context("postgres", .None)
+    dml_test_sql(mut ctx, "COPY Users (a, b) FROM STDIN", "COPY")
+    assert ctx.tracker.produced.lookup("users") == .Some(3)
+    dml_test_sql(mut ctx, "COPY public.products (sku, price) TO STDOUT", "COPY")
+    assert ctx.tracker.consumed[0].canonical == "public.products"
+    let snow = dml_test_context("snowflake", .None)
+    dml_test_sql(mut snow, "COPY INTO analytics.sales FROM @in_stage/path", "COPY")
+    dml_test_sql(mut snow, "COPY INTO @out_stage/reports FROM analytics.orders", "COPY")
+    assert snow.nodes.len() == 2
+    assert snow.nodes[0].label == "sales"
+    assert snow.tracker.produced.lookup("ANALYTICS.SALES") == .Some(3)
+    assert snow.tracker.consumed[0].canonical == "ANALYTICS.ORDERS"
+}
+
+test "DML DROP removes implied tables and local producers while preserving imported metadata" {
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "raw" }] }
+    let ctx = dml_test_context("generic", .Some(schema))
+    let view = ResolvedSchemaTable { name: "reports.v", columns: [ColumnSchema { name: "id" }] }
+    schema_register(mut ctx.reg, view, false, mut ctx.issues)
+    record_produced(mut ctx, "raw", "table")
+    record_produced(mut ctx, "reports.v", "view")
+    dml_test_sql(mut ctx, "DROP INDEX raw", "DROP")
+    assert ctx.tracker.produced.contains("raw")
+    dml_test_sql(mut ctx, "DROP MATERIALIZED VIEW reports.v", "DROP")
+    assert ctx.tracker.produced.contains("reports.v") && schema_lookup(ctx.reg, "reports.v").is_some()
+    dml_test_sql(mut ctx, "DROP VIEW IF EXISTS reports.V, raw CASCADE", "DROP")
+    assert ctx.tracker.produced.is_empty() && ctx.tracker.kinds.is_empty()
+    assert schema_lookup(ctx.reg, "reports.v").is_none()
+    assert schema_lookup(ctx.reg, "raw").is_some()
+    assert ctx.nodes.is_empty() && ctx.edges.is_empty()
+
+    let fixed = dml_test_context("generic", .Some(SchemaMetadata { allow_implied: false }))
+    record_produced(mut fixed, "t", "table")
+    dml_test_sql(mut fixed, "DROP TABLE t", "DROP")
+    assert fixed.tracker.produced.contains("t")
+}
+
+test "DML ALTER ignores column changes and preserves explicitly qualified rename destinations" {
+    let ctx = dml_test_context("generic", .None)
+    dml_test_sql(mut ctx, "ALTER TABLE a.t RENAME COLUMN x TO y, ADD COLUMN z INT", "ALTER_TABLE")
+    assert ctx.nodes.is_empty()
+    dml_test_sql(mut ctx, r#"ALTER TABLE a.t RENAME AS b."New.Table""#, "ALTER_TABLE")
+    assert ctx.nodes[1].label == "\"New.Table\""
+    assert ctx.nodes[1].qualified_name == .Some("b.New.Table")
+    assert ctx.nodes[1].name_spans == [Span { start: 29, end: 38 }]
+}
+
+test "DML INSERT VALUES uses the declared spelling and no schema search path" {
+    let schema = SchemaMetadata { default_schema: .Some("staging") }
+    let ctx = dml_test_context("postgres", .Some(schema))
+    dml_test_sql(mut ctx, r#"INSERT INTO "Mixed" (a,b) VALUES (1,2), (3,4)"#, "INSERT")
+    assert ctx.nodes.len() == 1
+    assert ctx.nodes[0].label == "\"Mixed\""
+    assert ctx.nodes[0].qualified_name == .Some("Mixed")
+    assert ctx.nodes[0].name_spans == [Span { start: 13, end: 18 }]
+    assert ctx.tracker.produced.lookup("Mixed") == .Some(ctx.index)
+}
+
+test "DML UPDATE expands schema before scalar assignment targets and preserves tuple semantics" {
+    let schema = SchemaMetadata {
+        default_schema: .Some("public")
+        tables: [SchemaTable {
+            name: "users", schema: .Some("public")
+            columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "name" }]
+        }]
+    }
+    let ctx = dml_test_context("postgres", .Some(schema))
+    ctx.column_lineage = false
+    dml_test_sql(mut ctx, "UPDATE users u SET name = 'a', (a,b) = (1,2), FLAG = true WHERE u.id=1", "UPDATE")
+    assert ctx.nodes.len() == 4 && ctx.edges.len() == 3
+    assert ctx.nodes[0].qualified_name == .Some("public.users")
+    assert ctx.nodes[0].resolution_source == .Some("imported")
+    assert ctx.nodes[1].qualified_name == .Some("public.users.id")
+    assert ctx.nodes[2].qualified_name == .Some("public.users.name")
+    assert ctx.nodes[3].label == "flag" && ctx.nodes[3].qualified_name.is_none()
+    assert ctx.nodes[0].filters.is_empty()
+    assert ctx.tracker.produced.lookup("public.users") == .Some(3)
+    for edge in ctx.edges {
+        assert edge.edge_type == "ownership" && edge.source == ctx.nodes[0].id
+    }
+}
+
+test "DML DELETE revisits the target and registers a USING source without an extra instance" {
+    let ctx = dml_test_context("postgres", .None)
+    dml_test_sql(mut ctx, "DELETE FROM sales.orders AS o USING archive a WHERE o.id = a.id", "DELETE")
+    assert ctx.nodes.len() == 2 && ctx.edges.len() == 2
+    assert ctx.edges[0].source == ctx.nodes[0].id && ctx.edges[0].target == ctx.nodes[0].id
+    assert ctx.edges[1].source == ctx.nodes[1].id && ctx.edges[1].target == ctx.nodes[0].id
+    assert ctx.tracker.produced.contains("sales.orders")
+    assert !ctx.tracker.produced.contains("archive")
+}
+
+test "DML MERGE distinguishes CASE from actions and deduplicates SET and INSERT targets" {
+    let ctx = dml_test_context("oracle", .None)
+    dml_test_sql(mut ctx, "MERGE INTO store.t t USING stage.s s ON (t.id=s.id) WHEN MATCHED AND s.ok=1 THEN UPDATE SET t.x=CASE WHEN s.new=1 THEN s.x ELSE t.x END, t.y=coalesce(s.y,0) WHEN NOT MATCHED THEN INSERT (id,x,y) VALUES (s.id,s.x,s.y)", "MERGE")
+    assert ctx.nodes.len() == 5 && ctx.edges.len() == 4
+    assert ctx.nodes[0].qualified_name == .Some("STORE.T")
+    assert ctx.nodes[1].qualified_name == .Some("STAGE.S")
+    assert ctx.nodes[2].label == "X" && ctx.nodes[3].label == "Y" && ctx.nodes[4].label == "ID"
+    assert ctx.edges[0].edge_type == "data_flow"
+    assert ctx.edges[0].source == ctx.nodes[1].id && ctx.edges[0].target == ctx.nodes[0].id
+    for i in 1..4 {
+        assert ctx.edges[i].edge_type == "ownership" && ctx.edges[i].target == ctx.nodes[i + 1].id
+    }
+}
+
+test "DML BigQuery target paths use only the final component for labels and spans" {
+    let ctx = dml_test_context("bigquery", .None)
+    dml_test_sql(mut ctx, "INSERT INTO `my-project.foo.bar` SELECT id FROM `raw.dataset.tbl`", "INSERT")
+    assert ctx.nodes[0].label == "`bar`"
+    assert ctx.nodes[0].qualified_name == .Some("my-project.foo.bar")
+    assert ctx.nodes[0].name_spans == [Span { start: 28, end: 31 }]
+    let update = dml_test_context("bigquery", .None)
+    dml_test_sql(mut update, "UPDATE `p.d.t` AS t SET x=2 WHERE t.id=3", "UPDATE")
+    assert update.nodes[0].name_spans == [Span { start: 12, end: 13 }]
+}
+
+test "DML INSERT forwards the CTE query to the target and ignores ON CONFLICT and RETURNING" {
+    let ctx = dml_test_context("postgres", .None)
+    let sql = "INSERT INTO dst(id) WITH c AS (SELECT s.id FROM src s) SELECT c.id FROM c ON CONFLICT (id) DO UPDATE SET id=(SELECT id FROM ignored) RETURNING (SELECT id FROM other)"
+    dml_test_sql(mut ctx, sql, "INSERT")
+    assert ctx.nodes.len() == 6 && ctx.edges.len() == 7
+    assert ctx.nodes[1].node_type == "cte" && ctx.nodes[1].label == "c"
+    assert ctx.nodes[2].label == "src"
+    assert ctx.edges[0].source == ctx.nodes[2].id && ctx.edges[0].target == ctx.nodes[1].id
+    assert ctx.edges[4].source == ctx.nodes[1].id && ctx.edges[4].target == ctx.nodes[0].id
+    assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "src"
+}
+
+test "DML UPDATE keeps FROM join metadata distinct from joins on the target" {
+    let ctx = dml_test_context("postgres", .None)
+    let sql = "UPDATE dst d SET d.v=s.v FROM src s LEFT JOIN flag f ON s.id=f.id WHERE d.id=s.id RETURNING d.v"
+    dml_test_sql(mut ctx, sql, "UPDATE")
+    assert ctx.edges.len() == 3 && ctx.nodes.len() == 4
+    assert ctx.edges[1].operation == .Some("LEFT_JOIN")
+    assert ctx.edges[1].join_type == .Some("LEFT")
+    assert ctx.edges[1].join_condition == .Some("s.id = f.id")
+    assert ctx.foreign_keys.contains(foreign_key_id("src", "id"))
+    assert ctx.foreign_keys.contains(foreign_key_id("flag", "id"))
+
+    let mysql = dml_test_context("mysql", .None)
+    dml_test_sql(mut mysql, "UPDATE dst d JOIN src s ON d.id=s.id SET d.v=s.v WHERE d.id=2", "UPDATE")
+    assert mysql.edges[0].operation == .Some("JOIN")
+    assert mysql.edges[0].join_type.is_none() && mysql.edges[0].join_condition.is_none()
+    assert mysql.foreign_keys.is_empty()
+}
+
+test "DML DELETE resolves multiple targets from aliases and visits every source per target" {
+    let ctx = dml_test_context("mysql", .None)
+    dml_test_sql(mut ctx, "DELETE o,c FROM orders o INNER JOIN customers c ON o.cl=c.id WHERE o.n=6", "DELETE")
+    assert ctx.tracker.produced.contains("orders") && ctx.tracker.produced.contains("customers")
+    assert ctx.nodes.len() == 2 && ctx.edges.len() == 4
+    for i in 0..4 {
+        assert ctx.edges[i].source == ctx.nodes[i % 2].id
+        assert ctx.edges[i].target == ctx.nodes[i / 2].id
+    }
+    assert ctx.edges[1].join_condition == .Some("o.cl = c.id")
+}
+
+test "DML DELETE separates USING sources from JOIN USING constraints" {
+    let ctx = dml_test_context("postgres", .None)
+    let sql = "DELETE FROM dest d USING (src s LEFT JOIN extra e ON e.id=s.id) WHERE d.id=s.id"
+    dml_test_sql(mut ctx, sql, "DELETE")
+    assert ctx.edges.len() == 3 && ctx.nodes.len() == 3
+    assert ctx.edges[2].join_condition == .Some("e.id = s.id")
+    let joined = dml_test_context("generic", .None)
+    dml_test_sql(mut joined, "DELETE FROM dest JOIN src USING (id) WHERE dest.id=2", "DELETE")
+    assert joined.edges[1].join_condition == .Some("USING (id)")
+}
+
+test "DML MERGE analyzes WHEN predicates after assigning target columns and skips DELETE WHERE" {
+    let ctx = dml_test_context("oracle", .None)
+    let sql = "MERGE INTO dest d USING (SELECT id,x FROM src) s ON (d.id=s.id) WHEN MATCHED AND EXISTS (SELECT 1 FROM active) THEN UPDATE SET d.x=s.x DELETE WHERE EXISTS (SELECT 1 FROM ignored) WHEN NOT MATCHED THEN INSERT(id,x) VALUES(s.id,s.x)"
+    dml_test_sql(mut ctx, sql, "MERGE")
+    assert ctx.nodes[1].node_type == "cte"
+    assert ctx.nodes[1].span == .Some(Span { start: 47, end: 48 })
+    assert ctx.nodes[7].label == "X" && ctx.nodes[8].label == "ID"
+    assert ctx.nodes[9].qualified_name == .Some("ACTIVE")
+    assert !ctx.table_node_ids.contains("IGNORED")
+}
+
+test "DML UNLOAD parses every embedded statement before recording any lineage" {
+    for query in ["SELECT * FROM t; SELECT * FROM WHERE invalid syntax", "SELECT 1; /* unfinished"] {
+        let ctx = dml_test_context("redshift", .None)
+        dml_test_sql(mut ctx, "UNLOAD ('$query') TO 's3://out'", "UNLOAD")
+        assert ctx.nodes.is_empty() && ctx.edges.is_empty() && ctx.tracker.consumed.is_empty()
+        assert ctx.issues.len() == 1
+        assert ctx.issues[0].code == "PARSE_ERROR" && ctx.issues[0].severity == "warning"
+        assert ctx.issues[0].statement_index == .Some(3)
+    }
+}
+
+test "DML UNLOAD maps derived alias offsets through escaped quotes and hides literal table spans" {
+    let ctx = dml_test_context("redshift", .None)
+    let sql = "UNLOAD ('SELECT q.id FROM (SELECT id FROM src WHERE v = ''yes'') q') TO 's3://bucket/out'"
+    dml_test_sql(mut ctx, sql, "UNLOAD")
+    assert ctx.nodes[0].span == .Some(Span { start: 65, end: 66 })
+    assert ctx.nodes[1].name_spans.is_empty() && ctx.tracker.consumed[0].canonical == "src"
+    let direct = dml_test_context("redshift", .None)
+    dml_test_sql(mut direct, "UNLOAD (SELECT id FROM events) TO 's3://out'", "UNLOAD")
+    assert direct.nodes[0].name_spans == [Span { start: 23, end: 29 }]
+}
+
+test "DML COPY treats a quoted table name as a load and skips FROM inside stage paths" {
+    let ctx = dml_test_context("snowflake", .None)
+    dml_test_sql(mut ctx, "COPY INTO 'table' FROM @stage", "COPY")
+    assert ctx.tracker.produced.contains("table") && ctx.tracker.consumed.is_empty()
+    dml_test_sql(mut ctx, "COPY INTO @out/from/path FROM db.events", "COPY")
+    assert ctx.tracker.consumed[0].canonical == "DB.EVENTS"
+}
+
+test "DML INSERT renders ClickHouse function targets as a single object name" {
+    let ctx = dml_test_context("clickhouse", .None)
+    dml_test_sql(mut ctx, "INSERT INTO FUNCTION remote('host', 'db.tbl') SELECT id FROM t", "INSERT")
+    assert ctx.nodes[0].label == "FUNCTION remote('host', 'db.tbl')"
+    assert ctx.nodes[0].name_spans == [Span { start: 12, end: 45 }]
+    assert ctx.edges[0].target == ctx.nodes[0].id
+}
+
+test "DML named sources honor Snowflake omitted schemas and dynamic object names" {
+    let ctx = dml_test_context("snowflake", .None)
+    let sql = "UPDATE db..t d SET d.x=s.x FROM IDENTIFIER('src') s WHERE d.id=s.id"
+    dml_test_sql(mut ctx, sql, "UPDATE")
+    assert ctx.nodes[0].qualified_name == .Some("DB.T")
+    assert ctx.nodes[1].qualified_name == .Some("IDENTIFIER('SRC')")
+    assert ctx.nodes[1].name_spans == [Span { start: 32, end: 49 }]
+    assert ctx.edges[0].source == ctx.nodes[1].id && ctx.edges[0].target == ctx.nodes[0].id
+    let deleted = dml_test_context("snowflake", .None)
+    dml_test_sql(mut deleted, "DELETE FROM db..t", "DELETE")
+    assert deleted.nodes.len() == 1 && deleted.edges[0].source == deleted.edges[0].target
+}
+
+test "DML recognizes string-delimited identifiers in table and assignment positions" {
+    let ctx = dml_test_context("mysql", .None)
+    let sql = r#"MERGE INTO "Sales"."User" t USING "S" s ON s.id=t.id WHEN MATCHED THEN UPDATE SET t."Case"=s.v"#
+    // The standard token index skips double-quoted string tokens in MySQL.
+    ctx.identifier_spans.insert("s", Span { start: 38, end: 39 })
+    dml_test_sql(mut ctx, sql, "MERGE")
+    assert ctx.nodes[0].qualified_name == .Some("Sales.User")
+    assert ctx.nodes[1].name_spans == [Span { start: 35, end: 36 }]
+    assert ctx.nodes[2].label == "Case"
+    assert (ctx.implied_columns.any { c => c.table == "Sales.User" && c.column == "Case" })
+}
+
+test "DML preserves table aliases through parentheses on both sides of a mutation" {
+    let update = dml_test_context("generic", .None)
+    dml_test_sql(mut update, "UPDATE ((users)) AS u SET u.x=s.x FROM (src s) WHERE u.id=s.id", "UPDATE")
+    assert update.tracker.produced.contains("users")
+    assert update.table_aliases.lookup("u") == .Some("users")
+    assert update.table_aliases.lookup("s") == .Some("src")
+    assert update.edges[0].source == update.nodes[1].id && update.edges[0].target == update.nodes[0].id
+    assert update.edges[1].edge_type == "ownership" && update.edges[1].source == update.nodes[0].id
+    let deleted = dml_test_context("snowflake", .None)
+    dml_test_sql(mut deleted, "DELETE FROM (users) AS u WHERE u.id=1", "DELETE")
+    assert deleted.tracker.produced.contains("USERS")
+    assert deleted.edges.len() == 1 && deleted.edges[0].source == deleted.edges[0].target
+}
+
+test "DML function and derived targets are visited without creating a table to write" {
+    let table_fn = dml_test_context("generic", .None)
+    dml_test_sql(mut table_fn, "UPDATE TABLE(fn()) AS u SET u.x=1", "UPDATE")
+    assert table_fn.tracker.produced.is_empty() && table_fn.edges.is_empty()
+    assert table_fn.nodes.len() == 1 && table_fn.nodes[0].label == "x"
+    assert table_fn.issues[0].code == "UNSUPPORTED_SYNTAX"
+    let derived = dml_test_context("generic", .None)
+    dml_test_sql(mut derived, "UPDATE (SELECT id FROM users) u JOIN x ON u.id=x.id SET u.a=x.a", "UPDATE")
+    assert derived.tracker.produced.is_empty() && derived.joins.len() == 1
+    assert derived.nodes[4].name_spans == [Span { start: 37, end: 38 }, Span { start: 47, end: 48 }]
+    assert derived.foreign_keys.contains(foreign_key_id("x", "id"))
+}
+
+test "DML contextual keywords are names in table, alias and assignment positions" {
+    let update = dml_test_context("generic", .None)
+    dml_test_sql(mut update, "UPDATE set SET where=1, from=2, flag=a IS NOT DISTINCT FROM b FROM src", "UPDATE")
+    assert update.nodes.len() == 5 && update.nodes[0].label == "set" && update.nodes[1].label == "src"
+    assert update.nodes[2].label == "where" && update.nodes[3].label == "from" && update.nodes[4].label == "flag"
+    let operator = dml_test_context("generic", .None)
+    dml_test_sql(mut operator, "UPDATE not SET v=1", "UPDATE")
+    assert operator.nodes.len() == 2 && operator.nodes[0].label == "not"
+    let deleted = dml_test_context("generic", .None)
+    dml_test_sql(mut deleted, "DELETE FROM t AS using USING u WHERE t.id=u.id", "DELETE")
+    assert deleted.nodes.len() == 2 && deleted.table_aliases.lookup("using") == .Some("t")
+    let merge = dml_test_context("generic", .None)
+    let sql = "MERGE INTO using d USING on s ON d.id=s.id WHEN MATCHED THEN UPDATE SET when=2,where=3,then=4"
+    dml_test_sql(mut merge, sql, "MERGE")
+    assert merge.nodes.len() == 5 && merge.nodes[0].label == "using" && merge.nodes[1].label == "on"
+    assert merge.nodes[2].label == "when" && merge.nodes[3].label == "where" && merge.nodes[4].label == "then"
+}
+
+test "DML dialects distinguish COPY and INSERT modifiers from ordinary table names" {
+    let pg = dml_test_context("postgres", .None)
+    dml_test_sql(mut pg, "COPY into (id) TO STDOUT", "COPY")
+    assert pg.tracker.consumed[0].canonical == "into"
+    dml_test_sql(mut pg, "INSERT ignore SELECT id FROM src", "INSERT")
+    assert pg.tracker.produced.contains("ignore")
+    let mysql = dml_test_context("mysql", .None)
+    dml_test_sql(mut mysql, "INSERT HIGH_PRIORITY IGNORE INTO dest SELECT id FROM src", "INSERT")
+    assert mysql.tracker.produced.contains("dest")
+}
+
+test "DML RENAME handles Snowflake dynamic and omitted-schema destinations" {
+    let ctx = dml_test_context("snowflake", .None)
+    dml_test_sql(mut ctx, "ALTER TABLE identifier('t') RENAME TO identifier('v')", "ALTER_TABLE")
+    assert ctx.nodes[0].name_spans == [Span { start: 12, end: 27 }]
+    assert ctx.nodes[1].name_spans == [Span { start: 38, end: 53 }]
+    assert ctx.tracker.produced.contains("IDENTIFIER('V')")
+    let db = dml_test_context("snowflake", .None)
+    dml_test_sql(mut db, "ALTER TABLE db..t RENAME TO db..t2", "ALTER_TABLE")
+    assert db.nodes[1].qualified_name == .Some("DB.T2") && db.nodes[1].label == "t2"
+}
+
+test "DML BigQuery splits quoted assignment paths for ownership and qualified validation" {
+    let ctx = dml_test_context("bigquery", .None)
+    let sql = "UPDATE dest t SET `t.x`=s.x, (`t.a`,`t.b`)=(s.a,s.b) FROM src s WHERE t.id=s.id"
+    dml_test_sql(mut ctx, sql, "UPDATE")
+    assert ctx.nodes.len() == 3 && ctx.nodes[2].label == "x"
+    for name in ["x", "a", "b"] {
+        assert (ctx.implied_columns.any { c => c.table == "dest" && c.column == name })
+    }
+}
+
+test "DML Snowflake omits dynamic components when resolving assignment identifiers" {
+    let update = dml_test_context("snowflake", .None)
+    let sql = "UPDATE dest t SET t.IDENTIFIER('x')=s.x, IDENTIFIER('t').val=s.val FROM src s"
+    dml_test_sql(mut update, sql, "UPDATE")
+    assert update.nodes.len() == 3 && update.nodes[2].label == "VAL"
+    assert (update.implied_columns.all { c => c.table == "SRC" })
+    let merge = dml_test_context("snowflake", .None)
+    let insert = "MERGE INTO dest t USING src s ON t.id=s.id WHEN NOT MATCHED THEN INSERT (t.IDENTIFIER('x'), IDENTIFIER('v')) VALUES(s.id,s.v)"
+    dml_test_sql(mut merge, insert, "MERGE")
+    assert merge.nodes.len() == 3 && merge.nodes[2].label == "T"
+}
+
+test "DML nested self-joins reuse one statement-level table identity" {
+    let ctx = dml_test_context("generic", .None)
+    let sql = "UPDATE dst d SET d.v=s.v FROM (src s JOIN src e ON e.id=s.id) JOIN src l ON l.id=e.id WHERE d.id=s.id"
+    dml_test_sql(mut ctx, sql, "UPDATE")
+    assert ctx.joins.is_empty() && ctx.nodes.len() == 3 && ctx.edges.len() == 2
+    assert ctx.nodes[1].label == "src" && ctx.nodes[1].name_spans.len() == 3
+    assert ctx.edges[0].source == ctx.nodes[1].id && ctx.edges[0].target == ctx.nodes[0].id
+}
+
+test "DML Snowflake applies nested join constraints in inner-to-outer order" {
+    let ctx = dml_test_context("snowflake", .None)
+    let sql = "DELETE FROM dst d USING src s JOIN extra e JOIN logs l ON e.id=l.id ON s.id=e.id WHERE d.id=s.id"
+    dml_test_sql(mut ctx, sql, "DELETE")
+    assert ctx.edges[2].join_condition == .Some("s.id = e.id")
+    assert ctx.edges[3].join_condition == .Some("e.id = l.id")
+    let key = foreign_key_id("EXTRA", "id")
+    assert ctx.foreign_keys.lookup(key) == .Some(ForeignKeyRef { table: "SRC", column: "id" })
+}
+
+test "DML UNLOAD analyzes only queries across embedded statement boundaries" {
+    let ctx = dml_test_context("redshift", .None)
+    let sql = "UNLOAD ('SELECT id FROM t WHERE v=''a;b''; DELETE FROM ignored; SELECT id FROM u') TO 's3://out'"
+    dml_test_sql(mut ctx, sql, "UNLOAD")
+    assert ctx.nodes.len() == 5 && ctx.nodes[0].label == "t" && ctx.nodes[3].label == "u"
+    assert ctx.nodes[2].qualified_name == .Some("t.id") && ctx.nodes[4].qualified_name == .Some("u.id")
+    assert ctx.edges.len() == 4 && ctx.edges[1].target == ctx.edges[3].target
+    assert ctx.tracker.consumed.len() == 2 && ctx.tracker.produced.is_empty()
+    assert ctx.issues.is_empty()
+}
+
+test "DML recognizes administrative statements without changing lineage" {
+    let ctx = dml_test_context("generic", .None)
+    record_produced(mut ctx, "t", "table")
+    dml_test_sql(mut ctx, "TRUNCATE TABLE t", "TRUNCATE")
+    dml_test_sql(mut ctx, "ALTER VIEW t AS SELECT * FROM src", "ALTER_VIEW")
+    dml_test_sql(mut ctx, "EXPLAIN UPDATE t SET x=3", "EXPLAIN")
+    assert ctx.tracker.produced.contains("t") && ctx.tracker.consumed.is_empty()
+    assert ctx.nodes.is_empty() && ctx.edges.is_empty() && ctx.issues.is_empty()
+}
+
+test "DML MERGE visits every explicitly marked VALUES row" {
+    let ctx = dml_test_context("mysql", .None)
+    let sql = "MERGE INTO dest d USING src s ON d.id=s.id WHEN NOT MATCHED THEN INSERT(id,v) VALUES ROW(s.id,s.x), ROW(s.id,s.y)"
+    dml_test_sql(mut ctx, sql, "MERGE")
+    assert ctx.nodes.len() == 4 && ctx.nodes[2].label == "id" && ctx.nodes[3].label == "v"
+    for name in ["x", "y"] {
+        assert (ctx.implied_columns.any { c => c.table == "src" && c.column == name })
+    }
+}

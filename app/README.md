@@ -13,37 +13,27 @@ The official web interface for FlowScope. This application demonstrates the full
 
 ## Development
 
-This project uses Vite and React.
+Install the [workspace prerequisites](../docs/workspace-structure.md#prerequisites)
+and run these commands from the repository root.
 
-### Prerequisites
-
-- Node.js 18+
-- Yarn
-
-### Setup
-
-```bash
-yarn install
+```sh
+just install
+just dev
 ```
 
-### Running Locally
-
-```bash
-yarn dev
-```
-
-This will start the development server at `http://localhost:5173`.
+The recipe builds the Blood module and starts Vite on
+[localhost:3000](http://localhost:3000/) by default. Restart it after engine
+changes. Run `just build-app` for production assets or `just build-cli` to
+embed them in the standalone binary.
 
 ### Architecture
 
-The browser WASM artifact has one canonical home: `packages/core/wasm/`. The
-`@pondpilot/flowscope-core` loader dynamically imports the generated glue, and
-Vite emits the referenced `.wasm` file as a single hashed asset for both the dev
-server and production build. Do not copy WASM into `app/public`; public assets
-are copied verbatim and would duplicate the package-owned bytes. CLI serve mode
-embeds the same `app/dist` output, so it follows this loading path without a
-second WASM copy. The VS Code extension intentionally uses its separate
-Node-target build under `vscode/wasm-node/`.
+[The public package](../packages/core/README.md) owns the JavaScript adapter
+and its sibling WebAssembly binary. Vite emits a single hashed module in
+production. The browser and the analysis worker use the same module for
+analysis, editor operations and reports. The build also copies the engine
+notices and app license. The CLI serves the same assets from its embedded
+archive.
 
 The default editor, Dagre graph, and analysis worker are startup features.
 Non-default analysis tabs, ELK layout, Librarian, share dialogs, PNG export,

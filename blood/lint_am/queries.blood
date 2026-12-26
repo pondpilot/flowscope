@@ -1,0 +1,372 @@
+namespace flowscope
+
+// Keep the recursive query and table walks bounded on partial editor input.
+priv const AM_MAX_DEPTH: u64 = 128
+
+// Each rule follows a different subset of the Rust query visitor. In
+// particular, AM02 skips derived tables, and AM07 only uses CTE definitions
+// to resolve widths. Expression subqueries have no bearing on output width.
+@derive(Copy)
+priv struct AmScope {
+    distinct: bool = true
+    unions: bool = true
+    sets: bool = true
+    clauses: bool = true
+    refs: bool = true
+    strict: bool = true
+    join_visits: u64 = 1
+    nested_joins: u64 = 0
+}
+
+priv fn am_pair(tokens: Vec<Token>, i: u64, end: u64, first: str, second: str) -> bool {
+    i + 1 < end && tokens[i].word(first) && tokens[i + 1].word(second)
+}
+
+priv fn am_query_start(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end && tokens[i].text == "(" { i += 1 }
+    i < end && (tokens[i].word("SELECT") || tokens[i].word("WITH") ||
+        tokens[i].word("VALUES") || tokens[i].word("FROM"))
+}
+
+// The lexer also uses the operator kind for wildcards and ? parameters.
+priv fn am_needs_operand(token: Token) -> bool {
+    if token.kind != "operator" || token.text == "*" { return false }
+    if !token.text.starts_with("?") { return true }
+    // Parameter suffixes can contain Unicode numbers. The other ?-prefixed
+    // tokens are PostgreSQL operators with an ASCII punctuation suffix.
+    token.text.len() > 1 && token.text.byte(1) < 128 && !std.text.is_ascii_digit(token.text.byte(1))
+}
+
+// A contextual keyword in an operand, qualified name or alias position
+// is part of that expression. It cannot introduce a new clause.
+priv fn am_operand_position(tokens: Vec<Token>, i: u64) -> bool {
+    if i == 0 { return true }
+    let previous = tokens[i - 1]
+    if previous.kind == "operator" { return am_needs_operand(previous) }
+    // A keyword used as a name (t.by, AS where, FROM inner) completes
+    // the current expression.
+    if previous.kind == "word" && i >= 2 && (tokens[i - 2].text == "." ||
+        tokens[i - 2].word("AS") || tokens[i - 2].word("FROM") || tokens[i - 2].word("JOIN")) {
+        return false
+    }
+    match previous.upper {
+        "." | "," | "(" | "[" | "AS" | "SELECT" | "BY" | "FROM" | "WHERE" | "JOIN" | "ON" |
+        "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "IS" | "IN" | "NOT" | "WITH" | "HAVING" |
+        "QUALIFY" | "PREWHERE" | "BETWEEN" => true,
+        _ => false,
+    }
+}
+
+priv fn am_set_operator(tokens: Vec<Token>, i: u64, end: u64) -> bool {
+    if !tokens[i].word("UNION") && !tokens[i].word("INTERSECT") &&
+        !tokens[i].word("EXCEPT") && !tokens[i].word("MINUS") { return false }
+    if i == 0 || (am_operand_position(tokens, i) && tokens[i - 1].text != ",") { return false }
+    // EXCEPT can also introduce a wildcard column exclusion list.
+    let next = i + 1
+    if next < end && (tokens[next].word("ALL") || tokens[next].word("DISTINCT")) { next += 1 }
+    if am_pair(tokens, next, end, "BY", "NAME") { next += 2 }
+    next < end && (tokens[next].word("TABLE") || tokens[next].word("VALUE") || am_query_start(tokens, next, end))
+}
+
+priv fn am_create_source(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    let target = false
+    for i in start + 1..end {
+        if tokens[i].depth != tokens[start].depth { continue }
+        if tokens[i].word("TABLE") || tokens[i].word("VIEW") { target = true }
+        if tokens[i].word("AS") && target && am_query_start(tokens, i + 1, end) { return i + 1 }
+        // MySQL and Oracle accept a SELECT without an intervening AS.
+        if target && tokens[i].word("SELECT") { return i }
+        if !target && (tokens[i].upper is "MACRO" | "FUNCTION" | "PROCEDURE" | "TRIGGER") { return end }
+    }
+    end
+}
+
+priv fn am_statement(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
+    let ctes: Map<str, AmWidth> = Map.new()
+    let source = start
+    if doc.tokens[start].word("CREATE") {
+        source = am_create_source(doc.tokens, start, end)
+    } else if doc.tokens[start].word("INSERT") || doc.tokens[start].word("REPLACE") {
+        let shape = am_insert(doc, start, end, ctes, AmScope {}, mut checks)
+        checks.unknown_width = shape.result_set && shape.width.strict.is_none()
+        return
+    } else if !am_query_start(doc.tokens, start, end) {
+        if am_dml(doc.tokens[start]) { am_visit_dml(doc, start, end, ctes, AmScope {}, mut checks) }
+        return
+    }
+    if source >= end { return }
+    let shape = am_query(doc, source, end, ctes, AmScope {}, mut checks)
+    checks.unknown_width = shape.result_set && shape.width.strict.is_none()
+    if shape.select_one && doc.tokens[start].word("WITH") {
+        checks.unknown_width = am_unknown_cte_chain(doc.sql[doc.tokens[start].start..doc.tokens[end - 1].end])
+    }
+}
+
+// UPDATE ... FROM contributes derived tables to AM07. The common SELECT
+// visitor used by AM05/08 also descends into other DML expressions.
+priv fn am_dml(token: Token) -> bool {
+    token.word("UPDATE") || token.word("DELETE") || token.word("MERGE") || token.word("INSERT")
+}
+
+priv fn am_insert(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    let source = end
+    let returning = end
+    let after_target = lint_after_insert_target(doc.tokens, start, end)
+    if after_target == end { return AmShape { result_set: false } }
+    for i in after_target..end {
+        if doc.tokens[i].depth != doc.tokens[start].depth { continue }
+        // INSERT ... SET visits only the assignment expressions.
+        if source == end && (doc.tokens[i].word("SET") || doc.tokens[i].word("DEFAULT")) { break }
+        if doc.tokens[i].word("RETURNING") && !am_operand_position(doc.tokens, i) {
+            returning = i
+            break
+        }
+        if source == end && (doc.tokens[i].word("TABLE") || am_query_start(doc.tokens, i, end)) { source = i }
+    }
+    let visit = AmScope { clauses: false, refs: false, ..scope }
+    am_expr_queries(doc, start + 1, std.num.min(source, returning), ctes, visit, mut checks)
+    let shape = if source < returning {
+        // AM04 checks any INSERT source, including TABLE, even though a
+        // standalone TABLE body is not one of its result-set variants.
+        let query = am_query(doc, source, returning, ctes, scope, mut checks)
+        query.result_set = true
+        move query
+    } else {
+        AmShape { result_set: false }
+    }
+    am_expr_queries(doc, returning, end, ctes, visit, mut checks)
+    move shape
+}
+
+priv fn am_visit_dml(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) {
+    if doc.tokens[start].word("INSERT") {
+        let insert_scope = AmScope { distinct: false, unions: false, ..scope }
+        let _ = am_insert(doc, start, end, ctes, insert_scope, mut checks)
+        return
+    }
+    let visit = AmScope { distinct: false, unions: false, clauses: false, refs: false, ..scope }
+    let range_start = start
+    if doc.tokens[start].word("UPDATE") && scope.sets {
+        for i in start + 1..end {
+            if doc.tokens[i].depth != doc.tokens[start].depth || !doc.tokens[i].word("FROM") { continue }
+            am_expr_queries(doc, start, i, ctes, visit, mut checks)
+            let stop = i + 1
+            while stop < end {
+                if doc.tokens[stop].depth == doc.tokens[i].depth &&
+                    (doc.tokens[stop].word("WHERE") || doc.tokens[stop].word("SET") || doc.tokens[stop].word("RETURNING")) { break }
+                stop += 1
+            }
+            let _ = am_sources(doc, i + 1, stop, ctes, visit, .Update, false, mut checks)
+            range_start = stop
+            break
+        }
+    }
+    am_expr_queries(doc, range_start, end, ctes, visit, mut checks)
+}
+
+// The expression visitors descend into ordinary function arguments, casts,
+// CASE and binary expressions. Specialized expressions such as EXTRACT,
+// array constructors, tuples and pattern predicates have separate AST nodes
+// that do not participate in that walk.
+priv fn am_skip_expression(tokens: Vec<Token>, start: u64, open: u64, close: u64, end: u64) -> bool {
+    if open > start {
+        match tokens[open - 1].upper {
+            "CEIL" | "FLOOR" | "EXTRACT" | "TRIM" | "SUBSTR" | "SUBSTRING" |
+            "OVERLAY" | "CONVERT" | "TRY_CONVERT" | "POSITION" | "LIKE" | "ILIKE" |
+            "RLIKE" | "REGEXP" => return true,
+            "FROM" if open >= 2 && tokens[open - 2].word("DISTINCT") => return true,
+            "TO" if open >= 2 && tokens[open - 2].word("SIMILAR") => return true,
+            "UNNEST" if open >= 2 && tokens[open - 2].word("IN") => return true,
+            _ => (),
+        }
+    }
+    if close + 1 < end {
+        let after = close + 1
+        match tokens[after].upper {
+            "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" => return true,
+            "IS" => {
+                after += 1
+                if after < end && tokens[after].word("NOT") { after += 1 }
+                if after < end && !tokens[after].word("NULL") { return true }
+            },
+            _ => (),
+        }
+    }
+    if open + 1 >= close || tokens[open + 1].text != "(" { return false }
+    let tuple = open == start || (am_operand_position(tokens, open) && !tokens[open - 1].word("IN"))
+    tuple && am_item_end(tokens, open + 1, close) < close
+}
+
+priv fn am_expr_queries(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) {
+    let expr_scope = AmScope { distinct: false, unions: false, sets: false, ..scope }
+    let i = start
+    while i + 1 < end {
+        if doc.tokens[i].text == "[" {
+            let brackets: u64 = 1
+            i += 1
+            while i < end && brackets != 0 {
+                if doc.tokens[i].text == "[" { brackets += 1 }
+                if doc.tokens[i].text == "]" { brackets -= 1 }
+                i += 1
+            }
+        } else if doc.tokens[i].text == "(" {
+            let close = matching_paren(doc.tokens, i)
+            if close >= end { break }
+            if lint_query_argument(doc, i) || am_skip_expression(doc.tokens, start, i, close, end) {
+                i = close + 1
+                continue
+            }
+            if !am_is_subquery(doc.tokens, i + 1, close) {
+                i += 1
+                continue
+            }
+            let _ = am_query(doc, i + 1, close, ctes, expr_scope, mut checks)
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn am_query(doc: LintInput, start: u64, end: u64, outer: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    if start >= end || doc.tokens[start].depth >= AM_MAX_DEPTH { return AmShape {} }
+    if !doc.tokens[start].word("WITH") {
+        return am_body(doc, start, end, outer, scope, mut checks)
+    }
+
+    let ctes = outer.clone()
+    let (body, declarations) = query_with_ranges(doc.tokens, start, end, doc.dialect)
+    for cte in declarations {
+        let name = upper(unquote(doc.tokens[cte.name].text))
+        let declared = am_list_len(doc.tokens, cte.columns.start, cte.columns.end)
+        // A recursive CTE shadows an outer binding even before it has a width.
+        ctes.insert(name.clone(), AmWidth {})
+        let inner = am_query(doc, cte.query.start, cte.query.end, ctes, AmScope { sets: false, ..scope }, mut checks)
+        ctes.insert(move name, if declared > 0 { am_known_width(declared) } else { inner.width })
+    }
+    am_body(doc, body, end, ctes, scope, mut checks)
+}
+
+priv fn am_body(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    if start >= end { return AmShape {} }
+    if am_dml(doc.tokens[start]) {
+        am_visit_dml(doc, start, end, ctes, scope, mut checks)
+        return AmShape { result_set: false }
+    }
+    let order = end
+    let tail = end
+    let limited = false
+    let depth = doc.tokens[start].depth
+    // parse_as_table consumes three tokens after TABLE when looking for
+    // schema.name, even when the source has only an unqualified name.
+    let clauses = if doc.tokens[start].word("TABLE") { std.num.min(start + 4, end) } else { start + 1 }
+    for i in clauses..end {
+        if doc.tokens[i].depth != depth { continue }
+        if doc.tokens[i].text == "|>" || (doc.tokens[i].text == "|" && i + 1 < end && doc.tokens[i + 1].text == ">") {
+            tail = std.num.min(tail, i)
+            break
+        }
+        if am_operand_position(doc.tokens, i) { continue }
+        if am_pair(doc.tokens, i, end, "ORDER", "BY") {
+            order = i
+        } else if i + 1 < end && (doc.tokens[i].word("LIMIT") || doc.tokens[i].word("OFFSET")) {
+            tail = std.num.min(tail, i)
+            if doc.tokens[i].word("OFFSET") || !doc.tokens[i + 1].word("ALL") { limited = true }
+        } else if doc.tokens[i].word("FETCH") || doc.tokens[i].word("RETURNING") ||
+            (doc.tokens[i].word("FOR") && !am_pair(doc.tokens, i, end, "FOR", "SYSTEM_TIME")) ||
+            am_pair(doc.tokens, i, end, "ON", "CONFLICT") {
+            tail = std.num.min(tail, i)
+            break
+        }
+    }
+    let shape = am_set_body(doc, start, std.num.min(order, tail), ctes, scope, mut checks)
+    if scope.clauses {
+        if order + 2 < tail {
+            am_order_clause(doc, order + 2, tail, scope.refs, mut checks)
+        } else if limited {
+            checks.unordered_limits += 1
+        }
+    }
+    move shape
+}
+
+// AM07 checks every set-operation node with fully resolved leaves. Reducing
+// INTERSECT runs before UNION/EXCEPT preserves SQL precedence and avoids
+// repeatedly traversing long, left-associative chains.
+@derive(Copy)
+priv struct AmSetStats {
+    present: bool = false
+    width: Option<u64> = .None
+    mismatch: bool = false
+}
+
+priv fn am_merge_stats(left: AmSetStats, right: AmSetStats, mut checks: AmChecks) -> AmSetStats {
+    if !left.present { return right }
+    if left.width.is_none() || right.width.is_none() { return AmSetStats { present: true } }
+    let mismatch = left.mismatch || right.mismatch || left.width != right.width
+    if mismatch { checks.set_mismatches += 1 }
+    AmSetStats { mismatch, ..left }
+}
+
+priv fn am_set_body(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    let result = AmShape {}
+    let chain = AmSetStats {}
+    let run = AmSetStats {}
+    let i = start
+    while i < end {
+        let stop = i + 1
+        while stop < end {
+            if doc.tokens[stop].depth == doc.tokens[start].depth && am_set_operator(doc.tokens, stop, end) { break }
+            stop += 1
+        }
+        let shape = am_branch(doc, i, stop, ctes, scope, mut checks)
+        if scope.sets {
+            let leaf = AmSetStats { width: shape.width.first, present: true }
+            run = am_merge_stats(run, leaf, mut checks)
+            if stop == end || !doc.tokens[stop].word("INTERSECT") {
+                chain = am_merge_stats(chain, run, mut checks)
+                run = AmSetStats {}
+            }
+        }
+        if i == start {
+            result = move shape
+        } else if scope.strict && shape.width.strict.is_none() {
+            result.width.strict = .None
+        }
+        if stop == end { break }
+        result.select_one = false
+        i = stop + 1
+        let quantified = i < end && (doc.tokens[i].word("ALL") || doc.tokens[i].word("DISTINCT"))
+        if scope.unions && doc.tokens[stop].word("UNION") { checks.unions.push(!quantified) }
+        if quantified { i += 1 }
+        if am_pair(doc.tokens, i, end, "BY", "NAME") { i += 2 }
+    }
+    move result
+}
+
+priv fn am_branch(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    if doc.tokens[start].text == "(" {
+        let close = std.num.min(matching_paren(doc.tokens, start), end)
+        let shape = am_query(doc, start + 1, close, ctes, scope, mut checks)
+        shape.select_one = false
+        return move shape
+    }
+    if doc.tokens[start].word("VALUES") || doc.tokens[start].word("VALUE") {
+        let i = start + 1
+        if i < end && doc.tokens[i].word("ROW") { i += 1 }
+        let close = matching_paren(doc.tokens, i)
+        if close < end { return AmShape { width: am_known_width(am_list_len(doc.tokens, i + 1, close)) } }
+    }
+    if doc.tokens[start].word("SELECT") || doc.tokens[start].word("FROM") {
+        return am_select(doc, start, end, ctes, scope, mut checks)
+    }
+    AmShape { result_set: false }
+}

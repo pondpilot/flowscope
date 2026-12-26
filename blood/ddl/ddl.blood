@@ -1,0 +1,175 @@
+namespace flowscope
+
+/// Seed declared layouts before any statement is visited. Views and CTAS
+/// targets can resolve forward references, but their projections and producer
+/// identities only become available when the defining statement runs.
+pub fn precollect_ddl(mut ctx: Context, tokens: Vec<Token>, kind: str) {
+    let .Some(target) = ddl_target(tokens, kind, ctx.reg.dialect) else { return }
+    let canonical = normalize_table(ctx.reg, target.name)
+    if kind == "CREATE_TABLE" {
+        let table = ddl_schema(ctx, tokens, target, canonical)
+        schema_register(mut ctx.reg, table, true, mut ctx.issues)
+    } else {
+        schema_mark_known(mut ctx.reg, canonical)
+    }
+}
+
+priv fn ddl_table(ctx: Context, target: DdlTarget, canonical: str) -> ResolvedSchemaTable {
+    ResolvedSchemaTable {
+        name: canonical.clone()
+        temporary: if target.temporary { .Some(true) } else { .None }
+        source_statement_index: .Some(ctx.index)
+    }
+}
+
+priv fn ddl_schema(ctx: Context, tokens: Vec<Token>, target: DdlTarget,
+                   canonical: str) -> ResolvedSchemaTable {
+    let table = ddl_table(ctx, target, canonical)
+    let open = ddl_column_list(tokens, target.end, ctx.reg.dialect)
+    ddl_columns(mut table, tokens, open, ctx.reg.dialect)
+    move table
+}
+
+priv fn ddl_register(mut ctx: Context, tokens: Vec<Token>, target: DdlTarget,
+                     table: ResolvedSchemaTable, statement_type: str) {
+    let before = ctx.issues.len()
+    schema_register_as(mut ctx.reg, table, false, statement_type, mut ctx.issues)
+    if ctx.issues.len() > before && ddl_occurrence(ctx, tokens, target, table.name) is .Some(found) {
+        ctx.issues[before].span = .Some(found.full)
+    }
+}
+
+// Read the winning definition back from the registry. An imported schema
+// takes precedence over even a complete, conflicting CREATE TABLE.
+priv fn ddl_ownership(mut ctx: Context, canonical: str, owner: str) {
+    let .Some(schema) = schema_lookup(ctx.reg, canonical) else { return }
+    for column in schema.columns {
+        let id = add_node(mut ctx, Node {
+            id: column_id(.Some(owner.clone()), column.name)
+            node_type: "column"
+            label: column.name.clone()
+            qualified_name: .Some("$canonical.${column.name}")
+        })
+        add_edge(mut ctx, Edge { source: owner.clone(), target: id, edge_type: "ownership" })
+    }
+}
+
+priv fn ddl_projection(mut ctx: Context, tokens: Vec<Token>, target: DdlTarget,
+                       canonical: str, owner: str, view_target: bool) {
+    let (start, end) = if !view_target && ctx.reg.dialect == "snowflake" {
+        let layout = ddl_snow_table(tokens, target.end)
+        (layout.query_start, layout.query_end)
+    } else {
+        let body = if view_target { target.end } else { ddl_table_body(tokens, target.end, ctx.reg.dialect) }
+        (ddl_query_start(tokens, body, ctx.reg.dialect), tokens.len())
+    }
+    // Redshift's late-binding suffix belongs to CREATE VIEW, even when
+    // the query ends in a projection or a predicate.
+    if view_target && end >= start + 4 && tokens[end - 4].word("WITH") &&
+        tokens[end - 3].word("NO") && tokens[end - 2].word("SCHEMA") &&
+        tokens[end - 1].word("BINDING") { end -= 4 }
+    let outputs = analyze_query(mut ctx, tokens, start, end, .Some(owner.clone()))
+    let names = if view_target {
+        ddl_identifiers(tokens, ddl_skip_if_not_exists(tokens, target.end), ctx.reg.dialect)
+    } else { [] }
+    let table = ddl_table(ctx, target, canonical)
+    if !names.is_empty() && names.len() == outputs.len() {
+        // A view's explicit aliases change labels and schema, but projected
+        // column IDs and all existing data-flow edges keep their identities.
+        for i in 0..outputs.len() {
+            outputs[i].name = normalize_identifier(ctx.reg, names[i])
+            if ctx.node_index.lookup(outputs[i].node_id) is .Some(index) {
+                ctx.nodes[index].label = outputs[i].name.clone()
+            }
+        }
+    }
+    for output in move outputs {
+        table.columns.push(ColumnSchema { name: move output.name, data_type: move output.data_type })
+    }
+    let statement_type = if view_target { "VIEW definition" } else { "CREATE TABLE AS" }
+    ddl_register(mut ctx, tokens, target, table, statement_type)
+}
+
+/// Analyze one validated CREATE TABLE, CREATE TABLE AS or CREATE VIEW.
+pub fn analyze_ddl(mut ctx: Context, tokens: Vec<Token>, kind: str) {
+    let .Some(target) = ddl_target(tokens, kind, ctx.reg.dialect) else { return }
+    let canonical = if kind == "CREATE_TABLE" {
+        resolve_table(ctx.reg, target.name).canonical
+    } else {
+        normalize_table(ctx.reg, target.name)
+    }
+    if kind == "CREATE_TABLE" {
+        let table = ddl_schema(ctx, tokens, target, canonical)
+        ddl_register(mut ctx, tokens, target, table, "DDL")
+    }
+    let node_type = if kind == "CREATE_VIEW" { "view" } else { "table" }
+    let owner = add_node(mut ctx, Node {
+        id: node_id(node_type, canonical)
+        node_type: node_type.clone()
+        label: simple_name(target.name)
+        qualified_name: .Some(canonical.clone())
+    })
+    if ddl_occurrence(ctx, tokens, target, target.name) is .Some(found) {
+        add_name_span(mut ctx, owner, found.tail)
+        ctx.relation_cursors.insert(target.name.clone(), found.full.end)
+    }
+    record_produced(mut ctx, canonical, node_type)
+    if kind == "CREATE_TABLE" {
+        ddl_ownership(mut ctx, canonical, owner)
+    } else {
+        ddl_projection(mut ctx, tokens, target, canonical, owner, kind == "CREATE_VIEW")
+    }
+}
+
+// Diagnostics use the full canonical spelling. Relation cursors instead
+// track occurrences of the SQL spelling and highlight the final component.
+priv fn ddl_occurrence(ctx: Context, tokens: Vec<Token>, target: DdlTarget, name: str) -> Option<RelOccurrence> {
+    let dialect = ctx.reg.dialect
+    if dialect == "bigquery" && target.end == target.start + 1 {
+        // A space after a dot is skipped by the span finder, so it cannot
+        // also match the leading space of a quoted path component.
+        let raw = tokens[target.start].text
+        for i in 1..raw.len() {
+            if raw.byte(i - 1) == '.' && std.text.is_whitespace(std.text.decode_char(raw, i).c) { return .None }
+        }
+    }
+    if dialect != "snowflake" || !upper(name).contains("IDENTIFIER(") {
+        return rel_find_occurrence(ctx, tokens, name, 0)
+    }
+    // A Snowflake IDENTIFIER(...) expression is a single object-name part.
+    // Its displayed spelling must be contiguous and match the input.
+    let last = tokens[target.end - 1]
+    let tail = last.span()
+    if last.kind is "quoted" | "string" { tail.start += 1; tail.end -= 1 }
+    for i in target.start..target.end {
+        if tokens[i].depth != 0 { continue }
+        if i > target.start && tokens[i].text == "." && tokens[i - 1].text == "." { return .None }
+        if !tokens[i].word("IDENTIFIER") || i + 1 >= target.end || tokens[i + 1].text != "(" { continue }
+        let close = matching_paren(tokens, i + 1)
+        if close >= target.end { return .None }
+        let text = upper(ddl_name(tokens, i, close + 1, dialect))
+        if text.len() != tokens[close].end - tokens[i].start { return .None }
+        for j in i..close + 1 {
+            let offset = tokens[j].start - tokens[i].start
+            for k in 0..tokens[j].upper.len() {
+                if text.byte(offset + k) != tokens[j].upper.byte(k) { return .None }
+            }
+        }
+        if close + 1 == target.end { tail.start = tokens[i].start }
+    }
+    .Some(RelOccurrence { full: Span { start: tokens[target.start].start, end: last.end }, tail })
+}
+
+priv fn ddl_query_start(tokens: Vec<Token>, start: u64, dialect: str) -> u64 {
+    for i in start..tokens.len() {
+        if tokens[i].depth != 0 { continue }
+        if tokens[i].word("AS") && i + 1 < tokens.len() &&
+            (tokens[i + 1].upper is "SELECT" | "WITH" | "VALUES" | "VALUE" | "TABLE" | "FROM" | "(" |
+                "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+            return i + 1
+        }
+        // MySQL and Oracle permit omission of AS before the SELECT.
+        if (dialect is "mysql" | "oracle") && tokens[i].word("SELECT") { return i }
+    }
+    tokens.len()
+}

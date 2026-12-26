@@ -1,0 +1,169 @@
+namespace flowscope
+
+test "CEIL and FLOOR can round to a temporal field" {
+    check_val_accept("SELECT CEIL(x TO DAY) FROM a JOIN b ON a.id=b.id", "generic")
+    check_val_accept("SELECT FLOOR(x TO WEEK(MONDAY)), CEIL(x, 2) FROM t", "bigquery")
+    check_val_error("SELECT CEILING(x TO DAY) FROM a", "generic", "Expected: ), found: TO")
+    check_val_error("SELECT FLOOR(x TO xyz) FROM t", "mysql", "Expected: date/time field, found: xyz")
+}
+
+test "ClickHouse ORDER BY interpolation and table settings" {
+    check_val_accept("SELECT x FROM t ORDER BY x WITH FILL FROM 1 TO 8 STEP 2 INTERPOLATE (y AS y + 1, z)", "clickhouse")
+    check_val_accept("SELECT * FROM f(x, SETTINGS resource = 1) SETTINGS extra = 2", "generic")
+    check_val_error("SELECT * FROM t SETTINGS k", "clickhouse", "Expected: =, found: EOF")
+}
+
+test "MySQL table hints follow the table alias and precede join constraints" {
+    check_val_accept("SELECT * FROM t a USE INDEX (i) FORCE KEY FOR ORDER BY (i,j) JOIN u IGNORE INDEX FOR JOIN () ON a.x = u.x", "mysql")
+    check_val_accept("SELECT * FROM t FORCE INDEX FOR GROUP BY (i)", "mysql")
+    check_val_error("SELECT * FROM t FORCE INDEX (i)", "generic", "end of statement, found: INDEX")
+    check_val_error("SELECT * FROM t FORCE INDEX FOR ORDER (i)", "mysql", "end of statement, found: FORCE")
+}
+
+test "lambda parameters and JSON argument clauses retain expression boundaries" {
+    check_val_accept("SELECT list_transform([1,2], lambda x: x + 1)", "duckdb")
+    check_val_accept("SELECT list_filter(xs, lambda (v, i): i < 10 AND v IS NOT NULL)", "duckdb")
+    check_val_accept("SELECT json_serialize(doc::json RETURNING bytea) FROM t", "postgres")
+    check_val_accept("SELECT f(a, b ABSENT ON NULL RETURNING VARCHAR(30))", "generic")
+    check_val_error("SELECT json_serialize(x RETURNING )", "postgres", "Expected: a data type name, found: )")
+}
+
+test "function separators are MySQL-style concrete values" {
+    check_val_accept("SELECT GROUP_CONCAT(name ORDER BY id SEPARATOR ',') FROM t", "mysql")
+    check_val_accept("SELECT GROUP_CONCAT(name SEPARATOR ?) FROM t", "generic")
+    check_val_error("SELECT GROUP_CONCAT(name SEPARATOR ',') FROM t", "postgres", "Expected: ), found: SEPARATOR")
+    check_val_error("SELECT GROUP_CONCAT(name SEPARATOR x) FROM t", "mysql", "Expected: a concrete value, found: x")
+}
+
+test "expression-named arguments can include operators but take only one colon" {
+    for dialect in ["mssql", "postgres"] {
+        check_val_accept("SELECT FILTER(items, i -> i:value > 0) FROM t", dialect)
+        check_val_error("SELECT f(x:price * i:quantity)", dialect, "Expected: ), found: : at Line: 1, Column: 21")
+    }
+    check_val_accept("SELECT f(x + 1 => 2)", "postgres")
+    check_val_error("SELECT f(x => )", "generic", "Expected: ), found: =>")
+}
+
+test "colon assignment commits to a named function argument" {
+    for dialect in ["generic", "duckdb"] {
+        check_val_accept("SELECT struct_insert({'a':1}, b := 2)", dialect)
+        check_val_error("SELECT struct_insert({'a':1}, b := )", dialect, "Expected: an expression, found: ) at Line: 1, Column: 36")
+        check_val_error("SELECT struct_insert({'a':1}, b => )", dialect, "Expected: ), found: => at Line: 1, Column: 33")
+    }
+}
+
+test "grouping sets as expression and as modifier have distinct tuple rules" {
+    check_val_accept("SELECT a FROM t GROUP BY GROUPING SETS ((a), (b,c), ())", "snowflake")
+    check_val_accept("SELECT a FROM t GROUP BY CUBE(a, (), (b,c)), ROLLUP(a)", "postgres")
+    check_val_accept("SELECT a FROM t GROUP BY a GROUPING SETS (a, (b))", "hive")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS ((a))", "hive", "end of statement, found: SETS")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a)", "generic", "Expected: (, found: a")
+    check_val_error("SELECT a FROM t GROUP BY ()", "mysql", "Expected: an expression, found: )")
+    check_val_error("SELECT a FROM t GROUP BY a WITH ROLLUP", "mysql", "end of statement, found: WITH")
+    check_val_accept("SELECT a FROM t GROUP BY a WITH ROLLUP WITH TOTALS", "clickhouse")
+}
+
+test "single-quoted frame bounds parse as intervals without the keyword" {
+    for dialect in ["generic", "postgres", "bigquery", "mysql"] {
+        check_val_accept("SELECT sum(x) OVER (ORDER BY ts RANGE BETWEEN '1' DAY TO SECOND(3) PRECEDING AND '2' MONTH FOLLOWING) FROM t", dialect)
+    }
+    check_val_accept("SELECT count(*) OVER (ROWS '1' PRECEDING)", "postgres")
+    check_val_error("SELECT count(*) OVER (ROWS '1' PRECEDING)", "mysql", "INTERVAL requires a unit")
+    check_val_error("SELECT count(*) OVER (ROWS '1' + n PRECEDING)", "generic", "PRECEDING or FOLLOWING, found: +")
+}
+
+test "an incomplete aggregate filter discards only its opening delimiter" {
+    for dialect in ["generic", "postgres", "duckdb", "sqlite", "hive", "databricks"] {
+        let sql = "SELECT sum(x) FILTER ( FROM t"
+        let tokens = lex(sql, dialect)
+        val_normalize_filter(sql, mut tokens, dialect)
+        assert tokens.len() == 8
+        assert tokens[5].word("FILTER") && tokens[6].word("FROM")
+        assert tokens[6].depth == 0 && tokens[6].start == 23 && tokens[7].end == sql.len()
+        let complete = "SELECT sum(x) FILTER (WHERE y) FROM t"
+        let normal = lex(complete, dialect)
+        val_normalize_filter(complete, mut normal, dialect)
+        assert normal == lex(complete, dialect)
+    }
+}
+
+test "partial filters preserve nested calls, aliases and statement depth" {
+    let sql = "SELECT coalesce(sum(x) FILTER (,0) AS amount FROM t"
+    let t = lex(sql, "generic")
+    val_normalize_filter(sql, mut t, "generic")
+    assert t[8].text == "," && t[8].depth == 1
+    assert t[10].text == ")" && t[10].depth == 0
+    let alias = "SELECT sum(x) FILTER ( FROM (SELECT 1) FILTER (a)"
+    let alias_tokens = lex(alias, "generic")
+    val_normalize_filter(alias, mut alias_tokens, "generic")
+    assert alias_tokens.len() == 15 && alias_tokens[12].text == "(" && alias_tokens[13].depth == 1
+    let batch = "SELECT sum(x) FILTER (; SELECT y FROM t"
+    let tokens = lex(batch, "postgres")
+    let second = tokens.slice(8, tokens.len())
+    val_normalize_filter(batch, mut second, "postgres")
+    assert second[0].word("SELECT") && second[2].depth == 0
+}
+
+test "a frame consumes its unit even when reporting a malformed window" {
+    check_val_error("SELECT sum(x) OVER (PART", "postgres", "Expected: ROWS, RANGE, GROUPS, found: PART")
+    check_val_error("SELECT sum(x) OVER (BY x)", "generic", "Expected: ROWS, RANGE, GROUPS, found: BY")
+    check_val_error("SET x = SUM(x) OVER (ORDER", "generic", "Expected: variable value, found: EOF")
+    check_val_error("SELECT x FROM t WINDOW win AS", "ansi", "Expected: (, found: EOF")
+    check_val_accept("SELECT x FROM t WINDOW win AS base", "bigquery")
+    check_val_accept("SELECT sum(x) OVER (base ORDER BY y) FROM t WINDOW base AS (PARTITION BY z)", "postgres")
+}
+
+test "function argument clauses consume complete null treatments" {
+    check_val_error("SELECT lead(col1, 1) RESPECT", "redshift", "Expected: NULLS, found: EOF")
+    check_val_error("SELECT f(x IGNORE)", "generic", "Expected: NULLS, found: )")
+    check_val_accept("SELECT f(2)(DISTINCT x ORDER BY y)", "clickhouse")
+    check_val_error("SELECT CAST(DISTINCT pg_namespace.nspname AS int)", "redshift", "Expected: AS, found: pg_namespace")
+}
+
+test "normalizing partial filters exposes outer set operators" {
+    let sql = "SELECT count(x) FILTER ( FROM t UNION SELECT count(y) FILTER ( FROM s"
+    let tokens = lex(sql, "postgres")
+    val_normalize_filter(sql, mut tokens, "postgres")
+    assert val_statement_type(tokens, "postgres") == "UNION"
+    assert tokens[tokens.len() - 1].end == sql.len()
+}
+
+test "ARRAY probes the whole subquery before treating it as ordinary arguments" {
+    check_val_accept("SELECT ARRAY(TABLE public.items), ARRAY(VALUES (1), x), ARRAY(INSERT INTO t VALUES (1))", "generic")
+    check_val_accept("SELECT ARRAY(TABLE(x)), ARRAY(TABLE, x), ARRAY(SELECT, y)", "postgres")
+    check_val_error("SELECT ARRAY(TABLE items) AS chosen FROM users", "generic", "Expected: ), found: chosen")
+    check_val_error("SELECT ARRAY(TABLE items) AS chosen FROM users", "databricks", "Expected: ), found: items")
+    check_val_error("SELECT ARRAY(x) OVER (PART", "postgres", "subquery in the query body, found: x")
+    check_val_error("SELECT ARRAY(x) OVER (PART", "clickhouse", "Expected: ROWS, RANGE, GROUPS, found: PART")
+}
+
+test "named arguments distinguish comparison operators and assignments" {
+    check_val_accept("SELECT f(label = *), f(label = t.*), NOT(label = *) FROM tbl t", "duckdb")
+    check_val_accept("SELECT f(label = ANY (SELECT y FROM t))", "duckdb")
+    check_val_error("SELECT f(label := ANY(SELECT y FROM t))", "duckdb", "as comparison operator, found: :=")
+    check_val_accept("SELECT f(INTERVAL VALUE ) FROM t", "duckdb")
+    check_val_error("SET x = f(label = )", "duckdb", "Expected: variable value, found: EOF")
+    check_val_error("SELECT f(EXISTS => ) FROM t", "duckdb", "Expected: (, found: =>")
+}
+
+test "failed nested assignments preserve the innermost error without reparsing each operand" {
+    for prefix in ["f(STRUCT = ", "f(x = a.b + ", "f(x := a.b + "] {
+        let sql = "SELECT "
+        for _ in 0..18 { sql.push(prefix) }
+        sql.push("x +")
+        let column = sql.len() + 1
+        for _ in 0..18 { sql.push(")") }
+        check_val_error(sql, "duckdb", "Expected: an expression, found: ) at Line: 1, Column: $column")
+    }
+}
+
+test "function arguments distinguish qualified stars from projection wildcards" {
+    check_val_accept("SELECT f(t.* : v), f(t.* => v), NOT(current_date.*), CAST(x : t.*) FROM t", "postgres")
+    check_val_error("SELECT f(t.fn().*) FROM t", "postgres", "Expected: ), found: ( at Line: 1, Column: 14")
+    for dialect in ["bigquery", "snowflake"] {
+        check_val_accept("SELECT (t).* FROM t", dialect)
+        check_val_error("SELECT f((t).*) FROM t", dialect, "Expected: ), found: .")
+        check_val_error("SELECT CAST(x + t.*) FROM t", dialect, "Expected: AS, found: .")
+        check_val_error("SELECT NOT(t.fn().*) FROM t", dialect, "Expected: ), found: .")
+    }
+}

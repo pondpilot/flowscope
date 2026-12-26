@@ -1,0 +1,151 @@
+namespace flowscope
+
+@derive(std.Json, Copy)
+pub struct SkippedFixes {
+    pub unsafe_skipped: u64 = 0
+    pub protected_range_blocked: u64 = 0
+    pub overlap_conflict_blocked: u64 = 0
+    pub display_only: u64 = 0
+    pub blocked_total: u64 = 0
+}
+
+@derive(std.Json, Copy)
+pub struct FixCounts {
+    pub total: u64 = 0
+}
+
+@derive(std.Json)
+pub struct FixResult {
+    pub sql: str
+    pub changed: bool = false
+    pub fix_counts: FixCounts = FixCounts {}
+    pub skipped_due_to_comments: bool = false
+    pub skipped_due_to_regression: bool = false
+    pub skipped_counts: SkippedFixes = SkippedFixes {}
+}
+
+@derive(Copy)
+pub struct FixOptions {
+    pub include_unsafe: bool = false
+    pub legacy: bool = false
+}
+
+// An issue's edits form one transaction. In particular, a move must never
+// delete the original text if its matching insertion would be blocked.
+priv struct Replacement {
+    code: str
+    edits: Vec<IssuePatchEdit>
+}
+
+priv fn fix_intersects(a: Span, b: Span) -> bool {
+    a.start == b.start || (a.start < b.end && b.start < a.end)
+}
+
+priv fn fix_position(spans: Vec<Span>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn fix_blocked(spans: Vec<Span>, s: Span) -> bool {
+    let i = fix_position(spans, s.start)
+    (i > 0 && fix_intersects(spans[i - 1], s)) || (i < spans.len() && fix_intersects(spans[i], s))
+}
+
+priv fn fix_candidate(sql: str, issue: Issue, options: FixOptions, tags: Vec<Span>, mut counts: SkippedFixes) -> Option<Replacement> {
+    let .Some(patch) = issue.autofix else { return .None }
+    if patch.edits.is_empty() { return .None }
+    if patch.applicability == "unsafe" {
+        if !options.include_unsafe && !(options.legacy && issue.code == "LINT_ST_004") {
+            counts.unsafe_skipped += 1
+            return .None
+        }
+    } else if patch.applicability != "safe" {
+        counts.display_only += 1
+        return .None
+    }
+    // AL01/02 are the two legacy rules whose edit positions are relative to
+    // the statement. For both styles the edit ends at the alias's first byte.
+    // Use that known anchor even when comments precede the statement.
+    let offset: u64 = 0
+    if issue.code is "LINT_AL_001" | "LINT_AL_002" {
+        let .Some(alias) = issue.span else { return .None }
+        if alias.start < patch.edits[0].span.end { return .None }
+        offset = alias.start - patch.edits[0].span.end
+    }
+    let edits = patch.edits.clone()
+    for edit in mut edits {
+        let s = edit.span
+        if s.start > s.end || offset > sql.len() || s.end > sql.len() - offset { return .None }
+        let span = Span { start: s.start + offset, end: s.end + offset }
+        if !sql.is_char_boundary(span.start) || !sql.is_char_boundary(span.end) { return .None }
+        if issue.code != "LINT_LT_005" && fix_blocked(tags, span) {
+            counts.protected_range_blocked += 1
+            return .None
+        }
+        edit.span = span
+    }
+    edits.sort_by { a, b => a.span.start.cmp(b.span.start).then(a.span.end.cmp(b.span.end)) }
+    for i in 1..edits.len() {
+        if fix_intersects(edits[i - 1].span, edits[i].span) {
+            counts.overlap_conflict_blocked += 1
+            return .None
+        }
+    }
+    .Some(Replacement { code: issue.code.clone(), edits })
+}
+
+priv fn fix_plan(sql: str, dialect: str, issues: Vec<Issue>, options: FixOptions, mut counts: SkippedFixes) -> Vec<Replacement> {
+    let tags: Vec<Span> = if options.include_unsafe { [] } else { lt_template_spans(sql, 0, sql.len()) }
+    let candidates: Vec<Replacement> = []
+    let right_join = false
+    for issue in issues {
+        if options.legacy && issue.code == "LINT_CV_008" { right_join = true }
+        if fix_candidate(sql, issue, options, tags, mut counts) is .Some(group) { candidates.push(move group) }
+    }
+    candidates.sort_by { a, b => a.edits[0].span.start.cmp(b.edits[0].span.start).then(a.code.cmp(b.code)) }
+    // Prefer precise patches over the wider rewrite. Overlaps are reconsidered
+    // using fresh token ranges on the next pass.
+    if right_join { fix_right_joins(sql, dialect, issues, tags, mut candidates) }
+    let used: Vec<Span> = []
+    let accepted: Vec<Replacement> = []
+    for group in candidates {
+        let blocked = for edit in group.edits {
+            if fix_blocked(used, edit.span) { break true }
+        } else { false }
+        if blocked {
+            counts.overlap_conflict_blocked += 1
+            continue
+        }
+        for edit in group.edits {
+            let i = fix_position(used, edit.span.start)
+            if i == used.len() { used.push(edit.span) } else if (try used.insert(i, edit.span)).is_err() { return [] }
+        }
+        accepted.push(group.clone())
+    }
+    counts.blocked_total = counts.unsafe_skipped + counts.protected_range_blocked +
+        counts.overlap_conflict_blocked + counts.display_only
+    accepted
+}
+
+priv fn fix_apply(sql: str, groups: Vec<Replacement>, select: Option<str>) -> str {
+    let edits: Vec<IssuePatchEdit> = []
+    for group in groups {
+        if select is .Some(code) && group.code != code { continue }
+        for edit in group.edits { edits.push(edit.clone()) }
+    }
+    edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
+    let out = ""
+    let at: u64 = 0
+    for edit in edits {
+        out.push(sql[at..edit.span.start])
+        out.push(edit.replacement)
+        at = edit.span.end
+    }
+    out.push(sql[at..sql.len()])
+    out
+}

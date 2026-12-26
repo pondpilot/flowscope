@@ -1,0 +1,222 @@
+namespace flowscope
+
+priv fn html_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#039;")
+}
+
+priv fn html_rows(rows: Vec<Vec<str>>, count: u64, table_kind: bool) -> str {
+    let html = ""
+    for i in 1..rows.len() {
+        html.push("<tr>")
+        for j in 0..count {
+            let cell = html_text(rows[i][j])
+            if table_kind && j == 2 {
+                html.push("<td><span class=\"badge badge-$cell\">${std.text.upper(cell)}</span></td>")
+            } else { html.push("<td>$cell</td>") }
+        }
+        html.push("</tr>")
+    }
+    html
+}
+
+priv fn html_issues(issues: Vec<Issue>) -> str {
+    if issues.is_empty() { return "" }
+    let html = "<div class=\"section-title\">Issues</div><table><thead><tr><th>Severity</th><th>Code</th><th>Message</th></tr></thead><tbody>"
+    for issue in issues {
+        let severity = html_text(issue.severity)
+        html.push("<tr><td><span class=\"badge badge-$severity\">${std.text.upper(severity)}</span></td>")
+        html.push("<td>${html_text(issue.code)}</td><td>${html_text(issue.message)}</td></tr>")
+    }
+    html.push("</tbody></table>")
+    html
+}
+
+pub fn export_html(result: AnalyzeResult, project: str, now_ns: i64) -> str {
+    let data = report_data(result)
+    let title = html_text(project)
+    let export_date = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now_ns }), "%Y-%m-%d %H:%M:%S UTC")
+    let errors = result.summary.issue_count.errors
+    let warnings = result.summary.issue_count.warnings
+    let error_class = if errors > 0 { " error" } else { "" }
+    let warning_class = if warnings > 0 { " warning" } else { "" }
+    // Encode the entire diagram as text at the HTML boundary. SQL labels
+    // must not be able to close a diagram element or add markup.
+    let script_view = html_text(script_diagram(data))
+    let hybrid_view = html_text(table_diagram(result, data, true))
+    let table_view = html_text(table_diagram(result, data, false))
+    let column_view = html_text(column_diagram(data))
+    let issues_section = html_issues(result.issues)
+    let script_rows = html_rows(report_script_rows(data), 4, false)
+    let table_rows = html_rows(report_table_rows(data), 4, true)
+    let mapping_rows = html_rows(report_mapping_rows(data), 5, false)
+    """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>${title} - Lineage Export</title>
+          <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+          <style>
+            :root {
+              --bg-primary: #ffffff;
+              --bg-secondary: #f8fafc;
+              --text-primary: #1e293b;
+              --text-secondary: #64748b;
+              --border-color: #e2e8f0;
+              --accent-color: #3b82f6;
+              --error-color: #ef4444;
+              --warning-color: #f59e0b;
+            }
+
+            @media (prefers-color-scheme: dark) {
+              :root { --bg-primary: #151c26; --bg-secondary: #0f141c; --text-primary: #e2e8f0; --text-secondary: #b7c4d4; --border-color: #344156; --accent-color: #2563eb; }
+              .mermaid { background: white; }
+            }
+
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+
+            body {
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+              background-color: var(--bg-secondary);
+              color: var(--text-primary);
+              line-height: 1.6;
+            }
+
+            .container { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+
+            header {
+              background: var(--bg-primary);
+              border-bottom: 1px solid var(--border-color);
+              padding: 1.5rem 2rem;
+              margin-bottom: 2rem;
+            }
+
+            h1 { font-size: 1.75rem; font-weight: 600; }
+            .export-date { color: var(--text-secondary); font-size: 0.875rem; margin-top: 0.5rem; }
+
+            .summary-cards {
+              display: grid;
+              grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+              gap: 1rem;
+              margin-bottom: 2rem;
+            }
+
+            .card {
+              background: var(--bg-primary);
+              border: 1px solid var(--border-color);
+              border-radius: 8px;
+              padding: 1rem;
+            }
+
+            .card-label { font-size: 0.75rem; text-transform: uppercase; color: var(--text-secondary); }
+            .card-value { font-size: 1.5rem; font-weight: 600; }
+            .card-value.error { color: var(--error-color); }
+            .card-value.warning { color: var(--warning-color); }
+
+            .tabs { display: flex; gap: 0.5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.5rem; }
+            .tab { padding: 0.5rem 1rem; border: none; background: transparent; cursor: pointer; font-size: 0.875rem; color: var(--text-secondary); border-radius: 4px; }
+            .tab:hover { background: var(--bg-secondary); }
+            .tab.active { background: var(--accent-color); color: white; }
+
+            .tab-content { display: none; }
+            .tab-content.active { display: block; }
+
+            .diagram-container {
+              background: var(--bg-primary);
+              border: 1px solid var(--border-color);
+              border-radius: 8px;
+              padding: 2rem;
+              margin-bottom: 2rem;
+              overflow-x: auto;
+            }
+
+            .mermaid { text-align: center; }
+
+            table { width: 100%; border-collapse: collapse; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; margin-bottom: 2rem; }
+            th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid var(--border-color); }
+            th { background: var(--bg-secondary); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; color: var(--text-secondary); }
+            tr:last-child td { border-bottom: none; }
+            tr:hover td { background: var(--bg-secondary); }
+
+            .section-title { font-size: 1.25rem; font-weight: 600; margin-bottom: 1rem; }
+
+            .badge { display: inline-block; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 500; }
+            .badge-table { background: #dbeafe; color: #1d4ed8; }
+            .badge-view { background: #dcfce7; color: #16a34a; }
+            .badge-cte { background: #fef3c7; color: #d97706; }
+            .badge-error { background: #fee2e2; color: #dc2626; }
+            .badge-warning { background: #fef3c7; color: #d97706; }
+            .badge-info { background: #dbeafe; color: #2563eb; }
+          </style>
+        </head>
+        <body>
+          <header>
+            <h1>${title}</h1>
+            <div class="export-date">Exported on ${export_date}</div>
+          </header>
+
+          <div class="container">
+            <div class="summary-cards">
+              <div class="card"><div class="card-label">Statements</div><div class="card-value">${result.summary.statement_count}</div></div>
+              <div class="card"><div class="card-label">Tables</div><div class="card-value">${result.summary.table_count}</div></div>
+              <div class="card"><div class="card-label">Columns</div><div class="card-value">${result.summary.column_count}</div></div>
+              <div class="card"><div class="card-label">Joins</div><div class="card-value">${result.summary.join_count}</div></div>
+              <div class="card"><div class="card-label">Errors</div><div class="card-value${error_class}">${errors}</div></div>
+              <div class="card"><div class="card-label">Warnings</div><div class="card-value${warning_class}">${warnings}</div></div>
+            </div>
+
+            <div class="section-title">Diagrams</div>
+            <div class="tabs">
+              <button class="tab active" data-tab="script">Script View</button>
+              <button class="tab" data-tab="hybrid">Hybrid View</button>
+              <button class="tab" data-tab="table">Table View</button>
+              <button class="tab" data-tab="column">Column View</button>
+            </div>
+
+            <div class="diagram-container">
+              <div id="script" class="tab-content active"><div class="mermaid">${script_view}</div></div>
+              <div id="hybrid" class="tab-content"><div class="mermaid">${hybrid_view}</div></div>
+              <div id="table" class="tab-content"><div class="mermaid">${table_view}</div></div>
+              <div id="column" class="tab-content"><div class="mermaid">${column_view}</div></div>
+            </div>
+
+            ${issues_section}
+
+            <div class="section-title">Scripts</div>
+            <table>
+              <thead><tr><th>Script Name</th><th>Statements</th><th>Tables Read</th><th>Tables Written</th></tr></thead>
+              <tbody>${script_rows}</tbody>
+            </table>
+
+            <div class="section-title">Tables</div>
+            <table>
+              <thead><tr><th>Name</th><th>Qualified Name</th><th>Type</th><th>Columns</th></tr></thead>
+              <tbody>${table_rows}</tbody>
+            </table>
+
+            <div class="section-title">Column Mappings</div>
+            <table>
+              <thead><tr><th>Source Table</th><th>Source Column</th><th>Target Table</th><th>Target Column</th><th>Expression</th></tr></thead>
+              <tbody>${mapping_rows}</tbody>
+            </table>
+          </div>
+
+          <script>
+            mermaid.initialize({ startOnLoad: true, securityLevel: 'strict', theme: 'neutral' });
+            document.querySelectorAll('.tab').forEach(tab => {
+              tab.addEventListener('click', () => {
+                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+                tab.classList.add('active');
+                const targetId = tab.dataset.tab;
+                document.getElementById(targetId).classList.add('active');
+                mermaid.run({ querySelector: '#' + targetId + ' .mermaid' });
+              });
+            });
+          </script>
+        </body>
+        </html>
+        """
+}

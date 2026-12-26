@@ -1,0 +1,115 @@
+namespace flowscope
+
+/// Case-insensitive dialects use lowercase as the canonical comparison form.
+pub fn schema_default_case(dialect: str) -> str {
+    match dialect {
+        "ansi" | "oracle" | "snowflake" => "upper",
+        "clickhouse" | "mysql" => "exact",
+        _ => "lower",
+    }
+}
+
+priv fn schema_quoted(s: str) -> bool {
+    if s.len() < 2 { return false }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == '[' { return last == ']' }
+    first == last && (first == '"' || first == '\'' || first == '`')
+}
+
+/// SQL metadata can include Unicode whitespace around a quoted component.
+/// str.trim_view only trims ASCII whitespace.
+priv fn schema_trim(s: str) -> view str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let ch = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while start < end {
+        let prev = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        end = prev
+    }
+    s[start..end]
+}
+
+/// Schema keys retain doubled quotes in the identifier's interior. SQL token
+/// unescaping happens separately, when extracting a parsed identifier value.
+pub fn normalize_identifier(reg: Registry, name: str) -> str {
+    let trimmed = schema_trim(name)
+    if schema_quoted(trimmed) {
+        let inner: view str = trimmed[1..trimmed.len() - 1]
+        return inner.to_owned()
+    }
+    match reg.case_sensitivity {
+        "upper" => schema_case(name, true, true),
+        "exact" => name.clone(),
+        _ => schema_case(name, false, true),
+    }
+}
+
+priv fn schema_normalized_parts(reg: Registry, name: str) -> Vec<str> {
+    split_qualified_identifiers(name).map { part => normalize_identifier(reg, part) }
+}
+
+pub fn normalize_table(reg: Registry, name: str) -> str {
+    std.text.join(schema_normalized_parts(reg, name), ".")
+}
+
+priv fn schema_qualified(catalog: Option<str>, schema: Option<str>, name: str) -> str {
+    let key = ""
+    if catalog is .Some(c) {
+        key.push(c)
+        key.push(".")
+    }
+    if schema is .Some(s) {
+        key.push(s)
+        key.push(".")
+    }
+    key.push(name)
+    key
+}
+
+pub fn schema_table_key(reg: Registry, table: SchemaTable) -> str {
+    normalize_table(reg, schema_qualified(table.catalog, table.schema, table.name))
+}
+
+@derive(Eq)
+pub struct TableResolution {
+    pub canonical: str
+    pub matched: bool
+}
+
+/// A direct match wins at every qualification level. A missing two-part
+/// reference keeps its original key, even if a default catalog was configured.
+pub fn resolve_table(reg: Registry, name: str) -> TableResolution {
+    let parts = schema_normalized_parts(reg, name)
+    let canonical = std.text.join(parts, ".")
+    if parts.is_empty() { return TableResolution { canonical, matched: false } }
+    if schema_is_known(reg, canonical) {
+        return TableResolution { canonical, matched: true }
+    }
+    if parts.len() == 2 {
+        if reg.default_catalog is .Some(catalog) {
+            let key = "$catalog.$canonical"
+            if schema_is_known(reg, key) {
+                return TableResolution { canonical: key, matched: true }
+            }
+        }
+    } else if parts.len() == 1 {
+        for hint in reg.search_path {
+            let key = schema_qualified(hint.catalog, .Some(hint.schema.clone()), canonical)
+            if schema_is_known(reg, key) {
+                return TableResolution { canonical: key, matched: true }
+            }
+        }
+        if reg.default_schema.is_some() {
+            let key = schema_qualified(reg.default_catalog, reg.default_schema, canonical)
+            let matched = schema_is_known(reg, key)
+            return TableResolution { canonical: key, matched }
+        }
+    }
+    TableResolution { canonical, matched: false }
+}

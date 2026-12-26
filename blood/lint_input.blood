@@ -1,0 +1,93 @@
+namespace flowscope
+
+/// One source document, with offsets relative to the original SQL.
+pub struct LintInput {
+    pub sql: str
+    pub dialect: str
+    pub tokens: Vec<Token>
+    /// For rules that infer style from rendered SQL and fix the original text.
+    pub rendered_tokens: Vec<Token> = []
+    pub rendered_sql: Option<str> = .None
+    /// Original template when rules walk its rendered SQL.
+    pub source_sql: Option<str> = .None
+    pub is_templated: bool = false
+    pub tokenizer_fallback: bool = false
+    /// Best-effort parsing restarts line and column numbers in each source slice.
+    pub statement_local_positions: bool = false
+    pub spans: Vec<Span>
+    pub config: std.json.Value = .Null
+}
+
+// TRUE and FALSE can be column names in T-SQL and Oracle. UNKNOWN can
+// be a column in any dialect. Only IS [NOT] makes them truth tests.
+priv fn lint_truth_suffix(tokens: Vec<Token>, i: u64) -> bool {
+    i > 0 && (tokens[i - 1].word("IS") ||
+        (i > 1 && tokens[i - 1].word("NOT") && tokens[i - 2].word("IS")))
+}
+
+// PostgreSQL's @ is a unary operator. Elsewhere an adjacent parameter
+// name belongs to the placeholder and is not a column reference.
+priv fn lint_parameter_prefix(token: Token, dialect: str) -> bool {
+    token.text == ":" || (token.text == "@" && dialect != "postgres")
+}
+
+priv fn lint_set_operator(token: Token) -> bool {
+    token.upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"
+}
+
+// A subquery can begin with a parenthesized set operand. Check the entire
+// group before giving its operands their own scopes. In ((SELECT ...) + 1)
+// only the inner parentheses delimit a query.
+priv fn lint_grouped_query(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end || tokens[start].text != "(" { return false }
+    let first = start + 1
+    while first < end && tokens[first].text == "(" { first += 1 }
+    if first == end || !(tokens[first].upper is "SELECT" | "WITH" | "FROM" | "VALUES" | "TABLE") { return false }
+    rel_is_query(tokens, start, end, dialect)
+}
+
+// Walk in source order for the common case. Recovered statements can share
+// an input range, and a repeated source can restart the same document.
+priv fn lint_seek(tokens: [Token], offset: u64, cursor: u64) -> u64 {
+    let i = cursor
+    while i > 0 && tokens[i - 1].start >= offset { i -= 1 }
+    while i < tokens.len() && tokens[i].start < offset { i += 1 }
+    i
+}
+
+// Semantic rules visit parsed statements. Recovery can assign several of them
+// the same source span when the permissive splitter missed a delimiter.
+// A repeated file also reuses spans, so only divide a range when its
+// top-level statements account for a whole number of repetitions.
+priv fn lint_query_ranges(doc: LintInput) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let cursor: u64 = 0
+    while ranges.len() < doc.spans.len() {
+        let index = ranges.len()
+        let span = doc.spans[index]
+        let next = index + 1
+        while next < doc.spans.len() && doc.spans[next] == span { next += 1 }
+        let first = lint_seek(doc.tokens, span.start, cursor)
+        cursor = first
+        while cursor < doc.tokens.len() && doc.tokens[cursor].start < span.end { cursor += 1 }
+        let end = cursor
+        while end > first && doc.tokens[end - 1].text == ";" { end -= 1 }
+        if next == index + 1 {
+            ranges.push((first, end))
+            continue
+        }
+        let parts: Vec<(u64, u64)> = []
+        let start = first
+        for i in first..end {
+            if doc.tokens[i].depth != 0 || doc.tokens[i].text != ";" { continue }
+            if start < i { parts.push((start, i)) }
+            start = i + 1
+        }
+        if start < end { parts.push((start, end)) }
+        let split = parts.len() > 1 && (next - index) % parts.len() == 0
+        for i in index..next {
+            ranges.push(if split { parts[(i - index) % parts.len()] } else { (first, end) })
+        }
+    }
+    move ranges
+}

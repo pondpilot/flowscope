@@ -28,6 +28,15 @@ describe('analysis memory cache', () => {
     useAnalysisStore.getState().clearAllResults();
   });
 
+  it('misses when the same SQL was cached by the previous engine', () => {
+    // The v5 key for baseInput, as persisted by FlowScope 0.9.2.
+    useAnalysisStore.getState().setResult('project-1', 'f61094b0e7a91379', result);
+
+    expect(
+      useAnalysisStore.getState().getResult('project-1', buildAnalysisCacheKey(baseInput))
+    ).toBeNull();
+  });
+
   it('reuses a result only for the exact canonical analysis key', () => {
     const cacheKey = buildAnalysisCacheKey(baseInput);
 

@@ -1,0 +1,109 @@
+namespace flowscope
+
+/// dbt model names come from the last path component, before dialect normalization.
+pub fn dbt_model_name(source_name: str) -> str {
+    let start: u64 = 0
+    for i in 0..source_name.len() {
+        if source_name.byte(i) == '/' || source_name.byte(i) == '\\' { start = i + 1 }
+    }
+    let name = source_name[start..source_name.len()]
+    if name.ends_with(".sql") { return name[0..name.len() - 4].clone() }
+    if name.ends_with(".sql.jinja") { return name[0..name.len() - 10].clone() }
+    name
+}
+
+priv fn tmpl_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn tmpl_skip_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(c.c) { break }
+        i += c.len
+    }
+    i
+}
+
+// Bound work on a single call and ignore parentheses inside quoted arguments.
+priv fn tmpl_config_end(sql: str, start: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let quote: u8 = 0
+    let i = start
+    let steps: u64 = 0
+    while i < sql.len() && steps < 1_000_000 {
+        steps += 1
+        let b = sql.byte(i)
+        if quote != 0 {
+            if b == '\\' && i + 1 < sql.len() { i += 1 }
+            else if b == quote { quote = 0 }
+        } else if b == '\'' || b == '"' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+            if depth > 256 { return .None }
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// The Rust detector takes the first quoted word in each config body. A
+// dynamic value signals uncertainty only when no call supplied a literal.
+priv fn tmpl_config_value(body: str, mut present: bool) -> Option<str> {
+    let pos: u64 = 0
+    while pos < body.len() {
+        let at = body.find_from("materialized", pos) ?? body.len()
+        if at == body.len() { break }
+        pos = at + 12
+        let eq = tmpl_skip_space(body, pos)
+        if eq == body.len() || body.byte(eq) != '=' { continue }
+        if at == 0 || !tmpl_word(body.byte(at - 1)) { present = true }
+        let quote = tmpl_skip_space(body, eq + 1)
+        if quote == body.len() { continue }
+        let delim = body.byte(quote)
+        if delim != '\'' && delim != '"' { continue }
+        let i = quote + 1
+        while i < body.len() {
+            let c = std.text.decode_char(body, i)
+            if !regex.ucd.is_word(c.c) { break }
+            i += c.len
+        }
+        if i > quote + 1 && i < body.len() && body.byte(i) == delim {
+            return .Some(body[quote + 1..i].clone())
+        }
+    }
+    .None
+}
+
+/// Inspect the original SQL before config() disappears during rendering.
+/// Empty means unconfigured, while "unknown" calls for a lineage warning.
+pub fn dbt_materialization(sql: str) -> str {
+    let text = lower(sql)
+    let pos: u64 = 0
+    let last = ""
+    let present = false
+    while pos < text.len() {
+        let at = text.find_from("config", pos) ?? text.len()
+        if at == text.len() { break }
+        pos = at + 6
+        if at > 0 && tmpl_word(text.byte(at - 1)) { continue }
+        while pos < text.len() && std.text.is_ascii_space(text.byte(pos)) { pos += 1 }
+        if pos == text.len() || text.byte(pos) != '(' { continue }
+        pos += 1
+        let .Some(end) = tmpl_config_end(text, pos) else { break }
+        if tmpl_config_value(text[pos..end], mut present) is .Some(value) { last = value }
+        pos = end + 1
+    }
+    match last {
+        "table" | "incremental" | "snapshot" => "table"
+        "view" | "materialized_view" => "view"
+        "ephemeral" => "ephemeral"
+        "" if !present => ""
+        _ => "unknown"
+    }
+}

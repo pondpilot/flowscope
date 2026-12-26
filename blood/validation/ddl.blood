@@ -1,0 +1,416 @@
+namespace flowscope
+
+priv fn val_create(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "snowflake" && val_snow_create(mut p)? { return }
+    // Validation needs the individual prefixes in grammar order. Classification
+    // can skip them as a group once the statement has parsed successfully.
+    let replace = val_pair(mut p, "OR", "REPLACE")
+    let _ = val_pair(mut p, "OR", "ALTER")
+    let mssql_trigger = p.dialect == "mssql" && !replace && val_key(p) == "TRIGGER"
+    let _ = val_take(mut p, "LOCAL")
+    let _ = val_take(mut p, "GLOBAL")
+    let _ = val_take(mut p, "TRANSIENT")
+    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+    let persistent = p.dialect == "duckdb" && val_take(mut p, "PERSISTENT")
+    val_create_view_params(mut p)?
+    if val_take(mut p, "EXTERNAL") {
+        val_need(mut p, "TABLE")?
+        val_external_table(mut p)?
+    } else if val_take(mut p, "TABLE") {
+        val_create_table(mut p)?
+    } else if (val_key(p) is "VIEW" | "MATERIALIZED") || (val_key(p) == "SECURE" &&
+        (val_next(p) == "VIEW" || (val_next(p) == "MATERIALIZED" && val_at(p.t, p.i + 2) == "VIEW"))) {
+        let _ = val_take(mut p, "SECURE")
+        let _ = val_take(mut p, "MATERIALIZED")
+        val_need(mut p, "VIEW")?
+        val_create_view(mut p)?
+    } else if val_key(p) == "FUNCTION" || val_key(p) == "MACRO" {
+        val_create_function(mut p)?
+    } else if val_key(p) == "TRIGGER" || (val_key(p) == "CONSTRAINT" && val_next(p) == "TRIGGER") {
+        let _ = val_take(mut p, "CONSTRAINT")
+        if !(p.dialect is "generic" | "postgres" | "sqlite" | "mysql" | "mssql") {
+            fail val_expected(p, "an object type after CREATE")
+        }
+        p.i += 1
+        val_create_trigger(mut p, mssql_trigger)?
+    } else if val_take(mut p, "USER") {
+        val_create_user(mut p)?
+    } else if val_take(mut p, "POLICY") {
+        val_ddl_policy(mut p, true)?
+    } else if val_take(mut p, "DOMAIN") {
+        val_name(mut p)?
+        val_need(mut p, "AS")?
+        val_type(mut p)?
+        if val_take(mut p, "COLLATE") { val_ident(mut p)? }
+        if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        while val_table_constraint(mut p)? {}
+    } else if val_take(mut p, "SECRET") {
+        val_create_secret(mut p)?
+        if temporary && persistent { fail val_expected(p, "TEMPORARY or PERSISTENT") }
+    } else if replace {
+        fail val_expected(p, "[EXTERNAL] TABLE or [MATERIALIZED] VIEW or FUNCTION after CREATE OR REPLACE")
+    } else if val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX") {
+        val_index(mut p)?
+    } else if val_take(mut p, "SEQUENCE") {
+        val_create_sequence(mut p)?
+    } else if val_take(mut p, "DATABASE") {
+        val_create_database(mut p)?
+    } else if val_take(mut p, "ROLE") {
+        val_create_role(mut p)?
+    } else if val_take(mut p, "PROCEDURE") {
+        val_name(mut p)?
+        if val_take(mut p, "(") { val_procedure_params(mut p)? }
+        if val_take(mut p, "LANGUAGE") { val_ident(mut p)? }
+        val_need(mut p, "AS")?
+        val_body(mut p)?
+    } else if val_take(mut p, "TYPE") {
+        val_create_user_type(mut p)?
+    } else if val_take(mut p, "VIRTUAL") {
+        val_need(mut p, "TABLE")?
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        val_need(mut p, "USING")?
+        val_ident(mut p)?
+        if val_key(p) == "(" { val_names(mut p)? }
+    } else if val_take(mut p, "EXTENSION") {
+        val_if_not_exists(mut p)
+        val_ident(mut p)?
+        if val_take(mut p, "WITH") {
+            if val_take(mut p, "SCHEMA") { val_ident(mut p)? }
+            if val_take(mut p, "VERSION") { val_ident(mut p)? }
+            let _ = val_take(mut p, "CASCADE")
+        }
+    } else if val_take(mut p, "SERVER") {
+        val_create_server(mut p)?
+    } else if val_take(mut p, "OPERATOR") {
+        val_create_operator(mut p)?
+    } else if val_take(mut p, "SCHEMA") {
+        val_if_not_exists(mut p)
+        if val_key(p) != "AUTHORIZATION" { val_name(mut p)? }
+        if val_take(mut p, "AUTHORIZATION") { val_ident(mut p)? }
+        if val_pair(mut p, "DEFAULT", "COLLATE") { val_expr(mut p)? }
+        if val_take(mut p, "WITH") { val_sql_options(mut p)? }
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        if val_take(mut p, "CLONE") { val_name(mut p)? }
+    } else if val_take(mut p, "CONNECTOR") {
+        val_if_not_exists(mut p)
+        val_ident(mut p)?
+        if val_take(mut p, "TYPE") { val_literal_string(mut p)? }
+        if val_take(mut p, "URL") { val_literal_string(mut p)? }
+        if val_take(mut p, "COMMENT") {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        }
+        if val_pair(mut p, "WITH", "DCPROPERTIES") { val_sql_options(mut p, false)? }
+    } else { fail val_expected(p, "an object type after CREATE") }
+}
+
+priv fn val_create_trigger(mut p: ValParser, mssql: bool) fails { ValError } {
+    val_name(mut p)?
+    if mssql {
+        val_need(mut p, "ON")?
+        val_name(mut p)?
+    }
+    // Only SQL Server requires a period. The optional form rolls an
+    // incomplete INSTEAD OF back to the start of the event list.
+    if val_key(p) == "INSTEAD" && (mssql || val_next(p) == "OF") {
+        p.i += 1
+        val_need(mut p, "OF")?
+    }
+    else if !val_take(mut p, "FOR") && !val_take(mut p, "BEFORE") && !val_take(mut p, "AFTER") && mssql {
+        fail val_expected(p, "one of FOR or BEFORE or AFTER or INSTEAD")
+    }
+    let separator = if mssql { "," } else { "OR" }
+    loop {
+        if val_take(mut p, "UPDATE") {
+            if val_take(mut p, "OF") {
+                val_ident(mut p)?
+                while val_take(mut p, ",") { val_ident(mut p)? }
+            }
+        } else if !val_take(mut p, "INSERT") && !val_take(mut p, "DELETE") && !val_take(mut p, "TRUNCATE") {
+            fail val_expected(p, "one of INSERT or UPDATE or DELETE or TRUNCATE")
+        }
+        if !val_take(mut p, separator) { break }
+    }
+    if mssql { val_need(mut p, "AS")? }
+    else {
+        val_need(mut p, "ON")?
+        val_name(mut p)?
+        if val_take(mut p, "FROM") { val_ddl_optional_source(mut p)? }
+        val_constraint_flags(mut p)?
+        if val_take(mut p, "REFERENCING") {
+            while val_take(mut p, "OLD") || val_take(mut p, "NEW") {
+                if !val_take(mut p, "TABLE") { break }
+                let _ = val_take(mut p, "AS")
+                val_name(mut p)?
+            }
+        }
+        if val_take(mut p, "FOR") {
+            let _ = val_take(mut p, "EACH")
+            if !val_take(mut p, "ROW") && !val_take(mut p, "STATEMENT") {
+                fail val_expected(p, "one of ROW or STATEMENT")
+            }
+        }
+        if val_take(mut p, "WHEN") { val_expr(mut p)? }
+        if val_take(mut p, "EXECUTE") {
+            if !val_take(mut p, "FUNCTION") && !val_take(mut p, "PROCEDURE") {
+                fail val_expected(p, "one of FUNCTION or PROCEDURE")
+            }
+            val_function_desc(mut p)?
+            return
+        }
+    }
+    val_body(mut p)?
+}
+
+priv fn val_has_delimiter(p: ValParser) -> bool {
+    if p.t.is_empty() { return false }
+    let i = p.t[p.t.len() - 1].end
+    let found = false
+    while i < p.sql.len() {
+        if p.sql.byte(i) == ';' && !found {
+            found = true
+            i += 1
+            continue
+        }
+        let (end, kind) = lex_read(p.sql, i, p.dialect, 0, false)
+        if (kind != "space" && kind != "comment") || end <= i { return false }
+        i = end
+    }
+    found
+}
+
+priv fn val_create_table(mut p: ValParser) fails { ValError } {
+    if val_create_table_head(mut p)? { val_query(mut p)? }
+}
+
+// Start immediately after TABLE. A true result leaves the cursor on the
+// query, after any explicit AS and before an implicit MySQL/Oracle SELECT.
+priv fn val_create_table_head(mut p: ValParser) -> bool fails { ValError } {
+    val_if_not_exists(mut p)
+    val_table_name(mut p)?
+    val_create_table_body(mut p)?
+}
+
+// CLONE and a trigger's FROM probe a table name without rewinding a
+// failed identifier read. Subsequent clauses can still be parsed.
+priv fn val_ddl_optional_source(mut p: ValParser) fails { ValError } {
+    let level = p.level
+    if (try val_table_name(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        p.level = level
+        if p.i < p.t.len() { p.i += 1 }
+    }
+}
+
+priv fn val_create_table_body(mut p: ValParser) -> bool fails { ValError } {
+    let partition = val_pair(mut p, "PARTITION", "OF")
+    if partition { val_table_name(mut p)? }
+    if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+    if p.dialect == "redshift" && val_pair(mut p, "(", "LIKE") {
+        val_table_name(mut p)?
+        if val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING") { val_need(mut p, "DEFAULTS")? }
+        val_need(mut p, ")")?
+    } else if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") {
+        val_table_name(mut p)?
+    }
+    if val_take(mut p, "CLONE") { val_ddl_optional_source(mut p)? }
+    if val_key(p) == "(" { val_columns(mut p)? }
+    if p.dialect == "hive" && val_take(mut p, "COMMENT") { val_table_comment(mut p)? }
+    if partition { val_partition_bound(mut p)? }
+    let _ = val_pair(mut p, "WITHOUT", "ROWID")
+    val_hive_distribution(mut p)?
+    val_hive_formats(mut p)?
+    val_table_config(mut p)?
+    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_pair(mut p, "PRIMARY", "KEY") {
+        val_expr(mut p)?
+    }
+    if val_pair(mut p, "ORDER", "BY") {
+        if val_take(mut p, "(") {
+            if val_key(p) != ")" { val_expr_list(mut p)? }
+            val_need(mut p, ")")?
+        } else { val_expr(mut p)? }
+    }
+    if val_pair(mut p, "ON", "COMMIT") { val_on_commit(mut p)? }
+    let _ = val_take(mut p, "STRICT")
+    val_take(mut p, "AS") || (val_key(p) == "SELECT" && (p.dialect is "mysql" | "oracle"))
+}
+
+priv fn val_comment_value(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "string") || (!p.t[p.i].text.starts_with("'") &&
+        !(p.dialect != "sqlite" && p.t[p.i].text.starts_with("$") &&
+          p.t[p.i].text.ends_with("$") && p.t[p.i].text.len() >= 4)) {
+        fail val_expected(p, "string literal")
+    }
+    p.i += 1
+}
+
+priv fn val_table_comment(mut p: ValParser) fails { ValError } {
+    if p.dialect != "hive" { let _ = val_take(mut p, "=") }
+    if !val_kind(p, "string") || !p.t[p.i].text.starts_with("'") {
+        if p.dialect == "hive" { fail val_expected(p, "comment") }
+        fail ValError { text: "Expected: Token::SingleQuotedString, found: ${val_found(p)}" }
+    }
+    p.i += 1
+}
+
+priv fn val_create_view(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    val_if_not_exists(mut p)
+    let before = p.i > start
+    val_table_name(mut p)?
+    if !before { val_if_not_exists(mut p) }
+    if val_take(mut p, "(") && !val_take(mut p, ")") {
+        loop {
+            val_ident(mut p)?
+            val_column_options(mut p)?
+            if p.dialect == "clickhouse" { val_type(mut p)? }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "bigquery" && val_key(p) == ")" { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "WITH") { val_sql_options(mut p)? }
+    if val_take(mut p, "CLUSTER") {
+        val_need(mut p, "BY")?
+        if val_key(p) == "(" { val_names(mut p)? }
+    }
+    if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "OPTIONS") {
+        val_sql_options(mut p)?
+    }
+    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "TO") { val_name(mut p)? }
+    if (p.dialect == "generic" || p.dialect == "snowflake") && val_take(mut p, "COMMENT") {
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+    }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+    if (p.dialect is "generic" | "redshift") && val_key(p) == "WITH" && val_next(p) == "NO" &&
+        val_at(p.t, p.i + 2) == "SCHEMA" && val_at(p.t, p.i + 3) == "BINDING" {
+        p.i += 4
+    }
+}
+
+priv fn val_index(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "CONCURRENTLY")
+    let start = p.i
+    val_if_not_exists(mut p)
+    if p.i != start || val_key(p) != "ON" {
+        val_name(mut p)?
+        if val_take(mut p, "USING") { val_ident(mut p)? }
+    }
+    val_need(mut p, "ON")?
+    val_name(mut p)?
+    if val_take(mut p, "USING") { val_ident(mut p)? }
+    if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
+    val_order_terms(mut p, true)?
+    val_need(mut p, ")")?
+    if val_take(mut p, "INCLUDE") { val_names(mut p)? }
+    if val_take(mut p, "NULLS") {
+        let _ = val_take(mut p, "NOT")
+        val_need(mut p, "DISTINCT")?
+    }
+    if (p.dialect is "postgres" | "generic") && val_take(mut p, "WITH") {
+        val_ddl_exprs(mut p)?
+    }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    val_index_options(mut p)?
+    while val_key(p) == "ALGORITHM" || val_key(p) == "LOCK" { val_alter_index_option(mut p)? }
+}
+
+priv fn val_index_options(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "USING") { val_ident(mut p)? }
+        else if val_take(mut p, "COMMENT") { val_literal_string(mut p)? }
+        else { break }
+    }
+}
+
+priv fn val_ddl_exprs(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_expr_list(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_drop(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let conflicting = val_drop_prefix(mut p)
+    let obj = p.i
+    match val_key(p) {
+        "TABLE" | "VIEW" | "INDEX" | "ROLE" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "STAGE" |
+        "TYPE" | "USER" | "STREAM" => p.i += 1,
+        "MATERIALIZED" if val_next(p) == "VIEW" => p.i += 2,
+        "TRIGGER" if !(p.dialect is "generic" | "postgres" | "sqlite" | "mysql" | "mssql") =>
+            fail val_expected(p, "an object type after DROP"),
+        "TRIGGER" | "FUNCTION" | "PROCEDURE" | "POLICY" | "CONNECTOR" | "DOMAIN" |
+        "SECRET" | "EXTENSION" | "OPERATOR" => {
+            val_drop_special(mut p, conflicting)?
+            return
+        },
+        _ => fail val_expected(p, "CONNECTOR, DATABASE, EXTENSION, FUNCTION, INDEX, OPERATOR, POLICY, PROCEDURE, ROLE, SCHEMA, SECRET, SEQUENCE, STAGE, TABLE, TRIGGER, TYPE, VIEW, MATERIALIZED VIEW or USER after DROP"),
+    }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_ddl_name_list(mut p)?
+    if val_key(p) == "CASCADE" && val_next(p) == "RESTRICT" {
+        fail val_error(p, "Cannot specify both CASCADE and RESTRICT in DROP")
+    }
+    if p.t[obj].word("ROLE") && (val_key(p) == "CASCADE" || val_key(p) == "RESTRICT" || val_key(p) == "PURGE") {
+        fail val_error(p, "Cannot specify CASCADE, RESTRICT, or PURGE in DROP ROLE")
+    }
+    let _ = val_take(mut p, "CASCADE")
+    let _ = val_take(mut p, "RESTRICT")
+    let _ = val_take(mut p, "PURGE")
+    if val_take(mut p, "ON") { val_name(mut p)? }
+}
+
+priv fn val_ddl_name_list(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_name(mut p)?
+    }
+}
+
+// These objects have their own DROP forms. Only some allow a list of
+// signatures, and the optional drop behavior is a single keyword.
+priv fn val_drop_special(mut p: ValParser, conflicting: bool) fails { ValError } {
+    let obj = p.i
+    p.i += 1
+    let family = p.t[obj].word("OPERATOR") && (val_take(mut p, "FAMILY") || val_take(mut p, "CLASS"))
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    match p.t[obj].upper {
+        "TRIGGER" => {
+            val_name(mut p)?
+            if val_take(mut p, "ON") { val_name(mut p)? }
+        },
+        "POLICY" => {
+            val_ident(mut p)?
+            val_need(mut p, "ON")?
+            val_name(mut p)?
+        },
+        "DOMAIN" => val_name(mut p)?,
+        "EXTENSION" => val_ddl_ident_list(mut p)?,
+        "CONNECTOR" => {
+            val_ident(mut p)?
+            return
+        },
+        "SECRET" => {
+            val_ident(mut p)?
+            if val_take(mut p, "FROM") && p.i < p.t.len() { p.i += 1 }
+            if conflicting { fail val_expected(p, "TEMPORARY or PERSISTENT") }
+            return
+        },
+        "OPERATOR" if family => {
+            val_ddl_name_list(mut p)?
+            val_need(mut p, "USING")?
+            val_ident(mut p)?
+        },
+        _ => loop {
+            if p.t[obj].word("OPERATOR") { val_operator_signature(mut p)? }
+            else { val_function_desc(mut p)? }
+            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        },
+    }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+}

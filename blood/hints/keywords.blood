@@ -1,0 +1,67 @@
+namespace flowscope
+
+/// FlowScope shares the completion vocabulary across dialects. Keep the order
+/// stable for callers that display the unranked context directly.
+pub fn keyword_hints(_dialect: str, clause: str) -> CompletionKeywordHints {
+    CompletionKeywordHints {
+        global: hints_keyword_set([
+            "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS",
+            "OUTER", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "OFFSET",
+            "QUALIFY", "WINDOW", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+            "VALUES", "WITH", "DISTINCT", "UNION", "INTERSECT", "EXCEPT", "ATTACH", "DETACH",
+            "COPY", "EXPORT", "IMPORT", "PIVOT", "UNPIVOT", "EXPLAIN", "SUMMARIZE", "DESCRIBE",
+            "SHOW",
+        ]),
+        clause: hints_keyword_set(hints_clause_keywords(clause)),
+    }
+}
+
+priv fn hints_clause_keywords(clause: str) -> Vec<str> {
+    match clause {
+        "select" => [
+            "DISTINCT", "ALL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "NULLIF",
+            "COALESCE", "CAST", "FILTER", "OVER",
+        ],
+        "from" => [
+            "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER", "LATERAL", "UNNEST",
+            "AS", "ON", "USING",
+        ],
+        "where" | "on" | "having" => [
+            "AND", "OR", "NOT", "IN", "EXISTS", "LIKE", "ILIKE", "IS", "NULL", "TRUE", "FALSE",
+            "BETWEEN",
+        ],
+        "groupBy" => ["HAVING", "ROLLUP", "CUBE", "GROUPING", "SETS"],
+        "orderBy" => ["ASC", "DESC", "NULLS", "FIRST", "LAST"],
+        "join" => ["ON", "USING"],
+        "limit" => ["OFFSET"],
+        "qualify" => ["OVER", "WINDOW"],
+        "window" => ["PARTITION", "ORDER", "ROWS", "RANGE"],
+        "insert" => ["INTO", "VALUES", "SELECT"],
+        "update" => ["SET", "WHERE"],
+        "delete" => ["FROM", "WHERE"],
+        "with" => ["AS", "SELECT"],
+        _ => [],
+    }
+}
+
+priv fn hints_keyword_set(move keywords: Vec<str>) -> CompletionKeywordSet {
+    CompletionKeywordSet {
+        keywords,
+        operators: [
+            "=", "!=", "<>", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "||", "AND", "OR",
+            "NOT", "IN", "LIKE", "ILIKE", "IS", "IS NOT", "BETWEEN",
+        ],
+        aggregates: [
+            "COUNT", "SUM", "AVG", "MIN", "MAX", "ARRAY_AGG", "STRING_AGG", "BOOL_AND", "BOOL_OR",
+            "STDDEV", "VARIANCE",
+        ],
+        snippets: [
+            "CASE WHEN ... THEN ... END",
+            "COALESCE(expr, ...)",
+            "CAST(expr AS type)",
+            "COUNT(*)",
+            "FILTER (WHERE ...)",
+            "OVER (PARTITION BY ...)",
+        ],
+    }
+}

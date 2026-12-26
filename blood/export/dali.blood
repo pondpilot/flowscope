@@ -1,0 +1,170 @@
+namespace flowscope
+
+// The sql-parser-service interchange format uses both camelCase and snake_case.
+@derive(std.Json)
+priv struct DaliOutput {
+    @std.Json(rename: "package") priv sql: str
+    priv transforms: Vec<DaliTransform> = []
+    priv table_lineage: Vec<DaliLineage> = []
+}
+
+@derive(std.Json)
+priv struct DaliTransform {
+    priv name: str
+    @std.Json(rename: "targetTables") priv targets: Vec<str>
+    priv query: str = ""
+    priv is_union: bool = false
+    priv refs: Vec<DaliRef>
+    priv source_tables: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DaliLineage {
+    priv transform: str
+    priv target_tables: Vec<str>
+    priv source_tables: Vec<str>
+    priv relation: str
+}
+
+@derive(std.Json)
+priv struct DaliRef {
+    priv target_column: str
+    priv source_columns: Vec<DaliSource> = []
+}
+
+@derive(std.Json)
+priv struct DaliSource {
+    priv expression: str
+    priv columns: Vec<str>
+}
+
+priv struct DaliGraph {
+    tables: Map<str, str> = Map.new()
+    ctes: Set<str> = Set.new()
+    columns: Map<str, str> = Map.new()
+    owners: Map<str, str> = Map.new()
+    parents: Map<str, Vec<u64>> = Map.new()
+    incoming: Set<str> = Set.new()
+    outgoing: Set<str> = Set.new()
+    written: Set<str> = Set.new()
+}
+
+priv fn dali_graph(result: AnalyzeResult, nodes: Vec<u64>, edges: Vec<u64>, kind: str) -> DaliGraph {
+    let g = DaliGraph {}
+    for i in nodes {
+        let n = result.nodes[i]
+        match n.node_type {
+            "table" | "view" => g.tables.insert(n.id.clone(), report_name(n))
+            "cte" => { g.ctes.insert(n.id.clone()) }
+            "column" => g.columns.insert(n.id.clone(), n.label.clone())
+            _ => continue
+        }
+    }
+    let owning: Set<str> = Set.new()
+    for i in edges {
+        let e = result.edges[i]
+        if e.edge_type == "ownership" {
+            g.owners.insert(e.target.clone(), e.source.clone())
+            owning.insert(e.source.clone())
+        } else if e.edge_type is "data_flow" | "derivation" {
+            if e.edge_type == "data_flow" {
+                g.incoming.insert(e.target.clone())
+                g.outgoing.insert(e.source.clone())
+                if g.tables.lookup(e.target) is .Some(name) { g.written.insert(name.clone()) }
+            }
+            if g.columns.contains(e.source) && g.columns.contains(e.target) {
+                g.parents.push_entry(e.target.clone(), i)
+            }
+        }
+    }
+    // DML may carry only column edges, with no explicit relation edge.
+    for i in edges {
+        let e = result.edges[i]
+        if e.edge_type != "data_flow" || !g.columns.contains(e.source) || !g.columns.contains(e.target) { continue }
+        let .Some(a) = g.owners.lookup(e.source) else { continue }
+        let .Some(b) = g.owners.lookup(e.target) else { continue }
+        if a != b && g.tables.contains(a) && g.tables.lookup(b) is .Some(name) { g.written.insert(name.clone()) }
+    }
+    if g.written.is_empty() && (kind is "MERGE" | "UPDATE" | "DELETE") {
+        for i in nodes {
+            let id = result.nodes[i].id
+            if owning.contains(id) && !g.incoming.contains(id) && !g.outgoing.contains(id) && g.tables.lookup(id) is .Some(name) {
+                g.written.insert(name.clone())
+                break
+            }
+        }
+    }
+    g
+}
+
+priv fn dali_refs(result: AnalyzeResult, nodes: Vec<u64>, graph: DaliGraph) -> Vec<DaliRef> {
+    let refs: Vec<DaliRef> = []
+    let seen: Set<str> = Set.new()
+    for index in nodes {
+        let column = result.nodes[index]
+        if column.node_type != "column" { continue }
+        let .Some(owner) = graph.owners.lookup(column.id) else { continue }
+        if !graph.incoming.contains(owner) || !(graph.tables.contains(owner) || graph.ctes.contains(owner)) { continue }
+        if !seen.insert(column.label.clone()) { continue }
+        let entry = DaliRef { target_column: column.label.clone() }
+        let pending: Vec<str> = [column.id.clone()]
+        let visited: Set<str> = Set.new()
+        let names: Set<str> = Set.new()
+        while !pending.is_empty() && visited.len() < 10000 {
+            let next = pending.pop() ?? ""
+            if !visited.insert(next.clone()) { continue }
+            let .Some(parents) = graph.parents.get_view(next) else { continue }
+            for edge in parents.view_of() {
+                let e = result.edges[edge]
+                if graph.owners.lookup(e.source) is .Some(table) && !graph.incoming.contains(table)
+                    && graph.tables.lookup(table) is .Some(name) && graph.columns.lookup(e.source) is .Some(label) {
+                    let qualified = "$name.$label"
+                    if names.insert(qualified.clone()) {
+                        entry.source_columns.push(DaliSource {
+                            expression: e.expression.clone().unwrap_or(label.clone()), columns: [move qualified]
+                        })
+                    }
+                } else { pending.push(e.source.clone()) }
+            }
+        }
+        if !entry.source_columns.is_empty() { refs.push(move entry) }
+    }
+    refs
+}
+
+pub fn export_dali(result: AnalyzeResult, sql: str, compact: bool) -> str {
+    let output = DaliOutput { sql: sql.clone() }
+    let by_node: Map<u64, Vec<u64>> = Map.new()
+    let by_edge: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..result.nodes.len() {
+        for id in result.nodes[i].statement_ids { by_node.push_entry(id, i) }
+    }
+    for i in 0..result.edges.len() {
+        for id in result.edges[i].statement_ids { by_edge.push_entry(id, i) }
+    }
+    for s in result.statements {
+        let kind = upper(s.statement_type)
+        let nodes = by_node.take_or(s.statement_index, [])
+        let edges = by_edge.take_or(s.statement_index, [])
+        let g = dali_graph(result, nodes, edges, kind)
+        if g.written.is_empty() { continue }
+        let sources: Set<str> = Set.new()
+        for name in g.tables.values_view() {
+            if !g.written.contains(name) { sources.insert(name.clone()) }
+        }
+        let name = "$kind:${s.statement_index}"
+        let relation = match kind {
+            "INSERT" => "INSERT_SELECT"
+            "CREATE VIEW" | "CREATE_VIEW" => "VIEW_SELECT"
+            "CREATE TABLE" | "CREATE_TABLE" | "CREATE_TABLE_AS" | "CREATE TABLE AS" => "TABLE_SELECT"
+            _ => kind.clone()
+        }
+        let reads = report_sorted(sources)
+        let writes = report_sorted(g.written)
+        output.transforms.push(DaliTransform { name: name.clone(), targets: writes.clone(),
+            refs: dali_refs(result, nodes, g), source_tables: reads.clone() })
+        output.table_lineage.push(DaliLineage { transform: move name, target_tables: move writes,
+            source_tables: move reads, relation: move relation })
+    }
+    if compact { std.json.encode(output) } else { std.json.encode_pretty(output) }
+}

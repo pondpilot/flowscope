@@ -1,0 +1,332 @@
+namespace flowscope
+
+priv fn tmpl_test_render(sql: str, config: str) -> str fails { std.json.Bad } {
+    let issues: Vec<Issue> = []
+    let output = render_template(sql, std.json.Value.parse(config)?, mut issues)
+    assert issues.is_empty()
+    output
+}
+
+test "raw templates retain the entire input" {
+    let sql = "SELECT {{ missing }}\n"
+    assert tmpl_test_render(sql, "{}")? == sql
+    assert tmpl_test_render(sql, r#"{"mode":"raw"}"#)? == sql
+    assert tmpl_test_render("SELECT 1\r\n", r#"{"mode":"jinja"}"#)? == "SELECT 1"
+}
+
+test "Jinja context and loop metadata generate column lists" {
+    let config = r#"{"mode":"jinja","context":{"columns":["id","email","name"],"table":"users"}}"#
+    let sql = "SELECT {% for col in columns %}{{ col }}{% if not loop.last %}, {% endif %}{% endfor %} FROM {{table}}"
+    assert tmpl_test_render(sql, config)? == "SELECT id, email, name FROM users"
+}
+
+test "JSON context numbers use serde_json conversion and Jinja literals retain wide integers" {
+    let config = r#"{"mode":"dbt","context":{
+        "vars":{"z":-0,"ratio":971.0351779405571,"huge":18446744073709551616},
+        "tiny":1e-23,"small":-9223372036854775809,
+        "bounds":[-9223372036854775808,18446744073709551615]
+    }}"#
+    assert tmpl_test_render("{{ [var('z'),var('ratio'),var('huge'),tiny,small] }}", config)? ==
+        "[-0.0, 971.0351779405572, 1.8446744073709552e19, 1.0000000000000001e-23, -9.223372036854776e18]"
+    assert tmpl_test_render("{{ bounds }} {{ 18446744073709551616 }}", config)? ==
+        "[-9223372036854775808, 18446744073709551615] 18446744073709551616"
+}
+
+test "manually constructed malformed context numbers behave like JSON null" {
+    let env = tmpl_env(.Null, false)?
+    for text in ["", "1e", " 1", "01", "1,", "NaN", "1e-"] {
+        let value = std.json.Value.Number(std.json.Number { text: text.clone() })
+        assert std.json.encode(value) == "null"
+        assert tmpl_json(mut env, value, 0)? == TMPL_NONE
+    }
+}
+
+test "dbt macros leave parseable model SQL" {
+    let config = r#"{"mode":"dbt","context":{"vars":{"version":"v2"}}}"#
+    let sql = "{{ config(materialized='incremental') }}\nSELECT '{{var('version','v1')}}' FROM {{ref('orders')}}{% if is_incremental() %} WHERE id > 0{% endif %}"
+    assert tmpl_test_render(sql, config)? == "\nSELECT 'v2' FROM orders"
+}
+
+priv fn tmpl_test_error(sql: str, mode: str) -> str fails { std.json.Bad } {
+    let issues: Vec<Issue> = []
+    let config = std.json.Value.parse("{\"mode\":\"$mode\"}")?
+    assert render_template(sql, config, mut issues).is_empty()
+    assert issues.len() == 1
+    assert issues[0].severity == "error"
+    assert issues[0].code == "TEMPLATE_ERROR"
+    assert issues[0].span.is_none()
+    assert issues[0].statement_index.is_none()
+    issues[0].message.clone()
+}
+
+test "Jinja strict undefined errors honor line numbers and evaluate only selected branches" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let sql = "SELECT {% if missing is defined and missing %}{{ missing.x }}{% elif true %}1{% else %}{{ missing() }}{% endif %}"
+    assert tmpl_test_render(sql, jinja)? == "SELECT 1"
+    assert tmpl_test_render("{{ unknown if false }}{{ 'x' if missing is undefined }}", jinja)? == "x"
+    assert tmpl_test_error("SELECT 1;\nSELECT * FROM {{ missing }}", "jinja")? ==
+        "Template error: undefined variable: undefined value (in sql:2)"
+    assert tmpl_test_error("SELECT {{ ref('t') }}", "jinja")? ==
+        "Template error: render error: unknown function: ref is unknown (in sql:1)"
+}
+
+test "Jinja syntax errors precede rendering and preserve the first failure" {
+    assert tmpl_test_error("SELECT {{ missing }}\nFROM {{ unclosed", "jinja")? ==
+        "Template error: template syntax error: syntax error: unexpected end of input, expected end of variable block (in sql:2)"
+    assert tmpl_test_error("{% if false %}{{ x + }}{% endif %}", "dbt")? ==
+        "Template error: template syntax error: syntax error: unexpected end of variable block (in sql:1)"
+    assert tmpl_test_error("{% macro m() %}\n{{ 'oops", "jinja")? ==
+        "Template error: template syntax error: syntax error: unknown statement macro (in sql:1)"
+    assert tmpl_test_error("x\n{# no end", "dbt")? ==
+        "Template error: template syntax error: syntax error: unexpected end of comment (in sql:2)"
+    assert tmpl_test_error("{% do bad!() %}", "dbt")? ==
+        "Template error: template syntax error: syntax error: unexpected character (in sql:1)"
+}
+
+test "Jinja errors use the last argument evaluated in a multiline expression" {
+    assert tmpl_test_error("{{ unknown(\n1,\n2\n) }}", "jinja")? ==
+        "Template error: render error: unknown function: unknown is unknown (in sql:3)"
+    assert tmpl_test_error("{{ unknown(\na=1,\nb=2\n) }}", "jinja")? ==
+        "Template error: render error: unknown function: unknown is unknown (in sql:1)"
+    assert tmpl_test_error("{{ missing[\n'column'] }}", "jinja")? ==
+        "Template error: undefined variable: undefined value (in sql:2)"
+    assert tmpl_test_error("{% do 1 +\n 2 %}", "jinja")? ==
+        "Template error: template syntax error: syntax error: expected call expression in call block, got expression (in sql:2)"
+    assert tmpl_test_error("{{ f(k=1, 2 +\n 3) }}", "jinja")? ==
+        "Template error: template syntax error: syntax error: non-keyword arg after keyword arg (in sql:2)"
+    assert tmpl_test_error("{% autoescape\n 'bad' %}x{% endautoescape %}", "dbt")? ==
+        "Template error: render error: invalid operation: invalid value to autoescape tag (in sql:2)"
+    assert tmpl_test_error("{{ source(\n 'raw',\n 'bad\\q') }}", "dbt")? ==
+        "Template error: render error: bad string escape (in sql:2)"
+}
+
+test "Jinja expands positional and keyword arguments after evaluating their expressions" {
+    assert tmpl_test_render("{{ 'ok' | safe(*missing) }}", r#"{"mode":"jinja"}"#)? == "ok"
+    assert tmpl_test_error("{{ f(**missing) }}", "jinja")? ==
+        "Template error: undefined variable: undefined value (in sql:1)"
+    assert tmpl_test_error("{{ f(*1,\n missing.field) }}", "jinja")? ==
+        "Template error: undefined variable: undefined value (in sql:2)"
+    assert tmpl_test_error("{{ ref(*1, **42,\n name='orders') }}", "dbt")? ==
+        "Template error: render error: invalid operation: attempted to apply keyword arguments from non map (got number) (in sql:2)"
+    let cfg = r#"{"mode":"dbt","context":{"models":["orders"],"opts":{"prefix":"old"}}}"#
+    let sql = "{{ ref(*['shop'], *models) }} {{ dbt_utils.star(**opts, prefix='new', from=ref(*models)) }}"
+    assert tmpl_test_render(sql, cfg)? == r#"shop.orders {"from": orders, "prefix": "new"}"#
+}
+
+test "Jinja filters match the MiniJinja feature set used in FlowScope" {
+    assert tmpl_test_error("{{ id | default('x') }}", "jinja")? ==
+        "Template error: render error: unknown filter: filter default is unknown (in sql:1)"
+    assert tmpl_test_error("{{ 1 is number }}", "dbt")? ==
+        "Template error: render error: unknown test: test number is unknown (in sql:1)"
+    let sql = "{% autoescape true %}{{ '<id/>' }} {{ '<id/>' | safe }}{% endautoescape %}"
+    assert tmpl_test_render(sql, r#"{"mode":"jinja"}"#)? == "&lt;id&#x2f;&gt; <id/>"
+}
+
+test "Jinja scoped bindings, tuple assignment, filtered loops and Unicode attributes" {
+    let config = r#"{"mode":"jinja","context":{"model":{"cols":["id","skip","é"]},"name":"外"}}"#
+    let sql = "{% set a,b = 2,3 %}{% with name='temp', n=a*b %}{{ name ~ n }}:{% for c in model.cols if c != 'skip' %}{{loop.index}}/{{loop.length}}={{c}}{% if not loop.last %}, {% endif %}{% endfor %}{% endwith %}:{{name}}"
+    assert tmpl_test_render(sql, config)? == "temp6:1/2=id, 2/2=é:外"
+    let nested = "{% for a in ['X','Y'] %}{% for b in [1,2] %}{% if loop.first %}[{% endif %}{{a}}{{b}}{% if loop.last %}]{% endif %}{% endfor %}{% endfor %}"
+    assert tmpl_test_render(nested, config)? == "[X1X2][Y1Y2]"
+    let capture = "{% set query %}SELECT {{ model.cols[-1] }}{% endset %}{{ query }} FROM {{'café'[::-1]}}"
+    assert tmpl_test_render(capture, config)? == "SELECT é FROM éfac"
+}
+
+test "tuple binding reports a non-iterable value for strings and dbt functions" {
+    let error = "Template error: render error: cannot unpack: value is not iterable (in sql:1)"
+    assert tmpl_test_error("{% set a,b = ref %}", "dbt")? == error
+    assert tmpl_test_error("{% for a,b in ['ab'] %}{{a}}{% endfor %}", "jinja")? == error
+}
+
+test "reverse slices of empty lists and strings stay empty" {
+    let sql = "{{ [][::-1] }}:{{ ''[::-1] }}:{{ '🚀abc'[2:2][::-1] }}"
+    assert tmpl_test_render(sql, r#"{"mode":"jinja"}"#)? == "[]::"
+}
+
+test "strict slicing checks the source before converting bounds" {
+    assert tmpl_test_error("{{ missing[::0] }}", "jinja")? ==
+        "Template error: undefined variable: undefined value (in sql:1)"
+    assert tmpl_test_error("{{ missing[::0] }}", "dbt")? ==
+        "Template error: render error: invalid operation: cannot slice by step size of 0 (in sql:1)"
+}
+
+test "compound schema and table keys select distinct dbt models" {
+    let cfg = r#"{"mode":"dbt","context":{"schema":"raw","table":"orders"}}"#
+    let sql = "{% set models = {('raw','orders'):'stg_orders',('raw','users'):'stg_users'} %}SELECT * FROM {{ ref(models[(schema, table)]) }}"
+    assert tmpl_test_render(sql, cfg)? == "SELECT * FROM stg_orders"
+    let keys = "{{ {('b',1): 1, ('a',2): 2, ('b',1): 3} }}"
+    assert tmpl_test_render(keys, cfg)? == r#"{["a", 2]: 2, ["b", 1]: 3}"#
+}
+
+test "dbt passthrough macros quote nested strings using Rust Debug escapes" {
+    let cfg = r#"{"mode":"dbt","context":{"columns":["é","e\u0301","a\u00a0b","\b\f","🫪"]}}"#
+    let sql = "{{ dbt_utils.generate_surrogate_key(columns) }}"
+    assert tmpl_test_render(sql, cfg)? == r#"["é", "e\u{301}", "a\u{a0}b", "\u{8}\u{c}", "🫪"]"#
+    let debug = RustDebug {}
+    let out = ""
+    assert rust_debug_push_quoted(mut debug, mut out, "\n", 4)
+    assert out == r#""\n""#
+    assert !rust_debug_push_quoted(mut debug, mut out, "\n", 7)
+}
+
+test "Jinja numeric expressions, string escapes and conditional rendering" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let sql = "{{ 1+2*3 }},{{ 3/2 }},{{ -3%2 }},{{ 1e-7 }},{{ 1e20 }},{{ [1e-7, 1e20] }}"
+    assert tmpl_test_render(sql, jinja)? == "7,1.5,1,0.0000001,100000000000000000000.0,[1e-7, 1e20]"
+    assert tmpl_test_render("{{ -2.0 % 2 }},{{ -3.5 // 2 }},{{ -3.5 % 2 }}", jinja)? == "-0.0,-2.0,-1.5"
+    assert tmpl_test_render(r"{{ '\uD83D\uDE00\x20\101' }}", jinja)? == "😀 A"
+    assert tmpl_test_render("{{ 'yes' if 't' in {'t': 1} else 'no' }}", jinja)? == "yes"
+    assert tmpl_test_error("{{ 1//0 }}", "jinja")? ==
+        "Template error: render error: invalid operation: unable to calculate 1 // 0 (in sql:1)"
+}
+
+test "Jinja integer literals and checked arithmetic support 128-bit values" {
+    let jinja = r#"{"mode":"jinja"}"#
+    assert tmpl_test_render("{{ 0xffffffffffffffffffffffffffffffff }}", jinja)? == "340282366920938463463374607431768211455"
+    assert tmpl_test_render("{{ 18446744073709551615 + 1 }}", jinja)? == "18446744073709551616"
+    assert tmpl_test_render("{{ (-2) ** 127 }}", jinja)? == "-170141183460469231731687303715884105728"
+    assert tmpl_test_render("{{ -9223372036854775808 // -1 }}", jinja)? == "9223372036854775808"
+    assert tmpl_test_render("{{ 9007199254740992 / -4294967295 }}", jinja)? == "-2097152.0004882813"
+    assert tmpl_test_error("{{ 340282366920938463463374607431768211456 }}", "jinja")?.contains("invalid integer (too large)")
+    assert tmpl_test_error("{{ 2 ** 4294967295 }}", "jinja")?.contains("unable to calculate 2 ** 4294967295")
+}
+
+test "Jinja literal expressions and runtime lookups preserve short circuit behavior" {
+    let jinja = r#"{"mode":"jinja","context":{"x":1}}"#
+    let sql = "{{ 1 and [] }}|{{ x and [] }}|{{ 0 and missing() }}|{{ 0 and (1 // 0) }}|{{ true > 0 }}"
+    assert tmpl_test_render(sql, jinja)? == "false|[]|0|0|false"
+    assert tmpl_test_render("{{ 0 and (1 + 2) }}|{{ (0 and 1//0) and 2 }}", jinja)? == "false|0"
+    assert tmpl_test_render("{{ {'resolve': ref}.resolve('t') }}", r#"{"mode":"dbt"}"#)? == "t"
+    assert tmpl_test_error("{{ {'name': 1}.name() }}", "jinja")? ==
+        "Template error: render error: invalid operation: value of type number is not callable (in sql:1)"
+    assert tmpl_test_render("{{ {false:1,0:2}[0] }}:{{ 0 in {false:1} }}", jinja)? == "2:false"
+}
+
+test "Jinja loop metadata remains valid through nesting, aliasing and recursion" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let sql = "{% for i in [1,2] %}{% set outer=loop %}{% for j in [1] %}{{outer.changed(loop)}}{% endfor %}{{outer.changed(1)}}{% endfor %}"
+    assert tmpl_test_render(sql, jinja)? == "truetruetruetrue"
+    let keys = "{% for x in [1] %}{% for k in loop %}{{k}} {% endfor %}{% endfor %}"
+    assert tmpl_test_render(keys, jinja)? == "index0 index length revindex revindex0 first last depth depth0 "
+    let chars = "{% for x in 'ä💫' %}{{x}}:{{loop.length is defined}}/{{loop.last}} {% endfor %}"
+    assert tmpl_test_render(chars, jinja)? == "ä:false/false 💫:false/false "
+    let tree = "{% for x in [[1],[2,3]] recursive %}{{loop.depth}}{% if loop.depth == 1 %}{{loop(x)}}{% endif %}{% endfor %}"
+    assert tmpl_test_render(tree, jinja)? == "12122"
+    assert tmpl_test_error("{% for i in [1] recursive %}{{loop(42)}}{% endfor %}", "jinja")? ==
+        "Template error: render error: invalid operation: cannot recurse because of non-iterable value (in sql:1)"
+}
+
+test "recursive loop calls skip the header filter and outer else clause" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let tree = "{% for x in [2,0] if x > 0 recursive %}{{x}}({{loop([0] if x else [])}}){% else %}-{% endfor %}"
+    assert tmpl_test_render(tree, jinja)? == "2(0())"
+    let empty = "{% for x in [0] if x > 0 recursive %}{{x}}({{loop([])}}){% else %}-{% endfor %}"
+    assert tmpl_test_render(empty, jinja)? == "-"
+    let spread = "{% for n in [1] recursive %}{% if loop.depth == 1 %}{{loop(*[[]])}}{% endif %}{% endfor %}"
+    assert tmpl_test_error(spread, "jinja")? ==
+        "Template error: render error: invalid operation: cannot recurse because of non-iterable value (in sql:1)"
+}
+
+test "captured recursion preserves escaping and aliases invoke the original loop body" {
+    let cfg = r#"{"mode":"jinja","context":{"tree":[{"name":"<r>","children":[{"name":"&a","children":[]}]}]}}"#
+    let start = "{% autoescape true %}{% for n in tree recursive %}{{loop.depth}}:{{n.name}}/"
+    let end = "{% endfor %}{% endautoescape %}"
+    let captured = "{% set c=loop(n.children) %}{{c}}"
+    let nested = "{% set recur=loop %}{% for c in n.children %}{{recur([c])}}{% endfor %}"
+    assert tmpl_test_render("$start$captured$end", cfg)? == "1:&lt;r&gt;/2:&amp;a/"
+    assert tmpl_test_render("$start$nested$end", cfg)? == "1:&lt;r&gt;/1:&amp;a/"
+}
+
+test "dbt relation attributes keep identifiers, schema and database separate" {
+    let config = r#"{"mode":"dbt","context":{"model_name":"users","schema":"marts","database":"warehouse"}}"#
+    let sql = "{{this}} {{this.database}} {{this.quote(identifier=False).identifier}} {{ref('pkg', 'a.b').name}} {{source('raw','users').schema}} {{ref('m').adapter_method().is_view}}"
+    assert tmpl_test_render(sql, config)? == "warehouse.marts.users warehouse users a.b raw true"
+    assert tmpl_test_render("{{ this }}{{ missing }}", r#"{"mode":"dbt"}"#)? == ""
+    assert tmpl_test_error("{{ this.schema }}", "dbt")? ==
+        "Template error: render error: undefined value (in sql:1)"
+    assert tmpl_test_render("{{ this }}", r#"{"mode":"dbt","context":{"model_name":"t","database":"db"}}"#)? == "t"
+}
+
+test "dbt var and env_var distinguish missing values from false and null" {
+    let cfg = r#"{"mode":"dbt","context":{"vars":{"flag":false,"opt":null,"meta":{"id":"ord"}},"env_vars":{"TARGET":"prod"}}}"#
+    let sql = "{{var('flag',true)}} {{var('opt',7)}} {{var('meta').id}} {{var('x')}} {{env_var('TARGET')}} {{env_var('HOME')}} {{env_var('REGION','eu')}}"
+    assert tmpl_test_render(sql, cfg)? == "false none ord x prod __ENV_VAR_HOME__ eu"
+}
+
+test "dbt package and project macros preserve structured arguments and register on demand" {
+    let cfg = r#"{"mode":"dbt","context":{"dbt_packages":["warehouse"]}}"#
+    let sql = "{{warehouse.star(ref('users'))}} {{dbt_utils.star(from=ref('orders'), except=['id'])}} {{warehouse.blank()}} {{custom}} {{custom(source('raw','data'))}}"
+    assert tmpl_test_render(sql, cfg)? == r#"users {"except": ["id"], "from": orders} __warehouse_blank__ function raw.data"#
+    assert tmpl_test_error("{{ other.star('x') }}", "dbt")? ==
+        "Template error: render error: unknown method: undefined has no method named star (in sql:1)"
+}
+
+test "dbt test and snapshot tags are handled before Jinja parsing" {
+    let cfg = r#"{"mode":"dbt"}"#
+    let sql = "{%- test unique_orders(model) -%}{{ broken{% endtest %}{% snapshot snap %}{{ config(unique_key='id') }}SELECT * FROM {{source('raw','orders')}}{% endsnapshot %}"
+    assert tmpl_test_render(sql, cfg)? == "SELECT * FROM raw.orders"
+    let control = "{% if execute %}{{ missing.attr }}{% endif %}{% for row in run_query('SELECT 1') %}{{row}}{% else %}SELECT 1{% endfor %}"
+    assert tmpl_test_render(control, cfg)? == "SELECT 1"
+    assert tmpl_test_render("SELECT\n {%- raw -%}  {{ untouched }} {%- endraw %} {{ ref('t') }}", cfg)? ==
+        "SELECT{{ untouched }} t"
+}
+
+test "dbt zip truncates and zip_strict reports the argument with the wrong length" {
+    let cfg = r#"{"mode":"dbt","context":{"src":["user_id","email","unused"],"dst":["id","contact"]}}"#
+    let sql = "SELECT {% for a,b in zip(src,dst) %}{{a}} AS {{b}}{% if not loop.last %}, {% endif %}{% endfor %} FROM {{ ref('users') }}"
+    assert tmpl_test_render(sql, cfg)? == "SELECT user_id AS id, email AS contact FROM users"
+    assert tmpl_test_error("{{zip_strict(['x','y','z'],[1,2])}}", "dbt")? ==
+        "Template error: render error: invalid operation: zip_strict: argument 1 has length 2 but argument 0 has length 3 (in sql:1)"
+    assert tmpl_test_error("{{zip([1] * 10001)}}", "dbt")?.contains("zip: sequence too long (10001 elements, max: 10000)")
+    let many = "{{zip("
+    many.push("[1],".repeat(101))
+    many.push(")}}")
+    assert tmpl_test_error(many, "dbt")?.contains("zip: too many sequences (101, max: 100)")
+}
+
+test "dbt unknown macro retries are bounded and list names in sorted order" {
+    let sql = ""
+    for i in 0..49 { sql.push("{{ f$i('x') }}") }
+    assert tmpl_test_render(sql, r#"{"mode":"dbt"}"#)? == "x".repeat(49)
+    sql.push("{{ f49() }}")
+    let error = tmpl_test_error(sql, "dbt")?
+    assert error.starts_with("Template error: render error: Too many unknown functions in template (limit: 50). Stubbed: f0, f1, f10,")
+    assert error.ends_with("f49, f5, f6, f7, f8, f9")
+}
+
+test "template errors discard partial output and limit expansion before allocating" {
+    assert tmpl_test_error("SELECT 1 {{ 'x' * 1000000000 }}", "jinja")?.contains("template expansion limit exceeded")
+    assert tmpl_test_error("{{ [1] * 1000000000 }}", "jinja")?.contains("template expansion limit exceeded")
+    assert tmpl_test_error("{% for x in [1] %}{{loop.cycle()}}{% endfor %}", "jinja")?.contains("missing argument")
+    let nested = "{{ "
+    nested.push("(".repeat(200))
+    nested.push("1")
+    nested.push(")".repeat(200))
+    nested.push(" }}")
+    assert tmpl_test_error(nested, "jinja")?.contains("maximum recursion limits")
+}
+
+test "template depth limits cover blocks, joined expression chains and recursive loop calls" {
+    let nested = "{% if true %}".repeat(180)
+    nested.push("x")
+    nested.push("{% endif %}".repeat(180))
+    assert tmpl_test_error(nested, "jinja")?.contains("maximum recursion limits")
+    let chain = "{{ 0 and (1"
+    chain.push(" > 1".repeat(100))
+    chain.push(")")
+    chain.push(" > 1".repeat(100))
+    chain.push(" }}")
+    assert tmpl_test_error(chain, "jinja")?.contains("maximum recursion limits")
+    let recursive = "{% for i in [1] recursive %}{% if i %}{{ 'x' ~ loop([i]) }}{% endif %}{% endfor %}"
+    assert tmpl_test_error(recursive, "dbt")?.contains("recursion limit exceeded")
+}
+
+test "open captures count towards the work budget before evaluating further statements" {
+    let body = tmpl_parse("{% set text %}{{ 'x' * 4096 }}{{ missing.field }}{% endset %}")?
+    let env = tmpl_env(.Null, false)?
+    env.steps = TMPL_STEP_LIMIT - 100
+    let out = ""
+    let result = try tmpl_block(mut env, body, .None, mut out)
+    assert result is .Err(error) && error.message.contains("template expansion limit exceeded")
+    assert out.is_empty()
+}

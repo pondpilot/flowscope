@@ -1,0 +1,171 @@
+namespace flowscope
+
+priv fn graph_test_lineage(index: u64) -> StatementLineage {
+    StatementLineage { meta: StatementMeta { statement_index: index, statement_type: "SELECT" } }
+}
+
+priv fn graph_test_node(id: str, kind: str) -> Node {
+    Node { id: id.clone(), label: id.clone(), node_type: kind.clone() }
+}
+
+priv fn graph_test_flow(source: str, target: str) -> Edge {
+    Edge {
+        id: "edge_${source}_${target}"
+        source: source.clone()
+        target: target.clone()
+        edge_type: "data_flow"
+    }
+}
+
+test "graph omits chained and isolated CTEs while preserving flow" {
+    let l = graph_test_lineage(0)
+    l.nodes = [
+        graph_test_node("a", "table"), graph_test_node("b", "table"),
+        graph_test_node("c", "cte"), graph_test_node("d", "cte"), graph_test_node("unused", "cte")
+    ]
+    l.edges = [graph_test_flow("a", "c"), graph_test_flow("c", "d"), graph_test_flow("d", "b")]
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 2
+    assert l.edges == [graph_test_flow("a", "b")]
+}
+
+test "graph keeps intermediate operations when compressing a long CTE chain" {
+    let l = graph_test_lineage(0)
+    l.nodes = [graph_test_node("a", "table"), graph_test_node("b", "table")]
+    let previous = "a"
+    for i in 0..256u64 {
+        let name = "q_$i"
+        l.nodes.push(graph_test_node(name, "cte"))
+        let edge = graph_test_flow(previous, name)
+        if i == 128 { edge.operation = .Some("UNION") }
+        l.edges.push(move edge)
+        previous = move name
+    }
+    l.edges.push(graph_test_flow(previous, "b"))
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 2
+    assert l.edges.len() == 2
+    let union_edge = graph_test_flow("a", "b")
+    union_edge.operation = .Some("UNION")
+    assert l.edges.contains(union_edge)
+    assert l.edges.contains(graph_test_flow("a", "b"))
+}
+
+test "graph never infers a path out of a recursive dead end" {
+    let l = graph_test_lineage(0)
+    l.nodes = [
+        graph_test_node("a", "table"), graph_test_node("b", "table"), graph_test_node("c", "table"),
+        graph_test_node("q", "cte"), graph_test_node("dead", "cte")
+    ]
+    l.edges = [
+        graph_test_flow("a", "q"), graph_test_flow("q", "b"), graph_test_flow("q", "dead"),
+        graph_test_flow("c", "dead"), graph_test_flow("dead", "dead")
+    ]
+    filter_cte_nodes(mut l)
+    assert l.edges == [graph_test_flow("a", "b")]
+}
+
+test "graph CTE fan-in and fan-out retain the Cartesian product once" {
+    let l = graph_test_lineage(0)
+    for name in ["a", "b", "c", "d"] { l.nodes.push(graph_test_node(name, "table")) }
+    l.nodes.push(graph_test_node("q", "cte"))
+    l.edges = [
+        graph_test_flow("a", "q"), graph_test_flow("b", "q"),
+        graph_test_flow("q", "c"), graph_test_flow("q", "d"),
+        graph_test_flow("q", "q"), graph_test_flow("a", "c")
+    ]
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 4
+    assert l.edges.len() == 4
+    assert l.edges.contains(graph_test_flow("a", "c"))
+    assert l.edges.contains(graph_test_flow("b", "c"))
+    assert l.edges.contains(graph_test_flow("a", "d"))
+    assert l.edges.contains(graph_test_flow("b", "d"))
+}
+
+test "graph bypasses only columns owned by a removed CTE" {
+    let l = graph_test_lineage(0)
+    l.nodes = [
+        graph_test_node("a", "table"), graph_test_node("b", "table"), graph_test_node("c", "cte"),
+        graph_test_node("x", "column"), graph_test_node("y", "column"), graph_test_node("z", "column")
+    ]
+    l.edges = [
+        Edge { id: "ax", source: "a", target: "x", edge_type: "ownership" },
+        Edge { id: "by", source: "b", target: "y", edge_type: "ownership" },
+        Edge { id: "cz", source: "c", target: "z", edge_type: "ownership" },
+        graph_test_flow("x", "z"), graph_test_flow("z", "y")
+    ]
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 4
+    assert !l.nodes.contains(graph_test_node("z", "column"))
+    assert l.edges.len() == 3
+    assert l.edges.contains(graph_test_flow("x", "y"))
+    assert l.edges.count { e => e.edge_type == "ownership" } == 2
+}
+
+test "graph CTE bypass carries all distinct annotation variants" {
+    let l = graph_test_lineage(0)
+    l.nodes = [graph_test_node("a", "table"), graph_test_node("b", "table"), graph_test_node("c", "cte")]
+    let attrs = std.json.Value.parse(r#"{"flags":["tag"]}"#)?
+    let first = Edge {
+        source: "a", target: "c", edge_type: "derivation"
+        expression: .Some("x * 2"), join_type: .Some("LEFT"), approximate: .Some(true)
+        metadata: .Some(attrs.clone())
+    }
+    let second = Edge {
+        source: "c", target: "b", edge_type: "data_flow"
+        expression: .Some("y + z"), operation: .Some("JOIN"), join_condition: .Some("x = z")
+    }
+    l.edges = [first.clone(), second.clone(), graph_test_flow("c", "b"), move first, move second]
+    filter_cte_nodes(mut l)
+    assert l.edges.len() == 2
+    for edge in l.edges {
+        assert edge.edge_type == "derivation"
+        assert edge.approximate == .Some(true)
+        assert edge.join_type == .Some("LEFT")
+        assert edge.metadata == .Some(attrs.clone())
+        if edge.operation.is_some() {
+            assert edge.operation == .Some("JOIN")
+            assert edge.expression == .Some("y + z")
+            assert edge.join_condition == .Some("x = z")
+        } else {
+            assert edge.expression == .Some("x * 2")
+            assert edge.join_condition.is_none()
+        }
+    }
+}
+
+test "graph hides local CTEs but retains dbt ephemeral sinks and their columns" {
+    let l = graph_test_lineage(0)
+    let sink = graph_test_node("model", "cte")
+    sink.metadata = .Some(std.json.Value.parse(r#"{"dbtModelSink":true}"#)?)
+    l.nodes = [
+        graph_test_node("src", "table"), graph_test_node("tmp", "cte"), sink.clone(),
+        graph_test_node("model.id", "column")
+    ]
+    let owns = Edge { source: "model", target: "model.id", edge_type: "ownership" }
+    l.edges = [graph_test_flow("src", "tmp"), graph_test_flow("tmp", "model"), owns.clone()]
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 3
+    assert l.nodes.contains(sink)
+    assert l.edges.len() == 2
+    assert l.edges.contains(owns)
+    assert l.edges.contains(graph_test_flow("src", "model"))
+}
+
+test "graph leaves ordinary lineages intact, terminates cycles and suppresses synthetic self loops" {
+    let l = graph_test_lineage(0)
+    l.nodes = [graph_test_node("a", "table")]
+    l.edges = [graph_test_flow("a", "a"), graph_test_flow("a", "a")]
+    filter_cte_nodes(mut l)
+    assert l.edges.len() == 2
+    l.nodes.push(graph_test_node("q", "cte"))
+    l.nodes.push(graph_test_node("r", "cte"))
+    l.edges = [
+        graph_test_flow("a", "q"), graph_test_flow("q", "r"), graph_test_flow("r", "q"),
+        graph_test_flow("r", "a")
+    ]
+    filter_cte_nodes(mut l)
+    assert l.nodes.len() == 1
+    assert l.edges.is_empty()
+}

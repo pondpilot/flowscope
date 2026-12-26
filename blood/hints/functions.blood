@@ -1,0 +1,28 @@
+namespace flowscope
+
+/// The same catalog is offered for every dialect. Prefix filtering and scoring
+/// belong to the caller, which has the statement and cursor context.
+pub fn completion_functions(_dialect: str) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = Vec.with_capacity(HINT_SIGNATURES.len())
+    for (label, category, detail) in HINT_SIGNATURES {
+        items.push(CompletionItem {
+            label: label.clone(),
+            insert_text: if hints_keyword_style(label) { label.clone() } else { "$label(" },
+            kind: "function",
+            category: category.clone(),
+            score: 0,
+            detail: .Some(detail.clone()),
+        })
+    }
+    items
+}
+
+// A zero-argument function such as PI still opens a parenthesis. Only
+// keyword-style calls use a bare identifier.
+priv fn hints_keyword_style(label: str) -> bool {
+    label is "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_DATETIME" | "CURRENT_DATABASE"
+        | "CURRENT_PATH" | "CURRENT_ROLE" | "CURRENT_SCHEMA" | "CURRENT_SESSION"
+        | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP_LTZ"
+        | "CURRENT_TIMESTAMP_NTZ" | "CURRENT_TIMESTAMP_TZ" | "CURRENT_USER"
+        | "LOCALTIME" | "LOCALTIMESTAMP" | "SESSION_USER" | "SYSTEM_USER" | "USER"
+}

@@ -1,0 +1,53 @@
+namespace flowscope
+
+test "the last identifier is the simple name at every qualification level" {
+    let names: Vec<Vec<str>> = [["users"], ["public", "users"], ["mydb", "public", "users"]]
+    for parts in names {
+        let name = std.text.join(parts, ".")
+        assert split_qualified_identifiers(name) == parts
+        assert simple_name(name) == "users"
+    }
+    assert simple_name("") == ""
+}
+
+test "identifier delimiters survive splitting but parsed values omit them" {
+    assert schema_quoted("\"tbl\"")
+    assert schema_quoted("[tbl]")
+    assert !schema_quoted("tbl")
+    assert unquote("\"tbl\"") == "tbl"
+    assert split_qualified_identifiers(r#""schema.with.dots".table"#) ==
+        ["\"schema.with.dots\"", "table"]
+    assert split_qualified_identifiers(r#"[catalog]."schema.name".`table`"#) ==
+        ["[catalog]", "\"schema.name\"", "`table`"]
+    let tokens = lex(r#"my_column, "Column With Spaces""#, "generic")
+    assert tokens.len() == 3
+    assert tokens[0].ident() && unquote(tokens[0].text) == "my_column"
+    assert tokens[2].ident() && unquote(tokens[2].text) == "Column With Spaces"
+    assert unquote(simple_name("\"User Table\"")) == "User Table"
+}
+
+test "canonical names retain case, Unicode and every leading qualifier" {
+    assert parse_canonical_name("users") == CanonicalName { name: "users" }
+    assert parse_canonical_name("public.users") == CanonicalName {
+        schema: .Some("public"), name: "users"
+    }
+    assert parse_canonical_name("MyDB.PublicSchema.UsersTable") == CanonicalName {
+        catalog: .Some("MyDB"), schema: .Some("PublicSchema"), name: "UsersTable"
+    }
+    assert parse_canonical_name("数据库.スキーマ.表名") == CanonicalName {
+        catalog: .Some("数据库"), schema: .Some("スキーマ"), name: "表名"
+    }
+    let long_name = "server.extra.mydb.public.users"
+    assert parse_canonical_name(long_name) == CanonicalName { name: long_name }
+}
+
+test "canonical identifier values are unquoted after resolving their boundaries" {
+    let dotted = parse_canonical_name(r#""my.schema"."my.table""#)
+    assert dotted.catalog.is_none()
+    assert unquote(dotted.schema.get()?) == "my.schema"
+    assert unquote(dotted.name) == "my.table"
+    let mixed = parse_canonical_name(r#"mydb."My Schema".`My Table`"#)
+    assert mixed.catalog == .Some("mydb")
+    assert unquote(mixed.schema.get()?) == "My Schema"
+    assert unquote(mixed.name) == "My Table"
+}

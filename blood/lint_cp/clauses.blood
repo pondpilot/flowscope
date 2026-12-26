@@ -1,0 +1,219 @@
+namespace flowscope
+
+// Keep the enclosing clause while crossing parentheses. A select in a derived
+// table or scalar expression starts a fresh projection at its own depth.
+@derive(Copy, Eq)
+priv enum CpClause {
+    Skip, Query, Ctes, Projection, Into, Tables, JoinOn, Expression, Assignment, Nested, Columns
+}
+
+priv fn cp_in_parens(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRole>, dialect: str) -> CpClause {
+    if i == 0 { return .Query }
+    let prev = tokens[i - 1]
+    if roles[i - 1] == .TableAlias { return .Columns }
+    match clause {
+        .Query | .Ctes => .Query,
+        .Tables => {
+            if i + 1 < tokens.len() {
+                match tokens[i + 1].upper {
+                    "INSERT" | "MERGE" | "UPDATE" | "DELETE" => return .Skip,
+                    _ => (),
+                }
+            }
+            if prev.word("FROM") || prev.word("JOIN") || prev.text == "," || prev.text == "(" {
+                .Tables
+            } else {
+                // Table-valued function arguments are not visited by the
+                // select identifier collector.
+                .Skip
+            }
+        },
+        .Projection | .JoinOn | .Expression | .Assignment | .Nested => match prev.upper {
+            "ON" if i > 1 && tokens[i - 2].word("DISTINCT") => .Skip,
+            "CONVERT" | "TRY_CONVERT" if cp_convert_expression(tokens, i, dialect) => .Skip,
+            "OVER" | "FILTER" | "WITHIN" | "GROUP" | "USING" | "EXCEPT" | "EXTRACT" | "SUBSTRING" |
+            "SUBSTR" | "CEIL" | "FLOOR" | "OVERLAY" | "POSITION" | "TRIM" | "CUBE" | "ROLLUP" |
+            "ANY" | "SOME" | "SETS" | "INTERVAL" => .Skip,
+            _ => .Nested,
+        },
+        _ => .Skip,
+    }
+}
+
+// The expression visitor descends directly derived queries only. The table
+// visitor still finds relation names and aliases inside joins and pivots.
+priv fn cp_wrapped_table(tokens: [Token], open: u64, close: u64) -> bool {
+    if open + 1 >= close { return false }
+    match tokens[open + 1].upper {
+        "SELECT" | "FROM" | "WITH" | "VALUES" | "INSERT" | "MERGE" | "UPDATE" | "DELETE" | "(" => (),
+        _ => return true,
+    }
+    let i = close + 1
+    if i < tokens.len() && tokens[i].word("AS") { i += 1 }
+    for _ in 0..2 {
+        if i >= tokens.len() || !tokens[i].ident() { break }
+        match tokens[i].upper {
+            "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+// Only declared columns and the query contribute identifier candidates to
+// CREATE TABLE. Reuse the DDL layout so partition expressions, tags, storage
+// options and nested type parameters cannot masquerade as column aliases.
+priv fn cp_create_query(source: [Token], dialect: str, mut roles: Vec<CpRole>) -> (u64, u64) {
+    let p = ValParser { t: source, dialect, sql: "", i: 1 }
+    if (try val_create_prefix(mut p)).is_err() { return (0, 0) }
+    let view_target = val_take(mut p, "VIEW")
+    if !view_target && !val_take(mut p, "TABLE") { return (0, 0) }
+    val_if_not_exists(mut p)
+    let tokens = std.slice.to_vec(source)
+    let name_end = ddl_name_end(tokens, p.i, dialect)
+    if view_target {
+        let start = ddl_query_start(tokens, name_end, dialect)
+        let end = tokens.len()
+        if tokens[end - 1].text == ";" { end -= 1 }
+        // The late-binding suffix belongs to the view, outside its query.
+        if end >= start + 4 && tokens[end - 4].word("WITH") && tokens[end - 3].word("NO") &&
+            tokens[end - 2].word("SCHEMA") && tokens[end - 1].word("BINDING") { end -= 4 }
+        return (start, end)
+    }
+    let (open, start, end) = if dialect == "snowflake" {
+        let layout = ddl_snow_table(tokens, name_end)
+        (layout.open, layout.query_start, layout.query_end)
+    } else {
+        let body = ddl_table_body(tokens, name_end, dialect)
+        (body, ddl_query_start(tokens, body, dialect), tokens.len())
+    }
+    for (i, _) in ddl_items(tokens, open, dialect) {
+        match tokens[i].upper {
+            "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" => (),
+            "INDEX" | "KEY" | "FULLTEXT" | "SPATIAL" if dialect is "mysql" | "generic" => (),
+            _ => roles[i] = .ColumnAlias,
+        }
+    }
+    (start, end)
+}
+
+priv fn cp_table_role(tokens: [Token], i: u64) -> CpRole {
+    if i == 0 { return .Name }
+    match tokens[i - 1].upper {
+        "FROM" | "JOIN" | "STRAIGHT_JOIN" | "APPLY" | "LATERAL" | "ONLY" | "(" | "," => .Name,
+        _ => .TableAlias,
+    }
+}
+
+// Hints, sampling expressions and pivot value lists are part of a table
+// factor. They cannot introduce a reference or change the active clause.
+priv fn cp_table_modifier_end(tokens: [Token], start: u64) -> u64 {
+    let i = start + 1
+    if i >= tokens.len() { return start }
+    match tokens[start].upper {
+        "FORCE" | "USE" | "IGNORE" => {
+            if !tokens[i].word("KEY") && !tokens[i].word("INDEX") { return start }
+            i += 1
+            if i < tokens.len() && tokens[i].word("FOR") {
+                i += 2
+                if i < tokens.len() && tokens[i].word("BY") { i += 1 }
+            }
+        },
+        "TABLESAMPLE" | "SAMPLE" => if tokens[i].ident() { i += 1 },
+        "PIVOT" | "UNPIVOT" => if tokens[i].word("INCLUDE") || tokens[i].word("EXCLUDE") { i += 2 },
+        "REPEATABLE" | "MATCH_CONDITION" | "MATCH_RECOGNIZE" | "SEED" => (),
+        _ => return start,
+    }
+    if i < tokens.len() && tokens[i].text == "(" { return cp_group_end(tokens, i) }
+    start
+}
+
+// TOP, DISTINCT ON and dialect-specific modifiers precede the first item.
+// Its leading identifier cannot be an implicit alias of the modifier.
+priv fn cp_projection_start(tokens: [Token], start: u64, dialect: str) -> u64 {
+    let p = ValParser { t: tokens, sql: "", dialect, i: start }
+    loop {
+        let at = p.i
+        match val_key(p) {
+            "HIGH_PRIORITY" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" | "SQL_BUFFER_RESULT" |
+            "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" | "STRAIGHT_JOIN" | "DISTINCTROW"
+                if dialect == "mysql" => p.i += 1,
+            "AS" if dialect == "bigquery" && (val_next(p) is "STRUCT" | "VALUE") => p.i += 2,
+            "TOP" => if (try val_top(mut p)).is_err() { return at },
+            "ALL" | "DISTINCT" => if (try val_distinct(mut p)).is_err() { return at },
+            _ => return at,
+        }
+    }
+}
+
+// In SQL Server a top-level equality in the projection names its output.
+// Equalities nested in another operator and quantified comparisons do not.
+priv fn cp_assignment_alias(tokens: [Token], i: u64) -> bool {
+    if i + 2 >= tokens.len() || tokens[i + 1].text != "=" || (tokens[i + 2].upper is "ANY" | "ALL" | "SOME") {
+        return false
+    }
+    let p = ValParser { t: tokens, sql: "", dialect: "mssql", i }
+    (val_expr_root(mut p, 0) ?? tokens.len()) == i + 1
+}
+
+priv fn cp_modifier_end(tokens: [Token], i: u64, clause: CpClause) -> u64 {
+    if i == 0 || i + 1 >= tokens.len() { return i }
+    let prev = tokens[i - 1]
+    let next = tokens[i + 1]
+    match tokens[i].upper {
+        "EXCEPT" | "EXCLUDE" | "REPLACE" | "RENAME" if clause == .Projection &&
+            (prev.text == "*" || prev.text == ")" || (i >= 2 && tokens[i - 2].word("EXCLUDE"))) => {
+            if next.text == "(" { return cp_group_end(tokens, i + 1) }
+            if tokens[i].word("RENAME") && i + 3 < tokens.len() && tokens[i + 2].word("AS") { return i + 4 }
+            i + 2
+        },
+        "WITH" if next.word("ROLLUP") || next.word("CUBE") || next.word("TIES") => i + 2,
+        _ => i,
+    }
+}
+
+priv fn cp_dml(word: str) -> bool {
+    match word {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => true,
+        _ => false,
+    }
+}
+
+// The expression visitor sees assignment values inside a WITH query. The
+// separate target collector runs only for a top-level DML statement.
+priv fn cp_assignment_value(tokens: [Token], start: u64) -> u64 {
+    if start >= tokens.len() { return start }
+    let end = if tokens[start].text == "(" { cp_group_end(tokens, start) } else { cp_path_end(tokens, start) }
+    if end < tokens.len() && tokens[end].text == "=" { end + 1 } else { start }
+}
+
+// Only expression-bearing clauses contribute references. In particular,
+// INSERT targets and MERGE table aliases are outside the select visitor.
+priv fn cp_next_clause(tokens: [Token], i: u64, clause: CpClause, dialect: str, command: u64) -> Option<CpClause> {
+    let first = tokens[command]
+    let dml = first.depth == tokens[i].depth && cp_dml(first.upper)
+    let merge = dml && first.word("MERGE")
+    match tokens[i].upper {
+        "GROUP" if i > 0 && tokens[i - 1].word("WITHIN") => .Some(clause),
+        "WITH" if i + 1 < tokens.len() && tokens[i + 1].word("FILL") => .Some(.Skip),
+        "FORMAT" | "SETTINGS" if dialect == "clickhouse" => .Some(.Skip),
+        "FOR" if clause is .Tables | .Expression | .JoinOn | .Projection => .Some(.Skip),
+        "INTO" if clause == .Projection => .Some(.Into),
+        "VALUES" if clause is .Projection | .Expression | .Assignment => .None,
+        "WHERE" | "HAVING" | "QUALIFY" | "GROUP" | "ORDER" | "RETURNING" | "VALUES" => .Some(.Expression),
+        "ON" | "OUTPUT" if merge => .Some(.Expression),
+        "AND" if merge && clause == .Skip => .Some(.Expression),
+        "UPDATE" if i > 1 && tokens[i - 1].word("KEY") && tokens[i - 2].word("DUPLICATE") => .Some(.Assignment),
+        "ON" if (first.word("UPDATE") || first.word("DELETE")) && clause == .Skip => .Some(.Expression),
+        "SET" if dml => .Some(.Assignment),
+        "MATCHED" | "UPDATE" | "INSERT" | "DELETE" if merge => .Some(.Skip),
+        "FROM" | "USING" if dml => .Some(.Skip),
+        "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT" if i + 1 < tokens.len() &&
+            tokens[i + 1].word("BY") => .Some(.Skip),
+        "START" if i + 1 < tokens.len() && tokens[i + 1].word("WITH") => .Some(.Skip),
+        "VIEW" if i > 0 && tokens[i - 1].word("LATERAL") => .Some(.Skip),
+        "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => .Some(.Query),
+        "LIMIT" | "OFFSET" | "WINDOW" | "FETCH" | "INTO" => .Some(.Skip),
+        _ => .None,
+    }
+}

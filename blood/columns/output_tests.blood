@@ -1,0 +1,178 @@
+namespace flowscope
+
+test "columns emit normalized outputs and per-instance source ownership with deduplicated flow" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "staff", id: "base", alias: .Some("s") },
+        Relation { canonical: "staff", id: "boss", alias: .Some("m") },
+    ]
+    let target = output_id(ctx.index)
+    let left = ColumnRef { table: .Some("s"), column: "Amount" }
+    let right = ColumnRef { table: .Some("m"), column: "Amount" }
+    let expression: Option<str> = .Some("SUM(s.Amount + m.Amount + s.Amount)")
+    let agg: Option<AggregationInfo> = .Some(AggregationInfo { is_grouping_key: false, function: .Some("SUM") })
+    let output = add_output(mut ctx, .Some(target.clone()), "Total", [left.clone(), right, left],
+                            expression, .Some("FLOAT"), agg, true)
+    let id = column_id(.Some(target.clone()), "total")
+    assert output is .Some(o) && o.name == "total" && o.node_id == id && o.data_type == .Some("FLOAT")
+    assert ctx.nodes.len() == 3 && ctx.edges.len() == 5
+    assert ctx.nodes[0] == Node {
+        id: id.clone(), node_type: "column", label: "total", aggregation: agg.clone(),
+        expression: expression.clone(), metadata: .Some(std.json.Value.parse(r#"{"data_type":"FLOAT"}"#)?)
+    }
+    assert ctx.edges[0].source == target && ctx.edges[0].edge_type == "ownership"
+    for i in 0..2u64 {
+        let parent = ctx.scopes[0].relations[i].id
+        let src = column_id(.Some(parent.clone()), "amount")
+        assert ctx.nodes[1 + i].id == src && ctx.nodes[1 + i].qualified_name == .Some("staff.Amount")
+        assert ctx.edges[1 + 2 * i] == Edge {
+            id: edge_id(parent, src), source: parent.clone(), target: src.clone(), edge_type: "ownership"
+        }
+        assert ctx.edges[2 + 2 * i] == Edge {
+            id: edge_id(src, id), source: src.clone(), target: id.clone(), edge_type: "derivation",
+            expression: expression.clone(), approximate: .Some(true)
+        }
+    }
+    assert ctx.implied_columns.is_empty() && ctx.issues.is_empty()
+}
+
+test "columns discard only proven bare ambiguities and preserve diagnostics" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "staff", id: "base", alias: .Some("s") },
+        Relation { canonical: "staff", id: "boss", alias: .Some("m") },
+    ]
+    ctx.identifier_spans.insert("id", Span { start: 7, end: 9 })
+    let sources: Vec<ColumnRef> = [ColumnRef { column: "ID" }]
+    assert add_output(mut ctx, .Some("out"), "id", sources, .None, .None, .None, false).is_none()
+    assert ctx.nodes.is_empty() && ctx.node_index.is_empty()
+    assert ctx.edges.is_empty() && ctx.edge_ids.is_empty()
+    assert ctx.issues == [Issue {
+        code: "UNRESOLVED_REFERENCE", severity: "warning", statement_index: .Some(3),
+        message: "Column 'ID' is ambiguous across tables in scope: staff, staff",
+        span: .Some(Span { start: 7, end: 9 })
+    }]
+    assert add_output(mut ctx, .Some("out"), "renamed", sources, .None, .None, .None, false).is_some()
+    assert add_output(mut ctx, .Some("out"), "id", sources, .Some("ID + 1"), .None, .None, false).is_some()
+    ctx.scopes[0].has_table_function = true
+    assert add_output(mut ctx, .Some("out"), "id", sources, .None, .None, .None, false).is_some()
+    ctx.scopes[0].has_table_function = false
+    ctx.scopes[0].relations[1].canonical = "departments"
+    assert add_output(mut ctx, .Some("out"), "id", sources, .None, .None, .None, false).is_some()
+    assert ctx.issues[4].message == "Column 'ID' is ambiguous across tables in scope: departments, staff"
+    assert ctx.edges.len() == 2
+}
+
+test "columns repair the node index after dropping a duplicate output from a self-join" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "org", id: "first", alias: .Some("a") },
+        Relation { canonical: "org", id: "second", alias: .Some("b") },
+    ]
+    let qualified: Vec<ColumnRef> = [ColumnRef { table: .Some("a"), column: "id" }]
+    let bare: Vec<ColumnRef> = [ColumnRef { column: "id" }]
+    let output = column_id(.Some("out"), "id")
+    let source = column_id(.Some("first"), "id")
+    assert add_output(mut ctx, .Some("out"), "id", qualified, .None, .None, .None, false).is_some()
+    assert add_output(mut ctx, .Some("out"), "id", bare, .None, .None, .None, false).is_none()
+    assert ctx.nodes.len() == 1 && ctx.nodes[0].id == source && ctx.node_index.lookup(source) == .Some(0)
+    assert !ctx.node_index.contains(output) && !ctx.edge_ids.contains(edge_id("out", output))
+    assert add_output(mut ctx, .Some("out"), "id", qualified, .None, .None, .None, false).is_some()
+    assert ctx.node_index.lookup(output) == .Some(1) && ctx.edges.len() == 3
+}
+
+test "columns reuse materialized CTE outputs and put unknown wildcard columns on the definition" {
+    let ctx = column_test_context([])
+    let cte = Relation {
+        canonical: "org", id: "definition", kind: "cte", alias: .Some("a"),
+        columns: [OutputColumn { name: "id", node_id: "original_id" }]
+    }
+    ctx.ctes.insert("org", cte.clone())
+    let instance = Relation {
+        canonical: "org", id: "instance", kind: "cte", alias: .Some("b"),
+        columns: [OutputColumn { name: "id", node_id: "instance_id" }]
+    }
+    ctx.scopes[0].relations = [cte, instance]
+    let _ = add_node(mut ctx, Node { id: "instance_id", node_type: "column", label: "id", expression: .Some("a + 1") })
+    let refs: Vec<ColumnRef> = [ColumnRef { table: .Some("b"), column: "ID" }]
+    let output = add_output(mut ctx, .Some("out"), "manager", refs, .None, .None, .None, false)
+    assert output.is_some()
+    assert ctx.nodes[0].expression == .Some("a + 1")
+    assert ctx.edges[1].source == "instance" && ctx.edges[1].target == "instance_id"
+    assert ctx.edges[2].source == "instance_id" && ctx.edges[2].edge_type == "data_flow"
+    let missing: Vec<ColumnRef> = [ColumnRef { table: .Some("b"), column: "job" }]
+    assert add_output(mut ctx, .Some("out"), "job", missing, .None, .None, .None, false).is_some()
+    assert ctx.edges[4].source == "definition"
+    assert ctx.edges[4].target == column_id(.Some("definition"), "job")
+    assert ctx.issues.is_empty()
+}
+
+test "columns use canonical registration for bare references and scoped ownership for aliases" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [Relation { canonical: "org", id: "outer", alias: .Some("o") }]
+    ctx.table_node_ids.insert("org", "nested")
+    let bare: Vec<ColumnRef> = [ColumnRef { column: "id" }]
+    let named: Vec<ColumnRef> = [ColumnRef { table: .Some("o"), column: "id" }]
+    assert add_output(mut ctx, .Some("out"), "bare", bare, .None, .None, .None, false).is_some()
+    assert add_output(mut ctx, .Some("out"), "named", named, .None, .None, .None, false).is_some()
+    assert ctx.edges[1].source == "nested" && ctx.edges[1].target == column_id(.Some("nested"), "id")
+    assert ctx.edges[4].source == "outer" && ctx.edges[4].target == column_id(.Some("outer"), "id")
+}
+
+test "columns qualify dbt model outputs and normalize identities only for declared sources" {
+    let ctx = column_test_context([])
+    let _ = add_node(mut ctx, Node {
+        id: "dbt", node_type: "view", label: "report", qualified_name: .Some("schema.report"),
+        metadata: .Some(std.json.Value.parse(r#"{"dbtModelSink":true}"#)?)
+    })
+    ctx.tracker.kinds.insert("orders", "table")
+    ctx.scopes[0].relations = [Relation { canonical: "orders", id: "orders_id" }]
+    let refs: Vec<ColumnRef> = [ColumnRef { column: "OrderID" }]
+    assert add_output(mut ctx, .Some("dbt"), "TotalID", refs, .None, .None, .None, false).is_some()
+    assert ctx.nodes[1].qualified_name == .Some("schema.report.totalid")
+    assert ctx.nodes[2].label == "OrderID" && ctx.nodes[2].qualified_name == .Some("orders.orderid")
+    assert ctx.edges[2].approximate.is_none() && ctx.edges[2].expression.is_none()
+    record_produced(mut ctx, "raw", "table")
+    ctx.scopes[0].relations = [Relation { canonical: "raw", id: "raw_id" }]
+    assert add_output(mut ctx, .Some("dbt"), "RawID", refs, .None, .None, .None, false).is_some()
+    assert ctx.nodes[4].qualified_name == .Some("raw.OrderID")
+}
+
+test "columns warn on unknown columns without losing their data flow and preserve no-FROM outputs" {
+    let ctx = column_test_context([
+        SchemaTable { name: "people", columns: [ColumnSchema { name: "ID" }, ColumnSchema { name: "name" }] },
+    ])
+    ctx.scopes[0].relations = [Relation { canonical: "people", id: "people_id" }]
+    let refs: Vec<ColumnRef> = [ColumnRef { column: "other" }]
+    assert add_output(mut ctx, .None, "other", refs, .None, .None, .None, false).is_some()
+    assert ctx.issues == [Issue {
+        code: "UNKNOWN_COLUMN", severity: "warning", statement_index: .Some(3),
+        message: "Column 'other' not found in table 'people'. Available columns: ID, name"
+    }]
+    assert ctx.edges[0].source == "people_id" && ctx.edges[1].target == column_id(.None, "other")
+    pop_scope(mut ctx)
+    assert add_output(mut ctx, .Some("out"), "bare", refs, .None, .None, .None, false).is_some()
+    assert ctx.issues[1].message == "Column 'other' referenced but no tables are currently in scope"
+    assert ctx.edges.len() == 3 && ctx.edges[2].edge_type == "ownership"
+}
+
+test "columns connect COUNT and constants only to present driving relations in the innermost scope" {
+    let ctx = column_test_context([])
+    for name in ["outer", "left", "right", "other"] {
+        let _ = add_node(mut ctx, Node { id: name.clone(), node_type: "table", label: name.clone() })
+    }
+    ctx.scopes[0].relations = [Relation { canonical: "outer", id: "outer" }]
+    push_scope(mut ctx)
+    ctx.scopes[1].relations = [
+        Relation { canonical: "left", id: "left" },
+        Relation { canonical: "right", id: "right" },
+        Relation { canonical: "other", id: "other" },
+        Relation { canonical: "absent", id: "absent" },
+    ]
+    ctx.joins.insert("right", "LEFT")
+    let result = add_output(mut ctx, .Some("out"), "c", [], .Some("COUNT(*)"), .Some("INTEGER"), .None, false)
+    assert result.is_some() && ctx.edges.len() == 3
+    assert ctx.edges[1].source == "left" && ctx.edges[2].source == "other"
+    assert ctx.edges[1].edge_type == "derivation" && ctx.edges[2].expression == .Some("COUNT(*)")
+    assert ctx.issues.is_empty()
+}

@@ -1,0 +1,95 @@
+namespace flowscope
+
+// PostgreSQL interval *types* have a narrow set of valid leading and
+// trailing fields. A literal can additionally specify a unit after its value.
+priv fn val_interval_options(mut p: ValParser) fails { ValError } {
+    if p.dialect != "generic" && p.dialect != "postgres" { return }
+    if val_take(mut p, "YEAR") {
+        if val_take(mut p, "TO") { val_need(mut p, "MONTH")? }
+    } else if val_take(mut p, "DAY") {
+        if val_take(mut p, "TO") &&
+            !val_take(mut p, "HOUR") && !val_take(mut p, "MINUTE") && !val_take(mut p, "SECOND") {
+            fail val_expected(p, "one of HOUR or MINUTE or SECOND")
+        }
+    } else if val_take(mut p, "HOUR") {
+        if val_take(mut p, "TO") && !val_take(mut p, "MINUTE") && !val_take(mut p, "SECOND") {
+            fail val_expected(p, "one of MINUTE or SECOND")
+        }
+    } else if val_take(mut p, "MINUTE") {
+        if val_take(mut p, "TO") { val_need(mut p, "SECOND")? }
+    } else if !val_take(mut p, "MONTH") { let _ = val_take(mut p, "SECOND") }
+    val_precision(mut p)?
+}
+
+priv fn val_precision(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_type_parameter(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_interval(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let start = p.i
+    let level = p.level
+    // Try the type-qualified spelling first. A bare INTERVAL followed
+    // by its value is the same parse when there were no type options.
+    if p.dialect == "generic" || p.dialect == "postgres" {
+        if (try val_interval_options(mut p)).is_ok() && p.i != start {
+            let .Err(e) = try val_interval_value(mut p) else { return }
+            if e.text == "recursion limit exceeded" { fail e }
+        }
+        p.i = start
+        p.level = level
+    }
+    let .Err(error) = try val_interval_value(mut p) else { return }
+    if p.dialect != "snowflake" || error.text == "recursion limit exceeded" { fail error }
+    // Snowflake also permits a column or function named INTERVAL.
+    let failed = p.i
+    p.level = level
+    p.i = start
+    if val_key(p) == "(" {
+        // The group itself may already have parsed successfully and a
+        // subsequent precision or qualifier failed. Reuse its boundary.
+        for i in start + 1..failed {
+            if p.t[i].text == ")" && p.t[i].depth == p.t[start].depth {
+                p.i = i + 1
+                return
+            }
+        }
+        // A normal parenthesized expression was already tried. Reparse
+        // only prefixes that a function argument list admits instead,
+        // keeping nested incomplete INTERVAL calls linear.
+        if !(val_next(p) is ")" | "*" | "DISTINCT" | "ALL") &&
+            !(val_at(p.t, p.i + 2) is "=>" | "VALUE") { fail error }
+        if (try val_arguments(mut p)).is_err() { fail error }
+    }
+}
+
+priv fn val_interval_value(mut p: ValParser) fails { ValError } {
+    let required = p.dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql"
+    if required { val_expr(mut p)? }
+    else {
+        // This is one prefix, without the infix and subscript operators
+        // that bind to the complete interval.
+        val_enter(mut p)?
+        val_prefix(mut p)?
+        p.level -= 1
+    }
+    if val_take(mut p, "SECOND") {
+        if val_take(mut p, "(") {
+            val_uint(mut p)?
+            if val_take(mut p, ",") { val_uint(mut p)? }
+            val_need(mut p, ")")?
+        }
+        return
+    }
+    if val_interval_unit(p) { val_date_field(mut p)? }
+    else if required { fail val_error(p, "INTERVAL requires a unit after the literal value") }
+    val_precision(mut p)?
+    if val_take(mut p, "TO") {
+        let second = val_key(p) == "SECOND"
+        val_date_field(mut p)?
+        if second { val_precision(mut p)? }
+    }
+}

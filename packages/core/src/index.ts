@@ -13,9 +13,9 @@ export {
   formatSchemaError,
   splitStatements,
   validateSchemaName,
-} from './analyzer';
-export { initWasm, isWasmInitialized, resetWasm, getEngineVersion } from './wasm-loader';
-export type { InitWasmOptions } from './wasm-loader';
+} from './analyzer.js';
+export { initWasm, isWasmInitialized, resetWasm, getEngineVersion } from './wasm-loader.js';
+export type { InitWasmOptions } from './wasm-loader.js';
 
 // Type exports
 export type {
@@ -79,7 +79,7 @@ export type {
   ResolvedColumnSchema,
   SchemaOrigin,
   ResolutionSource,
-} from './types';
+} from './types.js';
 
 // Constants and utilities
 export {
@@ -91,4 +91,4 @@ export {
   applyEdits,
   nodesInStatement,
   edgesInStatement,
-} from './types';
+} from './types.js';

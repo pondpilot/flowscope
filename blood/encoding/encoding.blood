@@ -1,0 +1,155 @@
+namespace flowscope
+
+pub struct EncodingError {
+    pub message: str
+}
+
+@derive(Copy)
+priv struct EncodingPosition {
+    priv bytes: u64 = 0
+    priv units: u64 = 0
+}
+
+priv fn EncodingPosition.after_ascii(sql: str, limit: u64) -> EncodingPosition {
+    let first = std.bytes.find_non_ascii(sql, 0, limit)
+    EncodingPosition { bytes: first, units: first }
+}
+
+priv fn EncodingPosition.advance(mut pos: EncodingPosition, sql: str) {
+    let width = std.text.scalar_len(sql.byte(pos.bytes))
+    pos.bytes += width
+    // Only four-byte UTF-8 scalars require a surrogate pair.
+    pos.units += if width == 4 { 2 } else { 1 }
+}
+
+/// Translate an editor cursor to a byte offset, accepting the end of the SQL.
+pub fn utf16_to_utf8_offset(sql: str, offset: u64) -> u64 fails { EncodingError } {
+    let pos = EncodingPosition.after_ascii(sql, std.num.min(offset, sql.len()))
+    while pos.bytes < sql.len() && pos.units != offset { pos.advance(sql) }
+    if pos.units == offset { return pos.bytes }
+    // A cursor inside a surrogate pair also gets the full-length error.
+    fail EncodingError {
+        message: "UTF-16 offset $offset exceeds string length (max: ${pos.units})"
+    }
+}
+
+/// Translate a SQL byte offset on a scalar boundary to UTF-16 code units.
+priv fn utf8_to_utf16_offset(sql: str, offset: u64) -> u64 fails { EncodingError } {
+    if offset > sql.len() {
+        fail EncodingError { message: "UTF-8 offset $offset exceeds string length ${sql.len()}" }
+    }
+    if !sql.is_char_boundary(offset) {
+        fail EncodingError { message: "UTF-8 offset $offset does not land on a character boundary" }
+    }
+    let pos = EncodingPosition {}
+    pos.advance_to(sql, offset)
+    pos.units
+}
+
+// The target is a known scalar boundary. Skip contiguous ASCII runs in bulk.
+priv fn EncodingPosition.advance_to(mut pos: EncodingPosition, sql: str, target: u64) {
+    while pos.bytes < target {
+        if sql.byte(pos.bytes) < 128 {
+            let next = std.bytes.find_non_ascii(sql, pos.bytes, target)
+            pos.units += next - pos.bytes
+            pos.bytes = next
+        } else {
+            pos.advance(sql)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EncodingEndpoint {
+    priv from: u64
+    priv to: u64
+    priv offset: u64
+    priv paired: bool = false
+}
+
+priv fn encoding_endpoint(
+    mut parser: std.json.Pull, mut fields: Vec<EncodingEndpoint>,
+) -> Option<u64> fails { std.json.Bad } {
+    if parser.peek_kind()? is .Number {
+        let from = parser.offset()
+        let raw = parser.read_raw()?
+        let .Ok(offset) = try std.json.decode_bytes<u64>(raw) else { return .None }
+        fields.push(EncodingEndpoint { from, to: parser.offset(), offset })
+        return .Some(fields.len() - 1)
+    }
+    encoding_visit(mut parser, mut fields)?
+    .None
+}
+
+// Record numeric tokens in wire order. A span can itself contain other
+// spans, so pair only direct members when each object closes.
+priv fn encoding_visit(
+    mut parser: std.json.Pull, mut fields: Vec<EncodingEndpoint>,
+) fails { std.json.Bad } {
+    match parser.peek_kind()? {
+        .Object => {
+            parser.enter_object()?
+            let start: Option<u64> = .None
+            let end: Option<u64> = .None
+            while parser.next_field_key()? is .Some(key) {
+                if std.json.key_eq(key, "start") {
+                    start = encoding_endpoint(mut parser, mut fields)?
+                } else if std.json.key_eq(key, "end") {
+                    end = encoding_endpoint(mut parser, mut fields)?
+                } else {
+                    encoding_visit(mut parser, mut fields)?
+                }
+            }
+            if start is .Some(a) && end is .Some(b) {
+                fields[a].paired = true
+                fields[b].paired = true
+            }
+        }
+        .Array => {
+            parser.enter_array()?
+            while parser.next_elem_kind()? is .Some(_) {
+                encoding_visit(mut parser, mut fields)?
+            }
+        }
+        _ => parser.skip_value()?
+    }
+}
+
+/// Convert every unsigned start/end pair in an encoded response. An invalid
+/// byte offset is retained independently of the other endpoint.
+pub fn convert_spans_to_utf16(sql: str, json: str) -> str {
+    let pos = EncodingPosition.after_ascii(sql, sql.len())
+    if pos.bytes == sql.len() { return json.clone() }
+    let parser = std.json.Pull.new(json)
+    let fields: Vec<EncodingEndpoint> = []
+    if (try encoding_visit(mut parser, mut fields)).is_err() || !parser.at_end() {
+        return json.clone()
+    }
+
+    // Sort a separate list of indices so SQL can be scanned once in byte
+    // order, keeping the original field order for writing the response.
+    let order: Vec<u64> = []
+    for i in 0..fields.len() {
+        let offset = fields[i].offset
+        if fields[i].paired && offset > pos.bytes && sql.is_char_boundary(offset) {
+            order.push(i)
+        }
+    }
+    if order.is_empty() { return json.clone() }
+    order.sort_by { a, b => fields[a].offset.cmp(fields[b].offset) }
+    for i in order {
+        pos.advance_to(sql, fields[i].offset)
+        fields[i].offset = pos.units
+    }
+
+    let out = std.text.Builder.with_capacity(json.len())
+    let copied: u64 = 0
+    for field in fields {
+        if !field.paired { continue }
+        out.push_str(json[copied..field.from])
+        out.push_u64(field.offset)
+        copied = field.to
+    }
+    out.push_str(json[copied..json.len()])
+    out.finish()
+}

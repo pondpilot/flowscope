@@ -1,0 +1,173 @@
+namespace flowscope
+
+/// A table can be known before it has columns, or when implied capture is
+/// disabled. Forward declarations alone do not make external references errors.
+pub struct Registry {
+    pub dialect: str
+    pub allow_implied: bool = true
+    priv case_sensitivity: str
+    priv default_catalog: Option<str> = .None
+    priv default_schema: Option<str> = .None
+    priv search_path: Vec<SchemaNamespaceHint> = []
+    priv known_tables: Set<str> = Set.new()
+    priv forward_declared: Set<str> = Set.new()
+    priv ddl_seeded: Set<str> = Set.new()
+    priv imported: Set<str> = Set.new()
+    priv tables: Map<str, ResolvedSchemaTable> = Map.new()
+}
+
+priv fn schema_optional_name(reg: Registry, name: Option<str>) -> Option<str> {
+    if name is .Some(part) { return .Some(normalize_identifier(reg, part)) }
+    .None
+}
+
+/// Imports are authoritative and preserve their original spelling in the
+/// output. Duplicate canonical keys silently replace earlier definitions.
+pub fn schema_new(input: Option<SchemaMetadata>, dialect: str, mut issues: Vec<Issue>) -> Registry {
+    let reg = Registry { dialect: dialect.clone(), case_sensitivity: schema_default_case(dialect) }
+    let .Some(metadata) = input else { return reg }
+    if metadata.case_sensitivity is .Some(mode) && mode != "dialect" {
+        reg.case_sensitivity = mode.clone()
+    }
+    reg.allow_implied = metadata.allow_implied
+    reg.default_catalog = schema_optional_name(reg, metadata.default_catalog)
+    reg.default_schema = schema_optional_name(reg, metadata.default_schema)
+    if metadata.search_path is .Some(path) {
+        for hint in path {
+            let entry = SchemaNamespaceHint {
+                catalog: schema_optional_name(reg, hint.catalog)
+                schema: normalize_identifier(reg, hint.schema)
+            }
+            reg.search_path.push(entry)
+        }
+    } else if reg.default_schema is .Some(schema) {
+        reg.search_path.push(SchemaNamespaceHint {
+            catalog: reg.default_catalog.clone()
+            schema: schema.clone()
+        })
+    }
+    for table in metadata.tables {
+        let key = schema_table_key(reg, table)
+        let _ = reg.known_tables.insert(key.clone())
+        let _ = reg.imported.insert(key.clone())
+        reg.tables.insert(key, ResolvedSchemaTable {
+            catalog: table.catalog.clone()
+            schema: table.schema.clone()
+            name: table.name.clone()
+            columns: table.columns.clone()
+            origin: "imported"
+        })
+    }
+    reg
+}
+
+pub fn schema_lookup(reg: Registry, canonical: str) -> Option<ResolvedSchemaTable> {
+    reg.tables.get_cloned(canonical)
+}
+
+pub fn schema_is_known(reg: Registry, canonical: str) -> bool {
+    reg.known_tables.contains(canonical)
+}
+
+pub fn schema_is_imported(reg: Registry, canonical: str) -> bool {
+    reg.imported.contains(canonical)
+}
+
+pub fn schema_is_ddl_seeded(reg: Registry, canonical: str) -> bool {
+    reg.ddl_seeded.contains(canonical)
+}
+
+pub fn schema_has_no_known_tables(reg: Registry) -> bool {
+    reg.imported.is_empty() && reg.forward_declared.len() == reg.known_tables.len()
+}
+
+/// Predeclare views and CTAS targets before the projection is available.
+pub fn schema_mark_known(mut reg: Registry, canonical: str) {
+    let _ = reg.known_tables.insert(canonical.clone())
+    let _ = reg.forward_declared.insert(canonical.clone())
+}
+
+pub fn schema_mark_ddl_seeded(mut reg: Registry, canonical: str) {
+    let _ = reg.ddl_seeded.insert(canonical.clone())
+}
+
+priv fn schema_column_names(columns: Vec<ColumnSchema>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for column in columns { let _ = names.insert(column.name.clone()) }
+    names
+}
+
+/// Register a canonical target, preserving case already resolved from quoted
+/// SQL identifiers. The table name can include its schema and catalog.
+pub fn schema_register(mut reg: Registry, table: ResolvedSchemaTable, seed: bool, mut issues: Vec<Issue>) {
+    schema_register_as(mut reg, table, seed, "DDL", mut issues)
+}
+
+/// Statement kind controls the exact conflict diagnostic and distinguishes
+/// query-derived columns from complete DDL definitions.
+pub fn schema_register_as(mut reg: Registry, table: ResolvedSchemaTable, seed: bool,
+                          statement_type: str, mut issues: Vec<Issue>) {
+    let key = schema_qualified(table.catalog, table.schema, table.name)
+    if statement_type == "SELECT" && (!reg.allow_implied || reg.imported.contains(key)
+        || reg.ddl_seeded.contains(key) || table.columns.is_empty()) { return }
+    if seed {
+        schema_mark_known(mut reg, key)
+        schema_mark_ddl_seeded(mut reg, key)
+    } else {
+        let _ = reg.known_tables.insert(key.clone())
+        let _ = reg.forward_declared.remove(key)
+        if statement_type == "CREATE TABLE AS" || statement_type == "VIEW definition" {
+            schema_mark_ddl_seeded(mut reg, key)
+        }
+    }
+    if reg.imported.contains(key) {
+        if !seed && reg.tables.get_view(key) is .Some(imported) {
+            let original = schema_column_names(imported.columns)
+            let proposed = schema_column_names(table.columns)
+            if original != proposed {
+                issues.push(Issue {
+                    severity: "warning"
+                    code: "SCHEMA_CONFLICT"
+                    message: "$statement_type for '$key' conflicts with imported schema. Using imported schema (imported has ${original.len()} columns, $statement_type has ${proposed.len()} columns)"
+                    statement_index: table.source_statement_index
+                })
+            }
+        }
+        return
+    }
+    if !reg.allow_implied || table.columns.is_empty() { return }
+
+    let parts = split_qualified_identifiers(key)
+    let count = parts.len()
+    let entry = ResolvedSchemaTable {
+        catalog: if count == 3 { .Some(parts[0].clone()) } else { .None }
+        schema: if count == 2 || count == 3 { .Some(parts[count - 2].clone()) } else { .None }
+        name: if count == 0 { key.clone() } else { parts[count - 1].clone() }
+        columns: table.columns.clone()
+        source_statement_index: table.source_statement_index
+        updated_at: table.updated_at.clone()
+        temporary: if table.temporary is .Some(true) { .Some(true) } else { .None }
+        constraints: table.constraints.clone()
+    }
+    reg.tables.insert(key, entry)
+}
+
+pub fn schema_remove(mut reg: Registry, canonical: str) {
+    if reg.imported.contains(canonical) { return }
+    let _ = reg.tables.remove(canonical)
+    let _ = reg.known_tables.remove(canonical)
+    let _ = reg.forward_declared.remove(canonical)
+    let _ = reg.ddl_seeded.remove(canonical)
+}
+
+pub fn resolved_schema(reg: Registry) -> Option<ResolvedSchemaMetadata> {
+    if reg.tables.is_empty() { return .None }
+    let tables: Vec<ResolvedSchemaTable> = []
+    for entry in reg.tables.values_view() {
+        let table = entry.clone()
+        for column in mut table.columns { column.origin = .Some(entry.origin.clone()) }
+        tables.push(table)
+    }
+    tables.sort_by { a, b => a.name.cmp(b.name) }
+    .Some(ResolvedSchemaMetadata { tables })
+}

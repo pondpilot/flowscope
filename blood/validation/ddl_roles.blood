@@ -1,0 +1,227 @@
+namespace flowscope
+
+priv fn val_ddl_owner(mut p: ValParser) fails { ValError } {
+    if !val_ident_at(p) {
+        fail val_expected(p, "CURRENT_USER, CURRENT_ROLE, SESSION_USER or identifier after OWNER TO. sql parser error: Expected: identifier")
+    }
+    p.i += 1
+}
+
+priv fn val_ddl_policy(mut p: ValParser, creating: bool) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, "ON")?
+    val_name(mut p)?
+    if !creating && val_take(mut p, "RENAME") {
+        val_need(mut p, "TO")?
+        val_ident(mut p)?
+        return
+    }
+    if creating && val_take(mut p, "AS") && !val_take(mut p, "PERMISSIVE") && !val_take(mut p, "RESTRICTIVE") {
+        fail val_expected(p, "one of PERMISSIVE or RESTRICTIVE")
+    }
+    if creating && val_take(mut p, "FOR") {
+        if !(val_key(p) is "ALL" | "SELECT" | "INSERT" | "UPDATE" | "DELETE") {
+            fail val_expected(p, "one of ALL or SELECT or INSERT or UPDATE or DELETE")
+        }
+        p.i += 1
+    }
+    if val_take(mut p, "TO") {
+        val_ddl_owner(mut p)?
+        while val_take(mut p, ",") {
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+            val_ddl_owner(mut p)?
+        }
+    }
+    if val_take(mut p, "USING") { val_check_expr(mut p)? }
+    if val_pair(mut p, "WITH", "CHECK") { val_check_expr(mut p)? }
+}
+
+priv fn val_ddl_ident_list(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_ident(mut p)?
+    }
+}
+
+priv fn val_create_role(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_ddl_name_list(mut p)?
+    let _ = val_take(mut p, "WITH")
+    if p.dialect == "mssql" {
+        if val_take(mut p, "AUTHORIZATION") {
+            val_name(mut p)?
+            if val_key(p) == "AUTHORIZATION" { fail val_error(p, "Found multiple AUTHORIZATION") }
+        }
+    } else if p.dialect == "postgres" { val_pg_role_options(mut p, true)? }
+}
+
+priv fn val_alter_role(mut p: ValParser) fails { ValError } {
+    if !(p.dialect is "mssql" | "postgres") {
+        fail ValError { text: "ALTER ROLE is only support for PostgreSqlDialect, MsSqlDialect" }
+    }
+    val_ident(mut p)?
+    if p.dialect == "mssql" {
+        if val_pair(mut p, "WITH", "NAME") {
+            if !val_take(mut p, "=") { fail val_expected(p, "= after WITH NAME ") }
+        } else if !val_pair(mut p, "ADD", "MEMBER") && !val_pair(mut p, "DROP", "MEMBER") {
+            fail val_expected(p, "'ADD' or 'DROP' or 'WITH NAME'")
+        }
+        val_ident(mut p)?
+        return
+    }
+    if val_pair(mut p, "IN", "DATABASE") {
+        if (try val_name(mut p)).is_err() && p.i < p.t.len() { p.i += 1 }
+    }
+    if val_take(mut p, "RENAME") {
+        if !val_take(mut p, "TO") { fail val_expected(p, "TO after RENAME") }
+        val_ident(mut p)?
+    } else if val_take(mut p, "SET") {
+        val_name(mut p)?
+        if val_pair(mut p, "FROM", "CURRENT") { return }
+        if !val_take(mut p, "=") && !val_take(mut p, "TO") {
+            fail val_expected(p, "'TO' or '=' or 'FROM CURRENT'")
+        }
+        if !val_take(mut p, "DEFAULT") && (try val_expr(mut p)).is_err() {
+            if p.i < p.t.len() { p.i += 1 }
+            fail val_expected(p, "config value")
+        }
+    } else if val_take(mut p, "RESET") {
+        if !val_take(mut p, "ALL") { val_name(mut p)? }
+    } else {
+        let _ = val_take(mut p, "WITH")
+        val_pg_role_options(mut p, false)?
+    }
+}
+
+// PostgreSQL CREATE rejects duplicate options, including opposite flags.
+// ALTER parses each option speculatively and requires at least one match.
+priv fn val_pg_role_options(mut p: ValParser, creating: bool) fails { ValError } {
+    let seen: Set<str> = Set.new()
+    let first = p.i
+    while p.i < p.t.len() {
+        let start = p.i
+        let option = match val_key(p) {
+            "BYPASSRLS" | "NOBYPASSRLS" => "BYPASSRLS or NOBYPASSRLS",
+            "CREATEDB" | "NOCREATEDB" => "CREATEDB or NOCREATEDB",
+            "CREATEROLE" | "NOCREATEROLE" => "CREATEROLE or NOCREATEROLE",
+            "INHERIT" | "NOINHERIT" => "INHERIT or NOINHERIT",
+            "LOGIN" | "NOLOGIN" => "LOGIN or NOLOGIN",
+            "REPLICATION" | "NOREPLICATION" => "REPLICATION or NOREPLICATION",
+            "SUPERUSER" | "NOSUPERUSER" => "SUPERUSER or NOSUPERUSER",
+            "PASSWORD" => "PASSWORD",
+            "CONNECTION" => "CONNECTION LIMIT",
+            "VALID" => "VALID UNTIL",
+            "IN" if creating && val_next(p) == "ROLE" => "IN ROLE",
+            "IN" if creating && val_next(p) == "GROUP" => "IN GROUP",
+            "IN" if creating => {
+                p.i += 1
+                fail val_expected(p, "ROLE or GROUP after IN")
+            },
+            "ROLE" if creating => "ROLE",
+            "USER" if creating => "USER",
+            "ADMIN" if creating => "ADMIN",
+            _ => break,
+        }
+        if (try val_pg_role_value(mut p, option, creating, mut seen)) is .Err(e) {
+            if creating { fail e }
+            p.i = start
+            break
+        }
+    }
+    if !creating && first == p.i { fail val_expected(p, "option") }
+}
+
+priv fn val_pg_role_value(mut p: ValParser, option: str, creating: bool, mut seen: Set<str>) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    if option == "CONNECTION LIMIT" { val_need(mut p, "LIMIT")? }
+    if option == "VALID UNTIL" { val_need(mut p, "UNTIL")? }
+    if creating && !seen.insert(option.clone()) {
+        p.i = start
+        fail val_error(p, "Found multiple $option")
+    }
+    match option {
+        "CONNECTION LIMIT" => val_ddl_number(mut p, false)?,
+        "VALID UNTIL" | "PASSWORD" => val_value(mut p)?,
+        "IN ROLE" | "IN GROUP" => {
+            p.i += 1
+            val_ddl_ident_list(mut p)?
+        },
+        "ROLE" | "USER" | "ADMIN" => val_ddl_ident_list(mut p)?,
+        _ => (),
+    }
+}
+
+priv fn val_ddl_three(mut p: ValParser, a: str, b: str, c: str) -> bool {
+    if val_key(p) != a || val_next(p) != b || val_at(p.t, p.i + 2) != c { return false }
+    p.i += 3
+    true
+}
+
+priv fn val_user_method(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "PASSKEY" | "TOTP" | "DUO") { fail val_expected(p, "PASSKEY, TOTP or DUO") }
+    p.i += 1
+}
+
+priv fn val_user_policy(mut p: ValParser, verb: str) -> bool {
+    if val_key(p) != verb || !(val_next(p) is "AUTHENTICATION" | "PASSWORD" | "SESSION") ||
+        val_at(p.t, p.i + 2) != "POLICY" { return false }
+    p.i += 3
+    true
+}
+
+// ALTER USER follows the same ordered clauses in all dialects. In
+// particular it does not inherit PostgreSQL ALTER ROLE's SET grammar.
+priv fn val_alter_user(mut p: ValParser) fails { ValError } {
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_ident(mut p)?
+    let _ = val_take(mut p, "WITH")
+    if val_pair(mut p, "RENAME", "TO") { val_ident(mut p)? }
+    let _ = val_pair(mut p, "RESET", "PASSWORD")
+    let _ = val_ddl_three(mut p, "ABORT", "ALL", "QUERIES")
+    if val_key(p) == "ADD" && val_next(p) == "DELEGATED" &&
+        val_at(p.t, p.i + 2) == "AUTHORIZATION" && val_at(p.t, p.i + 3) == "OF" &&
+        val_at(p.t, p.i + 4) == "ROLE" {
+        p.i += 5
+        val_ident(mut p)?
+        val_need(mut p, "TO")?
+        val_need(mut p, "SECURITY")?
+        val_need(mut p, "INTEGRATION")?
+        val_ident(mut p)?
+    }
+    if val_pair(mut p, "REMOVE", "DELEGATED") {
+        if val_ddl_three(mut p, "AUTHORIZATION", "OF", "ROLE") { val_ident(mut p)? }
+        else if !val_take(mut p, "AUTHORIZATIONS") {
+            fail val_expected(p, "REMOVE DELEGATED AUTHORIZATION OF ROLE | REMOVE DELEGATED AUTHORIZATIONS")
+        }
+        val_need(mut p, "FROM")?
+        val_need(mut p, "SECURITY")?
+        val_need(mut p, "INTEGRATION")?
+        val_ident(mut p)?
+    }
+    let _ = val_pair(mut p, "ENROLL", "MFA")
+    if val_pair(mut p, "SET", "DEFAULT_MFA_METHOD") { val_user_method(mut p)? }
+    if val_ddl_three(mut p, "REMOVE", "MFA", "METHOD") { val_user_method(mut p)? }
+    if val_ddl_three(mut p, "MODIFY", "MFA", "METHOD") {
+        val_user_method(mut p)?
+        val_need(mut p, "SET")?
+        val_need(mut p, "COMMENT")?
+        val_literal_string(mut p)?
+    }
+    if val_at(p.t, p.i + 3) == "OTP" && val_ddl_three(mut p, "ADD", "MFA", "METHOD") {
+        p.i += 1
+        if val_take(mut p, "COUNT") {
+            val_need(mut p, "=")?
+            val_value(mut p)?
+        }
+    }
+    if val_user_policy(mut p, "SET") { val_ident(mut p)? }
+    let _ = val_user_policy(mut p, "UNSET")
+    if val_pair(mut p, "SET", "TAG") { val_ddl_key_values(mut p, false)? }
+    if val_pair(mut p, "UNSET", "TAG") { val_ddl_ident_list(mut p)? }
+    if val_take(mut p, "SET") { val_ddl_key_values(mut p, false)? }
+    if val_take(mut p, "UNSET") { val_ddl_ident_list(mut p)? }
+    let _ = val_take(mut p, "ENCRYPTED")
+    if val_take(mut p, "PASSWORD") && !val_take(mut p, "NULL") { val_literal_string(mut p)? }
+}

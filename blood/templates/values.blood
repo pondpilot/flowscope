@@ -1,0 +1,413 @@
+namespace flowscope
+
+// Lists, object fields and bindings refer to values by index. This keeps
+// assignment and zip cheap even when a nested list is reused many times.
+// The first five slots are singletons, including the silent undefined value
+// produced by an inline conditional without an else.
+priv const TMPL_UNDEFINED: u64 = 0
+priv const TMPL_NONE: u64 = 1
+priv const TMPL_FALSE: u64 = 2
+priv const TMPL_TRUE: u64 = 3
+priv const TMPL_SILENT: u64 = 4
+priv const TMPL_OUTPUT_LIMIT: u64 = 10_485_760
+priv const TMPL_ITEM_LIMIT: u64 = 250_000
+priv const TMPL_STEP_LIMIT: u64 = 2_000_000
+
+@derive(Copy)
+priv struct TmplPair {
+    key: u64
+    value: u64
+}
+
+priv struct TmplValue {
+    kind: str
+    text: str = ""
+    safe: bool = false
+    unsigned_wide: bool = false
+    items: Vec<u64> = []
+    fields: Vec<TmplPair> = []
+    loop_id: u64 = 0
+}
+
+priv struct TmplLoop {
+    index: u64 = 0
+    length: Option<u64>
+    depth: u64 = 0
+    changed: Option<Vec<u64>> = .None
+}
+
+priv struct TmplEnv {
+    dbt: bool
+    debug: RustDebug = RustDebug {}
+    values: Vec<TmplValue> = []
+    globals: Map<str, u64> = []
+    scopes: Vec<Map<str, u64>> = []
+    loops: Vec<TmplLoop> = []
+    stubs: Vec<str> = []
+    vars: u64 = TMPL_NONE
+    env_vars: u64 = TMPL_NONE
+    capture: u64 = TMPL_NONE
+    escape: bool = false
+    folding: bool = false
+    line: u64 = 1
+    frames: u64 = 0
+    steps: u64 = 0
+    stored: u64 = 0
+}
+
+// Recursion through loop() can alternate block and expression evaluation.
+// Bound the combined depth even for loops hidden inside nested conditions.
+priv fn tmpl_enter(mut env: TmplEnv, line: u64) fails { TmplError } {
+    if env.frames > 150 { fail tmpl_invalid(line, "recursion limit exceeded") }
+    env.frames += 1
+}
+
+priv fn tmpl_bool(value: bool) -> u64 {
+    if value { TMPL_TRUE } else { TMPL_FALSE }
+}
+
+priv fn tmpl_missing(id: u64) -> bool {
+    id == TMPL_UNDEFINED || id == TMPL_SILENT
+}
+
+priv fn tmpl_undefined(env: TmplEnv, line: u64) -> TmplError {
+    if env.dbt { return tmpl_error(line, "undefined value") }
+    TmplError { message: "undefined variable: undefined value (in sql:$line)" }
+}
+
+priv fn tmpl_kind(value: TmplValue) -> str {
+    match value.kind {
+        "relation" | "package" | "loop" => "map"
+        "function" => "plain object"
+        _ => value.kind.clone()
+    }
+}
+
+// The input byte limit alone cannot bound work: a short nested loop can
+// produce arbitrarily many rows, or do the same work with an empty body.
+priv fn tmpl_spend(mut env: TmplEnv, cost: u64) fails { TmplError } {
+    env.steps += cost
+    if env.steps > TMPL_STEP_LIMIT { fail tmpl_limit(env.line) }
+}
+
+priv fn tmpl_store(mut env: TmplEnv, move value: TmplValue) -> u64 fails { TmplError } {
+    let id = env.values.len()
+    env.stored += value.text.len() + value.items.len() * 8 + value.fields.len() * 16
+    if id >= TMPL_ITEM_LIMIT || env.stored > 4 * TMPL_OUTPUT_LIMIT { fail tmpl_limit(env.line) }
+    env.values.push(value)
+    id
+}
+
+priv fn tmpl_string(mut env: TmplEnv, move text: str) -> u64 fails { TmplError } {
+    tmpl_store(mut env, TmplValue { kind: "string", text })?
+}
+
+priv fn tmpl_number(mut env: TmplEnv, move text: str) -> u64 fails { TmplError } {
+    tmpl_store(mut env, TmplValue { kind: "number", text })?
+}
+
+priv fn tmpl_list(mut env: TmplEnv, move items: Vec<u64>) -> u64 fails { TmplError } {
+    if items.len() > TMPL_ITEM_LIMIT { fail tmpl_limit(env.line) }
+    tmpl_store(mut env, TmplValue { kind: "sequence", items })?
+}
+
+priv fn tmpl_iterator(mut env: TmplEnv, move items: Vec<u64>) -> u64 fails { TmplError } {
+    if items.len() > TMPL_ITEM_LIMIT { fail tmpl_limit(env.line) }
+    tmpl_store(mut env, TmplValue { kind: "iterator", items })?
+}
+
+priv fn tmpl_truth(env: TmplEnv, id: u64, line: u64) -> bool fails { TmplError } {
+    if id == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+    let value = env.values[id]
+    match value.kind {
+        "bool" => id == TMPL_TRUE
+        "string" => !value.text.is_empty()
+        "number" => (std.num.parse_f64(value.text) ?? 1.0) != 0.0
+        "sequence" | "iterator" => !value.items.is_empty()
+        "map" => !value.fields.is_empty()
+        "function" | "loop" => true
+        _ => false
+    }
+}
+
+priv fn tmpl_as_float(v: TmplValue) -> f64 {
+    if v.kind == "bool" { return if v.text == "true" { 1.0 } else { 0.0 } }
+    match v.text {
+        "inf" => std.f64.INFINITY
+        "-inf" => std.f64.NEG_INFINITY
+        "NaN" => std.f64.NAN
+        _ => std.num.parse_f64(v.text) ?? 0.0
+    }
+}
+
+priv fn tmpl_as_int(v: TmplValue) -> Option<i64> {
+    if v.kind == "bool" { return .Some(if v.text == "true" { 1 } else { 0 }) }
+    if v.kind != "number" { return .None }
+    let integer: Option<i64> = try std.num.parse_i64(v.text)
+    if integer.is_some() || !tmpl_is_float(v) { return integer }
+    let f = tmpl_as_float(v)
+    if !f.is_finite() || f < -9223372036854775808.0 || f >= 9223372036854775808.0 || f.trunc() != f {
+        return .None
+    }
+    .Some(f.to_i64())
+}
+
+priv fn tmpl_numeric(value: TmplValue) -> bool {
+    value.kind == "number" || value.kind == "bool"
+}
+
+priv fn tmpl_sequence(value: TmplValue) -> bool {
+    value.kind == "sequence" || value.kind == "iterator"
+}
+
+// Ordering uses distinct type ranks, while equality also compares bools
+// with numbers and concrete sequences with their iterator counterparts.
+priv fn tmpl_rank(value: TmplValue) -> u64 {
+    match value.kind {
+        "undefined" => 0
+        "none" => 1
+        "bool" => 2
+        "number" => 3
+        "string" => 4
+        "sequence" => 5
+        "iterator" => 7
+        "function" => 8
+        _ => 6
+    }
+}
+
+priv fn tmpl_key_order(a: TmplValue, b: TmplValue, ordered: bool) -> Ordering {
+    let ra = tmpl_rank(a)
+    let rb = tmpl_rank(b)
+    if !ordered && tmpl_sequence(a) && tmpl_sequence(b) { return .Equal }
+    if ordered || !tmpl_numeric(a) || !tmpl_numeric(b) {
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+    }
+    if tmpl_numeric(a) {
+        if !tmpl_is_float(a) && !tmpl_is_float(b) &&
+            tmpl_integer(a, b.unsigned_wide) is .Some(x) && tmpl_integer(b, a.unsigned_wide) is .Some(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+        let x = tmpl_as_float(a)
+        let y = tmpl_as_float(b)
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        if !ordered && (x.is_nan() || y.is_nan()) { return .Greater }
+        if ordered && x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits() {
+            return if x.to_bits() > y.to_bits() { .Less } else { .Greater }
+        }
+        return .Equal
+    }
+    if ra >= 5 { return .Equal }
+    std.text.cmp(a.text, b.text)
+}
+
+// Tuple and map literals are valid lookup keys. Their type rank alone does
+// not distinguish e.g. ('raw', 'users') from ('raw', 'orders').
+priv fn tmpl_map_order(mut env: TmplEnv, a: u64, b: u64) -> Ordering fails { TmplError } {
+    if tmpl_rank(env.values[a]) < 5 || tmpl_rank(env.values[b]) < 5 {
+        return tmpl_key_order(env.values[a], env.values[b], true)
+    }
+    tmpl_compare(mut env, a, b, 0, true)?
+}
+
+priv fn tmpl_map(mut env: TmplEnv, move fields: Vec<TmplPair>) -> u64 fails { TmplError } {
+    fields.sort_by { a, b => tmpl_map_order(mut env, a.key, b.key)? }?
+    let sorted: Vec<TmplPair> = []
+    for pair in fields {
+        let n = sorted.len()
+        if n > 0 && tmpl_map_order(mut env, sorted[n - 1].key, pair.key)? is .Equal {
+            sorted[n - 1].value = pair.value
+        } else {
+            sorted.push(pair)
+        }
+    }
+    tmpl_store(mut env, TmplValue { kind: "map", fields: sorted })?
+}
+
+priv fn tmpl_field(env: TmplEnv, id: u64, key: str) -> Option<u64> {
+    let fields = env.values[id].fields
+    let lo: u64 = 0
+    let hi = fields.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = env.values[fields[mid].key]
+        let rank = tmpl_rank(k)
+        if rank < 4 || (rank == 4 && k.text < key) {
+            lo = mid + 1
+        } else if rank > 4 || k.text > key {
+            hi = mid
+        } else {
+            return .Some(fields[mid].value)
+        }
+    }
+    .None
+}
+
+priv fn tmpl_json(mut env: TmplEnv, json: std.json.Value, depth: u64) -> u64 fails { TmplError } {
+    if depth > 100 { fail tmpl_limit(env.line) }
+    match json {
+        .Null => TMPL_NONE
+        .Bool(v) => tmpl_bool(v)
+        .Number(v) => {
+            // Blood callers may construct Number directly. Match its JSON
+            // writer's null fallback for an invalid numeric lexeme.
+            let end: u64 = 0
+            if std.json.skip_ws(v.text, 0) != 0 || !(std.json.lex(v.text, mut end) is .Number) || end != v.text.len() {
+                return TMPL_NONE
+            }
+            let number = serde_number(v.text) catch {
+                NumberOutOfRange { .. } => fail tmpl_invalid(env.line, "number out of range")
+            }
+            let text = if number is .Float(n) { tmpl_float(n) } else { v.text.clone() }
+            tmpl_number(mut env, move text)?
+        }
+        .Str(v) => tmpl_string(mut env, v.clone())?
+        .List(items) => {
+            let ids: Vec<u64> = []
+            for i in 0..items.len() {
+                ids.push(tmpl_json(mut env, items.get(i), depth + 1)?)
+            }
+            tmpl_list(mut env, move ids)?
+        }
+        .Object { keys, values } => {
+            let fields: Vec<TmplPair> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                let key = tmpl_string(mut env, keys.get(i).clone())?
+                let value = tmpl_json(mut env, values.get(i), depth + 1)?
+                fields.push(TmplPair { key, value })
+            }
+            tmpl_map(mut env, move fields)?
+        }
+    }
+}
+
+priv fn tmpl_env(config: std.json.Value, dbt: bool) -> TmplEnv fails { TmplError } {
+    let env = TmplEnv { dbt }
+    env.values.push(TmplValue { kind: "undefined" })
+    env.values.push(TmplValue { kind: "none", text: "none" })
+    env.values.push(TmplValue { kind: "bool", text: "false" })
+    env.values.push(TmplValue { kind: "bool", text: "true" })
+    env.values.push(TmplValue { kind: "undefined" })
+    let context = if config.get_view("context") is .Some(ctx) {
+        tmpl_json(mut env, ctx, 0)?
+    } else { TMPL_NONE }
+    if dbt { tmpl_register_dbt(mut env, context)? }
+    // The user context shadows environment globals, even in dbt mode.
+    for field in env.values[context].fields {
+        env.globals.insert(env.values[field.key].text.clone(), field.value)
+    }
+    env.scopes.push([])
+    env
+}
+
+priv fn tmpl_lookup(env: TmplEnv, name: str) -> Option<u64> {
+    let i = env.scopes.len()
+    while i > 0 {
+        i -= 1
+        if env.scopes[i].lookup(name) is .Some(id) { return .Some(id) }
+    }
+    env.globals.lookup(name)
+}
+
+priv fn tmpl_append(mut out: str, text: str, line: u64) fails { TmplError } {
+    if out.len() + text.len() > TMPL_OUTPUT_LIMIT { fail tmpl_limit(line) }
+    out.push(text)
+}
+
+// Rust's Display prints floats in decimal notation; Debug (inside lists
+// and maps) retains scientific notation. The stored spelling is the latter.
+priv fn tmpl_decimal(text: str) -> str {
+    let e = text.find("e") ?? text.len()
+    if e == text.len() { return text.clone() }
+    let exponent = std.num.parse_i64(text[e + 1..text.len()]) ?? 0
+    let negative = text.starts_with("-")
+    let first: u64 = if negative { 1 } else { 0 }
+    let digits = text[first..e].clone().replace(".", "")
+    let out = if negative { "-" } else { "" }
+    let point = exponent + 1
+    if point <= 0 {
+        out.push("0.")
+        out.push("0".repeat((-point).to_u64()))
+        out.push(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push(digits)
+        out.push("0".repeat(point.to_u64() - digits.len()))
+        out.push(".0")
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..digits.len()])
+    }
+    out
+}
+
+priv fn tmpl_write(mut env: TmplEnv, id: u64, mut out: str, depth: u64) fails { TmplError } {
+    if depth > 100 { fail tmpl_limit(env.line) }
+    let v = env.values[id]
+    match v.kind {
+        "undefined" => {
+            if depth != 0 { tmpl_append(mut out, "undefined", env.line)? }
+        }
+        "number" if depth == 0 && v.text.contains("e") => tmpl_append(mut out, tmpl_decimal(v.text), env.line)?
+        "string" if depth != 0 => {
+            if !rust_debug_push_quoted(mut env.debug, mut out, v.text, TMPL_OUTPUT_LIMIT) { fail tmpl_limit(env.line) }
+        }
+        "sequence" | "iterator" => {
+            tmpl_append(mut out, "[", env.line)?
+            for i in 0..v.items.len() {
+                if i > 0 { tmpl_append(mut out, ", ", env.line)? }
+                tmpl_write(mut env, v.items[i], mut out, depth + 1)?
+            }
+            tmpl_append(mut out, "]", env.line)?
+        }
+        "map" => {
+            tmpl_append(mut out, "{", env.line)?
+            for i in 0..v.fields.len() {
+                if i > 0 { tmpl_append(mut out, ", ", env.line)? }
+                tmpl_write(mut env, v.fields[i].key, mut out, depth + 1)?
+                tmpl_append(mut out, ": ", env.line)?
+                tmpl_write(mut env, v.fields[i].value, mut out, depth + 1)?
+            }
+            tmpl_append(mut out, "}", env.line)?
+        }
+        "loop" => {
+            let item = env.loops[v.loop_id]
+            let size = if item.length is .Some(n) { "$n" } else { "?" }
+            tmpl_append(mut out, "<loop ${item.index}/$size>", env.line)?
+        }
+        "function" => tmpl_append(mut out, "function", env.line)?
+        "package" => tmpl_append(mut out, "{}", env.line)?
+        _ => tmpl_append(mut out, v.text, env.line)?
+    }
+}
+
+priv fn tmpl_display(mut env: TmplEnv, id: u64) -> str fails { TmplError } {
+    let out = ""
+    tmpl_write(mut env, id, mut out, 0)?
+    out
+}
+
+priv fn tmpl_html(s: str, line: u64) -> str fails { TmplError } {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let replacement = match s.byte(i) {
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '&' => "&amp;"
+            '"' => "&quot;"
+            '\'' => "&#x27;"
+            '/' => "&#x2f;"
+            _ => continue
+        }
+        tmpl_append(mut out, s[start..i], line)?
+        tmpl_append(mut out, replacement, line)?
+        start = i + 1
+    }
+    tmpl_append(mut out, s[start..s.len()], line)?
+    out
+}

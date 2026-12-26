@@ -1,0 +1,164 @@
+namespace flowscope
+
+/// The procedure rules examine the start of the source even when the parser
+/// could only recover statements from the middle of the procedure body.
+pub fn lint_tq(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.dialect != "mssql" { return }
+    if tq_header(doc.sql) is .Some(header_end) {
+        if tq_sp_prefix(doc.sql, header_end) {
+            issues.push(Issue {
+                severity: "warning", code: "LINT_TQ_001", statement_index: .Some(0),
+                message: "Avoid stored procedure names with sp_ prefix."
+            })
+        }
+        if tq_body_fix(doc.sql, header_end) is .Some(fix) {
+            issues.push(Issue {
+                severity: "warning", code: "LINT_TQ_002", statement_index: .Some(0),
+                message: "Stored procedures with multiple statements should include BEGIN/END block.",
+                autofix: .Some(fix)
+            })
+        }
+    }
+    if !doc.spans.is_empty() { tq_batches(doc, mut issues) }
+}
+
+priv fn tq_ident_byte(b: u8) -> bool {
+    b == '_' || std.text.is_ascii_alnum(b)
+}
+
+priv fn tq_keyword(sql: str, at: u64, word: str) -> bool {
+    let end = at + word.len()
+    end <= sql.len() && (at == 0 || !tq_ident_byte(sql.byte(at - 1))) &&
+        (end == sql.len() || !tq_ident_byte(sql.byte(end))) &&
+        std.bytes.eq_ignore_ascii_case(sql, at, end, word)
+}
+
+priv fn tq_space(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13)
+}
+
+priv fn tq_skip_space(sql: str, from: u64) -> u64 {
+    let i = from
+    while i < sql.len() && tq_space(sql.byte(i)) { i += 1 }
+    i
+}
+
+priv fn tq_skip_trivia(sql: str, from: u64) -> u64 {
+    let i = tq_skip_space(sql, from)
+    while i + 1 < sql.len() {
+        if sql.byte(i) == '-' && sql.byte(i + 1) == '-' {
+            i = lex_line_end(sql, i + 2)
+        } else if sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
+            i = lex_block(sql, i, false).end
+        } else {
+            break
+        }
+        i = tq_skip_space(sql, i)
+    }
+    i
+}
+
+priv fn tq_header(sql: str) -> Option<u64> {
+    let i = tq_skip_trivia(sql, 0)
+    if tq_keyword(sql, i, "CREATE") {
+        i = tq_skip_trivia(sql, i + 6)
+        if tq_keyword(sql, i, "OR") {
+            i = tq_skip_trivia(sql, i + 2)
+            if !tq_keyword(sql, i, "ALTER") { return .None }
+            i = tq_skip_trivia(sql, i + 5)
+        }
+    } else if tq_keyword(sql, i, "ALTER") {
+        i = tq_skip_trivia(sql, i + 5)
+    } else {
+        return .None
+    }
+    if tq_keyword(sql, i, "PROCEDURE") { return .Some(tq_skip_trivia(sql, i + 9)) }
+    if tq_keyword(sql, i, "PROC") { return .Some(tq_skip_trivia(sql, i + 4)) }
+    .None
+}
+
+priv fn tq_sp_prefix(sql: str, from: u64) -> bool {
+    let i = from
+    while i < sql.len() {
+        let b = sql.byte(i)
+        let start = i
+        if b == '[' || b == '"' {
+            start += 1
+            let name = lex_quoted(sql, i, false)
+            if !name.closed { return false }
+            i = name.end
+        } else if b == '_' || std.text.is_ascii_alpha(b) {
+            while i < sql.len() && tq_ident_byte(sql.byte(i)) { i += 1 }
+        } else {
+            return false
+        }
+        let next = tq_skip_trivia(sql, i)
+        if next == sql.len() || sql.byte(next) != '.' {
+            return i >= start + 3 && std.bytes.eq_ignore_ascii_case(sql, start, start + 3, "sp_")
+        }
+        i = tq_skip_trivia(sql, next + 1)
+    }
+    false
+}
+
+priv fn tq_as_end(sql: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < sql.len() {
+        if tq_keyword(sql, i, "AS") { return .Some(i + 2) }
+        match sql.byte(i) {
+            '\'' | '"' | '[' => i = lex_quoted(sql, i, false).end,
+            _ => i += 1,
+        }
+        i = tq_skip_trivia(sql, i)
+    }
+    .None
+}
+
+priv fn tq_multiple_statements(sql: str, from: u64) -> bool {
+    let i = tq_skip_trivia(sql, from)
+    let depth: u64 = 0
+    let has_code = false
+    let finished = false
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == ';' && depth == 0 {
+            if has_code { finished = true }
+            i += 1
+        } else {
+            if finished { return true }
+            has_code = true
+            if b == '(' { depth += 1 }
+            if b == ')' && depth > 0 { depth -= 1 }
+            match b {
+                '\'' | '"' | '[' => i = lex_quoted(sql, i, false).end,
+                _ => i += 1,
+            }
+        }
+        i = tq_skip_trivia(sql, i)
+    }
+    false
+}
+
+priv fn tq_body_fix(sql: str, from: u64) -> Option<IssueAutofix> {
+    let as_end = tq_as_end(sql, from)?
+    // Preserve leading comments inside the inserted block, but leave the
+    // whitespace after AS and any trailing whitespace outside the edits.
+    let start = tq_skip_space(sql, as_end)
+    if tq_keyword(sql, start, "BEGIN") || !tq_multiple_statements(sql, start) { return .None }
+    let end = sql.len()
+    while end > start && tq_space(sql.byte(end - 1)) { end -= 1 }
+    let multiline = std.bytes.find_byte2(sql, as_end, start, '\r', '\n') < start
+    .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            IssuePatchEdit {
+                span: Span { start, end: start },
+                replacement: if multiline { "BEGIN\n" } else { "BEGIN " }
+            },
+            IssuePatchEdit {
+                span: Span { start: end, end },
+                replacement: if multiline { "\nEND" } else { " END" }
+            }
+        ]
+    })
+}

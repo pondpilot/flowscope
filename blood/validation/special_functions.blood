@@ -1,0 +1,372 @@
+namespace flowscope
+
+// CASE(expr) is an ordinary call unless a WHEN follows the candidate
+// operand. Avoid parsing a deeply nested function argument twice.
+priv fn val_case_ahead(p: ValParser) -> bool {
+    let depth = p.t[p.i].depth
+    for i in p.i + 2..p.t.len() {
+        if p.t[i].depth != depth { continue }
+        if p.t[i].word("WHEN") { return true }
+        if p.t[i].word("FROM") && p.t[i - 1].word("DISTINCT") { continue }
+        if p.t[i].upper is "," | ";" | "FROM" | "WHERE" | "AS" | "THEN" | "ELSE" |
+            "END" | "CASE" | "GROUP" | "ORDER" | "HAVING" | "UNION" { break }
+    }
+    false
+}
+
+// A parenthesized CASE operand is also a possible argument list. Preserve
+// its boundary on a failed WHEN clause. A qualified star can finish the
+// current argument even where the scalar expression grammar forbids it.
+priv fn val_case_call(mut p: ValParser, start: u64) -> bool fails { ValError } {
+    let depth = p.t[start].depth
+    for i in start + 2..p.i {
+        if p.t[i].depth == depth && p.t[i].text == ")" {
+            p.i = i + 1
+            val_call_suffix(mut p, false)?
+            return true
+        }
+    }
+    val_group_call_tail(mut p, start + 1)?
+}
+
+// A parenthesized operand and a call can share many nested arguments.
+// Resume only at a construct that is legal in a call but not a tuple.
+priv fn val_group_call_tail(mut p: ValParser, open: u64) -> bool fails { ValError } {
+    let depth = p.t[open].depth + 1
+    if p.i >= p.t.len() || p.t[p.i].depth != depth || p.i <= open + 1 { return false }
+    let arg = p.i
+    while arg > open + 1 {
+        if p.t[arg - 1].depth == depth && p.t[arg - 1].text == "," { break }
+        arg -= 1
+    }
+    if val_key(p) == "." && val_next(p) == "*" {
+        if !val_star_qualifier(p, arg) { return false }
+        p.i += 2
+    } else if val_key(p) == "VALUE" || (val_key(p) == "=>" && p.dialect != "mssql") ||
+        (val_key(p) == ":" && (p.dialect == "mssql" || p.dialect == "postgres")) {
+        if p.dialect != "mssql" && p.dialect != "postgres" &&
+            (p.i != arg + 1 || !p.t[arg].ident()) { return false }
+        p.i += 1
+        let _ = val_argument_expr(mut p)?
+    } else if !(val_key(p) is "ORDER" | "LIMIT" | "IGNORE" | "RESPECT" | "SEPARATOR" |
+        "HAVING" | "ON" | "RETURNING" | "ABSENT" | "NULL") { return false }
+    val_arguments_tail(mut p)?
+    true
+}
+
+// Only a name (possibly qualified) can end in .* in an argument.
+// DuckDB and Generic allow an assignment before that name.
+priv fn val_star_qualifier(p: ValParser, first: u64) -> bool {
+    let start = first
+    if first + 2 < p.i && val_argument_assignment(p.t[first + 1].text, p.dialect) &&
+        (p.t[first].ident() || p.t[first].kind == "string") { start += 2 }
+    for i in start..p.i {
+        if (i - start) % 2 == 0 {
+            if !p.t[i].ident() && !p.t[i].text.starts_with("'") { return false }
+        } else if p.t[i].text != "." { return false }
+    }
+    (p.i - start) % 2 == 1
+}
+
+// A bare star and a PostgreSQL wildcard on a reserved name can only
+// be parsed as a call. An ordinary t.* in PostgreSQL is also a scalar.
+priv fn val_call_only_star(p: ValParser) -> bool {
+    let first = p.i + 1
+    if first >= p.t.len() { return false }
+    let star = first
+    if val_argument_assignment(val_at(p.t, first + 1), p.dialect) { star += 2 }
+    if val_at(p.t, star) == "*" ||
+        (val_at(p.t, star) == "(" && val_at(p.t, star + 1) == "*" && val_at(p.t, star + 2) == ")") {
+        return true
+    }
+    p.dialect == "postgres" && !val_identifier_expr(p.t[first], p.dialect) &&
+        val_at(p.t, first + 1) == "." && val_at(p.t, first + 2) == "*"
+}
+
+priv fn val_brace(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    let level = p.level
+    p.i += 1
+    if val_take(mut p, "FN") {
+        let result = try val_odbc_call(mut p)
+        if result.is_ok() {
+            val_need(mut p, "}")?
+            return
+        }
+        if result is .Err(e) && e.text == "recursion limit exceeded" { fail e }
+    } else if p.i < p.t.len() && (p.t[p.i].text is "t" | "d" | "ts") {
+        p.i += 1
+        if val_take_value(mut p) {
+            val_need(mut p, "}")?
+            return
+        }
+    }
+    p.i = start
+    p.level = level
+    if !(p.dialect is "generic" | "duckdb" | "clickhouse" | "snowflake") {
+        fail val_expected(p, "an expression")
+    }
+    val_dictionary(mut p, false)?
+}
+
+priv fn val_odbc_call(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    val_arguments(mut p)?
+}
+
+priv fn val_against(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "AGAINST")?
+    val_need(mut p, "(")?
+    val_value(mut p)?
+    let boolean_mode = val_pair(mut p, "IN", "BOOLEAN")
+    if boolean_mode { val_need(mut p, "MODE")? }
+    else {
+        if val_pair(mut p, "IN", "NATURAL") {
+            val_need(mut p, "LANGUAGE")?
+            val_need(mut p, "MODE")?
+        }
+        if val_pair(mut p, "WITH", "QUERY") { val_need(mut p, "EXPANSION")? }
+    }
+    val_need(mut p, ")")?
+}
+
+// Only ordinary calls are legal at the end of a dotted name. Return true
+// for a function and false for a keyword expression (CAST, TRIM, etc.).
+priv fn val_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    match p.t[name].upper {
+        "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+            p.i += 1
+            let _ = val_argument_list(mut p)?
+            return true
+        },
+        "TRIM" => {
+            val_trim(mut p)?
+            return false
+        },
+        "EXTRACT" => return val_extract(mut p)?,
+        "POSITION" if val_position_in(p) => return val_position(mut p)?,
+        "CONVERT" | "TRY_CONVERT" if p.dialect == "mssql" ||
+            (p.dialect == "redshift" && p.t[name].word("CONVERT")) => return val_type_first_convert(mut p)?,
+        "TRY_CONVERT" if p.dialect != "generic" => (),
+        "CAST" | "TRY_CAST" | "SAFE_CAST" | "SUBSTR" | "SUBSTRING" | "OVERLAY" |
+        "CEIL" | "FLOOR" | "CONVERT" | "TRY_CONVERT" => {
+            let op = val_at(p.t, p.i + 2)
+            let modifier = (val_next(p) is "ALL" | "DISTINCT") &&
+                !(op is "AS" | "," | ")" | "." | "+" | "-" | "TO" | "FROM" | "FOR" | "PLACING" | "USING")
+            if modifier && (p.t[name].upper is "CAST" | "SAFE_CAST" | "TRY_CAST") {
+                // In the cast grammar the modifier itself is the operand.
+                // An ordinary call may instead apply it to an argument.
+                p.i += 2
+                let error = val_expected(p, "AS")
+                p.i -= 2
+                return val_regular_call(mut p, error, true)?
+            }
+            if !modifier && val_next(p) != ")" && !val_call_only_star(p) &&
+                op != "VALUE" && (op != "=>" || p.dialect == "mssql") {
+                let open = p.i
+                p.i += 1
+                val_expr(mut p)?
+                if val_key(p) is "." | ":" | "=>" | "VALUE" {
+                    let boundary = p.i
+                    let level = p.level
+                    let filters = p.partial_filters.len()
+                    match try val_group_call_tail(mut p, open) {
+                        .Ok(true) => return true,
+                        .Err(e) if e.text == "recursion limit exceeded" => fail e,
+                        _ => (),
+                    }
+                    p.i = boundary
+                    p.level = level
+                    p.partial_filters.truncate(filters)
+                }
+                return val_keyword_tail(mut p, name)?
+            }
+        },
+        _ => (),
+    }
+    val_arguments(mut p)?
+    true
+}
+
+// Preserve the original keyword diagnostic on failure. The cursor starts
+// just after any common arguments so deeply nested calls are parsed once.
+priv fn val_regular_call(mut p: ValParser, move error: ValError, whole: bool) -> bool fails { ValError } {
+    if error.text == "recursion limit exceeded" { fail error }
+    let result = if whole { try val_arguments(mut p) } else { try val_arguments_tail(mut p) }
+    if result is .Err(other) {
+        if other.text == "recursion limit exceeded" { fail other }
+        fail error
+    }
+    true
+}
+
+priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    match p.t[name].upper {
+        "CAST" | "SAFE_CAST" | "TRY_CAST" => {
+            if !val_take(mut p, "AS") { return val_regular_call(mut p, val_expected(p, "AS"), false)? }
+            val_cast_type(mut p)?
+        },
+        "OVERLAY" => {
+            if !val_take(mut p, "PLACING") {
+                return val_regular_call(mut p, val_expected(p, "PLACING"), false)?
+            }
+            val_expr(mut p)?
+            val_need(mut p, "FROM")?
+            val_expr(mut p)?
+            if val_take(mut p, "FOR") { val_expr(mut p)? }
+            val_need(mut p, ")")?
+        },
+        "SUBSTR" | "SUBSTRING" => {
+            let from = val_take(mut p, "FROM")
+            if from || val_take(mut p, ",") {
+                if !from && p.dialect == "duckdb" && val_take(mut p, ")") { return true }
+                val_expr(mut p)?
+            }
+            let length = val_take(mut p, "FOR")
+            if length || val_take(mut p, ",") {
+                if !from && !length && p.dialect == "duckdb" && val_take(mut p, ")") { return true }
+                val_expr(mut p)?
+            }
+            if !val_take(mut p, ")") {
+                if from || length { fail val_expected(p, ")") }
+                return val_regular_call(mut p, val_expected(p, ")"), false)?
+            }
+        },
+        "CEIL" | "FLOOR" => {
+            if val_take(mut p, "TO") {
+                val_date_field(mut p)?
+            } else if val_key(p) == "," {
+                let comma = p.i
+                p.i += 1
+                let numeric = val_kind(p, "number") && !p.t[p.i].text.starts_with("0x")
+                let parsed = try val_value(mut p)
+                if parsed is .Err(error) {
+                    p.i = comma
+                    return val_regular_call(mut p, error, false)?
+                }
+                if !numeric || val_key(p) != ")" {
+                    let error = if numeric { val_expected(p, ")") }
+                        else { ValError { text: "Scale field can only be of number type" } }
+                    p.i = comma
+                    return val_regular_call(mut p, error, false)?
+                }
+            } else if val_key(p) != ")" {
+                return val_regular_call(mut p, val_expected(p, ")"), false)?
+            }
+            val_need(mut p, ")")?
+        },
+        _ => {
+            if val_take(mut p, "USING") {
+                val_name(mut p)?
+                val_need(mut p, ")")?
+            } else {
+                let comma = p.i
+                if (try val_convert_type(mut p)) is .Err(error) {
+                    p.i = comma
+                    return val_regular_call(mut p, error, false)?
+                }
+            }
+        },
+    }
+    false
+}
+
+priv fn val_convert_type(mut p: ValParser) fails { ValError } {
+    val_need(mut p, ",")?
+    val_type(mut p)?
+    if val_pair(mut p, "CHARACTER", "SET") { val_name(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_type_first_convert(mut p: ValParser) -> bool fails { ValError } {
+    let open = p.i
+    p.i += 1
+    if (try val_type(mut p)) is .Err(error) {
+        p.i = open
+        return val_regular_call(mut p, error, true)?
+    }
+    if !val_take(mut p, ",") {
+        let error = val_expected(p, ",")
+        p.i = open
+        return val_regular_call(mut p, error, true)?
+    }
+    val_expr_list(mut p)?
+    if !val_take(mut p, ")") { return val_regular_call(mut p, val_expected(p, ")"), false)? }
+    false
+}
+
+priv fn val_trim(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_key(p) is "BOTH" | "LEADING" | "TRAILING" { p.i += 1 }
+    val_expr(mut p)?
+    if val_take(mut p, "FROM") { val_expr(mut p)? }
+    else if val_take(mut p, ",") && (p.dialect is "generic" | "duckdb" | "snowflake" | "bigquery") {
+        val_expr_list(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_extract(mut p: ValParser) -> bool fails { ValError } {
+    let open = p.i
+    p.i += 1
+    if (try val_date_field(mut p)) is .Err(error) {
+        p.i = open
+        return val_regular_call(mut p, error, true)?
+    }
+    if val_take(mut p, "FROM") {
+        if val_key(p) == ")" {
+            let error = val_expected(p, "an expression")
+            p.i = open
+            return val_regular_call(mut p, error, true)?
+        }
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+    } else if (p.dialect == "generic" || p.dialect == "snowflake") && val_take(mut p, ",") {
+        val_expr(mut p)?
+        if !val_take(mut p, ")") { return val_regular_call(mut p, val_expected(p, ")"), false)? }
+    } else {
+        p.i = open
+        return val_regular_call(mut p, ValError { text: "Expected 'FROM' or ','" }, true)?
+    }
+    false
+}
+
+priv fn val_position_in(p: ValParser) -> bool {
+    let depth = p.t[p.i].depth + 1
+    for i in p.i + 1..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth > depth { continue }
+        if p.t[i].word("IN") { return true }
+        if p.t[i].text == "," { break }
+    }
+    false
+}
+
+priv fn val_position(mut p: ValParser) -> bool fails { ValError } {
+    p.i += 1
+    val_subexpr(mut p, 20)?
+    let in_at = p.i
+    if !val_take(mut p, "IN") {
+        // A comparison before IN makes it part of an ordinary function
+        // argument. Resume at the lower precedence without replaying it.
+        let _ = val_infix(mut p, 0)?
+        val_arguments_tail(mut p)?
+        return true
+    }
+    if p.dialect == "sqlite" && val_pair(mut p, "(", ")") {
+        val_arguments_tail(mut p)?
+        return true
+    }
+    let open = val_key(p) == "("
+    if (try val_expr(mut p)) is .Err(error) {
+        if open || error.text == "recursion limit exceeded" { fail error }
+        p.i = in_at + 1
+        fail val_expected(p, "(")
+    }
+    if !val_take(mut p, ")") {
+        if open { return val_regular_call(mut p, val_expected(p, ")"), false)? }
+        p.i = in_at + 1
+        fail val_expected(p, "(")
+    }
+    false
+}

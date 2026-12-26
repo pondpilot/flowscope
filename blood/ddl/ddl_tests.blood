@@ -1,0 +1,141 @@
+namespace flowscope
+
+priv fn ddl_test_context(dialect: str, schema: Option<SchemaMetadata>) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(schema, dialect, mut issues)
+    Context { reg, issues, index: 3 }
+}
+
+test "DDL precollection exposes full table layouts before recording a producer" {
+    let ctx = ddl_test_context("postgres", .None)
+    let sql = r#"CREATE TEMP TABLE IF NOT EXISTS Sales."Order Lines" (
+        order_id INT REFERENCES "Sales".orders("ID"),
+        line_num INTEGER,
+        code VARCHAR(12) NOT NULL UNIQUE,
+        amount DECIMAL(12, 2) DEFAULT 0 CHECK (amount >= 0),
+        CONSTRAINT lines_pk PRIMARY KEY (order_id, line_num DESC),
+        FOREIGN KEY (order_id, code) REFERENCES stock.items(id, code),
+        UNIQUE (code, line_num)
+    )"#
+    let tokens = lex(sql, "postgres")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    let name = "sales.Order Lines"
+    assert schema_is_ddl_seeded(ctx.reg, name) && schema_has_no_known_tables(ctx.reg)
+    assert ctx.nodes.is_empty() && ctx.edges.is_empty() && ctx.tracker.produced.is_empty()
+    let table = schema_lookup(ctx.reg, name) ?? ResolvedSchemaTable { name: "" }
+    assert table.name == "Order Lines" && table.schema == .Some("sales")
+    assert table.temporary == .Some(true) && table.source_statement_index == .Some(3)
+    assert table.columns == [
+        ColumnSchema {
+            name: "order_id", data_type: .Some("INT"), is_primary_key: .Some(true)
+            foreign_key: .Some(ForeignKeyRef { table: r#""Sales".orders"#, column: "ID" })
+        },
+        ColumnSchema { name: "line_num", data_type: .Some("INTEGER"), is_primary_key: .Some(true) },
+        ColumnSchema { name: "code", data_type: .Some("VARCHAR(12)") },
+        ColumnSchema { name: "amount", data_type: .Some("DECIMAL(12,2)") },
+    ]
+    assert table.constraints == [
+        TableConstraintInfo { constraint_type: "primary_key", columns: ["order_id", "line_num"] },
+        TableConstraintInfo {
+            constraint_type: "foreign_key", columns: ["order_id", "code"]
+            referenced_table: .Some("stock.items"), referenced_columns: .Some(["id", "code"])
+        },
+        TableConstraintInfo { constraint_type: "unique", columns: ["code", "line_num"] },
+    ]
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+    assert !schema_has_no_known_tables(ctx.reg) && ctx.issues.is_empty()
+    assert schema_lookup(ctx.reg, name) is .Some(t) && t.columns == table.columns && t.constraints == table.constraints
+    assert ctx.tracker.produced.lookup(name) == .Some(3)
+    assert ctx.nodes.len() == 5 && ctx.edges.len() == 4
+    let owner = node_id("table", name)
+    assert ctx.nodes[0].id == owner && ctx.nodes[0].label == r#""Order Lines""#
+    let span = ctx.nodes[0].name_spans[0]
+    assert sql[span.start..span.end] == "Order Lines"
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        let id = column_id(.Some(owner.clone()), column.name)
+        assert ctx.nodes[i + 1].id == id && ctx.nodes[i + 1].qualified_name == .Some("$name.${column.name}")
+        assert ctx.edges[i] == Edge {
+            id: edge_id(owner, id), source: owner.clone(), target: id, edge_type: "ownership"
+        }
+    }
+}
+
+test "DDL preserves quoted index expressions and distinguishes inline and table foreign keys" {
+    let ctx = ddl_test_context("generic", .None)
+    let tokens = lex(r#"CREATE TABLE t ("ID" INT, a INT PRIMARY KEY, b INT REFERENCES parent,
+        PRIMARY KEY ("ID"), UNIQUE (lower("ID"), a ASC NULLS LAST),
+        FOREIGN KEY ("ID", b) REFERENCES parent)"#, "generic")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns[0].name == "ID" && table.columns[0].is_primary_key.is_none()
+    assert table.columns[1].is_primary_key == .Some(true)
+    assert table.columns[2].foreign_key.is_none()
+    assert table.constraints == [
+        TableConstraintInfo { constraint_type: "primary_key", columns: [r#""ID""#] },
+        TableConstraintInfo { constraint_type: "unique", columns: [r#"lower("ID")"#, "a"] },
+        TableConstraintInfo {
+            constraint_type: "foreign_key", columns: ["ID", "b"]
+            referenced_table: .Some("parent"), referenced_columns: .Some([])
+        },
+    ]
+}
+
+test "inline key extraction respects default expressions and referential actions" {
+    let ctx = ddl_test_context("postgres", .None)
+    let sql = r#"CREATE TABLE items (
+        id INT REFERENCES parent(id) ON DELETE SET DEFAULT PRIMARY KEY,
+        code INT REFERENCES prior(id) ON UPDATE SET DEFAULT REFERENCES current(code),
+        enabled BOOLEAN DEFAULT true AND references CHECK(enabled)
+    )"#
+    precollect_ddl(mut ctx, lex(sql, "postgres"), "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "items") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns[0].is_primary_key == .Some(true)
+    assert table.columns[0].foreign_key == .Some(ForeignKeyRef { table: "parent", column: "id" })
+    assert table.columns[1].foreign_key == .Some(ForeignKeyRef { table: "current", column: "code" })
+    assert table.columns[2].foreign_key.is_none()
+}
+
+test "DDL conflict warnings highlight the qualified target and preserve imported column ownership" {
+    let ctx = ddl_test_context("postgres", .Some(SchemaMetadata {
+        tables: [SchemaTable {
+            schema: .Some("sales"), name: "users", columns: [ColumnSchema { name: "external_id" }]
+        }]
+    }))
+    let sql = "/* ü */ CREATE TABLE sales . \"users\" (id INT PRIMARY KEY, name TEXT)"
+    let tokens = lex(sql, "postgres")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    assert ctx.issues.is_empty()
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+    assert ctx.issues.len() == 1 && ctx.issues[0].code == "SCHEMA_CONFLICT"
+    assert ctx.issues[0].statement_index == .Some(3)
+    assert ctx.issues[0].span is .Some(s) && sql[s.start..s.end] == "sales . \"users\""
+    assert ctx.nodes.len() == 2 && ctx.nodes[1].label == "external_id"
+    assert ctx.edges.len() == 1 && ctx.edges[0].target == ctx.nodes[1].id
+}
+
+test "DDL keeps disabled and empty schemas known without fabricating columns" {
+    let ctx = ddl_test_context("generic", .Some(SchemaMetadata { allow_implied: false }))
+    let tokens = lex("CREATE TABLE logs (id INT)", "generic")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE")
+    assert schema_is_known(ctx.reg, "logs") && schema_lookup(ctx.reg, "logs").is_none()
+    assert ctx.nodes.len() == 1 && ctx.edges.is_empty()
+    let other = ddl_test_context("generic", .None)
+    let like = lex("CREATE TABLE copied LIKE original", "generic")
+    precollect_ddl(mut other, like, "CREATE_TABLE")
+    analyze_ddl(mut other, like, "CREATE_TABLE")
+    assert schema_is_known(other.reg, "copied") && schema_lookup(other.reg, "copied").is_none()
+    assert other.nodes.len() == 1 && other.edges.is_empty()
+}
+
+test "DDL announces CTAS and view names before their columns or producer identities exist" {
+    let ctx = ddl_test_context("oracle", .None)
+    precollect_ddl(mut ctx, lex("CREATE TABLE t AS SELECT 1 AS x", "oracle"), "CREATE_TABLE_AS")
+    precollect_ddl(mut ctx, lex("CREATE OR REPLACE VIEW v AS SELECT x FROM t", "oracle"), "CREATE_VIEW")
+    assert schema_is_known(ctx.reg, "T") && schema_is_known(ctx.reg, "V")
+    assert !schema_is_ddl_seeded(ctx.reg, "T") && !schema_is_ddl_seeded(ctx.reg, "V")
+    assert resolved_schema(ctx.reg).is_none() && schema_has_no_known_tables(ctx.reg)
+    assert ctx.tracker.kinds.is_empty() && ctx.tracker.produced.is_empty()
+    assert ctx.nodes.is_empty() && ctx.edges.is_empty() && ctx.issues.is_empty()
+}

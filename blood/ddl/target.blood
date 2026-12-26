@@ -1,0 +1,202 @@
+namespace flowscope
+
+priv struct DdlTarget {
+    priv name: str
+    priv start: u64
+    priv end: u64
+    priv temporary: bool
+}
+
+// A qualified object name can contain an omitted schema in SQL Server and
+// Snowflake, or an unquoted BigQuery project ID such as my-project-123.
+priv fn ddl_name_end(tokens: Vec<Token>, start: u64, dialect: str) -> u64 {
+    let i = start
+    while i < tokens.len() {
+        if tokens[i].kind == "string" || (dialect == "bigquery" && tokens[i].kind == "number") {
+            i += 1
+        } else {
+            let stop = qualified_end(tokens, i)
+            if stop == i { break }
+            i = stop
+            if dialect == "snowflake" && tokens[i - 1].word("IDENTIFIER") &&
+                i < tokens.len() && tokens[i].text == "(" {
+                i = std.num.min(tokens.len(), matching_paren(tokens, i) + 1)
+            }
+        }
+        if i + 1 >= tokens.len() { break }
+        if tokens[i].text == "." {
+            i += 1
+            if (dialect is "mssql" | "snowflake") && tokens[i].text == "." { i += 1 }
+        } else if dialect == "bigquery" && tokens[i].text == "-" {
+            i += 1
+        } else if dialect != "bigquery" || !tokens[i - 1].text.ends_with(".") {
+            break
+        }
+    }
+    i
+}
+
+priv fn ddl_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str {
+    let name = ""
+    let i = start
+    while i < end {
+        let part = tokens[i].text
+        if dialect == "snowflake" && tokens[i].word("IDENTIFIER") && i + 1 < end &&
+            tokens[i + 1].text == "(" {
+            // IDENTIFIER's arguments are SQL expressions. Their formatted
+            // spelling contributes to the canonical name and graph IDs.
+            let close = std.num.min(end, matching_paren(tokens, i + 1))
+            name.push(part)
+            name.push("(")
+            name.push(format_sql(tokens, i + 2, close, dialect))
+            name.push(")")
+            i = close
+        } else if dialect == "bigquery" && part.contains(".") && (part.byte(0) is '`' | '"' | '\'') {
+            // sqlparser represents `db.schema.table` as three quoted parts.
+            let quote = part[0..1]
+            name.push(part.replace(".", "$quote.$quote"))
+        } else if tokens[i].kind == "quoted" && part.starts_with("[") {
+            name.push(part.replace("]]", "]"))
+        } else {
+            name.push(part)
+        }
+        i += 1
+    }
+    move name
+}
+
+priv fn ddl_skip_if_not_exists(tokens: Vec<Token>, i: u64) -> u64 {
+    if i + 2 < tokens.len() && tokens[i].word("IF") && tokens[i + 1].word("NOT") &&
+        tokens[i + 2].word("EXISTS") { return i + 3 }
+    i
+}
+
+priv fn ddl_target(tokens: Vec<Token>, kind: str, dialect: str) -> Option<DdlTarget> {
+    let keyword = match kind {
+        "CREATE_TABLE" | "CREATE_TABLE_AS" => "TABLE"
+        "CREATE_VIEW" => "VIEW"
+        _ => return .None
+    }
+    let i: u64 = 1
+    let temporary = false
+    while i < tokens.len() && !tokens[i].word(keyword) {
+        // A MySQL-style definer can itself be named VIEW, TEMP, etc.
+        if tokens[i].word("DEFINER") && i + 2 < tokens.len() && tokens[i + 1].text == "=" {
+            i = ddl_name_end(tokens, i + 2, dialect)
+            if i + 1 < tokens.len() && tokens[i].text == "@" { i += 2 }
+            continue
+        }
+        if tokens[i].upper is "TEMP" | "TEMPORARY" { temporary = true }
+        // External tables have their own parser without a temporary flag.
+        if tokens[i].word("EXTERNAL") { temporary = false }
+        i += 1
+    }
+    i = ddl_skip_if_not_exists(tokens, i + 1)
+    let end = ddl_name_end(tokens, i, dialect)
+    if end == i { return .None }
+    .Some(DdlTarget { name: ddl_name(tokens, i, end, dialect), start: i, end, temporary })
+}
+
+priv fn ddl_snow_table(tokens: Vec<Token>, start: u64) -> ValSnowTable {
+    let end = tokens.len()
+    let p = ValParser { t: tokens, sql: "", dialect: "snowflake", i: 1 }
+    let (iceberg, _) = val_snow_create_prefix(mut p)
+    if val_key(p) == "TABLE" {
+        p.i = start
+        if (try val_snow_table_layout(mut p, iceberg)) is .Ok(layout) { return layout }
+    }
+
+    // OR ALTER, view parameters and EXTERNAL use the common grammar.
+    // Only its initial group declares columns. INHERITS, WITH, ENGINE,
+    // partition bounds and storage clauses can all contain later groups.
+    let layout = ValSnowTable { open: end, comment: end, query_start: end, query_end: end }
+    let body = ddl_table_body(tokens, start, "snowflake")
+    if body < end && tokens[body].text == "(" { layout.open = body }
+    p.i = start
+    if val_create_table_body(mut p) ?? false {
+        layout.query_start = p.i
+        if tokens[end - 1].text == ";" { layout.query_end -= 1 }
+    }
+    for i in body..layout.query_start {
+        if tokens[i].depth == 0 && tokens[i].word("COMMENT") {
+            layout.comment = i
+            break
+        }
+    }
+    layout
+}
+
+// These names precede both the optional column list and the optional query.
+// They can themselves be called AS or SELECT.
+priv fn ddl_table_body(tokens: Vec<Token>, start: u64, dialect: str) -> u64 {
+    let i = start
+    if i + 2 < tokens.len() && tokens[i].word("PARTITION") && tokens[i + 1].word("OF") {
+        i = ddl_name_end(tokens, i + 2, dialect)
+    }
+    if i + 2 < tokens.len() && tokens[i].word("ON") && tokens[i + 1].word("CLUSTER") {
+        i += 3
+    }
+    if i < tokens.len() && (tokens[i].upper is "LIKE" | "ILIKE") {
+        i = ddl_name_end(tokens, i + 1, dialect)
+    } else if dialect == "redshift" && i + 1 < tokens.len() &&
+        tokens[i].text == "(" && tokens[i + 1].word("LIKE") {
+        i = matching_paren(tokens, i) + 1
+    }
+    if i < tokens.len() && tokens[i].word("CLONE") {
+        let p = ValParser { t: tokens, sql: "", dialect, i: i + 1 }
+        if (try val_ddl_optional_source(mut p)).is_err() { return tokens.len() }
+        i = p.i
+    }
+    i
+}
+
+priv fn ddl_column_list(tokens: Vec<Token>, start: u64, dialect: str) -> u64 {
+    if dialect == "snowflake" { return ddl_snow_table(tokens, start).open }
+    let i = ddl_table_body(tokens, start, dialect)
+    if i < tokens.len() && tokens[i].text == "(" { i } else { tokens.len() }
+}
+
+// ARRAY and STRUCT are also valid column names. In an expression, only a
+// cast or a typed constructor can introduce a list of type parameters.
+priv fn ddl_type_open(tokens: Vec<Token>, start: u64, i: u64, nested: bool, dialect: str) -> bool {
+    if i == start || !(tokens[i - 1].upper is "ARRAY" | "STRUCT") { return false }
+    if nested || (tokens[i].depth == 1 && i == start + 2) { return true }
+    if i >= start + 2 && tokens[i - 2].text == "::" {
+        // A cast to a plain type (e.g. Snowflake ARRAY) can be followed
+        // immediately by a comparison. Only count brackets the type consumes.
+        let p = ValParser { t: tokens, sql: "", dialect, i: i - 1 }
+        return (try val_type(mut p)).is_ok() && p.i > i
+    }
+    tokens[i - 1].word("STRUCT") && (dialect is "generic" | "bigquery" | "databricks") &&
+        (i == start + 1 || tokens[i - 2].text != ".")
+}
+
+// Delimiters inside DECIMAL(...), array defaults and STRUCT<...> belong
+// to one item. Only parentheses contribute to the lexer's nesting depth.
+priv fn ddl_items(tokens: Vec<Token>, open: u64, dialect: str = "generic") -> Vec<(u64, u64)> {
+    let items: Vec<(u64, u64)> = []
+    if open >= tokens.len() || tokens[open].text != "(" { return items }
+    let depth = tokens[open].depth + 1
+    let start = open + 1
+    let brackets: u64 = 0
+    let angles: u64 = 0
+    for i in start..tokens.len() {
+        if tokens[i].depth < depth {
+            if start < i { items.push((start, i)) }
+            return items
+        }
+        if tokens[i].depth != depth { continue }
+        match tokens[i].text {
+            "[" | "{" => brackets += 1
+            "]" | "}" if brackets > 0 => brackets -= 1
+            "<" if ddl_type_open(tokens, start, i, angles > 0, dialect) => angles += 1
+            ">" | ">>" | ">>>" => angles -= std.num.min(angles, tokens[i].text.len())
+            "," if brackets == 0 && angles == 0 => {
+                if start < i { items.push((start, i)) }
+                start = i + 1
+            }
+            _ => ()
+        }
+    }
+    items
+}

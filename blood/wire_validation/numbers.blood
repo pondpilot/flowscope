@@ -1,0 +1,70 @@
+namespace flowscope
+
+// usize is 32 bits at the WASM boundary even on a 64-bit native host.
+// Cursor bounds and UTF-16 conversion are handled after deserialization.
+priv fn wire_cursor(mut p: WireReader) fails { WireProblem } {
+    let c = wire_peek(p)?
+    if c != '-' && !std.text.is_ascii_digit(c) { wire_unexpected(mut p, "usize")? }
+    let number = wire_number(mut p)?
+    if number is .Unsigned(n) && n <= 4_294_967_295 { return }
+    let issue = if number is .Float(_) { "type" } else { "value" }
+    fail wire_problem(p.at, "invalid $issue: ${wire_number_label(number)}, expected usize")
+}
+
+priv fn wire_number(mut p: WireReader) -> SerdeNumber fails { WireProblem } {
+    let start = p.at
+    wire_scalar(mut p, false)?
+    wire_decode_number(p.src, start, p.at)?
+}
+
+priv fn wire_decode_number(src: [u8], start: u64, end: u64) -> SerdeNumber fails { WireProblem } {
+    serde_number(src[start..end]) catch {
+        NumberOutOfRange { offset } => fail wire_problem(start + offset, "number out of range")
+    }
+}
+
+priv fn wire_number_label(number: SerdeNumber) -> str {
+    let n = match number {
+        .Unsigned(value) => return "integer `$value`"
+        .Signed(value) => return "integer `$value`"
+        .Float(value) => value
+    }
+    let text = ""
+    std.text.push_f64_shortest(mut text, n)
+    // serde_json uses decimal notation through 1e-5 and signs positive exponents.
+    if text.ends_with("e-5") {
+        let sign = if text.starts_with("-") { "-" } else { "" }
+        let digits = text[sign.len()..text.len() - 3].clone().replace(".", "")
+        text = "${sign}0.0000$digits"
+    } else if text.contains("e") && !text.contains("e-") && !text.contains("e+") {
+        text = text.replace("e", "e+")
+    }
+    "floating point `$text`"
+}
+
+priv fn wire_number_end(src: [u8], start: u64, ignored: bool) -> u64 fails { WireProblem } {
+    let i = start
+    let eof = if ignored { "invalid number" } else { "EOF while parsing a value" }
+    if src[i] == '-' { i += 1 }
+    if i == src.len() { fail wire_problem(i, eof) }
+    if !std.text.is_ascii_digit(src[i]) { fail wire_problem(i + 1, "invalid number") }
+    if src[i] == '0' && i + 1 < src.len() && std.text.is_ascii_digit(src[i + 1]) {
+        fail wire_problem(i + 2, "invalid number")
+    }
+    while i < src.len() && std.text.is_ascii_digit(src[i]) { i += 1 }
+    for part in 0..2 {
+        if i == src.len() { break }
+        if part == 0 {
+            if src[i] != '.' { continue }
+            i += 1
+        } else {
+            if src[i] != 'e' && src[i] != 'E' { break }
+            i += 1
+            if i < src.len() && (src[i] == '+' || src[i] == '-') { i += 1 }
+        }
+        if i == src.len() { fail wire_problem(i, eof) }
+        if !std.text.is_ascii_digit(src[i]) { fail wire_problem(i + 1, "invalid number") }
+        while i < src.len() && std.text.is_ascii_digit(src[i]) { i += 1 }
+    }
+    i
+}

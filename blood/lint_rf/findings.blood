@@ -1,0 +1,89 @@
+namespace flowscope
+
+priv struct RfFindings {
+    priv pending: Vec<RfTask> = []
+    priv unresolved: u64 = 0
+    priv unqualified: u64 = 0
+    priv inconsistent: u64 = 0
+    priv style_edits: Vec<IssuePatchEdit> = []
+    priv keyword: bool = false
+    priv special: bool = false
+    priv quoting: bool = false
+}
+
+priv fn rf_issue(
+    code: str, message: str, severity: str, index: u64, move edits: Vec<IssuePatchEdit>
+) -> Issue {
+    let issue = Issue {
+        severity: severity.clone(), code: code.clone(), message: message.clone(),
+        statement_index: .Some(index),
+    }
+    if !edits.is_empty() {
+        if code == "LINT_RF_003" { issue.span = .Some(edits[0].span) }
+        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits })
+    }
+    move issue
+}
+
+priv fn rf_style_issues(
+    index: u64, style: RfStyle, violations: u64, move edits: Vec<IssuePatchEdit>, mut issues: Vec<Issue>
+) {
+    if violations == 0 { return }
+    let message = "Avoid mixing qualified and unqualified references."
+    let report_select = style == .Consistent || edits.is_empty()
+    edits.sort_by { left, right =>
+        if left.span.start == right.span.start {
+            left.span.end.cmp(right.span.end)
+        } else {
+            left.span.start.cmp(right.span.start)
+        }
+    }
+    let previous: Option<Span> = .None
+    for edit in move edits {
+        if previous == .Some(edit.span) { continue }
+        previous = .Some(edit.span)
+        issues.push(rf_issue("LINT_RF_003", message, "info", index, [edit]))
+    }
+    // Consistent mode also reports a transition for each mixed SELECT.
+    if report_select {
+        for _ in 0..violations {
+            issues.push(rf_issue("LINT_RF_003", message, "info", index, []))
+        }
+    }
+}
+
+priv fn rf_finish(
+    doc: LintInput, rules: RfOptions, index: u64, span: Span, start: u64, end: u64,
+    move out: RfFindings, mut issues: Vec<Issue>
+) {
+    for _ in 0..out.unresolved {
+        issues.push(rf_issue("LINT_RF_001", "Reference prefix appears unresolved from FROM/JOIN sources.",
+            "warning", index, []))
+    }
+    for _ in 0..out.unqualified {
+        issues.push(rf_issue("LINT_RF_002", "Use qualified references in multi-table queries.",
+            "warning", index, []))
+    }
+    rf_style_issues(index, rules.style, out.inconsistent, move out.style_edits, mut issues)
+    if out.keyword {
+        issues.push(rf_issue("LINT_RF_004", "Keyword used as identifier.", "info", index,
+            rf_keyword_edits(doc, start, end, rules)))
+    }
+    let sql = doc.sql[span.start..span.end]
+    if out.special || rf_property_key(sql, rules) {
+        issues.push(rf_issue("LINT_RF_005", "Identifier contains unsupported special characters.",
+            "warning", index, []))
+    }
+    let spark = rf_spark_options(sql, rules)
+    if out.quoting || spark {
+        let edits = rf_quote_edits(doc.sql, span, rules, spark)
+        if out.quoting || !edits.is_empty() {
+            let message = if rules.prefer_quoted {
+                "Identifiers should be quoted."
+            } else {
+                "Identifier quoting appears unnecessary."
+            }
+            issues.push(rf_issue("LINT_RF_006", message, "info", index, edits))
+        }
+    }
+}

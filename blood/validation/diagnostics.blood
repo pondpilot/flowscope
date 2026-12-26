@@ -1,0 +1,100 @@
+namespace flowscope
+
+priv fn val_unclosed(t: Token, dialect: str) -> ValError {
+    if t.kind == "comment" {
+        return ValError { text: "Unexpected EOF while in a multi-line comment", offset: .Some(t.end) }
+    }
+    if t.kind == "quoted" {
+        let delim = if t.text.starts_with("[") { "]" } else { t.text[0..1].clone() }
+        return ValError { text: "Expected close delimiter '$delim' before EOF.", offset: .Some(t.start) }
+    }
+    if t.text.starts_with("$") {
+        let text = if t.text.starts_with(r"$$") {
+            "Unterminated dollar-quoted string"
+        } else {
+            "Unterminated dollar-quoted, expected $"
+        }
+        return ValError { text, offset: .Some(t.end) }
+    }
+    if t.upper.starts_with("E'") {
+        return ValError { text: "Unterminated encoded string literal", offset: .Some(t.start) }
+    }
+    if t.upper.starts_with("U&'") {
+        return ValError { text: "Unterminated unicode encoded string literal", offset: .Some(t.end) }
+    }
+    let quote: u64 = if t.upper.starts_with("NQ'") { 2 }
+        else if !t.text.is_empty() && std.text.is_ascii_alpha(t.text.byte(0)) { 1 }
+        else { 0 }
+    if (t.upper.starts_with("Q'") || t.upper.starts_with("NQ'")) &&
+        (quote + 1 >= t.text.len() || std.text.is_ascii_space(t.text.byte(quote + 1))) {
+        return ValError {
+            text: "Invalid space, tab, newline, or EOF after 'q''",
+            offset: .Some(t.start + quote + 1)
+        }
+    }
+    let triple = (dialect == "bigquery" && !t.upper.starts_with("N'") && !t.upper.starts_with("X'")) ||
+        t.upper.starts_with("R'") || t.upper.starts_with("R\"")
+    let position = quote
+    if triple && quote < t.text.len() {
+        let rest = t.text[quote..t.text.len()]
+        position += if rest.starts_with("'''") || rest.starts_with("\"\"\"") { 3 } else { 1 }
+    }
+    ValError { text: "Unterminated string literal", offset: .Some(t.start + position) }
+}
+
+// Significant tokens omit trailing comments. Scan just the remaining trivia,
+// stopping before the next statement, so a broken block comment isn't lost.
+priv fn val_tail(sql: str, start: u64, dialect: str) -> (u64, bool) {
+    let end = start
+    let i = start
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if std.text.is_ascii_space(b) {
+            i += 1
+            continue
+        }
+        let next: u8 = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
+        if b == '/' && next == '*' {
+            let block = lex_block(sql, i, lex_nested_comments(dialect))
+            end = block.end
+            if !block.closed {
+                while end > i && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
+                return (end, false)
+            }
+            i = end
+        } else if (b == '-' && next == '-') || b == '#' ||
+                  (dialect == "snowflake" && b == '/' && next == '/') {
+            i = lex_line_end(sql, i + 1)
+            end = i
+            while end > start && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
+        } else { break }
+    }
+    (end, true)
+}
+
+priv fn val_lexical(p: ValParser) fails { ValError } {
+    if lex_invalid(p.t, p.dialect) is .Some(invalid) {
+        let (offset, text) = invalid
+        fail ValError { text, offset: .Some(offset) }
+    }
+    for tok in p.t {
+        if tok.kind != "string" && tok.kind != "quoted" && tok.kind != "comment" { continue }
+        if val_backtick_unsupported(tok, p.dialect) { continue }
+        if (p.dialect == "hive" || p.dialect == "mysql") && tok.text.starts_with("$") { continue }
+        // A tolerant token can combine multiple primary tokens. A final
+        // backslash or a doubled delimiter alone does not imply a retry.
+        if tok.kind == "quoted" && (p.dialect == "bigquery" || p.dialect == "clickhouse") {
+            let original = lex_quoted(tok.text, 0, false)
+            if !original.closed { fail val_unclosed(tok, p.dialect) }
+            if original.end == tok.text.len() { continue }
+            let error = val_unclosed(tok, p.dialect)
+            if tok.end > tok.start { error.offset = .Some(tok.end - 1) }
+            fail error
+        }
+        if tok.unterminated(p.dialect) { fail val_unclosed(tok, p.dialect) }
+        if p.dialect == "bigquery" && tok.upper.starts_with("R\"") &&
+            lex_string(tok.text, 0, p.dialect).end < tok.text.len() {
+            fail val_unclosed(tok, p.dialect)
+        }
+    }
+}

@@ -1,0 +1,248 @@
+namespace flowscope
+
+test "LT02 scans CRLF lines, tokens and byte offsets independently of tab width" {
+    let sql = "SELECT\r\n\t'🍎\n  é'\n-- comment\nFROM t"
+    let lines = indent_scan(sql, Span { start: 0, end: sql.len() }, lex_with_comments(sql, "generic"), false, IndentOptions {})
+    assert lines.len() == 5
+    assert lines[0].tokens.standalone
+    assert lines[1].start == 8 && lines[1].width == 4 && lines[1].content == 9
+    assert !lines[2].tokens.present
+    assert lines[3].tokens.comments_only
+    assert lines[2].next == .Some(4) && lines[4].prev == .Some(2)
+}
+
+test "LT02 resolves typed options from the rule, indentation and rules sections" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT02":{"indent_unit":"Tab","indented_joins":true},"indentation":{"indent_unit":3},"rules":{"tab_space_size":2,"indented_joins":false}}}"#)?
+    let doc = LintInput { sql: "", dialect: "generic", tokens: [], spans: [], config }
+    let opts = indent_options(doc)
+    assert opts.tabs && opts.unit == 3 && opts.tab_size == 2 && opts.indented_joins
+    assert indent_text(opts, 3) == "\t\t"
+    assert indent_round(6, 4) == 4 && indent_round(1, 4) == 4
+}
+
+test "LT02 follows template controls and excludes multiline expressions and macro bodies" {
+    let sql = "{%- if enabled -%}\n    SELECT\n        {{ value(\n 1) }}\n{% else %}\nSELECT 2\n{% endif %}\n{% macro m() %}\n  x\n{% endmacro %}"
+    let lines = indent_scan(sql, Span { start: 0, end: sql.len() }, lex_with_comments(sql, "generic"), false, IndentOptions {})
+    assert indent_mark_templates(mut lines, 4)
+    assert lines[1].in_template && !lines[1].template_only
+    assert lines[2].template_only && lines[3].template_only
+    assert lines[8].template_only && lines[9].template_only
+    assert indent_template_has_sql("{{ NAME }} AS ID")
+    assert !indent_template_has_sql("{{ NAME }} {# NOTE #}")
+}
+
+priv fn indent_run(sql: str, dialect: str, config: std.json.Value) -> Vec<Issue> {
+    let doc = LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), tokens: lex(sql, dialect),
+        spans: statement_spans(sql, dialect), config: config.clone(),
+    }
+    let issues: Vec<Issue> = []
+    lint_indent(doc, mut issues)
+    move issues
+}
+
+test "LT02 aggregates clause corrections and preserves absolute byte ranges" {
+    let sql = "SELECT '🍎';\r\nUPDATE\r\nt\r\nSET\r\na = 2\r\nWHERE\r\n    b = 1"
+    let issues = indent_run(sql, "generic", .Null)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert issues[0].span.is_none() && issues[0].code == "LINT_LT_002"
+    let .Some(fix) = issues[0].autofix else { assert false }
+    assert fix.applicability == "safe" && fix.edits.len() == 2
+    assert fix.edits[0].span.start == sql.find("t\r")? && fix.edits[0].replacement == "    "
+    assert fix.edits[1].span.start == sql.find("a =")? && fix.edits[1].replacement == "    "
+}
+
+test "LT02 PostgreSQL predicates suspend outer indentation inside nested WHERE blocks" {
+    let sql = "SELECT 1\nWHERE\n    EXISTS (\n        SELECT 1\n        WHERE\n          x = 1\n          AND y = 1\n    )"
+    let options = IndentOptions {}
+    let lines = indent_scan(sql, Span { start: 0, end: sql.len() }, lex_with_comments(sql, "postgres"), false, options)
+    let plan = IndentPgPlan {}
+    indent_pg_predicate(mut plan, lines, lines[1], options)
+    assert plan.edits.is_empty()
+    indent_pg_predicate(mut plan, lines, lines[4], options)
+    assert plan.edits.len() == 2 && plan.edits[0].replacement == "            "
+}
+
+// Apply the public patch ranges in source order and reject overlaps.
+priv fn indent_fixed(sql: str, issues: Vec<Issue>) -> str {
+    let result = ""
+    let cursor: u64 = 0
+    for issue in issues {
+        if issue.autofix is .Some(fix) {
+            assert fix.applicability == "safe"
+            for edit in fix.edits {
+                assert edit.span.start >= cursor && edit.span.end <= sql.len()
+                result.push(sql[cursor..edit.span.start])
+                result.push(edit.replacement)
+                cursor = edit.span.end
+            }
+        }
+    }
+    result.push(sql[cursor..])
+    move result
+}
+
+test "LT02 fixes width before structural depth and respects configured tab stops" {
+    let sql = "SELECT\n   a\nFROM\nt"
+    let first = indent_fixed(sql, indent_run(sql, "generic", .Null))
+    assert first == "SELECT\n    a\nFROM\nt"
+    let second = indent_fixed(first, indent_run(first, "generic", .Null))
+    assert second == "SELECT\n    a\nFROM\n    t"
+    assert indent_run(second, "generic", .Null).is_empty()
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout.indent":{"indent_unit":"tab","tab_space_size":2}}}"#)?
+    let mixed = "SELECT a\n \t, b\nFROM t"
+    assert indent_fixed(mixed, indent_run(mixed, "generic", config)) == "SELECT a\n\t, b\nFROM t"
+    assert indent_run("SELECT a\n\t, b\nFROM t", "generic", config).is_empty()
+}
+
+test "LT02 first-line whitespace outside the statement remains report only" {
+    let issues = indent_run("SELECT 1;\n   SELECT 2", "generic", .Null)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert issues[0].span.is_none() && issues[0].autofix.is_none()
+    assert indent_run("SELECT 1;   SELECT 2", "generic", .Null).is_empty()
+    assert indent_run("{% if active %}\n    SELECT 1", "generic", .Null).is_empty()
+}
+
+test "LT02 checks trailing comments and leaves multiline literal bodies intact" {
+    let sql = "SELECT 'x\n  y'\n    -- explanation\n        -- detail"
+    let issues = indent_run(sql, "generic", .Null)
+    assert indent_fixed(sql, issues) == "SELECT 'x\n  y'\n-- explanation\n-- detail"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"ignore_comment_lines":true}}}"#)?
+    assert indent_run(sql, "generic", config).is_empty()
+}
+
+test "LT02 tokenizer fallback checks physical lines without structural edits" {
+    let sql = "SELECT\n'open\n   inside"
+    let doc = LintInput { sql, dialect: "generic", tokens: [], spans: [] }
+    let issues: Vec<Issue> = []
+    lint_indent(doc, mut issues)
+    assert indent_fixed(doc.sql, issues) == "SELECT\n'open\n    inside"
+    let comments = "   -- first\n  -- second"
+    assert indent_fixed(comments, indent_run(comments, "generic", .Null)) == "-- first\n    -- second"
+}
+
+test "LT02 skips structural fixes for tokenizer failures and preserves recovered statements" {
+    let issues: Vec<Issue> = []
+    let doc = LintInput { sql: "SELECT\n._foo\nFROM\nt", dialect: "generic", tokens: [], spans: [] }
+    lint_indent(doc, mut issues)
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    issues.clear()
+    doc.dialect = "postgres"
+    doc.sql = "SELECT\na |> b\nFROM\nt"
+    doc.tokenizer_fallback = true
+    lint_indent(doc, mut issues)
+    assert issues.is_empty()
+    doc.sql = "SELECT\na; SELECT a |> b"
+    doc.tokens = lex(doc.sql, doc.dialect)
+    doc.spans = [Span { start: 0, end: doc.sql.find(";")? }]
+    lint_indent(doc, mut issues)
+    assert indent_fixed(doc.sql, issues) == "SELECT\n    a; SELECT a |> b"
+}
+
+test "LT02 configurable join and implicit predicate checks are detection only" {
+    let sql = "SELECT *\nFROM a\nJOIN b\n    ON a.id = b.id\n    AND b.x"
+    let issues = indent_run(sql, "generic", .Null)
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"rules":{"indented_on_contents":false,"implicit_indents":"allow"}}}"#)?
+    assert indent_run(sql, "generic", config).is_empty()
+    let predicate = "SELECT 1\nWHERE x = 2\n    AND y = 3"
+    assert indent_run(predicate, "generic", config).is_empty()
+    assert indent_run(predicate, "generic", .Null).len() == 1
+}
+
+test "LT02 detects T-SQL ELSE drift beyond the first successfully parsed statement" {
+    let sql = "IF (1 > 1)\n    PRINT 'A';\n    ELSE IF (2 > 2)\n        PRINT 'B';"
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"),
+        spans: [Span { start: 0, end: sql.find(";")? }],
+    }
+    let issues: Vec<Issue> = []
+    lint_indent(doc, mut issues)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(0)
+    assert issues[0].autofix.is_none()
+    assert !indent_tsql_chain("IF x\n    PRINT 'ok';\nELSE\n    PRINT 'no';", IndentOptions {})
+}
+
+test "LT02 reuses tokens when recovered statements share a source range" {
+    let sql = "SELECT\na\nFROM #temp; SELECT 1;"
+    let span = Span { start: 0, end: sql.len() }
+    let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"), spans: [span, span] }
+    let issues: Vec<Issue> = []
+    lint_indent(doc, mut issues)
+    assert issues.len() == 2
+    for i in 0..issues.len() {
+        assert issues[i].statement_index == .Some(i)
+        let .Some(fix) = issues[i].autofix else { assert false }
+        assert fix.edits.len() == 1 && fix.edits[0].span.start == 7 && fix.edits[0].replacement == "    "
+    }
+}
+
+test "LT02 PostgreSQL groups by patch start and preserves separate report-only offsets" {
+    let sql = "SELECT a,\n  b\nFROM t"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 10, end: 12 })
+    assert issues[1].span == .Some(Span { start: 7, end: 8 }) && issues[1].autofix.is_none()
+    assert indent_fixed(sql, issues) == "SELECT a,\n    b\nFROM t"
+    assert indent_run("SELECT a,\n    b\nFROM t", "postgres", .Null).is_empty()
+    assert indent_run("SELECT 1\nFROM x\nWHERE  a\nAND b", "postgres", .Null).len() == 3
+    assert indent_run("  SELECT 1\nFROM x\nWHERE  a\nAND b", "postgres", .Null).len() == 2
+}
+
+test "LT02 PostgreSQL condition blocks, assignments and keyword breaks match Rust edits" {
+    for pair in [
+        ("SELECT x\nFROM a\nLEFT JOIN b ON\na.id = b.id\nAND b.x\nWHERE a.id = 1",
+         "SELECT x\nFROM a\nLEFT JOIN b\n    ON\n        a.id = b.id\n        AND b.x\nWHERE a.id = 1"),
+        ("SELECT 1\nWHERE\na = 1\nAND b IN (\nSELECT 1\nWHERE TRUE\n)\nAND c = 2",
+         "SELECT 1\nWHERE\n    a = 1\n    AND b IN (\n        SELECT 1\n        WHERE TRUE\n    )\n    AND c = 2"),
+        ("INSERT INTO t VALUES (1)\nON CONFLICT (id) DO UPDATE\nSET x = 1,\ny = 2",
+         "INSERT INTO t VALUES (1)\nON CONFLICT (id) DO UPDATE\n    SET\n        x = 1,\n        y = 2"),
+        ("SELECT\n    CASE WHEN x\n        THEN 1\n        ELSE 0\n    END\nFROM t",
+         "SELECT\n    CASE\n        WHEN x\n            THEN 1\n        ELSE 0\n    END\nFROM t"),
+        ("SELECT\n    MAKE_INTERVAL(days\n=> 1) AS d\nFROM t",
+         "SELECT\n    MAKE_INTERVAL(\n        days\n            => 1\n        ) AS d\nFROM t"),
+        ("SELECT\n    SUM(x) OVER (PARTITION BY a,\n        b) AS z\nFROM t",
+         "SELECT\n    SUM(x) OVER (PARTITION BY\n        a,\n        b) AS z\nFROM t"),
+        ("SELECT\n    a AS\n    alias_name\nFROM t",
+         "SELECT\n    a\n        AS\n        alias_name\nFROM t"),
+        ("SELECT\n    a, b\nUNION ALL\nSELECT c, d",
+         "SELECT\n    a, b\nUNION ALL\nSELECT\n    c, d"),
+    ] {
+        let issues = indent_run(pair.0, "postgres", .Null)
+        assert indent_fixed(pair.0, issues) == pair.1
+        for issue in issues {
+            if issue.autofix is .Some(fix) {
+                assert fix.edits.len() == 1 && issue.span == .Some(fix.edits[0].span)
+            }
+        }
+    }
+}
+
+test "LT02 disables structural edits whenever a templater ran but still normalizes widths" {
+    for pair in [("SELECT\nx\nFROM t", "SELECT\nx\nFROM t"), ("SELECT\n   x\nFROM t", "SELECT\n    x\nFROM t")] {
+        let doc = LintInput {
+            sql: pair.0.clone(), dialect: "generic", tokens: lex(pair.0, "generic"),
+            spans: statement_spans(pair.0, "generic"), is_templated: true,
+        }
+        let issues: Vec<Issue> = []
+        lint_indent(doc, mut issues)
+        assert issues.len() == 1
+        assert indent_fixed(doc.sql, issues) == pair.1
+    }
+}
+
+test "LT02 maps rendered token starts and ends onto original template lines" {
+    let sql = "SELECT\n   a,\n{% if enabled %}\n  b,\n{% endif %}\n    c\nFROM t"
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "generic", tokens: lex(sql, "generic"),
+        spans: statement_spans(sql, "generic"), is_templated: true,
+        rendered_sql: .Some("SELECT\n   a,\n\n    c\nFROM t"),
+    }
+    let issues: Vec<Issue> = []
+    lint_indent(doc, mut issues)
+    assert indent_fixed(sql, issues) == "SELECT\n    a,\n{% if enabled %}\n  b,\n{% endif %}\n    c\nFROM t"
+    doc.rendered_sql = .Some("SELECT\n   a,\n\n  b,\n\n    c\nFROM t")
+    issues.clear()
+    lint_indent(doc, mut issues)
+    assert indent_fixed(sql, issues) == "SELECT\n    a,\n{% if enabled %}\n    b,\n{% endif %}\n    c\nFROM t"
+}

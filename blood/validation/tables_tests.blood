@@ -1,0 +1,92 @@
+namespace flowscope
+
+test "table partitions allow an empty list before the alias" {
+    for dialect in ["generic", "mysql"] {
+        check_val_accept("SELECT * FROM t PARTITION() a LEFT JOIN b PARTITION(p2) ON a.id=b.id", dialect)
+    }
+}
+
+test "an UNNEST offset alias leaves a following OFFSET clause intact" {
+    check_val_accept("SELECT v FROM UNNEST(arr) AS v WITH OFFSET AS offset", "bigquery")
+    check_val_accept("SELECT v FROM UNNEST(arr) AS v WITH OFFSET OFFSET 3", "bigquery")
+    check_val_error("SELECT v FROM UNNEST(arr) AS v WITH OFFSET OFFSET", "bigquery", "Expected: an expression, found: EOF")
+}
+
+test "DuckDB permits trailing alias and USING columns" {
+    check_val_accept("SELECT * FROM a z(n,) JOIN b USING (id,)", "duckdb")
+    check_val_error("SELECT * FROM a z(n,) JOIN b USING (id,)", "generic", "Expected: identifier, found: )")
+    let sql = "(a,)"
+    let t = lex(sql, "duckdb")
+    let p = ValParser { t: t.view_of(), sql, dialect: "duckdb" }
+    val_names(mut p)?
+    assert p.i == t.len()
+}
+
+test "samples may contain expressions, buckets, seeds and offsets" {
+    check_val_accept("SELECT a.x, y FROM a SAMPLE 10 PERCENT", "duckdb")
+    check_val_accept("SELECT x FROM t SAMPLE 0.1 WHERE y>1", "clickhouse")
+    check_val_accept("SELECT * FROM t TABLESAMPLE 10 ROWS", "generic")
+    check_val_accept("SELECT * FROM t AS l SAMPLE BERNOULLI (2 + 1 PERCENT) SEED(4) OFFSET 1", "snowflake")
+    check_val_accept("SELECT * FROM t TABLESAMPLE (BUCKET 2 OUT OF 10 ON id) q", "hive")
+    check_val_accept("SELECT * FROM (SELECT 1) q SAMPLE SYSTEM (5) REPEATABLE (?)", "generic")
+    check_val_error("SELECT * FROM t SAMPLE 10%", "duckdb", "Expecting number or byte length e.g. 100M")
+    check_val_error("SELECT * FROM t SAMPLE 10 SEED('a')", "generic", "Expected: literal number, found: 'a'")
+    check_val_error("SELECT * FROM t SAMPLE 10 q", "generic", "end of statement, found: q")
+    check_val_error("SELECT * FROM TABLE(f()) SAMPLE 10", "generic", "end of statement, found: SAMPLE")
+}
+
+test "table hints and JSON table functions follow their own grammars" {
+    check_val_accept("SELECT * FROM t WITH (NOLOCK, INDEX(ix))", "mssql")
+    check_val_error("SELECT * FROM (SELECT a FROM t) AS q WITH (NOLOCK)", "mssql", "end of statement, found: WITH")
+    check_val_accept("SELECT * FROM OPENJSON(@doc, '$.x') WITH ([key] INT, val NVARCHAR(MAX) '$.v' AS JSON) j", "mssql")
+    check_val_error("SELECT * FROM OPENJSON(doc) WITH ([key] INT)", "generic", "Expected: identifier, found: [")
+    check_val_error("SELECT * FROM OPENJSON(doc) WITH (k INT AS foo)", "mssql", "Expected: JSON, found: foo")
+    check_val_accept("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (n FOR ORDINALITY, NESTED PATH '$.items' COLUMNS (x INT PATH '$.x' ERROR ON EMPTY))) j", "mysql")
+    check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (x INT)) j", "mysql", "Expected: PATH, found: )")
+}
+
+test "a singular VALUE is a query starter inside a derived table" {
+    check_val_accept("SELECT x FROM (VALUE (1),(2)) d", "ansi")
+    check_val_accept("SELECT x FROM (VALUE(x)) d", "postgres")
+}
+
+test "table extraction skips only syntactic relation wrappers" {
+    let sql = "db.pivot, t PIVOT (SUM(v) FOR k IN ('a')) s, u UNPIVOT (v FOR k IN (a, b)), r AS pivot"
+    let t = lex(sql, "generic")
+    let p = ValParser { t: t.view_of(), sql, dialect: "generic" }
+    let sources: Vec<str> = []
+    val_visit_sources(mut p, { span => sources.push(t[span.start].text.clone()) })?
+    assert p.i == t.len()
+    assert sources == ["db", "r"]
+    p.i = 0
+    let all: Vec<str> = []
+    val_visit_tables(mut p, { span => all.push(t[span.start].text.clone()) })?
+    assert all == ["db", "t", "u", "r"]
+}
+
+test "parentheses preserve aliases of lone table factors" {
+    check_val_error("SELECT * FROM X JOIN (src AS pivot) n ON true", "generic", "duplicate alias AS pivot")
+    check_val_error("SELECT * FROM ((src a)) n", "snowflake", "duplicate alias a")
+    check_val_error("SELECT * FROM (src a(x,y)) n", "generic", "duplicate alias a (x, y)")
+    check_val_error("SELECT * FROM (src as a(date varchar(8), v decimal(10, 2))) n", "generic", "duplicate alias AS a (date VARCHAR(8), v DECIMAL(10,2))")
+    check_val_error("SELECT * FROM (src a(k schema.custom, x timestamp with time zone)) n", "snowflake", "duplicate alias a (k schema.custom, x TIMESTAMP WITH TIME ZONE)")
+    check_val_accept("SELECT * FROM (src a JOIN other b ON true) n", "generic")
+    check_val_accept("SELECT * FROM (src) n", "snowflake")
+}
+
+test "nested joins reuse failed subquery probes without losing their aliases" {
+    let sql = ""
+    for _ in 0..11 { sql.push("SELECT * FROM (((") }
+    let broken = sql.clone()
+    sql.push("SELECT x FROM a")
+    broken.push("SELECT x +")
+    for _ in 0..11 {
+        sql.push(") AS t JOIN b ON true)) q")
+        broken.push("))) q")
+    }
+    let tokens = lex(sql, "generic")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "generic" }
+    val_query(mut p)?
+    assert p.i == tokens.len() && !p.failed_queries.is_empty()
+    check_val_error(broken, "generic", "Expected: ), found: * at Line: 1, Column: 25")
+}

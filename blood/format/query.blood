@@ -1,0 +1,187 @@
+namespace flowscope
+
+// A scalar subquery can occur anywhere an expression can. Only its own
+// select-list aliases gain AS. Table aliases keep the input's AS choice.
+@derive(Copy, Eq)
+priv enum FmtClause {
+    Start
+    Projection
+    From
+    Grouping
+    Windows
+    ExplicitRows
+    Fetch
+    Offset
+    Limit
+    Lock
+    SetOp
+    Body
+}
+
+// IN and ARRAY try a query before parsing an expression list. Every VALUES
+// entry has to be a row. One explicit ROW makes Display prefix every row.
+// Return None when the initial token is an ordinary function such as values(x).
+priv fn fmt_values_rows(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<bool> {
+    let i = start + 1
+    let explicit = false
+    while i < end {
+        if tokens[i].word("ROW") {
+            explicit = true
+            i += 1
+        }
+        if i >= end || tokens[i].text != "(" { return .None }
+        let close = matching_paren(tokens, i)
+        if close >= end || (close == i + 1 && dialect != "mysql") { return .None }
+        if i + 2 < close && (tokens[i + 1].upper is "SELECT" | "WITH") { return .None }
+        i = close + 1
+        if i == end || tokens[i].text != "," { return .Some(explicit) }
+        i += 1
+    }
+    .None
+}
+
+priv fn fmt_query_start(tokens: Vec<Token>, i: u64, end: u64, subquery: bool) -> bool {
+    if i + 1 >= end { return false }
+    let next = tokens[i + 1]
+    match tokens[i].upper {
+        "SELECT" => !(next.text is ")" | "," | "." | "]") &&
+            (subquery || (next.text != "(" && (next.kind != "operator" || next.text == "*")))
+        "WITH" => next.ident()
+        _ => false
+    }
+}
+
+// A complete query body can begin with a parenthesized set operand, a
+// TABLE reference, VALUES, or a dialect's FROM-first SELECT.
+priv fn fmt_query_body(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    let i = start
+    while i < end && tokens[i].text == "(" { i += 1 }
+    if i + 1 >= end { return false }
+    let next = tokens[i + 1]
+    match tokens[i].upper {
+        "VALUE" | "VALUES" => fmt_values_rows(tokens, i, end, dialect).is_some()
+        "TABLE" => next.ident()
+        "FROM" if dialect is "generic" | "duckdb" | "clickhouse" => {
+            i += 1
+            while i < end && tokens[i].text == "(" { i += 1 }
+            i < end && (tokens[i].ident() || tokens[i].kind == "string")
+        }
+        _ => fmt_query_start(tokens, i, end, true)
+    }
+}
+
+priv fn fmt_query_omit(tokens: Vec<Token>, i: u64, end: u64, scope: FmtScope) -> u64 {
+    if i + 1 >= end { return 0 }
+    let prev = if i > scope.start { tokens[i - 1].upper } else { "" }
+    let next = tokens[i + 1].upper
+    match tokens[i].upper {
+        "," if scope.clause == .Projection && next == "FROM" => 1
+        "LIMIT" if next == "ALL" => 2
+        "OUTER" if prev == "FULL" && next == "JOIN" => 1
+        "AS" if prev == "OFFSET" && i >= scope.start + 2 && tokens[i - 2].word("WITH") => 1
+        _ => 0
+    }
+}
+
+// SQL accepts OFFSET before LIMIT. Display always emits the LIMIT value
+// first, followed by OFFSET and then any BY, FETCH or locking clause.
+// Save byte positions in this query's scope so nested expressions and
+// subqueries need no second formatting pass.
+priv fn fmt_query_limit(mut out: str, mut scope: FmtScope, token: Token, value: bool) {
+    if scope.cases > 0 { return }
+    if value && token.word("OFFSET") && scope.clause != .Limit {
+        scope.offset_at = out.len()
+    } else if value && token.word("LIMIT") && scope.clause == .Offset && scope.offset_at > 0 {
+        scope.limit_at = out.len()
+    } else if scope.limit_at > 0 && ((token.text is ")" | ";") || (value && (token.upper is "BY" | "FETCH" | "FOR"))) {
+        fmt_query_finish_limit(mut out, mut scope)
+    }
+}
+
+priv fn fmt_query_finish_limit(mut out: str, mut scope: FmtScope) {
+    if scope.offset_at >= scope.limit_at { return }
+    let text = std.mem.take(mut out)
+    out.push(text[0..scope.offset_at])
+    out.push(text[scope.limit_at..text.len()])
+    out.push(text[scope.offset_at..scope.limit_at])
+    scope.limit_at = 0
+    scope.offset_at = 0
+}
+
+priv fn fmt_query_word(
+    word: str, prev: str, next: str, value: bool, dialect: str, mut scope: FmtScope,
+) -> Option<FmtWord> {
+    let projection = scope.clause == .Projection
+    if scope.clause == .Start && dialect == "postgres" && ((word == "NOT" && next == "MATERIALIZED") ||
+        (word == "MATERIALIZED" && (prev is "AS" | "NOT"))) { return .Some(.Keyword) }
+    if prev == "AS" && !value {
+        if projection && dialect == "bigquery" && (word is "STRUCT" | "VALUE") { return .Some(.Keyword) }
+        return .Some(.Name)
+    }
+    // A prefix operator still requires an operand. FROM in that position
+    // is an identifier within the projection.
+    if projection && !value && word == "FROM" && !(prev is "SELECT" | "ALL" | "DISTINCT") {
+        return .Some(.Name)
+    }
+    if projection && !value && next == "FROM" && !(word is "FROM" | "DISTINCT" | "ALL") { return .None }
+    if projection && word == "FILTER" && value && next != "(" { return .Some(.Name) }
+    match word {
+        "SELECT" if !projection => {
+            scope.clause = .Projection
+            scope.ordered = false
+        }
+        "FROM" if prev != "DISTINCT" && scope.clause != .From => { scope.clause = .From }
+        "WINDOW" => { scope.clause = .Windows }
+        "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" if value => { scope.clause = .SetOp }
+        "BY" if scope.clause == .SetOp && next == "NAME" => ()
+        "NAME" if scope.clause == .SetOp && prev == "BY" => ()
+        "WHERE" | "HAVING" | "QUALIFY" | "ON" => {
+            if word != "ON" || prev != "DISTINCT" { scope.clause = .Body }
+        }
+        "DISTINCT" | "ALL" if prev == "SELECT" || scope.clause == .SetOp => ()
+        "ALL" if prev == "BY" && (scope.clause == .Grouping ||
+            (scope.ordered && (dialect is "clickhouse" | "duckdb"))) => return .Some(.Upper)
+        "AS" if prev == "SELECT" && dialect == "bigquery" => ()
+        "WITH" | "RECURSIVE" | "LATERAL" => ()
+        "TABLE" if scope.clause == .Start => { scope.clause = .From }
+        "ROW" if scope.clause == .ExplicitRows && next == "(" => return .Some(.Upper)
+        "JOIN" => { scope.clause = .From }
+        "APPLY" if prev is "CROSS" | "OUTER" => { scope.clause = .From }
+        "CROSS" | "NATURAL" | "OUTER" | "INNER" | "FULL" | "LEFT" | "RIGHT" | "SEMI" | "ANTI"
+            if next is "JOIN" | "INNER" | "OUTER" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" | "APPLY" => ()
+        "LIMIT" if value => { scope.clause = .Limit }
+        "OFFSET" if prev == "WITH" => ()
+        "OFFSET" if value => { scope.clause = .Offset }
+        "BY" if value && (scope.clause is .Limit | .Offset) => { scope.clause = .Body }
+        "FETCH" if value => { scope.clause = .Fetch }
+        "FIRST" | "NEXT" if prev == "FETCH" => return .Some(.Fixed("FIRST"))
+        "ROWS" | "ROW" if scope.clause == .Fetch => return .Some(.Fixed("ROWS"))
+        "ROWS" | "ROW" if value && scope.clause == .Offset => return .Some(.Upper)
+        "ONLY" if prev is "ROWS" | "ROW" => ()
+        "TOP" if prev is "SELECT" | "DISTINCT" | "ALL" => ()
+        "PERCENT" if projection || scope.clause == .Fetch => ()
+        "TIES" if prev == "WITH" && (projection || scope.clause == .Fetch) => ()
+        "FOR" if value && (next is "UPDATE" | "SHARE") => { scope.clause = .Lock }
+        "UPDATE" | "SHARE" | "OF" | "SKIP" | "LOCKED" | "NOWAIT" if scope.clause == .Lock => ()
+        // SQL display omits the gap after USING in a nested query. The
+        // standalone joinCondition metadata uses USING (a, b).
+        "USING" if scope.clause == .From && next == "(" => return .Some(.Upper)
+        "UNNEST" if scope.clause == .From && (dialect is "generic" | "bigquery" | "postgres") => return .Some(.Upper)
+        "GROUP" if next == "BY" => { scope.clause = .Grouping }
+        "ORDER" if next == "BY" => {
+            scope.clause = .Body
+            scope.ordered = true
+        }
+        "ROLLUP" | "CUBE" | "GROUPING" | "SETS" if scope.clause == .Grouping &&
+            (next is "(" | "SETS") && (dialect is "generic" | "bigquery" | "clickhouse" |
+                "databricks" | "duckdb" | "oracle" | "postgres" | "snowflake") => ()
+        _ => return .None
+    }
+    .Some(.Keyword)
+}
+
+priv fn fmt_query_alias(tokens: Vec<Token>, i: u64, end: u64, scope: FmtScope) -> bool {
+    scope.clause == .Projection && scope.cases == 0 && (i + 1 == end ||
+        (tokens[i + 1].upper is "," | ")" | "FROM" | "WHERE" | "UNION" | "INTERSECT" | "EXCEPT" |
+            "MINUS" | "LIMIT" | "OFFSET" | "FETCH" | "ORDER" | "GROUP" | "HAVING" | "WINDOW" | "QUALIFY"))
+}

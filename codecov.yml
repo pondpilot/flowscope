@@ -5,8 +5,9 @@ coverage:
   status:
     project:
       default:
-        # Baseline: 77.82% combined Rust and app line coverage on 2026-08-12.
-        target: 77%
+        # Compare app coverage with the same paths on the base commit.
+        target: auto
+        paths: ['app/src/']
         threshold: 0.5%
         if_ci_failed: error
         if_not_found: failure
@@ -20,8 +21,6 @@ coverage:
         informational: false
 
 ignore:
-  - 'crates/flowscope-wasm/**'
   - 'packages/core/wasm/**'
-  - 'packages/core/src/wasm/**'
   - '**/generated/**'
   - '**/tests/**'

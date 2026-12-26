@@ -1,0 +1,164 @@
+namespace flowscope
+
+// SpreadsheetML inline strings avoid both a global shared-string table and
+// formula interpretation. Escape literal Excel escape sequences before XML.
+priv fn xlsx_text(text: str) -> str {
+    let escaped = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c == '_' && i + 6 < text.len() && text.byte(i + 1) == 'x'
+            && text.byte(i + 6) == '_' && std.text.is_ascii_hexdigit(text.byte(i + 2))
+            && std.text.is_ascii_hexdigit(text.byte(i + 3)) && std.text.is_ascii_hexdigit(text.byte(i + 4))
+            && std.text.is_ascii_hexdigit(text.byte(i + 5)) {
+            escaped.push("_x005F_")
+        } else if (d.c < 32 && d.c != '\t' && d.c != '\n') || d.c == 65534 || d.c == 65535 {
+            escaped.push("_x")
+            std.text.push_hex_u64_upper(mut escaped, d.c.to_u64(), 4)
+            escaped.push("_")
+        } else {
+            match d.c {
+                '&' => escaped.push("&amp;")
+                '<' => escaped.push("&lt;")
+                '>' => escaped.push("&gt;")
+                _ => escaped.push_char(d.c)
+            }
+        }
+        i += d.len
+    }
+    escaped
+}
+
+priv fn xlsx_column(index: u64) -> str {
+    let n = index + 1
+    let out = ""
+    while n > 0 {
+        let part = ""
+        part.push_char(std.text.Char(65 + ((n - 1) % 26).to_u32()))
+        part.push(out)
+        out = move part
+        n = (n - 1) / 26
+    }
+    out
+}
+
+priv const XLSX_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const XLSX_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const XLSX_PACKAGE: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+priv const XLSX_MIME: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+
+priv fn xlsx_cell(mut xml: str, row: u64, column: u64, text: str, protect: bool) fails { ExportError } {
+    if text.is_empty() { return }
+    let quote = protect && (text.byte(0) is '=' | '+' | '-' | '@')
+    if std.text.char_count(text) > (if quote { 32766 } else { 32767 }) {
+        fail ExportError { message: "Excel cell exceeds 32,767 characters" }
+    }
+    xml.push("<c r=\"${xlsx_column(column)}$row\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+    if quote { xml.push("'") }
+    xml.push(xlsx_text(text))
+    xml.push("</t></is></c>")
+}
+
+priv fn xlsx_row(mut xml: str, row: u64, cells: Vec<str>, protect: bool) fails { ExportError } {
+    xml.push("<row r=\"$row\">")
+    for j in 0..cells.len() { xlsx_cell(mut xml, row, j, cells[j], protect)? }
+    xml.push("</row>")
+}
+
+priv fn xlsx_start() -> str {
+    "<worksheet xmlns=\"$XLSX_NS\"><sheetData>"
+}
+
+priv fn xlsx_rows(rows: Vec<Vec<str>>) -> str fails { ExportError } {
+    if rows.len() > 1048576 { fail ExportError { message: "Too many rows for Excel" } }
+    let xml = xlsx_start()
+    for i in 0..rows.len() { xlsx_row(mut xml, i + 1, rows[i], true)? }
+    xml.push("</sheetData></worksheet>")
+    xml
+}
+
+// Emit only populated cells. A large sparse lineage graph should not require
+// allocating a square array of empty strings.
+priv fn xlsx_matrix(data: ReportData) -> str fails { ExportError } {
+    let names: Set<str> = Set.new()
+    for (a, b) in data.dependencies.items_view() {
+        names.insert(a.clone())
+        names.insert(b.clone())
+    }
+    if names.len() > 16383 { fail ExportError { message: "Too many columns for Excel" } }
+    let tables = report_sorted(names)
+    let positions: Map<str, u64> = Map.new()
+    let xml = xlsx_start()
+    xml.push("<row r=\"1\">")
+    for i in 0..tables.len() {
+        positions.insert(tables[i].clone(), i)
+        xlsx_cell(mut xml, 1, i + 1, tables[i], true)?
+    }
+    xml.push("</row>")
+    let neighbors: Map<u64, Vec<u64>> = Map.new()
+    for (a, b) in data.dependencies.items_view() {
+        let .Some(i) = positions.lookup(a) else { continue }
+        let .Some(j) = positions.lookup(b) else { continue }
+        neighbors.push_entry(i, j)
+        if !data.dependencies.contains((b.clone(), a.clone())) { neighbors.push_entry(j, i) }
+    }
+    for i in 0..tables.len() {
+        let row = i + 2
+        xml.push("<row r=\"$row\">")
+        xlsx_cell(mut xml, row, 0, tables[i], true)?
+        let cols = neighbors.take_or(i, [])
+        cols.push(i)
+        cols.sort()
+        for j in cols {
+            let value = if i == j { "-" }
+                else if data.dependencies.contains((tables[i].clone(), tables[j].clone())) { "w" } else { "r" }
+            xlsx_cell(mut xml, row, j + 1, value, false)?
+        }
+        xml.push("</row>")
+    }
+    let legend = tables.len() + 3
+    xlsx_row(mut xml, legend, ["Legend:"], false)?
+    xlsx_row(mut xml, legend + 1, ["w", "Row table writes to column table"], false)?
+    xlsx_row(mut xml, legend + 2, ["r", "Row table reads from column table"], false)?
+    xlsx_row(mut xml, legend + 3, ["-", "Self (same table)"], false)?
+    xml.push("</sheetData></worksheet>")
+    xml
+}
+
+pub fn export_xlsx(result: AnalyzeResult) -> Vec<u8> fails { ExportError, zip.Error } {
+    let data = report_data(result)
+    let archive = zip.Archive.new()
+    let root = "<Relationships xmlns=\"$XLSX_PACKAGE\"><Relationship Id=\"rId1\" Type=\"$XLSX_REL/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    archive.put("_rels/.rels", root, .Deflated)?
+    let workbook = "<workbook xmlns=\"$XLSX_NS\" xmlns:r=\"$XLSX_REL\"><sheets>"
+    let rels = "<Relationships xmlns=\"$XLSX_PACKAGE\">"
+    let types = """
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="xml" ContentType="application/xml"/>
+        <Override PartName="/xl/workbook.xml" ContentType="$XLSX_MIME.sheet.main+xml"/>
+        """
+    let sheets = ["Scripts", "Tables", "Column Mappings", "Summary", "Dependency Matrix"]
+    for i in 0..sheets.len() {
+        let id = i + 1
+        let path = "worksheets/sheet$id.xml"
+        workbook.push("<sheet name=\"${sheets[i]}\" sheetId=\"$id\" r:id=\"rId$id\"/>")
+        rels.push("<Relationship Id=\"rId$id\" Type=\"$XLSX_REL/worksheet\" Target=\"$path\"/>")
+        types.push("<Override PartName=\"/xl/$path\" ContentType=\"$XLSX_MIME.worksheet+xml\"/>")
+        let xml = match i {
+            0 => xlsx_rows(report_script_rows(data))?
+            1 => xlsx_rows(report_table_rows(data))?
+            2 => xlsx_rows(report_mapping_rows(data))?
+            3 => xlsx_rows(report_summary_rows(result.summary))?
+            _ => xlsx_matrix(data)?
+        }
+        archive.put("xl/$path", xml, .Deflated)?
+    }
+    workbook.push("</sheets></workbook>")
+    rels.push("</Relationships>")
+    types.push("</Types>")
+    archive.put("xl/workbook.xml", workbook, .Deflated)?
+    archive.put("xl/_rels/workbook.xml.rels", rels, .Deflated)?
+    archive.put("[Content_Types].xml", types, .Deflated)?
+    archive.to_bytes()
+}

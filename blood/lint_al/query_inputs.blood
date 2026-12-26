@@ -1,0 +1,50 @@
+namespace flowscope
+
+// The first TABLE in INSERT OVERWRITE TABLE dst TABLE src is optional
+// target syntax. The second begins the source query. DIRECTORY exports
+// are a separate statement variant with no AL or AM visitor.
+priv fn lint_after_insert_target(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    let i = start + 1
+    if i < end && tokens[i].word("OR") { i += 2 }
+    if i < end && tokens[i].word("REPLACE") { i += 1 }
+    if i < end && (tokens[i].upper is "LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY") { i += 1 }
+    if i < end && tokens[i].word("IGNORE") { i += 1 }
+    if i < end && tokens[i].word("OVERWRITE") { i += 1 }
+    if i < end && tokens[i].word("INTO") { i += 1 }
+    if i < end && tokens[i].word("LOCAL") { i += 1 }
+    if i >= end || tokens[i].word("DIRECTORY") { return end }
+    if tokens[i].word("TABLE") { i += 1 }
+    if i >= end { return end }
+    i = std.num.max(i + 1, qualified_end(tokens, i))
+    if i < end && tokens[i].word("AS") { i += 2 }
+    std.num.min(i, end)
+}
+
+// MERGE can be the query body of a derived table (notably with T-SQL
+// OUTPUT). A parenthesized table called merge is still a table factor.
+priv fn lint_merge_query(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+    if start + 1 >= end || !tokens[start].word("MERGE") { return false }
+    if tokens[start + 1].word("INTO") { return true }
+    for i in start + 1..end {
+        if tokens[i].depth < tokens[start].depth { break }
+        if tokens[i].depth != tokens[start].depth { continue }
+        if tokens[i].word("JOIN") { break }
+        if tokens[i].word("USING") { return true }
+    }
+    false
+}
+
+// sqlparser represents ARRAY(query) as FunctionArguments::Subquery.
+// Snowflake accepts that syntax for other functions too. Its ordinary
+// fn((SELECT ...)) is an argument list containing a scalar subquery.
+priv fn lint_query_argument(doc: LintInput, open: u64) -> bool {
+    if open == 0 || open + 1 >= doc.tokens.len() { return false }
+    let name = doc.tokens[open - 1]
+    if name.word("ARRAY") && !(doc.dialect is "clickhouse" | "databricks") &&
+        (open < 2 || doc.tokens[open - 2].text != ".") { return true }
+    if doc.dialect != "snowflake" || !name.ident() ||
+        !(doc.tokens[open + 1].upper is "SELECT" | "WITH") { return false }
+    !(name.upper is "IN" | "EXISTS" | "ALL" | "ANY" | "SOME" | "NOT" | "AND" | "OR" |
+        "SELECT" | "WHERE" | "JOIN" | "FROM" | "AS" | "ON" | "BY" | "HAVING" | "QUALIFY" |
+        "CASE" | "WHEN" | "THEN" | "ELSE" | "DISTINCT" | "BETWEEN" | "LATERAL")
+}

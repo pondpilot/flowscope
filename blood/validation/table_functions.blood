@@ -1,0 +1,207 @@
+namespace flowscope
+
+priv fn val_open_json(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    if val_take(mut p, ",") { val_value(mut p)? }
+    val_need(mut p, ")")?
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            val_type(mut p)?
+            if val_plain_literal(p) && p.t[p.i].text.starts_with("'") { p.i += 1 }
+            if val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_json_columns(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "COLUMNS")?
+    val_need(mut p, "(")?
+    loop {
+        if val_take(mut p, "NESTED") {
+            let _ = val_take(mut p, "PATH")
+            val_value(mut p)?
+            val_json_columns(mut p)?
+        } else {
+            val_ident(mut p)?
+            if val_take(mut p, "FOR") { val_need(mut p, "ORDINALITY")? }
+            else {
+                val_type(mut p)?
+                let _ = val_take(mut p, "EXISTS")
+                val_need(mut p, "PATH")?
+                val_value(mut p)?
+                while val_key(p) is "NULL" | "ERROR" | "DEFAULT" {
+                    if val_take(mut p, "DEFAULT") { val_value(mut p)? } else { p.i += 1 }
+                    val_need(mut p, "ON")?
+                    if !val_take(mut p, "EMPTY") { val_need(mut p, "ERROR")? }
+                }
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+    p.level -= 1
+}
+
+priv fn val_xml_table(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, "XMLNAMESPACES") {
+        val_need(mut p, "(")?
+        loop {
+            val_expr(mut p)?
+            val_need(mut p, "AS")?
+            val_ident(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        val_need(mut p, ",")?
+    }
+    val_expr(mut p)?
+    if val_take(mut p, "PASSING") {
+        loop {
+            let _ = val_pair(mut p, "BY", "VALUE")
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, "COLUMNS")?
+    loop {
+        val_ident(mut p)?
+        if val_take(mut p, "FOR") {
+            val_need(mut p, "ORDINALITY")?
+        } else {
+            val_type(mut p)?
+            if val_take(mut p, "PATH") { val_expr(mut p)? }
+            if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_match_recognize(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
+    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "MEASURES") {
+        loop {
+            val_expr(mut p)?
+            let _ = val_take(mut p, "AS")
+            val_ident(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_at(p.t, p.i + 2) == "PER" && val_at(p.t, p.i + 3) == "MATCH" {
+        if val_pair(mut p, "ONE", "ROW") { p.i += 2 }
+        else if val_pair(mut p, "ALL", "ROWS") {
+            p.i += 2
+            let _ = val_triple(mut p, "SHOW", "EMPTY", "MATCHES") ||
+                val_triple(mut p, "OMIT", "EMPTY", "MATCHES") || val_triple(mut p, "WITH", "UNMATCHED", "ROWS")
+        }
+    }
+    if val_triple(mut p, "AFTER", "MATCH", "SKIP") {
+        if val_pair(mut p, "TO", "FIRST") || val_pair(mut p, "TO", "LAST") {
+            val_ident(mut p)?
+        } else if !val_triple(mut p, "PAST", "LAST", "ROW") && !val_triple(mut p, "TO", "NEXT", "ROW") {
+            fail val_expected(p, "after match skip option")
+        }
+    }
+    val_need(mut p, "PATTERN")?
+    val_pattern(mut p)?
+    val_need(mut p, "DEFINE")?
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "AS")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// MATCH_RECOGNIZE alternates concatenations of quantified patterns. Only
+// nested parentheses consume recursion budget, including for very long
+// sequences of alternatives.
+priv fn val_pattern(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "(")?
+    loop {
+        if val_key(p) == "(" { val_pattern(mut p)? }
+        else if val_take(mut p, "{") {
+            val_need(mut p, "-")?
+            val_ident(mut p)?
+            val_need(mut p, "-")?
+            val_need(mut p, "}")?
+        } else if p.i < p.t.len() && p.t[p.i].text == "PERMUTE" {
+            p.i += 1
+            val_names(mut p)?
+        } else if !val_take(mut p, "^") && !val_take(mut p, "$") { val_ident(mut p)? }
+        while val_key(p) is "*" | "+" | "?" | "{" {
+            if val_take(mut p, "{") { val_quantifier(mut p)? } else { p.i += 1 }
+        }
+        if val_take(mut p, ")") { break }
+        let _ = val_take(mut p, "|")
+    }
+    p.level -= 1
+}
+
+priv fn val_quantifier(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if val_take(mut p, ",") {
+        let _ = val_number_digits(p, "literal number")?
+        p.i += 1
+    } else {
+        let _ = val_number_digits(p, "quantifier range")?
+        p.i += 1
+        if val_take(mut p, ",") && val_key(p) != "}" {
+            let _ = val_number_digits(p, "} or upper bound")?
+            p.i += 1
+        }
+    }
+    val_need(mut p, "}")?
+    // sqlparser converts both bounds after seeing the closing brace and
+    // attaches conversion errors to the start of the range.
+    for i in start..p.i - 1 {
+        if p.t[i].text == "," { continue }
+        let raw = p.t[i].text
+        let n = if raw.ends_with("L") { raw[0..raw.len() - 1] } else { raw }
+        let size = std.num.parse_u64(n) ?? 4294967296
+        if size <= 4294967295 { continue }
+        let reason = "number too large to fit in target type"
+        for j in 0..n.len() {
+            if !std.text.is_ascii_digit(n.byte(j)) { reason = "invalid digit found in string" }
+        }
+        fail ValError { text: "Could not parse '$n' as u32: $reason", offset: .Some(p.t[start].start) }
+    }
+}
+
+// Snowflake allows these clauses in any order but at most once each.
+priv fn val_semantic_view(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    val_table_name(mut p)?
+    let clauses: Set<str> = Set.new()
+    while !val_take(mut p, ")") {
+        let clause = val_key(p)
+        if !(clause is "DIMENSIONS" | "METRICS" | "FACTS" | "WHERE") {
+            fail val_error(p, "Expected one of DIMENSIONS, METRICS, FACTS or WHERE, got ${val_found(p)}")
+        }
+        if !clauses.insert(p.t[p.i].upper.clone()) {
+            fail ValError { text: "$clause clause can only be specified once" }
+        }
+        let predicate = clause == "WHERE"
+        p.i += 1
+        if predicate { val_expr(mut p)? }
+        else {
+            let _ = val_argument_expr(mut p)?
+            while val_take(mut p, ",") { let _ = val_argument_expr(mut p)? }
+        }
+    }
+}

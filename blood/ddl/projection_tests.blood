@@ -1,0 +1,167 @@
+namespace flowscope
+
+test "CTAS uses the projected layout, preserving target types and query edges" {
+    let ctx = ddl_test_context("postgres", .Some(SchemaMetadata {
+        tables: [SchemaTable {
+            name: "users", columns: [ColumnSchema { name: "id", data_type: .Some("BIGINT") }]
+        }]
+    }))
+    let sql = "CREATE TEMP TABLE recent (ignored INT) AS SELECT u.id AS item_id, 1 AS priority FROM users u"
+    let tokens = lex(sql, "postgres")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    assert ctx.issues.is_empty()
+    let table = schema_lookup(ctx.reg, "recent") ?? ResolvedSchemaTable { name: "" }
+    assert table.temporary == .Some(true) && table.source_statement_index == .Some(3)
+    assert table.columns == [
+        ColumnSchema { name: "item_id", data_type: .Some("INTEGER") },
+        ColumnSchema { name: "priority", data_type: .Some("FLOAT") },
+    ]
+    assert schema_is_ddl_seeded(ctx.reg, "recent") && ctx.tracker.produced.lookup("recent") == .Some(3)
+    let owner = node_id("table", "recent")
+    let source = node_id("table", "users")
+    let field = column_id(.Some(owner.clone()), "item_id")
+    assert ctx.edge_ids.contains(edge_id(source, owner))
+    assert ctx.edge_ids.contains(edge_id(owner, field))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(source), "id"), field))
+    assert ctx.sink.is_none()
+}
+
+test "explicit view columns rename the schema and labels while retaining projected IDs" {
+    let ctx = ddl_test_context("postgres", .None)
+    let sql = r#"CREATE OR REPLACE TEMP VIEW public.Renamed ("UserID", DisplayName)
+        AS SELECT 7 AS original_id, 'text' AS original_name"#
+    let tokens = lex(sql, "postgres")
+    precollect_ddl(mut ctx, tokens, "CREATE_VIEW")
+    analyze_ddl(mut ctx, tokens, "CREATE_VIEW")
+    let name = "public.renamed"
+    assert ctx.issues.is_empty() && schema_is_ddl_seeded(ctx.reg, name)
+    assert relation_kind(ctx.tracker, name) == "view" && ctx.tracker.produced.lookup(name) == .Some(3)
+    let owner = node_id("view", name)
+    assert ctx.nodes[0].id == owner && ctx.nodes[0].label == "Renamed"
+    let id = column_id(.Some(owner.clone()), "original_id")
+    assert ctx.node_index.lookup(id) is .Some(i) && ctx.nodes[i].label == "userid"
+    assert ctx.edge_ids.contains(edge_id(owner, id))
+    let table = schema_lookup(ctx.reg, name) ?? ResolvedSchemaTable { name: "" }
+    assert table.temporary == .Some(true)
+    assert table.columns == [
+        ColumnSchema { name: "userid", data_type: .Some("FLOAT") },
+        ColumnSchema { name: "displayname", data_type: .Some("TEXT") },
+    ]
+}
+
+test "a view with mismatched arity retains every original projection name" {
+    let ctx = ddl_test_context("generic", .None)
+    let tokens = lex("CREATE VIEW IF NOT EXISTS v (x) AS (SELECT 1 AS a, 2 AS b)", "generic")
+    precollect_ddl(mut ctx, tokens, "CREATE_VIEW")
+    analyze_ddl(mut ctx, tokens, "CREATE_VIEW")
+    let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.len() == 2 && table.columns[0].name == "a" && table.columns[1].name == "b"
+    assert ctx.nodes[1].label == "a" && ctx.nodes[2].label == "b"
+}
+
+test "view column defaults preserve alias arity across dialects" {
+    for (dialect, names) in [
+        ("postgres", "first_col DEFAULT struct < x, second_col"),
+        ("bigquery", "first_col DEFAULT STRUCT<a INT64, b INT64>(1,2), second_col"),
+        ("clickhouse", "first_col INT, second_col INT"),
+    ] {
+        let ctx = ddl_test_context(dialect, .None)
+        let tokens = lex("CREATE VIEW v ($names) AS SELECT 1 AS one, 2 AS two", dialect)
+        precollect_ddl(mut ctx, tokens, "CREATE_VIEW")
+        analyze_ddl(mut ctx, tokens, "CREATE_VIEW")
+        assert ctx.nodes[1].label == "first_col" && ctx.nodes[2].label == "second_col"
+    }
+}
+
+test "a forward-declared table provides a complete layout to a view wildcard" {
+    let ctx = ddl_test_context("postgres", .None)
+    let view_sql = lex("CREATE VIEW summary (new_id, new_code) AS SELECT * FROM future", "postgres")
+    precollect_ddl(mut ctx, view_sql, "CREATE_VIEW")
+    ctx.index = 4
+    precollect_ddl(mut ctx, lex("CREATE TABLE future (id INTEGER, code VARCHAR(12))", "postgres"), "CREATE_TABLE")
+    ctx.index = 3
+    analyze_ddl(mut ctx, view_sql, "CREATE_VIEW")
+    let table = schema_lookup(ctx.reg, "summary") ?? ResolvedSchemaTable { name: "" }
+    assert table.source_statement_index == .Some(3)
+    assert table.columns == [
+        ColumnSchema { name: "new_id", data_type: .Some("INTEGER") },
+        ColumnSchema { name: "new_code", data_type: .Some("VARCHAR(12)") },
+    ]
+    assert ctx.issues.is_empty() && !ctx.tracker.produced.contains("future")
+}
+
+test "Redshift late binding and a post-name existence clause stay outside the projection" {
+    let ctx = ddl_test_context("redshift", .None)
+    let sql = "CREATE VIEW v IF NOT EXISTS (renamed) AS SELECT 7 AS original WITH NO SCHEMA BINDING"
+    let tokens = lex(sql, "redshift")
+    precollect_ddl(mut ctx, tokens, "CREATE_VIEW")
+    analyze_ddl(mut ctx, tokens, "CREATE_VIEW")
+    assert ctx.issues.is_empty()
+    let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [ColumnSchema { name: "renamed", data_type: .Some("FLOAT") }]
+}
+
+test "Snowflake table options can follow a CTAS projection or predicate" {
+    for query in [
+        "SELECT 1 AS x COPY GRANTS",
+        "(SELECT 1 AS x) WITH TAG (category='internal')",
+        "SELECT 1 AS x FROM src WHERE comment='keep' CHANGE_TRACKING=TRUE",
+        "SELECT 2 AS first_result AS SELECT 1 AS x",
+    ] {
+        let ctx = ddl_test_context("snowflake", .None)
+        let tokens = lex("CREATE TABLE t AS $query", "snowflake")
+        precollect_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+        analyze_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+        let table = schema_lookup(ctx.reg, "T") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns == [ColumnSchema { name: "X", data_type: .Some("FLOAT") }]
+        if query.contains("WHERE") {
+            finish_filters(mut ctx)
+            let source = ctx.node_index.get(node_id("table", "SRC"))?
+            assert ctx.nodes[source].filters[0].expression == "comment = 'keep'"
+        }
+    }
+}
+
+test "CREATE modifiers and named constraints distinguish identifiers from keywords" {
+    let ctx = ddl_test_context("generic", .None)
+    let view_sql = "CREATE ALGORITHM=MERGE DEFINER=temp SQL SECURITY DEFINER VIEW v AS SELECT 1 AS x"
+    let view = lex(view_sql, "generic")
+    let table = lex("CREATE TABLE t (code INT CONSTRAINT references CHECK (code > 0))", "generic")
+    precollect_ddl(mut ctx, view, "CREATE_VIEW")
+    precollect_ddl(mut ctx, table, "CREATE_TABLE")
+    analyze_ddl(mut ctx, view, "CREATE_VIEW")
+    assert schema_lookup(ctx.reg, "v") is .Some(v) && v.temporary.is_none()
+    assert schema_lookup(ctx.reg, "t") is .Some(t) && t.columns[0].foreign_key.is_none()
+}
+
+test "CTAS skips keyword-shaped identifiers before explicit or implicit queries" {
+    for sql in [
+        "CREATE TABLE t LIKE src.as (id INT) AS SELECT 1 AS x",
+        "CREATE TABLE t ON CLUSTER select SELECT 1 AS x",
+    ] {
+        let ctx = ddl_test_context("mysql", .None)
+        let tokens = lex(sql, "mysql")
+        precollect_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+        analyze_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+        let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns == [ColumnSchema { name: "x", data_type: .Some("FLOAT") }]
+        assert ctx.nodes[1].expression == .Some("1")
+    }
+}
+
+test "a conflicting CTAS emits a single statement-specific warning for the imported target" {
+    let ctx = ddl_test_context("generic", .Some(SchemaMetadata {
+        tables: [SchemaTable { name: "t", columns: [ColumnSchema { name: "external" }] }]
+    }))
+    let tokens = lex("CREATE TABLE t AS SELECT 1 AS id", "generic")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    assert ctx.issues == [Issue {
+        severity: "warning", code: "SCHEMA_CONFLICT", statement_index: .Some(3)
+        message: "CREATE TABLE AS for 't' conflicts with imported schema. Using imported schema (imported has 1 columns, CREATE TABLE AS has 1 columns)"
+        span: .Some(Span { start: 13, end: 14 })
+    }]
+    assert schema_lookup(ctx.reg, "t") is .Some(t) && t.columns[0].name == "external"
+    assert ctx.nodes[1].label == "id"
+}

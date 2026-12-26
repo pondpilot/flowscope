@@ -1,0 +1,201 @@
+namespace flowscope
+
+priv fn rel_record_join(mut ctx: Context, id: str) {
+    if ctx.current_join is .Some(kind) && !ctx.joins.contains(id) {
+        ctx.joins.insert(id.clone(), kind.clone())
+        if ctx.current_condition is .Some(condition) {
+            ctx.join_conditions.insert(id.clone(), condition.clone())
+        }
+    }
+}
+
+priv fn rel_in_scope(ctx: Context, canonical: str, enclosing: bool) -> bool {
+    if ctx.scopes.is_empty() { return false }
+    let first = if enclosing { 0 } else { ctx.scopes.len() - 1 }
+    for i in first..ctx.scopes.len() {
+        if ctx.scopes[i].registered_tables.contains(canonical) { return true }
+    }
+    false
+}
+
+// Scope.alias_instances stores zero-based positions in that scope's
+// relations list. Entries only append or update in place. Removing an
+// ambiguous column from ctx.nodes cannot invalidate these positions.
+priv fn rel_register_instance(mut ctx: Context, key: str, position: u64) -> bool {
+    let instances: u64 = 0
+    for scope in ctx.scopes { instances += scope.alias_instances.len() }
+    // Rust checks the cap before insertion, including a repeated key.
+    if instances >= 500 {
+        ctx.instance_limit_reached = true
+        return false
+    }
+    let last = ctx.scopes.len() - 1
+    ctx.scopes[last].alias_instances.insert(key.clone(), position)
+    true
+}
+
+/// Emit the instance warning once, after other statement diagnostics.
+pub fn finish_relation_warnings(mut ctx: Context) {
+    if !ctx.instance_limit_reached { return }
+    ctx.instance_limit_reached = false
+    ctx.issues.push(Issue {
+        severity: "warning", code: "MEMORY_LIMIT_EXCEEDED"
+        message: "Alias instance limit reached; lineage for some self-join aliases may be incomplete"
+        statement_index: .Some(ctx.index)
+    })
+}
+
+// A repeated reference can share the same graph node. A self-join or
+// shadowed alias with a distinct owner needs its own output list.
+priv fn rel_position(scope: Scope, key: str, relation: Relation) -> u64 {
+    if scope.alias_instances.lookup(key) is .Some(i) && scope.relations.get_view(i) is .Some(old) &&
+        old.id == relation.id && old.alias == relation.alias && old.canonical == relation.canonical {
+        return i
+    }
+    scope.relations.len()
+}
+
+priv fn rel_register(mut ctx: Context, move relation: Relation, derived: bool) {
+    ctx.table_node_ids.insert(relation.canonical.clone(), relation.id.clone())
+    if relation.alias is .Some(alias) { ctx.table_aliases.insert(alias.clone(), relation.canonical.clone()) }
+    if ctx.scopes.is_empty() { return }
+    let last = ctx.scopes.len() - 1
+    // The instance limit affects graph owners. Even an unbound table must
+    // participate in self-join detection, schema lookup and type inference.
+    let first = ctx.scopes[last].registered_tables.insert(relation.canonical.clone())
+    let key = if relation.alias is .Some(alias) { alias.clone() }
+        else if relation.kind == "cte" { relation.canonical.clone() }
+        else { simple_name(relation.canonical) }
+    let position = rel_position(ctx.scopes[last], key, relation)
+    if !derived && rel_register_instance(mut ctx, key, position) {
+        if relation.alias.is_none() && key != relation.canonical {
+            let _ = rel_register_instance(mut ctx, relation.canonical, position)
+        }
+    } else if relation.alias.is_some() {
+        // Explicit aliases also have an uncapped fallback that only fills
+        // absent keys. A previous instance keeps its identity on collision.
+        let _ = ctx.scopes[last].alias_instances.ensure(key, position)
+    } else if !first { return }
+    if position == ctx.scopes[last].relations.len() {
+        ctx.scopes[last].relations.push(move relation)
+    } else if derived {
+        ctx.scopes[last].relations[position] = move relation
+    }
+}
+
+priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>) -> Option<Relation> {
+    let resolution = resolve_table(ctx.reg, raw)
+    let canonical = resolution.canonical
+    if ctx.reg.dialect == "oracle" && upper(canonical) == "DUAL" { return .None }
+    let kind = relation_kind(ctx.tracker, canonical)
+    let label = simple_name(canonical)
+    let key = alias ?? raw.clone()
+    let id = if key != canonical && key != label && rel_in_scope(ctx, canonical, false) {
+        let scope_id = ctx.scopes[ctx.scopes.len() - 1].id
+        node_id(kind, "${canonical}::${key}::scope_$scope_id")
+    } else {
+        node_id(kind, canonical)
+    }
+    if !ctx.node_index.contains(id) {
+        let node = Node {
+            id: id.clone(), node_type: kind.clone(), label
+            qualified_name: .Some(canonical.clone())
+        }
+        let known = resolution.matched || ctx.tracker.kinds.contains(canonical) ||
+            ctx.tracker.produced.contains(canonical) || schema_has_no_known_tables(ctx.reg)
+        if ctx.reg.tables.get_view(canonical) is .Some(entry) {
+            node.resolution_source = .Some(entry.origin.clone())
+        } else if !known {
+            let metadata = std.json.object()
+            metadata.keys.push("placeholder")
+            metadata.values.push(.Bool(true))
+            node.metadata = .Some(metadata.finish())
+            node.resolution_source = .Some("unknown")
+            let span = rel_issue_span(ctx, tokens, canonical)
+            ctx.issues.push(Issue {
+                severity: "warning", code: "UNRESOLVED_REFERENCE"
+                message: "Table '$canonical' could not be resolved using provided schema metadata or search path"
+                statement_index: .Some(ctx.index), span
+            })
+        }
+        let _ = add_node(mut ctx, move node)
+        rel_record_join(mut ctx, id)
+    }
+    record_consumed(mut ctx, canonical)
+    .Some(Relation { canonical, id, kind, alias: alias.clone() })
+}
+
+// Only the second and later CTE instances need a separate graph. Materialize
+// their columns so ownership and filters can distinguish self-join aliases.
+priv fn rel_cte(mut ctx: Context, move cte: Relation, alias: Option<str>) -> Relation {
+    cte.alias = alias.clone()
+    let name = cte.canonical.clone()
+    if !rel_in_scope(ctx, name, true) {
+        rel_record_join(mut ctx, cte.id)
+        return move cte
+    }
+    let key = alias ?? name.clone()
+    let scope_id = ctx.scopes[ctx.scopes.len() - 1].id
+    let id = node_id("cte", "statement_${ctx.index}::scope_${scope_id}::${name}::$key")
+    if !ctx.node_index.contains(id) {
+        let _ = add_node(mut ctx, Node {
+            id: id.clone(), node_type: "cte", label: name.clone(), qualified_name: .Some(name.clone())
+        })
+        rel_record_join(mut ctx, id)
+        add_edge(mut ctx, Edge { source: cte.id.clone(), target: id.clone(), edge_type: "data_flow" })
+    }
+    // Derived aliases and earlier CTE instances can shadow the original
+    // definition. The visitor reuses an existing list under the same key.
+    let scope = ctx.scopes[ctx.scopes.len() - 1]
+    let i = scope.relations.len()
+    while i > 0 {
+        i -= 1
+        let other = scope.relations[i]
+        if other.kind != "cte" || (other.alias ?? other.canonical.clone()) != key { continue }
+        if ctx.ctes.get_view(other.canonical) is .Some(def) && def.id == other.id { continue }
+        cte.columns = other.columns.clone()
+        cte.id = id
+        return move cte
+    }
+    if column_named_outputs(ctx, name) is .Some(source) && source.id != cte.id {
+        cte.columns = source.columns.clone()
+    }
+    for column in mut cte.columns {
+        let column_node = Node {
+            id: column_id(.Some(id.clone()), column.name)
+            node_type: "column", label: column.name.clone()
+            qualified_name: .Some("$name.${column.name}")
+        }
+        if column.data_type is .Some(data_type) {
+            let metadata = std.json.object()
+            metadata.keys.push("data_type")
+            metadata.values.push(.Str(data_type.clone()))
+            column_node.metadata = .Some(metadata.finish())
+        }
+        let instance = add_node(mut ctx, move column_node)
+        add_edge(mut ctx, Edge { source: id.clone(), target: instance.clone(), edge_type: "ownership" })
+        add_edge(mut ctx, Edge { source: column.node_id.clone(), target: instance.clone(), edge_type: "data_flow" })
+        column.node_id = instance
+    }
+    cte.id = id
+    move cte
+}
+
+priv fn rel_source(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>, target: Option<str>) {
+    let relation = if ctx.ctes.lookup(raw) is .Some(cte) {
+        rel_cte(mut ctx, move cte, alias)
+    } else {
+        let .Some(regular) = rel_regular(mut ctx, tokens, raw, alias) else { return }
+        regular
+    }
+    if target is .Some(sink) {
+        let edge = Edge {
+            source: relation.id.clone(), target: sink.clone(), edge_type: "data_flow"
+            operation: ctx.operation.clone()
+            join_type: ctx.current_join.clone(), join_condition: ctx.current_condition.clone()
+        }
+        add_edge(mut ctx, move edge)
+    }
+    rel_source_span(mut ctx, tokens, raw, relation.id)
+    rel_register(mut ctx, move relation, false)
+}

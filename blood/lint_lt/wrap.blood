@@ -1,0 +1,184 @@
+namespace flowscope
+
+// Keep the established byte-based 300/280 split for very long source lines.
+// Other LT05 rewrites use character counts instead of byte counts.
+priv fn lt_legacy_split(line: str) -> str {
+    let start = line.len() - line.trim_start_view().len()
+    let result = ""
+    while line.len() - start > 300 {
+        let probe = line.floor_char_boundary(start + 280)
+        let cut = start + (line[start..probe].rfind(" ") ?? (probe - start))
+        if !result.is_empty() { result.push("\n") }
+        result.push(line[start..cut].trim_end_view())
+        result.push("\n")
+        start = line.len() - line[cut..].trim_start_view().len()
+    }
+    result.push(line[start..])
+    result
+}
+
+priv fn lt_inline_comment(line: str) -> u64 {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i + 1 < line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote {
+                if line.byte(i + 1) == quote { i += 1 } else { quote = 0 }
+            }
+        } else if b == '\'' || b == '"' {
+            quote = b
+        } else if b == '-' && line.byte(i + 1) == '-' { return i }
+        i += 1
+    }
+    line.len()
+}
+
+priv fn lt_rewrite_line(line: str, opts: LtLongOptions) -> Option<str> {
+    let trimmed = line.trim_start_view()
+    if trimmed.starts_with("--") || trimmed.starts_with("/*") || trimmed.starts_with("*") ||
+        trimmed.starts_with("{#") { return .None }
+    if line.len() > 300 { return .Some(lt_legacy_split(line)) }
+    if line.char_count() <= opts.limit { return .None }
+    let indent = line[..lt_skip_inline(line, 0)]
+    let comment = lt_inline_comment(line)
+    if comment < line.len() {
+        let prefix = line[..lt_nonspace_end(line[..comment])]
+        if !prefix.is_empty() && prefix.trim_view() != "," {
+            let code = if prefix.char_count() > opts.limit {
+                lt_rewrite_code(prefix, indent, opts.limit) ?? prefix.clone()
+            } else { prefix.clone() }
+            let note = line[comment..comment + lt_nonspace_end(line[comment..])]
+            if opts.comments_after { return .Some("$code\n$indent$note") }
+            return .Some("$indent$note\n$code")
+        }
+    }
+    lt_rewrite_code(line, indent, opts.limit)
+}
+
+priv fn lt_line_break(line: str, cut: u64, indent: str, continuation: bool) -> Option<str> {
+    if cut == 0 || cut >= line.len() { return .None }
+    let left = line[..cut].trim_end_view()
+    let right = line[cut..].trim_start_view()
+    if left.is_empty() || right.is_empty() { return .None }
+    let extra = if continuation { "    " } else { "" }
+    .Some("$left\n$indent$extra$right")
+}
+
+priv fn lt_rewrite_code(line: str, indent: str, limit: u64) -> Option<str> {
+    let text = lower(line)
+    let over = text.find(" over (") ?? text.len()
+    if over < text.len() {
+        if lt_window_modifier(line, text, indent, over) is .Some(output) { return .Some(output) }
+        if lt_window_alias(line, indent, over) is .Some(output) { return .Some(output) }
+    }
+    if !text.contains(" over ") {
+        let marker = text.find(") as ") ?? text.len()
+        if marker < text.len() { return lt_line_break(line, marker + 1, indent, true) }
+    }
+    let equals = text.find(") = ") ?? text.len()
+    if equals < text.len() { return lt_line_break(line, equals + 1, indent, false) }
+    let alias = text.rfind(" as ") ?? text.len()
+    if lt_line_break(line, alias, indent, true) is .Some(output) { return .Some(output) }
+    let clause = text.len()
+    for keyword in [" from ", " where ", " qualify ", " order by ", " group by ", " having ", " join "] {
+        clause = std.num.min(clause, text.find(keyword) ?? text.len())
+    }
+    if lt_line_break(line, clause, indent, false) is .Some(output) { return .Some(output) }
+    lt_wrap_space(line, indent, limit)
+}
+
+priv fn lt_text_close(line: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..line.len() {
+        if line.byte(i) == '(' { depth += 1 }
+        if line.byte(i) == ')' && depth > 0 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    line.len()
+}
+
+priv fn lt_window_modifier(line: str, text: str, indent: str, over: u64) -> Option<str> {
+    let at = text[..over].rfind(" ignore nulls") ?? (text[..over].rfind(" respect nulls") ?? over)
+    if at == over { return .None }
+    let func = line[..at].trim_end_view()
+    if func.is_empty() { return .None }
+    let modifier = line[at..over].trim_view()
+    let tail = line[over + 1..].trim_start_view()
+    let open = func.find("(") ?? func.len()
+    if func.ends_with(")") && open < func.len() && lt_text_close(func, open) + 1 == func.len() {
+        let head = func[..open].trim_end_view()
+        let inner = func[open + 1..func.len() - 1].trim_view()
+        if !head.is_empty() && inner.contains("(") && inner.contains(")") {
+            return .Some("$head(\n$indent    $inner\n$indent) $modifier\n$indent    $tail")
+        }
+    }
+    .Some("$func $modifier\n$indent    $tail")
+}
+
+priv fn lt_window_alias(line: str, indent: str, over: u64) -> Option<str> {
+    let open = over + 6
+    let close = lt_text_close(line, open)
+    if close >= line.len() { return .None }
+    let tail = line[close + 1..].trim_start()
+    if !lower(tail).contains("as ") { return .None }
+    let prefix = line[..over].trim_end_view()
+    let keyword = line[over..open].trim_view()
+    let inside = line[open + 1..close].trim()
+    if prefix.is_empty() || inside.is_empty() { return .None }
+    let order = lower(inside).find(" order by ") ?? inside.len()
+    let result = "$prefix\n$indent    $keyword (\n$indent        ${inside[..order].trim_view()}"
+    if order < inside.len() { result.push("\n$indent        ${inside[order + 1..].trim_start_view()}") }
+    result.push("\n$indent    )\n$indent    $tail")
+    .Some(result)
+}
+
+// Fall back to the last whitespace before the limit outside quoted text.
+// A doubled quote leaves the scanner in its current quote mode.
+priv fn lt_wrap_cut(text: str, limit: u64) -> u64 {
+    let cut: u64 = 0
+    let quote: u8 = 0
+    let col: u64 = 0
+    let skip = false
+    for (at, ch) in text.char_indices() {
+        if col >= limit { break }
+        col += 1
+        if skip {
+            skip = false
+            continue
+        }
+        if quote != 0 {
+            if text.byte(at) == quote {
+                if at + 1 < text.len() && text.byte(at + 1) == quote { skip = true }
+                else { quote = 0 }
+            }
+        } else if std.text.is_whitespace(ch) {
+            cut = at
+        } else if ch == '\'' || ch == '"' || ch == '`' {
+            quote = text.byte(at)
+        }
+    }
+    cut
+}
+
+priv fn lt_wrap_space(line: str, indent: str, limit: u64) -> Option<str> {
+    if lt_comment(line) || line.contains("*/") { return .None }
+    let remaining = line[indent.len()..].trim_end()
+    let output = ""
+    let prefix = indent.clone()
+    while limit >= prefix.len() + 8 && remaining.char_count() > limit - prefix.len() {
+        let cut = lt_wrap_cut(remaining, limit - prefix.len())
+        if cut == 0 { return .None }
+        let head = remaining[..cut].trim_end_view()
+        let tail = remaining[cut..].trim_start()
+        if head.is_empty() || tail.is_empty() { return .None }
+        output.push("$prefix$head\n")
+        remaining = move tail
+        prefix = "$indent    "
+    }
+    if output.is_empty() { return .None }
+    output.push("$prefix$remaining")
+    .Some(output)
+}

@@ -1,0 +1,246 @@
+namespace flowscope
+
+// A relation registered as s.t may be referenced as s.t or t, but not as
+// another_schema.t. A bare relation or alias can take any schema prefix.
+priv struct RfSources {
+    priv exact: Set<str> = []
+    priv bare: Set<str> = []
+    priv pseudo: bool = false
+    priv trigger: bool = false
+}
+
+// RF04–06 combine three distinct Rust visitors. A nested SELECT can expose
+// only its expression identifiers, or only declarations under a PIVOT.
+// COPY queries expose only CTE names.
+@derive(Copy, Eq)
+priv enum RfNames { All, Select, Expressions, Declarations, Ctes, None }
+
+priv struct RfScope {
+    priv sources: RfSources = RfSources {}
+    priv local: Set<str> = []
+    priv ancestors: Set<str> = []
+    priv aliases: Map<str, u64> = Map.new()
+    priv values: Set<str> = []
+    priv external: u64 = 0
+    priv normal: u64 = 0
+    priv factors: u64 = 0
+    priv prefix: str = ""
+    priv skip_style: bool = false
+    priv check_from: bool = true
+    priv check_qualification: bool = true
+    priv check_style: bool = true
+    priv names: RfNames = .All
+    priv visits: u64 = 1
+}
+
+@derive(Copy, Eq)
+priv enum RfRole {
+    Projection, Condition, Join, NestedJoin, Order, TableArg,
+    Derived, Wrapped, Lateral, Dml, Candidates, Expressions,
+}
+
+@derive(Copy)
+priv struct RfRange {
+    priv start: u64
+    priv end: u64
+    priv role: RfRole
+}
+
+priv struct RfBlock {
+    priv scope: RfScope = RfScope {}
+    priv expressions: Vec<RfRange> = []
+    priv table_suffix: Option<Span> = .None
+}
+
+priv struct RfTask {
+    priv start: u64
+    priv end: u64
+    priv scope: RfScope
+    priv orders: Vec<RfRange> = []
+}
+
+priv fn rf_add(mut block: RfBlock, start: u64, end: u64, role: RfRole) {
+    if start < end { block.expressions.push(RfRange { start, end, role }) }
+}
+
+// VALUES rows are expression lists. In a SELECT expression, (x, y) instead
+// represents a tuple, which is not traversed by the reference visitors.
+priv fn rf_rows(tokens: Vec<Token>, start: u64, end: u64, role: RfRole, mut block: RfBlock) {
+    let i = start
+    while i < end {
+        if tokens[i].text == "(" {
+            let close = rf_close(tokens, i, end)
+            rf_add(mut block, i + 1, close, role)
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+// The shared token depth counts parentheses. Array brackets also shield
+// commas and operators, but subscript expressions are not reference targets.
+priv fn rf_in_array(token: Token, mut depth: u64) -> bool {
+    if token.text == "[" { depth += 1 }
+    if depth == 0 { return false }
+    if token.text == "]" { depth -= 1 }
+    true
+}
+
+// STRUCT<x INT64, y STRING>(...) and LAMBDA x, i: ... both allow commas
+// at the enclosing expression's parenthesis depth.
+@derive(Copy)
+priv struct RfDelimiters {
+    priv brackets: u64 = 0
+    priv skip_until: u64 = 0
+}
+
+priv fn rf_delimited(tokens: Vec<Token>, i: u64, end: u64, dialect: str, mut state: RfDelimiters) -> bool {
+    if i < state.skip_until || rf_in_array(tokens[i], mut state.brackets) { return true }
+    if i + 1 < end && tokens[i].word("STRUCT") && tokens[i + 1].text == "<" {
+        let stop = fmt_type_end(tokens, i, end, dialect)
+        if stop < end && tokens[stop].text == "(" {
+            state.skip_until = stop
+            return true
+        }
+    }
+    if tokens[i].word("LAMBDA") && (dialect is "generic" | "duckdb" | "clickhouse" | "databricks") {
+        let param = i + 1
+        while param + 1 < end && tokens[param].ident() {
+            if tokens[param + 1].text == ":" {
+                state.skip_until = param + 1
+                return true
+            }
+            if tokens[param + 1].text != "," { break }
+            param += 2
+        }
+    }
+    false
+}
+
+// Derived tables start an isolated name scope unless marked LATERAL.
+// RF03 separately tracks the names in enclosing SELECTs to recognize
+// correlations, even when RF02 is configured to ignore external sources.
+priv fn rf_child(scope: RfScope, role: RfRole, rules: RfOptions, walk: RfWalk) -> RfScope {
+    let names: RfNames = if !walk.identifiers {
+        .None
+    } else if role == .Order || role == .Expressions || scope.names == .Expressions {
+        .Expressions
+    } else if role == .Wrapped || scope.names == .Declarations {
+        .Declarations
+    } else { .Select }
+    let child = RfScope {
+        ancestors: scope.ancestors.clone(),
+        check_from: walk.source,
+        check_qualification: walk.multi,
+        check_style: walk.style,
+        names,
+        // Rust visits ON subqueries via both the SELECT expressions and the
+        // table factors. Count both traversals without queuing a second tree.
+        visits: if role == .Join { scope.visits * 2 } else { scope.visits },
+    }
+    if role != .Dml && role != .Candidates {
+        for name in scope.local.items_view() { let _ = child.ancestors.insert(name.clone()) }
+    }
+    if role != .Derived && role != .Wrapped {
+        child.sources = scope.sources.clone()
+        if role != .Order { child.sources.pseudo = true }
+        if !rules.ignore_external {
+            child.external = if role == .Order { scope.external } else { scope.external + scope.normal }
+        }
+    }
+    move child
+}
+
+priv fn rf_alias(mut sources: RfSources, name: str) {
+    let clean = upper(rf_clean(name))
+    if clean.is_empty() { return }
+    let _ = sources.exact.insert(clean.clone())
+    let _ = sources.bare.insert(clean)
+}
+
+priv fn rf_parts(tokens: Vec<Token>, start: u64, end: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let i = start
+    while i < end {
+        for segment in unquote(tokens[i].text).split(".") {
+            let name = upper(rf_clean(segment))
+            if !name.is_empty() { parts.push(name) }
+        }
+        i += 2
+    }
+    move parts
+}
+
+priv fn rf_register_name(mut scope: RfScope, tokens: Vec<Token>, start: u64, end: u64) {
+    rf_register_parts(mut scope, rf_parts(tokens, start, end))
+}
+
+priv fn rf_register_parts(mut scope: RfScope, parts: Vec<str>) {
+    if parts.is_empty() { return }
+    let last = parts[parts.len() - 1]
+    let _ = scope.local.insert(last.clone())
+    let _ = scope.sources.exact.insert(last.clone())
+    if parts.len() == 1 {
+        let _ = scope.sources.bare.insert(last.clone())
+    } else {
+        let _ = scope.sources.exact.insert(std.text.join(parts, "."))
+    }
+}
+
+priv fn rf_pseudo(name: str, pseudo: bool, trigger: bool) -> bool {
+    (pseudo && (name == "EXCLUDED" || name == "INSERTED" || name == "DELETED")) ||
+        (trigger && (name == "NEW" || name == "OLD"))
+}
+
+priv fn rf_resolves(parts: Vec<str>, sources: RfSources, role: RfRole, rules: RfOptions) -> bool {
+    if parts.is_empty() { return true }
+    // Query-level ORDER BY inherits the FROM list but no new pseudo sources.
+    let pseudo = sources.pseudo || role != .Order
+    let first = sources.exact.contains(parts[0]) || rf_pseudo(parts[0], pseudo, sources.trigger)
+    if parts.len() == 1 {
+        return first || (rules.defer_fields && (pseudo || sources.exact.len() > 0))
+    }
+    if first && (rf_object_dialect(rules.dialect) || rules.dialect == "duckdb") { return true }
+    let last = parts[parts.len() - 1]
+    sources.bare.contains(last) || rf_pseudo(last, pseudo, sources.trigger) ||
+        sources.exact.contains(std.text.join(parts, "."))
+}
+
+priv fn rf_column_aliases(
+    tokens: Vec<Token>, start: u64, end: u64, definitions: bool, rules: RfOptions, mut out: RfFindings
+) {
+    if start >= end { return }
+    let depth = tokens[start].depth
+    for i in start..end {
+        if tokens[i].depth != depth || !tokens[i].ident() || (i > start && tokens[i - 1].text != ",") {
+            continue
+        }
+        if definitions {
+            match tokens[i].upper {
+                "CHECK" | "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "KEY" | "INDEX" | "LIKE" => continue,
+                _ => (),
+            }
+        }
+        rf_candidate(tokens[i], .ColumnAlias, rules, mut out)
+    }
+}
+
+priv fn rf_close(tokens: Vec<Token>, open: u64, end: u64) -> u64 {
+    std.num.min(matching_paren(tokens, open), end)
+}
+
+priv fn rf_next_keyword(tokens: Vec<Token>, start: u64, end: u64, depth: u64, keyword: str) -> u64 {
+    let cases: u64 = 0
+    for i in start..end {
+        if tokens[i].depth != depth || (i > start && tokens[i - 1].text == ".") { continue }
+        if tokens[i].word("CASE") { cases += 1 }
+        if tokens[i].word("END") && cases > 0 { cases -= 1 }
+        if cases == 0 && tokens[i].word(keyword) { return i }
+    }
+    end
+}
+
+priv fn rf_query_at(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+    start < end && (tokens[start].upper is "SELECT" | "WITH" | "VALUES" | "FROM")
+}

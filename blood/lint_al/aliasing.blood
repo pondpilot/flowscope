@@ -1,0 +1,175 @@
+namespace flowscope
+
+priv struct AlOptions {
+    priv implicit_table: bool
+    priv implicit_column: bool
+    priv allow_scalar: bool
+    priv table_case: str
+    priv unused_case: str
+    priv min_length: u64
+    priv max_length: u64
+    priv forbid: bool
+    priv column_case: str
+    priv self_case: str
+}
+
+priv fn al_option(doc: LintInput, code: str, key: str) -> std.json.Value {
+    lint_options(doc, code).get(key) ?? .Null
+}
+
+priv fn al_case(doc: LintInput, code: str) -> str {
+    let mode = lower(al_option(doc, code, "alias_case_check").as_str() ?? "")
+    match mode {
+        "case_sensitive" | "case_insensitive" | "quoted_cs_naked_upper" | "quoted_cs_naked_lower" => mode,
+        _ => "dialect",
+    }
+}
+
+priv fn al_options(doc: LintInput) -> AlOptions {
+    AlOptions {
+        implicit_table: lower(al_option(doc, "LINT_AL_001", "aliasing").as_str() ?? "") == "implicit",
+        implicit_column: lower(al_option(doc, "LINT_AL_002", "aliasing").as_str() ?? "") == "implicit",
+        allow_scalar: al_option(doc, "LINT_AL_003", "allow_scalar").as_bool() ?? true,
+        table_case: al_case(doc, "LINT_AL_004"),
+        unused_case: al_case(doc, "LINT_AL_005"),
+        min_length: al_option(doc, "LINT_AL_006", "min_alias_length").as_u64() ?? 0,
+        max_length: al_option(doc, "LINT_AL_006", "max_alias_length").as_u64() ?? std.u64.MAX,
+        forbid: al_option(doc, "LINT_AL_007", "force_enable").as_bool() ?? false,
+        column_case: al_case(doc, "LINT_AL_008"),
+        self_case: al_case(doc, "LINT_AL_009"),
+    }
+}
+
+priv struct AlStatement {
+    priv index: u64
+    priv first: u64
+    priv end: u64
+    priv offset: u64
+    priv original: Vec<Token> = []
+    priv tokenizer_failed: bool = false
+    priv reparsed: bool = false
+}
+
+priv struct AlFindings {
+    priv duplicate_table: bool = false
+    priv duplicate_column: bool = false
+    priv forbidden: bool = false
+    priv unused: Vec<(u64, str)> = []
+    priv self_aliases: Vec<u64> = []
+    priv issues: Vec<Issue> = []
+}
+
+pub fn lint_al(doc: LintInput, mut issues: Vec<Issue>) {
+    if (doc.dialect is "bigquery" | "clickhouse") && doc.sql.contains("\\") &&
+        (doc.tokens.any { t => al_escaped(t, false) }) {
+        let parsed = doc.clone()
+        for t in mut parsed.tokens {
+            if al_escaped(t, true) {
+                t.text = al_recover_identifier(t.text)
+                t.upper = upper(t.text)
+            }
+        }
+        al_lint_input(parsed, true, mut issues)
+    } else {
+        al_lint_input(doc, false, mut issues)
+    }
+}
+
+priv fn al_lint_input(doc: LintInput, recovered: bool, mut issues: Vec<Issue>) {
+    let options = al_options(doc)
+    if doc.spans.is_empty() {
+        let stmt = AlStatement { index: 0, first: 0, end: doc.tokens.len(), offset: 0 }
+        if options.forbid && doc.dialect == "mssql" && !doc.tokens.is_empty() {
+            al_fallback_forbid(doc, stmt, mut issues)
+        }
+        if al_fragment_duplicates(doc.sql, options.column_case) {
+            issues.push(al_duplicate_column_issue(stmt))
+        }
+        return
+    }
+    let reparsed = al_separate_statements(doc)
+    let ranges = lint_query_ranges(doc)
+    for index in 0..doc.spans.len() {
+        let span = doc.spans[index]
+        let (first, pos) = ranges[index]
+        if first == pos { continue }
+        let stmt = AlStatement { index, first, end: pos, offset: span.start, reparsed }
+        if recovered {
+            stmt.original = lex_primary(doc.sql[span.start..span.end], doc.dialect)
+            stmt.tokenizer_failed = lex_failed(stmt.original, doc.dialect)
+            stmt.original.retain { token => token.kind != "comment" }
+            for token in mut stmt.original {
+                token.start += span.start
+                token.end += span.start
+            }
+        } else if reparsed && span.start > 0 {
+            stmt.original = doc.tokens.slice(first, pos)
+        }
+        let found = AlFindings {}
+        al_walk(doc, options, stmt, mut found)
+        if found.duplicate_table {
+            found.issues.push(al_issue(stmt, "LINT_AL_004", "Table aliases should be unique within a statement."))
+        }
+        if found.duplicate_column || (doc.tokens[pos - 1].text == "," &&
+            al_fragment_duplicates(doc.sql[span.start..span.end], options.column_case)) {
+            found.issues.push(al_duplicate_column_issue(stmt))
+        }
+        if !found.unused.is_empty() {
+            // AL05 visits CTEs and derived queries before their enclosing
+            // SELECT. Their earlier closing tokens preserve that order.
+            found.unused.sort_by_key { entry => entry.0 }
+            al_emit_unused(doc, options, stmt, found.unused, mut found.issues)
+        }
+        if options.forbid && !found.forbidden && doc.dialect == "mssql" {
+            al_fallback_forbid(doc, stmt, mut found.issues)
+        }
+        al_emit_self(doc, options, stmt, found.self_aliases, mut found.issues)
+        issues.append_move(move found.issues)
+    }
+}
+
+priv fn al_issue(stmt: AlStatement, code: str, message: str) -> Issue {
+    let severity = match code {
+        "LINT_AL_001" | "LINT_AL_004" | "LINT_AL_005" | "LINT_AL_008" => "warning",
+        _ => "info",
+    }
+    Issue { severity, code: code.clone(), message: message.clone(), statement_index: .Some(stmt.index) }
+}
+
+priv fn al_patch(start: u64, end: u64, replacement: str) -> IssuePatchEdit {
+    IssuePatchEdit { span: Span { start, end }, replacement: replacement.clone() }
+}
+
+priv fn al_safe(move edits: Vec<IssuePatchEdit>) -> Option<IssueAutofix> {
+    if edits.is_empty() { return .None }
+    .Some(IssueAutofix { applicability: "safe", edits: move edits })
+}
+
+priv fn al_alias_token(token: Token) -> bool {
+    token.ident() || (token.kind == "string" && (token.text.starts_with("'") || token.text.starts_with("\"")))
+}
+
+priv fn al_fold(name: str, quoted: bool, mode: str) -> str {
+    match mode {
+        "case_insensitive" => upper(name),
+        "quoted_cs_naked_upper" if !quoted => upper(name),
+        "quoted_cs_naked_lower" if !quoted => lower(name),
+        _ => name.clone(),
+    }
+}
+
+// In dialect mode AL04 and AL08 require an exact match whenever *either*
+// identifier is quoted. A single folded key cannot implement this relation.
+priv struct AlNames {
+    priv exact: Set<str> = []
+    priv naked: Set<str> = []
+}
+
+priv fn al_duplicate(mut seen: AlNames, token: Token, mode: str) -> bool {
+    al_duplicate_name(mut seen, unquote(token.text), token.kind != "word", mode)
+}
+
+priv fn al_duplicate_name(mut seen: AlNames, name: str, quoted: bool, mode: str) -> bool {
+    if mode == "dialect" && !quoted && !seen.naked.insert(upper(name)) { return true }
+    !seen.exact.insert(al_fold(name, quoted, mode))
+}

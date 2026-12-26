@@ -1,0 +1,147 @@
+namespace flowscope
+
+/// Non-query statement handlers receive one validated, semicolon-free statement.
+/// Administrative statements (including TRUNCATE) do not contribute lineage.
+pub fn analyze_dml(mut ctx: Context, tokens: Vec<Token>, kind: str) {
+    if tokens.is_empty() { return }
+    match kind {
+        "INSERT" => dml_insert(mut ctx, tokens),
+        "UPDATE" => dml_update(mut ctx, tokens),
+        "DELETE" => dml_delete(mut ctx, tokens),
+        "MERGE" => dml_merge(mut ctx, tokens),
+        "DROP" => dml_drop(mut ctx, tokens),
+        "ALTER_TABLE" => dml_alter(mut ctx, tokens),
+        "COPY" => dml_copy(mut ctx, tokens),
+        "UNLOAD" => dml_unload(mut ctx, tokens),
+        _ => (),
+    }
+}
+
+priv fn dml_at(t: Vec<Token>, i: u64) -> view str {
+    if i < t.len() { t[i].upper } else { "" }
+}
+
+// CASE may be an ordinary table or column name. Only skip a complete
+// expression, so its internal commas and WHEN arms stay in the same item.
+priv fn dml_step(t: Vec<Token>, i: u64, end: u64) -> u64 {
+    let next = infer_step(t, i, end)
+    if t[i].word("CASE") && !t[next - 1].word("END") { return i + 1 }
+    next
+}
+
+priv fn dml_find(t: Vec<Token>, start: u64, end: u64, key: str) -> u64 {
+    let i = start
+    while i < end {
+        if t[i].word(key) && (i == start || t[i - 1].text != ".") { return i }
+        i = dml_step(t, i, end)
+    }
+    end
+}
+
+priv fn dml_list(t: Vec<Token>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let item = start
+    let i = start
+    while i < end {
+        if t[i].text == "," {
+            if item < i { ranges.push((item, i)) }
+            item = i + 1
+        }
+        i = dml_step(t, i, end)
+    }
+    if item < end { ranges.push((item, end)) }
+    move ranges
+}
+
+// INSERT, COPY and RENAME use the declared spelling directly, without
+// search-path resolution or schema expansion.
+priv fn dml_table(mut ctx: Context, t: Vec<Token>, raw: str, canonical: str, produced: bool) -> str {
+    let label = simple_name(raw)
+    let id = add_node(mut ctx, Node {
+        id: node_id("table", canonical)
+        node_type: "table"
+        label
+        qualified_name: .Some(canonical.clone())
+    })
+    rel_source_span(mut ctx, t, raw, id)
+    if produced {
+        let kind = relation_kind(ctx.tracker, canonical)
+        record_produced(mut ctx, canonical, kind)
+    } else {
+        record_consumed(mut ctx, canonical)
+    }
+    move id
+}
+
+// Stage paths and table-producing functions are object names in sqlparser,
+// even though they span several non-identifier tokens. Their spelling must
+// match the displayed name, including the positions of argument separators.
+priv fn dml_extended_span(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, raw: str, id: str) {
+    if start >= end || !(t[start].text.starts_with("@") ||
+        ((t[start].upper is "IDENTIFIER" | "FUNCTION") && raw.contains("("))) { return }
+    let base = t[start].start
+    let last = t[end - 1].end
+    if base + raw.len() != last { return }
+    for i in start..end {
+        let a = t[i].start - base
+        let b = t[i].end - base
+        if !raw.is_char_boundary(a) || !raw.is_char_boundary(b) ||
+            !std.text.eq_ignore_ascii_case(raw[a..b], t[i].text) { return }
+    }
+    add_name_span(mut ctx, id, Span { start: last - simple_name(raw).len(), end: last })
+}
+
+priv fn dml_conflict(t: Vec<Token>) -> u64 {
+    if dml_at(t, 1) == "OR" && (dml_at(t, 2) is "ABORT" | "ROLLBACK" | "FAIL" | "IGNORE" | "REPLACE") {
+        return 3
+    }
+    if dml_at(t, 1) == "REPLACE" { 2 } else { 1 }
+}
+
+priv fn dml_insert(mut ctx: Context, t: Vec<Token>) {
+    let i = dml_conflict(t)
+    if ctx.reg.dialect is "generic" | "mysql" {
+        if dml_at(t, i) is "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" { i += 1 }
+        if dml_at(t, i) == "IGNORE" { i += 1 }
+    }
+    if dml_at(t, i) == "OVERWRITE" { i += 1 }
+    if dml_at(t, i) == "INTO" { i += 1 }
+    if dml_at(t, i) == "LOCAL" { i += 1 }
+    if dml_at(t, i) == "DIRECTORY" { return }
+    if dml_at(t, i) == "TABLE" { i += 1 }
+    let end = ddl_name_end(t, i, ctx.reg.dialect)
+    if i >= end { return }
+    let raw = if ctx.reg.dialect == "clickhouse" && t[i].word("FUNCTION") {
+        let open = ddl_name_end(t, i + 1, ctx.reg.dialect)
+        if open >= t.len() || t[open].text != "(" { return }
+        end = infer_step(t, open, t.len())
+        "FUNCTION ${format_sql(t, i + 1, end, ctx.reg.dialect)}"
+    } else { ddl_name(t, i, end, ctx.reg.dialect) }
+    let canonical = normalize_table(ctx.reg, raw)
+    let target = dml_table(mut ctx, t, raw, canonical, true)
+    dml_extended_span(mut ctx, t, i, end, raw, target)
+
+    // Skip target columns, aliases and partition specs. A parenthesized
+    // SELECT is a source query, distinct from a target column list.
+    i = end
+    if dml_at(t, i) == "AS" { i += 2 }
+    while i < t.len() {
+        match t[i].upper {
+            "SELECT" | "WITH" | "VALUES" | "VALUE" | "FROM" | "TABLE" => break,
+            "DEFAULT" | "RETURNING" | "SET" | "FORMAT" | "SETTINGS" => return,
+            "(" if dml_at(t, i + 1) is "SELECT" | "WITH" | "VALUES" | "(" => break,
+            _ => i = infer_step(t, i, t.len()),
+        }
+    }
+    if i >= t.len() { return }
+    let source_end = t.len()
+    for j in i + 1..t.len() {
+        if t[j].depth != t[i].depth || !query_after_value(t, j, i + 1) { continue }
+        if t[j].word("RETURNING") || (t[j].word("ON") &&
+            (dml_at(t, j + 1) is "CONFLICT" | "DUPLICATE")) {
+            source_end = j
+            break
+        }
+    }
+    let _ = analyze_query(mut ctx, t, i, source_end, .Some(target))
+}

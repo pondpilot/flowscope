@@ -1,0 +1,135 @@
+namespace flowscope_cli
+
+priv fn object(values: Map<str, std.json.Value>) -> std.json.Value {
+    let obj = std.json.object()
+    for key in values.keys_view() {
+        if values.lookup(key) is .Some(v) { obj.push(key, v) }
+    }
+    obj.finish()
+}
+
+priv fn template_config(args: Args) -> Option<std.json.Value> {
+    let .Some(mode) = args.template else { return .None }
+    let values: Map<str, std.json.Value> = Map.new()
+    for item in args.template_vars {
+        let eq = item.find("=") ?? item.len()
+        if eq == item.len() { continue }
+        let key = item[0..eq].trim()
+        if key.is_empty() { continue }
+        let raw = item[eq + 1..item.len()].trim()
+        let value = std.json.Value.parse(raw) ?? std.json.Value.Str { value: raw.clone() }
+        values.insert(key.clone(), move value)
+    }
+    let config = std.json.object()
+    config.push("mode", .Str { value: mode.clone() })
+    config.push("context", object(values))
+    .Some(config.finish())
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "Failed to read file: $path ($kind)" }
+        std.Malformed { .. } => fail Problem { message: "Expected UTF-8 in file: $path" }
+    }
+}
+
+// Explicit operands may have any extension. Inside directories, only regular
+// .sql files are visited. A symlink must never turn a walk into a cycle.
+priv fn sql_paths(paths: Vec<str>, ignore: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let names: Set<str> = Set.new()
+    for path in paths {
+        let info = match try std.sys.Fs.stat(path) {
+            .Ok(stat) => stat
+            .Err(e) => fail Problem { message: "Failed to read file metadata: $path (${e.kind})" }
+        }
+        if info.kind != .Dir {
+            names.insert(path.clone())
+            continue
+        }
+        let options = walk.Options.new([path.clone()])
+        options.hidden = true
+        options.gitignore = .Always
+        options.no_ignore = !ignore
+        options.enter_git = !ignore
+        if ignore { options.global_ignore = walk.resolve_global_ignore_env() }
+        let files = walk.Walk.new(options)
+        while files.next() is .Some(entry) {
+            if entry.kind == .File && flowscope.lower(entry.name).ends_with(".sql") {
+                names.insert(entry.path.clone())
+            }
+        }
+        if !files.all_errors().is_empty() { fail Problem { message: "Failed to read directory: ${files.all_errors()[0]}" } }
+    }
+    let sorted = std.slice.to_vec(names.items_view())
+    sorted.sort()
+    sorted
+}
+
+priv fn read_inputs(args: Args) -> Vec<flowscope.FileSource> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Problem } {
+    if args.files.is_empty() {
+        let sql = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "Failed to read from stdin ($kind)" }
+            std.Malformed { .. } => fail Problem { message: "Expected UTF-8 on stdin" }
+        }
+        return [flowscope.FileSource { name: "<stdin>.sql", content: move sql }]
+    }
+    let paths = if args.lint { sql_paths(args.files, !args.no_respect_gitignore)? } else { args.files.clone() }
+    if paths.is_empty() { fail Problem { message: "No .sql files found in provided directories" } }
+    read_paths(paths)?
+}
+
+priv fn read_paths(paths: Vec<str>) -> Vec<flowscope.FileSource> needs { std.sys.Fs } fails { Problem } {
+    let inputs: Vec<flowscope.FileSource> = []
+    for path in paths {
+        inputs.push(flowscope.FileSource { name: path.clone(), content: read_file(path)? })
+    }
+    inputs
+}
+
+priv fn schema_from_ddl(sql: str, dialect: str) -> flowscope.SchemaMetadata fails { Problem } {
+    let ddl = flowscope.AnalyzeRequest {
+        sql: "", dialect: dialect.clone(), schema: .Some(flowscope.SchemaMetadata { allow_implied: true }),
+        files: .Some([flowscope.FileSource { name: "schema.sql", content: sql.clone() }])
+    }
+    let result = flowscope.analyze_at(ddl, 0)
+    if result.summary.has_errors {
+        let message = "Failed to parse schema DDL:"
+        for issue in result.issues {
+            if issue.severity == "error" { message.push("\n[${issue.code}] ${issue.message}") }
+        }
+        fail Problem { message: move message }
+    }
+    let .Some(resolved) = result.resolved_schema else {
+        fail Problem { message: "Schema DDL produced no table definitions" }
+    }
+    let schema = flowscope.SchemaMetadata { allow_implied: false }
+    for table in resolved.tables {
+        let columns = table.columns.clone()
+        for column in mut columns { column.origin = .None }
+        schema.tables.push(flowscope.SchemaTable {
+            catalog: table.catalog.clone(), schema: table.schema.clone(), name: table.name.clone(), columns: move columns
+        })
+    }
+    schema
+}
+
+priv fn make_request(dialect: str, sources: Vec<flowscope.FileSource>, schema: Option<flowscope.SchemaMetadata>,
+                     template: Option<std.json.Value>) -> flowscope.AnalyzeRequest {
+    let request = flowscope.AnalyzeRequest { sql: "", dialect: dialect.clone(), schema: schema.clone(), template_config: template.clone() }
+    if sources.len() == 1 {
+        request.sql = sources[0].content.clone()
+        request.source_name = .Some(sources[0].name.clone())
+    } else { request.files = .Some(sources.clone()) }
+    request
+}
+
+test "DDL and typed template arguments are usable as analysis inputs" {
+    let schema = schema_from_ddl("CREATE TABLE events (id INTEGER PRIMARY KEY, note TEXT)", "postgres")?
+    assert schema.tables[0].columns[0].is_primary_key == .Some(true)
+    assert !schema.allow_implied
+    assert (try schema_from_ddl("CREATE TABLE (", "postgres")).is_err()
+    let args = cli.parse<Args>(["--template", "jinja", "--template-var=n=3", "--template-var=k=value", "--template-var=n=4"])?
+    let config = template_config(args) ?? .Null
+    assert std.json.encode(config).contains("\"n\":4")
+    assert std.json.encode(config).contains("\"k\":\"value\"")
+}

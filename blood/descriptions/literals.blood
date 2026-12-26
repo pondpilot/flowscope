@@ -1,0 +1,103 @@
+namespace flowscope
+
+// A COMMENT ON statement takes a literal string (or NULL). Inline options
+// use a different SQL grammar and can accept a dollar-quoted string.
+priv fn desc_statement_value(token: Token, dialect: str) -> Option<str> {
+    if token.word("NULL") { return .Some("") }
+    if token.ident() { return .Some(unquote(token.text)) }
+    if dialect == "postgres" || dialect == "generic" {
+        if token.upper.starts_with("E'") { return desc_string(token.text[1..token.text.len()].clone(), "E") }
+        if token.upper.starts_with("U&'") { return desc_string(token.text[2..token.text.len()].clone(), "U&") }
+    }
+    desc_inline_value(token, dialect, false)
+}
+
+priv fn desc_inline_value(token: Token, dialect: str, dollar: bool) -> Option<str> {
+    if token.kind != "string" { return .None }
+    let raw = token.text
+    if dollar && raw.starts_with(r"$") && dialect != "mysql" && dialect != "hive" && dialect != "sqlite" {
+        let width = (raw.find_from(r"$", 1) ?? raw.len()) + 1
+        if 2 * width > raw.len() || !raw.ends_with(raw[0..width]) { return .None }
+        return .Some(raw[width..raw.len() - width].clone())
+    }
+    desc_string(raw, dialect)
+}
+
+priv fn desc_string(raw: str, mode: str) -> Option<str> {
+    if raw.len() < 2 || !raw.starts_with("'") || !raw.ends_with("'") { return .None }
+    let backslash = mode == "E" || mode == "U&" || lex_backslash(mode)
+    if !backslash || !raw.contains("\\") { return .Some(unquote(raw)) }
+
+    let text = raw[1..raw.len() - 1]
+    let result = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        i += ch.len
+        if ch.c == '\\' {
+            if i == text.len() { return .None }
+            let .Some(code) = desc_escape(text, mut i, mode) else { return .None }
+            if mode == "E" && code == 0 { return .None }
+            result.push_scalar(code)
+        } else {
+            if ch.c == '\'' && i < text.len() && text.byte(i) == '\'' { i += 1 }
+            result.push_char(ch.c)
+        }
+    }
+    .Some(result)
+}
+
+priv fn desc_escape(text: str, mut i: u64, mode: str) -> Option<u32> {
+    let ch = std.text.decode_char(text, i)
+    if mode == "U&" && ch.c != '\\' {
+        let width: u64 = if ch.c == '+' { 6 } else { 4 }
+        if ch.c == '+' { i += 1 }
+        return desc_codepoint(text, mut i, width, 16)
+    }
+    if mode == "E" && ch.c >= '0' && ch.c <= '7' {
+        return desc_codepoint(text, mut i, 3, 8)
+    }
+    i += ch.len
+    match ch.c {
+        'b' => .Some(8),
+        'f' => .Some(12),
+        'n' => .Some('\n'),
+        'r' => .Some('\r'),
+        't' => .Some('\t'),
+        'u' if mode == "E" => desc_codepoint(text, mut i, 4, 16),
+        'U' if mode == "E" => desc_codepoint(text, mut i, 8, 16),
+        'x' if mode == "E" => desc_codepoint(text, mut i, 2, 16),
+        '0' if mode != "E" => .Some(0),
+        'a' if mode != "E" => .Some(7),
+        'Z' if mode != "E" => .Some(26),
+        '%' | '_' if mode == "mysql" => {
+            i -= 1
+            .Some('\\')
+        },
+        _ => .Some(ch.c),
+    }
+}
+
+// PostgreSQL byte escapes take up to two hex or three octal digits. Unicode
+// escapes take an exact number of digits and must denote a Unicode scalar.
+priv fn desc_codepoint(text: str, mut i: u64, width: u64, radix: u8) -> Option<u32> {
+    let start = i
+    // sqlparser reads E-string \u and \U with unsigned integer parsing.
+    // An optional leading plus consumes one of the four or eight positions.
+    if (width == 4 || width == 8) && i < text.len() && text.byte(i) == '+' { i += 1 }
+    let value: u32 = 0
+    while i < text.len() && i - start < width {
+        let digit = std.num.digit_value(text.byte(i))
+        if digit >= radix { break }
+        value = value * radix.to_u32() + digit.to_u32()
+        i += 1
+    }
+    if width < 4 {
+        if i == start { return .Some('x') }
+        value &= 255
+        if value > 127 { return .None }
+    } else if i - start != width || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+        return .None
+    }
+    .Some(value)
+}

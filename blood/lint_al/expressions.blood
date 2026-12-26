@@ -1,0 +1,97 @@
+namespace flowscope
+
+priv struct AlExpressions {
+    priv skip: Map<u64, u64>
+    priv wildcard_prefixes: Vec<u64> = []
+}
+
+// The shared SELECT visitor and the AL05 prefix collector visit many of the
+// same expression variants. Record ranges they both leave opaque so a nested
+// SELECT or qualified identifier there cannot leak into the current scope.
+@derive(Copy)
+priv struct AlGroup {
+    priv start: u64
+    priv tuple_candidate: bool
+    priv call: bool
+    priv skip: bool = false
+    priv order: Option<u64> = .None
+}
+
+priv fn al_expression_skips(tokens: Vec<Token>, query: AlQuery) -> Map<u64, u64> {
+    let skip: Map<u64, u64> = []
+    let groups: Vec<AlGroup> = []
+    let i = query.start + 1
+    while i < query.end {
+        let t = tokens[i]
+        if t.text is "[" | "{" {
+            let start = i
+            let nesting: u64 = 1
+            i += 1
+            while i < query.end && nesting > 0 {
+                if tokens[i].text is "[" | "{" { nesting += 1 }
+                if tokens[i].text is "]" | "}" { nesting -= 1 }
+                i += 1
+            }
+            skip.insert(start, i)
+            continue
+        }
+        if t.text == "(" {
+            let prev = tokens[i - 1]
+            let subquery = i + 1 < query.end && al_query_start(tokens[i + 1])
+            let tuple = !subquery && (!prev.ident() || (prev.upper is "SELECT" | "WHERE" | "ON" | "WHEN" |
+                "THEN" | "ELSE" | "BY" | "AND" | "OR" | "HAVING" | "QUALIFY" | "OVERLAPS"))
+            let call = !subquery && !tuple && !(prev.upper is "OVER" | "GROUP" | "AS" | "IN")
+            let opaque = prev.upper is "TRIM" | "EXTRACT" | "POSITION" | "SUBSTRING" | "SUBSTR" |
+                "OVERLAY" | "CEIL" | "FLOOR" | "CONVERT" | "STRUCT" | "MATCH_CONDITION"
+            groups.push(AlGroup { start: i, tuple_candidate: tuple, call, skip: opaque })
+        } else if t.text == ")" {
+            if groups.try_pop() is .Some(group) {
+                if group.skip || (i + 1 < query.end && tokens[i + 1].text == ".") {
+                    skip.insert(group.start, i + 1)
+                } else if group.order is .Some(order) {
+                    // ORDER BY inside the argument list differs from the
+                    // ordering clause on a window or WITHIN GROUP.
+                    skip.insert(order, i)
+                }
+            }
+        } else if !groups.is_empty() && (t.text == "," || t.word("ORDER")) {
+            let top = groups.len() - 1
+            if t.text == "," && groups[top].tuple_candidate { groups[top].skip = true }
+            if t.word("ORDER") && groups[top].call { groups[top].order = .Some(i) }
+        }
+        i += 1
+    }
+    al_skip_predicates(tokens, query, mut skip)
+    move skip
+}
+
+// IS NULL, BETWEEN and IN are traversed. LIKE and the other IS predicates
+// are not. Stop at adjacent conditions even for a compound left operand.
+priv fn al_skip_predicates(tokens: Vec<Token>, query: AlQuery, mut skip: Map<u64, u64>) {
+    for i in query.start + 1..query.end {
+        let t = tokens[i]
+        if t.word("IS") {
+            let next = i + 1
+            if next < query.end && tokens[next].word("NOT") { next += 1 }
+            if next >= query.end || !(tokens[next].upper is "TRUE" | "FALSE" | "UNKNOWN" | "DISTINCT") { continue }
+        } else if t.word("AT") {
+            if i + 2 >= query.end || !tokens[i + 1].word("TIME") || !tokens[i + 2].word("ZONE") { continue }
+        } else if !(t.upper is "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR") {
+            continue
+        }
+        let lo = i
+        while lo > query.start + 1 && !al_predicate_boundary(tokens[lo - 1], t.depth) { lo -= 1 }
+        let hi = i + 1
+        while hi < query.end {
+            if al_predicate_boundary(tokens[hi], t.depth) &&
+                !(tokens[hi].word("FROM") && tokens[hi - 1].word("DISTINCT")) { break }
+            hi += 1
+        }
+        skip.insert(lo, hi)
+    }
+}
+
+priv fn al_predicate_boundary(t: Token, depth: u64) -> bool {
+    t.depth < depth || (t.depth == depth && (al_clause(t) ||
+        (t.upper is "," | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" | "END" | "SELECT" | "ON" | "JOIN" | "AS")))
+}

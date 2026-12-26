@@ -4,10 +4,10 @@ const wasmModuleMock = vi.hoisted(() => ({
   default: vi.fn(async () => undefined),
   analyze_sql_json: vi.fn(),
   set_panic_hook: vi.fn(),
-  __wbindgen_free: vi.fn(),
+  cleanup: vi.fn(),
 }));
 
-vi.mock('../src/wasm/flowscope_wasm', () => wasmModuleMock);
+vi.mock('../wasm/flowscope_wasm.js', () => wasmModuleMock);
 
 async function loadLoader() {
   return import('../src/wasm-loader');
@@ -26,7 +26,7 @@ describe('wasm-loader', () => {
     }
     wasmModuleMock.analyze_sql_json.mockImplementation(() => JSON.stringify({}));
     wasmModuleMock.set_panic_hook.mockClear();
-    wasmModuleMock.__wbindgen_free.mockClear();
+    wasmModuleMock.cleanup.mockClear();
   });
 
   afterEach(() => {
@@ -162,7 +162,7 @@ describe('wasm-loader', () => {
     await loader.initWasm();
     await loader.cleanupWasm();
 
-    expect(wasmModuleMock.__wbindgen_free).toHaveBeenCalledTimes(1);
+    expect(wasmModuleMock.cleanup).toHaveBeenCalledTimes(1);
     expect(loader.isWasmInitialized()).toBe(false);
   });
 

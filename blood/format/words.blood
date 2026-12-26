@@ -1,0 +1,241 @@
+namespace flowscope
+
+// A single-quoted literal at the start of a frame bound parses as an
+// interval. Quotes inside the bound's expression retain their usual role.
+priv fn fmt_frame_interval(tokens: Vec<Token>, i: u64, scope: FmtScope, dialect: str) -> bool {
+    if i <= scope.start || scope.cases > 0 || !tokens[i].text.starts_with("'") ||
+        (dialect == "bigquery" && tokens[i].text.starts_with("'''")) { return false }
+    let prev = tokens[i - 1].upper
+    if prev is "RANGE" | "ROWS" | "GROUPS" { return true }
+    if i < scope.start + 2 { return false }
+    let before = tokens[i - 2].upper
+    (prev == "BETWEEN" && (before is "RANGE" | "ROWS" | "GROUPS")) ||
+        (prev == "AND" && (before is "ROW" | "PRECEDING" | "FOLLOWING"))
+}
+
+priv fn fmt_date_field(word: str) -> bool {
+    word is "YEAR" | "YEARS" | "MONTH" | "MONTHS" | "WEEK" | "WEEKS" | "DAY" | "DAYOFWEEK" |
+        "DAYOFYEAR" | "DAYS" | "DATE" | "DATETIME" | "HOUR" | "HOURS" | "MINUTE" | "MINUTES" |
+        "SECOND" | "SECONDS" | "CENTURY" | "DECADE" | "DOW" | "DOY" | "EPOCH" | "ISODOW" |
+        "ISOYEAR" | "ISOWEEK" | "JULIAN" | "MICROSECOND" | "MICROSECONDS" | "MILLENIUM" |
+        "MILLENNIUM" | "MILLISECOND" | "MILLISECONDS" | "NANOSECOND" | "NANOSECONDS" |
+        "QUARTER" | "TIME" | "TIMEZONE" | "TIMEZONE_ABBR" | "TIMEZONE_HOUR" |
+        "TIMEZONE_MINUTE" | "TIMEZONE_REGION"
+}
+
+priv enum FmtWord {
+    Name
+    Keyword
+    Upper
+    Lower
+    Call(FmtGroup)
+    Fixed(str)
+}
+
+priv fn fmt_word_kind(
+    tokens: Vec<Token>, i: u64, end: u64, dialect: str, value: bool, mut scope: FmtScope,
+) -> FmtWord {
+    let word = tokens[i].upper
+    let prev = if i > scope.start { tokens[i - 1].upper } else { "" }
+    let next = if i + 1 < end { tokens[i + 1].upper } else { "" }
+    if scope.group == .Odbc { return if i == scope.start { .Lower } else { .Name } }
+    if scope.group == .Using || (next == "." && !(word is "TRUE" | "FALSE" | "NULL") &&
+        !(word == "END" && value && scope.cases > 0)) { return .Name }
+    if (scope.group == .Root || scope.clause == .Projection) && fmt_select_prefix(tokens, i, end, dialect) {
+        return .Keyword
+    }
+    if scope.lambda && (prev is "," | "LAMBDA") { return .Name }
+    if fmt_argument_start(tokens, i, scope) && !(i == scope.start && (word is "ALL" | "DISTINCT")) &&
+        fmt_named_argument(tokens, i, end, dialect) { return .Name }
+    // IS [NOT] DISTINCT FROM is an operator, even inside SUBSTRING or SELECT.
+    if word == "FROM" && prev == "DISTINCT" { return .Keyword }
+    if scope.group == .Query && scope.cases == 0 {
+        if (word is "VALUES" | "VALUE") && (i == scope.start || (prev is "UNION" | "ALL" | "EXCEPT" | "INTERSECT")) {
+            if fmt_values_rows(tokens, i, end, dialect) is .Some(explicit) {
+                scope.clause = if explicit { .ExplicitRows } else { .Body }
+                return .Keyword
+            }
+            scope.group = .Arguments
+            return .Name
+        }
+        if fmt_query_word(word, prev, next, value, dialect, mut scope) is .Some(form) { return form }
+    }
+    if !value && prev == "AS" && scope.group != .Cast { return .Name }
+    if word == "CASE" && fmt_case_end(tokens, i, end) > i + 1 {
+        scope.cases += 1
+        return .Keyword
+    }
+    if scope.cases > 0 {
+        if (word is "WHEN" | "THEN" | "ELSE") && (value || (prev == "CASE" && word == "WHEN")) {
+            return .Keyword
+        }
+        if word == "END" && value {
+            scope.cases -= 1
+            return .Upper
+        }
+    }
+    if word == "ORDER" && next == "BY" {
+        scope.ordered = true
+        return .Keyword
+    }
+    if word == "BY" && (prev is "ORDER" | "PARTITION" | "GROUP") { return .Keyword }
+    if word == "GROUP" && (prev == "WITHIN" || next == "BY") { return .Keyword }
+    if scope.ordered {
+        if value && (word is "DESC" | "ASC") { return .Upper }
+        if word == "NULLS" && (next is "FIRST" | "LAST") { return .Keyword }
+        if prev == "NULLS" && (word is "FIRST" | "LAST") { return .Upper }
+    }
+    match scope.group {
+        .Window => {
+            if word == "PARTITION" && next == "BY" { return .Keyword }
+            if (word is "RANGE" | "ROWS" | "GROUPS") && (value || i == scope.start) {
+                scope.frame = true
+                return .Keyword
+            }
+            if scope.frame {
+                if word is "BETWEEN" | "CURRENT" | "UNBOUNDED" { return .Keyword }
+                if word is "ROW" | "PRECEDING" | "FOLLOWING" {
+                    scope.interval = false
+                    return .Upper
+                }
+            }
+        }
+        .Extract => {
+            if i == scope.start { return if fmt_date_field(word) { .Upper } else { .Name } }
+            if word == "FROM" && value { return .Keyword }
+        }
+        .CeilFloor => {
+            if word == "TO" && value { return .Keyword }
+            if prev == "TO" && fmt_date_field(word) { return .Upper }
+        }
+        .Substring if value && word == "FROM" => {
+            scope.group = .SubstringFrom
+            return .Keyword
+        }
+        .SubstringComma if value && word == "FOR" => return .Fixed(",")
+        .Substring | .SubstringFrom | .Overlay if value && (word is "FROM" | "FOR" | "PLACING") => return .Keyword
+        .Trim if value && word == "FROM" => return .Keyword
+        .Trim if i == scope.start && (word is "LEADING" | "TRAILING" | "BOTH") => return .Keyword
+        .Cast if value && (word is "FORMAT" | "ARRAY") => return .Keyword
+        .Convert if (value && (word is "USING" | "CHARACTER")) || (prev == "CHARACTER" && word == "SET") => return .Keyword
+        .Filter if word == "WHERE" => return .Keyword
+        .Against if word is "IN" | "BOOLEAN" | "NATURAL" | "LANGUAGE" | "MODE" |
+            "WITH" | "QUERY" | "EXPANSION" => return .Keyword
+        .Arguments => {
+            if i == scope.start && (word is "ALL" | "DISTINCT") && next != ")" { return .Keyword }
+            if value && (word is "LIMIT" | "SEPARATOR" | "HAVING" | "RETURNING" | "VALUE") { return .Keyword }
+            if prev == "HAVING" && (word is "MIN" | "MAX") { return .Keyword }
+            if word == "ON" && (next is "NULL" | "OVERFLOW") { return .Keyword }
+            if word == "ABSENT" && next == "ON" { return .Keyword }
+            if word == "OVERFLOW" && prev == "ON" { return .Keyword }
+            if prev == "OVERFLOW" && (word is "ERROR" | "TRUNCATE") { return .Keyword }
+            if (word is "WITH" | "WITHOUT") && next == "COUNT" { return .Keyword }
+            if word == "COUNT" && (prev is "WITH" | "WITHOUT") { return .Upper }
+        }
+        _ => ()
+    }
+    let is_test = prev == "IS" || (prev == "NOT" && i >= scope.start + 2 && tokens[i - 2].word("IS"))
+    if is_test {
+        if word is "UNKNOWN" | "TRUE" | "FALSE" | "NORMALIZED" { return .Upper }
+        if word is "DISTINCT" | "NFC" | "NFD" | "NFKC" | "NFKD" { return .Keyword }
+    }
+    if word == "INTERVAL" && fmt_starts_value(tokens, i + 1, end, dialect) &&
+        !(next == "(" && i + 2 < end && tokens[i + 2].text == ")") {
+        scope.interval = true
+        return .Keyword
+    }
+    if scope.interval {
+        if word == "TO" && fmt_date_field(next) { return .Keyword }
+        if (value || prev == "TO") && fmt_date_field(word) {
+            scope.interval = next is "TO" | "("
+            return if next == "(" { .Keyword } else { .Upper }
+        }
+    }
+    if value || (prev == "NOT" && scope.infix_not) {
+        match word {
+            "NOT" if value && next == "NULL" => return .Fixed("IS NOT")
+            "MEMBER" if next == "OF" => return .Keyword
+            "OPERATOR" if value && next == "(" && (dialect is "generic" | "postgres") => return .Upper
+            "AND" | "OR" | "XOR" | "DIV" | "IS" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" |
+            "RLIKE" | "REGEXP" | "BETWEEN" | "COLLATE" | "ESCAPE" | "OVERLAPS" | "OVER" |
+            "WITHIN" | "FILTER" | "AS" | "AT" | "MATCH" | "AGAINST" => return .Keyword
+            "IGNORE" | "RESPECT" if next == "NULLS" => return .Keyword
+            _ => ()
+        }
+    }
+    match word {
+        "NULL" => .Upper
+        "TRUE" | "FALSE" if !(dialect is "mssql" | "oracle") => .Lower
+        "NOT" if fmt_not_prefix(tokens, i, end, dialect) => .Keyword
+        "EXISTS" if next == "(" && (dialect != "databricks" || prev == "NOT" ||
+            (i + 2 < end && (tokens[i + 2].upper is "SELECT" | "WITH"))) => .Keyword
+        "USING" if scope.group == .Root && i == scope.start && next == "(" => .Keyword
+        "NATURAL" if scope.group == .Root && i == scope.start && i + 1 == end => .Upper
+        "NULLS" if prev is "IGNORE" | "RESPECT" => .Upper
+        "NORMALIZED" if prev is "NFC" | "NFD" | "NFKC" | "NFKD" => .Upper
+        "TIME" if prev == "AT" && next == "ZONE" => .Keyword
+        "ZONE" if prev == "TIME" => .Keyword
+        "TO" if prev == "SIMILAR" => .Keyword
+        "OF" if prev == "MEMBER" => .Upper
+        "UNNEST" if prev == "IN" => .Upper
+        "ARRAY" if next == "[" => .Upper
+        "MAP" if next == "{" => .Keyword
+        "ANY" if prev is "LIKE" | "ILIKE" => {
+            // The ILIKE ANY display variant with ESCAPE concatenates ANY and its pattern.
+            if prev == "ILIKE" && next == "(" {
+                let stop = matching_paren(tokens, i + 1)
+                if stop + 1 < end && tokens[stop + 1].word("ESCAPE") { return .Upper }
+            }
+            .Keyword
+        }
+        "ANY" | "ALL" | "SOME" if next == "(" && fmt_quantified(tokens, i, end, scope, dialect) => .Upper
+        "LAMBDA" if (dialect is "duckdb" | "generic" | "clickhouse" | "databricks") &&
+            i + 1 < end && (tokens[i + 1].ident() || next == "(") => {
+            scope.lambda = true
+            .Lower
+        }
+        _ if next == "(" => fmt_call(tokens, i, end, dialect)
+        _ => .Name
+    }
+}
+
+priv fn fmt_word(
+    mut out: str, tokens: Vec<Token>, i: u64, end: u64, dialect: str, after: FmtAfter, mut scope: FmtScope,
+) -> FmtAfter {
+    let token = tokens[i]
+    if dialect == "ansi" && token.word("N") && i + 1 < end && tokens[i + 1].text.starts_with("'") {
+        out.push("N")
+        return .Tight
+    }
+    if after == .Value && token.word("NOTNULL") && (dialect is "postgres" | "sqlite" | "duckdb") {
+        out.push("IS NOT NULL")
+        return .Value
+    }
+    let form = fmt_word_kind(tokens, i, end, dialect, after == .Value, mut scope)
+    // A prefix NOT takes an operand, including a name such as over or
+    // like. Only an infix NOT can extend a predicate such as NOT LIKE.
+    scope.infix_not = token.word("NOT") && after == .Value
+    match form {
+        .Keyword => {
+            out.push(token.upper)
+            return .Space
+        }
+        .Upper => out.push(token.upper)
+        .Lower => out.push(lower(token.text))
+        .Fixed(text) => {
+            out.push(text)
+            return .Space
+        }
+        .Call(group) => {
+            out.push(token.upper)
+            return .Call(group)
+        }
+        .Name => {
+            if after == .Value && fmt_query_alias(tokens, i, end, scope) {
+                out.push("AS ")
+            }
+            out.push(token.text)
+        }
+    }
+    .Value
+}

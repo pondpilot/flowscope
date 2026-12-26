@@ -1,0 +1,79 @@
+namespace flowscope
+
+priv fn rel_context(dialect: str) -> Context {
+    let issues: Vec<Issue> = []
+    let ctx = Context { reg: schema_new(.None, dialect, mut issues), sink: .Some("output") }
+    push_scope(mut ctx)
+    ctx
+}
+
+priv fn rel_with_join() -> Context {
+    let ctx = rel_context("generic")
+    let _ = add_node(mut ctx, Node { id: "orders", node_type: "table", label: "orders" })
+    ctx.joins.insert("orders", "LEFT_SEMI")
+    ctx.join_conditions.insert("orders", "u.id = o.user_id")
+    ctx
+}
+
+test "join-only sources depend on the sink only when there is output lineage" {
+    let ctx = rel_with_join()
+    finish_joins(mut ctx)
+    assert ctx.edges.is_empty()
+    add_edge(mut ctx, Edge { source: "output", target: "count", edge_type: "ownership" })
+    finish_joins(mut ctx)
+    finish_joins(mut ctx)
+    assert ctx.edges.len() == 2
+    assert ctx.edges[0].join_type.is_none()
+    assert ctx.edges[1] == Edge {
+        id: edge_id("join_dependency:orders:Some(LeftSemi):u.id = o.user_id", "output")
+        source: "orders", target: "output", edge_type: "join_dependency"
+        join_type: .Some("LEFT_SEMI"), join_condition: .Some("u.id = o.user_id")
+    }
+}
+
+test "join propagation handles ownership after flow and preserves existing annotations" {
+    let ctx = rel_with_join()
+    add_edge(mut ctx, Edge { source: "price", target: "total", edge_type: "derivation" })
+    add_edge(mut ctx, Edge {
+        source: "orders", target: "another", edge_type: "data_flow"
+        join_type: .Some("CROSS")
+    })
+    add_edge(mut ctx, Edge {
+        source: "price", target: "other", edge_type: "data_flow"
+        join_condition: .Some("existing")
+    })
+    add_edge(mut ctx, Edge { source: "orders", target: "price", edge_type: "ownership" })
+    add_edge(mut ctx, Edge { source: "output", target: "total", edge_type: "ownership" })
+    add_edge(mut ctx, Edge { source: "orders", target: "output", edge_type: "cross_statement" })
+    finish_joins(mut ctx)
+    assert ctx.edges.len() == 6
+    assert ctx.edges[0].join_type == .Some("LEFT_SEMI")
+    assert ctx.edges[0].join_condition == .Some("u.id = o.user_id")
+    assert ctx.edges[1].join_type == .Some("CROSS")
+    assert ctx.edges[1].join_condition.is_none()
+    assert ctx.edges[2].join_type == .Some("LEFT_SEMI")
+    assert ctx.edges[2].join_condition == .Some("existing")
+    assert ctx.edges[3].join_type.is_none()
+    assert ctx.edges[5].join_type.is_none()
+}
+
+test "direct wildcard flow suppresses a dependency and table-only mode keeps it" {
+    let ctx = rel_with_join()
+    add_edge(mut ctx, Edge { source: "orders", target: "output", edge_type: "data_flow", approximate: .Some(true) })
+    finish_joins(mut ctx)
+    assert ctx.edges.len() == 1
+    assert ctx.edges[0].join_type == .Some("LEFT_SEMI")
+    ctx.column_lineage = false
+    finish_joins(mut ctx)
+    assert ctx.edges.len() == 2
+    assert ctx.edges[1].edge_type == "join_dependency"
+}
+
+test "join propagation also runs in statements without an output sink" {
+    let ctx = rel_with_join()
+    ctx.sink = .None
+    add_edge(mut ctx, Edge { source: "orders", target: "view", edge_type: "data_flow" })
+    finish_joins(mut ctx)
+    assert ctx.edges.len() == 1
+    assert ctx.edges[0].join_type == .Some("LEFT_SEMI")
+}

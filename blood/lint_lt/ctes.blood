@@ -1,0 +1,119 @@
+namespace flowscope
+
+priv fn lt_cte_close(sql: str, tokens: [Token], open: u64, close: u64, index: u64, mut issues: Vec<Issue>) -> bool {
+    let end = tokens[close].start
+    let start = tokens[open].end
+    if !lt_newline(sql[start..end]) { return false }
+    let last = start + lt_nonspace_end(sql[start..end])
+    if last == start || sql[last..end].contains("\n") { return false }
+    let prev = tokens[close - 1]
+    if prev.end == last && prev.text.contains("\n") { return false }
+    if prev.end < last && sql[prev.end..last].ends_with("*/") {
+        let comments = lex_with_comments(sql[prev.end..last], "generic")
+        if !comments.is_empty() && comments[comments.len() - 1].text.contains("\n") { return false }
+    }
+    let edits: Vec<IssuePatchEdit> = []
+    if !sql[last..end].contains("\r") { edits.push(lt_edit(last, end, "\n")) }
+    let issue = lt_issue("LINT_LT_007", "CTE AS clause appears to be missing surrounding brackets.",
+        index, .Some(tokens[close].span()), move edits)
+    issue.severity = "warning"
+    issues.push(move issue)
+    true
+}
+
+priv fn lt_blank_separator(text: str) -> bool {
+    let blank = false
+    let cr = false
+    for ch in text.chars() {
+        if ch == '\r' || (ch == '\n' && !cr) {
+            if blank { return true }
+            blank = true
+        } else if !std.text.is_whitespace(ch) {
+            blank = false
+        }
+        cr = ch == '\r'
+    }
+    false
+}
+
+priv fn lt_cte_issue(index: u64, anchor: Token, move edits: Vec<IssuePatchEdit>) -> Issue {
+    lt_issue("LINT_LT_008", "Blank line expected but not found after CTE closing bracket.",
+        index, .Some(anchor.span()), move edits)
+}
+
+priv fn lt_cte_separator(sql: str, tokens: [Token], close: u64, index: u64, leading: bool, mut issues: Vec<Issue>) {
+    let next = close + 1
+    while next < tokens.len() && tokens[next].text == "," { next += 1 }
+    if next == tokens.len() { return }
+    let start = tokens[close].end
+    let code = tokens[next]
+    let gap = sql[start..code.start]
+    if lt_blank_separator(gap) { return }
+    let edits: Vec<IssuePatchEdit> = []
+    if code.word("SELECT") || code.word("INSERT") || code.word("UPDATE") || code.word("DELETE") {
+        if lt_whitespace(gap) { edits.push(lt_edit(start, code.start, "\n\n")) }
+    } else if !leading && next > close + 1 {
+        let after = tokens[close + 1].end
+        let end = after + lt_nonspace_start(sql[after..code.start])
+        edits.push(lt_edit(after, end, "\n\n"))
+    }
+    issues.push(lt_cte_issue(index, code, move edits))
+}
+
+priv fn lt_simple_identifier(name: str) -> bool {
+    if name.is_empty() || !(std.text.is_ascii_alpha(name.byte(0)) || name.byte(0) == '_') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '$') { return false }
+    }
+    true
+}
+
+priv fn lt_leading_cte_comma(sql: str, tokens: [Token], index: u64, mut issues: Vec<Issue>) {
+    for i in 1..tokens.len() {
+        if i + 3 >= tokens.len() || tokens[i].text != "," || tokens[i - 1].text != ")" ||
+            !lt_simple_identifier(tokens[i + 1].text) || !tokens[i + 2].word("AS") || tokens[i + 3].text != "(" { continue }
+        if lt_skip_inline(sql, tokens[i - 1].end) != tokens[i].start ||
+            lt_skip_inline(sql, tokens[i].end) != tokens[i + 1].start ||
+            lt_skip_inline(sql, tokens[i + 1].end) != tokens[i + 2].start ||
+            lt_skip_inline(sql, tokens[i + 2].end) != tokens[i + 3].start { continue }
+        let at = tokens[i].start
+        issues.push(lt_cte_issue(index, tokens[i], [lt_edit(at, at, "\n\n")]))
+        return
+    }
+}
+
+priv fn lt_ctes(doc: LintInput, tokens: [Token], index: u64, leading: bool, mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    let with_index: u64 = 0
+    while with_index < tokens.len() && !tokens[with_index].word("WITH") { with_index += 1 }
+    if with_index == tokens.len() { return }
+    // LT08 needs the document token stream to locate the next line of code.
+    // LT07 can retry a single statement. Its lexical fallback checks every
+    // AS group in a statement containing WITH, even an enclosing group.
+    let query = with_index == 0 && !doc.tokenizer_fallback
+    let bracket = false
+    let i: u64 = 0
+    let in_list = query
+    while i + 1 < tokens.len() {
+        if !tokens[i].word("AS") {
+            i += 1
+            continue
+        }
+        let open = i + 1
+        if open < tokens.len() && tokens[open].word("NOT") { open += 1 }
+        if open < tokens.len() && tokens[open].word("MATERIALIZED") { open += 1 }
+        let close = lt_close(tokens, open)
+        if close == tokens.len() {
+            i += 1
+            continue
+        }
+        if !bracket { bracket = lt_cte_close(sql, tokens, open, close, index, mut issues) }
+        if in_list && tokens[open].depth == tokens[with_index].depth {
+            lt_cte_separator(sql, tokens, close, index, leading, mut issues)
+            in_list = close + 1 < tokens.len() && tokens[close + 1].text == ","
+        }
+        i = close + 1
+    }
+    if query && leading { lt_leading_cte_comma(sql, tokens, index, mut issues) }
+}

@@ -1,0 +1,87 @@
+namespace flowscope
+
+priv fn val_fetch_cursor(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    match val_key(p) {
+        "NEXT" | "PRIOR" | "FIRST" | "LAST" | "ALL" => p.i += 1,
+        "FORWARD" | "BACKWARD" => {
+            p.i += 1
+            if !val_take(mut p, "ALL") { val_utility_value(mut p, false)? }
+        },
+        _ => {
+            if !val_take(mut p, "ABSOLUTE") { let _ = val_take(mut p, "RELATIVE") }
+            val_utility_value(mut p, false)?
+        },
+    }
+    if !val_take(mut p, "FROM") && !val_take(mut p, "IN") {
+        fail val_error(p, "Expected FROM or IN")
+    }
+    val_ident(mut p)?
+    if val_take(mut p, "INTO") { val_name(mut p)? }
+}
+
+priv fn val_pragma(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_name(mut p)?
+    let parens = val_take(mut p, "(")
+    if parens || val_take(mut p, "=") {
+        val_utility_value(mut p, true)?
+        if parens { val_need(mut p, ")")? }
+    }
+}
+
+// FETCH counts and sequence options accept numbers and parameters. PRAGMA
+// also permits plain strings. Let the value parser diagnose malformed input
+// before checking this narrower set of types.
+priv fn val_utility_value(mut p: ValParser, strings: bool) fails { ValError } {
+    let number = val_kind(p, "number") && !p.t[p.i].text.starts_with("0x")
+    let plain = strings && (val_plain_literal(p) ||
+        (val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"")))
+    let dollar = val_kind(p, "string") && val_key(p).starts_with("$") &&
+        (p.dialect == "sqlite" || lex_dollar(p.t[p.i].text, 0, true).end == 0)
+    let parameter = val_question_param(p) || val_key(p) == ":" || val_key(p) == "@" || dollar
+    val_value(mut p)?
+    if number || plain || parameter { return }
+    p.i -= 1
+    fail val_expected(p, if strings { "number or string or ? placeholder" } else { "literal number" })
+}
+
+// A bare RETURN or RAISE still probes for an expression, sharing the
+// recursion budget. An ordinary failure leaves the delimiter untouched.
+priv fn val_return_or_raise(mut p: ValParser) fails { ValError } {
+    let raise = val_key(p) == "RAISE"
+    p.i += 1
+    if raise && val_pair(mut p, "USING", "MESSAGE") {
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        return
+    }
+    let start = p.i
+    let level = p.level
+    if (try val_expr(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        p.i = start
+        p.level = level
+    }
+}
+
+priv fn val_raiserror(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    val_need(mut p, ",")?
+    val_expr(mut p)?
+    val_need(mut p, ",")?
+    val_expr(mut p)?
+    if val_take(mut p, ",") { val_expr_list(mut p)? }
+    val_need(mut p, ")")?
+    if val_take(mut p, "WITH") {
+        loop {
+            if !(val_key(p) is "LOG" | "NOWAIT" | "SETERROR") {
+                fail val_expected(p, "one of LOG or NOWAIT or SETERROR")
+            }
+            p.i += 1
+            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        }
+    }
+}

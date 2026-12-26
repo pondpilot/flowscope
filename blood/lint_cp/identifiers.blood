@@ -1,0 +1,307 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum CpRole { Skip, Name, HyphenatedName, Reference, TableAlias, ColumnAlias }
+
+pub fn lint_cp(doc: LintInput, mut issues: Vec<Issue>) {
+    lint_cp_recovered(doc, doc.tokens, mut issues)
+}
+
+/// Identifier detection uses recovered names. Edits and document-level
+/// rules keep the original tokenizer's byte ranges.
+pub fn lint_cp_recovered(doc: LintInput, parsed: [Token], mut issues: Vec<Issue>) {
+    if doc.tokens.is_empty() { return }
+    if !doc.tokenizer_fallback { cp_document(doc, mut issues) }
+    cp_statements(doc, parsed, mut issues)
+}
+
+priv fn cp_statements(doc: LintInput, parsed: [Token], mut issues: Vec<Issue>) {
+    let raw = doc.tokens.view_of()
+    let rule = cp_rule(doc, "LINT_CP_002")
+    let options = lint_options(doc, rule.code)
+    let requested = lower((options.get("unquoted_identifiers_policy") ?? .Null).as_str() ?? "")
+    let scope = match requested {
+        "none" => return,
+        "aliases" | "column_aliases" | "table_aliases" => requested.clone(),
+        _ => "all",
+    }
+    if doc.spans.is_empty() {
+        if scope == "all" && !doc.tokenizer_fallback {
+            cp_lexical(raw, rule, 0, mut issues)
+        }
+        return
+    }
+
+    // A successful whole-document parse can consume the final GO as
+    // an implicit alias. The split source still ends before the batch
+    // separator, so it must never be a target for a capitalisation edit.
+    let trailing_go = doc.dialect == "mssql" && !doc.statement_local_positions && !parsed.is_empty() &&
+        parsed[parsed.len() - 1].word("GO") && lex_batch_line(doc.sql, parsed[parsed.len() - 1].start).is_some() &&
+        (try val_parse_once(doc.sql, parsed, doc.dialect)).is_ok()
+    let i: u64 = 0
+    let j: u64 = 0
+    let index: u64 = 0
+    while index < doc.spans.len() {
+        let span = doc.spans[index]
+        i = lint_seek(parsed, span.start, i)
+        let start = i
+        while i < parsed.len() && parsed[i].end <= span.end { i += 1 }
+        j = lint_seek(raw, span.start, j)
+        let begin = j
+        while j < raw.len() && raw[j].end <= span.end { j += 1 }
+        let end = if doc.tokenizer_fallback && lex_failed(doc.tokens.slice(begin, j), doc.dialect) { begin } else { j }
+
+        // Several parsed statements can share a recovered source range.
+        // Detection visits each statement, but its fixes scan the whole range.
+        let first = start
+        let stop = index + 1
+        while stop < doc.spans.len() && doc.spans[stop] == span { stop += 1 }
+        while index < stop {
+            let limit = if index + 1 == stop { i } else { start }
+            while limit < i && parsed[limit].text != ";" { limit += 1 }
+            if trailing_go && limit + 1 == parsed.len() { limit += 1 }
+            let tokens = parsed[start..limit]
+            if tokens.len() > 0 {
+                if tokens[0].word("COPY") {
+                    let names = cp_copy_names(tokens)
+                    cp_identifiers(names, Vec.filled(names.len(), CpRole.Name), raw[begin..end], rule, scope, index, mut issues)
+                } else if !(doc.dialect == "databricks" && cp_delta_property(tokens)) {
+                    let roles = cp_identifier_roles(tokens, doc.dialect)
+                    cp_identifiers(tokens, roles, raw[begin..end], rule, scope, index, mut issues)
+                }
+            }
+            // A second copy of the same file restarts at its first token.
+            start = if limit + 1 < i { limit + 1 } else { first }
+            index += 1
+        }
+    }
+}
+
+// COPY visits its target and source object names. Snowflake stage paths
+// combine adjacent tokens up to each period into one identifier per part.
+priv fn cp_copy_names(tokens: [Token]) -> Vec<Token> {
+    let names: Vec<Token> = []
+    let into = tokens.len() > 1 && tokens[1].word("INTO")
+    let unload = tokens.len() > 2 && (tokens[2].text == "@" || tokens[2].kind == "string")
+    for i in 1..tokens.len() {
+        if into {
+            if i != 2 && !(tokens[i - 1].word("FROM") && (tokens[i].depth == 0 || !unload)) { continue }
+        } else if i != 1 {
+            break
+        }
+        if tokens[i].ident() {
+            let end = cp_path_end(tokens, i)
+            for j in i..end {
+                if tokens[j].ident() { names.push(tokens[j].clone()) }
+            }
+        } else if into && tokens[i].text == "@" {
+            let j = i
+            while j < tokens.len() {
+                let name = tokens[j].clone()
+                name.kind = "word"
+                j += 1
+                while j < tokens.len() && tokens[j].start == name.end &&
+                    tokens[j].text != "." && tokens[j].text != ";" && tokens[j].text != ")" {
+                    name.text.push(tokens[j].text)
+                    name.end = tokens[j].end
+                    j += 1
+                }
+                name.upper = upper(name.text)
+                names.push(move name)
+                if j == tokens.len() || tokens[j].text != "." { break }
+                j += 1
+            }
+        }
+    }
+    move names
+}
+
+priv fn cp_delta_property(tokens: [Token]) -> bool {
+    if !tokens[0].word("SET") { return false }
+    for i in 1..tokens.len() {
+        if i + 8 >= tokens.len() { break }
+        if i != 1 && tokens[i - 1].text != "," && !tokens[i - 1].word("SESSION") &&
+            !tokens[i - 1].word("LOCAL") { continue }
+        let cursor = i
+        for part in ["SPARK", "DATABRICKS", "DELTA", "PROPERTIES"] {
+            if !tokens[cursor].ident() || upper(cp_value(tokens[cursor])) != part ||
+                tokens[cursor + 1].text != "." { break }
+            cursor += 2
+        }
+        if cursor == i + 8 && tokens[cursor].ident() { return true }
+    }
+    false
+}
+
+priv fn cp_allows(scope: str, kind: CpRole) -> bool {
+    match kind {
+        .Skip => false,
+        .Name | .HyphenatedName | .Reference => scope == "all",
+        .TableAlias => scope != "column_aliases",
+        .ColumnAlias => scope != "table_aliases",
+    }
+}
+
+// Alias kinds follow the select visitor's order. Each SELECT contributes
+// its own column and table aliases before the derived queries it contains.
+// CTE names and column definitions are collected after all SELECTs.
+priv fn cp_alias_order(tokens: [Token], roles: Vec<CpRole>) -> Vec<(u64, u64)> {
+    let owners: Vec<u64> = []
+    let owner = tokens.len()
+    let aliases: Vec<(u64, u64)> = []
+    for i in 0..tokens.len() {
+        if tokens[i].text == "(" {
+            owners.push(owner)
+        } else if tokens[i].text == ")" {
+            owner = owners.pop() ?? tokens.len()
+        } else if tokens[i].word("SELECT") && roles[i] == .Skip {
+            owner = i
+        } else if tokens[i].kind == "word" && (roles[i] is .ColumnAlias | .TableAlias) {
+            aliases.push((owner, i))
+        }
+    }
+    // The per-spelling chains below are constructed back to front.
+    aliases.sort_by { a, b =>
+        let (select_a, pos_a) = a
+        let (select_b, pos_b) = b
+        select_b.cmp(select_a).then(pos_b.cmp(pos_a))
+    }
+    move aliases
+}
+
+// BigQuery parses a hyphenated table component as one unquoted identifier.
+// Its final numeric token can include the following qualification dot.
+priv fn cp_relation_part(tokens: [Token], start: u64) -> str {
+    let word = tokens[start].text.clone()
+    let i = start + 1
+    while i + 1 < tokens.len() && tokens[i].text == "-" {
+        word.push("-")
+        let part = tokens[i + 1].text
+        if part.ends_with(".") {
+            word.push(part[..part.len() - 1])
+            break
+        }
+        word.push(part)
+        i += 2
+    }
+    move word
+}
+
+// Detection visits expression, relation and alias identifiers. The subsequent
+// fix pass uses their spellings to distinguish contextual keywords from syntax.
+priv fn cp_identifiers(
+    parsed: [Token], roles: Vec<CpRole>, tokens: [Token], rule: CpRule, scope: str, index: u64, mut issues: Vec<Issue>,
+) {
+    let relevant: Set<str> = []
+    let possible = CP_UPPER | CP_LOWER | CP_CAPITALISE
+    let violates = false
+    for i in 0..parsed.len() {
+        if parsed[i].kind != "word" || !cp_allows(scope, roles[i]) { continue }
+        let name = if roles[i] == .HyphenatedName { cp_relation_part(parsed, i) } else { parsed[i].text.clone() }
+        if cp_ignored(rule, name) { continue }
+        if !violates { violates = cp_refutes(name, rule.policy, mut possible) }
+        let _ = relevant.insert(move name)
+    }
+    if relevant.len() == 0 && scope == "all" {
+        cp_lexical(tokens, rule, index, mut issues)
+        return
+    }
+    if !violates { return }
+
+    let aliases = scope != "all"
+    let order: Vec<u64> = []
+    let editable: Vec<u64> = []
+    // The same spelling can name a column and a table alias. Remember the
+    // occurrence order, including implicit aliases, for each unquoted name.
+    let first: Map<str, u64> = []
+    let next: Vec<u64> = []
+    if aliases {
+        next = Vec.filled(parsed.len(), parsed.len())
+        for (_, cursor) in cp_alias_order(parsed, roles) {
+            next[cursor] = first.lookup(parsed[cursor].text) ?? parsed.len()
+            first.insert(parsed[cursor].text.clone(), cursor)
+        }
+    }
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind != "word" || cp_ignored(rule, token.text) { continue }
+        if aliases {
+            if i == 0 || !tokens[i - 1].word("AS") { continue }
+            // All explicit aliases participate in style resolution, including
+            // those of the other kind when the edit scope is narrower.
+            order.push(i)
+            let .Some(at) = first.lookup(token.text) else { continue }
+            if at >= roles.len() { continue }
+            first.insert(token.text.clone(), next[at])
+            if !cp_allows(scope, roles[at]) { continue }
+        } else if relevant.contains(token.text) {
+            order.push(i)
+        } else if completion_keyword(token.upper) {
+            continue
+        }
+        if i + 1 < tokens.len() && tokens[i + 1].text == "(" { continue }
+        editable.push(i)
+    }
+    cp_report(tokens, editable, rule.code, index, cp_target(tokens, order, rule), mut issues)
+}
+
+// The Rust linter also runs CP02 on unparsed statements. Exclude variable
+// placeholders, stage paths and task options from that lexical fallback.
+priv fn cp_lexical(tokens: [Token], rule: CpRule, index: u64, mut issues: Vec<Issue>) {
+    let identifiers: Vec<u64> = []
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind != "word" || completion_keyword(token.upper) || cp_ignored(rule, token.text) { continue }
+        if i > 0 {
+            let prev = tokens[i - 1]
+            if prev.text == "/" || prev.text == "{" || prev.text == "?" || prev.text.starts_with("$") { continue }
+        }
+        if i + 1 < tokens.len() {
+            let next = tokens[i + 1]
+            if next.text == "/" || next.text == "}" { continue }
+            if next.text == "(" && !cp_copy_target(tokens, i) { continue }
+            if next.text == "=" && cp_task_option(tokens, i) { continue }
+        }
+        identifiers.push(i)
+    }
+    if !cp_violates(tokens, identifiers, rule.policy) { return }
+    // A skipped occurrence of an eligible spelling (e.g. a function name)
+    // can set the style, but the fallback only edits eligible occurrences.
+    let order: Vec<u64> = []
+    if rule.policy == .Consistent {
+        let names: Set<str> = []
+        for i in identifiers { let _ = names.insert(tokens[i].text.clone()) }
+        for i in 0..tokens.len() {
+            if tokens[i].kind == "word" && names.contains(tokens[i].text) { order.push(i) }
+        }
+    }
+    cp_report(tokens, identifiers, rule.code, index, cp_target(tokens, order, rule), mut issues)
+}
+
+priv fn cp_copy_target(tokens: [Token], index: u64) -> bool {
+    let i = index
+    while i > 0 && index - i <= 48 {
+        i -= 1
+        match tokens[i].upper {
+            "INTO" => return i > 0 && tokens[i - 1].word("COPY"),
+            "FROM" | "SELECT" | "WHERE" | "JOIN" | "ON" | "HAVING" | ";" | "," | "(" | ")" => return false,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn cp_task_option(tokens: [Token], index: u64) -> bool {
+    let i = index
+    let task = false
+    while i > 0 && index - i <= 128 {
+        i -= 1
+        match tokens[i].upper {
+            "AS" | ";" => return false,
+            "TASK" => task = true,
+            "CREATE" if task => return true,
+            _ => (),
+        }
+    }
+    false
+}

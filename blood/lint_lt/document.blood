@@ -1,0 +1,152 @@
+namespace flowscope
+
+priv fn lt_file_edges(doc: LintInput, statements: [LtStatement], mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    let content_end = sql.trim_end_view().len()
+    if statements[statements.len() - 1].end >= content_end {
+        let i = sql.len()
+        let count: u64 = 0
+        while i > 0 && (sql.byte(i - 1) == '\r' || sql.byte(i - 1) == '\n') {
+            if sql.byte(i - 1) == '\n' { count += 1 }
+            i -= 1
+        }
+        if count != 1 {
+            for st in statements {
+                if st.end < content_end { continue }
+                let edit = lt_edit(content_end, sql.len(), "\n")
+                issues.push(lt_issue("LINT_LT_012", "SQL document should end with a single trailing newline.",
+                    st.index, .Some(edit.span), [move edit]))
+            }
+        }
+    }
+    if doc.spans.is_empty() { return }
+    let start = sql.len()
+    for (offset, ch) in sql.char_indices() {
+        if !std.text.is_whitespace(ch) {
+            start = offset
+            break
+        }
+    }
+    if start > 0 {
+        let edit = lt_edit(0, start, "")
+        issues.push(lt_issue("LINT_LT_013", "Avoid leading blank lines at the start of SQL file.",
+            0, .Some(edit.span), [move edit]))
+    }
+}
+
+priv fn lt_break_count(text: str) -> u64 {
+    text.count("\n") + text.count("\r") - text.count("\r\n")
+}
+
+// A blank physical line inside a quoted literal or block comment is occupied
+// by that token. Check only the gaps between tokens for the detection pass.
+priv fn lt_gap_excessive(gap: str, dialect: str, limit: u64) -> bool {
+    if gap.len() <= limit || gap.count("\n") <= limit + 1 { return false }
+    if lt_whitespace(gap) { return true }
+    let offset: u64 = 0
+    for comment in lex_with_comments(gap, dialect) {
+        if gap[offset..comment.start].count("\n") > limit + 1 { return true }
+        offset = comment.end
+    }
+    gap[offset..].count("\n") > limit + 1
+}
+
+// A line comment includes the terminating newline in the Rust token stream.
+// If that newline lies outside the statement, the entire token is excluded.
+priv fn lt_inside_end(sql: str, dialect: str, tokens: [Token], st: LtStatement) -> u64 {
+    if tokens.is_empty() { return st.start }
+    let last = tokens[tokens.len() - 1].end
+    if last == st.end { return last }
+    let end = last
+    for comment in lex_with_comments(sql[last..st.end], dialect) {
+        let stop = last + comment.end
+        if comment.kind == "comment" && !comment.text.starts_with("/*") {
+            if stop == st.end && stop < sql.len() { break }
+            if stop < st.end && sql.byte(stop) == '\r' { stop += 1 }
+            if stop < st.end && sql.byte(stop) == '\n' { stop += 1 }
+        }
+        end = stop
+    }
+    end
+}
+
+priv fn lt_inside_run(sql: str, dialect: str, tokens: [Token], end: u64, limit: u64) -> bool {
+    if tokens.is_empty() { return false }
+    for i in 1..tokens.len() {
+        let left = tokens[i - 1]
+        let right = tokens[i]
+        let gap = sql[left.end..right.start]
+        if dialect == "mssql" && (left.word("GO") || right.word("GO")) {
+            // Batch edges are trimmed independently. Keep blank lines
+            // between comments and statements on either side of GO.
+            let trimmed = if left.word("GO") { gap.trim_start_view() } else { gap.trim_end_view() }
+            if lt_gap_excessive(trimmed, dialect, limit) { return true }
+        } else if lt_gap_excessive(gap, dialect, limit) { return true }
+    }
+    // The physical line count includes bare CR, while the tokenizer only
+    // advances on LF. Lines beyond the final occupied token count as blank.
+    let body = sql[tokens[0].start..end]
+    let trailing = body.count("\r") - body.count("\r\n")
+    if body.ends_with("\n") { trailing += 1 }
+    if trailing > limit { return true }
+    lt_gap_excessive(sql[tokens[tokens.len() - 1].end..end], dialect, limit)
+}
+
+priv fn lt_blank_edits(sql: str, start: u64, end: u64, limit: u64, mut edits: Vec<IssuePatchEdit>) {
+    if end - start <= limit { return }
+    let i = start
+    while i < end {
+        if sql.byte(i) != '\n' {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        let count: u64 = 1
+        while j < end {
+            let k = j
+            while k < end && sql.byte(k) != '\n' && std.text.is_ascii_space(sql.byte(k)) { k += 1 }
+            if k == end || sql.byte(k) != '\n' { break }
+            count += 1
+            j = k + 1
+        }
+        if count > limit + 1 {
+            edits.push(lt_edit(i, j, "\n".repeat(limit + 1)))
+        }
+        i = j
+    }
+}
+
+priv fn lt_newlines(doc: LintInput, st: LtStatement, tokens: [Token], config: std.json.Value, mut issues: Vec<Issue>) {
+    let inside = lt_field(config, "maximum_empty_lines_inside_statements").as_u64() ?? 1
+    let between = lt_field(config, "maximum_empty_lines_between_statements").as_u64() ?? 1
+    let end = lt_inside_end(doc.sql, doc.dialect, tokens, st)
+    let excessive_inside = lt_inside_run(doc.sql, doc.dialect, tokens, end, inside)
+    let gap = st.start
+    if st.index > 0 {
+        while gap > 0 && std.text.is_ascii_space(doc.sql.byte(gap - 1)) { gap -= 1 }
+    }
+    let breaks = lt_break_count(doc.sql[gap..st.start])
+    let mssql = doc.dialect == "mssql"
+    // The general tokenizer counts both ends of a whitespace-only range.
+    // T-SQL counts only complete empty lines in the gap.
+    let excessive_between = gap < st.start && if mssql {
+        breaks > 0 && breaks - 1 > between
+    } else {
+        breaks + 1 > between
+    }
+    if !excessive_inside && !excessive_between { return }
+    let edits: Vec<IssuePatchEdit> = []
+    if excessive_inside {
+        lt_whitespace_spans(doc, st.start, end) { span =>
+            lt_blank_edits(doc.sql, span.start, span.end, inside, mut edits)
+        }
+    }
+    if excessive_between {
+        let limit = if mssql {
+            lt_field(config, "maximum_empty_lines_between_batches").as_u64() ?? between
+        } else { between }
+        lt_blank_edits(doc.sql, gap, st.start, limit, mut edits)
+    }
+    let span: Option<Span> = if edits.is_empty() { .None } else { .Some(edits[0].span) }
+    issues.push(lt_issue("LINT_LT_015", "SQL contains excessive blank lines.", st.index, span, move edits))
+}

@@ -1,25 +1,21 @@
-# Core Engine Spec (Rust)
+# Core engine behavior
 
-This document describes the behavior of the Rust lineage engine (`flowscope-core`). It focuses on runtime behavior rather than API surface.
+The [Blood engine](../blood/README.md) consumes SQL or a list of named files,
+a dialect, optional schema metadata and analysis options. The same pipeline
+serves native and WebAssembly callers.
 
-## Responsibilities
+1. Check source sizes and prepare the schema registry.
+2. Render configured Jinja or dbt templates, recording source ranges.
+3. Tokenize and validate statements for the selected dialect. Use recovered
+   ranges for partial analysis where possible.
+4. Resolve relations and projections within each scope. Record graph nodes,
+   edges, issue locations and statement complexity.
+5. Merge the graph across statements, retaining producer history and implied
+   schema where requested. Run configured lint rules and return diagnostics.
 
-The core engine must:
+## Supported statement types
 
-1. Accept:
-   - Fully rendered SQL (no templating/macros).
-   - Dialect selection.
-   - Optional schema metadata and analysis options.
-2. Parse SQL via `sqlparser-rs`.
-3. For each statement, compute:
-   - Statement lineage (nodes + edges).
-   - Statement summary stats (join count, complexity score).
-4. Build a global lineage graph across statements.
-5. Emit issues for parsing problems, unsupported syntax, or approximate lineage.
-
-## Supported Statement Types
-
-FlowScope analyzes the following statements when parsed successfully by `sqlparser-rs`:
+The engine extracts lineage or updates schema state for the following forms.
 
 - `SELECT` / `WITH` / set operations
 - `INSERT INTO ... SELECT`
@@ -31,7 +27,7 @@ FlowScope analyzes the following statements when parsed successfully by `sqlpars
 - `MERGE`
 - `DROP` (used to update implied schema)
 
-If a statement parses but is not supported, the engine emits `UNSUPPORTED_SYNTAX` and returns a minimal lineage placeholder.
+Some statements are recognized only for splitting and diagnostics. Inspect `issues` for `UNSUPPORTED_SYNTAX` and incomplete lineage.
 
 ## Schema Metadata Behavior
 
@@ -73,7 +69,9 @@ Analysis produces a single flat graph in `AnalyzeResult.nodes` /
 - Values exactly at either limit are accepted. The aggregate includes every source even when both inline SQL and files are supplied.
 - Size validation runs before schema initialization, templating, statement splitting, tokenization, and parsing. An oversized request returns an error issue with code `INVALID_REQUEST`; named sources also populate the issue's `sourceName`.
 
-## Performance Expectations
+## Compatibility
 
-- The engine favors deterministic behavior and stable output for identical inputs.
-- Large statements may incur higher latency, but analysis should remain linear relative to total nodes/edges.
+Graph IDs can depend on the target word size. Compare native with native and
+WebAssembly with WebAssembly. See [the comparison results](../blood/PARITY.md)
+for other limits and [the performance guide](../blood/benchmark/README.md)
+for reproducible workloads.

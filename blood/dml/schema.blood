@@ -1,0 +1,67 @@
+namespace flowscope
+
+priv fn dml_after_exists(t: Vec<Token>, i: u64) -> u64 {
+    if dml_at(t, i) == "IF" && dml_at(t, i + 1) == "EXISTS" { i + 2 } else { i }
+}
+
+priv fn dml_drop(mut ctx: Context, t: Vec<Token>) {
+    if !ctx.reg.allow_implied { return }
+    let i: u64 = 1
+    if dml_at(t, i) == "TEMPORARY" { i += 1 }
+    if dml_at(t, i) == "PERSISTENT" { i += 1 }
+    // MATERIALIZED VIEW is a distinct object type, left alone by Rust.
+    if dml_at(t, i) != "TABLE" && dml_at(t, i) != "VIEW" { return }
+    i = dml_after_exists(t, i + 1)
+    while i < t.len() {
+        let end = ddl_name_end(t, i, ctx.reg.dialect)
+        if i == end { break }
+        let canonical = normalize_table(ctx.reg, ddl_name(t, i, end, ctx.reg.dialect))
+        // Imported metadata survives a DROP. The local producer does not.
+        schema_remove(mut ctx.reg, canonical)
+        let _ = ctx.tracker.kinds.remove(canonical)
+        let _ = ctx.tracker.produced.remove(canonical)
+        if dml_at(t, end) != "," { break }
+        i = end + 1
+    }
+}
+
+priv fn dml_alter(mut ctx: Context, t: Vec<Token>) {
+    let table = dml_find(t, 1, t.len(), "TABLE")
+    if table == t.len() { return }
+    let start = dml_after_exists(t, table + 1)
+    if dml_at(t, start) == "ONLY" { start += 1 }
+    if start >= t.len() { return }
+    let end = ddl_name_end(t, start, ctx.reg.dialect)
+    if start == end { return }
+    let ops = if dml_at(t, end) == "ON" && dml_at(t, end + 1) == "CLUSTER" { end + 3 } else { end }
+    for (a, b) in dml_list(t, ops, t.len()) {
+        if a + 2 >= b || !t[a].word("RENAME") || !(t[a + 1].word("TO") || t[a + 1].word("AS")) {
+            continue
+        }
+        let dest = a + 2
+        let limit = std.num.min(b, ddl_name_end(t, dest, ctx.reg.dialect))
+        if dest == limit { continue }
+        let old_name = ddl_name(t, start, end, ctx.reg.dialect)
+        let raw = ddl_name(t, dest, limit, ctx.reg.dialect)
+        let new_name = raw.clone()
+        // An unqualified new name inherits the source's complete namespace.
+        let parts = split_qualified_identifiers(old_name)
+        if parts.len() > 1 && split_qualified_identifiers(new_name).len() == 1 {
+            let _ = parts.try_pop()
+            parts.push(new_name)
+            new_name = std.text.join(parts, ".")
+        }
+        let old_key = normalize_table(ctx.reg, old_name)
+        let new_key = normalize_table(ctx.reg, new_name)
+        let source = dml_table(mut ctx, t, old_name, old_key, false)
+        let target = dml_table(mut ctx, t, raw, new_key, true)
+        dml_extended_span(mut ctx, t, start, end, old_name, source)
+        dml_extended_span(mut ctx, t, dest, limit, raw, target)
+        add_edge(mut ctx, Edge {
+            source
+            target
+            edge_type: "data_flow"
+            operation: .Some("RENAME")
+        })
+    }
+}

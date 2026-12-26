@@ -1,0 +1,190 @@
+namespace flowscope
+
+priv struct LintDocument {
+    priv input: LintInput
+    priv recovered: Option<LintInput>
+    priv provenance: LintProvenance
+    priv noqa: Vec<LintNoqaRange>
+}
+
+// A successful retry affects confidence for the whole source. Keep the
+// recovered tokens for semantic visitors, including commas omitted before
+// FROM and ANSI national strings. Unparsed text and separators stay in place.
+priv fn lint_statement_recovery(sql: str, dialect: str, spans: Vec<Span>, tokens: Vec<Token>) -> Option<Vec<Token>> {
+    let parsed: Vec<Token> = []
+    let copied: u64 = 0
+    let cursor: u64 = 0
+    for span in spans {
+        while cursor < tokens.len() && tokens[cursor].start < span.start { cursor += 1 }
+        let start = cursor
+        while cursor < tokens.len() && tokens[cursor].end <= span.end { cursor += 1 }
+        let end = cursor
+        if start < end && tokens[end - 1].text == ";" { end -= 1 }
+        let statement = tokens.view_of()[start..end]
+        if !val_can_retry(sql, statement, dialect) { continue }
+        let retry = val_parse_document(sql, statement, dialect) ?? []
+        if retry.is_empty() { continue }
+        // Keep the escaped spelling with its recovered boundaries.
+        // Alias visitors need both the spelling and the normalized name
+        // to locate declarations in the original token stream.
+        if dialect == "bigquery" || dialect == "clickhouse" {
+            for token in mut retry {
+                if token.kind == "quoted" && token.end - token.start != token.text.len() {
+                    token.text = sql[token.start..token.end].clone()
+                    token.upper = upper(token.text)
+                }
+            }
+        }
+        for i in copied..start { parsed.push(tokens[i].clone()) }
+        parsed.append_move(move retry)
+        copied = end
+    }
+    if copied == 0 { return .None }
+    for i in copied..tokens.len() { parsed.push(tokens[i].clone()) }
+    .Some(move parsed)
+}
+
+// The semantic name visitors see neither part of a discarded FILTER
+// prefix. Keep the lexical view intact for spacing, suppression and edits.
+priv fn lint_filter_recovery(sql: str, tokens: Vec<Token>, dialect: str, spans: Vec<Span>) -> Option<Vec<Token>> {
+    let discarded: Vec<u64> = []
+    let cursor: u64 = 0
+    for span in spans {
+        // Repeated copies of a file share this token stream.
+        while cursor < tokens.len() && tokens[cursor].start < span.start { cursor += 1 }
+        let start = cursor
+        while cursor < tokens.len() && tokens[cursor].end <= span.end { cursor += 1 }
+        if start == cursor { continue }
+        let part = tokens.view_of()[start..cursor]
+        for i in val_partial_filter_tokens(sql, part, dialect) { discarded.push(start + i) }
+    }
+    if discarded.is_empty() { return .None }
+    let parsed = tokens.clone()
+    val_remove_filter_tokens(mut parsed, discarded)
+    .Some(move parsed)
+}
+
+priv fn lint_prepare(
+    sql: str, dialect: str, config: std.json.Value, spans: Vec<Span>, is_templated: bool,
+) -> LintDocument {
+    let tokens = lex_primary(sql, dialect)
+    let tokenizer_fallback = lex_failed(tokens, dialect)
+    let noqa: Vec<LintNoqaRange> = if tokenizer_fallback { [] } else { lint_noqa_ranges(sql, tokens) }
+    tokens.retain { token => token.kind != "comment" }
+    // An escaped identifier can be a single name in the recovered AST but
+    // several adjacent tokens in the original tokenizer. Only AST consumers
+    // use the recovered names. Spacing and other lexical rules need the gaps.
+    let parser_tokens: Option<Vec<Token>> = .None
+    if !spans.is_empty() && (dialect == "bigquery" || dialect == "clickhouse") &&
+        (sql.contains("\\`") || sql.contains("\\\"")) {
+        parser_tokens = .Some(lex(sql, dialect))
+    }
+    let retry = if parser_tokens is .Some(parsed) {
+        lint_statement_recovery(sql, dialect, spans, parsed)
+    } else {
+        lint_statement_recovery(sql, dialect, spans, tokens)
+    }
+    let parser_fallback = retry.is_some()
+    if parser_fallback { parser_tokens = move retry }
+    if val_filter_dialect(dialect) && !spans.is_empty() && (tokens.any { t => t.word("FILTER") }) {
+        let filtered = if parser_tokens is .Some(parsed) {
+            lint_filter_recovery(sql, parsed, dialect, spans)
+        } else { lint_filter_recovery(sql, tokens, dialect, spans) }
+        if filtered.is_some() { parser_tokens = move filtered }
+    }
+    let recovered: Option<LintInput> = match move parser_tokens {
+        .Some(parsed) => .Some(LintInput {
+            sql: sql.clone(), dialect: dialect.clone(), tokens: move parsed,
+            spans: spans.clone(), config: config.clone(), tokenizer_fallback, is_templated,
+        }),
+        .None => .None,
+    }
+    if tokenizer_fallback && spans.is_empty() { tokens.clear() }
+    LintDocument {
+        input: LintInput {
+            sql: sql.clone(), dialect: dialect.clone(), tokens: move tokens,
+            spans: spans.clone(), config: config.clone(), tokenizer_fallback, is_templated,
+        },
+        recovered, provenance: LintProvenance { parser_fallback, tokenizer_fallback },
+        noqa,
+    }
+}
+
+priv fn lint_names(doc: LintInput, groups: Set<str>, mut issues: Vec<Issue>) {
+    if groups.contains("AL") { lint_al(doc, mut issues) }
+    if groups.contains("AM") { lint_am(doc, mut issues) }
+    if groups.contains("RF") { lint_rf(doc, mut issues) }
+    if groups.contains("ST") { lint_st(doc, mut issues) }
+}
+
+// A retry can join several lexical tokens into one quoted identifier.
+// Keep the diagnostic, but never apply a lexical spacing or unquoting
+// patch to part of that identifier. An edit at either boundary is valid.
+priv fn lint_splits_name(names: Vec<Span>, at: u64) -> bool {
+    let low: u64 = 0
+    let high = names.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if names[mid].end <= at { low = mid + 1 } else { high = mid }
+    }
+    low < names.len() && names[low].start < at
+}
+
+priv fn lint_protect_escaped_names(tokens: Vec<Token>, mut issues: Vec<Issue>) {
+    let names: Vec<Span> = []
+    for t in tokens {
+        if al_escaped(t, true) { names.push(t.span()) }
+    }
+    if names.is_empty() { return }
+    for issue in mut issues {
+        if lint_splits_any_name(names, issue) { issue.autofix = .None }
+    }
+}
+
+priv fn lint_splits_any_name(names: Vec<Span>, issue: Issue) -> bool {
+    if !(issue.code is "LINT_LT_001" | "LINT_RF_006") { return false }
+    let .Some(fix) = issue.autofix else { return false }
+    fix.edits.any { edit => lint_splits_name(names, edit.span.start) || lint_splits_name(names, edit.span.end) }
+}
+
+// Each family walks the shared token stream once. Families can emit findings
+// for multiple rules, so the schedule also filters individual results.
+priv fn lint_dispatch(doc: LintInput, recovered: Option<LintInput>, groups: Set<str>) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    if recovered is .Some(parsed) {
+        lint_names(parsed, groups, mut issues)
+        if groups.contains("CP") { lint_cp_recovered(doc, parsed.tokens, mut issues) }
+    } else {
+        lint_names(doc, groups, mut issues)
+        if groups.contains("CP") { lint_cp(doc, mut issues) }
+    }
+    if groups.contains("CV") { lint_cv(doc, mut issues) }
+    if groups.contains("JJ") { lint_jj(doc, mut issues) }
+    if groups.contains("LT") { lint_lt(doc, mut issues) }
+    if groups.contains("TQ") { lint_tq(doc, mut issues) }
+    if (doc.dialect is "bigquery" | "clickhouse") && recovered is .Some(parsed) {
+        lint_protect_escaped_names(parsed.tokens, mut issues)
+    }
+    if doc.tokenizer_fallback {
+        // Only these rules require a complete token stream for this view.
+        // Other rules can retokenize a recovered statement or inspect raw SQL.
+        issues.retain { issue => !(issue.code is
+            "LINT_CP_001" | "LINT_CP_003" | "LINT_CP_004" | "LINT_CP_005" |
+            "LINT_ST_012" | "LINT_TQ_003") }
+    }
+    move issues
+}
+
+/// Lint one SQL source. All spans and edits stay relative to the source, while
+/// first_index and source can place the diagnostics in a larger workload.
+pub fn lint_document(
+    sql: str, dialect: str, config: std.json.Value, spans: Vec<Span>, first_index: u64, source: Option<str>,
+    statement_local_positions: bool = false,
+) -> Vec<Issue> {
+    let plan = lint_schedule(config, dialect, !spans.is_empty())
+    if plan.rules.is_empty() { return [] }
+    let doc = lint_prepare(sql, dialect, config, spans, false)
+    doc.input.statement_local_positions = statement_local_positions
+    let issues = lint_dispatch(doc.input, doc.recovered, plan.groups)
+    lint_finish(doc.input, plan, doc.provenance, doc.noqa, first_index, source, move issues)
+}

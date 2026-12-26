@@ -1,0 +1,119 @@
+namespace flowscope
+
+priv fn val_can_retry(sql: str, t: [Token], dialect: str, whole_document: bool = false) -> bool {
+    if t.is_empty() { return false }
+    let start = t[0].start
+    let end = t[t.len() - 1].end
+    if start > end || end > sql.len() || !sql.is_char_boundary(start) || !sql.is_char_boundary(end) {
+        return false
+    }
+    let src = sql[start..end]
+    if (dialect == "generic" && (if whole_document { val_postgres_syntax(sql) } else { val_postgres_syntax(src) })) ||
+        (dialect == "bigquery" && (src.contains("\\") || src.contains("\""))) ||
+        (dialect == "clickhouse" && src.contains("\\")) { return true }
+    for i in 1..t.len() {
+        if t[i - 1].text == "," && t[i].word("FROM") { return true }
+        if dialect == "ansi" && t[i - 1].word("N") && t[i].text.starts_with("'") { return true }
+    }
+    false
+}
+
+priv fn val_postgres_syntax(src: str) -> bool {
+    src.contains("::") || src.contains("->") || src.contains("?|") || src.contains("?&") ||
+        src.contains(" ? ") || src.contains(" ?\n") || src.contains("? '") || src.contains("?\t")
+}
+
+// Empty means the primary parse succeeded. Every retry starts from the
+// original source, preserving the primary diagnostic if all retries fail.
+priv fn val_parse_document(sql: str, t: [Token], dialect: str) -> Vec<Token> fails { ValError } {
+    let ranges: Vec<Span> = []
+    val_parse_ranges(sql, t, dialect, mut ranges)?
+}
+
+// Ranges are half-open token indices into the successful stream. Ignore
+// outer delimiters, retaining internal ones consumed by a compound body.
+priv fn val_parse_ranges(sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>) -> Vec<Token> fails { ValError } {
+    let (tokens, _) = val_parse_ranges_inner(sql, t, dialect, mut ranges, false)?
+    move tokens
+}
+
+// A generic query can fall back to PostgreSQL. Consumers that interpret
+// context-sensitive table functions need to know which grammar succeeded.
+priv fn val_parse_ranges_with_dialect(
+    sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>,
+) -> (Vec<Token>, str) fails { ValError } {
+    val_parse_ranges_inner(sql, t, dialect, mut ranges, true)?
+}
+
+priv fn val_parse_ranges_inner(
+    sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>, whole_document: bool,
+) -> (Vec<Token>, str) fails { ValError } {
+    let .Err(primary) = try val_parse_attempt(sql, t, dialect, mut ranges) else { return ([], dialect.clone()) }
+    ranges.clear()
+    if !val_can_retry(sql, t, dialect, whole_document) { fail primary }
+    let src = sql[t[0].start..t[t.len() - 1].end]
+    if (dialect == "bigquery" || dialect == "clickhouse") && src.contains("\\") {
+        let escaped = lex_escaped_document(src, dialect, t[0].start)
+        let retry = val_rewrite(sql, escaped, dialect, .Escaped)
+        if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
+            return (move retry, dialect.clone())
+        }
+    }
+    if src.contains(",") {
+        let retry = val_rewrite(sql, t, dialect, .Comma)
+        if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
+            return (move retry, dialect.clone())
+        }
+    }
+    if dialect == "ansi" && src.contains("'") {
+        let retry = val_rewrite(sql, t, dialect, .National)
+        if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
+            return (move retry, dialect.clone())
+        }
+    }
+    if dialect == "bigquery" && src.contains("\"") {
+        let retry = val_raw_tokens(src, t[0].start)
+        if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
+            return (move retry, dialect.clone())
+        }
+    }
+    if dialect == "generic" && (if whole_document { val_postgres_syntax(sql) } else { val_postgres_syntax(src) }) {
+        // The strict API retries the complete source. Generic executable
+        // comments become ordinary comments in PostgreSQL and may contain
+        // every token in the batch. Analysis can supply just one statement.
+        let ignored: Vec<Span> = []
+        let retry = if whole_document { lex_document(sql, "postgres", mut ignored) }
+            else { lex_document(src, "postgres", mut ignored) }
+        if !whole_document {
+            for token in mut retry {
+                token.start += t[0].start
+                token.end += t[0].start
+            }
+        }
+        if (whole_document || !retry.is_empty()) && (try val_parse_attempt(sql, retry, "postgres", mut ranges)).is_ok() {
+            return (move retry, "postgres")
+        }
+    }
+    ranges.clear()
+    fail primary
+}
+
+priv fn val_parse_attempt(sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>) fails { ValError } {
+    ranges.clear()
+    let p = ValParser { t, sql, dialect }
+    val_lexical(p)?
+    while p.i < t.len() {
+        if val_take(mut p, ";") { continue }
+        let start = p.i
+        val_statement(mut p)?
+        ranges.push(Span { start, end: p.i })
+        if p.i == t.len() || val_key(p) == "END" { break }
+        if val_key(p) != ";" { fail val_expected(p, "end of statement") }
+    }
+}
+
+// Embedded SQL uses only the active dialect, without document fallback.
+priv fn val_parse_once(sql: str, t: [Token], dialect: str) fails { ValError } {
+    let ranges: Vec<Span> = []
+    val_parse_attempt(sql, t, dialect, mut ranges)?
+}

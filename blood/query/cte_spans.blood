@@ -1,0 +1,111 @@
+namespace flowscope
+
+// Rust seeds the statement-local occurrence search with the absolute end
+// of the definition. A nonzero statement offset can land inside a multibyte
+// character. The raw-text matcher already rejects such offsets.
+priv fn query_cte_occurrence_start(ctx: Context, tokens: Vec<Token>, span: Span) -> u64 {
+    if !ctx.diagnostic_sql.is_empty() { return ctx.diagnostic_offset + span.end }
+    let offset = tokens[0].start + span.end
+    if tokens[0].start == 0 { return offset }
+    let next = rel_token_at_or_after(tokens, offset)
+    if next > 0 && tokens[next - 1].end > offset {
+        let t = tokens[next - 1]
+        if !t.text.is_char_boundary(offset - t.start) { return tokens[tokens.len() - 1].end }
+    }
+    offset
+}
+
+// A CTE definition and a derived alias share one forward search cursor.
+// A WITH anchor takes precedence over *any* comma before it. Collecting the
+// candidates once keeps long lists of CTEs linear in the common case.
+priv fn query_cte_anchors(ctx: Context, tokens: Vec<Token>, single: str) -> Vec<u64> {
+    let cursor = ctx.span_search_cursor
+    // The pipeline retains the statement text for quotes and comments.
+    // Its anchors are byte offsets. Plain statements use token indices.
+    if !ctx.diagnostic_sql.is_empty() {
+        let local = if cursor > ctx.diagnostic_offset { cursor - ctx.diagnostic_offset } else { 0 }
+        return query_cte_text_anchors(ctx.diagnostic_sql, local, single)
+    }
+    let anchors: Vec<u64> = []
+    let with_count: u64 = 0
+    let key = upper(single)
+    let begin = rel_token_at_or_after(tokens, cursor)
+    for i in begin..tokens.len() {
+        let name = i + 1
+        if tokens[i].word("WITH") {
+            anchors.truncate(with_count)
+            if name < tokens.len() && tokens[name].word("RECURSIVE") { name += 1 }
+            if !key.is_empty() && name < tokens.len() && tokens[name].upper == key { return [name] }
+            with_count += 1
+        } else if tokens[i].text != "," { continue }
+        if name < tokens.len() { anchors.push(name) }
+    }
+    anchors
+}
+
+// Unlike relation occurrences, the Rust definition search can find WITH or
+// a comma inside a string or comment. Never use these offsets for traversal.
+priv fn query_cte_text_anchors(sql: str, start: u64, single: str) -> Vec<u64> {
+    let anchors: Vec<u64> = []
+    let with_count: u64 = 0
+    let boundary = true
+    let i = start
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if boundary && (b is 'W' | 'w') && rel_definition_word(sql, i, "WITH") {
+            anchors.truncate(with_count)
+            i = column_span_skip(sql, i + 4, true)
+            if rel_definition_word(sql, i, "RECURSIVE") { i = column_span_skip(sql, i + 9, true) }
+            if !single.is_empty() && rel_definition_name(sql, i, single).is_some() { return [i] }
+            anchors.push(i)
+            with_count = anchors.len()
+            continue
+        }
+        if b == ',' { anchors.push(column_span_skip(sql, i + 1, true)) }
+        if b < 128 {
+            boundary = b != '_' && !std.text.is_ascii_alnum(b)
+            i += 1
+        } else {
+            let ch = std.text.decode_char(sql, i)
+            boundary = !column_span_word(ch.c)
+            i += ch.len
+        }
+    }
+    anchors
+}
+
+// Body highlighting skips comments and string literals, but parentheses
+// inside quoted identifiers still count. Return the end after the close.
+priv fn query_cte_group(sql: str, open: u64) -> Option<u64> {
+    if open >= sql.len() || sql.byte(open) != '(' { return .None }
+    let depth: u64 = 1
+    let i = open + 1
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b is '/' | '-' | '#' | '\'' | '$' {
+            let next = column_span_skip(sql, i, false)
+            if next > i { i = next; continue }
+        }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn query_cte_text_body(sql: str, start: u64, base: u64) -> Option<Span> {
+    let i = column_span_skip(sql, start, true)
+    if i < sql.len() && sql.byte(i) == '(' {
+        let .Some(close) = query_cte_group(sql, i) else { return .None }
+        i = column_span_skip(sql, close, true)
+    }
+    if !rel_definition_word(sql, i, "AS") { return .None }
+    i = column_span_skip(sql, i + 2, true)
+    if rel_definition_word(sql, i, "NOT") { i = column_span_skip(sql, i + 3, true) }
+    if rel_definition_word(sql, i, "MATERIALIZED") { i = column_span_skip(sql, i + 12, true) }
+    let .Some(close) = query_cte_group(sql, i) else { return .None }
+    .Some(Span { start: base + i, end: base + close })
+}

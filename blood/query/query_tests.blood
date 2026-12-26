@@ -1,0 +1,235 @@
+namespace flowscope
+
+priv fn query_test_context(dialect: str) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, dialect, mut issues)
+    let ctx = Context { reg, issues, index: 3, sink: .Some(output_id(3)) }
+    let _ = add_node(mut ctx, Node { id: output_id(3), node_type: "output", label: "Output" })
+    ctx
+}
+
+priv fn query_test_sql(mut ctx: Context, sql: str) -> Vec<OutputColumn> {
+    let tokens = lex(sql, ctx.reg.dialect)
+    analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+}
+
+priv fn query_test_text(sql: str, tokens: Vec<Token>, range: QueryRange) -> str {
+    if range.start >= range.end { return "" }
+    sql[tokens[range.start].start..tokens[range.end - 1].end].clone()
+}
+
+test "query clauses stay outside nested SELECT, window and FILTER expressions" {
+    let sql = "SELECT DISTINCT ON (u.id) u.id, sum(x) FILTER (WHERE a) OVER (ORDER BY t) AS s FROM users u WHERE x IS NOT DISTINCT FROM y AND EXISTS (SELECT 1 FROM s WHERE s.id = u.id) GROUP BY (u.id) HAVING s > 0 WINDOW w AS (ORDER BY t)"
+    let tokens = lex(sql, "postgres")
+    let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
+    assert query_test_text(sql, tokens, parts.projection) == "u.id, sum(x) FILTER (WHERE a) OVER (ORDER BY t) AS s"
+    assert query_test_text(sql, tokens, parts.source) == "users u"
+    assert query_test_text(sql, tokens, parts.selection) == "x IS NOT DISTINCT FROM y AND EXISTS (SELECT 1 FROM s WHERE s.id = u.id)"
+    assert query_test_text(sql, tokens, parts.grouping) == "(u.id)"
+    assert query_test_text(sql, tokens, parts.having) == "s > 0"
+}
+
+test "query projection ranges skip only SELECT modifiers" {
+    for pair in [
+        ("mssql", "SELECT DISTINCT TOP (5 + 1) PERCENT WITH TIES x FROM t"),
+        ("redshift", "SELECT TOP 5 DISTINCT x FROM t"),
+        ("postgres", "SELECT DISTINCT ON (x, f(y)) x FROM t"),
+        ("mysql", "SELECT HIGH_PRIORITY DISTINCTROW SQL_NO_CACHE x FROM t"),
+        ("bigquery", "SELECT AS STRUCT x FROM t"),
+        ("redshift", "SELECT x EXCLUDE secret FROM t"),
+        ("duckdb", "FROM t SELECT ALL x"),
+        ("generic", "SELECT x INTO target FROM t"),
+    ] {
+        let tokens = lex(pair.1, pair.0)
+        let parts = query_select_parts(tokens, 0, tokens.len(), pair.0)
+        assert query_test_text(pair.1, tokens, parts.projection) == "x"
+        assert query_test_text(pair.1, tokens, parts.source) == "t"
+        assert parts.grouping == QueryRange {}
+    }
+    let sql = "SELECT TOP 5 DISTINCT x FROM t"
+    let tokens = lex(sql, "postgres")
+    let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
+    assert query_test_text(sql, tokens, parts.projection) == "DISTINCT x"
+}
+
+test "query Redshift EXCLUDE on a wildcard does not swallow the next projection" {
+    for star in ["*", "t.*", "(*)"] {
+        let ctx = query_test_context("redshift")
+        let cols = query_test_sql(mut ctx, "SELECT $star EXCLUDE col1, col2 FROM t")
+        assert cols.any { c => c.name == "col2" }
+        assert ctx.node_index.contains(column_id(.Some(node_id("table", "t")), "col2"))
+    }
+    let sql = "SELECT count(*) EXCLUDE private FROM t"
+    let tokens = lex(sql, "redshift")
+    let parts = query_select_parts(tokens, 0, tokens.len(), "redshift")
+    assert query_test_text(sql, tokens, parts.projection) == "count(*)"
+}
+
+test "query MySQL index hint scopes do not start a JOIN, GROUP BY or ORDER BY clause" {
+    let sql = "SELECT o.id FROM orders o FORCE INDEX FOR ORDER BY (ix) IGNORE KEY FOR GROUP BY (iy) LEFT JOIN shops s USE INDEX FOR JOIN (iz) ON o.sid = s.id WHERE o.id > 0 GROUP BY o.id ORDER BY o.id"
+    let ctx = query_test_context("mysql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 2
+    assert ctx.table_aliases.lookup("o") == .Some("orders")
+    assert ctx.table_aliases.lookup("s") == .Some("shops")
+    assert ctx.joins.len() == 1 && ctx.joins.lookup(node_id("table", "shops")) == .Some("LEFT")
+    assert ctx.join_conditions.lookup(node_id("table", "shops")) == .Some("o.sid = s.id")
+    let table = ctx.node_index.get(node_id("table", "orders"))?
+    assert ctx.nodes[table].filters == [FilterPredicate { expression: "o.id > 0", clause_type: "WHERE" }]
+    let col = ctx.node_index.get(cols[0].node_id)?
+    assert ctx.nodes[col].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+}
+
+test "query clause words can be names after an operator, modifier, comma or alias" {
+    let sql = "SELECT DISTINCT where, s.as, v AS having FROM into s WHERE having > 1 AND z = where GROUP BY from HAVING having > 0"
+    let tokens = lex(sql, "postgres")
+    let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
+    assert query_test_text(sql, tokens, parts.projection) == "where, s.as, v AS having"
+    assert query_test_text(sql, tokens, parts.source) == "into s"
+    assert query_test_text(sql, tokens, parts.selection) == "having > 1 AND z = where"
+    assert query_test_text(sql, tokens, parts.grouping) == "from"
+    assert query_test_text(sql, tokens, parts.having) == "having > 0"
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, "SELECT FROM src")
+    assert ctx.node_index.contains(node_id("table", "src"))
+    assert ctx.nodes.len() == 2
+}
+
+test "query explicit aliases after keyword columns and angle casts retain the real FROM clause" {
+    for expr in ["t.as", "LIKE", "x::array<int>", "a LIKE as"] {
+        let ctx = query_test_context("postgres")
+        let columns = query_test_sql(mut ctx, "SELECT $expr AS FROM, t.id FROM tbl t")
+        assert columns.map { c => c.name.clone() } == ["from", "id"]
+        assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+        assert ctx.table_aliases.lookup("t") == .Some("tbl")
+        assert ctx.node_index.contains(column_id(.Some(node_id("table", "tbl")), "id"))
+    }
+    for expr in ["AS", "x, AS", "a LIKE as", "t.as", "a AS AS", "t.as AS AS", "a AS FROM"] {
+        let sql = "SELECT $expr FROM tbl t"
+        let tokens = lex(sql, "postgres")
+        let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
+        assert query_test_text(sql, tokens, parts.projection) == expr
+        assert query_test_text(sql, tokens, parts.source) == "tbl t"
+    }
+}
+
+test "query JSON existence takes a keyword operand before an explicit alias" {
+    for dialect in ["postgres", "redshift", "generic"] {
+        let result = analyze_at(AnalyzeRequest {
+            dialect: dialect.clone(), sql: "SELECT x ? AS AS FROM, t.id FROM tbl t"
+        }, 0)
+        assert result.issues.is_empty() && result.summary.table_count == 1
+        assert result.nodes.any { node => node.qualified_name == .Some("tbl.AS") }
+        assert result.nodes.any { node => node.label == "from" && node.expression == .Some("x ? AS") }
+        assert result.nodes.any { node => node.qualified_name == .Some("tbl.id") }
+    }
+    let ctx = query_test_context("generic")
+    let cols = query_test_sql(mut ctx, "SELECT ? AS FROM, t.id FROM tbl t")
+    assert cols.map { c => c.name.clone() } == ["from", "id"]
+}
+
+test "query clause boundaries skip array contents and permit dialect trailing commas" {
+    let sql = "SELECT ARRAY[x, from, where] AS vals FROM src, WHERE y=1"
+    let tokens = lex(sql, "snowflake")
+    let parts = query_select_parts(tokens, 0, tokens.len(), "snowflake")
+    assert query_test_text(sql, tokens, parts.projection) == "ARRAY[x, from, where] AS vals"
+    assert query_test_text(sql, tokens, parts.source) == "src,"
+    assert query_test_text(sql, tokens, parts.selection) == "y=1"
+    let ctx = query_test_context("duckdb")
+    let cols = query_test_sql(mut ctx, "SELECT 1 AS first_value, LIMIT 3")
+    assert cols.len() == 1 && cols[0].name == "first_value"
+}
+
+test "query clause boundaries skip type fields and lambda parameters" {
+    for expression in [
+        "STRUCT<a INT, where INT>(a,b)",
+        "STRUCT<a INT, from INT>(a,b)",
+        "x::ARRAY<STRUCT<a INT, from INT>>",
+        "lambda x, limit: x + limit",
+        "x > from",
+    ] {
+        let sql = "SELECT $expression FROM src WHERE b = 1"
+        let tokens = lex(sql, "generic")
+        let parts = query_select_parts(tokens, 0, tokens.len(), "generic")
+        assert query_test_text(sql, tokens, parts.projection) == expression
+        assert query_test_text(sql, tokens, parts.source) == "src"
+        assert query_test_text(sql, tokens, parts.selection) == "b = 1"
+    }
+    let ctx = query_test_context("bigquery")
+    let cols = query_test_sql(mut ctx, "SELECT x::ARRAY<INT64> FROM src UNION SELECT y FROM dst")
+    assert cols.len() == 2 && ctx.next_scope_id == 2
+    assert ctx.node_index.contains(node_id("table", "src"))
+    assert ctx.node_index.contains(node_id("table", "dst"))
+}
+
+test "query angle comparisons after dialect-specific casts still require an operand" {
+    for pair in [("postgres", "STRUCT"), ("snowflake", "ARRAY")] {
+        let expr = "x::${pair.1} < a > where"
+        let sql = "SELECT $expr FROM src"
+        let tokens = lex(sql, pair.0)
+        let parts = query_select_parts(tokens, 0, tokens.len(), pair.0)
+        assert query_test_text(sql, tokens, parts.projection) == expr
+        assert query_test_text(sql, tokens, parts.source) == "src"
+    }
+}
+
+test "query Snowflake FROM list can end in a comma before GROUP BY or QUALIFY" {
+    for tail in ["GROUP BY t.x HAVING t.x > 2", "QUALIFY t.x > 0"] {
+        let ctx = query_test_context("snowflake")
+        let cols = query_test_sql(mut ctx, "SELECT t.x FROM t, $tail")
+        assert cols.len() == 1 && ctx.tracker.consumed.len() == 1
+        assert ctx.tracker.consumed[0].canonical == "T"
+    }
+}
+
+test "query implicit aliases do not terminate the projection or hide a later table" {
+    for pair in [
+        ("postgres", "x qualify, y join"),
+        ("clickhouse", "x format, y settings, z prewhere"),
+        ("bigquery", "x minus, y offset"),
+        ("snowflake", "x limit, y offset"),
+        ("postgres", "x, from + y AS total"),
+    ] {
+        let ctx = query_test_context(pair.0)
+        let cols = query_test_sql(mut ctx, "SELECT ${pair.1} FROM src WHERE x > 0")
+        finish_filters(mut ctx)
+        let table = ctx.node_index.get(node_id("table", normalize_table(ctx.reg, "src")))?
+        assert ctx.nodes[table].filters.len() == 1 && cols.len() >= 2
+        assert ctx.next_scope_id == 1 && ctx.issues.is_empty()
+    }
+    let ctx = query_test_context("snowflake")
+    let _ = query_test_sql(mut ctx, "SELECT x FROM src limit UNION SELECT y FROM dst OFFSET 3")
+    assert ctx.next_scope_id == 2 && ctx.tracker.consumed.len() == 2
+}
+
+test "query CTE spans retain quotes, parentheses, comments and source offsets" {
+    let sql = r#"/*é*/ WITH RECURSIVE "MiX"(n) AS NOT MATERIALIZED (SELECT ')' AS v), b AS (SELECT 2 AS j) SELECT 3 AS result"#
+    let ctx = query_test_context("postgres")
+    let columns = query_test_source(mut ctx, sql)
+    assert columns.len() == 1 && columns[0].name == "result"
+    assert ctx.ctes.len() == 2
+    assert ctx.nodes[1].id == scoped_id("cte", 3, "\"MiX\"")
+    assert ctx.nodes[2].id == scoped_id("cte", 3, "b")
+    assert ctx.nodes[1].span is .Some(span) && sql[span.start..span.end] == "\"MiX\""
+    assert ctx.nodes[1].body_span is .Some(body) && sql[body.start..body.end] == "(SELECT ')' AS v)"
+    assert ctx.nodes[2].body_span is .Some(body) && sql[body.start..body.end] == "(SELECT 2 AS j)"
+    assert ctx.ctes.get_view("\"MiX\"") is .Some(cte) && cte.columns.len() == 1 && cte.columns[0].name == "v"
+    assert ctx.scopes.is_empty() && ctx.query_columns.is_empty() && ctx.query_depth == 0
+    assert ctx.next_scope_id == 3
+}
+
+test "query depth warning is emitted once per statement and unwinds every frame" {
+    let ctx = query_test_context("postgres")
+    let sql = ""
+    for _ in 0..102 { sql.push("(") }
+    sql.push("SELECT 1 AS n")
+    for _ in 0..102 { sql.push(")") }
+    assert query_test_sql(mut ctx, sql).is_empty()
+    assert query_test_sql(mut ctx, sql).is_empty()
+    assert ctx.issues == [Issue {
+        severity: "warning", code: "APPROXIMATE_LINEAGE", statement_index: .Some(3),
+        message: "Expression recursion depth exceeded (>100). Lineage may be incomplete."
+    }]
+    assert ctx.scopes.is_empty() && ctx.query_depth == 0
+    assert query_test_sql(mut ctx, "SELECT 1 AS n").len() == 1
+}

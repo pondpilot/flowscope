@@ -1,0 +1,122 @@
+namespace flowscope
+
+/// Gather per-statement fragments in source order. Remap local columns to their
+/// qualified identity only when their owner is globally shared.
+pub fn flatten_tracked(
+    lineages: Vec<StatementLineage>, cross_edges: Vec<Edge>, kinds: Map<str, str>
+) -> AnalyzeResult {
+    let result = AnalyzeResult {}
+    let records: Vec<GraphNodeRecord> = []
+    let node_index: Map<str, u64> = Map.new()
+    let edge_index: Map<GraphEdgeKey, u64> = Map.new()
+    let edge_ids: Set<str> = []
+    for lineage in lineages {
+        result.statements.push(lineage.meta.clone())
+        let scoped_columns = graph_scoped_columns(lineage, kinds)
+        let remap: Map<str, str> = Map.new()
+        for node in lineage.nodes {
+            let canonical = node.qualified_name ?? node.label.clone()
+            let id = if node.node_type == "column" && node.qualified_name.is_some()
+                && !scoped_columns.contains(node.id) {
+                node_id("column", canonical)
+            } else { node.id.clone() }
+            if id != node.id { remap.insert(node.id.clone(), id.clone()) }
+            if node_index.lookup(id) is .Some(i) {
+                graph_record_use(mut records[i], node, lineage.meta)
+                graph_merge_node(mut records[i].node, node)
+            } else {
+                node_index.insert(id.clone(), records.len())
+                let initial = node.clone()
+                initial.id = move id
+                initial.canonical_name = .Some(parse_canonical_name(canonical))
+                initial.statement_ids = []
+                let record = GraphNodeRecord { node: move initial }
+                graph_record_use(mut record, node, lineage.meta)
+                records.push(move record)
+            }
+        }
+
+        for edge in lineage.edges {
+            let item = edge.clone()
+            if remap.lookup(edge.source) is .Some(source) { item.source = source.clone() }
+            if remap.lookup(edge.target) is .Some(target) { item.target = target.clone() }
+            let key = graph_edge_key(item)
+            if edge_index.lookup(key) is .Some(i) {
+                result.edges[i].statement_ids.push(lineage.meta.statement_index)
+            } else {
+                if item.id.is_empty() { item.id = edge_id(edge.source, edge.target) }
+                // Bypass variants share a local endpoint ID. The first keeps
+                // it, and later variants hash their global endpoints and SQL.
+                if !edge_ids.insert(item.id.clone()) {
+                    item.id = flat_edge_id(item)
+                    let _ = edge_ids.insert(item.id.clone())
+                }
+                item.statement_ids = [lineage.meta.statement_index]
+                edge_index.insert(move key, result.edges.len())
+                result.edges.push(move item)
+            }
+        }
+    }
+
+    // Self-loop dependencies have a different identity for each distinct
+    // producer/consumer pair, even if their endpoints and metadata coincide.
+    let cross_ids: Set<str> = []
+    for edge in cross_edges {
+        if cross_ids.insert(edge.id.clone()) { result.edges.push(edge.clone()) }
+    }
+    result.edges.retain { edge => node_index.contains(edge.source) && node_index.contains(edge.target) }
+    for edge in mut result.edges {
+        edge.statement_ids.sort()
+        edge.statement_ids.dedup()
+    }
+    for record in move records {
+        let metadata = graph_metadata(record)
+        let node = move record.node
+        node.metadata = move metadata
+        node.statement_ids.sort()
+        node.statement_ids.dedup()
+        node.name_spans.sort_by_key { s => (s.start, s.end) }
+        node.name_spans.dedup()
+        result.nodes.push(move node)
+    }
+    result
+}
+
+priv fn graph_scoped_columns(lineage: StatementLineage, kinds: Map<str, str>) -> Set<str> {
+    let owners: Set<str> = []
+    for node in lineage.nodes {
+        if node.node_type == "cte" {
+            let _ = owners.insert(node.id.clone())
+        } else if node.node_type == "table" || node.node_type == "view" {
+            let canonical = node.qualified_name ?? node.label.clone()
+            // A self-join alias or a relation replaced by a later statement
+            // has a local identity distinct from the final catalog entry.
+            let kind = kinds.get(canonical) ?? "table"
+            if node.id != node_id(kind, canonical) {
+                let _ = owners.insert(node.id.clone())
+            }
+        }
+    }
+    let columns: Set<str> = []
+    for edge in lineage.edges {
+        if edge.edge_type == "ownership" && owners.contains(edge.source) {
+            let _ = columns.insert(edge.target.clone())
+        }
+    }
+    columns
+}
+
+/// First values win for display fields. Fill missing attributes, union filters,
+/// and retain all name spans until sorting and deduplication at the end.
+priv fn graph_merge_node(mut node: Node, other: Node) {
+    if node.span.is_none() { node.span = other.span }
+    if node.body_span.is_none() { node.body_span = other.body_span }
+    if node.qualified_name.is_none() { node.qualified_name = other.qualified_name.clone() }
+    if node.expression.is_none() { node.expression = other.expression.clone() }
+    if node.resolution_source.is_none() { node.resolution_source = other.resolution_source.clone() }
+    if node.aggregation.is_none() { node.aggregation = other.aggregation.clone() }
+    node.name_spans.append_copy(other.name_spans)
+    for filter in other.filters {
+        if !node.filters.contains(filter) { node.filters.push(filter.clone()) }
+    }
+}

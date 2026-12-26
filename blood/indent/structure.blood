@@ -1,0 +1,221 @@
+namespace flowscope
+
+// The first token can follow whitespace outside the editable statement span.
+// Read the whole physical line for detection, but keep edit ranges local.
+priv fn indent_first_line_wrong(doc: LintInput, span: Span, index: u64, first: IndentLine, options: IndentOptions) -> bool {
+    let prefix = doc.sql[..span.start]
+    let newline = prefix.rfind("\n") ?? prefix.len()
+    let start: u64 = if newline == prefix.len() { 0 } else { newline + 1 }
+    let leading = prefix[start..]
+    if !leading.is_empty() && indent_skip_space(leading, 0) == leading.len() {
+        let before = prefix[..start].trim_end_view()
+        let previous = before.rfind("\n") ?? before.len()
+        let previous_start: u64 = if previous == before.len() { 0 } else { previous + 1 }
+        if indent_template_boundary(before[previous_start..].trim_view()) { return false }
+        if index == 0 || before.is_empty() || before.ends_with(";") { return true }
+    }
+    if !indent_check_width(first, options) { return false }
+    indent_prefix(doc.sql[start..first.tokens.offset], options).1 > 0
+}
+
+// A projected token may start inside the source's original whitespace.
+// Measure only up to that token, but replace the entire editable prefix.
+priv fn indent_snapshot(sql: str, line: IndentLine, options: IndentOptions) -> (u64, bool) {
+    if line.tokens.offset >= line.content { return (line.width, line.wrong_style) }
+    let prefix = indent_prefix(sql[line.start..line.tokens.offset], options)
+    (prefix.1, prefix.2)
+}
+
+priv fn indent_check_width(line: IndentLine, options: IndentOptions) -> bool {
+    line.tokens.present && !line.template_only && !(options.ignore_comment_lines && line.comment) &&
+        !(options.ignore_templated_areas && line.marker)
+}
+
+priv fn indent_syntax(doc: LintInput, span: Span, index: u64, lines: Vec<IndentLine>, options: IndentOptions) -> bool {
+    if indent_first_line_wrong(doc, span, index, lines[0], options) { return true }
+    for i in 1..lines.len() {
+        if !indent_check_width(lines[i], options) { continue }
+        let (width, wrong_style) = indent_snapshot(doc.sql, lines[i], options)
+        if wrong_style || width % options.unit != 0 { return true }
+    }
+    false
+}
+
+priv fn indent_prefix_edit(line: IndentLine, target: u64, options: IndentOptions) -> IssuePatchEdit {
+    IssuePatchEdit {
+        span: Span { start: line.start, end: line.content },
+        replacement: indent_text(options, target),
+    }
+}
+
+priv fn indent_normalize(sql: str, lines: Vec<IndentLine>, options: IndentOptions) -> Vec<IssuePatchEdit> {
+    let edits: Vec<IssuePatchEdit> = []
+    for i in 0..lines.len() {
+        if !lines[i].tokens.present { continue }
+        let target: u64 = if i == 0 { 0 } else {
+            indent_round(indent_snapshot(sql, lines[i], options).0, options.unit)
+        }
+        if lines[i].width == target && !lines[i].wrong_style { continue }
+        let edit = indent_prefix_edit(lines[i], target, options)
+        if lines[i].wrong_style || edit.replacement.len() != lines[i].content - lines[i].start {
+            edits.push(move edit)
+        }
+    }
+    move edits
+}
+
+// A structural correction uses the original width of the clause keyword,
+// even when another edit will change the preceding line in the same pass.
+priv fn indent_structural(lines: Vec<IndentLine>, options: IndentOptions) -> Vec<IssuePatchEdit> {
+    let edits: Vec<IssuePatchEdit> = []
+    let previous: Option<u64> = .None
+    let last_content: Option<u64> = .None
+    for i in 0..lines.len() {
+        let info = lines[i].tokens
+        if !info.present { continue }
+        if previous is .Some(p) && lines[p].tokens.standalone && !info.clause && !info.modifier {
+            let expected = lines[p].width + options.unit
+            if lines[i].width != expected {
+                edits.push(indent_prefix_edit(lines[i], expected, options))
+            }
+        }
+        if !info.comments_only { last_content = .Some(i) }
+        previous = .Some(i)
+    }
+    if !options.ignore_comment_lines && last_content is .Some(last) {
+        let target = lines[last].width
+        for i in last + 1..lines.len() {
+            if lines[i].tokens.comments_only && lines[i].width > target {
+                edits.push(indent_prefix_edit(lines[i], target, options))
+            }
+        }
+    }
+    move edits
+}
+
+priv fn indent_content_violation(lines: Vec<IndentLine>, index: u64, expected: u64) -> bool {
+    for i in index + 1..lines.len() {
+        if lines[i].text.is_empty() { continue }
+        if lines[i].template_only && !(lines[i].text.starts_with("{{") && lines[i].text.contains("}}")) {
+            continue
+        }
+        if indent_boundary(lines[i]) { break }
+        if !lines[i].comment && lines[i].width < expected { return true }
+    }
+    false
+}
+
+priv fn indent_join_needs_on(line: IndentLine) -> bool {
+    match line.first {
+        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" => true,
+        "OUTER" | "NATURAL" => line.second == "JOIN",
+        _ => false,
+    }
+}
+
+priv fn indent_before_clause(line: IndentLine) -> bool {
+    match line.first {
+        "FROM" | "WHERE" | "HAVING" | "QUALIFY" | "LIMIT" => true,
+        _ => indent_join(line),
+    }
+}
+
+priv fn indent_following_wrong(line: IndentLine, next: IndentLine, options: IndentOptions) -> bool {
+    let nested = line.width + options.unit
+    if line.text.contains(" PROCEDURE") && next.text.starts_with("@") && next.width <= line.width {
+        return true
+    }
+    if options.indented_ctes && line.first == "WITH" && next.width != nested { return true }
+    if (line.first == "WHERE" || line.first == "HAVING") && line.words > 1 && indent_and_or(next) {
+        if options.implicit is .Forbid || next.width < nested { return true }
+    }
+    if line.first == "ON" {
+        if options.indented_on_contents {
+            if line.words == 1 && next.width < nested { return true }
+            if line.words > 1 && indent_and_or(next) && (!(options.implicit is .Allow) || next.width < nested) {
+                return true
+            }
+        } else if indent_and_or(next) && next.width != line.width { return true }
+    }
+    if options.indented_on_contents && line.text.contains(" ON ") && !line.text.starts_with("ON ") &&
+        indent_and_or(next) && (!(options.implicit is .Allow) || next.width < nested) { return true }
+    !options.indented_then_contents && line.first == "THEN" && next.width > nested
+}
+
+priv fn indent_detect(lines: Vec<IndentLine>, options: IndentOptions, mssql: bool) -> bool {
+    let last_branch: Option<u64> = .None
+    let last_from: Option<u64> = .None
+    let last_join: Option<u64> = .None
+    for i in 0..lines.len() {
+        if i > 0 {
+            let prior = i - 1
+            if lines[prior].first == "IF" || lines[prior].first == "ELSE" { last_branch = .Some(lines[prior].width) }
+            if lines[prior].first == "FROM" { last_from = .Some(lines[prior].width) }
+            if indent_join(lines[prior]) { last_join = .Some(prior) }
+        }
+        let .Some(line) = lines.get_view(i) else { continue }
+        if line.text.is_empty() || line.template_only { continue }
+        if line.first == "ELSE" {
+            if line.has_end || (i == 0 && mssql) { return true }
+            if last_branch is .Some(width) && line.width > width { return true }
+        }
+        if line.text.contains(" AS (SELECT") || line.text.starts_with("(SELECT") ||
+            (line.first == "DECLARE" && line.words > 1) { return true }
+        if line.words == 1 && indent_content_keyword(line.first) &&
+            indent_content_violation(lines, i, line.width + options.unit) { return true }
+        if indent_join(line) && !line.in_template {
+            let parent: u64 = 0
+            if last_join is .Some(j) {
+                parent = lines[j].width
+                if line.prev == .Some(j) && indent_join_needs_on(lines[j]) &&
+                    line.width < parent + options.unit { return true }
+            }
+            parent = last_from ?? parent
+            if options.indented_joins { parent += options.unit }
+            if line.width != parent { return true }
+        }
+        if line.first == "ON" || line.first == "USING" {
+            let expected = line.join_parent ?? 0
+            if options.indented_using_on { expected += options.unit }
+            if line.width != expected { return true }
+        }
+        if line.comment && !options.ignore_comment_lines && line.prev is .Some(p) && line.next is .Some(n) {
+            if indent_before_clause(lines[n]) && line.width > std.num.max(lines[p].width, lines[n].width) {
+                return true
+            }
+        }
+        if options.implicit is .Require && line.words == 1 {
+            match line.first {
+                "WHERE" | "HAVING" | "ON" | "CASE" => return true,
+                _ => (),
+            }
+        }
+        if options.implicit is .Allow && line.first == "WHERE" && line.words > 1 &&
+            line.text.contains("(") && !line.text.contains(")") && !line.text.trim_end_view().ends_with("(") {
+            return true
+        }
+        if line.next is .Some(n) && indent_following_wrong(line, lines[n], options) { return true }
+        if line.first == "THEN" && line.prev is .Some(p) {
+            if options.indented_then {
+                if lines[p].first == "WHEN" && line.width <= lines[p].width { return true }
+            } else if line.width > lines[p].width + options.unit { return true }
+        }
+    }
+    false
+}
+
+// In partially parsed T-SQL the IF chain can span several statement ranges.
+priv fn indent_tsql_chain(sql: str, options: IndentOptions) -> bool {
+    let previous: Option<u64> = .None
+    let start: u64 = 0
+    while start < sql.len() {
+        let end = std.text.find_byte_in(sql, start, sql.len(), '\n')
+        let line = indent_scan_line(sql, start, end, options)
+        if !line.comment && line.first == "ELSE" && previous is .Some(width) && line.width > width {
+            return true
+        }
+        if line.first == "IF" || line.first == "ELSE" { previous = .Some(line.width) }
+        start = end + 1
+    }
+    false
+}

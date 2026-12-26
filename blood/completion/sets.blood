@@ -1,0 +1,55 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct CompletionOperand {
+    priv start: u64
+    priv end: u64
+    priv depth: u64 = 0
+}
+
+/// sqlparser's sets associate to the left. Count from the right to recover
+/// each operand's depth without a recursive walk over long UNION chains.
+/// INTERSECT joins a tighter group inside the UNION / EXCEPT / MINUS tree.
+priv fn completion_set_depths(tokens: Vec<Token>, mut parts: Vec<CompletionOperand>) {
+    let end = parts.len()
+    let depth: u64 = 0
+    while end > 0 {
+        let first = end - 1
+        while first > 0 && tokens[parts[first - 1].end].word("INTERSECT") { first -= 1 }
+        if first > 0 { depth += 1 }
+        let local = depth
+        while end > first {
+            end -= 1
+            if end > first { local += 1 }
+            parts[end].depth = local
+        }
+    }
+}
+
+/// Only parse separate operands when a set operator may be present. The
+/// grammar distinguishes it from a wildcard EXCEPT list or a column name.
+priv fn completion_operands(
+    tokens: Vec<Token>, start: u64, end: u64, request: CompletionRequest,
+) -> Vec<CompletionOperand> {
+    if start >= end || (tokens[start].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") { return [] }
+    let possible = for i in start + 1..end {
+        if tokens[i].depth == tokens[start].depth && (tokens[i].upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") {
+            break true
+        }
+    } else { false }
+    if !possible { return [CompletionOperand { start, end }] }
+
+    let parts: Vec<CompletionOperand> = []
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: request.sql, dialect: request.dialect }
+    while p.i < end {
+        let first = p.i
+        if (try val_set_operand(mut p)).is_err() { break }
+        parts.push(CompletionOperand { start: first, end: p.i })
+        if !(val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { break }
+        p.i += 1
+        if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+        let _ = val_pair(mut p, "BY", "NAME")
+    }
+    completion_set_depths(tokens, mut parts)
+    move parts
+}

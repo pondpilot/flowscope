@@ -1,0 +1,105 @@
+namespace flowscope
+
+// Preserve the complete source text and span for the editor, but compare
+// against the geometric operator that sqlparser actually passes to its AST.
+priv fn lex_operator_key(text: str, dialect: str) -> str {
+    if dialect == "postgres" || dialect == "redshift" {
+        if text.starts_with("&>") { return "&>" }
+        if text.starts_with("<|") { return "<$text" }
+    }
+    upper(text)
+}
+
+// PostgreSQL allows extensions of certain operators. A complete built-in,
+// including a geometric operator or a unary square root, is never custom.
+// Reject the four incomplete prefixes here too, before grammar probing.
+priv fn lex_pg_custom_operator(token: Token) -> bool {
+    if token.kind != "operator" || token.upper.len() < 2 { return false }
+    let op = token.upper
+    match op.byte(0) {
+        '-' => !(op is "->" | "->>"),
+        '%' => true,
+        '|' => !(op is "|/" | "||" | "||/" | "|&" | "|>" | "|&>" | "|>>"),
+        '<' => !(op is "<=" | "<=>" | "<>" | "<<" | "<<|" | "<-" | "<->" | "<^" | "<@"),
+        '>' => !(op is ">=" | ">>" | ">^"),
+        '&' => !(op is "&>" | "&<" | "&<|" | "&&"),
+        '~' => !(op is "~*" | "~=" | "~~" | "~~*"),
+        '#' => !(op is "#-" | "#>" | "#>>" | "##"),
+        '@' => op.starts_with("@-") && op.len() > 2 && op != "@-@",
+        _ => false,
+    }
+}
+
+priv fn lex_operator_end(sql: str, start: u64, dialect: str) -> u64 {
+    let geometric = dialect == "postgres" || dialect == "redshift"
+    let b = sql.byte(start)
+    if b == '?' && !geometric {
+        let i = start + 1
+        while i < sql.len() {
+            let digit = std.text.decode_char(sql, i)
+            if !lex_parameter_number(digit.c) { break }
+            i += digit.len
+        }
+        return i
+    }
+    // sqlparser 0.61 advances by one additional scalar for the geometric
+    // &> token. Completion uses that source span verbatim.
+    if geometric && b == '&' && start + 2 < sql.len() && sql.byte(start + 1) == '>' {
+        return start + 2 + std.text.decode_char(sql, start + 2).len
+    }
+    // PostgreSQL lets a custom operator extend these operator families.
+    if dialect == "postgres" {
+        if b == '&' && sql[start..sql.len()].starts_with("&<|") { return start + 3 }
+        let at_dash = b == '@' && sql[start..sql.len()].starts_with("@-")
+        if at_dash && sql[start..sql.len()].starts_with("@-@") { return start + 3 }
+        if at_dash || (b is '-' | '%' | '|' | '<' | '>' | '&' | '~' | '#') {
+            let i = start + 1
+            while i < sql.len() {
+                match sql.byte(i) {
+                    '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' |
+                    '%' | '^' | '&' | '|' | '`' | '?' => i += 1,
+                    _ => break,
+                }
+            }
+            return i
+        }
+    }
+    if start + 3 < sql.len() && sql.is_char_boundary(start + 4) && sql[start..start + 4] == "!~~*" {
+        return start + 4
+    }
+    if start + 2 < sql.len() && sql.is_char_boundary(start + 3) {
+        match sql[start..start + 3] {
+            "->>" | "#>>" | "<=>" | "!~*" | "||/" | "!~~" | "~~*" => return start + 3,
+            "|&>" | "|>>" | "<<|" | "<->" | "&<|" | "@-@" | "?||" | "?-|" if geometric => return start + 3,
+            _ => (),
+        }
+    }
+    if start + 1 < sql.len() && sql.is_char_boundary(start + 2) {
+        match sql[start..start + 2] {
+            "<=" | ">=" | "!=" | "<>" | "==" | "||" | "&&" | "::" | "->" | "=>" |
+            ":=" | "<<" | ">>" | "#>" | "!~" | "~*" | "@>" | "<@" | "|/" | "~~" |
+            "^@" | "@@" | "@?" | "!!" | "#-" => return start + 2,
+            "?|" | "?&" | "?-" | "?#" | "&<" | "&>" | "~=" | "##" |
+            "<^" | ">^" | "<|" | "@-" | "|&" | "|>" | "<-" if geometric => return start + 2,
+            "//" if dialect == "duckdb" || dialect == "generic" => return start + 2,
+            "|>" if dialect == "bigquery" || dialect == "generic" => return start + 2,
+            _ => (),
+        }
+    }
+    start + 1
+}
+
+/// SQL placeholders accept Unicode Number characters. Blood exposes
+/// alphanumeric and alphabetic predicates. Their difference omits the
+/// Letter_Number category (Unicode 17.0, DerivedGeneralCategory.txt).
+priv fn lex_parameter_number(c: std.text.Char) -> bool {
+    if c < 128 { return c >= 48 && c <= 57 }
+    if !std.text.is_alphanumeric(c) { return false }
+    if !std.text.is_alphabetic(c) { return true }
+    (c >= 0x16ee && c <= 0x16f0) || (c >= 0x2160 && c <= 0x2182) ||
+        (c >= 0x2185 && c <= 0x2188) || c == 0x3007 || (c >= 0x3021 && c <= 0x3029) ||
+        (c >= 0x3038 && c <= 0x303a) || (c >= 0xa6e6 && c <= 0xa6ef) ||
+        (c >= 0x10140 && c <= 0x10174) || c == 0x10341 || c == 0x1034a ||
+        (c >= 0x103d1 && c <= 0x103d5) || (c >= 0x12400 && c <= 0x1246e) ||
+        (c >= 0x16ff4 && c <= 0x16ff6)
+}

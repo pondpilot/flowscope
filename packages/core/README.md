@@ -4,7 +4,11 @@ The TypeScript client library for FlowScope.
 
 ## Overview
 
-This package provides the high-level API for interacting with the FlowScope WebAssembly engine. It handles loading the WASM module and provides typed interfaces for analysis requests and results.
+The package ships the Blood engine as a single WebAssembly module and
+provides typed analysis, completion, statement splitting and export APIs.
+Use a modern browser or Node.js 22.18+ (Node 24 is tested in CI). The
+default loader reads the bundled module from disk in Node and fetches it
+relative to the package in the browser.
 
 ## Installation
 
@@ -43,8 +47,7 @@ for (const statement of result.statements) {
 
 Bundlers such as Vite resolve the package-owned WASM URL automatically. Pass
 `wasmUrl` only when a host deliberately serves the binary from a custom
-location; application builds should not copy the package WASM into a public
-asset directory as well.
+location. Bundling a second copy in the public asset directory is unnecessary.
 
 ### Lint Diagnostics
 
@@ -60,4 +63,4 @@ const result = await analyzeSql({
 const lintIssues = result.issues.filter((i) => i.code.startsWith('LINT_'));
 ```
 
-See the root [README](../../README.md) for more details.
+See the [FlowScope documentation](https://github.com/pondpilot/flowscope/tree/master/docs) for more details.

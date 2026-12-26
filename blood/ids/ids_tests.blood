@@ -1,0 +1,67 @@
+namespace flowscope
+
+// Reference values from the Rust analyzer helpers and flowscope_wasm.
+test "graph IDs preserve scoped names, UTF-8 bytes and fixed-width hexadecimal" {
+    assert node_id("table", "t177") == "table_0027b5767c0ffc63"
+    assert node_id("view", "地域.Łódź") == "view_392d0f3ebce575f4"
+    assert scoped_id("cte", 1234, "naïve::🦦") == "cte_1110a6f61921bf0d"
+    assert output_id(0) == "output_74d22f755ec62dbc"
+    assert output_id(1) == "output_a5989731f6ee502b"
+}
+
+test "column IDs distinguish absent, empty and scoped parents" {
+    let users = node_id("table", "users")
+    let recent = scoped_id("cte", 0, "recent")
+    assert users == "table_10a0682dff76cdbc"
+    assert recent == "cte_4013c37cd5d7f68b"
+    assert edge_id(users, recent) == "edge_7fc07f3f5e31a12c"
+    assert column_id(.None, "id") == "column_07f2c53c2049650d"
+    assert column_id(.Some(""), "id") == "column_23355ac6d94fe84c"
+    assert column_id(.Some(recent), "id") == "column_12c00edd818759e0"
+}
+
+test "cross-statement IDs hash indices at the target's usize width" {
+    // CREATE TABLE tmp AS SELECT id FROM users; SELECT id FROM tmp;
+    if std.os.target() is .Wasm {
+        assert cross_edge_id("tmp", 0, 1) == "cross_b4b846f12e88c813"
+    } else {
+        assert cross_edge_id("tmp", 0, 1) == "cross_33ac00449c7ce361"
+        assert cross_edge_id("stage", 4294967297, std.u64.MAX) == "cross_8d14113f407bf6bb"
+    }
+}
+
+test "flat edge IDs use the remapped endpoints and structural fields only" {
+    // Two INSERTs into tgt selecting a + 1 AS x and a + 2 AS x from src.
+    let edge = Edge {
+        id: "original",
+        source: "column_4ed32da0764b912a",
+        target: "column_704b7b5d7c92e291",
+        edge_type: "derivation",
+        expression: .Some("a + 2"),
+        statement_ids: [1],
+    }
+    if std.os.target() is .Wasm {
+        assert flat_edge_id(edge) == "edge_133e4827439765bf"
+    } else {
+        assert flat_edge_id(edge) == "edge_bd64864e2ee4b626"
+    }
+}
+
+test "flat edge IDs include join details, empty expressions and optional booleans" {
+    let edge = Edge {
+        source: "a",
+        target: "b",
+        edge_type: "join_dependency",
+        expression: .Some(""),
+        operation: .Some("JOIN"),
+        join_type: .Some("LEFT_SEMI"),
+        join_condition: .Some("a.id = b.id"),
+        approximate: .Some(false),
+    }
+    let wasm = std.os.target() is .Wasm
+    let exact = if wasm { "edge_fff424283035d6ac" } else { "edge_a16e41535fb74e54" }
+    let approximate = if wasm { "edge_a1e375eb4866e1ec" } else { "edge_5e8d64fca70e5981" }
+    assert flat_edge_id(edge) == exact
+    edge.approximate = .Some(true)
+    assert flat_edge_id(edge) == approximate
+}

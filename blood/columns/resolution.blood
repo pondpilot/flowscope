@@ -1,0 +1,327 @@
+namespace flowscope
+
+// Keep a position rather than copying all projected columns of a wide CTE
+// every time we connect one of them to an output.
+priv struct ColumnBinding {
+    priv canonical: str
+    priv position: Option<(u64, u64)> = .None
+}
+
+priv enum ColumnMatch {
+    Bound { owner: ColumnBinding }
+    Unresolved { message: str, definite: bool }
+    Ignored
+}
+
+priv fn column_bound_relation(ctx: Context, owner: ColumnBinding) -> Option<view Relation> {
+    if owner.position is .Some(pos) {
+        let (depth, index) = pos
+        if depth >= ctx.scopes.len() { return .None }
+        return ctx.scopes[depth].relations.get_view(index)
+    }
+    ctx.ctes.get_view(owner.canonical)
+}
+
+priv fn column_instance_id(ctx: Context, owner: ColumnBinding) -> str {
+    if owner.position.is_some() && column_bound_relation(ctx, owner) is .Some(relation) {
+        return relation.id.clone()
+    }
+    if ctx.table_node_ids.lookup(owner.canonical) is .Some(id) { return id }
+    if ctx.ctes.get_view(owner.canonical) is .Some(cte) { return cte.id.clone() }
+    node_id(relation_kind(ctx.tracker, owner.canonical), owner.canonical)
+}
+
+priv fn column_relation(ctx: Context, resolved: ColumnMatch) -> Option<Relation> {
+    let .Bound(owner) = resolved else { return .None }
+    if column_bound_relation(ctx, owner) is .Some(relation) {
+        // Reusing an alias can retain an earlier graph owner. Only the
+        // canonical relation supplies column names and types to the caller.
+        if relation.canonical != owner.canonical {
+            return .Some(Relation {
+                canonical: owner.canonical.clone(), id: relation.id.clone()
+                alias: relation.alias.clone(), kind: relation.kind.clone()
+            })
+        }
+        let result = relation.to_owned()
+        if owner.position.is_none() { result.id = column_instance_id(ctx, owner) }
+        return .Some(move result)
+    }
+    let id = column_instance_id(ctx, owner)
+    let kind = if ctx.node_index.lookup(id) is .Some(i) { ctx.nodes[i].node_type.clone() }
+        else { relation_kind(ctx.tracker, owner.canonical) }
+    .Some(Relation {
+        canonical: owner.canonical.clone()
+        id
+        kind
+    })
+}
+
+/// Qualified references can reach outer scopes. A bare reference can only
+/// bind to an instance in the current SELECT.
+pub fn resolve_column(ctx: Context, reference: ColumnRef) -> Option<Relation> {
+    column_relation(ctx, column_match(ctx, reference, false))
+}
+
+/// Predicates can be routed to every instance of a single canonical table.
+/// Projections require an unambiguous instance to own the source column.
+pub fn resolve_filter_column(mut ctx: Context, reference: ColumnRef) -> Option<Relation> {
+    let resolved = column_match(ctx, reference, true)
+    column_report(mut ctx, reference, resolved)
+    column_relation(ctx, resolved)
+}
+
+priv fn column_report(mut ctx: Context, reference: ColumnRef, resolved: ColumnMatch) {
+    let .Unresolved { message, .. } = resolved else { return }
+    let span = column_issue_span(ctx, reference.column)
+    ctx.issues.push(Issue {
+        severity: "warning"
+        code: "UNRESOLVED_REFERENCE"
+        message: message.clone()
+        statement_index: .Some(ctx.index)
+        span
+    })
+}
+
+priv fn column_unaliased_key(relation: Relation, qualifier: str) -> bool {
+    relation.canonical == qualifier ||
+        (relation.kind != "cte" && relation.canonical.contains(".") && simple_name(relation.canonical) == qualifier)
+}
+
+// An alias position is local to the scope's relations vector. Validate both
+// the position and its key in case the relation was removed or replaced.
+priv fn column_registered_owner(scope: Scope, key: str) -> Option<u64> {
+    let .Some(index) = scope.alias_instances.lookup(key) else { return .None }
+    let .Some(relation) = scope.relations.get_view(index) else { return .None }
+    if relation.alias is .Some(alias) {
+        if alias == key { return .Some(index) }
+    } else if column_unaliased_key(relation, key) { return .Some(index) }
+    .None
+}
+
+// Registering a derived table fills an absent instance. A regular table or
+// named CTE already registered under this alias keeps its graph identity.
+priv fn column_registered_index(scope: Scope, i: u64, key: str) -> u64 {
+    if column_registered_owner(scope, key) is .Some(index) { return index }
+    if !scope.relations[i].id.starts_with("derived_") { return i }
+    let j = i
+    while j > 0 {
+        j -= 1
+        let other = scope.relations[j]
+        if other.alias is .Some(alias) {
+            if alias == key { return j }
+        } else if column_unaliased_key(other, key) { return j }
+    }
+    i
+}
+
+priv fn column_qualified(ctx: Context, qualifier: str) -> ColumnMatch {
+    // Canonical names come from explicit aliases or schema resolution. The
+    // owning instance can also be addressed by a simple or qualified name.
+    // Keep these independent for quoted names and schema search paths.
+    let position: Option<(u64, u64)> = .None
+    let subquery_alias = false
+    let depth = ctx.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        let scope = ctx.scopes[depth]
+        if position.is_none() && column_registered_owner(scope, qualifier) is .Some(owner) {
+            position = .Some((depth, owner))
+        }
+        if scope.subquery_aliases.contains(qualifier) { subquery_alias = true }
+        // Every explicit alias is also recorded statement-wide. Only scan
+        // for a shadowing alias when this name was ever used as one.
+        if !scope.registered_tables.is_empty() && !ctx.table_aliases.contains(qualifier) { continue }
+        let i = scope.relations.len()
+        while i > 0 {
+            i -= 1
+            let relation = scope.relations[i]
+            if relation.alias is .Some(alias) {
+                if alias != qualifier { continue }
+                if position.is_none() { position = .Some((depth, column_registered_index(scope, i, qualifier))) }
+                return .Bound(ColumnBinding { canonical: relation.canonical.clone(), position })
+            }
+            if position.is_none() && scope.registered_tables.is_empty() && column_unaliased_key(relation, qualifier) {
+                position = .Some((depth, i))
+            }
+        }
+    }
+
+    // ORDER BY is visited after the SELECT scope has been popped. The
+    // statement registry still knows explicit aliases and their owners.
+    let canonical = if ctx.table_aliases.lookup(qualifier) is .Some(name) { name }
+        else if ctx.ctes.contains(qualifier) { qualifier.clone() }
+        else if subquery_alias || ctx.subquery_aliases.contains(qualifier) { return .Ignored }
+        else { resolve_table(ctx.reg, qualifier).canonical }
+    if position.is_some() || ctx.table_node_ids.contains(canonical) {
+        return .Bound(ColumnBinding { canonical, position })
+    }
+    depth = ctx.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        let relations = ctx.scopes[depth].relations
+        let i = relations.len()
+        while i > 0 {
+            i -= 1
+            if relations[i].canonical == canonical {
+                return .Bound(ColumnBinding { canonical, position: .Some((depth, i)) })
+            }
+        }
+    }
+    .Bound(ColumnBinding { canonical })
+}
+
+/// Return one visible relation index per instance, in FROM order. Multiple
+/// aliases of one canonical table can have distinct IDs in a self-join.
+pub fn column_instances(scope: Scope) -> Vec<u64> {
+    if scope.relations.len() == 1 && scope.registered_tables.is_empty() { return [0] }
+    let ids: Set<str> = []
+    let instances: Vec<u64> = []
+    // A registered scope can have tables but no visible instances if an
+    // outer SELECT has already filled the alias limit.
+    if !scope.registered_tables.is_empty() {
+        for key in scope.alias_instances.keys_view() {
+            let .Some(index) = column_registered_owner(scope, key) else { continue }
+            if scope.relations.len() == 1 { return [index] }
+            if ids.insert(scope.relations[index].id.clone()) { instances.push(index) }
+        }
+        instances.sort()
+        return instances
+    }
+    // A caller can also provide relations directly, with no registration.
+    let keys: Set<str> = []
+    let i = scope.relations.len()
+    while i > 0 {
+        i -= 1
+        let relation = scope.relations[i]
+        let key = relation.alias ?? relation.canonical.clone()
+        let visible = keys.insert(key.clone())
+        if relation.alias.is_none() && relation.kind != "cte" && relation.canonical.contains(".") {
+            if keys.insert(simple_name(relation.canonical)) { visible = true }
+        }
+        if visible {
+            let index = column_registered_index(scope, i, key)
+            if ids.insert(scope.relations[index].id.clone()) { instances.push(index) }
+        }
+    }
+    instances.sort()
+    instances
+}
+
+// Derived tables and materialized self-join aliases have scope-local output
+// lists. The first reference to a named CTE uses the definition's list.
+priv fn column_named_outputs(ctx: Context, name: str) -> Option<view Relation> {
+    let depth = ctx.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        // Projected outputs are keyed by a CTE name or an explicit alias.
+        // A plain table cannot supply them. Avoid rescanning a large join
+        // once for every candidate table of an unqualified column.
+        if !ctx.scopes[depth].registered_tables.is_empty() && !ctx.ctes.contains(name) &&
+            !ctx.table_aliases.contains(name) && !ctx.tracker.kinds.contains(name) { continue }
+        let relations = ctx.scopes[depth].relations
+        let i = relations.len()
+        while i > 0 {
+            i -= 1
+            let relation = relations[i]
+            if relation.kind != "cte" { continue }
+            if relation.alias is .Some(alias) {
+                if alias != name { continue }
+            } else if relation.canonical != name { continue }
+            if ctx.ctes.get_view(relation.canonical) is .Some(cte) && cte.id == relation.id {
+                continue
+            }
+            return ctx.scopes[depth].relations.get_view(i)
+        }
+    }
+    ctx.ctes.get_view(name)
+}
+
+priv fn column_projected_id(relation: Relation, normalized: str) -> Option<str> {
+    for output in relation.columns {
+        if output.name == normalized { return .Some(output.node_id.clone()) }
+    }
+    .None
+}
+
+priv fn column_candidate(ctx: Context, relation: Relation, normalized: str, has_subqueries: bool) -> bool {
+    if has_subqueries && column_named_outputs(ctx, relation.canonical) is .Some(projected) {
+        if (projected.columns.any { output => output.name == normalized }) { return true }
+    } else if (relation.columns.any { output => output.name == normalized }) { return true }
+    if ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+        for column in table.columns {
+            if normalize_identifier(ctx.reg, column.name) == normalized { return true }
+        }
+    }
+    false
+}
+
+priv fn column_match(ctx: Context, reference: ColumnRef, filter: bool) -> ColumnMatch {
+    if reference.table is .Some(q) { return column_qualified(ctx, q) }
+    let column = reference.column
+    let instances = if ctx.scopes.is_empty() { [] } else { column_instances(ctx.scopes[ctx.scopes.len() - 1]) }
+    if instances.is_empty() {
+        return .Unresolved {
+            message: "Column '$column' referenced but no tables are currently in scope"
+            definite: false
+        }
+    }
+    let depth = ctx.scopes.len() - 1
+    let scope = ctx.scopes[depth]
+    if instances.len() == 1 {
+        let i = instances[0]
+        return .Bound(ColumnBinding {
+            canonical: scope.relations[i].canonical.clone()
+            position: .Some((depth, i))
+        })
+    }
+
+    // A reused alias can hide an instance without removing its canonical
+    // table from schema lookup. Count candidates and visible owners separately.
+    let normalized = normalize_identifier(ctx.reg, column)
+    let tables: Set<str> = []
+    let candidates: Vec<u64> = []
+    // Avoid a full search of the scope stack per table in ordinary joins.
+    let has_subqueries = !ctx.ctes.is_empty() || (ctx.scopes.any { s =>
+        s.relations.any { relation => relation.kind == "cte" }
+    })
+    for i in 0..scope.relations.len() {
+        let relation = scope.relations[i]
+        if tables.insert(relation.canonical.clone()) && column_candidate(ctx, relation, normalized, has_subqueries) {
+            candidates.push(i)
+        }
+    }
+    let definite = candidates.len() > 1
+    if candidates.len() == 1 {
+        let i = candidates[0]
+        let canonical = scope.relations[i].canonical
+        let count: u64 = 0
+        for j in instances {
+            if scope.relations[j].canonical == canonical {
+                count += 1
+                if count == 1 { i = j }
+            }
+        }
+        if filter || count == 1 {
+            return .Bound(ColumnBinding { canonical: canonical.clone(), position: .Some((depth, i)) })
+        }
+        definite = count > 1
+    }
+
+    // A single matching table with several aliases lists all instances.
+    // Several different matching tables list just the candidate names.
+    let names: Vec<str> = []
+    let indices = if candidates.len() > 1 { candidates.view_of() } else { instances.view_of() }
+    for i in indices { names.push(scope.relations[i].canonical.clone()) }
+    names.sort()
+    let listed = std.text.join(names, ", ")
+    if candidates.is_empty() {
+        return .Unresolved {
+            message: "Column '$column' is ambiguous across tables in scope: $listed"
+            definite: names[0] == names[names.len() - 1]
+        }
+    }
+    .Unresolved {
+        message: "Column '$column' exists in multiple tables in scope: $listed. Qualify the column to disambiguate."
+        definite
+    }
+}
