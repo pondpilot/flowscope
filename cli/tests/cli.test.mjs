@@ -31,8 +31,11 @@ test('stdin, DDL, templating, reports, binary outputs and exit codes', (t) => {
   assert.ok(JSON.parse(dbt.stdout).nodes.some((n) => n.label === 'events'));
   const invalid = run(dir, ['-f', 'json'], 'SELECT (', 1);
   assert.ok(JSON.parse(invalid.stdout).summary.hasErrors);
-  run(dir, ['--dialect', 'unavailable'], sql, 2);
-  run(dir, ['missing.sql'], sql, 66);
+  // Neither failure reads stdin. Writing SQL can race the CLI's exit and cause EPIPE.
+  const badDialect = run(dir, ['--dialect', 'unavailable'], '', 2);
+  assert.match(badDialect.stderr, /Invalid SQL dialect 'unavailable'/);
+  const missing = run(dir, ['missing.sql'], '', 66);
+  assert.match(missing.stderr, /Failed to read file: missing\.sql/);
   assert.match(
     run(dir, [...args, '--format', 'sql', '--export-schema', 'report'], sql).stdout,
     /CREATE TABLE report\.nodes/
