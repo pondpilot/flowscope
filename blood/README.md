@@ -53,6 +53,12 @@ IndexedDB analysis cache. Projects and preferences stay shared with the
 ordinary app on the same origin. The first export loads the existing Rust
 formatters. The default `just dev` and production build still use Rust.
 
+## Compare performance
+
+`just bench-blood` runs both release libraries and both WebAssembly adapters
+on the same inputs. See the [benchmark notes](benchmark/README.md) for the
+workloads, timings and how to save the individual samples.
+
 ## JavaScript and WebAssembly
 
 Build with `just build-blood-wasm`. Ship [wasm.mjs](wasm.mjs) beside the

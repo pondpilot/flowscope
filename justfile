@@ -22,6 +22,11 @@ build-blood-wasm:
 dev-blood *ARGS: build-blood-wasm
     cd app && yarn dev --mode blood "$@"
 
+# Compare release builds on the same app projects and SQL fixtures.
+[positional-arguments]
+bench-blood *ARGS: build-blood-wasm build-blood-lib
+    node blood/benchmark/run.mjs "$@"
+
 build-blood-lib:
     cd blood && BLOOD_CPU=generic blood build flowscope --release --emit staticlib --emit-header flowscope.h -o libflowscope.a
 
