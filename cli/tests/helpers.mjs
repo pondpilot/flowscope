@@ -14,9 +14,13 @@ export const cli = resolve(
 export function scratch(t) {
   const parent = join(project, 'build', 'cli-test');
   mkdirSync(parent, { recursive: true });
-  const cwd = mkdtempSync(join(parent, 'test-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  return cwd;
+  const dir = mkdtempSync(join(parent, 'test-'));
+  // Node runs after hooks in registration order. Windows keeps the working
+  // directory locked until the server exits, so dispose in reverse order.
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
+  return { dir, server: (args, input) => startServer(cleanup, dir, args, input) };
 }
 
 export function write(cwd, file, content) {
@@ -33,7 +37,7 @@ export function run(cwd, args, input = '', status = 0) {
   return cp;
 }
 
-export async function server(t, cwd, args, input = '') {
+async function startServer(cleanup, cwd, args, input = '') {
   const cp = spawn(cli, ['--serve', '--port', '0', ...args], { cwd });
   const exited = once(cp, 'exit');
   let log = '';
@@ -41,7 +45,7 @@ export async function server(t, cwd, args, input = '') {
     log += chunk;
   });
   cp.stdin.end(input);
-  t.after(async () => {
+  cleanup.defer(async () => {
     const kill = setTimeout(() => cp.kill('SIGKILL'), 10000);
     try {
       cp.kill('SIGTERM');

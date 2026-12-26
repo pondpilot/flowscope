@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { run, scratch, server } from './helpers.mjs';
+import { run, scratch } from './helpers.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../../packages/core/package.json', import.meta.url)));
 
 // The release matrix runs this test against the extracted executable on each
 // platform. It needs only Node and the archive, with no database drivers.
 test('the distribution runs native analysis and serves the matching web build', async (t) => {
-  const dir = scratch(t);
+  const { dir, server } = scratch(t);
   assert.equal(run(dir, ['--version']).stdout.trim(), 'flowscope ' + pkg.version);
   const sql = 'SELECT id FROM customers';
   const report = JSON.parse(run(dir, ['-q', '-f', 'json'], sql).stdout);
   assert.ok(report.nodes.some((n) => n.type === 'table' && n.label === 'customers'));
-  const { request, get } = await server(t, dir, [], sql);
+  const { request, get } = await server([], sql);
   assert.equal((await get('health')).version, pkg.version);
   assert.equal((await get('files'))[0].content, sql);
   const notices = await (await request('/NOTICE.txt')).text();

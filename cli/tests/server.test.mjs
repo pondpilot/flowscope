@@ -3,14 +3,14 @@ import { rmSync, symlinkSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { unzipSync, strFromU8 } from 'fflate';
-import { run, scratch, server, write } from './helpers.mjs';
+import { run, scratch, write } from './helpers.mjs';
 
 test('embedded UI, REST analysis, schema, templates, completions and exports', async (t) => {
-  const dir = scratch(t);
+  const { dir, server } = scratch(t);
   const source = 'SELECT id FROM orders';
   write(dir, 'orders.sql', source);
   write(dir, 'tables.sql', 'CREATE TABLE orders (id INT PRIMARY KEY, total NUMERIC);');
-  const { get, post, request, url } = await server(t, dir, [
+  const { get, post, request, url } = await server([
     '--dialect',
     'postgres',
     '--schema',
@@ -97,7 +97,7 @@ test('embedded UI, REST analysis, schema, templates, completions and exports', a
 });
 
 test('watch roots disambiguate paths and reflect creates, edits and removals', async (t) => {
-  const dir = scratch(t);
+  const { dir, server } = scratch(t);
   const first = write(dir, 'a/sql/main.sql', 'SELECT 1');
   write(dir, 'b/sql/main.sql', 'SELECT 2');
   write(dir, 'a/sql/README.md', 'ignored');
@@ -107,7 +107,7 @@ test('watch roots disambiguate paths and reflect creates, edits and removals', a
     symlinkSync(write(dir, 'outside.sql', 'private'), join(dir, 'a/sql/symlink.sql'));
     symlinkSync(dir, join(dir, 'a/sql/loop'));
   }
-  const { get } = await server(t, dir, ['--watch', 'a/sql', '--watch', 'b/sql']);
+  const { get } = await server(['--watch', 'a/sql', '--watch', 'b/sql']);
   assert.equal(await get('schema'), null);
   assert.deepEqual((await get('files')).map((f) => f.name).sort(), [
     'sql#2/main.sql',
@@ -123,9 +123,9 @@ test('watch roots disambiguate paths and reflect creates, edits and removals', a
 });
 
 test('stdin and lint fixes use the same rules as the native file path', async (t) => {
-  const dir = scratch(t);
+  const { dir, server } = scratch(t);
   const sql = 'SELECT 1 UNION SELECT 2';
-  const { post, get } = await server(t, dir, [], sql);
+  const { post, get } = await server([], sql);
   assert.deepEqual(await get('files'), [{ name: '<stdin>.sql', content: sql }]);
   const result = await (
     await post('analyze', { sql: '', files: await get('files'), enable_linting: true })

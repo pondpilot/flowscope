@@ -7,7 +7,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { run, scratch, write } from './helpers.mjs';
 
 test('SQL Server batches keep file boundaries and original source names', (t) => {
-  const dir = scratch(t);
+  const { dir } = scratch(t);
   write(dir, 'one.sql', 'SELECT 1\nGO\nSELECT 2\nGO\n');
   write(dir, 'two.sql', 'SELECT 3\nGO\n');
   const result = JSON.parse(run(dir, ['-cfjson', '-d', 'mssql', 'one.sql', 'two.sql']).stdout);
@@ -20,7 +20,7 @@ test('SQL Server batches keep file boundaries and original source names', (t) =>
 });
 
 test('stdin, DDL, templating, reports, binary outputs and exit codes', (t) => {
-  const dir = scratch(t);
+  const { dir } = scratch(t);
   write(dir, 'schema.sql', 'CREATE TABLE events (id INT PRIMARY KEY, name VARCHAR);');
   const sql = 'SELECT * FROM {{table}}';
   const args = ['--schema', 'schema.sql', '--template', 'jinja', '--template-var', 'table=events'];
@@ -57,7 +57,7 @@ test('stdin, DDL, templating, reports, binary outputs and exit codes', (t) => {
 });
 
 test('lint validates options before file edits and keeps parallel output deterministic', (t) => {
-  const cwd = scratch(t);
+  const { dir: cwd } = scratch(t);
   const sql = 'SELECT u.id FROM users u\n';
   const path = write(cwd, 'src/b.sql', sql);
   write(cwd, 'src/a.sql', 'SELECT 1 AS c\nUNION\nSELECT 2 AS c\n');
@@ -89,7 +89,7 @@ test(
   'explicit symlink fixes preserve the link and permissions',
   { skip: process.platform === 'win32' },
   (t) => {
-    const dir = scratch(t);
+    const { dir } = scratch(t);
     const path = write(dir, 'source.sql', 'SELECT COUNT(1) FROM t\n');
     chmodSync(path, 0o640);
     symlinkSync('source.sql', join(dir, 'alias.sql'));
@@ -101,7 +101,7 @@ test(
 );
 
 test('metadata failures do not print connection strings', (t) => {
-  const dir = scratch(t);
+  const { dir } = scratch(t);
   const cp = run(
     dir,
     ['--metadata-url', 'postgres://user:confidential@127.0.0.1:1/db'],
@@ -122,7 +122,7 @@ test(
   'real SQLite schema overrides the DDL file and DuckDB reopens a standalone export',
   { skip: !process.env.FLOWSCOPE_TEST_DATABASES },
   (t) => {
-    const dir = scratch(t);
+    const { dir } = scratch(t);
     const db = join(dir, 'schema data.db');
     query('sqlite3', [
       db,
@@ -147,7 +147,7 @@ test(
 
 for (const key of ['FLOWSCOPE_TEST_POSTGRES_URL', 'FLOWSCOPE_TEST_MYSQL_URL']) {
   test('live catalog introspection using ' + key, { skip: !process.env[key] }, (t) => {
-    const dir = scratch(t);
+    const { dir } = scratch(t);
     const args = ['--metadata-url', process.env[key], '-f', 'json', '-q'];
     const sql = 'SELECT * FROM users';
     const result = JSON.parse(run(dir, args, sql).stdout);
