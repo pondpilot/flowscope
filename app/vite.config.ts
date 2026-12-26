@@ -4,13 +4,16 @@ import wasm from 'vite-plugin-wasm';
 import topLevelAwait from 'vite-plugin-top-level-await';
 import path from 'path';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react(), wasm(), topLevelAwait()],
   server: {
     port: 3000,
   },
   resolve: {
     alias: {
+      ...(mode === 'blood'
+        ? { './wasm/flowscope_wasm': path.resolve(__dirname, 'src/lib/blood-wasm.ts') }
+        : {}),
       '@pondpilot/flowscope-core': path.resolve(__dirname, '../packages/core/src'),
       '@pondpilot/flowscope-react': path.resolve(__dirname, '../packages/react/src'),
       '@flowscope-react': path.resolve(__dirname, '../packages/react/src'),
@@ -30,4 +33,4 @@ export default defineConfig({
   worker: {
     format: 'es',
   },
-});
+}));

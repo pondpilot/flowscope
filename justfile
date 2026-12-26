@@ -17,6 +17,11 @@ build-blood:
 build-blood-wasm:
     cd blood && BLOOD_CPU=-mno-simd128 blood build flowscope --release --target wasm32-unknown-unknown --emit cdylib -o flowscope.wasm
 
+# Run the web workspace with Blood analysis and on-demand Rust exports.
+[positional-arguments]
+dev-blood *ARGS: build-blood-wasm
+    cd app && yarn dev --mode blood "$@"
+
 build-blood-lib:
     cd blood && BLOOD_CPU=generic blood build flowscope --release --emit staticlib --emit-header flowscope.h -o libflowscope.a
 

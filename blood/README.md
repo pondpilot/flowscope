@@ -38,6 +38,21 @@ the raw input before decoding JSON as well.
 | 3 | `split` | `StatementSplitRequest` | Statement spans |
 | 4 | `extract-tables` | SQL and optional dialect | Table names or a parse error |
 
+## Run the web app
+
+With the Yarn workspace dependencies installed, run this from the repository root.
+
+```sh
+just dev-blood --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Open [localhost:5173](http://localhost:5173/) and click **Lineage** to analyze
+the example project. The **Blood** badge identifies the local engine. The
+editor and analysis worker load Blood for SQL operations and use a separate
+IndexedDB analysis cache. Projects and preferences stay shared with the
+ordinary app on the same origin. The first export loads the existing Rust
+formatters. The default `just dev` and production build still use Rust.
+
 ## JavaScript and WebAssembly
 
 Build with `just build-blood-wasm`. Ship [wasm.mjs](wasm.mjs) beside the

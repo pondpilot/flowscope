@@ -349,6 +349,14 @@ export function Workspace({ backendReady, error, onRetry, isRetrying }: Workspac
           <div className="flex items-center gap-3">
             <FlowScopeLogo className="w-8 h-8 text-foreground/30 dark:text-white/30" />
             <span className="text-lg font-semibold text-foreground">FlowScope</span>
+            {import.meta.env.MODE === 'blood' && !isBackendMode && (
+              <span
+                className="rounded border border-border px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
+                title="Local analysis with Blood WebAssembly"
+              >
+                Blood
+              </span>
+            )}
           </div>
 
           {/* Project Selector */}
