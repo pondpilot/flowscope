@@ -19,6 +19,7 @@ const { values } = parseArgs({
     'target-ms': { type: 'string', default: '35' },
     report: { type: 'string' },
     filter: { type: 'string', default: '' },
+    extreme: { type: 'boolean' },
     'wasm-only': { type: 'boolean' },
   },
 });
@@ -30,7 +31,9 @@ if (!Number.isSafeInteger(rounds) || rounds < 1 || !Number.isFinite(targetMs) ||
 
 const modules = await engines({}, 0);
 const filter = new RegExp(values.filter, 'i');
-const inputs = workloads(modules.rust).filter(({ name }) => filter.test(name));
+const inputs = workloads(modules.rust, { extreme: values.extreme }).filter(({ name }) =>
+  filter.test(name)
+);
 if (!inputs.length) throw new Error('No workloads matched --filter');
 const binaries = {
   rust: {
@@ -90,6 +93,16 @@ function check(work, rust, blood) {
         !(result.items ?? result.statements)?.length
       ) {
         throw new Error('Invalid result for ' + work.name + ' #' + i);
+      }
+      // Every Marketplace view except the final ranking feeds one other view.
+      if (values.extreme) {
+        const links = result.edges.filter((edge) => edge.type === 'cross_statement');
+        if (
+          result.summary.statementCount !== request.files.length ||
+          links.length !== request.files.length - 1
+        ) {
+          throw new Error('Incomplete project lineage for ' + work.name);
+        }
       }
     }
     // Estimate the adapter's first allocation outside the timed section.
@@ -166,3 +179,8 @@ if (!values['wasm-only']) {
   print(report.native);
 }
 if (values.report) writeFileSync(values.report, JSON.stringify(report, null, 2) + '\n');
+if (values.extreme) {
+  for (const { name, parity } of [...report.wasm, ...(report.native ?? [])]) {
+    if (parity.matched !== parity.total) throw new Error('Different results for ' + name);
+  }
+}

@@ -1,10 +1,11 @@
 import { DEFAULT_PROJECT, DEFAULT_DBT_PROJECT } from '../../app/src/lib/default-projects.ts';
 import { cases } from '../differential/cases.mjs';
 import { methods } from '../differential/engines.mjs';
+import { marketplace } from './marketplace.mjs';
 
 // Mirror the worker's main request. Parse the DDL once, outside the timer,
 // so both implementations receive exactly the same schema and file paths.
-function projectRequest({ dialect, files, schemaSQL, templateMode }, rust, lint) {
+function projectRequest({ dialect, files, schemaSQL, templateMode }, rust) {
   const ddl = {
     sql: '',
     files: [{ name: 'schema.sql', content: schemaSQL }],
@@ -30,14 +31,19 @@ function projectRequest({ dialect, files, schemaSQL, templateMode }, rust, lint)
       .map((f) => ({ name: f.path, content: f.content })),
     dialect,
     schema: { allowImplied: true, tables },
-    options: { enableColumnLineage: true, hideCtes: false, lint: { enabled: lint } },
+    options: { enableColumnLineage: true, hideCtes: false, lint: { enabled: false } },
     ...(templateMode !== 'raw' && { templateConfig: { mode: templateMode, context: {} } }),
   };
 }
 
-export function workloads(rust) {
-  const corpus = new Map(Array.from(cases(), ({ id, request }) => [id, request]));
-  const fixtures = [...corpus].filter(([id]) => id.startsWith('analyze/fixture/'));
+function withLint(request, options = {}) {
+  return {
+    ...request,
+    options: { ...request.options, lint: { enabled: true, ...options } },
+  };
+}
+
+export function workloads(rust, { extreme = false } = {}) {
   const single = (name, request, op = 0) => {
     if (!request) throw new Error('Missing input for ' + name);
     return {
@@ -47,16 +53,23 @@ export function workloads(rust) {
       requests: [request],
     };
   };
-  const ecom = projectRequest(DEFAULT_PROJECT, rust, false);
-  const linted = { ...ecom, options: { ...ecom.options, lint: { enabled: true } } };
+  if (extreme) {
+    const project = marketplace();
+    const request = projectRequest(project, rust);
+    return [single(project.name, request), single(project.name + ' + lint', withLint(request))];
+  }
+
+  const corpus = new Map(Array.from(cases(), ({ id, request }) => [id, request]));
+  const fixtures = [...corpus].filter(([id]) => id.startsWith('analyze/fixture/'));
+  const ecom = projectRequest(DEFAULT_PROJECT, rust);
   return [
     single('Select', corpus.get('analyze/fixture/postgres/01_basic_select.sql')),
     single('Join', corpus.get('analyze/fixture/postgres/02_join.sql')),
     single('CTEs', corpus.get('analyze/fixture/postgres/03_cte.sql')),
     single('Oracle insert', corpus.get('analyze/fixture/oracle/insert_rms_fct_segment.sql')),
     single('E-commerce', ecom),
-    single('E-commerce + lint', linted),
-    single('Jaffle Shop + lint', projectRequest(DEFAULT_DBT_PROJECT, rust, true)),
+    single('E-commerce + lint', withLint(ecom)),
+    single('Jaffle Shop + lint', withLint(projectRequest(DEFAULT_DBT_PROJECT, rust))),
     single('Completion', corpus.get('items/dialect/postgres'), 2),
     single(
       'Split project',
@@ -70,10 +83,7 @@ export function workloads(rust) {
       requests: fixtures.map(([, request]) => request),
     },
     // Keep the default above, then isolate the known CV03 discrepancy.
-    single('E-commerce lint except CV03', {
-      ...ecom,
-      options: { ...ecom.options, lint: { enabled: true, disabledRules: ['LINT_CV_003'] } },
-    }),
+    single('E-commerce lint except CV03', withLint(ecom, { disabledRules: ['LINT_CV_003'] })),
     {
       name: fixtures.length + ' fixtures + lint',
       op: 0,

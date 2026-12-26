@@ -17,6 +17,48 @@ The command measures native libraries and Node WASM. Check the report's
 `rustc` field if your shell overrides the archived toolchain. The frozen
 web package is independent of the compiler used to build the native library.
 
+## Marketplace XL
+
+Use `--extreme` to run just the [Marketplace XL project](marketplace.mjs).
+It sends 98 PostgreSQL views in one request, first with lint off and then
+with all default rules. Its 127,839 bytes of SQL are 6.4 times the size of
+the E-commerce demo. Each of 24 markets has an orders view, a settlement
+view, daily totals and a rolling scorecard. A union feeds a global ranking.
+The six source tables are supplied as schema metadata. No database is needed.
+
+```sh
+just bench-blood --extreme --rounds 24 --target-ms 40 --report "$TMPDIR/marketplace-xl.json"
+
+# WebAssembly only, without a Rust compiler
+just build-wasm
+node blood/benchmark/run.mjs --extreme --wasm-only --rounds 5
+```
+
+The runner checks for a statement per file and 97 cross-statement links.
+It exits unsuccessfully on a semantic difference. Both modes matched on
+the production builds below, with 120 joins, 4,089 nodes and 7,718 edges.
+Lint added 146 informational findings and no warnings or errors.
+
+| Marketplace XL, median ms | Blood with lint | Rust with lint | Blood without lint | Rust without lint |
+| --- | ---: | ---: | ---: | ---: |
+| Chromium 159 WASM | 190.70 | 3,634.25 | 102.85 | 81.55 |
+| Node WASM | 163.29 | 2,948.01 | 162.20 | 131.12 |
+| Native | 56.66 | 2,173.02 | 31.79 | 54.51 |
+
+Each mode ran separately on the shared machine described below. Compare
+engines within each pair. The command above runs Node and native with 24
+paired rounds and a 40 ms batch target. A separate headless Chromium
+worker warmed each WASM module once, compared the complete results, then
+timed 24 paired rounds with alternating order. Browser timings include
+JSON conversion and exclude page rendering, schema preparation and the
+app's analysis cache.
+
+Both Blood WASM results exceed 2.2 MB, so the [adapter](../../packages/core/wasm/flowscope_wasm.js)
+repeats the analysis after its 512 KiB first allocation. In a separate
+24-round experiment, raising only that cap to 3 MiB reduced the unlinted
+median from 117.66 to 64.34 ms with the same output. Native calls reuse
+the buffer sized during warmup.
+
 ## How to read the results
 
 - The unit is milliseconds per workload. Lower times are better. The ratio
