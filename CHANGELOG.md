@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added an opt-in [Blood implementation of the core engine](blood/README.md) with native and WebAssembly builds, a C interface, a local web app mode and benchmarks against Rust.
 
+### Removed
+
+- Retired the VS Code extension and its webview. The web app and CLI remain available for SQL analysis.
+
 ## [0.9.2] - 2026-09-24
 
 ### Added

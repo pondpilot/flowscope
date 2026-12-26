@@ -138,20 +138,11 @@ jobs:
       - name: Build browser WASM
         run: wasm-pack build crates/flowscope-wasm --target web --out-dir ../../packages/core/wasm
 
-      - name: Build Node.js WASM
-        run: wasm-pack build crates/flowscope-wasm --target nodejs --no-opt --out-dir ../../vscode/wasm-node
-
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4
         with:
           name: wasm-module
           path: packages/core/wasm/
-
-      - name: Upload Node.js WASM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasm-node-module
-          path: vscode/wasm-node/
 
   typescript:
     name: TypeScript
@@ -169,9 +160,6 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
-      - name: Install VS Code extension dependencies
-        run: npm ci --prefix vscode
-
       - name: Check formatting
         run: yarn prettier
 
@@ -180,12 +168,6 @@ jobs:
         with:
           name: wasm-module
           path: packages/core/wasm/
-
-      - name: Download Node.js WASM artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm-node-module
-          path: vscode/wasm-node/
 
       - name: Build core package (skip WASM rebuild)
         run: yarn workspace @pondpilot/flowscope-core build:no-wasm
@@ -197,14 +179,10 @@ jobs:
         run: yarn workspaces run lint
 
       - name: Run typechecks
-        run: |
-          yarn workspaces run typecheck
-          npm --prefix vscode run typecheck
+        run: yarn workspaces run typecheck
 
       - name: Run tests
-        run: |
-          yarn test:ts
-          npm --prefix vscode run test
+        run: yarn test:ts
 
       - name: Build demo app and enforce bundle budgets
         run: yarn workspace @pondpilot/flowscope-app build

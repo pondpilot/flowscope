@@ -14,9 +14,8 @@ FlowScope is a Rust + TypeScript monorepo with a WASM boundary and optional UI l
    - `@pondpilot/flowscope-core`: TypeScript API + WASM loader.
 
 3. **UI & Integrations**
-   - `@pondpilot/flowscope-react`: Private React visualization workspace shared by the app and extension.
+   - `@pondpilot/flowscope-react`: Private React visualization workspace used by the app.
    - `app/`: Demo Vite app.
-   - `vscode/`: VS Code extension + webview UI.
 
 ## Data Flow
 

@@ -11,7 +11,6 @@ Key areas:
 - `crates/` Rust workspace (core engine, wasm, CLI, export).
 - `packages/` TypeScript workspaces (`@pondpilot/flowscope-core` and the private `@pondpilot/flowscope-react`).
 - `app/` demo web app (Vite + React).
-- `vscode/` VS Code extension + `vscode/webview-ui`.
 
 ## Cursor/Copilot Rules
 
@@ -99,8 +98,6 @@ The `just build-cli-serve` target handles this dependency automatically.
 - `packages/core`: `yarn test`, `yarn test:watch`, `yarn lint`, `yarn typecheck`.
 - `packages/react`: `yarn test`, `yarn test:watch`, `yarn lint`, `yarn typecheck`.
 - `app`: `yarn dev`, `yarn build`, `yarn preview`, `yarn lint`, `yarn typecheck`.
-- `vscode`: `npm run build`, `npm run build:webview`, `npm run watch`, `npm run typecheck`.
-- `vscode/webview-ui`: `yarn build`, `yarn dev`, `yarn lint`, `yarn typecheck`.
 
 ## Single Test Tips
 
@@ -186,5 +183,4 @@ Use a single repo tag for each release (`vX.Y.Z`) and align Rust workspace + npm
 ## Notes
 
 - `@pondpilot/flowscope-react` is a private workspace package and must not be published to npm.
-- The demo app (`app/`) has a Vitest suite. The VS Code webview (`vscode/webview-ui/`) currently defines no tests.
 - For full CI parity, `just check` runs formatting checks, lint, typecheck, and schema checks.

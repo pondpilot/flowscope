@@ -47,7 +47,6 @@ FlowScope is organized as a monorepo with the following structure:
   - `core/` - TypeScript wrapper (@pondpilot/flowscope-core)
   - `react/` - Private React components workspace (@pondpilot/flowscope-react)
 - `app/` - Demo Vite application
-- `vscode/` - VS Code extension + webview UI
 - `docs/` - Documentation
 
 ## Development Workflow

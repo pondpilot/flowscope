@@ -1,4 +1,4 @@
--- Sample SQL file for testing FlowScope extension
+-- Multi-statement editor and lineage sample
 
 -- Simple query
 SELECT id, name, email

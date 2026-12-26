@@ -124,7 +124,7 @@ See [CLI documentation](crates/flowscope-cli/README.md) for all options.
 - Auto-fix engine with safe and unsafe fix modes
 - Structured diagnostics with spans for precise highlighting
 - Completion API for SQL authoring workflows
-- TypeScript API and shared React visualization components for the bundled app and extension
+- TypeScript API and shared React visualization components for the web app
 - Librarian AI chat panel for natural-language Q&A over SQL lineage and uploaded PDF documentation (OpenAI, Anthropic, or custom endpoints)
 
 ## Components
@@ -194,7 +194,7 @@ console.log(result.items.slice(0, 5));
 
 ## Visualization
 
-The demo app and VS Code extension provide interactive lineage graphs. Their shared React
+The web app provides interactive lineage graphs. The React
 components live in the repository's private `packages/react` workspace and are not published
 to npm. See [docs/guides/quickstart.md](docs/guides/quickstart.md) for a core API walkthrough.
 

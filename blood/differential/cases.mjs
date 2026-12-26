@@ -440,7 +440,7 @@ export function* cases() {
       };
     }
   }
-  for (const name of ['test-namespace.sql', 'vscode/test-sample.sql']) {
+  for (const name of ['test-namespace.sql', 'blood/differential/sample.sql']) {
     const sql = readFileSync(new URL('../../' + name, import.meta.url), 'utf8');
     const request = { sql, dialect: 'generic' };
     yield { id: 'analyze/example/' + name, request: { ...request, sourceName: name } };

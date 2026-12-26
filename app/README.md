@@ -42,8 +42,7 @@ Vite emits the referenced `.wasm` file as a single hashed asset for both the dev
 server and production build. Do not copy WASM into `app/public`; public assets
 are copied verbatim and would duplicate the package-owned bytes. CLI serve mode
 embeds the same `app/dist` output, so it follows this loading path without a
-second WASM copy. The VS Code extension intentionally uses its separate
-Node-target build under `vscode/wasm-node/`.
+second WASM copy.
 
 The default editor, Dagre graph, and analysis worker are startup features.
 Non-default analysis tabs, ELK layout, Librarian, share dialogs, PNG export,

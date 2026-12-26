@@ -19,8 +19,6 @@ flowscope/
 ├── packages/                     # NPM workspace
 │   ├── core/                     # @pondpilot/flowscope-core
 │   └── react/                    # Private @pondpilot/flowscope-react workspace
-├── vscode/                       # VS Code extension
-│   └── webview-ui/               # Webview frontend
 ├── docs/                         # Documentation
 ├── scripts/                      # Build + tooling scripts
 │   ├── build-rust.sh
@@ -63,11 +61,11 @@ flowscope-wasm (Rust)
     ↓
 @pondpilot/flowscope-react (TS)
     ↓
-app/ and vscode/webview-ui
+app/
 ```
 
 ## Notes
 
-- The demo app has a Vitest suite. The VS Code webview currently defines no tests.
+- The demo app has a Vitest suite.
 - The Rust API snapshot lives in `docs/api_schema.json`; `just update-schema` also regenerates
   `packages/core/src/generated/api-types.ts`, and `just check-schema` verifies both artifacts.
