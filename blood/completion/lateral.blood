@@ -1,0 +1,225 @@
+namespace flowscope
+
+/// Completion locates FROM by searching the 50 bytes before the first
+/// relation's span. For a derived relation this starts at its query body,
+/// so the intervening text can include a WITH list.
+priv fn completion_from_offset(sql: str, table: u64) -> u64 {
+    let start = if table > 50 { sql.floor_char_boundary(table - 50) } else { 0 }
+    let i = table
+    while i >= start + 4 {
+        i -= 1
+        if std.text.ascii_upper(sql.byte(i - 3)) == 'F' && std.text.ascii_upper(sql.byte(i - 2)) == 'R' &&
+            std.text.ascii_upper(sql.byte(i - 1)) == 'O' && std.text.ascii_upper(sql.byte(i)) == 'M' {
+            return i - 3
+        }
+    }
+    table
+}
+
+/// Only ordinary and derived tables have a relation span for this purpose.
+/// Other factors use the last projected expression as the alias boundary.
+priv fn completion_from_span(tokens: Vec<Token>, mut p: ValParser, request: CompletionRequest) -> Option<u64> {
+    let from = tokens[p.i].start
+    p.i += 1
+    let start = p.i
+    let .Ok(info) = try val_factor(mut p) else { return .Some(from) }
+    if info.wrapped || info.joined { return .None }
+    if !info.derived {
+        // Parentheses around a single relation preserve its name. A file
+        // path parsed as a string literal has no identifier span.
+        p.i = start
+        while val_take(mut p, "(") {}
+        if val_kind(p, "string") { return .None }
+        return match val_key(p) {
+            "TABLE" => .None,
+            "LATERAL" if val_next(p) != "(" => .None,
+            "UNNEST" if p.dialect is "generic" | "postgres" | "bigquery" => .None,
+            "XMLTABLE" | "OPENJSON" | "JSON_TABLE" if val_next(p) == "(" => .None,
+            "SEMANTIC_VIEW" if p.dialect == "snowflake" && val_next(p) == "(" => .None,
+            _ => .Some(from),
+        }
+    }
+    if request.cursor_offset <= from { return .Some(from) }
+    let open = if tokens[start].word("LATERAL") { start + 1 } else { start }
+    let (body, _) = query_with_ranges(tokens, open + 1, matching_paren(tokens, open), request.dialect)
+    if body < p.i && tokens[body].start <= request.sql.len() {
+        return .Some(completion_from_offset(request.sql, tokens[body].start))
+    }
+    .Some(from)
+}
+
+/// Type names, rounding modes and scales carry no position. A character
+/// set in CONVERT does, so keep the full call in that case.
+priv fn completion_value_end(tokens: Vec<Token>, at: u64, close: u64, dialect: str) -> u64 {
+    let start = at + 2
+    let name = tokens[at].upper
+    if name is "CAST" | "TRY_CAST" | "SAFE_CAST" {
+        return infer_separator(tokens, start, close, "AS", dialect)
+    }
+    if !infer_special_call(tokens, start, close, name, dialect) { return close }
+    let comma = infer_separator(tokens, start, close, ",", dialect)
+    if name == "CONVERT" {
+        if comma == close { return close }
+        let after = fmt_convert_type(tokens, comma + 1, close, dialect)
+        return if after < close && tokens[after].word("CHARACTER") { close } else { comma }
+    }
+    infer_separator(tokens, start, comma, "TO", dialect)
+}
+
+/// Function arguments have independent spans. A trailing wildcard or
+/// lambda contributes none, so retain the end of the previous argument.
+priv fn completion_arguments_end(
+    tokens: Vec<Token>, start: u64, close: u64, dialect: str, depth: u64,
+) -> Option<u64> {
+    let end: Option<u64> = .None
+    let i = start
+    if i < close && (tokens[i].upper is "DISTINCT" | "ALL") { i += 1 }
+    while i < close {
+        let comma = infer_separator(tokens, i, close, ",", dialect)
+        if completion_operand_end(tokens, i, comma, dialect, depth) is .Some(value) {
+            end = .Some(value)
+        }
+        i = comma + 1
+    }
+    end
+}
+
+/// Find the last positioned operand, skipping grouping punctuation and
+/// metadata. Bound recursion at the parser's expression depth limit.
+priv fn completion_operand_end(
+    tokens: Vec<Token>, start: u64, stop: u64, dialect: str, depth: u64 = 0,
+) -> Option<u64> {
+    if depth > 50 || start >= stop { return .None }
+    if infer_supports_lambdas(dialect) && infer_lambda(tokens, start, stop) { return .None }
+    let root = infer_root(tokens, start, stop, dialect)
+    if root < stop && (tokens[root].upper is "RLIKE" | "REGEXP") { return .None }
+    let end: Option<u64> = .None
+    let json = false
+    let brackets: u64 = 0
+    let i = start
+    while i < stop {
+        let at = i
+        let token = tokens[i]
+        i += 1
+        match token.upper {
+            "(" => {
+                let close = matching_paren(tokens, at)
+                if close >= stop { break }
+                if completion_arguments_end(tokens, i, close, dialect, depth + 1) is .Some(value) {
+                    end = .Some(value)
+                }
+                i = close + 1
+                continue
+            },
+            "{" => {
+                // Dictionaries have no span. ODBC escapes inherit the
+                // position of their function or typed literal.
+                if i + 1 < stop && tokens[i + 1].text == ":" { i = infer_step(tokens, at, stop) }
+                continue
+            },
+            "MAP" | "ARRAY" if i < stop && (tokens[i].text is "{" | "[") => continue,
+            "STRUCT" if i < stop && (tokens[i].text is "(" | "<") && (dialect is "bigquery" | "databricks") => {
+                if tokens[i].text == "<" { i = fmt_type_end(tokens, at, stop, dialect) }
+                if i < stop && tokens[i].text == "(" { i = infer_step(tokens, i, stop) }
+                continue
+            },
+            "INTERVAL" if i < stop => {
+                let after = infer_interval_end(tokens, at, stop)
+                if after > i {
+                    if completion_operand_end(tokens, i, after - 1, dialect, depth + 1) is .Some(value) {
+                        end = .Some(value)
+                    }
+                    i = after
+                    if i < stop && tokens[i].text == "(" { i = infer_step(tokens, i, stop) }
+                    if i + 1 < stop && tokens[i].word("TO") && fmt_date_field(tokens[i + 1].upper) {
+                        i = fmt_after_precision(tokens, i + 2, stop)
+                    }
+                    continue
+                }
+            },
+            "CAST" | "TRY_CAST" | "SAFE_CAST" | "CEIL" | "FLOOR" | "CONVERT"
+                if i < stop && tokens[i].text == "(" && (at == start || !(tokens[at - 1].upper is "." | "FN")) => {
+                let close = matching_paren(tokens, i)
+                if close < stop && close > i + 1 {
+                    let value_end = completion_value_end(tokens, at, close, dialect)
+                    if value_end < close {
+                        if completion_operand_end(tokens, i + 1, value_end, dialect, depth + 1) is .Some(value) {
+                            end = .Some(value)
+                        }
+                        i = close + 1
+                        continue
+                    }
+                }
+            },
+            // JSON paths give positions only to bracket keys. Colons inside
+            // ordinary subscripts delimit slices instead of path components.
+            ":" if (brackets == 0 || dialect == "snowflake") && at > start && i < stop &&
+                (tokens[at - 1].ident() || (tokens[at - 1].text is ")" | "]")) &&
+                !infer_typed_parameter(tokens, start, at, stop, dialect) => {
+                json = true
+                i += 1
+                while i + 1 < stop && tokens[i].text == "." { i += 2 }
+                continue
+            },
+            "[" => {
+                brackets += 1
+                continue
+            },
+            "]" => {
+                if brackets > 0 { brackets -= 1 }
+                if json || dialect == "snowflake" {
+                    while i + 1 < stop && tokens[i].text == "." { i += 2 }
+                }
+                continue
+            },
+            ")" | "}" | "." | "," => continue,
+            "NOTNULL" if at > start && tokens[at - 1].text != "." => continue,
+            "NOT" if i < stop && tokens[i].word("NULL") && fmt_after_operand(tokens, start, at, stop) => {
+                i += 1
+                continue
+            },
+            "::" => {
+                i = fmt_type_end(tokens, i, stop, dialect)
+                continue
+            },
+            "IS" if at > start && tokens[at - 1].text != "." => {
+                let rhs = if i < stop && tokens[i].word("NOT") { i + 1 } else { i }
+                if rhs < stop && (tokens[rhs].upper is "NFC" | "NFD" | "NFKC" | "NFKD") { rhs += 1 }
+                if rhs < stop && (tokens[rhs].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "NORMALIZED") {
+                    i = rhs + 1
+                    continue
+                }
+            },
+            "OVER" if i < stop && i > start + 1 && tokens[at - 1].text != "." => {
+                i = infer_step(tokens, i, stop)
+                continue
+            },
+            "IGNORE" | "RESPECT" if i < stop && tokens[i].word("NULLS") => {
+                i += 1
+                continue
+            },
+            "ESCAPE" if i < stop && tokens[i].kind == "string" => {
+                i += 1
+                continue
+            },
+            _ if token.kind == "operator" && !token.text.starts_with("?") => {
+                if brackets == 0 { json = false }
+                continue
+            },
+            _ => (),
+        }
+        end = .Some(token.end)
+    }
+    end
+}
+
+priv fn completion_last_item_end(
+    tokens: Vec<Token>, start: u64, stop: u64, alias: Option<u64>, wildcard: bool, request: CompletionRequest,
+) -> u64 {
+    let fallback = request.sql.len()
+    if alias is .Some(at) {
+        return if tokens[at].kind == "string" { fallback } else { tokens[at].end }
+    }
+    if wildcard && tokens[start].text == "*" { return fallback }
+    completion_operand_end(tokens, start, stop, request.dialect) ?? fallback
+}

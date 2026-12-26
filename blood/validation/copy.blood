@@ -1,0 +1,180 @@
+namespace flowscope
+
+priv fn val_copy(mut p: ValParser) fails { ValError } {
+    let unload = val_key(p) == "UNLOAD"
+    let stdin = false
+    p.i += 1
+    if unload {
+        val_need(mut p, "(")?
+        if val_kind(p, "string") && p.t[p.i].text.starts_with("'") { p.i += 1 }
+        else { val_query(mut p)? }
+        val_need(mut p, ")")?
+        val_need(mut p, "TO")?
+        val_ident(mut p)?
+        if val_take(mut p, "IAM_ROLE") { val_copy_role(mut p)? }
+        if val_take(mut p, "WITH") { val_sql_options(mut p)? }
+    } else if p.dialect == "snowflake" && val_take(mut p, "INTO") {
+        val_copy_into(mut p)?
+        return
+    } else {
+        let query = val_take(mut p, "(")
+        if query { val_derived(mut p)? } else {
+            val_name(mut p)?
+            if val_key(p) == "(" { val_names(mut p)? }
+        }
+        if val_take(mut p, "FROM") {
+            if query { fail ValError { text: "COPY ... FROM does not support query as a source" } }
+        } else if !val_take(mut p, "TO") { fail val_expected(p, "FROM or TO") }
+        stdin = val_take(mut p, "STDIN")
+        if !stdin && !val_take(mut p, "STDOUT") {
+            let _ = val_take(mut p, "PROGRAM")
+            val_literal_string(mut p)?
+        }
+        let _ = val_take(mut p, "WITH")
+        if val_take(mut p, "(") {
+            loop {
+                val_copy_option(mut p)?
+                if !val_take(mut p, ",") { break }
+                if p.dialect == "duckdb" && val_list_end(p) { break }
+            }
+            val_need(mut p, ")")?
+        }
+    }
+    // Legacy options are speculative. A malformed option terminates the
+    // list and the enclosing statement diagnoses its leading keyword.
+    while p.i < p.t.len() && val_kind(p, "word") {
+        let start = p.i
+        if (try val_legacy_option(mut p)).is_err() {
+            p.i = start
+            break
+        }
+    }
+    // COPY FROM STDIN consumes a TSV payload, including SQL-looking rows.
+    // The strict parser may include the header delimiter in the token list.
+    if stdin {
+        if p.i == p.t.len() && val_has_delimiter(p) { return }
+        val_need(mut p, ";")?
+        while p.i < p.t.len() {
+            // COPY consumes a complete escape pair. An escaped backslash
+            // cannot start the end marker, even when followed by a dot.
+            if val_take(mut p, "\\") && val_take(mut p, ".") { break }
+            if p.i < p.t.len() { p.i += 1 }
+        }
+    }
+}
+
+priv fn val_copy_role(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "DEFAULT") { val_literal_string(mut p)? }
+}
+
+priv fn val_copy_char(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    val_literal_string(mut p)?
+    let token = p.t[start]
+    let text = if token.kind == "string" { val_display_literal(token, p.dialect) } else { unquote(token.text) }
+    let first: u64 = if token.upper.starts_with("U&'") { 3 }
+        else if token.upper.starts_with("E'") { 2 }
+        else if token.kind == "string" { 1 }
+        else { 0 }
+    let last = if first > 0 && text.len() > first { text.len() - 1 } else { text.len() }
+    if first > last || !text.is_char_boundary(first) || !text.is_char_boundary(last) {
+        fail val_expected(p, "literal string")
+    }
+    if last - first != 1 {
+        let debug = RustDebug {}
+        let shown = ""
+        let _ = rust_debug_push_quoted(mut debug, mut shown, text[first..last], std.u64.MAX)
+        fail ValError { text: "Expect a char, found $shown", offset: .Some(token.start) }
+    }
+}
+
+priv fn val_copy_option(mut p: ValParser) fails { ValError } {
+    let key = p.i
+    if key >= p.t.len() { fail val_expected(p, "option") }
+    p.i += 1
+    match p.t[key].upper {
+        "FORMAT" => val_ident(mut p)?,
+        "HEADER" | "FREEZE" => {
+            if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") }
+        },
+        "DELIMITER" | "QUOTE" | "ESCAPE" => val_copy_char(mut p)?,
+        "NULL" | "ENCODING" => val_literal_string(mut p)?,
+        "FORCE_QUOTE" | "FORCE_NOT_NULL" | "FORCE_NULL" => {
+            if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
+            val_names(mut p)?
+        },
+        _ => {
+            p.i = key
+            fail val_expected(p, "option")
+        },
+    }
+}
+
+priv fn val_legacy_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FORMAT") { let _ = val_take(mut p, "AS") }
+    let key = p.i
+    if key >= p.t.len() { fail val_expected(p, "option") }
+    p.i += 1
+    match p.t[key].upper {
+        "ACCEPTANYDATE" | "ADDQUOTES" | "ALLOWOVERWRITE" | "BINARY" | "BLANKSASNULL" |
+        "BZIP2" | "CLEANPATH" | "EMPTYASNULL" | "ESCAPE" | "GZIP" | "HEADER" | "PARQUET" |
+        "REMOVEQUOTES" | "TRUNCATECOLUMNS" | "ZSTD" => (),
+        "ACCEPTINVCHARS" | "DATEFORMAT" | "JSON" | "TIMEFORMAT" => {
+            let _ = val_take(mut p, "AS")
+            if val_key(p).starts_with("'") { p.i += 1 }
+        },
+        "COMPUPDATE" | "STATUPDATE" | "PARALLEL" => {
+            if p.t[key].word("COMPUPDATE") { let _ = val_take(mut p, "PRESET") }
+            if val_key(p) is "TRUE" | "FALSE" | "ON" | "OFF" { p.i += 1 }
+        },
+        "CSV" => {
+            while val_key(p) is "HEADER" | "QUOTE" | "ESCAPE" | "FORCE" {
+                let opt = p.i
+                if (try val_csv_option(mut p)).is_err() {
+                    p.i = opt
+                    break
+                }
+            }
+        },
+        "DELIMITER" => {
+            let _ = val_take(mut p, "AS")
+            val_copy_char(mut p)?
+        },
+        "ENCRYPTED" => { let _ = val_take(mut p, "AUTO") },
+        "EXTENSION" | "FIXEDWIDTH" => val_literal_string(mut p)?,
+        "IAM_ROLE" => val_copy_role(mut p)?,
+        "IGNOREHEADER" => {
+            let _ = val_take(mut p, "AS")
+            val_uint(mut p)?
+        },
+        "MANIFEST" => { let _ = val_take(mut p, "VERBOSE") },
+        "MAXFILESIZE" | "ROWGROUPSIZE" => {
+            let _ = val_take(mut p, "AS")
+            val_utility_value(mut p, false)?
+            if !val_take(mut p, "MB") { let _ = val_take(mut p, "GB") }
+        },
+        "NULL" | "REGION" => {
+            let _ = val_take(mut p, "AS")
+            val_literal_string(mut p)?
+        },
+        "PARTITION" => {
+            val_need(mut p, "BY")?
+            val_names(mut p)?
+            let _ = val_take(mut p, "INCLUDE")
+        },
+        _ => fail val_expected(p, "option"),
+    }
+}
+
+priv fn val_csv_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "HEADER") { return }
+    if val_take(mut p, "FORCE") {
+        if !val_pair(mut p, "NOT", "NULL") { val_need(mut p, "QUOTE")? }
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        return
+    }
+    p.i += 1
+    let _ = val_take(mut p, "AS")
+    val_copy_char(mut p)?
+}

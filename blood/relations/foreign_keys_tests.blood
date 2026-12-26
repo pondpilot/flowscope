@@ -1,0 +1,37 @@
+namespace flowscope
+
+test "only unconditional qualified equalities imply foreign keys" {
+    let ctx = rel_context("generic")
+    let sql = "a.item = b.sku AND ((a.order_id == b.id) AND a.p BETWEEN 1 AND 3) AND (a.x = b.x OR a.y = b.y) AND subtotal = b.price AND a.self = a.id AND lower(a.name) = b.name AND (a.k) = b.k"
+    let tokens = lex(sql, "generic")
+    rel_source(mut ctx, tokens, "orders", .Some("a"), .None)
+    rel_source(mut ctx, tokens, "items", .Some("b"), .None)
+    rel_join_foreign_keys(mut ctx, tokens, 0, tokens.len())
+    assert ctx.foreign_keys.len() == 4
+    assert ctx.foreign_keys.lookup(foreign_key_id("orders", "item")) == .Some(ForeignKeyRef { table: "items", column: "sku" })
+    assert ctx.foreign_keys.lookup(foreign_key_id("items", "id")) == .Some(ForeignKeyRef { table: "orders", column: "order_id" })
+}
+
+test "an OR prevents inference for the entire disjunction" {
+    let ctx = rel_context("generic")
+    let tokens = lex("a.id = b.id AND a.id = b.reference OR a.fallback = b.id", "generic")
+    rel_join_foreign_keys(mut ctx, tokens, 0, tokens.len())
+    assert ctx.foreign_keys.is_empty()
+    rel_join_foreign_keys(mut ctx, tokens, 0, 15)
+    assert ctx.foreign_keys.len() == 3
+    assert ctx.foreign_keys.lookup(foreign_key_id("a", "id")) == .Some(ForeignKeyRef { table: "b", column: "reference" })
+}
+
+test "MySQL && binds more tightly than equality unless predicates are grouped" {
+    let bare = rel_from("a JOIN b ON a.id=b.id && a.tenant=b.tenant", "mysql", .None)
+    assert bare.foreign_keys.is_empty()
+    let nested = rel_from("a JOIN b ON (a.id=b.id) && (a.tenant=b.tenant)", "mysql", .None)
+    assert nested.foreign_keys.len() == 4
+}
+
+test "bare functions and literals in a dotted expression cannot imply a foreign key" {
+    let ctx = rel_from("a JOIN b ON a.user=b.id AND a.true=b.active AND a.current_date=b.day", "generic", .None)
+    assert ctx.foreign_keys.is_empty()
+    let quoted = rel_from("a JOIN b ON a.\"user\"=b.id", "generic", .None)
+    assert quoted.foreign_keys.len() == 2
+}

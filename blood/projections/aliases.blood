@@ -1,0 +1,61 @@
+namespace flowscope
+
+priv fn projection_supports_lateral(dialect: str) -> bool {
+    dialect is "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive" | "snowflake"
+}
+
+// SQLParser decodes single-quoted aliases and fields after a dot. Use the
+// formatter's raw mode so quotes and backslashes are decoded exactly once.
+priv fn projection_alias_name(token: Token, dialect: str) -> str {
+    if !fmt_plain_string(token) { return unquote(token.text) }
+    let name = ""
+    fmt_string_body(mut name, token, 0, false, dialect, .None, true)
+    move name
+}
+
+// Only bare identifiers can see an earlier alias. This traversal also sees
+// expressions like CEIL(alias), where ordinary source extraction stops.
+priv fn projection_aliases(mut ctx: Context, tokens: Vec<Token>, item: ProjectionItem,
+                           aliases: Map<str, Vec<ColumnRef>>, lateral: bool) -> Set<str> {
+    let used: Set<str> = Set.new()
+    if aliases.is_empty() { return used }
+    let identifiers = simple_identifiers(tokens, item.start, item.end, ctx.reg.dialect)
+    for ident in identifiers {
+        let key = normalize_identifier(ctx.reg, ident)
+        if !aliases.contains(key) { continue }
+        if lateral {
+            let _ = used.insert(key)
+        } else {
+            let dialect = if ctx.requested_dialect.is_empty() { ctx.reg.dialect } else { ctx.requested_dialect }
+            let label = if dialect.is_empty() || !dialect.is_char_boundary(1) { "Generic" }
+                else { "${upper(dialect[0..1].clone())}${dialect[1..dialect.len()]}" }
+            ctx.issues.push(Issue {
+                severity: "warning"
+                code: "UNSUPPORTED_SYNTAX"
+                message: "Dialect '$label' does not support lateral column aliases (referencing alias '$ident' from earlier in the SELECT list). This may fail at runtime."
+                statement_index: .Some(ctx.index)
+            })
+        }
+    }
+    move used
+}
+
+// Keep direct sources first, then append the already-expanded sources of
+// referenced aliases. Even an alias for a literal shadows a bare column.
+priv fn projection_expand_aliases(reg: Registry, move refs: Vec<ColumnRef>, aliases: Map<str, Vec<ColumnRef>>,
+                                  used: Set<str>) -> Vec<ColumnRef> {
+    if used.is_empty() && refs.len() <= 1 { return move refs }
+    let seen: Set<(Option<str>, str)> = Set.new()
+    refs.retain { source =>
+        (source.table.is_some() || !used.contains(normalize_identifier(reg, source.column))) &&
+            seen.insert((source.table.clone(), source.column.clone()))
+    }
+    for key in used.items_view() {
+        if aliases.get_view(key) is .Some(sources) {
+            for source in sources.view_of() {
+                if seen.insert((source.table.clone(), source.column.clone())) { refs.push(source.clone()) }
+            }
+        }
+    }
+    move refs
+}

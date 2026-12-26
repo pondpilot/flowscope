@@ -1,0 +1,143 @@
+namespace flowscope
+
+/// Drop local CTEs and their columns while retaining both relation and column
+/// data flow. An ephemeral dbt model is a cross-file sink, even when typed as a CTE.
+pub fn filter_cte_nodes(mut lineage: StatementLineage) {
+    let removed: Set<str> = []
+    for node in lineage.nodes {
+        if node.node_type == "cte" && !graph_flag(node.metadata, "dbtModelSink") {
+            let _ = removed.insert(node.id.clone())
+        }
+    }
+    if removed.is_empty() { return }
+
+    let incoming: Map<str, Vec<u64>> = Map.new()
+    let outgoing: Map<str, Vec<u64>> = Map.new()
+    for i in 0..lineage.edges.len() {
+        let e = lineage.edges[i]
+        if e.edge_type == "ownership" {
+            if removed.contains(e.source) { let _ = removed.insert(e.target.clone()) }
+        } else {
+            incoming.push_entry(e.target.clone(), i)
+            outgoing.push_entry(e.source.clone(), i)
+        }
+    }
+
+    let upstream: Map<str, str> = Map.new()
+    let downstream: Map<str, str> = Map.new()
+    let built = GraphBypasses {}
+    for id in removed.items_view() {
+        let .Some(ins) = incoming.get_view(id) else { continue }
+        let .Some(outs) = outgoing.get_view(id) else { continue }
+        let sources = graph_frontier(id, lineage.edges, removed, incoming, true, mut upstream)
+        if sources.is_empty() { continue }
+        let targets = graph_frontier(id, lineage.edges, removed, outgoing, false, mut downstream)
+        if targets.is_empty() { continue }
+
+        // The same local operation can occur on many incoming/outgoing edges.
+        // Combine the variants once, then distribute them over the endpoints.
+        let variants = GraphBypasses {}
+        for out_idx in outs.view_of() {
+            for in_idx in ins.view_of() {
+                graph_push_unique(mut variants, graph_step(lineage.edges[in_idx], lineage.edges[out_idx]))
+            }
+        }
+        for source in sources {
+            for target in targets {
+                if source == target { continue }
+                for step in variants.edges {
+                    let edge = step.clone()
+                    edge.id = "edge_${source}_${target}"
+                    edge.source = source.clone()
+                    edge.target = target.clone()
+                    graph_push_unique(mut built, move edge)
+                }
+            }
+        }
+    }
+
+    for edge in lineage.edges {
+        if !removed.contains(edge.source) && !removed.contains(edge.target) {
+            graph_push_unique(mut built, edge.clone())
+        }
+    }
+    lineage.nodes.retain { node => !removed.contains(node.id) }
+    lineage.edges = move built.edges
+}
+
+priv fn graph_flag(metadata: Option<std.json.Value>, key: str) -> bool {
+    let .Some(obj) = metadata else { return false }
+    let .Some(value) = obj.get_view(key) else { return false }
+    value.as_bool() ?? false
+}
+
+priv struct GraphBypasses {
+    priv edges: Vec<Edge> = []
+    priv seen: Set<GraphEdgeKey> = []
+}
+
+priv fn graph_push_unique(mut built: GraphBypasses, move edge: Edge) {
+    if built.seen.insert(graph_edge_key(edge)) {
+        built.edges.push(move edge)
+    }
+}
+
+/// Traverse only removable nodes. Iteration keeps long chains and recursive
+/// references safe on targets with a small stack.
+priv fn graph_frontier(
+    id: str, edges: Vec<Edge>, removed: Set<str>, adjacent: Map<str, Vec<u64>>,
+    reverse: bool, mut shortcuts: Map<str, str>
+) -> Vec<str> {
+    if shortcuts.lookup(id) is .Some(endpoint) { return [endpoint.clone()] }
+    let endpoints: Vec<str> = []
+    let pending: Vec<str> = [id.clone()]
+    let visited: Set<str> = []
+    let linear = true
+    while pending.try_pop() is .Some(current) {
+        if !visited.insert(current.clone()) { continue }
+        if !removed.contains(current) {
+            endpoints.push(move current)
+            continue
+        }
+        if shortcuts.lookup(current) is .Some(endpoint) {
+            pending.push(endpoint.clone())
+        } else if adjacent.get_view(current) is .Some(indices) {
+            if indices.len() != 1 { linear = false }
+            for i in indices.view_of() {
+                if reverse {
+                    pending.push(edges[i].source.clone())
+                } else {
+                    pending.push(edges[i].target.clone())
+                }
+            }
+        }
+    }
+    // Compress chains in either direction. After a branch, a visited node
+    // could belong to a dead end, even if the search found just one endpoint.
+    if linear && endpoints.len() == 1 {
+        for current in visited.items_view() {
+            if current != endpoints[0] { shortcuts.insert(current.clone(), endpoints[0].clone()) }
+        }
+    }
+    endpoints
+}
+
+priv fn graph_prefer<T: std.Clone>(primary: Option<T>, fallback: Option<T>) -> Option<T> {
+    if primary.is_some() { primary.clone() } else { fallback.clone() }
+}
+
+/// Prefer downstream annotations and fill gaps from the incoming edge.
+/// Derivation and uncertainty propagate from either side.
+priv fn graph_step(before: Edge, after: Edge) -> Edge {
+    let approximate = (after.approximate ?? false) || (before.approximate ?? false)
+    Edge {
+        source: "", target: ""
+        edge_type: if before.edge_type == "derivation" { "derivation" } else { after.edge_type.clone() }
+        expression: graph_prefer(after.expression, before.expression)
+        operation: graph_prefer(after.operation, before.operation)
+        join_type: graph_prefer(after.join_type, before.join_type)
+        join_condition: graph_prefer(after.join_condition, before.join_condition)
+        metadata: graph_prefer(after.metadata, before.metadata)
+        approximate: if approximate { .Some(true) } else { .None }
+    }
+}

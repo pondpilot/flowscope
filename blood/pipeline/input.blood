@@ -1,0 +1,276 @@
+namespace flowscope
+
+priv const MAX_SOURCE_BYTES: u64 = 10 * 1024 * 1024
+priv const MAX_WORKLOAD_BYTES: u64 = 100 * 1024 * 1024
+
+priv struct PreparedStatement {
+    priv meta: StatementMeta
+    priv tokens: Vec<Token>
+    priv grammar: str
+    priv diagnostic_sql: str = ""
+    priv diagnostic_offset: u64 = 0
+    priv reuse_source: bool = false
+    priv original_span: Option<Span> = .None
+    priv materialization: str = ""
+}
+
+priv struct LintGroup {
+    priv name: Option<str> = .None
+    priv sql: str = ""
+    priv original: str = ""
+    priv spans: Vec<Span> = []
+    priv originals: Vec<Option<Span>> = []
+    priv recovered: bool = false
+}
+
+priv struct Workload {
+    priv statements: Vec<PreparedStatement> = []
+    priv issues: Vec<Issue> = []
+    priv lint: Vec<Issue> = []
+    priv pending: LintGroup = LintGroup {}
+    priv mode: str = "raw"
+}
+
+// A document is a contiguous run of statements with the same source name
+// and text. Repeated files can share document-level rules, but each parsed
+// statement still gets its own local lint index.
+priv fn flush_lint(mut work: Workload, dialect: str, config: std.json.Value) {
+    if work.pending.spans.is_empty() { return }
+    let group = work.pending
+    let issues = if work.mode == "raw" {
+        lint_document(group.sql, dialect, config, group.spans, 0, .None, group.recovered)
+    } else {
+        lint_template_document(group.sql, dialect, config, group.spans, 0, .None, group.original,
+            group.originals, group.recovered)
+    }
+    work.lint.append_move(move issues)
+    work.pending = LintGroup {}
+}
+
+priv fn input_size_issue(bytes: u64, name: Option<str>, mut total: u64) -> Option<Issue> {
+    if bytes > MAX_SOURCE_BYTES {
+        let source = if name is .Some(path) { "SQL source \"$path\"" } else { "Inline SQL" }
+        return .Some(Issue {
+            severity: "error", code: "INVALID_REQUEST", source_name: name.clone()
+            message: "$source exceeds the maximum analysis source size of $MAX_SOURCE_BYTES bytes ($bytes bytes provided)"
+        })
+    }
+    total += bytes
+    if total > MAX_WORKLOAD_BYTES {
+        return .Some(Issue {
+            severity: "error", code: "INVALID_REQUEST"
+            message: "Aggregate SQL input exceeds the maximum analysis size of $MAX_WORKLOAD_BYTES bytes ($total bytes provided)"
+        })
+    }
+    .None
+}
+
+// Validate raw byte sizes before allocating a registry or rendering templates.
+priv fn check_input_size(request: AnalyzeRequest) -> Option<Issue> {
+    let total: u64 = 0
+    if input_size_issue(request.sql.len(), request.source_name, mut total) is .Some(issue) {
+        return .Some(issue)
+    }
+    if request.files is .Some(files) {
+        for file in files {
+            if input_size_issue(file.content.len(), .Some(file.name.clone()), mut total) is .Some(issue) {
+                return .Some(issue)
+            }
+        }
+    }
+    .None
+}
+
+priv fn input_name_issue(mut issue: Issue, name: Option<str>, prefix: str) {
+    if name is .Some(path) {
+        issue.source_name = .Some(path.clone())
+        if issue.message.starts_with("$prefix: ") {
+            issue.message = "$prefix in $path: ${issue.message[prefix.len() + 2..issue.message.len()]}"
+        }
+    }
+}
+
+priv fn input_render(mut work: Workload, original: str, name: Option<str>, config: std.json.Value) -> str {
+    let diagnostics: Vec<Issue> = []
+    let sql = render_template(original, config, mut diagnostics)
+    for issue in mut diagnostics { input_name_issue(mut issue, name, "Template error") }
+    work.issues.append_move(move diagnostics)
+    sql
+}
+
+priv fn input_aligned_spans(sql: str, dialect: str, count: u64) -> Vec<Span> fails { RangeAlignmentError } {
+    align_statement_ranges(sql, dialect, count) { span =>
+        (parse_sql_with_dialect(sql[span.start..span.end], dialect) ?? []).len() == 1
+    }?
+}
+
+// A valid file is parsed as a unit, so procedures can contain semicolons.
+// An invalid file is split first and each slice succeeds or fails as a unit.
+// Several SQL statements can share one such slice (e.g. T-SQL #temp).
+priv fn parse_document(sql: str, dialect: str, name: Option<str>, mut issues: Vec<Issue>) -> (Vec<ParsedStatement>, bool) {
+    if (try parse_sql_with_dialect(sql, dialect)) is .Ok(statements) {
+        match try input_aligned_spans(sql, dialect, statements.len()) {
+            .Ok(spans) => {
+                for i in 0..statements.len() { statements[i].span = spans[i] }
+                return (move statements, false)
+            }
+            .Err(error) => {
+                let location = if name is .Some(path) { " in $path" } else { "" }
+                issues.push(Issue {
+                    severity: "warning", code: "PARSE_ERROR", source_name: name.clone()
+                    message: "Full SQL parsing failed$location, using best-effort mode: ${error.detail}"
+                })
+            }
+        }
+    }
+    let recovered: Vec<ParsedStatement> = []
+    for span in statement_spans(sql, dialect) {
+        match try parse_sql_with_dialect(sql[span.start..span.end], dialect) {
+            .Ok(batch) => {
+                for stmt in mut batch {
+                    stmt.span = span
+                    for token in mut stmt.tokens {
+                        token.start += span.start
+                        token.end += span.start
+                    }
+                }
+                recovered.append_move(move batch)
+            }
+            .Err(error) => {
+                let issue = Issue {
+                    severity: "error", code: "PARSE_ERROR", span: .Some(span)
+                    message: error.legacy_message()
+                }
+                input_name_issue(mut issue, name, "Parse error")
+                issues.push(move issue)
+            }
+        }
+    }
+    (move recovered, true)
+}
+
+// Most positions can be indexed directly from parsed tokens. Rust's name
+// lookup also consults source text for quoted paths, comments and CTEs.
+priv fn input_needs_source(source: str, tokens: [Token]) -> bool {
+    // The span scanner treats doubled quotes as escapes across dialects.
+    // A backslash-escaped quote can change where it resumes scanning.
+    if source.contains("#") || source.contains("$") || source.contains("\"") ||
+        source.contains("[") || source.contains("`") || source.contains("\\'") { return true }
+    // FILTER without WHERE may discard an opening parenthesis. Body
+    // highlighting still has to balance the delimiters in the source.
+    if source.contains("(") {
+        for i in 1..tokens.len() {
+            if tokens[i].word("FILTER") && tokens[i - 1].text == ")" &&
+                (i + 1 == tokens.len() || tokens[i + 1].text != "(") { return true }
+        }
+    }
+    let comments = source.contains("/*") || source.contains("--")
+    if comments || source.contains("'") {
+        for i in 0..tokens.len() {
+            let t = tokens[i]
+            if t.word("WITH") || (t.text == "(" && i > 0 &&
+                (tokens[i - 1].upper is "FROM" | "JOIN" | "LATERAL" | ",")) { return true }
+            // MySQL reads a--b as subtraction followed by unary minus.
+            // The span scanner treats the adjacent dashes as a comment.
+            if comments && i > 0 && t.text == "-" && tokens[i - 1].text == "-" &&
+                tokens[i - 1].end == t.start { return true }
+            // PostgreSQL custom operators can contain a comment opener.
+            // The diagnostic scanner and parser deliberately tokenize it differently.
+            if comments && t.kind == "operator" &&
+                (t.text.contains("/*") || t.text.contains("--")) { return true }
+        }
+    }
+    false
+}
+
+priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: AnalysisOptions,
+                         original: str, name: Option<str>) {
+    let templated = work.mode != "raw"
+    let sql = if templated && request.template_config is .Some(config) {
+        input_render(mut work, original, name, config)
+    } else { original.clone() }
+    if sql.is_empty() { return }
+    let (statements, recovered) = parse_document(sql, request.dialect, name, mut work.issues)
+    if statements.is_empty() { return }
+    let count = statements.len()
+    let raw: Vec<Span> = if templated && !recovered {
+        input_aligned_spans(original, request.dialect, count) ?? []
+    } else { [] }
+    let parsed: Vec<Span> = []
+    let originals: Vec<Option<Span>> = []
+    for stmt in mut statements {
+        let index = work.statements.len()
+        let original_span: Option<Span> = if raw.len() == count { .Some(raw[parsed.len()]) } else { .None }
+        let materialization = if work.mode == "dbt" && original_span is .Some(range) {
+            dbt_materialization(original[range.start..range.end])
+        } else { "" }
+        let range = stmt.span
+        // Recovery can parse several statements from one reported slice.
+        // Every name search starts at the beginning of that slice. Keep
+        // only one copy, including when a # comment spans a whole batch.
+        let reuse_source = !parsed.is_empty() && parsed[parsed.len() - 1] == range
+        let source = sql[range.start..range.end]
+        let diagnostic_sql = if !reuse_source && (recovered || input_needs_source(source, stmt.tokens)) {
+            source.clone()
+        } else { "" }
+        let meta = StatementMeta {
+            statement_index: index, statement_type: stmt.kind.clone(), span: .Some(range)
+            source_name: name.clone()
+            resolved_sql: if templated { .Some(sql[range.start..range.end].clone()) } else { .None }
+        }
+        work.statements.push(PreparedStatement {
+            meta, tokens: std.mem.take(mut stmt.tokens), original_span, materialization
+            grammar: std.mem.take(mut stmt.dialect), diagnostic_sql, diagnostic_offset: range.start, reuse_source
+        })
+        parsed.push(range)
+        originals.push(original_span)
+    }
+
+    if options.lint is .Some(config) {
+        if work.pending.name != name || work.pending.sql != sql ||
+            (templated && work.pending.original != original) {
+            flush_lint(mut work, request.dialect, config)
+            work.pending = LintGroup {
+                name: name.clone(), sql: move sql, spans: move parsed, originals: move originals
+                original: if templated { original.clone() } else { "" }, recovered
+            }
+        } else {
+            work.pending.spans.append_move(move parsed)
+            if templated { work.pending.originals.append_move(move originals) }
+        }
+    }
+}
+
+priv fn prepare_workload(request: AnalyzeRequest, options: AnalysisOptions) -> Workload {
+    let work = Workload {}
+    if request.template_config is .Some(config) && config.get_view("mode") is .Some(value) {
+        work.mode = value.as_str() ?? "raw"
+    }
+    let has_files = false
+    if request.files is .Some(files) {
+        has_files = !files.is_empty()
+        for file in files {
+            prepare_document(mut work, request, options, file.content, .Some(file.name.clone()))
+        }
+    }
+    if !schema_trim(request.sql).is_empty() {
+        prepare_document(mut work, request, options, request.sql, request.source_name)
+    } else if !has_files {
+        work.issues.push(Issue {
+            severity: "error", code: "INVALID_REQUEST"
+            message: "Provide inline SQL or at least one file to analyze"
+        })
+    }
+    if options.lint is .Some(config) {
+        if !work.statements.is_empty() {
+            flush_lint(mut work, request.dialect, config)
+        } else if request.files is .Some(files) {
+            for file in files {
+                work.lint.append_move(lint_document(file.content, request.dialect, config, [], 0, .None))
+            }
+        } else if !request.sql.is_empty() {
+            work.lint = lint_document(request.sql, request.dialect, config, [], 0, .None)
+        }
+    }
+    work
+}

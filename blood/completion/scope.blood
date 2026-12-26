@@ -1,0 +1,198 @@
+namespace flowscope
+
+/// The context API lists all visible relation names in the statement. The
+/// item API additionally resolves qualifiers against nested SELECT scopes.
+priv fn completion_tables(tokens: Vec<Token>, reg: Registry, indices: Vec<u64> = []) -> Vec<CompletionTable> {
+    let tables: Vec<CompletionTable> = []
+    let in_from = false
+    let expecting = false
+    // Keep names and aliases tied to adjacent tokens in the source. An
+    // empty index list selects the entire statement for the context API.
+    let scoped = !indices.is_empty()
+    let size = if scoped { indices.len() } else { tokens.len() }
+    let next: u64 = 0
+    for offset in 0..size {
+        let i = if scoped { indices[offset] } else { offset }
+        if i < next { continue }
+        if tokens[i].kind == "word" {
+            match tokens[i].upper {
+                "FROM" | "JOIN" | "INTO" | "UPDATE" => {
+                    if tokens[i].word("FROM") { in_from = true }
+                    expecting = true
+                    continue
+                },
+                "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "QUALIFY" | "WINDOW" => {
+                    in_from = false
+                    expecting = false
+                },
+                _ => (),
+            }
+        }
+        if in_from && tokens[i].text == "," {
+            expecting = true
+            continue
+        }
+        if !expecting { continue }
+
+        let name = ""
+        if tokens[i].text == "(" {
+            let close = if scoped {
+                for j in offset + 1..size {
+                    let at = indices[j]
+                    if tokens[at].text == ")" && tokens[at].depth == tokens[i].depth { break at }
+                } else { tokens.len() }
+            } else {
+                matching_paren(tokens, i)
+            }
+            i = if close == tokens.len() { close } else { close + 1 }
+        } else if tokens[i].ident() {
+            // A keyword like PUBLIC is valid here, but a dangling schema
+            // prefix ("FROM public.") is not yet a complete table name.
+            let end = qualified_end(tokens, i)
+            let start = i
+            while i < end {
+                if i > start { name.push(".") }
+                name.push(unquote(tokens[i].text))
+                i += 2
+            }
+            i = end
+            if i < tokens.len() && tokens[i].text == "." {
+                i += 1
+                if i == tokens.len() { break }
+            }
+        } else { continue }
+        if i < tokens.len() && tokens[i].word("AS") { i += 1 }
+        let alias: Option<str> = .None
+        if i < tokens.len() && tokens[i].ident() &&
+            (tokens[i].kind == "quoted" || !completion_keyword(tokens[i].upper)) {
+            alias = .Some(unquote(tokens[i].text))
+            i += 1
+        }
+        if name.is_empty() {
+            tables.push(CompletionTable { name: "", canonical: "", alias })
+        } else {
+            let resolution = resolve_table(reg, name)
+            tables.push(CompletionTable {
+                name, alias, canonical: resolution.canonical, matched_schema: resolution.matched,
+            })
+        }
+        next = i
+        expecting = false
+    }
+    move tables
+}
+
+pub fn completion_columns(tables: Vec<CompletionTable>, reg: Registry) -> Vec<CompletionColumn> {
+    let columns: Vec<CompletionColumn> = []
+    let seen: Set<str> = Set.new()
+    let ambiguous: Set<str> = Set.new()
+    for table in tables {
+        if table.canonical.is_empty() { continue }
+        let .Some(entry) = schema_lookup(reg, table.canonical) else { continue }
+        let label = table.alias ?? table.name.clone()
+        for column in entry.columns {
+            let key = normalize_identifier(reg, column.name)
+            if !seen.insert(key.clone()) { let _ = ambiguous.insert(key) }
+            columns.push(CompletionColumn {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                table: .Some(label.clone()),
+                canonical_table: .Some(table.canonical.clone()),
+            })
+        }
+    }
+    if !ambiguous.is_empty() {
+        for column in mut columns {
+            column.is_ambiguous = ambiguous.contains(normalize_identifier(reg, column.name))
+        }
+    }
+    move columns
+}
+
+priv struct CompletionScope {
+    priv parent: Option<u64>
+    priv depth: u64
+    priv start: u64
+    priv end: u64
+    priv indices: Vec<u64> = []
+}
+
+/// A SELECT introduces a scope even when the SQL ends at an incomplete
+/// qualifier. Each token belongs to at most one scope, so nested queries need
+/// no repeated full-statement scans.
+priv fn completion_scopes(tokens: Vec<Token>, end: u64) -> Vec<CompletionScope> {
+    let scopes: Vec<CompletionScope> = []
+    let active: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let closes = tokens[i].text == ")"
+        let select = tokens[i].word("SELECT")
+        let except_star = tokens[i].word("EXCEPT") && i > 0 && tokens[i - 1].text == "*" &&
+            i + 1 < tokens.len() && tokens[i + 1].text == "("
+        let branch = tokens[i].word("UNION") || tokens[i].word("INTERSECT") ||
+            (tokens[i].word("EXCEPT") && !except_star)
+        if closes || select || branch {
+            while active is .Some(id) {
+                if select {
+                    if scopes[id].depth < depth { break }
+                } else if scopes[id].depth != depth { break }
+                scopes[id].end = tokens[i].start
+                active = scopes[id].parent
+            }
+        }
+        if select {
+            let id = scopes.len()
+            scopes.push(CompletionScope {
+                parent: active, depth, start: tokens[i].start, end,
+            })
+            active = .Some(id)
+        }
+        if active is .Some(id) { scopes[id].indices.push(i) }
+        if tokens[i].text == "(" { depth += 1 }
+        if closes && depth > 0 { depth -= 1 }
+    }
+    move scopes
+}
+
+priv fn completion_binding(table: CompletionTable, reg: Registry) -> str {
+    if table.alias is .Some(alias) { return normalize_identifier(reg, alias) }
+    let parts = table.name.split(".")
+    if parts.is_empty() { return "" }
+    normalize_identifier(reg, parts[parts.len() - 1])
+}
+
+/// Resolve inner bindings first. Only an inner alias with the same normalized
+/// name hides an outer relation; correlated references remain available.
+pub fn completion_scoped_tables(
+    tokens: Vec<Token>, cursor: u64, statement_end: u64, reg: Registry,
+) -> Vec<CompletionTable> {
+    let scopes = completion_scopes(tokens, std.num.max(statement_end, cursor))
+    if scopes.len() == 1 && scopes[0].indices.len() == tokens.len() {
+        return completion_tables(tokens, reg)
+    }
+    let active: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..scopes.len() {
+        if scopes[i].start <= cursor && cursor <= scopes[i].end && scopes[i].depth >= depth {
+            active = .Some(i)
+            depth = scopes[i].depth
+        }
+    }
+    if active.is_none() { return completion_tables(tokens, reg) }
+
+    let tables: Vec<CompletionTable> = []
+    let shadowed: Set<str> = Set.new()
+    while active is .Some(id) {
+        let bindings = completion_tables(tokens, reg, scopes[id].indices)
+        let first = tables.len()
+        for table in bindings {
+            let key = completion_binding(table, reg)
+            if key.is_empty() || !shadowed.contains(key) { tables.push(table.clone()) }
+        }
+        for i in first..tables.len() {
+            let _ = shadowed.insert(completion_binding(tables[i], reg))
+        }
+        active = scopes[id].parent
+    }
+    move tables
+}

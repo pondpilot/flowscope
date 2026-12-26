@@ -1,0 +1,171 @@
+namespace flowscope
+
+priv fn val_test_retry(sql: str, dialect: str) -> Vec<Token> {
+    let issues: Vec<Issue> = []
+    let tokens = lex(sql, dialect)
+    assert validate_statement(sql, tokens, dialect, mut issues)
+    assert issues.is_empty()
+    assert parser_fallback_used(sql, tokens, dialect)
+    apply_parser_fallback(sql, mut tokens, dialect)
+    move tokens
+}
+
+test "escaped identifiers retain source ranges after a dialect retry" {
+    let sql = "SELECT `\\`a`.col1 FROM tab1 as `\\`A`"
+    let bq = val_test_retry(sql, "bigquery")
+    assert bq[1].text == "`_a`" && bq[1].upper == "`_A`"
+    assert sql[bq[1].start..bq[1].end] == "`\\`a`"
+    assert bq[7].text == "`_a`" && bq[7].end == sql.len()
+
+    let click = "SELECT \"\\\"`a`\"\"\".col1,\nFROM tab1 as `\"\\`a``\"`"
+    let ch = val_test_retry(click, "clickhouse")
+    assert ch[1].text == "\"__a__\""
+    assert ch[4].word("FROM") && click[ch[4].start..ch[4].end] == "FROM"
+    assert ch[7].text == "`__a__`" && ch[7].end == click.len()
+}
+
+test "ANSI retries drop only the extra comma or merge a national string" {
+    let comma = val_test_retry("SELECT widget.id,\nwidget.name,\nFROM widget", "ansi")
+    assert comma[4].text == "," && comma[8].word("FROM")
+    let sql = "SELECT a + N 'b' + N 'c' FROM tbl"
+    let national = val_test_retry(sql, "ansi")
+    assert national[3].text == "N'b'" && national[3].kind == "string"
+    assert sql[national[3].start..national[3].end] == "N 'b'"
+    assert national[5].text == "N'c'"
+}
+
+test "comma recovery respects adjacent identifier bytes" {
+    let sql = "SELECT ARRAY[x,from] AS a FROM t"
+    let tokens = val_test_retry(sql, "duckdb")
+    assert tokens[3].text == "xfrom" && tokens[3].upper == "XFROM"
+    assert sql[tokens[3].start..tokens[3].end] == "x,from"
+    check_val_accept("SELECT [x,from,from] AS a FROM t", "duckdb")
+    check_val_error("SELECT ARRAY[x, from] AS a FROM t", "duckdb", "Expected: :, found: ,")
+    check_val_error("SELECT ARRAY[1,from] AS a FROM t", "duckdb", "Expected: :, found: ,")
+}
+
+test "BigQuery raw quote repair realigns following tokens including UTF-8" {
+    let sql = "SELECT r'Tricky \"quote', r\"Not-so-tricky \\\"quote\""
+    let raw = val_test_retry(sql, "bigquery")
+    assert raw.len() == 4 && raw[3].text == "r'Not-so-tricky \\\"quote'"
+    let unicode = "SELECT r\"café's \\\"label\", x FROM t"
+    let mixed = val_test_retry(unicode, "bigquery")
+    assert mixed[1].text == "r'café''s \\\"label'"
+    assert unicode[mixed[3].start..mixed[3].end] == "x"
+    assert mixed[5].end == unicode.len()
+}
+
+test "Generic fallback re-lexes PostgreSQL operators in the statement slice" {
+    let sql = "SELECT 0; SELECT payload ?| array['id'] FROM t"
+    let tokens = lex(sql, "generic")
+    let statement = tokens.slice(3, tokens.len())
+    let issues: Vec<Issue> = []
+    assert validate_statement(sql, statement, "generic", mut issues)
+    assert issues.is_empty() && parser_fallback_used(sql, tokens, "generic")
+    apply_parser_fallback(sql, mut statement, "generic")
+    assert statement[2].text == "?|"
+    assert sql[statement[2].start..statement[2].end] == "?|"
+    assert statement[statement.len() - 1].end == sql.len()
+}
+
+test "native and failed parses cannot mark or apply a parser retry" {
+    let sql = "SELECT payload ? 'foo' FROM"
+    let tokens = lex(sql, "generic")
+    let issues: Vec<Issue> = []
+    assert !validate_statement(sql, tokens, "generic", mut issues)
+    assert issues.len() == 1 && issues[0].message.contains("end of statement, found: ?")
+    assert !parser_fallback_used(sql, tokens, "generic")
+    apply_parser_fallback(sql, mut tokens, "generic")
+    assert tokens == lex(sql, "generic")
+    let valid = "SELECT café,\nFROM résumé"
+    let original = lex(valid, "generic")
+    assert !parser_fallback_used(valid, original, "generic")
+    apply_parser_fallback(valid, mut original, "generic")
+    assert original == lex(valid, "generic")
+}
+
+test "a strict document fallback must accept every statement in the same dialect" {
+    let sql = "SELECT data ? 'x' FROM t; SELECT * FROM `u`;"
+    let original = lex(sql, "generic")
+    let failure = try val_parse_document(sql, original, "generic")
+    assert failure is .Err(e) && e.offset == .Some(12) && e.text.ends_with("found: ?")
+    let valid = "SELECT data ? 'x' FROM t; SELECT * FROM u;"
+    assert parser_fallback_used(valid, lex(valid, "generic"), "generic")
+}
+
+test "document ranges refer to exactly the final successful token stream" {
+    let sql = ";;SELECT 1; SELECT x, FROM t;; SELECT 2;"
+    let ranges: Vec<Span> = []
+    let tokens = val_parse_ranges(sql, lex(sql, "ansi"), "ansi", mut ranges) ?? []
+    assert !tokens.is_empty()
+    assert ranges == [Span { start: 2, end: 4 }, Span { start: 5, end: 9 }, Span { start: 11, end: 13 }]
+    let block = "IF x PRINT 1; ELSE PRINT 2; SELECT 3;"
+    assert (try val_parse_ranges(block, lex(block, "mssql"), "mssql", mut ranges)).is_ok()
+    assert ranges == [Span { start: 0, end: 8 }, Span { start: 9, end: 11 }]
+    let bad = "SELECT 1; SELECT x, FROM"
+    assert (try val_parse_ranges(bad, lex(bad, "ansi"), "ansi", mut ranges)).is_err()
+    assert ranges.is_empty()
+}
+
+test "transaction modifiers and escaped COPY data preserve parser boundaries" {
+    let ranges: Vec<Span> = []
+    let tsql = "BEGIN TRY; SELECT 1; END TRY; BEGIN CATCH; SELECT 2; END CATCH;"
+    assert (try val_parse_ranges(tsql, lex(tsql, "mssql"), "mssql", mut ranges)).is_ok()
+    assert ranges.len() == 6 && ranges[2] == Span { start: 6, end: 8 }
+    let copy = r"COPY t FROM STDIN; '\.'; \\.; \.; SELECT 2;"
+    let tokens = lex(copy, "postgres")
+    assert (try val_parse_ranges(copy, tokens, "postgres", mut ranges)).is_ok()
+    assert ranges.len() == 2
+    assert tokens[ranges[1].start].word("SELECT")
+    let block = "BEGIN SELECT 1; EXCEPTION WHEN OTHER THEN SELECT 2; END; SELECT 3"
+    assert (try val_parse_ranges(block, lex(block, "snowflake"), "snowflake", mut ranges)).is_ok()
+    assert ranges.len() == 2
+}
+
+test "relexing a retry keeps an unfinished block comment visible" {
+    for sql in ["SELECT x::int FROM a; /* open", "SELECT data ? 'foo' FROM t /* open"] {
+        let ignored: Vec<Span> = []
+        let tokens = lex_document(sql, "generic", mut ignored)
+        let result = try val_parse_document(sql, tokens, "generic")
+        assert result is .Err(e) && e.offset == .Some(sql.len()) && e.text.contains("multi-line comment")
+    }
+}
+
+test "TABLE set operands consume three tokens including lookahead" {
+    check_val_accept("SELECT 1 UNION TABLE s.tbl", "generic")
+    check_val_error("SELECT 1 UNION TABLE 'quoted'", "generic", "Expected: Table name, found: 'quoted'")
+    check_val_error("SELECT 1 UNION TABLE a.b.c", "generic", "end of statement, found: .")
+    check_val_error("SELECT 1 UNION TABLE foo; SELECT * FROM other;", "generic", "end of statement, found: *")
+}
+
+test "successful retries identify the effective dialect" {
+    let ranges: Vec<Span> = []
+    let sql = "SELECT data ? 'p' FROM values(1) v"
+    let (retry, dialect) = val_parse_ranges_with_dialect(sql, lex(sql, "generic"), "generic", mut ranges) ?? ([], "")
+    assert !retry.is_empty() && dialect == "postgres"
+    let native = "SELECT id::int FROM values(1) v"
+    let (tokens, original) = val_parse_ranges_with_dialect(native, lex(native, "generic"), "generic", mut ranges) ?? ([], "")
+    assert tokens.is_empty() && original == "generic"
+}
+
+test "whole-document PostgreSQL retries retain non-executable comment boundaries" {
+    let ranges: Vec<Span> = []
+    let batch = "/*! SELECT * FROM t */; SELECT data ? 'id' FROM docs"
+    let ignored: Vec<Span> = []
+    let tokens = lex_document(batch, "generic", mut ignored)
+    let (retry, dialect) = val_parse_ranges_with_dialect(batch, tokens, "generic", mut ranges) ?? ([], "")
+    assert dialect == "postgres" && ranges.len() == 1
+    assert retry[ranges[0].start].start == batch.find("SELECT data")?
+    let comment = "/*! SELECT data ? 'id' FROM docs */"
+    let statement = lex_document(comment, "generic", mut ignored)
+    let (empty, grammar) = val_parse_ranges_with_dialect(comment, statement, "generic", mut ranges) ?? ([], "")
+    assert grammar == "postgres" && empty.is_empty() && ranges.is_empty()
+    let inner = val_parse_ranges(comment, statement, "generic", mut ranges) ?? []
+    assert !inner.is_empty() && ranges.len() == 1 && inner[0].start == 4
+    for document in ["SELECT a <+> b FROM docs -- ::", "/* :: */ SELECT a <+> b FROM docs"] {
+        let primary = lex_document(document, "generic", mut ignored)
+        let (_, active) = val_parse_ranges_with_dialect(document, primary, "generic", mut ranges)?
+        assert active == "postgres" && ranges.len() == 1
+        assert (try val_parse_ranges(document, primary, "generic", mut ranges)).is_err()
+    }
+}

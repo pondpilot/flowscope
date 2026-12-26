@@ -1,0 +1,168 @@
+namespace flowscope
+
+priv fn pipeline_query(kind: str) -> bool {
+    match kind {
+        "SELECT" | "WITH" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "VALUES" => true
+        _ => false
+    }
+}
+
+priv fn pipeline_ddl(kind: str) -> bool {
+    kind == "CREATE_TABLE" || kind == "CREATE_TABLE_AS" || kind == "CREATE_VIEW"
+}
+
+priv fn declare_models(mut ctx: Context, statements: Vec<PreparedStatement>) {
+    let first: Map<str, str> = Map.new()
+    for stmt in statements {
+        if !pipeline_query(stmt.meta.statement_type) { continue }
+        let .Some(path) = stmt.meta.source_name else { continue }
+        let name = normalize_table(ctx.reg, dbt_model_name(path))
+        if first.get_view(name) is .Some(existing) {
+            ctx.issues.push(Issue {
+                severity: "warning", code: "SCHEMA_CONFLICT", statement_index: .Some(stmt.meta.statement_index)
+                message: "Duplicate dbt model '$name' defined in both '$existing' and '$path'. Node identity (table/view/ephemeral) is taken from the first definition ('$existing'); cross-statement lineage edges still point to the last statement that produces the model."
+            })
+            continue
+        }
+        first.insert(name.clone(), path.clone())
+        let kind = match stmt.materialization {
+            "view" => "view"
+            "ephemeral" => "cte"
+            _ => "table"
+        }
+        ctx.tracker.kinds.insert(name.clone(), kind)
+        if stmt.materialization == "unknown" {
+            ctx.issues.push(Issue {
+                severity: "warning", code: "APPROXIMATE_LINEAGE", statement_index: .Some(stmt.meta.statement_index)
+                message: "dbt model '$name' has a dynamic or unsupported `materialized` value; defaulting to table"
+            })
+        }
+    }
+}
+
+priv fn query_sink(mut ctx: Context, stmt: PreparedStatement, dbt: bool) -> Option<str> {
+    if dbt && stmt.meta.source_name is .Some(path) {
+        let name = normalize_table(ctx.reg, dbt_model_name(path))
+        let kind = relation_kind(ctx.tracker, name)
+        record_produced(mut ctx, name, kind)
+        let metadata = std.json.object()
+        metadata.push("definitionOccurrence", .Bool(true))
+        metadata.push("dbtModelSink", .Bool(true))
+        let sink = Node {
+            id: node_id(kind, name), node_type: kind, label: name.clone(), qualified_name: .Some(name)
+            span: if stmt.original_span.is_some() { stmt.original_span } else { stmt.meta.span }
+            metadata: .Some(metadata.finish())
+        }
+        let id = add_node(mut ctx, move sink)
+        ctx.sink = .Some(id.clone())
+        return .Some(id)
+    }
+    let output = Node {
+        id: output_id(ctx.index), node_type: "output"
+        label: if ctx.index == 0 { "Output" } else { "Output (${ctx.index + 1})" }
+    }
+    let id = add_node(mut ctx, move output)
+    ctx.sink = .Some(id)
+    .None
+}
+
+priv fn analyze_statement(mut ctx: Context, stmt: PreparedStatement, dbt: bool) {
+    index_column_identifiers(mut ctx, stmt.tokens)
+    let kind = stmt.meta.statement_type
+    if pipeline_query(kind) {
+        let target = query_sink(mut ctx, stmt, dbt)
+        let _ = analyze_query(mut ctx, stmt.tokens, 0, stmt.tokens.len(), target)
+    } else if pipeline_ddl(kind) {
+        analyze_ddl(mut ctx, stmt.tokens, kind)
+    } else {
+        analyze_dml(mut ctx, stmt.tokens, kind)
+    }
+    finish_filters(mut ctx)
+    propagate_wildcards(mut ctx)
+    finish_joins(mut ctx)
+    register_sources(mut ctx)
+    finish_relation_warnings(mut ctx)
+}
+
+/// Analyze an entire workload with a host-supplied UTC timestamp. No filesystem,
+/// clock or other host access is required by the analysis itself.
+pub fn analyze_at(request: AnalyzeRequest, now_ns: i64) -> AnalyzeResult {
+    if check_input_size(request) is .Some(issue) {
+        let invalid = AnalyzeResult { issues: [issue] }
+        invalid.summary = build_summary(invalid, 0)
+        return invalid
+    }
+    let options = request.options ?? AnalysisOptions {}
+    let issues: Vec<Issue> = []
+    let reg = schema_new(request.schema, request.dialect, mut issues)
+    let work = prepare_workload(request, options)
+    issues.append_move(move work.issues)
+    let ctx = Context { reg, requested_dialect: request.dialect.clone(), issues: move issues }
+    let descriptions = Descriptions {}
+    for stmt in work.statements { collect_descriptions(mut descriptions, stmt.tokens, ctx.reg) }
+    let dbt = work.mode == "dbt"
+    if dbt { declare_models(mut ctx, work.statements) }
+    for stmt in work.statements {
+        if pipeline_ddl(stmt.meta.statement_type) {
+            ctx.index = stmt.meta.statement_index
+            ctx.reg.dialect = stmt.grammar.clone()
+            precollect_ddl(mut ctx, stmt.tokens, stmt.meta.statement_type)
+        }
+    }
+    ctx.issues.append_move(move work.lint)
+
+    let lineages: Vec<StatementLineage> = []
+    let filter_count: u64 = 0
+    for stmt in mut work.statements {
+        // Interpret casts, operators and table factors using the parser that
+        // accepted this document. The catalog retains the request's casing.
+        ctx.reg.dialect = std.mem.take(mut stmt.grammar)
+        let diagnostic_sql = if stmt.reuse_source {
+            std.mem.take(mut ctx.diagnostic_sql)
+        } else { std.mem.take(mut stmt.diagnostic_sql) }
+        // Carry only the catalog, cross-statement identities and diagnostics.
+        // A new SELECT must never see aliases or CTEs from a previous statement.
+        ctx = Context {
+            reg: move ctx.reg, tracker: move ctx.tracker, issues: move ctx.issues
+            requested_dialect: request.dialect.clone()
+            index: stmt.meta.statement_index, column_lineage: options.enable_column_lineage ?? true
+            diagnostic_sql, diagnostic_offset: stmt.diagnostic_offset
+        }
+        if stmt.meta.statement_type == "UNKNOWN" {
+            ctx.issues.push(Issue {
+                severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(ctx.index)
+                message: "Statement type not fully supported for lineage analysis"
+            })
+        }
+        analyze_statement(mut ctx, stmt, dbt)
+        let meta = stmt.meta.clone()
+        statement_metrics(ctx.nodes, ctx.joins, mut meta)
+        for node in ctx.nodes { filter_count += node.filters.len() }
+        let lineage = StatementLineage {
+            meta, nodes: std.mem.take(mut ctx.nodes), edges: std.mem.take(mut ctx.edges)
+        }
+        if options.hide_ctes ?? false { filter_cte_nodes(mut lineage) }
+        lineages.push(move lineage)
+    }
+
+    let cross = cross_statement_edges(ctx.tracker)
+    let result = flatten_tracked(lineages, cross, ctx.tracker.kinds)
+    apply_descriptions(mut result, descriptions, ctx.reg)
+    result.issues = move ctx.issues
+    result.summary = build_summary(result, filter_count)
+    if resolved_schema(ctx.reg) is .Some(schema) {
+        let timestamp = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+        for table in mut schema.tables { table.updated_at = timestamp.clone() }
+        result.resolved_schema = .Some(move schema)
+    }
+    result
+}
+
+pub fn analyze(request: AnalyzeRequest) -> AnalyzeResult needs { std.sys.Clock } {
+    analyze_at(request, std.time.wall_ns())
+}
+
+pub fn completion_items(request: CompletionRequest) -> CompletionItemsResult {
+    let context = completion_context(request)
+    completion_items_from_context(request, context)
+}

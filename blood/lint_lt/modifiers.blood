@@ -1,0 +1,67 @@
+namespace flowscope
+
+// LT10 and LT11 aggregate their edits per statement. A violation may be
+// detection-only if no whitespace can be changed without touching a comment.
+priv fn lt_group_issue(code: str, message: str, index: u64, move edits: Vec<IssuePatchEdit>) -> Issue {
+    let span: Option<Span> = if edits.is_empty() { .None } else { .Some(edits[0].span) }
+    lt_issue(code, message, index, span, move edits)
+}
+
+priv fn lt_modifiers(sql: str, tokens: [Token], st: LtStatement, mut issues: Vec<Issue>) {
+    let simple: Vec<IssuePatchEdit> = []
+    let comments: Vec<IssuePatchEdit> = []
+    for i in 1..tokens.len() {
+        let modifier = tokens[i]
+        if !tokens[i - 1].word("SELECT") || !(modifier.word("DISTINCT") || modifier.word("ALL")) { continue }
+        let start = tokens[i - 1].end
+        let gap = sql[start..modifier.start]
+        if !gap.contains("\n") { continue }
+        let first = lt_nonspace_start(gap)
+        if first == gap.len() {
+            simple.push(lt_edit(start, modifier.start, " "))
+        } else {
+            let indent = lt_indent(sql, modifier.start, st.start)
+            comments.push(lt_edit(start, start + first, " ${modifier.text}\n$indent"))
+            let end = modifier.end
+            while end < st.end && sql.byte(end) == ' ' { end += 1 }
+            comments.push(lt_edit(modifier.start, end, ""))
+        }
+    }
+    if comments.is_empty() && simple.is_empty() { return }
+    let edits = if comments.is_empty() { move simple } else { move comments }
+    issues.push(lt_group_issue("LINT_LT_010", "SELECT modifiers (DISTINCT/ALL) should be consistently formatted.",
+        st.index, move edits))
+}
+
+priv fn lt_set_operators(sql: str, tokens: [Token], index: u64, position: str, mut issues: Vec<Issue>) {
+    let violation = false
+    let edits: Vec<IssuePatchEdit> = []
+    for i in 1..tokens.len() {
+        let op = tokens[i]
+        if !(op.word("UNION") || op.word("EXCEPT") || op.word("INTERSECT")) { continue }
+        let last = if op.word("UNION") && i + 1 < tokens.len() && tokens[i + 1].word("ALL") { i + 1 } else { i }
+        if last + 1 >= tokens.len() { continue }
+        let prev = tokens[i - 1]
+        let next = tokens[last + 1]
+        let before = sql[prev.start..op.start].contains("\n")
+        let after = sql[op.start..next.start].contains("\n")
+        if position == "leading" {
+            if !before || after { violation = true }
+        } else if position == "trailing" {
+            if before || !after { violation = true }
+        } else if !before || !after {
+            violation = true
+            if !before && lt_whitespace(sql[prev.end..op.start]) {
+                edits.push(lt_edit(prev.end, op.start, "\n"))
+            }
+            let end = tokens[last].end
+            if !after && lt_whitespace(sql[end..next.start]) {
+                edits.push(lt_edit(end, next.start, "\n"))
+            }
+        }
+    }
+    if violation {
+        issues.push(lt_group_issue("LINT_LT_011", "Set operator line placement appears inconsistent.",
+            index, move edits))
+    }
+}

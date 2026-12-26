@@ -1,0 +1,123 @@
+namespace flowscope
+
+priv fn lex_unicode_name(sql: str, at: u64, dialect: str, first: bool) -> bool {
+    match dialect {
+        "mysql" | "postgres" | "redshift" => true,
+        "sqlite" => std.text.decode_char(sql, at).c <= 0xffff,
+        "oracle" if !first => std.text.is_alphanumeric(std.text.decode_char(sql, at).c),
+        "generic" | "mssql" | "oracle" | "duckdb" => std.text.is_alphabetic(std.text.decode_char(sql, at).c),
+        _ => false,
+    }
+}
+
+priv fn lex_word_start(sql: str, at: u64, dialect: str) -> bool {
+    let b = sql.byte(at)
+    if std.text.is_ascii_alpha(b) || (b == 127 && dialect == "sqlite") { return true }
+    if b >= 128 { return lex_unicode_name(sql, at, dialect, true) }
+    match b {
+        '_' => dialect != "ansi" && dialect != "hive" && dialect != "oracle",
+        '$' => dialect == "mysql" || dialect == "hive",
+        '#' if dialect == "generic" || dialect == "mssql" || dialect == "redshift" => {
+            if at + 1 == sql.len() { return false }
+            match sql.byte(at + 1) {
+                ' ' | '>' | '-' => false,
+                '#' => dialect != "redshift",
+                _ => true,
+            }
+        },
+        '@' if dialect == "generic" || dialect == "mssql" || dialect == "mysql" || dialect == "bigquery" => {
+            if at + 1 == sql.len() { return false }
+            match sql.byte(at + 1) {
+                '?' | '>' | ' ' | '\'' | '"' | '`' => false,
+                '@' => at + 2 < sql.len() && sql.byte(at + 2) != ' ',
+                _ => true,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn lex_word_end(sql: str, at: u64, dialect: str) -> u64 {
+    let i = at + if sql.byte(at) < 128 { 1 } else { std.text.decode_char(sql, at).len }
+    // A variable or temporary-table prefix consumes its initial character
+    // before the dialect's identifier-part rules take effect.
+    if sql.byte(at) == '@' || sql.byte(at) == '#' {
+        if sql.byte(at) == '@' && i < sql.len() && sql.byte(i) == '@' { i += 1 }
+        if i < sql.len() { i += std.text.decode_char(sql, i).len }
+    }
+    lex_word_tail(sql, i, dialect)
+}
+
+priv fn lex_word_tail(sql: str, start: u64, dialect: str) -> u64 {
+    let i = start
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '_' || std.text.is_ascii_alnum(b) || (b == 127 && dialect == "sqlite") {
+            i += 1
+        } else if b >= 128 && lex_unicode_name(sql, i, dialect, false) {
+            i += std.text.decode_char(sql, i).len
+        } else {
+            let allowed = match b {
+                '$' => dialect != "ansi" && dialect != "bigquery" && dialect != "clickhouse" &&
+                    dialect != "databricks" && dialect != "sqlite",
+                '#' => dialect == "generic" || dialect == "mssql" || dialect == "oracle" || dialect == "redshift",
+                '@' => dialect == "generic" || dialect == "mssql" || dialect == "oracle" || dialect == "mysql",
+                '{' | '}' => dialect == "hive",
+                _ => false,
+            }
+            if !allowed { break }
+            i += 1
+        }
+    }
+    i
+}
+
+/// Redshift permits both [column] (an identifier) and [1] (a path index).
+priv fn lex_bracket_name(sql: str, at: u64, dialect: str) -> bool {
+    if dialect == "mssql" || dialect == "sqlite" { return true }
+    if dialect != "redshift" { return false }
+    let i = lex_skip_whitespace(sql, at + 1)
+    i < sql.len() && (sql.byte(i) == '"' || sql.byte(i) == '#' || lex_word_start(sql, i, dialect))
+}
+
+/// Redshift also permits ["name"], where a closing bracket inside the
+/// quoted name does not terminate the outer identifier.
+priv fn lex_delimited_name(sql: str, start: u64, dialect: str) -> LexExtent {
+    if dialect == "redshift" && sql.byte(start) == '[' {
+        let i = lex_skip_whitespace(sql, start + 1)
+        if i < sql.len() && sql.byte(i) == '"' {
+            let name = lex_quoted(sql, i, false)
+            i = lex_skip_whitespace(sql, name.end)
+            if i == sql.len() || sql.byte(i) != ']' { return LexExtent { end: i, closed: false } }
+            return LexExtent { end: i + 1 }
+        }
+    }
+    if dialect == "clickhouse" || dialect == "bigquery" {
+        // FlowScope's retry consumes a backslash only before the delimiter.
+        // A pair of backslashes does not disable the second escape.
+        let close = sql.byte(start)
+        let i = start + 1
+        while i < sql.len() {
+            let at = std.bytes.find_byte(sql, i, sql.len(), close)
+            if at == sql.len() { break }
+            if at > i && sql.byte(at - 1) == '\\' {
+                i = at + 1
+            } else if at + 1 < sql.len() && sql.byte(at + 1) == close {
+                i = at + 2
+            } else {
+                return LexExtent { end: at + 1 }
+            }
+        }
+    }
+    lex_quoted(sql, start, false)
+}
+
+priv fn lex_skip_whitespace(sql: str, start: u64) -> u64 {
+    let i = start
+    while i < sql.len() {
+        let ch = std.text.decode_char(sql, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}

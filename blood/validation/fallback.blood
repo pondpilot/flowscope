@@ -1,0 +1,146 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValRewrite { Escaped, Comma, National }
+
+priv fn val_space(sql: str, start: u64, end: u64, comma: bool) -> bool {
+    if start > end || end > sql.len() { return false }
+    for i in start..end {
+        let byte = sql.byte(i)
+        if comma {
+            if byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' { return false }
+        } else if !std.text.is_ascii_space(byte) { return false }
+    }
+    true
+}
+
+// Both forms of escaped delimiter become a single underscore. sqlparser
+// subsequently sees a portable identifier, even for an all-symbol name.
+priv fn val_escaped_name(t: Token, dialect: str) -> Option<str> {
+    if t.kind != "quoted" || t.text.len() < 2 || t.unterminated(dialect) { return .None }
+    let quote = t.text[0..1]
+    if quote != "`" && (quote != "\"" || dialect != "clickhouse") { return .None }
+    let inner = t.text[1..t.text.len() - 1]
+    if inner.ends_with("\\") || (!inner.contains("\\$quote") && !inner.contains("$quote$quote")) {
+        return .None
+    }
+    .Some(val_normalized_name(inner, quote))
+}
+
+priv fn val_normalized_name(inner: str, quote: str) -> str {
+    let body = inner.replace("\\$quote", "_").replace("$quote$quote", "_")
+    let normalized = ""
+    let meaningful = false
+    for c in body.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            normalized.push_scalar(std.text.ascii_lower(c.to_u8()).to_u32())
+            meaningful = true
+        } else {
+            normalized.push("_")
+        }
+    }
+    if !meaningful { normalized = "escaped_identifier" }
+    "$quote$normalized$quote"
+}
+
+// Reuse untouched tokens. The original offsets survive removal of a comma,
+// shortening an escaped name or merging an ANSI literal with its prefix.
+priv fn val_rewrite(sql: str, t: [Token], dialect: str, mode: ValRewrite) -> Vec<Token> {
+    let commas = mode == .Comma || (mode == .Escaped && dialect == "clickhouse")
+    let result: Vec<Token> = []
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let current = t[i]
+        let length: u64 = 1
+        let text: Option<str> = .None
+        if commas && current.text == "," && val_at(t, i + 1) == "FROM" &&
+            val_space(sql, current.end, t[i + 1].start, true) {
+            text = .Some("")
+        } else if mode == .Escaped {
+            text = val_escaped_name(current, dialect)
+        } else if mode == .National && current.word("N") && i + 1 < t.len() &&
+            t[i + 1].text.starts_with("'") && current.end < t[i + 1].start &&
+            val_space(sql, current.end, t[i + 1].start, false) {
+            length = 2
+            text = .Some("${current.text}${t[i + 1].text}")
+        }
+        if text is .Some(value) {
+            for k in copied..i { result.push(t[k].clone()) }
+            if !value.is_empty() {
+                let token = current.clone()
+                token.text = value.clone()
+                token.upper = upper(value)
+                if mode == .National {
+                    token.kind = "string"
+                    token.end = t[i + 1].end
+                }
+                result.push(move token)
+            } else if !result.is_empty() && current.end == t[i + 1].start {
+                // Removing an unspaced comma can join two words. Preserve
+                // the rewritten spelling and the original source range.
+                let last = result.len() - 1
+                if result[last].kind == "word" && result[last].end == current.start {
+                    result[last].text.push(t[i + 1].text)
+                    result[last].upper.push(t[i + 1].upper)
+                    result[last].end = t[i + 1].end
+                    length = 2
+                }
+            }
+            copied = i + length
+        }
+        i += length
+    }
+    if copied == 0 { return [] }
+    for k in copied..t.len() { result.push(t[k].clone()) }
+    move result
+}
+
+// An escaped double quote in a BigQuery raw string can split the token
+// stream. Re-lex the rewritten statement and undo only the positional shift
+// introduced by doubling single quotes inside the rewritten literals.
+priv fn val_raw_tokens(src: str, base: u64) -> Vec<Token> {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    let extra_quotes: Vec<u64> = []
+    while i < src.len() {
+        if !std.text.is_ascii_alpha(src.byte(i)) { i += 1; continue }
+        let start = i
+        while i < src.len() && std.text.is_ascii_alpha(src.byte(i)) { i += 1 }
+        if i == src.len() || src.byte(i) != '"' || i - start > 2 { continue }
+        match upper(src[start..i].clone()) {
+            "R" | "BR" | "RB" => (),
+            _ => continue,
+        }
+        let quote = i
+        i += 1
+        while i < src.len() && src.byte(i) != '"' {
+            if src.byte(i) == '\\' && i + 1 < src.len() && src.byte(i + 1) == '"' { i += 1 }
+            i += 1
+        }
+        if i == src.len() { break }
+        out.push(src[copied..quote])
+        out.push("'")
+        let body = quote + 1
+        for k in body..i {
+            if src.byte(k) == '\'' { extra_quotes.push(k + extra_quotes.len()) }
+        }
+        out.push(src[body..i].clone().replace("'", "''"))
+        out.push("'")
+        i += 1
+        copied = i
+    }
+    if copied == 0 { return [] }
+    out.push(src[copied..src.len()])
+    let ignored: Vec<Span> = []
+    let tokens = lex_document(out, "bigquery", mut ignored)
+    let shift: u64 = 0
+    for token in mut tokens {
+        while shift < extra_quotes.len() && extra_quotes[shift] < token.start { shift += 1 }
+        token.start = base + (token.start - shift)
+        while shift < extra_quotes.len() && extra_quotes[shift] < token.end { shift += 1 }
+        token.end = base + (token.end - shift)
+    }
+    move tokens
+}

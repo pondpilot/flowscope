@@ -1,0 +1,9 @@
+namespace flowscope
+
+test "wire keys and omitted optional fields" {
+    let req = std.json.decode<AnalyzeRequest>(r#"{"sql":"select 1","dialect":"generic"}"#)?
+    assert req.options.is_none()
+    let edge = Edge { source: "a", target: "b", edge_type: "data_flow" }
+    assert std.json.encode(edge) == r#"{"id":"","from":"a","to":"b","type":"data_flow"}"#
+    assert std.json.decode<Edge>(std.json.encode(edge))? == edge
+}

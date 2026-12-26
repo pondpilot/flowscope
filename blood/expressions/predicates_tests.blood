@@ -1,0 +1,229 @@
+namespace flowscope
+
+priv fn expr_test_context(schema: Option<SchemaMetadata>) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(schema, "postgres", mut issues)
+    let ctx = Context { reg, index: 3 }
+    push_scope(mut ctx)
+    ctx
+}
+
+priv fn expr_test_relation(mut ctx: Context, table: str, alias: str) {
+    let id = add_node(mut ctx, Node {
+        id: alias.clone(), label: table.clone(), node_type: "table", qualified_name: .Some(table.clone()),
+    })
+    ctx.scopes[0].relations.push(Relation { canonical: table.clone(), id, alias: .Some(alias.clone()) })
+}
+
+priv fn expr_test_analyze(mut ctx: Context, sql: str, clause: str) {
+    let tokens = lex(sql, ctx.reg.dialect)
+    analyze_expression(mut ctx, tokens, 0, tokens.len(), clause)
+}
+
+test "conditional filters stay local and skip cross-table and constant predicates" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_relation(mut ctx, "orders", "b")
+    let sql = "a.id=b.user_id AND b.price BETWEEN 1 AND 10 AND (a.paid OR a.active) AND random() > 0"
+    expr_test_analyze(mut ctx, sql, "WHERE")
+    assert ctx.nodes[0].filters == [FilterPredicate { expression: "(a.paid OR a.active)", clause_type: "WHERE" }]
+    assert ctx.nodes[1].filters == [FilterPredicate { expression: "b.price BETWEEN 1 AND 10", clause_type: "WHERE" }]
+    assert ctx.implied_columns.len() == 5
+    assert ctx.issues.is_empty()
+}
+
+test "DELETE USING resolves both sources when the target alias is an expression keyword" {
+    for alias in ["case", "not"] {
+        let ctx = expr_test_context(.None)
+        ctx.reg.dialect = "generic"
+        pop_scope(mut ctx)
+        ctx.table_aliases.insert(alias.clone(), "dest")
+        expr_test_analyze(mut ctx, "$alias.id=src.id", "")
+        assert ctx.implied_columns.map { c => "${c.table}.${c.column}" } == ["dest.id", "src.id"]
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "an outer OR, a nested AND and a CASE preserve their expression boundaries" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_analyze(mut ctx, "a.x=1 AND a.y=2 OR a.z=3", "WHERE")
+    expr_test_analyze(mut ctx, "(a.x=1 AND a.y=2) AND CASE WHEN a.id>1 AND a.p THEN a.q ELSE a.r END", "WHERE")
+    assert ctx.nodes[0].filters.len() == 3
+    assert ctx.nodes[0].filters[0].expression == "a.x = 1 AND a.y = 2 OR a.z = 3"
+    assert ctx.nodes[0].filters[1].expression == "(a.x = 1 AND a.y = 2)"
+    assert ctx.nodes[0].filters[2].expression == "CASE WHEN a.id > 1 AND a.p THEN a.q ELSE a.r END"
+}
+
+test "operator names in operand positions do not split or merge predicates" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "t")
+    expr_test_analyze(mut ctx, "a = 1 AND b = and AND c = or", "WHERE")
+    finish_filters(mut ctx)
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == ["a = 1", "b = and", "c = or"]
+    let join = lex("t.id=x.id AND t.v=or", "postgres")
+    let parts = expr_predicates(join, 0, join.len(), "postgres")
+    assert parts.map { part => format_sql(join, part.start, part.end, "postgres") } == ["t.id = x.id", "t.v = or"]
+}
+
+test "PostgreSQL parser fallback keeps generic date arguments and comparison rules" {
+    let ctx = expr_test_context(.None)
+    ctx.requested_dialect = "generic"
+    expr_test_relation(mut ctx, "users", "u")
+    let sql = "u.payload ? 'key' AND date_part(u.unit, u.ts) > 0 AND CAST(1 AS INT) = true"
+    expr_test_analyze(mut ctx, sql, "WHERE")
+    assert ctx.issues.is_empty()
+    assert ctx.implied_columns.map { c => c.column.clone() } == ["payload", "unit", "ts"]
+    assert ctx.nodes[0].filters.len() == 2
+    let tokens = lex("date_trunc(month, u.ts)", "postgres")
+    assert column_refs(tokens, 0, tokens.len(), "postgres").len() == 1
+    assert column_refs_with_warning(mut ctx, tokens, 0, tokens.len()).len() == 2
+}
+
+test "self-join predicates route by instance or broadcast once by canonical name" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_relation(mut ctx, "users", "b")
+    ctx.identifier_spans.insert("active", Span { start: 54, end: 60 })
+    expr_test_analyze(mut ctx, "active AND a.kind='x' AND a.id=b.parent AND b.age>=18", "WHERE")
+    finish_filters(mut ctx)
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == ["a.kind = 'x'", "a.id = b.parent", "active"]
+    assert ctx.nodes[1].filters.map { f => f.expression.clone() } == ["a.id = b.parent", "b.age >= 18", "active"]
+    assert ctx.issues.len() == 1
+    assert ctx.issues[0].code == "UNRESOLVED_REFERENCE"
+    assert ctx.issues[0].span == .Some(Span { start: 54, end: 60 })
+}
+
+test "qualified references validate and populate implied columns before type checks" {
+    let schema = SchemaMetadata {
+        tables: [SchemaTable { name: "users", columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "active" }] }],
+    }
+    let ctx = expr_test_context(.Some(schema))
+    expr_test_relation(mut ctx, "users", "u")
+    expr_test_analyze(mut ctx, "u.missing=2 AND u.id=NULL AND nope=1", "WHERE")
+    finish_filters(mut ctx)
+    assert ctx.issues.len() == 2
+    assert ctx.issues[0].code == "UNKNOWN_COLUMN"
+    assert ctx.issues[0].message == "Column 'missing' not found in table 'users'. Available columns: id, active"
+    assert ctx.issues[0].statement_index == .Some(3)
+    assert ctx.issues[1].code == "TYPE_MISMATCH"
+    assert ctx.implied_columns.len() == 2
+    assert ctx.implied_columns[0].column == "missing"
+    assert ctx.implied_columns[1].table == "users"
+    assert ctx.nodes[0].filters.len() == 3
+}
+
+test "HAVING and JOIN_ON capture only when requested" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "u")
+    expr_test_analyze(mut ctx, "u.id = id", "")
+    assert ctx.nodes[0].filters.is_empty()
+    expr_test_analyze(mut ctx, "SUM(u.amount)>10 AND COUNT(*)>2", "HAVING")
+    expr_test_analyze(mut ctx, "u.id = id", "JOIN_ON")
+    finish_filters(mut ctx)
+    assert ctx.nodes[0].filters == [
+        FilterPredicate { expression: "SUM(u.amount) > 10", clause_type: "HAVING" },
+        FilterPredicate { expression: "u.id = id", clause_type: "JOIN_ON" },
+    ]
+}
+
+test "depth limit truncates just the deep subtree and warns once per statement" {
+    let ctx = expr_test_context(.None)
+    let sql = "x"
+    for _ in 0..102 { sql.push(" + x") }
+    let tokens = lex(sql, "generic")
+    let refs = column_refs_with_warning(mut ctx, tokens, 0, tokens.len())
+    assert refs.len() == 100
+    let _ = column_refs_with_warning(mut ctx, tokens, 0, tokens.len())
+    assert ctx.issues.len() == 1
+    assert ctx.issues[0].code == "APPROXIMATE_LINEAGE"
+    assert ctx.issues[0].message == "Expression recursion depth exceeded (>100). Lineage may be incomplete."
+}
+
+test "a long conjunction still routes predicates beyond the expression depth limit" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    let sql = "a.c0>0"
+    for i in 1..102 { sql.push(" AND a.c$i>0") }
+    expr_test_analyze(mut ctx, sql, "WHERE")
+    assert ctx.implied_columns.len() == 99
+    assert ctx.nodes[0].filters.len() == 102
+    assert ctx.nodes[0].filters[0].expression == "a.c0 > 0"
+    assert ctx.nodes[0].filters[101].expression == "a.c101 > 0"
+    let warnings = ctx.issues.filter { issue => issue.code == "APPROXIMATE_LINEAGE" }
+    assert warnings.len() == 1
+}
+
+test "subquery diagnostics keep their position relative to the first depth limit" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    let sql = "COALESCE((SELECT id FROM q WHERE q.foo=NULL), "
+    for _ in 0..102 { sql.push("1 + ") }
+    sql.push("a.x, (SELECT id FROM r WHERE r.foo=NULL))")
+    expr_test_analyze(mut ctx, sql, "")
+    assert ctx.issues[0].message.starts_with("Comparison with NULL")
+    assert ctx.issues[1].code == "APPROXIMATE_LINEAGE"
+    assert ctx.issues[2].message.starts_with("Comparison with NULL")
+}
+
+test "correlated IN visits a separate SELECT scope before capturing outer filters" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    let sql = "a.key IN (SELECT b.id FROM orders b WHERE b.active AND b.owner=a.id) AND a.code='x'"
+    expr_test_analyze(mut ctx, sql, "WHERE")
+    assert ctx.scopes.len() == 1
+    assert ctx.nodes[0].filters == [FilterPredicate { expression: "a.code = 'x'", clause_type: "WHERE" }]
+    let orders = ctx.nodes.filter { node => node.qualified_name == .Some("orders") }
+    assert orders.len() == 1
+    assert orders[0].filters == [FilterPredicate { expression: "b.active", clause_type: "WHERE" }]
+    let recorded = ctx.implied_columns.map { c => "${c.table}.${c.column}" }
+    assert recorded == ["orders.id", "orders.active", "orders.owner", "users.id", "users.code"]
+    assert ctx.issues.is_empty()
+}
+
+test "canonical filters are applied after all qualified filters and new instances" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_analyze(mut ctx, "active AND a.id>0", "WHERE")
+    expr_test_analyze(mut ctx, "SUM(a.qty)>10 AND subtotal>2", "HAVING")
+    expr_test_relation(mut ctx, "users", "b")
+    finish_filters(mut ctx)
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == [
+        "a.id > 0", "SUM(a.qty) > 10", "active", "subtotal > 2",
+    ]
+    assert ctx.nodes[1].filters.map { f => f.expression.clone() } == ["active", "subtotal > 2"]
+    finish_filters(mut ctx)
+    assert ctx.nodes[1].filters.len() == 2
+}
+
+test "DISTINCT FROM consumes its full right operand including AND" {
+    let ctx = expr_test_context(.None)
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_analyze(mut ctx, "a.id IS DISTINCT FROM a.owner AND a.qty>0", "WHERE")
+    expr_test_analyze(mut ctx, "a.active AND a.id IS NOT DISTINCT FROM a.owner AND a.qty>0", "WHERE")
+    expr_test_analyze(mut ctx, "(a.id IS DISTINCT FROM a.owner) AND a.qty>0", "WHERE")
+    finish_filters(mut ctx)
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == ["a.active", "a.qty > 0"]
+}
+
+test "SQLite REGEXP and MATCH have full binary right operands" {
+    let ctx = expr_test_context(.None)
+    ctx.reg.dialect = "sqlite"
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_analyze(mut ctx, "a.name REGEXP a.pattern AND a.id>0", "WHERE")
+    expr_test_analyze(mut ctx, "a.name MATCH a.pattern AND a.id>0", "WHERE")
+    expr_test_analyze(mut ctx, "a.name NOT REGEXP a.pattern AND a.id>0", "WHERE")
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == [
+        "a.name REGEXP a.pattern AND a.id > 0", "a.name MATCH a.pattern AND a.id > 0", "a.id > 0",
+    ]
+}
+
+test "MySQL integer division consumes a trailing conjunction" {
+    let ctx = expr_test_context(.None)
+    ctx.reg.dialect = "mysql"
+    expr_test_relation(mut ctx, "users", "a")
+    expr_test_analyze(mut ctx, "a.active AND a.qty DIV a.batch AND a.id>0", "WHERE")
+    assert ctx.nodes[0].filters.map { f => f.expression.clone() } == [
+        "a.active", "a.qty DIV a.batch AND a.id > 0",
+    ]
+}

@@ -1,0 +1,39 @@
+namespace flowscope
+
+// Sequences and identity columns both accept signed numbers and bind parameters.
+priv fn val_ddl_number(mut p: ValParser, signed: bool = true) fails { ValError } {
+    if signed && !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+    val_utility_value(mut p, false)?
+}
+
+priv fn val_sequence_options(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INCREMENT") {
+        let _ = val_take(mut p, "BY")
+        val_ddl_number(mut p)?
+    }
+    if val_take(mut p, "MINVALUE") { val_ddl_number(mut p)? }
+    else { let _ = val_pair(mut p, "NO", "MINVALUE") }
+    if val_take(mut p, "MAXVALUE") { val_ddl_number(mut p)? }
+    else { let _ = val_pair(mut p, "NO", "MAXVALUE") }
+    if val_take(mut p, "START") {
+        let _ = val_take(mut p, "WITH")
+        val_ddl_number(mut p)?
+    }
+    if val_take(mut p, "CACHE") { val_ddl_number(mut p)? }
+    if !val_pair(mut p, "NO", "CYCLE") { let _ = val_take(mut p, "CYCLE") }
+}
+
+priv fn val_identity_options(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_sequence_options(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_create_sequence(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    if val_take(mut p, "AS") { val_type(mut p)? }
+    val_sequence_options(mut p)?
+    if val_pair(mut p, "OWNED", "BY") && !val_take(mut p, "NONE") { val_name(mut p)? }
+}

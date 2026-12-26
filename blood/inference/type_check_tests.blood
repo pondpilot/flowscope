@@ -1,0 +1,148 @@
+namespace flowscope
+
+test "type checks visit children before parents and retain the statement index" {
+    let issues = infer_test_issues("('abc' + 1) = true AND x != NULL", "generic")
+    assert issues.len() == 3
+    assert issues[0].message == "Type mismatch in arithmetic operation: TEXT + FLOAT"
+    assert issues[1].message == "Type mismatch in comparison: FLOAT = BOOLEAN"
+    assert issues[2].message == "Comparison with NULL using '<>' will always be NULL. Use IS NOT NULL instead"
+    for issue in issues {
+        assert issue.code == "TYPE_MISMATCH"
+        assert issue.severity == "warning"
+        assert issue.statement_index == .Some(7)
+        assert issue.span.is_none()
+    }
+}
+
+test "comparison diagnostics are stricter than completion casts" {
+    for sql in ["'a' = 'b'", "1 = 2.5", "COUNT(*) >= 0", "CURRENT_DATE = NOW()",
+                "unknown_col = 'a'", "'a' + 'b'", "1 AND 'b'"] {
+        assert infer_test_issues(sql, "generic").is_empty()
+    }
+    let issues = infer_test_issues("1 = 'abc' AND true + false AND CURRENT_DATE + true", "generic")
+    assert issues.len() == 3
+    assert issues[0].message == "Type mismatch in comparison: FLOAT = TEXT"
+    assert issues[1].message == "Type mismatch in arithmetic operation: BOOLEAN + BOOLEAN"
+    assert issues[2].message == "Type mismatch in arithmetic operation: DATE + BOOLEAN"
+}
+
+test "boolean and integer comparisons are dialect dependent, numeric literals are floats" {
+    let expr = "CAST(x AS BOOLEAN) = CAST(y AS INT)"
+    for dialect in ["mysql", "mssql", "sqlite", "generic"] {
+        assert infer_test_issues(expr, dialect).is_empty()
+    }
+    for dialect in ["postgres", "bigquery", "snowflake", "duckdb"] {
+        let issues = infer_test_issues(expr, dialect)
+        assert issues.len() == 1
+        assert issues[0].message == "Type mismatch in comparison: BOOLEAN = INTEGER"
+    }
+    assert infer_test_issues("true = 1", "mysql").len() == 1
+}
+
+test "only direct NULL operands produce the comparison suggestion" {
+    let issues = infer_test_issues("x = NULL OR NULL <> y OR NULL == NULL", "generic")
+    assert issues.len() == 3
+    assert issues[0].message == "Comparison with NULL using '=' will always be NULL. Use IS NULL instead"
+    assert issues[1].message == "Comparison with NULL using '<>' will always be NULL. Use IS NOT NULL instead"
+    assert issues[0].message == issues[2].message
+    for sql in ["x IS NULL", "x IS NOT NULL", "x = (NULL)", "x = NULL::INT", "x > NULL"] {
+        assert infer_test_issues(sql, "generic").is_empty()
+    }
+}
+
+test "diagnostics visit every CASE branch and function argument, even after inference succeeds" {
+    let sql = "CASE (1 + 'x') WHEN (x = NULL) THEN COALESCE(1, true + 2) ELSE CAST('x' * 1 AS INT) END"
+    assert infer_test_type(sql, "generic") == .Some("FLOAT")
+    let issues = infer_test_issues(sql, "generic")
+    assert issues.len() == 4
+    assert issues[0].message == "Type mismatch in arithmetic operation: FLOAT + TEXT"
+    assert issues[1].message.contains("Use IS NULL")
+    assert issues[2].message == "Type mismatch in arithmetic operation: BOOLEAN + FLOAT"
+    assert issues[3].message == "Type mismatch in arithmetic operation: TEXT * FLOAT"
+    assert infer_test_issues("custom_fn(arg => 1 = NULL)", "generic").len() == 1
+    assert infer_test_issues("MAX(1) FILTER (WHERE x = NULL) OVER (ORDER BY y = NULL)", "postgres").is_empty()
+}
+
+test "BETWEEN and IN list checks stop at subquery boundaries" {
+    let sql = "x NOT BETWEEN (true + 1) AND (false * 1) AND y IN (1 = 'x', a = NULL)"
+    let issues = infer_test_issues(sql, "duckdb")
+    assert issues.len() == 4
+    assert issues[0].message == "Type mismatch in arithmetic operation: BOOLEAN + FLOAT"
+    assert issues[1].message == "Type mismatch in arithmetic operation: BOOLEAN * FLOAT"
+    assert issues[2].message == "Type mismatch in comparison: FLOAT = TEXT"
+    assert issues[3].message.contains("Use IS NULL")
+    assert infer_test_issues("x IN (SELECT a FROM b WHERE c = NULL)", "generic").is_empty()
+    assert infer_test_issues("(x = NULL) IN ((SELECT 1))", "generic").is_empty()
+    assert infer_test_issues("x BETWEEN t.and + (z = NULL) AND (y = NULL)", "generic").len() == 2
+    assert infer_test_issues("EXISTS (SELECT 1 FROM t WHERE x = NULL)", "generic").is_empty()
+}
+
+test "type diagnostics distinguish subquery bodies from similar argument lists" {
+    assert infer_test_issues("COALESCE(with.x, x = NULL)", "generic").len() == 1
+    assert infer_test_issues("COALESCE(SELECT x = NULL FROM t)", "snowflake").is_empty()
+    assert infer_test_issues("f((SELECT x FROM t WHERE x = NULL))", "generic").is_empty()
+    assert infer_test_issues("INTERVAL(x = NULL)", "generic").is_empty()
+    assert infer_test_issues("(x = NULL) IN (value(1), (y = NULL))", "generic").is_empty()
+    assert infer_test_issues("(x = NULL) IN (values(1), y = NULL)", "generic").len() == 2
+    assert infer_test_issues("(x = NULL) IN (from(1), y = NULL)", "generic").len() == 2
+    assert infer_test_issues("ARRAY(VALUES (x = NULL))", "generic").is_empty()
+    assert infer_test_issues("ARRAY(VALUES (x = NULL))", "databricks").len() == 1
+}
+
+test "JSON and SQLite infix operators check both sides of a binary expression" {
+    for dialect in ["generic", "postgres"] {
+        assert infer_test_issues("(x = NULL) ?| (y = NULL)", dialect).len() == 2
+        assert infer_test_issues("(x = NULL) ?& ARRAY['x']", dialect).len() == 1
+        assert infer_test_type("x = NULL ? 'k'", dialect) == .Some("BOOLEAN")
+    }
+    for sql in ["(x = NULL) REGEXP 'a' AND (2 + true)", "(x = NULL) MATCH y OR z = NULL"] {
+        assert infer_test_type(sql, "sqlite").is_none()
+        assert infer_test_issues(sql, "sqlite").len() == 2
+    }
+    let negated = "(x = NULL) NOT REGEXP 'a' AND (2 + true)"
+    assert infer_test_type(negated, "sqlite") == .Some("BOOLEAN")
+    assert infer_test_issues(negated, "sqlite").len() == 1
+    assert infer_test_type("t.not REGEXP 'a' AND x = NULL", "sqlite").is_none()
+}
+
+test "special expression syntax and ordinary functions with the same name have different visitors" {
+    for sql in ["CEIL(x = NULL, 1)", "EXTRACT(day FROM x = NULL)", "EXTRACT(day, x = NULL)",
+                "OVERLAY(x = NULL PLACING b FROM c)", "CONVERT(x = NULL USING UTF8)"] {
+        assert infer_test_issues(sql, "generic").is_empty()
+    }
+    for sql in ["CEIL(x = NULL, scale)", "CAST(x = NULL)", "EXTRACT(x = NULL, y)",
+                "OVERLAY(x = NULL, y)", "CONVERT(x = NULL)"] {
+        assert infer_test_issues(sql, "generic").len() == 1
+    }
+    assert infer_test_issues("EXTRACT(day, x = NULL)", "postgres").len() == 1
+    assert infer_test_type("SUBSTRING(a, b, c, d)", "generic") == .Some("TEXT")
+}
+
+test "depth-limited checking retains the types needed by the parent expression" {
+    let sql = "'x' + 1"
+    for _ in 0..100 { sql.push(" + col") }
+    let issues = infer_test_issues(sql, "generic")
+    assert issues.len() == 3
+    assert issues[0].severity == "info" && issues[0].statement_index == .Some(7)
+    assert issues[0].message == "Type checking skipped for deeply nested expression (recursion limit reached)"
+    assert issues[1] == issues[0]
+    assert issues[2].message == "Type mismatch in arithmetic operation: TEXT + FLOAT"
+    for _ in 0..400 { sql.push(" + col") }
+    assert infer_test_type(sql, "generic") == .Some("FLOAT")
+    assert infer_test_issues(sql, "generic").len() == 2
+}
+
+test "wildcard function arguments do not add a level to expression depth" {
+    let tail = ""
+    for _ in 0..100 { tail.push(" AND true") }
+    for call in ["COUNT(*)", "COUNT((*))", "COUNT(t.*)", "COUNT(DISTINCT db.t.*)",
+                 "COUNT('t'.*)", "COUNT(arg => t.*)"] {
+        assert infer_test_issues("$call$tail", "generic").is_empty()
+    }
+    for call in ["COUNT(x)", "COUNT(t.value)", "COUNT(x * y)", "COALESCE(t.*, 1)"] {
+        let issues = infer_test_issues("$call$tail", "generic")
+        assert issues.len() == 1 && issues[0].severity == "info"
+    }
+    // One more operator puts the function itself beyond the limit.
+    assert infer_test_issues("COUNT(*)$tail AND true", "generic").len() == 2
+}

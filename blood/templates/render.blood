@@ -1,0 +1,248 @@
+namespace flowscope
+
+// A saved loop variable can be called inside a nested loop. Each frame
+// borrows its original for statement, so aliases require no AST copies.
+@derive(Copy)
+priv struct TmplFrame {
+    loop_id: u64
+    step: view TmplStmt
+    outer: Option<view TmplFrame>
+}
+
+priv fn tmpl_scope(mut env: TmplEnv, line: u64) fails { TmplError } {
+    if env.scopes.len() > 100 { fail tmpl_invalid(line, "recursion limit exceeded") }
+    env.scopes.push([])
+}
+
+priv fn tmpl_bind(mut env: TmplEnv, target: TmplExpr, id: u64, parent: Option<view TmplFrame>) fails { TmplError } {
+    let line = target.line
+    if target.op == "var" {
+        let top = env.scopes.len() - 1
+        env.scopes[top].insert(target.text.clone(), id)
+        return
+    }
+    if target.op == "attr" {
+        let object = tmpl_eval(mut env, target.args[0], parent)?
+        fail tmpl_invalid(line, "can only assign to namespaces, not ${tmpl_kind(env.values[object])}")
+    }
+    // Tuple assignment requires an iterable object. Strings can drive a
+    // for-loop, but cannot be unpacked into assignment targets.
+    if !tmpl_sequence(env.values[id]) && tmpl_kind(env.values[id]) != "map" {
+        fail tmpl_error(line, "cannot unpack: value is not iterable")
+    }
+    let items = tmpl_iter(mut env, id, line)?
+    let count = target.args.len()
+    if items.len() != count {
+        fail tmpl_error(line, "cannot unpack: sequence of wrong length (expected $count, got ${items.len()})")
+    }
+    for i in 0..count { tmpl_bind(mut env, target.args[i], items[i], parent)? }
+}
+
+priv fn tmpl_recurse(
+    mut env: TmplEnv, step: TmplStmt, source: Option<u64>, parent: Option<view TmplFrame>, mut out: str,
+) fails { TmplError } {
+    if !step.recursive { fail tmpl_invalid(env.line, "cannot recurse outside of recursive loop") }
+    let error = "cannot recurse because of non-iterable value"
+    let .Some(id) = source else { fail tmpl_invalid(env.line, error) }
+    if tmpl_numeric(env.values[id]) || env.values[id].kind == "function" || (id == TMPL_UNDEFINED && !env.dbt) {
+        fail tmpl_invalid(env.line, error)
+    }
+    // Recursion re-enters the loop body after filtering. Its return skips
+    // the else clause, even when the child list is empty.
+    let items = tmpl_iter(mut env, id, env.line)?
+    if items.is_empty() { return }
+    let known = env.values[id].kind != "string"
+    tmpl_for_items(mut env, step, items, known, parent, mut out)?
+}
+
+priv fn tmpl_for(mut env: TmplEnv, step: TmplStmt, id: u64, parent: Option<view TmplFrame>, mut out: str) fails { TmplError } {
+    let items = tmpl_iter(mut env, id, env.line)?
+    let outer = env.scopes.len()
+    // Filtering is a separate pass. loop.length, loop.index and loop.last
+    // refer to the surviving elements, and the filter cannot leak bindings.
+    if step.filter.op != "empty" {
+        tmpl_scope(mut env, step.line)?
+        let filtered: Vec<u64> = []
+        for item in items {
+            tmpl_bind(mut env, step.target, item, parent)?
+            let condition = tmpl_eval(mut env, step.filter, parent)?
+            if tmpl_truth(env, condition, env.line)? { filtered.push(item) }
+        }
+        env.scopes.truncate(outer)
+        items = filtered
+    }
+    if items.is_empty() {
+        tmpl_block(mut env, step.otherwise, parent, mut out)?
+        return
+    }
+    // MiniJinja's string iterator has only an upper size hint. Filtering
+    // collects its result into a list, giving that loop an exact length.
+    let known = step.filter.op != "empty" || env.values[id].kind != "string"
+    tmpl_for_items(mut env, step, items, known, parent, mut out)?
+}
+
+priv fn tmpl_for_items(
+    mut env: TmplEnv, step: TmplStmt, items: Vec<u64>, known: bool, parent: Option<view TmplFrame>, mut out: str,
+) fails { TmplError } {
+    let outer = env.scopes.len()
+    tmpl_scope(mut env, step.line)?
+    let loop_id = env.loops.len()
+    let level = if parent is .Some(p) && p.step.recursive { env.loops[p.loop_id].depth + 1 } else { 0 }
+    let length: Option<u64> = if known { .Some(items.len()) } else { .None }
+    env.loops.push(TmplLoop { length, depth: level })
+    let frame = TmplFrame { loop_id, step, outer: parent }
+    let binding = tmpl_store(mut env, TmplValue { kind: "loop", loop_id })?
+    env.scopes[outer].insert("loop", binding)
+    for i in 0..items.len() {
+        tmpl_spend(mut env, 1)?
+        env.loops[loop_id].index = i
+        tmpl_bind(mut env, step.target, items[i], .Some(frame))?
+        tmpl_block(mut env, step.body, .Some(frame), mut out)?
+    }
+    // An outer loop.changed() may still refer to this loop. Keep its final
+    // metadata alive with the value arena, and release its own arguments.
+    env.loops[loop_id].index = items.len()
+    env.loops[loop_id].changed = .None
+    env.scopes.truncate(outer)
+}
+
+priv fn tmpl_print(mut env: TmplEnv, id: u64, line: u64, mut out: str) fails { TmplError } {
+    if id == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+    let before = out.len()
+    if env.escape && !env.values[id].safe {
+        let text = tmpl_html(tmpl_display(mut env, id)?, line)?
+        tmpl_append(mut out, text, line)?
+    } else {
+        tmpl_write(mut env, id, mut out, 0)?
+    }
+    // Count bytes as they are emitted. Nested captures can hold several
+    // partial strings on the stack before any of them enters the value arena.
+    tmpl_spend(mut env, (out.len() - before) / 32)?
+}
+
+priv fn tmpl_autoescape(env: TmplEnv, id: u64) -> bool fails { TmplError } {
+    if env.values[id].kind == "string" {
+        return match env.values[id].text {
+            "html" => true
+            "none" => false
+            _ => fail tmpl_invalid(env.line, "invalid value to autoescape tag")
+        }
+    }
+    tmpl_numeric(env.values[id]) && tmpl_as_float(env.values[id]) == 1.0
+}
+
+priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view TmplFrame>, mut out: str) fails { TmplError } {
+    tmpl_enter(mut env, env.line)?
+    defer { env.frames -= 1 }
+    for step in body {
+        env.line = step.line
+        tmpl_spend(mut env, 1)?
+        match step.kind {
+            "text" => {
+                tmpl_spend(mut env, step.expr.text.len() / 32)?
+                tmpl_append(mut out, step.expr.text, step.line)?
+            }
+            "print" | "do" => {
+                // A directly emitted recursive loop writes into the current
+                // output, without capturing a new copy at each depth.
+                if step.kind == "print" && step.expr.op == "call" && step.expr.args.len() == 2 &&
+                    step.expr.args[0].op == "var" && step.expr.args[0].text == "loop" {
+                    let args = tmpl_args(mut env, step.expr, parent)?
+                    let .Some(frame) = parent else { fail tmpl_error(step.expr.line, "unknown function: loop is unknown") }
+                    // FastRecurse receives a count for a splatted argument,
+                    // which cannot serve as an iterable.
+                    let source: Option<u64> = if step.expr.args[1].op == "splat" { .None } else { .Some(args[0]) }
+                    tmpl_recurse(mut env, frame.step, source, parent, mut out)?
+                    continue
+                }
+                let id = tmpl_eval(mut env, step.expr, parent)?
+                if step.kind == "print" { tmpl_print(mut env, id, env.line, mut out)? }
+            }
+            "if" => {
+                let id = tmpl_eval(mut env, step.expr, parent)?
+                if tmpl_truth(env, id, env.line)? {
+                    tmpl_block(mut env, step.body, parent, mut out)?
+                } else {
+                    tmpl_block(mut env, step.otherwise, parent, mut out)?
+                }
+            }
+            "for" => {
+                let id = tmpl_eval(mut env, step.expr, parent)?
+                tmpl_for(mut env, step, id, parent, mut out)?
+            }
+            "with" => {
+                let outer = env.scopes.len()
+                tmpl_scope(mut env, step.line)?
+                tmpl_block(mut env, step.body, parent, mut out)?
+                env.scopes.truncate(outer)
+            }
+            "set" => {
+                let id = tmpl_eval(mut env, step.expr, parent)?
+                tmpl_bind(mut env, step.target, id, parent)?
+            }
+            "capture" | "filter" => {
+                let captured = ""
+                tmpl_block(mut env, step.body, parent, mut captured)?
+                let safe = env.escape
+                env.capture = tmpl_store(mut env, TmplValue { kind: "string", text: captured, safe })?
+                let id = tmpl_eval(mut env, step.expr, parent)?
+                if step.kind == "capture" { tmpl_bind(mut env, step.target, id, parent)? }
+                else { tmpl_print(mut env, id, step.line, mut out)? }
+            }
+            "autoescape" => {
+                let previous = env.escape
+                let mode = tmpl_eval(mut env, step.expr, parent)?
+                env.escape = tmpl_autoescape(env, mode)?
+                tmpl_block(mut env, step.body, parent, mut out)?
+                env.escape = previous
+            }
+            _ => fail tmpl_invalid(step.line, "invalid statement")
+        }
+    }
+}
+
+priv fn tmpl_run(source: str, config: std.json.Value, dbt: bool) -> str fails { TmplError } {
+    let body = tmpl_parse(source)?
+    let env = tmpl_env(config, dbt)?
+    let out = ""
+    // A newly discovered dbt macro can affect earlier references (including
+    // 'is defined'). Reuse the parsed program and context, but discard every
+    // binding and intermediate value from the unsuccessful render.
+    while env.stubs.len() < 50 {
+        let saved = env.values.len()
+        let result = try tmpl_block(mut env, body, .None, mut out)
+        if result is .Err(error) {
+            if error.unknown.is_empty() || env.stubs.contains(error.unknown) { fail error }
+            env.values.truncate(saved)
+            env.scopes.clear()
+            env.scopes.push([])
+            env.loops.clear()
+            env.capture = TMPL_NONE
+            env.escape = false
+            out.clear()
+            tmpl_global(mut env, "function", error.unknown)?
+            env.stubs.push(error.unknown)
+        } else {
+            return out
+        }
+    }
+    env.stubs.sort()
+    let names = std.text.join(env.stubs, ", ")
+    fail TmplError { message: "render error: Too many unknown functions in template (limit: 50). Stubbed: $names" }
+}
+
+/// Render a whole source before SQL splitting. A failed render contributes a
+/// single issue and no SQL. The caller associates it with the input filename.
+pub fn render_template(sql: str, config: std.json.Value, mut issues: Vec<Issue>) -> str {
+    let .Some(mode) = config.get_view("mode") else { return sql.clone() }
+    let dbt = mode.as_str() == .Some("dbt")
+    if !dbt && mode.as_str() != .Some("jinja") { return sql.clone() }
+    let source = tmpl_source(sql, dbt)
+    if !source.contains("{{") && !source.contains("{%") && !source.contains("{#") { return source }
+    tmpl_run(source, config, dbt) catch {
+        TmplError { message, .. } => {
+            issues.push(Issue { severity: "error", code: "TEMPLATE_ERROR", message: "Template error: $message" })
+            return ""
+        }
+    }
+}

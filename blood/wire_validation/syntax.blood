@@ -1,0 +1,188 @@
+namespace flowscope
+
+// serde_json starts with 128 levels and refuses the container that reaches zero.
+priv const WIRE_MAX_DEPTH: u64 = 127
+
+// serde_json stops at a wrong field type before it inspects the following
+// separator. Keep that position explicit and validate tokens with std.json.
+priv struct WireReader {
+    priv src: [u8]
+    priv at: u64
+    priv depth: u64 = 0
+    priv copied: u64 = 0
+    priv normalized: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Preserve raw JSON between edits, including user-supplied values in
+// ruleConfigs and template context. The ordinary object form never allocates.
+priv fn wire_replace(mut p: WireReader, start: u64, end: u64, value: str) {
+    let out = std.mem.take(mut p.normalized)
+    out.push_bytes(p.src[p.copied..start])
+    out.push_str(value)
+    p.normalized = move out
+    p.copied = end
+}
+
+priv fn wire_peek(p: WireReader) -> u8 fails { WireProblem } {
+    if p.at == p.src.len() { fail wire_problem(p.at, "EOF while parsing a value") }
+    p.src[p.at]
+}
+
+priv fn wire_string(mut p: WireReader, ignored: bool) fails { WireProblem } {
+    let policy: std.json.Surrogates = if ignored { .Replace } else { .Reject }
+    let .Some(span) = std.json.scan_string_span(p.src, p.at, policy) else {
+        fail wire_string_syntax(p.src, p.at, ignored)
+    }
+    p.at = span.end
+}
+
+priv fn wire_scalar(mut p: WireReader, ignored: bool) fails { WireProblem } {
+    let end = p.at
+    if std.json.lex(p.src, mut end) is .Null | .True | .False | .Number {
+        p.at = end
+        return
+    }
+    // lex also checks the delimiter. Recover a valid prefix so that the
+    // enclosing struct can decide which error to report first.
+    let c = wire_peek(p)?
+    if c == '-' || std.text.is_ascii_digit(c) {
+        p.at = wire_number_end(p.src, p.at, ignored)?
+        return
+    }
+    let ident = match c {
+        'n' => "null"
+        't' => "true"
+        'f' => "false"
+        _ => fail wire_problem(p.at + 1, "expected value")
+    }
+    for i in 0..ident.len() {
+        if wire_peek(p)? != ident.byte(i) { fail wire_problem(p.at + 1, "expected ident") }
+        p.at += 1
+    }
+}
+
+priv fn wire_next(mut p: WireReader, close: u8, first: bool, ignored: bool) -> bool fails { WireProblem } {
+    if first {
+        if !ignored && p.depth >= WIRE_MAX_DEPTH { fail wire_problem(p.at + 1, "recursion limit exceeded") }
+        p.depth += 1
+        p.at += 1
+    }
+    p.at = std.json.skip_ws(p.src, p.at)
+    if p.at == p.src.len() {
+        let item = if close == '}' { "an object" } else { "a list" }
+        fail wire_problem(p.at, "EOF while parsing $item")
+    }
+    if p.src[p.at] == close {
+        p.at += 1
+        p.depth -= 1
+        return false
+    }
+    if !first {
+        if p.src[p.at] != ',' {
+            let delimiter = if close == '}' { "}" } else { "]" }
+            fail wire_problem(p.at + 1, "expected `,` or `$delimiter`")
+        }
+        p.at = std.json.skip_ws(p.src, p.at + 1)
+        if !ignored && wire_peek(p)? == close { fail wire_problem(p.at + 1, "trailing comma") }
+    }
+    true
+}
+
+priv fn wire_key(mut p: WireReader, ignored: bool) fails { WireProblem } {
+    if p.at == p.src.len() { fail wire_problem(p.at, "EOF while parsing an object") }
+    if p.src[p.at] != '"' { fail wire_problem(p.at + 1, "key must be a string") }
+    wire_string(mut p, ignored)?
+}
+
+priv fn wire_colon(mut p: WireReader) fails { WireProblem } {
+    p.at = std.json.skip_ws(p.src, p.at)
+    if p.at == p.src.len() { fail wire_problem(p.at, "EOF while parsing an object") }
+    if p.src[p.at] != ':' { fail wire_problem(p.at + 1, "expected `:`") }
+    p.at = std.json.skip_ws(p.src, p.at + 1)
+}
+
+// Serde's IgnoredAny skips unrecognized completion fields at arbitrary depth.
+// Flattened values still have number range and recursion checks. Track both
+// iteratively, keeping the normal nesting limit on the stack.
+// Return whether an ignored field exceeds the typed decoder's depth limit.
+priv fn wire_dynamic(mut p: WireReader, ignored: bool) -> bool fails { WireProblem } {
+    let too_deep = false
+    let stack: [u8; 128] = [0u8; 128]
+    let extra: buf<u8> = std.buf.new()
+    let depth: u64 = 0
+    loop {
+        let c = wire_peek(p)?
+        let first = c == '[' || c == '{'
+        if first {
+            if ignored && p.depth >= std.json.MAX_DEPTH { too_deep = true }
+            let close: u8 = if c == '[' { ']' } else { '}' }
+            if depth < stack.len() { stack[depth] = close } else { extra.push(close) }
+            depth += 1
+        } else if c == '"' {
+            wire_string(mut p, ignored)?
+        } else {
+            let start = p.at
+            wire_scalar(mut p, ignored)?
+            // A number without an exponent and at most 308 digits is always finite.
+            if !ignored && (c == '-' || std.text.is_ascii_digit(c)) &&
+                (p.at - start > 308 || std.bytes.find_byte2(p.src, start, p.at, 'e', 'E') < p.at) {
+                let _ = wire_decode_number(p.src, start, p.at)?
+            }
+        }
+        while depth > 0 {
+            let close = if depth <= stack.len() { stack[depth - 1] } else { extra.get(extra.len() - 1) }
+            if wire_next(mut p, close, first, ignored)? {
+                if close == '}' {
+                    wire_key(mut p, ignored)?
+                    wire_colon(mut p)?
+                }
+                break
+            }
+            if depth > stack.len() { let _ = extra.pop() }
+            depth -= 1
+            first = false
+        }
+        if depth == 0 { return too_deep }
+    }
+}
+
+priv fn wire_string_syntax(src: [u8], start: u64, ignored: bool) -> WireProblem {
+    let i = start + 1
+    while i < src.len() {
+        let c = src[i]
+        if c < 32 {
+            let at = if ignored { i } else { i + 1 }
+            return wire_problem(at, r"control character (\u0000-\u001F) found while parsing a string")
+        }
+        if c == '\\' {
+            let policy: std.json.Surrogates = if ignored { .Replace } else { .Reject }
+            if std.json.decode_escape_at(src, i, policy) is .Some(escape) {
+                i = escape.next
+                continue
+            }
+            if i + 1 == src.len() { break }
+            if src[i + 1] != 'u' { return wire_problem(i + 2, "invalid escape") }
+            if i + 6 > src.len() { break }
+            let .Some(code) = std.json.decode_hex4(src, i + 2) else {
+                return wire_problem(i + 6, "invalid escape")
+            }
+            i += 6
+            if code < 0xdc00 {
+                if i == src.len() { break }
+                if src[i] != '\\' { return wire_problem(i + 1, "unexpected end of hex escape") }
+                if i + 1 == src.len() { break }
+                if src[i + 1] != 'u' {
+                    return wire_problem(i + 2, "unexpected end of hex escape")
+                }
+                if i + 6 > src.len() { break }
+                if std.json.decode_hex4(src, i + 2).is_none() {
+                    return wire_problem(i + 6, "invalid escape")
+                }
+                i += 6
+            }
+            return wire_problem(i, "lone leading surrogate in hex escape")
+        }
+        i += 1
+    }
+    wire_problem(src.len(), "EOF while parsing a string")
+}

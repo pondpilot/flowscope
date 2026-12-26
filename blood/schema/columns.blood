@@ -1,0 +1,32 @@
+namespace flowscope
+
+/// Keep the first matching column, including a match with no declared type.
+priv fn schema_column_index(reg: Registry, columns: Vec<ColumnSchema>, name: str) -> Option<u64> {
+    let key = normalize_identifier(reg, name)
+    for i in 0..columns.len() {
+        if normalize_identifier(reg, columns[i].name) == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn schema_lookup_column_type(reg: Registry, canonical: str, column: str) -> Option<str> {
+    let .Some(table) = reg.tables.get_view(canonical) else { return .None }
+    let .Some(i) = schema_column_index(reg, table.columns, column) else { return .None }
+    table.columns[i].data_type.clone()
+}
+
+/// Unknown tables have no column information to validate against. Imported
+/// tables with an explicitly empty column list still undergo validation.
+pub fn schema_validate_column(reg: Registry, canonical: str, column: str,
+                              statement_index: u64) -> Option<Issue> {
+    let .Some(table) = reg.tables.get_view(canonical) else { return .None }
+    if schema_column_index(reg, table.columns, column).is_some() { return .None }
+    let names = table.columns.map { entry => entry.name.clone() }
+    let available = std.text.join(names, ", ")
+    .Some(Issue {
+        severity: "warning"
+        code: "UNKNOWN_COLUMN"
+        message: "Column '$column' not found in table '$canonical'. Available columns: $available"
+        statement_index: .Some(statement_index)
+    })
+}

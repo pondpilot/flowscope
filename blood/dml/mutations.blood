@@ -1,0 +1,296 @@
+namespace flowscope
+
+priv struct DmlTable {
+    priv raw: str
+    priv start: u64
+    priv end: u64
+    priv alias: Option<str>
+}
+
+// Only a TableFactor::Table can be written. Ordinary named functions are
+// tables with arguments, while these dialect-specific forms have distinct
+// AST variants and must go through the normal relation visitor instead.
+priv fn dml_function_factor(name: str, dialect: str) -> bool {
+    match name {
+        "TABLE" | "JSON_TABLE" | "OPENJSON" | "XMLTABLE" => true,
+        "SEMANTIC_VIEW" => dialect == "snowflake",
+        "UNNEST" => dialect is "generic" | "bigquery" | "postgres",
+        "VALUES" => dialect is "generic" | "snowflake" | "databricks",
+        _ => false,
+    }
+}
+
+priv fn dml_named_table(mut ctx: Context, t: Vec<Token>, first: u64, last: u64) -> Option<DmlTable> {
+    // sqlparser folds parentheses around a lone table into the table factor,
+    // including any alias outside them. A nested join remains a separate AST.
+    let start = first
+    let end = last
+    let outer: Option<u64> = .None
+    while start < end && t[start].text == "(" {
+        let close = matching_paren(t, start)
+        if close >= end || rel_is_query(t, start + 1, close) ||
+            rel_from_items(t, start + 1, close, ctx.reg.dialect).len() != 1 { return .None }
+        if outer.is_none() { outer = rel_alias_at(t, close + 1, end) }
+        start += 1
+        end = close
+    }
+    if start >= end || !rel_name_part(t[start]) || t[start].word("LATERAL") { return .None }
+    let stop = std.num.min(end, ddl_name_end(t, start, ctx.reg.dialect))
+    if stop == start + 1 && stop < end && t[stop].text == "(" &&
+        dml_function_factor(t[start].upper, ctx.reg.dialect) { return .None }
+    let after = rel_table_suffix(t, stop, end)
+    let alias = if outer.is_some() { outer } else { rel_alias_at(t, after, end) }
+    let next = if alias is .Some(i) { i + 1 } else { after }
+    if next + 1 < end && (t[next].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") { return .None }
+    // Double-quoted names can be lexed as literals. Keep their first
+    // occurrence ahead of a later, identically spelled unquoted alias.
+    if t[start].kind == "string" && t[start].text.starts_with("\"") {
+        let key = lower(unquote(t[start].text))
+        if ctx.identifier_spans.lookup(key) is .Some(span) && span.start > t[start].start {
+            ctx.identifier_spans.insert(key, t[start].span())
+        }
+    }
+    .Some(DmlTable {
+        raw: ddl_name(t, start, stop, ctx.reg.dialect)
+        start, end: stop
+        alias: rel_alias_name(t, alias)
+    })
+}
+
+// DML aliases live in the statement's alias map. Repeated plain sources
+// share their canonical node, including a DELETE target read by its FROM.
+// Derived queries and other factors need a scope for the relation visitor.
+priv fn dml_factor(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                   target: Option<str>, nesting: u64) {
+    if start >= end { return }
+    if dml_named_table(mut ctx, t, start, end) is .Some(table) {
+        rel_source(mut ctx, t, table.raw, table.alias, target)
+        if t[table.start].word("IDENTIFIER") {
+            let key = resolve_table(ctx.reg, table.raw).canonical
+            if ctx.table_node_ids.lookup(key) is .Some(id) {
+                dml_extended_span(mut ctx, t, table.start, table.end, table.raw, id)
+            }
+        }
+        return
+    }
+    // A nested join shares DML's statement-level aliases. A SELECT scope
+    // here would create extra instances when its operands name the same table.
+    if t[start].text == "(" && nesting < 100 {
+        let close = matching_paren(t, start)
+        if close < end && !rel_is_query(t, start + 1, close) {
+            let items = rel_from_items(t, start + 1, close, ctx.reg.dialect)
+            if items.len() > 1 || dml_at(t, start + 1) == "(" {
+                dml_sources(mut ctx, t, items, target, nesting + 1)
+                return
+            }
+        }
+    }
+    ctx.scopes.push(Scope { id: ctx.next_scope_id })
+    analyze_from(mut ctx, t, start, end, target)
+    pop_scope(mut ctx)
+}
+
+priv fn dml_sources(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromItem>,
+                    target: Option<str>, nesting: u64) {
+    let pending: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if !item.kind.is_empty() {
+            ctx.current_join = .Some(item.kind.clone())
+            ctx.current_condition = rel_condition(item, t, ctx.reg.dialect)
+            ctx.operation = if item.kind is "CROSS_APPLY" | "OUTER_APPLY" {
+                .Some(item.kind.clone())
+            } else { .Some("${item.kind}_JOIN") }
+            pending.push(i)
+        }
+        dml_factor(mut ctx, t, item.start, item.end, target, nesting)
+        // Snowflake permits consecutive ON clauses. Analyze the
+        // inner condition before its enclosing one, including FK updates.
+        let next = if i + 1 < items.len() { items[i + 1].start } else { t.len() }
+        while !pending.is_empty() {
+            let joined = items[pending[pending.len() - 1]]
+            if joined.clause_end > next { break }
+            let _ = pending.try_pop()
+            if joined.clause != 0 && t[joined.clause].word("ON") {
+                let first = joined.clause + 1
+                analyze_expression(mut ctx, t, first, joined.clause_end, "")
+                rel_join_foreign_keys(mut ctx, t, first, joined.clause_end)
+            }
+            ctx.current_join = .None
+            ctx.current_condition = .None
+        }
+    }
+}
+
+priv fn dml_column(mut ctx: Context, parent: Option<str>, name: str, qualified: Option<str>) {
+    let id = add_node(mut ctx, Node {
+        id: column_id(parent, name)
+        node_type: "column"
+        label: name.clone()
+        qualified_name: qualified.clone()
+    })
+    if parent is .Some(owner) {
+        add_edge(mut ctx, Edge { source: owner.clone(), target: id, edge_type: "ownership" })
+    }
+}
+
+// UPDATE, DELETE and MERGE read their target before recording it as written.
+// Import every known column, including when projection lineage is disabled.
+priv fn dml_target_name(mut ctx: Context, t: Vec<Token>, raw: str, alias: Option<str>) -> Option<str> {
+    rel_source(mut ctx, t, raw, alias, .None)
+    let canonical = resolve_table(ctx.reg, raw).canonical
+    let kind = relation_kind(ctx.tracker, canonical)
+    let target = ctx.table_node_ids.get(canonical) ?? node_id(kind, canonical)
+    record_produced(mut ctx, canonical, kind)
+    let parent: Option<str> = .Some(target)
+    if schema_lookup(ctx.reg, canonical) is .Some(table) {
+        for col in table.columns {
+            dml_column(mut ctx, parent, col.name, .Some("$canonical.${col.name}"))
+        }
+    }
+    move parent
+}
+
+priv fn dml_target(mut ctx: Context, t: Vec<Token>, start: u64, end: u64) -> Option<str> {
+    let .Some(table) = dml_named_table(mut ctx, t, start, end) else { return .None }
+    let target = dml_target_name(mut ctx, t, table.raw, table.alias)
+    if target is .Some(id) { dml_extended_span(mut ctx, t, table.start, table.end, table.raw, id) }
+    move target
+}
+
+// A clause follows a complete factor or expression. In particular a
+// keyword after AS, JOIN or an operator, or before '=', can be a name.
+priv fn dml_boundary(t: Vec<Token>, i: u64, first: u64) -> bool {
+    if i <= first || dml_at(t, i + 1) == "=" { return false }
+    // The first word may be a relation, even if it also names an operator.
+    if i == first + 1 { return t[first].kind == "word" || query_after_value(t, i, first) }
+    if t[i - 2].word("USING") && t[i - 1].kind == "word" { return true }
+    if t[i - 1].word("USING") && query_after_value(t, i - 1, first) { return false }
+    query_after_value(t, i, first)
+}
+
+priv fn dml_clause(t: Vec<Token>, start: u64, end: u64, key: str) -> u64 {
+    let i = start
+    while i < end {
+        if t[i].word(key) && dml_boundary(t, i, start) { return i }
+        i = dml_step(t, i, end)
+    }
+    end
+}
+
+// Neither a RETURNING/OUTPUT projection nor an ORDER/LIMIT clause is
+// analyzed by the statement visitor. These names are legal columns too.
+priv fn dml_body_end(t: Vec<Token>, start: u64) -> u64 {
+    let i = start
+    while i < t.len() {
+        let tail = (t[i].upper is "RETURNING" | "OUTPUT" | "LIMIT") ||
+            (t[i].word("ORDER") && dml_at(t, i + 1) == "BY")
+        if tail && dml_boundary(t, i, start) { return i }
+        i = dml_step(t, i, t.len())
+    }
+    t.len()
+}
+
+priv enum DmlExpression {
+    Name(ColumnRef)
+    Value(u64, u64)
+}
+
+// Assignment names are object names, not expressions. BigQuery splits
+// dots even inside a quoted path. Snowflake IDENTIFIER(...) components
+// are functions, so only the remaining identifiers participate in validation.
+priv fn dml_assignment_name(reg: Registry, t: Vec<Token>, start: u64, end: u64,
+                            mut expressions: Vec<DmlExpression>) -> Option<str> {
+    if end == start + 1 && (reg.dialect != "bigquery" || !t[start].text.contains(".")) {
+        return .Some(normalize_identifier(reg, unquote(t[start].text)))
+    }
+    let parts: Vec<str> = []
+    let i = start
+    while i < end {
+        if t[i].text == "." {
+            if i > start && t[i - 1].text == "." { parts.push("") }
+        } else if reg.dialect == "snowflake" && t[i].word("IDENTIFIER") &&
+            i + 1 < end && t[i + 1].text == "(" {
+            i = infer_step(t, i + 1, end)
+            continue
+        } else {
+            let name = unquote(t[i].text)
+            if reg.dialect == "bigquery" && name.contains(".") {
+                parts.append_move(name.split("."))
+            } else { parts.push(move name) }
+        }
+        i += 1
+    }
+    let .Some(column) = parts.try_pop() else { return .None }
+    let label = normalize_identifier(reg, column)
+    if !parts.is_empty() {
+        expressions.push(.Name(ColumnRef { table: .Some(std.text.join(parts, ".")), column }))
+    }
+    .Some(label)
+}
+
+// Register every scalar target first. This preserves graph order when a
+// later pass visits subqueries in earlier assignments. Tuple targets are
+// validated individually but don't create target-side column nodes.
+priv fn dml_assignment_list(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                            target: Option<str>, mut expressions: Vec<DmlExpression>) {
+    for (a, b) in dml_list(t, start, end) {
+        let tuple = t[a].text == "("
+        let op = if tuple { matching_paren(t, a) + 1 } else { ddl_name_end(t, a, ctx.reg.dialect) }
+        if op <= a || op + 1 >= b || t[op].text != "=" { continue }
+        if tuple {
+            for (x, y) in dml_list(t, a + 1, op - 1) {
+                let _ = dml_assignment_name(ctx.reg, t, x, y, mut expressions)
+            }
+        } else if dml_assignment_name(ctx.reg, t, a, op, mut expressions) is .Some(name) &&
+            t[op - 1].text != ")" {
+            // A SET target must end in a static identifier. MERGE INSERT
+            // instead uses the last static component anywhere in its path.
+            dml_column(mut ctx, target, name, .None)
+        }
+        expressions.push(.Value(op + 1, b))
+    }
+}
+
+priv fn dml_expressions(mut ctx: Context, t: Vec<Token>, expressions: Vec<DmlExpression>) {
+    for expression in expressions {
+        match expression {
+            .Value(a, b) => analyze_expression(mut ctx, t, a, b, ""),
+            .Name(reference) => {
+                let .Some(owner) = resolve_column(ctx, reference) else { continue }
+                if schema_validate_column(ctx.reg, owner.canonical, reference.column, ctx.index) is .Some(issue) {
+                    ctx.issues.push(issue)
+                }
+                record_source_column(mut ctx, owner.canonical, reference.column, .None)
+            },
+        }
+    }
+}
+
+priv fn dml_update(mut ctx: Context, t: Vec<Token>) {
+    let start = dml_conflict(t)
+    let set = dml_clause(t, start, t.len(), "SET")
+    if set >= t.len() || start >= set { return }
+    let end = dml_body_end(t, set + 1)
+    let selection = dml_clause(t, set + 1, end, "WHERE")
+    let before = dml_clause(t, start, set, "FROM")
+    let after = dml_clause(t, set + 1, selection, "FROM")
+    let items = rel_from_items(t, start, before, ctx.reg.dialect)
+    let target = dml_target(mut ctx, t, start, items[0].end)
+    if target.is_none() { dml_sources(mut ctx, t, items, .None, 0) }
+    if before < set || after < selection {
+        let (first, stop) = if before < set { (before + 1, set) } else { (after + 1, selection) }
+        let sources = rel_from_items(t, first, stop, ctx.reg.dialect)
+        dml_sources(mut ctx, t, sources, target, 0)
+    }
+
+    // Joins attached to the UPDATE target visit just the relation factor.
+    for i in 1..items.len() {
+        ctx.operation = .Some("JOIN")
+        dml_factor(mut ctx, t, items[i].start, items[i].end, target, 0)
+    }
+    let expressions: Vec<DmlExpression> = []
+    dml_assignment_list(mut ctx, t, set + 1, after, target, mut expressions)
+    if selection < end { expressions.push(.Value(selection + 1, end)) }
+    dml_expressions(mut ctx, t, expressions)
+}

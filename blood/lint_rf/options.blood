@@ -1,0 +1,176 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum RfKind { Other, TableAlias, ColumnAlias }
+
+@derive(Copy, Eq)
+priv enum RfPolicy { None, All, Aliases, TableAliases, ColumnAliases }
+
+@derive(Copy, Eq)
+priv enum RfStyle { Disabled, Consistent, Qualified, Unqualified }
+
+priv struct RfFilter {
+    priv quoted: RfPolicy
+    priv unquoted: RfPolicy
+    priv words: Set<str> = []
+    priv pattern: Option<Box<regex.Matcher>> = .None
+    priv fold_pattern: bool = false
+}
+
+priv struct RfOptions {
+    priv dialect: str
+    priv check_sources: bool
+    priv defer_fields: bool
+    priv check_qualification: bool
+    priv ignore_external: bool
+    priv style: RfStyle
+    priv qualification: RfFilter
+    priv keywords: RfFilter
+    priv special: RfFilter
+    priv quoting: RfFilter
+    priv allowed: Set<u64>
+    priv prefer_quoted: bool
+    priv case_sensitive: bool
+    priv declared: Set<str> = []
+    priv trailing_go: bool = false
+}
+
+priv fn rf_bool(config: std.json.Value, key: str) -> Option<bool> {
+    let .Some(value) = config.get_view(key) else { return .None }
+    value.as_bool()
+}
+
+priv fn rf_string(config: std.json.Value, key: str) -> str {
+    let .Some(value) = config.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn rf_list(config: std.json.Value, key: str, split_items: bool) -> Vec<str> {
+    let .Some(value) = config.get_view(key) else { return [] }
+    let items: Vec<str> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            let .Some(entry) = value.at_view(i) else { return [] }
+            let .Some(item) = entry.as_str() else { return [] }
+            if split_items {
+                for part in item.split(",") { items.push(part.trim()) }
+            } else {
+                items.push(item)
+            }
+        }
+    } else if value.as_str() is .Some(csv) {
+        for part in csv.split(",") { items.push(part.trim()) }
+    }
+    move items
+}
+
+priv fn rf_policy(config: std.json.Value, key: str, fallback: RfPolicy) -> RfPolicy {
+    match lower(rf_string(config, key)) {
+        "none" => .None,
+        "all" => .All,
+        "aliases" => .Aliases,
+        "table_aliases" => .TableAliases,
+        "column_aliases" => .ColumnAliases,
+        _ => fallback,
+    }
+}
+
+priv fn rf_allows(policy: RfPolicy, kind: RfKind) -> bool {
+    match policy {
+        .None => false,
+        .All => true,
+        .Aliases => kind != .Other,
+        .TableAliases => kind == .TableAlias,
+        .ColumnAliases => kind == .ColumnAlias,
+    }
+}
+
+priv fn rf_delimiter(b: u8) -> bool {
+    b == '"' || b == '\'' || b == '`' || b == '[' || b == ']'
+}
+
+priv fn rf_clean(value: str) -> str {
+    let trimmed = value.trim()
+    let start: u64 = 0
+    let end = trimmed.len()
+    while start < end && rf_delimiter(trimmed.byte(start)) { start += 1 }
+    while end > start && rf_delimiter(trimmed.byte(end - 1)) { end -= 1 }
+    trimmed[start..end].clone()
+}
+
+// RF02 applies its regex to the identifier verbatim. RF04 uses normalized,
+// case-insensitive matches. RF05 and RF06 match the cleaned spelling exactly.
+priv fn rf_filter(config: std.json.Value, keywords: bool, qualification: bool) -> RfFilter {
+    let filter = RfFilter {
+        quoted: rf_policy(config, "quoted_identifiers_policy", if keywords { .None } else { .All }),
+        unquoted: rf_policy(config, "unquoted_identifiers_policy", if keywords { .Aliases } else { .All }),
+        fold_pattern: keywords,
+    }
+    for item in rf_list(config, "ignore_words", qualification) {
+        if !item.is_empty() {
+            let _ = filter.words.insert(if qualification { upper(item) } else { upper(rf_clean(item)) })
+        }
+    }
+    if config.get_view("ignore_words_regex") is .Some(raw) && raw.as_str() is .Some(pattern) {
+        if qualification || !pattern.trim().is_empty() {
+            let source = if keywords { "(?i)$pattern" } else { pattern }
+            let compiled = try regex.Matcher.compile(source, regex.CompileOptions { budget: .Runtime })
+            if compiled is .Ok(matcher) { filter.pattern = .Some(Box.new(matcher)) }
+        }
+    }
+    move filter
+}
+
+priv fn rf_ignored(filter: RfFilter, name: str, qualification: bool) -> bool {
+    if filter.words.len() == 0 && filter.pattern.is_none() { return false }
+    let raw = if qualification { name.clone() } else { rf_clean(name) }
+    let normalized = upper(raw)
+    if filter.words.contains(normalized) { return true }
+    let .Some(pattern) = filter.pattern else { return false }
+    if filter.fold_pattern {
+        regex.is_match(pattern.view(), normalized)
+    } else {
+        regex.is_match(pattern.view(), raw)
+    }
+}
+
+priv fn rf_object_dialect(dialect: str) -> bool {
+    dialect == "bigquery" || dialect == "hive" || dialect == "redshift"
+}
+
+priv fn rf_options(doc: LintInput) -> RfOptions {
+    let force = rf_bool(lint_options(doc, "LINT_RF_001"), "force_enable")
+    let qualification = lint_options(doc, "LINT_RF_002")
+    let consistent = lint_options(doc, "LINT_RF_003")
+    let special = lint_options(doc, "LINT_RF_005")
+    let quoting = lint_options(doc, "LINT_RF_006")
+    let style: RfStyle = if !(rf_bool(consistent, "force_enable") ?? true) {
+        .Disabled
+    } else {
+        match lower(rf_string(consistent, "single_table_references")) {
+            "qualified" => .Qualified,
+            "unqualified" => .Unqualified,
+            _ => .Consistent,
+        }
+    }
+    let allowed: Set<u64> = []
+    for part in rf_list(special, "additional_allowed_characters", false) {
+        for ch in part.chars() { let _ = allowed.insert(ch.to_u64()) }
+    }
+    if rf_bool(special, "allow_space_in_identifier") ?? false { let _ = allowed.insert(' ') }
+    RfOptions {
+        dialect: doc.dialect.clone(),
+        check_sources: force ?? (doc.dialect != "databricks"),
+        defer_fields: force.is_none() && rf_object_dialect(doc.dialect),
+        check_qualification: rf_bool(qualification, "force_enable") ?? true,
+        ignore_external: rf_bool(qualification, "subqueries_ignore_external_references") ?? false,
+        style,
+        qualification: rf_filter(qualification, false, true),
+        keywords: rf_filter(lint_options(doc, "LINT_RF_004"), true, false),
+        special: rf_filter(special, false, false),
+        quoting: rf_filter(quoting, false, false),
+        allowed,
+        prefer_quoted: rf_bool(quoting, "prefer_quoted_identifiers") ?? false,
+        case_sensitive: rf_bool(quoting, "case_sensitive") ?? true,
+    }
+}

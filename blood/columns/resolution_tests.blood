@@ -1,0 +1,240 @@
+namespace flowscope
+
+priv fn column_test_context(tables: Vec<SchemaTable>) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata { tables: tables.clone() }), "postgres", mut issues)
+    let ctx = Context { reg, index: 3 }
+    push_scope(mut ctx)
+    ctx
+}
+
+test "columns resolve visible aliases, correlated references and unaliased instances" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "public.staff", id: "staff" },
+        Relation { canonical: "public.staff", id: "manager", alias: .Some("m") },
+    ]
+    let manager = ColumnRef { table: .Some("m"), column: "id" }
+    assert resolve_column(ctx, manager) is .Some(m) && m.id == "manager"
+    assert resolve_column(ctx, ColumnRef { table: .Some("public.staff"), column: "id" })
+        is .Some(s) && s.id == "staff"
+    assert resolve_column(ctx, ColumnRef { table: .Some("staff"), column: "id" })
+        is .Some(s) && s.id == "staff" && s.canonical == "staff"
+    assert resolve_column(ctx, ColumnRef { column: "id" }).is_none()
+    push_scope(mut ctx)
+    assert resolve_column(ctx, manager) is .Some(m) && m.id == "manager"
+    assert resolve_column(ctx, ColumnRef { column: "id" }).is_none()
+    ctx.scopes[1].relations = [Relation { canonical: "messages", id: "inner", alias: .Some("m") }]
+    assert resolve_column(ctx, manager) is .Some(m) && m.id == "inner"
+    pop_scope(mut ctx)
+    assert resolve_column(ctx, manager) is .Some(m) && m.id == "manager"
+    assert ctx.issues.is_empty()
+}
+
+test "columns distinguish schema and projected candidates and route self-join filters canonically" {
+    let ctx = column_test_context([
+        SchemaTable { name: "users", columns: [ColumnSchema { name: "ID" }, ColumnSchema { name: "email" }] },
+    ])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "users", id: "u1", alias: .Some("u") },
+        Relation { canonical: "d", id: "derived", kind: "cte", columns: [
+            OutputColumn { name: "id", node_id: "d_id" }, OutputColumn { name: "sum", node_id: "d_sum" },
+        ] },
+    ]
+    let email = ColumnRef { column: "Email" }
+    assert resolve_column(ctx, email) is .Some(u) && u.id == "u1"
+    assert resolve_column(ctx, ColumnRef { column: "SUM" }) is .Some(d) && d.id == "derived"
+    assert resolve_column(ctx, ColumnRef { column: "id" }).is_none()
+    ctx.scopes[0].relations.push(Relation { canonical: "users", id: "u2", alias: .Some("other") })
+    assert resolve_column(ctx, email).is_none()
+    assert resolve_filter_column(mut ctx, email) is .Some(u) && u.canonical == "users"
+    assert ctx.issues.is_empty()
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "id" }).is_none()
+    assert ctx.issues.len() == 1
+    assert ctx.issues[0].message == "Column 'id' exists in multiple tables in scope: d, users. Qualify the column to disambiguate."
+}
+
+test "columns skip value table aliases and retain out-of-scope qualified sources" {
+    let ctx = column_test_context([])
+    let _ = ctx.scopes[0].subquery_aliases.insert("item")
+    assert resolve_column(ctx, ColumnRef { table: .Some("item"), column: "a" }).is_none()
+    record_produced(mut ctx, "report", "view")
+    assert resolve_column(ctx, ColumnRef { table: .Some("Report"), column: "a" })
+        is .Some(r) && r.id == node_id("view", "report") && r.kind == "view"
+    ctx.scopes[0].relations = [Relation { canonical: "users", id: "base", alias: .Some("u") }]
+    push_scope(mut ctx)
+    let _ = ctx.scopes[1].subquery_aliases.insert("u")
+    assert resolve_column(ctx, ColumnRef { table: .Some("u"), column: "id" })
+        is .Some(r) && r.id == "base"
+}
+
+test "columns separate quoted instance identity from the qualifier's canonical lookup" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [Relation { canonical: "Sales.Orders", id: "quoted" }]
+    let ref = ColumnRef { table: .Some("Sales.Orders"), column: "ID" }
+    assert resolve_column(ctx, ref) is .Some(r) && r.id == "quoted" && r.canonical == "sales.orders"
+    let alias = ColumnRef { table: .Some("o"), column: "ID" }
+    ctx.scopes[0].relations[0].alias = .Some("o")
+    ctx.table_aliases.insert("o", "Sales.Orders")
+    ctx.table_node_ids.insert("Sales.Orders", "quoted")
+    pop_scope(mut ctx)
+    assert resolve_column(ctx, alias) is .Some(r) && r.id == "quoted" && r.canonical == "Sales.Orders"
+}
+
+test "columns match the first verbatim identifier when locating diagnostics" {
+    let ctx = column_test_context([])
+    let sql = r#"SELECT "Name", "a.b", "x""y", "x..y", " a.b ""#
+    ctx.diagnostic_sql = sql.clone()
+    index_column_identifiers(mut ctx, lex(sql, "postgres"))
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "Name" }).is_none()
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "a.b" }).is_none()
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "x\"y" }).is_none()
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "x..y" }).is_none()
+    assert resolve_filter_column(mut ctx, ColumnRef { column: " a.b " }).is_none()
+    assert ctx.issues[0].span == .Some(Span { start: 7, end: 13 })
+    assert ctx.issues[1].span == .Some(Span { start: 16, end: 19 })
+    assert ctx.issues[2].span.is_none()
+    assert ctx.issues[3].span.is_none()
+    assert ctx.issues[4].span == .Some(Span { start: 16, end: 19 })
+}
+
+test "columns search earlier quoted names for whole components and preserve UTF-8 byte offsets" {
+    let ctx = column_test_context([])
+    let sql = r#"SELECT "one.two", "two", "twofold", "q　.　β", "x""y""z.a", "'''literal'''""#
+    ctx.diagnostic_sql = sql.clone()
+    index_column_identifiers(mut ctx, lex(sql, "postgres"))
+    assert column_issue_span(ctx, "two") == .Some(Span { start: 12, end: 15 })
+    assert column_issue_span(ctx, "fold").is_none()
+    assert column_issue_span(ctx, "q.β") == .Some(Span { start: 37, end: 47 })
+    assert column_issue_span(ctx, "x\"y\"z.a").is_none()
+    assert column_issue_span(ctx, "literal").is_none()
+    ctx.diagnostic_sql = r#"SELECT one, "one.two""#
+    assert column_issue_span(ctx, "one") == .Some(Span { start: 7, end: 10 })
+}
+
+test "columns match qualified paths across tokens and skip hash comments through the newline" {
+    let ctx = column_test_context([])
+    index_column_identifiers(mut ctx, lex("SELECT Id, id", "mssql"))
+    assert column_issue_span(ctx, "id") == .Some(Span { start: 7, end: 9 })
+    ctx.diagnostic_sql = r#"SELECT "t"."id", "t.id" FROM t, u"#
+    ctx.diagnostic_offset = 10
+    assert column_issue_span(ctx, "t.id") == .Some(Span { start: 17, end: 25 })
+    ctx.diagnostic_sql = "SELECT #temp, id"
+    assert column_issue_span(ctx, "#temp").is_none()
+    assert column_issue_span(ctx, "id").is_none()
+    ctx.diagnostic_sql = "SELECT #temp,\n id"
+    assert column_issue_span(ctx, "id") == .Some(Span { start: 25, end: 27 })
+    ctx.diagnostic_sql = "SELECT '#temp' AS label, id"
+    assert column_issue_span(ctx, "id") == .Some(Span { start: 35, end: 37 })
+    ctx.diagnostic_sql = r#"SELECT $tag$, id, $tag$, id"#
+    assert column_issue_span(ctx, r#"$tag$"#).is_none()
+    assert column_issue_span(ctx, "id") == .Some(Span { start: 35, end: 37 })
+}
+
+test "columns locate qualified diagnostic spans and their final unquoted component" {
+    let sql = r#"'a.id' /* a.id */ a . "Id", a.id"#
+    let parts: Vec<str> = ["A", "ID"]
+    assert column_find_span(sql, 0, parts) == .Some((Span { start: 18, end: 26 }, Span { start: 23, end: 25 }))
+    assert column_find_span(sql, 26, parts) == .Some((Span { start: 28, end: 32 }, Span { start: 30, end: 32 }))
+    assert column_find_span(sql, 32, parts).is_none()
+    assert column_find_span("β.x", 1, ["x"]).is_none()
+    assert column_find_span("id2 ID", 0, ["id"]) == .Some((Span { start: 4, end: 6 }, Span { start: 4, end: 6 }))
+}
+
+test "columns honor an empty derived projection shadowing a named CTE" {
+    let ctx = column_test_context([])
+    ctx.ctes.insert("x", Relation {
+        canonical: "x", kind: "cte", id: "definition",
+        columns: [OutputColumn { name: "id", node_id: "old" }]
+    })
+    ctx.scopes[0].relations = [
+        Relation { canonical: "x", kind: "cte", alias: .Some("x"), id: "derived" },
+        Relation { canonical: "y", kind: "cte", alias: .Some("y"), id: "other",
+                   columns: [OutputColumn { name: "id", node_id: "new" }] },
+    ]
+    assert resolve_column(ctx, ColumnRef { column: "id" }) is .Some(r) && r.id == "other"
+}
+
+test "columns distinguish registered tables from remaining visible owners after alias reuse" {
+    let ctx = column_test_context([
+        SchemaTable { name: "a", columns: [ColumnSchema { name: "aa" }, ColumnSchema { name: "id" }] },
+        SchemaTable { name: "b", columns: [ColumnSchema { name: "id" }] },
+    ])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "a", alias: .Some("u"), id: "first" },
+        Relation { canonical: "b", alias: .Some("u"), id: "second" },
+        Relation { canonical: "b", alias: .Some("v"), id: "third" },
+    ]
+    assert column_instances(ctx.scopes[0]) == [1, 2]
+    let aa = ColumnRef { column: "aa" }
+    assert resolve_filter_column(mut ctx, aa) is .Some(r) && r.canonical == "a"
+    assert resolve_column(ctx, aa).is_none()
+    assert add_output(mut ctx, .Some("out"), "aa", [aa], .None, .None, .None, false).is_some()
+    assert ctx.issues[0].message == "Column 'aa' exists in multiple tables in scope: b, b. Qualify the column to disambiguate."
+    assert resolve_filter_column(mut ctx, ColumnRef { column: "id" }).is_none()
+    assert ctx.issues[1].message == "Column 'id' exists in multiple tables in scope: a, b. Qualify the column to disambiguate."
+}
+
+test "columns preserve a registered instance when a derived alias reuses its key" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "a", alias: .Some("u"), id: "base" },
+        Relation { canonical: "u", alias: .Some("u"), kind: "cte", id: scoped_id("derived", 3, "u") },
+    ]
+    assert column_instances(ctx.scopes[0]) == [0]
+    assert resolve_column(ctx, ColumnRef { column: "id" }) is .Some(r) && r.canonical == "a"
+    assert resolve_column(ctx, ColumnRef { table: .Some("u"), column: "id" })
+        is .Some(r) && r.canonical == "u" && r.id == "base"
+}
+
+test "columns use the registered graph owner without exposing a shadowed projection" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation {
+            canonical: "x", alias: .Some("x"), id: "derived_x", kind: "cte"
+            columns: [OutputColumn { name: "id", node_id: "projected", data_type: .Some("FLOAT") }]
+        },
+        Relation { canonical: "foo", alias: .Some("x"), id: "foo" },
+    ]
+    ctx.scopes[0].alias_instances.insert("x", 0)
+    let reference = ColumnRef { table: .Some("x"), column: "id" }
+    assert column_instances(ctx.scopes[0]) == [0]
+    assert resolve_column(ctx, reference) is .Some(r) && r.id == "derived_x" &&
+        r.canonical == "foo" && r.columns.is_empty()
+}
+
+test "columns discard stale instance positions after relation edits and scope removal" {
+    let ctx = column_test_context([])
+    ctx.scopes[0].relations = [
+        Relation { canonical: "a", alias: .Some("x"), id: "first" },
+        Relation { canonical: "b", alias: .Some("x"), id: "second" },
+    ]
+    ctx.scopes[0].alias_instances.insert("x", 1)
+    let reference = ColumnRef { table: .Some("x"), column: "id" }
+    assert resolve_column(ctx, reference) is .Some(r) && r.id == "second"
+    let binding = ColumnBinding { canonical: "b", position: .Some((0, 1)) }
+    ctx.table_node_ids.insert("b", "fallback")
+    ctx.scopes[0].relations.truncate(1)
+    assert column_instance_id(ctx, binding) == "fallback"
+    assert resolve_column(ctx, reference) is .Some(r) && r.id == "first"
+    ctx.scopes[0].relations.push(Relation { canonical: "c", alias: .Some("z"), id: "replacement" })
+    assert column_instances(ctx.scopes[0]) == [0, 1]
+    assert resolve_column(ctx, reference) is .Some(r) && r.id == "first"
+    pop_scope(mut ctx)
+    assert column_bound_relation(ctx, binding).is_none()
+    assert column_instance_id(ctx, binding) == "fallback"
+}
+
+test "a single remaining relation needs a valid registered owner" {
+    let scope = Scope { id: 0 }
+    let _ = scope.registered_tables.insert("a")
+    scope.relations = [Relation { canonical: "a", alias: .Some("x"), id: "first" }]
+    scope.alias_instances.insert("x", 1)
+    assert column_instances(scope).is_empty()
+    scope.alias_instances.insert("x", 0)
+    assert column_instances(scope) == [0]
+    scope.relations[0].alias = .Some("other")
+    assert column_instances(scope).is_empty()
+    scope.alias_instances.insert("other", 0)
+    assert column_instances(scope) == [0]
+}

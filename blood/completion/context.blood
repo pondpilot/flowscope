@@ -1,0 +1,171 @@
+namespace flowscope
+
+/// Build context even for incomplete SQL. Schema warnings do not block editor
+/// suggestions. Projection enrichment happens later, when items are requested.
+pub fn completion_context(request: CompletionRequest) -> CompletionContext {
+    let size = request.sql.len()
+    let cursor = request.cursor_offset
+    if size > 10 * 1024 * 1024 {
+        return CompletionContext {
+            error: .Some("SQL exceeds maximum length of 10485760 bytes ($size bytes provided)"),
+        }
+    }
+    if cursor > size {
+        return CompletionContext { error: .Some("cursor_offset ($cursor) exceeds SQL length ($size)") }
+    }
+    if !request.sql.is_char_boundary(cursor) {
+        return CompletionContext {
+            error: .Some("cursor_offset ($cursor) does not land on a valid UTF-8 character boundary"),
+        }
+    }
+
+    let tokens = completion_lex(request)
+    if lex_failed(tokens, request.dialect) { return CompletionContext {} }
+
+    let statement = completion_statement(tokens, cursor, size)
+    completion_restrict(mut tokens, statement.span)
+    let clause = completion_clause(tokens, cursor)
+    let warnings: Vec<Issue> = []
+    let reg = schema_new(request.schema, request.dialect, mut warnings)
+    let tables = completion_tables(tokens, reg)
+    let columns = completion_columns(tables, reg)
+    let hints = keyword_hints(request.dialect, clause)
+    CompletionContext {
+        statement_index: statement.index,
+        statement_span: statement.span,
+        clause,
+        token: completion_cursor_token(tokens, cursor, request),
+        tables_in_scope: tables,
+        columns_in_scope: columns,
+        keyword_hints: hints,
+    }
+}
+
+priv fn completion_lex(request: CompletionRequest) -> Vec<Token> {
+    let tokens = lex_primary(request.sql, request.dialect)
+    // In the completion API a line comment owns its terminating newline.
+    for token in mut tokens {
+        if token.kind != "comment" || token.text.starts_with("/*") { continue }
+        let end = token.end
+        if end < request.sql.len() && request.sql.byte(end) == '\r' { end += 1 }
+        if end < request.sql.len() && request.sql.byte(end) == '\n' &&
+            (request.dialect != "postgres" || end == token.end) { end += 1 }
+        if end > token.end {
+            token.text.push(request.sql[token.end..end])
+            token.end = end
+        }
+    }
+    move tokens
+}
+
+priv fn completion_restrict(mut tokens: Vec<Token>, span: Span) {
+    if tokens.is_empty() || (tokens[0].start >= span.start && tokens[tokens.len() - 1].end <= span.end) {
+        return
+    }
+    tokens.retain { t => t.start >= span.start && t.end <= span.end }
+}
+
+/// Tokens for scope resolution and scoring use the same source coordinates as
+/// the public context, including comments and the entire active statement.
+pub fn completion_tokens(request: CompletionRequest, context: CompletionContext) -> Vec<Token> {
+    if context.error.is_some() || context.statement_span.start == context.statement_span.end {
+        return []
+    }
+    let tokens = completion_lex(request)
+    completion_restrict(mut tokens, context.statement_span)
+    move tokens
+}
+
+@derive(Copy)
+priv struct CompletionStatement {
+    priv index: u64
+    priv span: Span
+}
+
+/// The cursor can be in the gap between two statements. The editor keeps the
+/// preceding statement active until it reaches the next significant token.
+priv fn completion_statement(tokens: Vec<Token>, cursor: u64, size: u64) -> CompletionStatement {
+    let first: u64 = 0
+    let index: u64 = 0
+    for i in 0..tokens.len() {
+        if tokens[i].text != ";" { continue }
+        if i + 1 == tokens.len() || cursor < tokens[i + 1].start {
+            return CompletionStatement {
+                index,
+                span: Span { start: tokens[first].start, end: tokens[i].start },
+            }
+        }
+        first = i + 1
+        index += 1
+    }
+    let span = if tokens.is_empty() {
+        Span { start: 0, end: size }
+    } else {
+        Span { start: tokens[first].start, end: tokens[tokens.len() - 1].end }
+    }
+    CompletionStatement { index, span }
+}
+
+priv fn completion_clause(tokens: Vec<Token>, cursor: u64) -> str {
+    let clause = "unknown"
+    for i in 0..tokens.len() {
+        if tokens[i].start > cursor { break }
+        if tokens[i].kind != "word" { continue }
+        match tokens[i].upper {
+            "SELECT" | "FROM" | "WHERE" | "JOIN" | "ON" | "HAVING" | "LIMIT" | "QUALIFY" |
+            "WINDOW" | "INSERT" | "UPDATE" | "DELETE" | "WITH" => clause = lower(tokens[i].upper),
+            "GROUP" | "ORDER" => {
+                if i + 1 < tokens.len() && tokens[i + 1].word("BY") {
+                    clause = if tokens[i].word("GROUP") { "groupBy" } else { "orderBy" }
+                }
+            },
+            _ => (),
+        }
+    }
+    clause
+}
+
+priv fn completion_kind(t: Token, dialect: str) -> str {
+    match t.kind {
+        "word" => if completion_keyword(t.upper) { "keyword" } else { "identifier" },
+        "quoted" => "quotedIdentifier",
+        "comment" => "comment",
+        "number" => "literal",
+        "string" => {
+            // SQLParser exposes nonstandard literal forms as distinct tokens.
+            if dialect == "bigquery" && (t.text.starts_with("'''") || t.text.starts_with("\"\"\"")) {
+                return "unknown"
+            }
+            match t.upper.byte(0) {
+                '\'' | '"' | 'E' | 'N' | 'X' => if t.upper.starts_with("NQ'") { "unknown" } else { "literal" },
+                _ => "unknown",
+            }
+        },
+        _ => match t.text {
+            "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "||" => "operator",
+            "," | "." | "(" | ")" | ";" | "[" | "]" | "{" | "}" | ":" | "::" | ":=" => "symbol",
+            _ => "unknown",
+        },
+    }
+}
+
+priv fn completion_cursor_token(
+    tokens: Vec<Token>, cursor: u64, request: CompletionRequest,
+) -> Option<CompletionToken> {
+    // At a shared boundary the token on the left wins.
+    for t in tokens {
+        if t.start > cursor { break }
+        if cursor <= t.end {
+            // Executable comments may have a different token spelling and
+            // source span. Editor clients need the original text at the span.
+            let value = if t.end <= request.sql.len() && request.sql.is_char_boundary(t.start) &&
+                request.sql.is_char_boundary(t.end) {
+                request.sql[t.start..t.end].clone()
+            } else { "" }
+            return .Some(CompletionToken {
+                value, kind: completion_kind(t, request.dialect), span: t.span(),
+            })
+        }
+    }
+    .None
+}

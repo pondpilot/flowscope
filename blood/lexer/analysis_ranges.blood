@@ -1,0 +1,46 @@
+namespace flowscope
+
+pub struct RangeAlignmentError {
+    pub detail: str
+}
+
+/// The full-buffer parser and the editor splitter see different boundaries.
+/// When there are extra ranges, greedily extend each candidate until the
+/// parser accepts exactly one statement. Equal counts require no reparsing.
+/// The caller supplies the parser so the lexer can remain independent.
+pub fn align_statement_ranges(sql: str, dialect: str, count: u64, single: Span -> bool) -> Vec<Span> fails { RangeAlignmentError } {
+    if count == 0 { return [] }
+    let ranges = statement_spans(sql, dialect)
+    let n = ranges.len()
+    if n == count { return move ranges }
+    if n == 0 {
+        fail RangeAlignmentError { detail: "no ranges provided when $count statements were expected" }
+    }
+    if n < count {
+        fail RangeAlignmentError { detail: "fewer ranges ($n) than statements ($count), cannot split ranges" }
+    }
+    let merged = Vec.with_capacity<Span>(count)
+    let cursor: u64 = 0
+    while merged.len() < count && cursor < n {
+        let first = cursor
+        let start = ranges[first].start
+        loop {
+            if cursor == n {
+                fail RangeAlignmentError { detail: "failed to merge ranges to match statement count" }
+            }
+            if cursor - first == 10_000 {
+                fail RangeAlignmentError { detail: "iteration limit (10000) exceeded during merge, possible infinite loop" }
+            }
+            let candidate = Span { start, end: ranges[cursor].end }
+            cursor += 1
+            if single(candidate) {
+                merged.push(candidate)
+                break
+            }
+        }
+    }
+    if cursor != n || merged.len() != count {
+        fail RangeAlignmentError { detail: "failed to merge ranges to match statement count" }
+    }
+    move merged
+}

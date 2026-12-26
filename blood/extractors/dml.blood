@@ -1,0 +1,62 @@
+namespace flowscope
+
+priv fn extract_insert(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    let t = s.tokens
+    let p = extract_cursor(s, start, end)
+    val_insert_prefix(mut p)
+    if val_key(p) == "DIRECTORY" { return }
+    let _ = val_take(mut p, "TABLE")
+    let i = if s.dialect == "clickhouse" && val_take(mut p, "FUNCTION") {
+        let function = p.i
+        if (try val_name(mut p)).is_err() || (try val_arguments(mut p)).is_err() { return }
+        tables.push("FUNCTION ${format_sql(t, function, p.i, s.dialect)}")
+        p.i
+    } else {
+        extract_object(s, p.i, end, mut tables)
+    }
+    if s.dialect == "postgres" && extract_key(t, i, end) == "AS" { i += 2 }
+    // Only (SELECT ...) starts a subquery in the column-list position.
+    // Once the list is consumed, the source can begin with any query.
+    let columns = extract_key(t, i, end) == "(" && extract_key(t, i + 1, end) != "SELECT"
+    if columns { i = extract_after_group(t, i, end) }
+    let partition = extract_key(t, i, end) == "PARTITION"
+    if partition { i = extract_after_group(t, i + 1, end) }
+    if s.dialect == "hive" && (columns || partition) && extract_key(t, i, end) == "(" {
+        i = extract_after_group(t, i, end)
+    }
+    extract_body(s, i, end, mut tables)
+}
+
+priv fn extract_update(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    let t = s.tokens
+    let p = extract_cursor(s, start, end)
+    val_conflict(mut p)
+    let i = extract_sources(s, p.i, end, mut tables)
+    // UPDATE can place its FROM list on either side of SET.
+    if extract_key(t, i, end) == "SET" { i = extract_find_from(s, i, end) }
+    if extract_key(t, i, end) == "FROM" { let _ = extract_sources(s, i + 1, end, mut tables) }
+}
+
+priv fn extract_delete(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    let t = s.tokens
+    let i = start
+    // Explicit targets before FROM are object names, not table factors.
+    // Generic, BigQuery and Oracle instead allow omitting FROM entirely.
+    if extract_key(t, i, end) != "FROM" && !(s.dialect is "generic" | "bigquery" | "oracle") {
+        loop {
+            i = extract_object(s, i, end, mut tables)
+            if extract_key(t, i, end) != "," { break }
+            i += 1
+        }
+    }
+    if extract_key(t, i, end) == "FROM" { i += 1 }
+    i = extract_sources(s, i, end, mut tables)
+    if extract_key(t, i, end) == "USING" { let _ = extract_sources(s, i + 1, end, mut tables) }
+}
+
+priv fn extract_merge(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    let t = s.tokens
+    let target = if extract_key(t, start, end) == "INTO" { start + 1 } else { start }
+    let using = extract_sources(s, target, end, mut tables)
+    if extract_key(t, using, end) == "USING" { let _ = extract_sources(s, using + 1, end, mut tables) }
+}

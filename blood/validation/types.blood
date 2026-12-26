@@ -1,0 +1,153 @@
+namespace flowscope
+
+priv fn val_literal_type(key: str) -> bool {
+    match key {
+        "BOOLEAN" | "BOOL" | "FLOAT" | "REAL" | "FLOAT4" | "FLOAT8" | "FLOAT32" | "FLOAT64" |
+        "DOUBLE" | "TINYINT" | "INT2" | "SMALLINT" | "MEDIUMINT" | "INT" | "INT4" | "INT8" |
+        "INT16" | "INT32" | "INT64" | "INT128" | "INT256" | "INTEGER" | "BIGINT" | "HUGEINT" |
+        "UBIGINT" | "UHUGEINT" | "USMALLINT" | "UTINYINT" | "UINT8" | "UINT16" | "UINT32" |
+        "UINT64" | "UINT128" | "UINT256" | "VARCHAR" | "NVARCHAR" | "CHARACTER" | "CHAR" |
+        "CLOB" | "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" |
+        "BYTES" | "BIT" | "VARBIT" | "UUID" | "DATE" | "DATE32" | "DATETIME" | "DATETIME64" |
+        "TIMESTAMP" | "TIMESTAMPTZ" | "TIMESTAMP_NTZ" | "TIME" | "TIMETZ" | "JSON" | "JSONB" |
+        "REGCLASS" | "STRING" | "FIXEDSTRING" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" |
+        "BYTEA" | "NUMERIC" | "DECIMAL" | "DEC" | "BIGNUMERIC" | "BIGDECIMAL" |
+        "SIGNED" | "UNSIGNED" | "TRIGGER" | "ENUM" | "ENUM8" | "ENUM16" | "SET" => true,
+        _ => false,
+    }
+}
+
+priv fn val_type_brackets(dialect: str) -> bool {
+    dialect is "generic" | "postgres" | "redshift" | "duckdb"
+}
+
+priv fn val_builtin_type(t: [Token], i: u64, dialect: str) -> bool {
+    let key = t[i].upper
+    match key {
+        "ARRAY" | "INTERVAL" | "TABLE" => true,
+        "STRUCT" => dialect is "generic" | "bigquery" | "duckdb",
+        "UNION" => dialect == "duckdb" || dialect == "generic",
+        "MAP" | "LOWCARDINALITY" | "NULLABLE" | "NESTED" | "TUPLE" =>
+            dialect == "clickhouse" || dialect == "generic",
+        "ANY" => val_at(t, i + 1) == "TYPE",
+        "TSQUERY" | "TSVECTOR" => dialect == "generic" || dialect == "postgres",
+        _ => val_literal_type(key),
+    }
+}
+
+priv fn val_type_candidate(p: ValParser, start: u64) -> bool {
+    if val_builtin_type(p.t, start, p.dialect) { return true }
+    // An ordinary custom type cannot introduce a value. Adding [] to one
+    // makes it an array, which can. Avoid scanning a dotted name twice.
+    if !val_type_brackets(p.dialect) { return false }
+    let i = p.i
+    if start == 0 || p.t[start - 1].text != "." {
+        while i + 1 < p.t.len() && p.t[i].text == "." && p.t[i + 1].ident() { i += 2 }
+    }
+    if val_at(p.t, i) == "(" {
+        i += 1
+        while i < p.t.len() && (p.t[i].ident() || p.t[i].kind == "number" ||
+            p.t[i].text == "," || p.t[i].text.starts_with("'")) { i += 1 }
+        if val_at(p.t, i) != ")" { return false }
+        i += 1
+    }
+    val_at(p.t, i) == "["
+}
+
+priv fn val_type(mut p: ValParser) fails { ValError } {
+    let _ = val_checked_type(mut p)?
+}
+
+// A successful parse reports whether this type can introduce a typed
+// literal. Callers in casts and column definitions only need the boundary.
+priv fn val_checked_type(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    let level = p.level
+    let result = try val_type_inner(mut p)
+    p.level = level
+    match result {
+        .Err(error) => fail error,
+        .Ok(parsed) => {
+            if parsed.0 {
+                let name = val_type_text(p.t, start, p.i, p.dialect)
+                fail ValError { text: "unmatched > after parsing data type $name${val_found(p)}" }
+            }
+            parsed.1
+        },
+    }
+}
+
+// Return one pending closing angle bracket when a single >> token closes
+// this type and its parent. Other operators, including PostgreSQL's >>>,
+// must remain available to the surrounding expression.
+priv fn val_type_inner(mut p: ValParser) -> (bool, bool) fails { ValError } {
+    val_enter(mut p)?
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_read_expected(mut p, "a data type name") }
+    let start = p.i
+    let pending = false
+    let named = val_builtin_type(p.t, start, p.dialect)
+    if !named {
+        val_name(mut p)?
+        val_type_modifiers(mut p)?
+    } else {
+        p.i += 1
+        match p.t[start].upper {
+            "ARRAY" if p.dialect == "snowflake" => (),
+            "ARRAY" | "NULLABLE" | "LOWCARDINALITY" if p.dialect == "clickhouse" ||
+                !p.t[start].word("ARRAY") => {
+                val_need(mut p, "(")?
+                val_type(mut p)?
+                val_need(mut p, ")")?
+            },
+            "ARRAY" => {
+                val_need(mut p, "<")?
+                let (extra, _) = val_type_inner(mut p)?
+                pending = val_close_angle(mut p, extra)?
+            },
+            "STRUCT" if p.dialect != "duckdb" => pending = val_struct_fields(mut p)?,
+            "STRUCT" | "UNION" | "TABLE" | "NESTED" | "TUPLE" => val_type_fields(mut p, start)?,
+            "MAP" => {
+                val_need(mut p, "(")?
+                val_type(mut p)?
+                val_need(mut p, ",")?
+                val_type(mut p)?
+                val_need(mut p, ")")?
+            },
+            "SET" => val_set_values(mut p)?,
+            "ENUM" | "ENUM8" | "ENUM16" => val_enum_values(mut p)?,
+            "ANY" => val_need(mut p, "TYPE")?,
+            "SIGNED" | "UNSIGNED" => { let _ = val_take(mut p, "INTEGER") },
+            "INTERVAL" => val_interval_options(mut p)?,
+            _ => val_type_parameters(mut p, start)?,
+        }
+    }
+    if val_type_brackets(p.dialect) {
+        while val_take(mut p, "[") {
+            // A malformed dimension is left where the closing bracket
+            // is expected, as for an omitted size followed by any token.
+            if val_kind(p, "number") && (try val_uint(mut p)).is_err() {
+                fail val_expected(p, "]")
+            }
+            val_need(mut p, "]")?
+            named = true
+        }
+    }
+    p.level -= 1
+    (pending, named)
+}
+
+// The unmatched-angle diagnostic renders the accepted type, without
+// the spare > from the last >>. Array dimensions can follow that token.
+priv fn val_type_text(t: [Token], start: u64, end: u64, dialect: str) -> str {
+    let extra = end
+    let tokens: Vec<Token> = []
+    for i in start..end {
+        if t[i].text == ">>" { extra = tokens.len() }
+        tokens.push(t[i].clone())
+    }
+    if extra < tokens.len() {
+        tokens[extra].text = ">"
+        tokens[extra].upper = ">"
+    }
+    format_data_type(tokens, 0, tokens.len(), dialect)
+}

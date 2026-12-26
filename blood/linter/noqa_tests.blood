@@ -1,0 +1,39 @@
+namespace flowscope
+
+test "noqa combines rule lists and covers the full lines of block comments" {
+    let sql = "SELECT 'π' /* noqa: 'al01',\n ambiguous.join */ + 1 /* noqa: `RF01`; */\r\nSELECT 2 -- NOQA"
+    let ranges = lint_noqa_ranges(sql, lex_with_comments(sql, "generic"))
+    let second = sql.find("+")?
+    assert lint_noqa_suppressed(ranges, 0, "LINT_AL_001")
+    assert lint_noqa_suppressed(ranges, second, "LINT_AM_005")
+    assert lint_noqa_suppressed(ranges, second, "LINT_RF_001")
+    assert !lint_noqa_suppressed(ranges, 0, "LINT_RF_001")
+    assert !lint_noqa_suppressed(ranges, second, "LINT_ST_001")
+    assert lint_noqa_suppressed(ranges, sql.len(), "LINT_ST_001")
+}
+
+test "noqa disable and enable ranges include both boundary lines" {
+    let sql = "/* -- noqa: disable=all */\nSELECT 1 -- noqa: disable=all\n/* noqa: enable=all */ SELECT 2\nSELECT 3\nSELECT 4 -- noqa: disable=ALL"
+    let ranges = lint_noqa_ranges(sql, lex_with_comments(sql, "generic"))
+    for needle in ["/* --", "SELECT 1", "SELECT 2", "SELECT 4"] {
+        assert lint_noqa_suppressed(ranges, sql.find(needle)?, "LINT_LT_005")
+    }
+    assert !lint_noqa_suppressed(ranges, sql.find("SELECT 3")?, "LINT_LT_005")
+    assert lint_noqa_suppressed(ranges, sql.len(), "LINT_AL_001")
+}
+
+test "noqa honors comment syntax, valid markers and known codes only" {
+    for sql in [
+        "SELECT '-- noqa' AS text",
+        "/* This won't work: noqa: disable=all */\nSELECT 1",
+        "/* -- noqa: disable=all Invalid declaration */\nSELECT 1",
+        "SELECT 1 -- noqa: all,AL55,XX99",
+        "SELECT 1 -- noqa: enable=all",
+    ] {
+        assert lint_noqa_ranges(sql, lex_with_comments(sql, "generic")).is_empty()
+    }
+    for sql in ["SELECT 1 -- noqa:", "SELECT 1 # noqa", "SELECT 1 -- mentions noqa -- noqa: LT05"] {
+        let ranges = lint_noqa_ranges(sql, lex_with_comments(sql, "mysql"))
+        assert lint_noqa_suppressed(ranges, 0, "LINT_LT_005")
+    }
+}

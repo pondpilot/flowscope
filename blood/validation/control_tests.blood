@@ -1,0 +1,97 @@
+namespace flowscope
+
+test "bulk copy options use different grammars inside and outside parentheses" {
+    check_val_accept("COPY t TO 'out' WITH (FORMAT csv, HEADER, DELIMITER '|', FORCE_NULL (id, code))", "postgres")
+    check_val_accept("COPY t FROM 'in' CSV QUOTE AS 'x' FORCE NOT NULL a, b", "generic")
+    check_val_accept("UNLOAD ('select 1') TO 'out' IAM_ROLE DEFAULT FORMAT AS PARQUET PARTITION BY (x) INCLUDE MAXFILESIZE 1 GB", "redshift")
+    check_val_accept("UNLOAD ('select 1') TO 'out' IAM_ROLE 'role' JSON MANIFEST VERBOSE PARALLEL OFF", "generic")
+    check_val_error("UNLOAD ('select 1') TO 'out' DELIMITER 'xx'", "generic", "end of statement, found: DELIMITER")
+    check_val_error("COPY t TO 'out' WITH (DELIMITER 'xx')", "postgres", "Expect a char, found \"xx\"")
+    check_val_error("COPY t TO 'out' WITH (FORMAT CSV,)", "postgres", "Expected: option, found: )")
+}
+
+test "session settings, execution and truncate preserve subsequent statements" {
+    for sql in [
+        "SET IDENTITY_INSERT dbo.t ON; SET IDENTITY_INSERT dbo.t OFF",
+        "SET STATISTICS IO ON; EXECUTE ('SELECT 1;')",
+        "EXECUTE proc(1, 'argument') USING x AS amount; SET OFFSETS SELECT, FROM ON",
+    ] {
+        let ranges: Vec<Span> = []
+        let _ = val_parse_ranges(sql, lex(sql, "mssql"), "mssql", mut ranges)?
+        assert ranges.len() == 2
+    }
+    check_val_error("SET IDENTITY_INSERT t xyz", "mssql", "Expected: ON or OFF, found: xyz")
+    check_val_accept("SET @x = 1, SESSION sql_mode = ''", "mysql")
+    check_val_accept("TRUNCATE ONLY t, ONLY s.u * RESTART IDENTITY CASCADE", "postgres")
+    check_val_accept("TRUNCATE TABLE IF EXISTS temp", "snowflake")
+    check_val_error("TRUNCATE t RESTART IDENTITY", "ansi", "end of statement, found: RESTART")
+    check_val_accept("GRANT ATTACH POLICY ON ACCOUNT TO ROLE admin", "snowflake")
+}
+
+test "SET distinguishes session settings, scoped assignments and value lists" {
+    check_val_accept("SET (x, y) = (SELECT id, name FROM users)", "bigquery")
+    check_val_accept("SET SESSION a = 1, GLOBAL db.b = 2", "mysql")
+    check_val_accept("SET search_path TO public, staging", "postgres")
+    check_val_accept("SET ROLE = 'reader'", "generic")
+    check_val_accept("SET my_var = SELECT id FROM users", "snowflake")
+    check_val_accept("SET ANSI_NULLS, ANSI_WARNINGS ON", "mssql")
+    check_val_accept("SET SESSION AUTHORIZATION DEFAULT", "postgres")
+    check_val_accept("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY", "postgres")
+}
+
+test "SET diagnoses incomplete names, scopes, value lists and transaction modes" {
+    check_val_error("SET AUTHORIZATION DEFAULT", "postgres", "SET AUTHORIZATION requires a scope")
+    check_val_error("SET PERSIST connections = 5", "mysql", "Expected: equals sign or TO, found: connections")
+    check_val_error("SET NAMES DEFAULT COLLATE x", "mysql", "end of statement, found: COLLATE")
+    check_val_error("SET (x,y)=(1,2)", "postgres", "Expected: identifier, found: (")
+    check_val_error("SET (x,y)=1,2", "bigquery", "Expected: (, found: 1")
+    check_val_error("SET x = 1,", "generic", "Expected: variable value, found: EOF")
+    check_val_error("SET TRANSACTION SNAPSHOT foo", "postgres", "Expected: a concrete value, found: foo")
+    check_val_error("SET TRANSACTION READ ONLY,", "generic", "Expected: transaction mode, found: EOF")
+}
+
+test "SET uses the parser cursor after an incomplete expression" {
+    check_val_error("SET @BinVar = CAST(REPL", "mssql", "variable value, found: ( at Line: 1, Column: 19")
+    check_val_error("SET x = f(1, TRY_CAST(col AS", "generic", "variable value, found: ( at Line: 1, Column: 22")
+    check_val_error("SET x = f(1, x +", "generic", "variable value, found: EOF")
+    check_val_error("SET x = (3 + ,2)", "postgres", "variable value, found: 2")
+    check_val_error("SELECT CAST(REPL", "mssql", "Expected: AS, found: EOF")
+}
+
+priv fn check_val_control(sql: str, dialect: str) {
+    let issues: Vec<Issue> = []
+    assert validate_statement(sql, lex(sql, dialect), dialect, mut issues)
+    assert issues.len() == 1 && issues[0].code == "UNSUPPORTED_SYNTAX" && issues[0].severity == "warning"
+}
+
+test "conditional blocks consume their own END and reject misplaced branches" {
+    check_val_control("IF x THEN BEGIN RETURN x; END ELSEIF y THEN RETURN y; ELSE RETURN 1; END IF", "bigquery")
+    check_val_control("CASE WHEN x THEN BEGIN RETURN 1; END WHEN y THEN RETURN 2; ELSE RETURN 3; END CASE", "generic")
+    check_val_error("IF x THEN SELECT 1; WHEN y THEN SELECT 2; END IF", "generic", "an SQL statement, found: WHEN")
+    check_val_error("CASE WHEN x THEN SELECT 1; ELSEIF y THEN SELECT 2; END", "generic", "an SQL statement, found: ELSEIF")
+    check_val_error("IF x THEN ELSE RETURN 1; ELSE RETURN 2; END IF", "bigquery", "an SQL statement, found: ELSE")
+}
+
+test "declarations retain internal semicolons and stop at a new statement" {
+    let sql = "DECLARE x NUMBER DEFAULT 0; c CURSOR FOR SELECT 1; res RESULTSET := (SELECT 2); BEGIN RETURN x; END; SELECT 3"
+    let tokens = lex(sql, "snowflake")
+    let ranges: Vec<Span> = []
+    let _ = val_parse_ranges(sql, tokens, "snowflake", mut ranges)?
+    assert ranges.len() == 3
+    assert tokens[ranges[0].end].text == ";"
+    assert tokens[ranges[1].start].word("BEGIN")
+    assert tokens[ranges[2].start].word("SELECT")
+    check_val_control("DECLARE [@x] INT = 1, \"@y\" AS INT", "mssql")
+    check_val_error("DECLARE x INT; y EXCEPTION (-1, 'bad'); BEGIN x := 2; END", "snowflake",
+        "an SQL statement, found: x")
+}
+
+test "USE and EXECUTE respect dialect-specific terminals and trailing commas" {
+    check_val_accept("USE SECONDARY ROLES a, b", "snowflake")
+    check_val_error("USE SECONDARY foo", "snowflake", "one of ROLES or ROLE, found: foo")
+    check_val_error("USE SECONDARY ROLE NONE, x", "snowflake", "end of statement, found: ,")
+    check_val_error("USE DEFAULT.mydb", "hive", "end of statement, found: .")
+    check_val_control("EXECUTE p (,) USING 1,", "duckdb")
+    check_val_control("EXECUTE p (1) INTO t,", "duckdb")
+    check_val_error("EXECUTE p (,)", "generic", "an expression, found: ,")
+}

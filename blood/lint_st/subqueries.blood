@@ -1,0 +1,255 @@
+namespace flowscope
+
+priv struct StDerived {
+    priv aliases: Vec<str> = []
+    priv count: u64 = 0
+}
+
+priv struct StExtraction {
+    priv definition: str
+    priv edit: IssuePatchEdit
+}
+
+priv fn st_source_names(t: Vec<Token>, query: StSelect, ctes: Vec<StCte>) -> Set<str> {
+    let names: Set<str> = []
+    for source in query.sources {
+        if !source.name.is_empty() { let _ = names.insert(upper(source.name)) }
+        if !source.table.is_empty() { let _ = names.insert(upper(source.table)) }
+        if source.derived {
+            for cte in ctes {
+                if cte.with_at == source.start + 1 { let _ = names.insert(st_key(t[cte.name])) }
+            }
+        }
+    }
+    move names
+}
+
+priv fn st_correlated(t: Vec<Token>, source: StSource, scopes: StScopes, outer: Set<str>) -> bool {
+    if outer.is_empty() { return false }
+    for query in scopes.selects {
+        if query.at <= source.start { continue }
+        if query.at >= source.close { break }
+        let refs: Set<str> = []
+        for item in query.items {
+            if item.band != 0 { st_prefixes(t, item.expr_start, item.expr_end, "", mut refs) }
+        }
+        for relation in query.sources {
+            if relation.join && relation.constraint < relation.limit && t[relation.constraint].word("ON") {
+                st_prefixes(t, relation.constraint + 1, relation.limit, "", mut refs)
+            }
+        }
+        let tail_end = query.end
+        for i in query.tail..query.end {
+            if t[i].depth == t[query.at].depth && (t[i].upper is "ORDER" | "LIMIT" | "OFFSET" | "FETCH") {
+                tail_end = i
+                break
+            }
+        }
+        st_prefixes(t, query.tail, tail_end, "", mut refs)
+        if refs.is_empty() { continue }
+        let local = st_source_names(t, query, scopes.ctes)
+        for name in refs.items_view() {
+            if outer.contains(name) && !local.contains(name) { return true }
+        }
+    }
+    false
+}
+
+priv fn st_derived(t: Vec<Token>, scopes: StScopes, mode: str) -> StDerived {
+    let derived = StDerived {}
+    for query in scopes.selects {
+        let names: Set<str> = []
+        let previous: Option<u64> = .None
+        for source in query.sources {
+            if !source.derived { continue }
+            let joined = source.join
+            let factor = source.start
+            if source.nested {
+                for parent in query.sources {
+                    if !parent.nested && parent.start < source.start && source.close < parent.close {
+                        joined = parent.join
+                        factor = parent.start
+                        break
+                    }
+                }
+            }
+            if (joined && mode == "from") || (!joined && mode == "join") { continue }
+            if names.is_empty() { names = st_source_names(t, query, scopes.ctes) }
+            if st_correlated(t, source, scopes, names) { continue }
+            derived.aliases.push(source.name.clone())
+            // A nested join is one table factor even when it contains
+            // multiple extractable relations. ON queries have two visitors.
+            if previous != .Some(factor) {
+                derived.count += if query.context == .JoinCondition { 2 } else { 1 }
+                previous = .Some(factor)
+            }
+        }
+    }
+    move derived
+}
+
+priv fn st_subqueries(
+    doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mode: str, mut issues: Vec<Issue>
+) {
+    let derived = st_derived(doc.tokens, scopes, mode)
+    if derived.count == 0 { return }
+    let span = doc.spans[index]
+    let (sql, nested) = st_extract(doc.sql, span, doc.tokens, start, end, doc.dialect, scopes.ctes, mode, derived.aliases)
+    // Extract outermost subqueries first. The new CTE bodies expose nested
+    // candidates on the next pass; the same eight-pass limit as Rust bounds it.
+    let rewritten = sql.clone()
+    let repeat = nested
+    for _ in 1..8 {
+        if !repeat || rewritten.is_empty() { break }
+        let tokens = lex(rewritten, doc.dialect)
+        if tokens.is_empty() { break }
+        let current = st_scopes(tokens, 0, tokens.len(), doc.dialect)
+        let candidates = st_derived(tokens, current, mode)
+        if candidates.count == 0 { break }
+        let range = Span { start: 0, end: rewritten.len() }
+        let (next, again) = st_extract(rewritten, range, tokens, 0, tokens.len(), doc.dialect, current.ctes, mode, candidates.aliases)
+        if next.is_empty() || next == rewritten { break }
+        rewritten = next.clone()
+        repeat = again
+    }
+    for i in 0..derived.count {
+        let issue = st_issue(index, "LINT_ST_005", "Join/From clauses should not contain subqueries. Use CTEs instead.")
+        if i == 0 && !rewritten.is_empty() && rewritten != doc.sql[span.start..span.end] {
+            issue.autofix = .Some(IssueAutofix { applicability: "unsafe", edits: [st_edit(span, rewritten.clone())] })
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_with_position(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if t[start].word("INSERT") && dialect == "mssql" { return start }
+    if !(t[start].upper is "INSERT" | "CREATE") { return start }
+    for i in start + 1..end {
+        if t[i].depth != t[start].depth { continue }
+        if t[start].word("CREATE") && t[i].word("AS") { return i + 1 }
+        if t[i].word("SELECT") || (t[start].word("INSERT") && t[i].word("WITH")) { return i }
+    }
+    end
+}
+
+priv fn st_alias_end(sql: str, t: Vec<Token>, close: u64, end: u64) -> u64 {
+    let next = close + 1
+    if next >= end || !t[next].ident() || st_gap_comment(sql, t[close].end, t[next].start) { return next }
+    if t[next].word("AS") && next + 1 < end && t[next + 1].ident() &&
+        !st_gap_comment(sql, t[next].end, t[next + 1].start) { return next + 2 }
+    if st_set_word(t[next]) || (t[next].upper is "ON" | "USING" | "WHERE" | "JOIN" | "INNER" | "LEFT" |
+        "RIGHT" | "FULL" | "OUTER" | "CROSS" | "NATURAL" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" |
+        "FROM" | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "SET" | "INTO" | "VALUES" | "WITH") { return next }
+    next + 1
+}
+
+priv fn st_extract(
+    sql: str, span: Span, t: Vec<Token>, start: u64, end: u64, dialect: str,
+    ctes: Vec<StCte>, mode: str, aliases: Vec<str>
+) -> (str, bool) {
+    let position = st_with_position(t, start, end, dialect)
+    if position >= end { return ("", false) }
+    let uppercase = !(t[start].upper is "WITH" | "SELECT" | "INSERT" | "CREATE") ||
+        (t[start].text.byte(0) >= 'A' && t[start].text.byte(0) <= 'Z')
+    let as_word = if uppercase { "AS" } else { "as" }
+    let with_word = if uppercase { "WITH" } else { "with" }
+    let existing: Vec<StCte> = []
+    let claimed: Set<str> = []
+    for cte in ctes {
+        if cte.with_at == position {
+            let _ = claimed.insert(st_key(t[cte.name]))
+            // The text rewriter recognizes the plain "name AS (...)" form.
+            if cte.open != cte.name + 2 || st_comments(sql, t, cte.name, cte.open + 1) { break }
+            existing.push(cte)
+        }
+    }
+    let reserved = claimed.clone()
+    for alias in aliases {
+        if !alias.is_empty() { let _ = reserved.insert(upper(alias)) }
+    }
+    let extractions: Vec<StExtraction> = []
+    let counter: u64 = 0
+    // Rust collects aliases semantically, then consumes them in a separate
+    // text scan of direct FROM/JOIN regions. They can differ in the presence
+    // of correlated or nested relations, hence the unsafe applicability.
+    let cursor = start
+    let used: u64 = 0
+    while cursor + 2 < end && used < aliases.len() {
+        let keyword = t[cursor]
+        let open = cursor + 1
+        cursor += 1
+        if !((mode != "join" && keyword.word("FROM")) || (mode != "from" && keyword.word("JOIN"))) ||
+            t[open].text != "(" || !(t[open + 1].upper is "WITH" | "SELECT") ||
+            st_gap_comment(sql, t[open - 1].end, t[open].start) ||
+            st_gap_comment(sql, t[open].end, t[open + 1].start) { continue }
+        let close = matching_paren(t, open)
+        if close >= end { continue }
+        cursor = close + 1
+        let alias = aliases[used].clone()
+        used += 1
+        if alias.is_empty() {
+            loop {
+                counter += 1
+                alias = "prep_$counter"
+                if reserved.insert(upper(alias)) { break }
+            }
+        }
+        if !claimed.insert(upper(alias)) { continue }
+        cursor = st_alias_end(sql, t, close, end)
+        let body = sql[t[open].end..t[close].start]
+        let definition = "$alias $as_word ($body)"
+        let replacement = if t[open - 1].end == t[open].start { " $alias" } else { alias.clone() }
+        let edit = st_edit(st_span(t, open, cursor), move replacement)
+        extractions.push(StExtraction { definition, edit })
+    }
+    if extractions.is_empty() { return ("", false) }
+    let result = st_insert_definitions(sql, span, t, position, with_word, existing, extractions)
+    (move result, extractions.len() < aliases.len())
+}
+
+// Preserve each existing CTE's text. A dependency extracted from its body is
+// inserted immediately before it; remaining definitions are appended last.
+priv fn st_insert_definitions(
+    sql: str, span: Span, t: Vec<Token>, position: u64, with_word: str,
+    existing: Vec<StCte>, extractions: Vec<StExtraction>
+) -> str {
+    let defs: Vec<str> = []
+    let offset: u64 = 0
+    let has_with = t[position].word("WITH")
+    let body_start = t[position].start
+    let rebuild = false
+    if !existing.is_empty() {
+        body_start = t[existing[existing.len() - 1].close].end
+        rebuild = extractions[0].edit.span.start < body_start
+    } else if has_with {
+        let name = position + 1
+        if name < t.len() && t[name].word("RECURSIVE") { name += 1 }
+        if name >= t.len() || t[name].start >= span.end { return "" }
+        body_start = t[name].start
+    }
+    if rebuild {
+        for cte in existing {
+            let range = st_span(t, cte.name, cte.close + 1)
+            let edits: Vec<IssuePatchEdit> = []
+            while offset < extractions.len() && extractions[offset].edit.span.end <= range.end {
+                defs.push(extractions[offset].definition.clone())
+                edits.push(extractions[offset].edit.clone())
+                offset += 1
+            }
+            defs.push(st_apply(sql, range, edits))
+        }
+    }
+    let edits: Vec<IssuePatchEdit> = []
+    for i in offset..extractions.len() {
+        defs.push(extractions[i].definition.clone())
+        edits.push(extractions[i].edit.clone())
+    }
+    let append = has_with && !rebuild
+    let prefix_end = if append { body_start } else { t[position].start }
+    let result = sql[span.start..prefix_end].clone()
+    if append { result.push(",\n") } else { result.push("$with_word ") }
+    result.push(std.text.join(defs, ",\n"))
+    if !has_with { result.push("\n") }
+    result.push(st_apply(sql, Span { start: body_start, end: span.end }, edits))
+    move result
+}

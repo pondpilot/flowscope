@@ -1,0 +1,88 @@
+namespace flowscope
+
+/// Visit the same query bodies and table factors as the legacy extractor.
+/// Names stay in encounter order, including repeated references. CTE bodies
+/// and subqueries inside expressions are deliberately outside this traversal.
+pub fn extract_tables(statements: Vec<ParsedStatement>) -> Vec<str> {
+    let tables: Vec<str> = []
+    for statement in statements {
+        extract_body(statement, 0, statement.tokens.len(), mut tables)
+    }
+    move tables
+}
+
+// An extractor cursor only visits validated tokens in the requested
+// subtree. Their offsets still point into the caller's source document.
+priv fn extract_cursor(s: ParsedStatement, start: u64, end: u64) -> ValParser {
+    ValParser { t: s.tokens.view_of()[..end], sql: "", dialect: s.dialect, i: start }
+}
+
+priv fn extract_key(t: Vec<Token>, i: u64, end: u64) -> view str {
+    if i < end { t[i].upper } else { "" }
+}
+
+priv fn extract_after_group(t: Vec<Token>, open: u64, end: u64) -> u64 {
+    std.num.min(end, matching_paren(t, open) + 1)
+}
+
+priv fn extract_body(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    if start >= end { return }
+    let t = s.tokens
+    let (first, _) = query_with_ranges(t, start, end, s.dialect)
+    if first >= end { return }
+    match t[first].upper {
+        "INSERT" | "REPLACE" => extract_insert(s, first + 1, end, mut tables)
+        "UPDATE" => extract_update(s, first + 1, end, mut tables)
+        "DELETE" => extract_delete(s, first + 1, end, mut tables)
+        "MERGE" => extract_merge(s, first + 1, end, mut tables)
+        "SELECT" | "FROM" | "(" | "TABLE" | "VALUES" | "VALUE" => {
+            // All set operators visit the left side first, so their relative
+            // precedence does not affect the resulting sequence of names.
+            let operand = first
+            for i in first + 1..end {
+                if i <= operand || t[i].depth != t[first].depth ||
+                    !(t[i].upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { continue }
+                // An operator can also name a function, alias or column.
+                // Consult the grammar only when a candidate occurs.
+                let p = extract_cursor(s, operand, end)
+                if (try val_set_operand(mut p)).is_err() ||
+                    !(val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { break }
+                extract_operand(s, operand, p.i, mut tables)
+                p.i += 1
+                if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+                let _ = val_pair(mut p, "BY", "NAME")
+                operand = p.i
+            }
+            extract_operand(s, operand, end, mut tables)
+        }
+        _ => ()
+    }
+}
+
+priv fn extract_operand(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    if start >= end { return }
+    let t = s.tokens
+    match t[start].upper {
+        "(" => extract_body(s, start + 1, std.num.min(end, matching_paren(t, start)), mut tables)
+        "TABLE" => {
+            // SetExpr::Table stores the unquoted last part separately.
+            let last = std.num.min(end, qualified_end(t, start + 1))
+            if last > start + 1 { tables.push(unquote(t[last - 1].text)) }
+        }
+        "SELECT" | "FROM" => {
+            let from = if t[start].word("FROM") { start } else { extract_find_from(s, start, end) }
+            if from < end { let _ = extract_sources(s, from + 1, end, mut tables) }
+        }
+        _ => ()
+    }
+}
+
+// Use the grammar's projection and assignment boundaries. A FROM inside a
+// CASE, subscript, DISTINCT FROM or wildcard modifier is part of an expression.
+priv fn extract_find_from(s: ParsedStatement, start: u64, end: u64) -> u64 {
+    let p = extract_cursor(s, start + 1, end)
+    if s.tokens[start].word("SET") {
+        if (try val_assignments(mut p)).is_err() { return end }
+    } else if (try val_select_head(mut p)).is_err() { return end }
+    if val_key(p) == "FROM" { p.i } else { end }
+}

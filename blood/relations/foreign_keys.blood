@@ -1,0 +1,62 @@
+namespace flowscope
+
+// JOIN inference uses the final table and column of a compound identifier.
+// Bare columns, expressions and casts do not establish a relationship.
+priv fn rel_fk_operand(ctx: Context, tokens: Vec<Token>, start: u64, end: u64) -> Option<ForeignKeyRef> {
+    if start + 3 > end || qualified_end(tokens, start) != end ||
+        !rel_identifier_expr(tokens, start, end, ctx.reg.dialect) { return .None }
+    let reference = ColumnRef {
+        table: .Some(unquote(tokens[end - 3].text))
+        column: unquote(tokens[end - 1].text)
+    }
+    let .Bound(owner) = column_match(ctx, reference, false) else { return .None }
+    .Some(ForeignKeyRef { table: owner.canonical, column: reference.column })
+}
+
+priv fn rel_fk_equality(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) {
+    let eq = qualified_end(tokens, start)
+    if eq >= end || !(tokens[eq].text is "=" | "==") { return }
+    let .Some(left) = rel_fk_operand(ctx, tokens, start, eq) else { return }
+    let .Some(right) = rel_fk_operand(ctx, tokens, eq + 1, end) else { return }
+    if left.table == right.table { return }
+    // Syntax alone does not determine which column is the referenced key.
+    let a = foreign_key_id(left.table, left.column)
+    let b = foreign_key_id(right.table, right.column)
+    ctx.foreign_keys.insert(a, right)
+    ctx.foreign_keys.insert(b, left)
+}
+
+// Descend through AND and parenthesized predicates only. Keep left-to-right
+// order because a later equality for the same column supersedes the first.
+priv fn rel_join_foreign_keys(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) {
+    let pending: Vec<(u64, u64)> = [(start, end)]
+    while !pending.is_empty() {
+        let (first, stop) = pending.pop() ?? (0, 0)
+        if first + 7 > stop { continue }
+        if tokens[first].text == "(" && matching_paren(tokens, first) == stop - 1 {
+            pending.push((first + 1, stop - 1))
+            continue
+        }
+        // MySQL's && is displayed as AND but sqlparser assigns it a higher
+        // precedence than equality. Only descend when it is the outer operator.
+        if ctx.reg.dialect == "mysql" && expr_find(tokens, first, stop, "&&") < stop {
+            let op = infer_root(tokens, first, stop, ctx.reg.dialect)
+            if op < stop && (tokens[op].upper is "AND" | "&&") {
+                pending.push((op + 1, stop))
+                pending.push((first, op))
+            } else {
+                rel_fk_equality(mut ctx, tokens, first, stop)
+            }
+            continue
+        }
+        let predicates = expr_predicates(tokens, first, stop, ctx.reg.dialect)
+        if predicates.len() <= 1 {
+            rel_fk_equality(mut ctx, tokens, first, stop)
+        } else {
+            for i in 0..predicates.len() {
+                let part = predicates[predicates.len() - i - 1]
+                pending.push((part.start, part.end))
+            }
+        }
+    }
+}

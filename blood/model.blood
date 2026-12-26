@@ -1,0 +1,317 @@
+namespace flowscope
+
+@derive(std.Json, Eq, Copy)
+pub struct Span {
+    @std.Json(rename_all: "camelCase") pub start: u64
+    pub end: u64
+}
+
+@derive(std.Json, Eq)
+pub struct IssuePatchEdit {
+    @std.Json(rename_all: "camelCase") pub span: Span
+    pub replacement: str
+}
+
+@derive(std.Json, Eq)
+pub struct IssueAutofix {
+    @std.Json(rename_all: "camelCase") pub applicability: str
+    pub edits: Vec<IssuePatchEdit> = []
+}
+
+@derive(std.Json, Eq)
+pub struct Issue {
+    @std.Json(rename_all: "camelCase") pub severity: str
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty: true) pub sqlfluff_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub span: Option<Span> = .None
+    @std.Json(omit_empty: true) pub statement_index: Option<u64> = .None
+    @std.Json(omit_empty: true) pub source_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub lint_engine: Option<str> = .None
+    @std.Json(omit_empty: true) pub lint_confidence: Option<str> = .None
+    @std.Json(omit_empty: true) pub lint_fallback_source: Option<str> = .None
+    @std.Json(omit_empty: true) pub autofix: Option<IssueAutofix> = .None
+}
+
+@derive(std.Json)
+pub struct FileSource {
+    @std.Json(rename_all: "camelCase") pub name: str
+    pub content: str
+}
+
+@derive(std.Json, Eq)
+pub struct ForeignKeyRef {
+    @std.Json(rename_all: "camelCase") pub table: str
+    pub column: str
+}
+
+@derive(std.Json, Eq)
+pub struct ColumnSchema {
+    @std.Json(rename_all: "camelCase") pub name: str
+    @std.Json(omit_empty: true) pub data_type: Option<str> = .None
+    @std.Json(omit_empty: true) pub is_primary_key: Option<bool> = .None
+    @std.Json(omit_empty: true) pub foreign_key: Option<ForeignKeyRef> = .None
+    @std.Json(omit_empty: true) pub origin: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct SchemaTable {
+    @std.Json(rename_all: "camelCase") pub name: str
+    @std.Json(omit_empty: true) pub catalog: Option<str> = .None
+    @std.Json(omit_empty: true) pub schema: Option<str> = .None
+    pub columns: Vec<ColumnSchema> = []
+}
+
+@derive(std.Json, Eq)
+pub struct SchemaNamespaceHint {
+    @std.Json(rename_all: "camelCase") pub schema: str
+    @std.Json(omit_empty: true) pub catalog: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SchemaMetadata {
+    @std.Json(rename_all: "camelCase") pub tables: Vec<SchemaTable> = []
+    @std.Json(omit_empty: true) pub default_catalog: Option<str> = .None
+    @std.Json(omit_empty: true) pub default_schema: Option<str> = .None
+    @std.Json(omit_empty: true) pub search_path: Option<Vec<SchemaNamespaceHint>> = .None
+    @std.Json(omit_empty: true) pub case_sensitivity: Option<str> = .None
+    pub allow_implied: bool = true
+}
+
+@derive(std.Json)
+pub struct AnalysisOptions {
+    @std.Json(rename_all: "camelCase", omit_empty: true) pub enable_column_lineage: Option<bool> = .None
+    @std.Json(omit_empty: true) pub graph_detail_level: Option<str> = .None
+    @std.Json(omit_empty: true) pub hide_ctes: Option<bool> = .None
+    @std.Json(omit_empty: true) pub lint: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct AnalyzeRequest {
+    @std.Json(rename_all: "camelCase") pub sql: str
+    pub dialect: str
+    @std.Json(omit_empty: true) pub encoding: Option<str> = .None
+    @std.Json(omit_empty: true) pub files: Option<Vec<FileSource>> = .None
+    @std.Json(omit_empty: true) pub source_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub options: Option<AnalysisOptions> = .None
+    @std.Json(omit_empty: true) pub schema: Option<SchemaMetadata> = .None
+    @std.Json(omit_empty: true) pub template_config: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct CompletionRequest {
+    @std.Json(rename_all: "camelCase") pub sql: str
+    pub dialect: str
+    pub cursor_offset: u64
+    @std.Json(omit_empty: true) pub encoding: Option<str> = .None
+    @std.Json(omit_empty: true) pub schema: Option<SchemaMetadata> = .None
+}
+
+@derive(std.Json)
+pub struct StatementSplitRequest {
+    @std.Json(rename_all: "camelCase") pub sql: str
+    pub dialect: str = "generic"
+    @std.Json(omit_empty: true) pub encoding: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct StatementSplitResult {
+    @std.Json(rename_all: "camelCase") pub statements: Vec<Span> = []
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct TableConstraintInfo {
+    @std.Json(rename_all: "camelCase") pub constraint_type: str
+    pub columns: Vec<str> = []
+    @std.Json(omit_empty: true) pub referenced_table: Option<str> = .None
+    @std.Json(omit_empty: true) pub referenced_columns: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+pub struct ResolvedSchemaTable {
+    @std.Json(rename_all: "camelCase") pub name: str
+    @std.Json(omit_empty: true) pub catalog: Option<str> = .None
+    @std.Json(omit_empty: true) pub schema: Option<str> = .None
+    pub columns: Vec<ColumnSchema> = []
+    pub origin: str = "implied"
+    @std.Json(omit_empty: true) pub source_statement_index: Option<u64> = .None
+    pub updated_at: str = ""
+    @std.Json(omit_empty: true) pub temporary: Option<bool> = .None
+    @std.Json(omit_empty: true) pub constraints: Vec<TableConstraintInfo> = []
+}
+
+@derive(std.Json)
+pub struct ResolvedSchemaMetadata {
+    @std.Json(rename_all: "camelCase") pub tables: Vec<ResolvedSchemaTable> = []
+}
+
+@derive(std.Json)
+pub struct StatementMeta {
+    @std.Json(rename_all: "camelCase") pub statement_index: u64
+    pub statement_type: str
+    @std.Json(omit_empty: true) pub source_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub span: Option<Span> = .None
+    pub join_count: u64 = 0
+    pub complexity_score: u64 = 0
+    @std.Json(omit_empty: true) pub resolved_sql: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct CanonicalName {
+    @std.Json(rename_all: "camelCase") pub name: str
+    @std.Json(omit_empty: true) pub catalog: Option<str> = .None
+    @std.Json(omit_empty: true) pub schema: Option<str> = .None
+    @std.Json(omit_empty: true) pub column: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct FilterPredicate {
+    @std.Json(rename_all: "camelCase") pub expression: str
+    pub clause_type: str
+}
+
+@derive(std.Json, Eq)
+pub struct AggregationInfo {
+    @std.Json(rename_all: "camelCase") pub is_grouping_key: bool
+    @std.Json(omit_empty: true) pub function: Option<str> = .None
+    @std.Json(omit_empty: true) pub distinct: Option<bool> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Node {
+    @std.Json(rename_all: "camelCase") pub id: str
+    @std.Json(rename: "type") pub node_type: str
+    pub label: str
+    @std.Json(omit_empty: true) pub qualified_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub canonical_name: Option<CanonicalName> = .None
+    @std.Json(omit_empty: true) pub statement_ids: Vec<u64> = []
+    @std.Json(omit_empty: true) pub expression: Option<str> = .None
+    @std.Json(omit_empty: true) pub span: Option<Span> = .None
+    @std.Json(omit_empty: true) pub name_spans: Vec<Span> = []
+    @std.Json(omit_empty: true) pub body_span: Option<Span> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub resolution_source: Option<str> = .None
+    @std.Json(omit_empty: true) pub filters: Vec<FilterPredicate> = []
+    @std.Json(omit_empty: true) pub aggregation: Option<AggregationInfo> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Edge {
+    @std.Json(rename_all: "camelCase") pub id: str = ""
+    @std.Json(rename: "from") pub source: str
+    @std.Json(rename: "to") pub target: str
+    @std.Json(rename: "type") pub edge_type: str
+    @std.Json(omit_empty: true) pub expression: Option<str> = .None
+    @std.Json(omit_empty: true) pub operation: Option<str> = .None
+    @std.Json(omit_empty: true) pub join_type: Option<str> = .None
+    @std.Json(omit_empty: true) pub join_condition: Option<str> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub approximate: Option<bool> = .None
+    @std.Json(omit_empty: true) pub statement_ids: Vec<u64> = []
+}
+
+@derive(std.Json, Copy)
+pub struct IssueCount {
+    @std.Json(rename_all: "camelCase") pub errors: u64 = 0
+    pub warnings: u64 = 0
+    pub infos: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Summary {
+    @std.Json(rename_all: "camelCase") pub statement_count: u64 = 0
+    pub table_count: u64 = 0
+    pub column_count: u64 = 0
+    pub join_count: u64 = 0
+    pub complexity_score: u64 = 0
+    pub issue_count: IssueCount = IssueCount {}
+    pub has_errors: bool = false
+}
+
+@derive(std.Json)
+pub struct AnalyzeResult {
+    @std.Json(rename_all: "camelCase") pub statements: Vec<StatementMeta> = []
+    pub nodes: Vec<Node> = []
+    pub edges: Vec<Edge> = []
+    pub issues: Vec<Issue> = []
+    pub summary: Summary = Summary {}
+    @std.Json(omit_empty: true) pub resolved_schema: Option<ResolvedSchemaMetadata> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct CompletionToken {
+    @std.Json(rename_all: "camelCase") pub value: str
+    pub kind: str
+    pub span: Span
+}
+
+@derive(std.Json, Eq)
+pub struct CompletionTable {
+    @std.Json(rename_all: "camelCase") pub name: str
+    pub canonical: str
+    @std.Json(omit_empty: true) pub alias: Option<str> = .None
+    pub matched_schema: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct CompletionColumn {
+    @std.Json(rename_all: "camelCase") pub name: str
+    @std.Json(omit_empty: true) pub data_type: Option<str> = .None
+    @std.Json(omit_empty: true) pub table: Option<str> = .None
+    @std.Json(omit_empty: true) pub canonical_table: Option<str> = .None
+    pub is_ambiguous: bool = false
+}
+
+@derive(std.Json)
+pub struct CompletionKeywordSet {
+    @std.Json(rename_all: "camelCase") pub keywords: Vec<str> = []
+    pub operators: Vec<str> = []
+    pub aggregates: Vec<str> = []
+    pub snippets: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CompletionKeywordHints {
+    @std.Json(rename_all: "camelCase") pub global: CompletionKeywordSet = CompletionKeywordSet {}
+    pub clause: CompletionKeywordSet = CompletionKeywordSet {}
+}
+
+@derive(std.Json)
+pub struct CompletionContext {
+    @std.Json(rename_all: "camelCase") pub statement_index: u64 = 0
+    pub statement_span: Span = Span { start: 0, end: 0 }
+    pub clause: str = "unknown"
+    @std.Json(omit_empty: true) pub token: Option<CompletionToken> = .None
+    pub tables_in_scope: Vec<CompletionTable> = []
+    pub columns_in_scope: Vec<CompletionColumn> = []
+    pub keyword_hints: CompletionKeywordHints = CompletionKeywordHints {}
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct CompletionItem {
+    @std.Json(rename_all: "camelCase") pub label: str
+    pub insert_text: str
+    pub kind: str
+    pub category: str
+    pub score: i32
+    pub clause_specific: bool = false
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CompletionItemsResult {
+    @std.Json(rename_all: "camelCase") pub clause: str = "unknown"
+    @std.Json(omit_empty: true) pub token: Option<CompletionToken> = .None
+    pub should_show: bool = false
+    pub items: Vec<CompletionItem> = []
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+pub struct StatementLineage {
+    pub meta: StatementMeta
+    pub nodes: Vec<Node> = []
+    pub edges: Vec<Edge> = []
+}

@@ -1,0 +1,225 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct StCase {
+    priv start: u64
+    priv first_when: u64
+    priv then_at: u64
+    priv other: u64
+    priv end: u64
+    priv whens: u64 = 0
+}
+
+// CASE nesting is independent of parenthesis depth. Keep the branch markers
+// on their own frame so a nested WHEN never counts against its enclosing CASE.
+priv fn st_cases(doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>) {
+    let frames: Vec<StCase> = []
+    let complete: Map<u64, StCase> = Map.new()
+    let nulls: Vec<Span> = []
+    let align = true
+    let fallback = doc.spans.is_empty()
+    let first_case = end
+    let template_reported = false
+    for i in start..end {
+        let token = doc.tokens[i]
+        if token.word("CASE") {
+            if first_case == end { first_case = i }
+            frames.push(StCase { start: i, first_when: end, then_at: end, other: end, end })
+            continue
+        }
+        if frames.is_empty() || token.kind != "word" { continue }
+        if token.upper != "WHEN" && token.upper != "THEN" &&
+            token.upper != "ELSE" && token.upper != "END" { continue }
+        let .Some(frame) = frames.try_pop() else { continue }
+        match token.upper {
+            "WHEN" => {
+                if frame.whens == 0 { frame.first_when = i }
+                frame.whens += 1
+            },
+            "THEN" => { if frame.then_at == end { frame.then_at = i } },
+            "ELSE" => { frame.other = i },
+            _ => {
+                frame.end = i
+                if frame.other == end { frame.other = i }
+                let valid = frame.first_when < frame.then_at && frame.then_at < frame.other
+                if fallback {
+                    if !template_reported && valid && frame.then_at + 1 < frame.other &&
+                        doc.tokens[frame.then_at + 1].text == "{" {
+                        let count = issues.len()
+                        st_simple_case(doc, frame, index, mut issues)
+                        template_reported = issues.len() != count
+                    }
+                    if frame.start == first_case { st_nested_case(doc, frame, complete, index, mut issues) }
+                } else if valid {
+                    if frame.other + 2 == i && doc.tokens[i - 1].word("NULL") {
+                        let previous = frame.other - 1
+                        let span = Span { start: doc.tokens[previous].end, end: doc.tokens[i - 1].end }
+                        nulls.push(span)
+                        if st_comments(doc.sql, doc.tokens, previous, i) { align = false }
+                    }
+                    st_simple_case(doc, frame, index, mut issues)
+                    st_nested_case(doc, frame, complete, index, mut issues)
+                }
+                complete.insert(frame.start, frame)
+                continue
+            },
+        }
+        frames.push(frame)
+    }
+    // The Rust rule only pairs patches with violations if all candidates
+    // have a safe range, even when just one branch contains a comment.
+    for span in nulls {
+        let issue = st_issue(index, "LINT_ST_001", "ELSE NULL is redundant in CASE expressions; it can be removed.")
+        if align { st_fix(mut issue, span, "safe", [st_edit(span, "")]) }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_same_expr(doc: LintInput, a: u64, b: u64, x: u64, y: u64) -> bool {
+    // SQLParser compares displayed expressions. Keywords normalize while
+    // identifier spelling and quote style remain significant.
+    format_sql(doc.tokens, a, b, doc.dialect) == format_sql(doc.tokens, x, y, doc.dialect)
+}
+
+priv fn st_case_source(doc: LintInput, index: u64, start: u64, end: u64) -> str {
+    let span = st_expr_span(doc.tokens, start, end)
+    let display = format_sql(doc.tokens, start, end, doc.dialect)
+    if span.end - span.start >= display.len() {
+        return doc.sql[span.start..span.end].clone()
+    }
+    let statement = doc.spans[index]
+    let context = doc.sql[statement.start..statement.end]
+    if context.contains(" and ") || context.contains(" or ") || context.contains(" not ") || context.contains("when ") {
+        return display.replace(" AND ", " and ").replace(" OR ", " or ").replace("NOT ", "not ")
+            .replace(" IS NOT NULL", " is not null").replace(" IS NULL", " is null")
+            .replace(" TRUE", " true").replace(" FALSE", " false")
+    }
+    move display
+}
+
+priv fn st_simple_case(doc: LintInput, c: StCase, index: u64, mut issues: Vec<Issue>) {
+    if c.whens != 1 || c.first_when != c.start + 1 || c.then_at <= c.first_when + 1 ||
+        c.other <= c.then_at + 1 || c.other + 1 == c.end { return }
+    let replacement = st_case_replacement(doc, c, index)
+    let .Some(text) = replacement else { return }
+    let issue = st_issue(index, "LINT_ST_002",
+        "Unnecessary CASE statement. Use COALESCE function or simple column reference.")
+    if !text.is_empty() {
+        let span = st_span(doc.tokens, c.start, c.end + 1)
+        let applicability = if st_comments(doc.sql, doc.tokens, c.start, c.end + 1) { "unsafe" } else { "safe" }
+        st_fix(mut issue, span, applicability, [st_edit(span, text.clone())])
+    }
+    issues.push(move issue)
+}
+
+priv fn st_case_replacement(doc: LintInput, c: StCase, index: u64) -> Option<str> {
+    let cond = c.first_when + 1
+    let result = c.then_at + 1
+    let other = c.other + 1
+    if result + 1 == c.other && other + 1 == c.end && !(doc.dialect is "mssql" | "oracle") {
+        let yes = doc.tokens[result].word("TRUE") && doc.tokens[other].word("FALSE")
+        let no = doc.tokens[result].word("FALSE") && doc.tokens[other].word("TRUE")
+        if yes || no {
+            let source = st_case_source(doc, index, cond, c.then_at)
+            let prefix = if no { "not " } else { "" }
+            return .Some("${prefix}coalesce($source, false)")
+        }
+    }
+    if c.then_at < cond + 3 || !doc.tokens[c.then_at - 1].word("NULL") { return .None }
+    let negated = doc.tokens[c.then_at - 2].word("NOT")
+    let is_at = if negated { c.then_at - 3 } else { c.then_at - 2 }
+    if is_at <= cond || !doc.tokens[is_at].word("IS") || doc.tokens[cond].word("NOT") { return .None }
+    for i in cond..is_at {
+        if doc.tokens[i].depth == doc.tokens[cond].depth &&
+            (doc.tokens[i].word("AND") || doc.tokens[i].word("OR")) { return .None }
+    }
+    let fallback = if negated { other } else { result }
+    let limit = if negated { c.end } else { c.other }
+    if negated {
+        if !st_same_expr(doc, cond, is_at, result, c.other) { return .None }
+    } else {
+        if other >= c.end { return .None }
+        // A template placeholder can prevent parsing. In this case Rust's
+        // statementless fallback is detection-only and compares names folded.
+        if doc.tokens[result].text == "{" && result + 1 < c.other && doc.tokens[result + 1].text == "{" {
+            if qualified_end(doc.tokens, cond) != is_at || qualified_end(doc.tokens, other) != c.end { return .None }
+            let left = st_span(doc.tokens, cond, is_at)
+            let right = st_span(doc.tokens, other, c.end)
+            if std.text.eq_ignore_ascii_case(doc.sql[left.start..left.end], doc.sql[right.start..right.end]) {
+                return .Some("")
+            }
+            return .None
+        }
+        if !st_same_expr(doc, cond, is_at, other, c.end) { return .None }
+    }
+    if doc.spans.is_empty() { return .None }
+    let checked = st_case_source(doc, index, cond, is_at)
+    if fallback >= limit || (fallback + 1 == limit && doc.tokens[fallback].word("NULL")) {
+        return .Some(move checked)
+    }
+    let value = st_case_source(doc, index, fallback, limit)
+    .Some("coalesce($checked, $value)")
+}
+
+priv fn st_nested_case(
+    doc: LintInput, outer: StCase, cases: Map<u64, StCase>, index: u64, mut issues: Vec<Issue>
+) {
+    let groups = st_outer_groups(doc.tokens, outer.other + 1, outer.end)
+    let a = outer.other + 1 + groups
+    let b = outer.end - groups
+    if a >= b { return }
+    let .Some(inner) = cases.get_view(a) else { return }
+    if inner.end + 1 != b { return }
+    let span = st_span(doc.tokens, outer.start, outer.end + 1)
+    let sql = doc.sql[span.start..span.end]
+    let template = sql.contains("{{") || sql.contains("{%") || sql.contains("{#")
+    if !doc.spans.is_empty() && !template && (inner.whens == 0 ||
+        !st_same_expr(doc, outer.start + 1, outer.first_when, inner.start + 1, inner.first_when)) { return }
+    let issue = st_issue(index, "LINT_ST_004", "Nested CASE in ELSE clause can be flattened.")
+    if a == outer.other + 1 {
+        let floor = if doc.spans.is_empty() { 0 } else { doc.spans[index].start }
+        let edits = st_flatten_edits(doc, outer, inner, floor)
+        st_fix(mut issue, span, "unsafe", move edits)
+    }
+    issues.push(move issue)
+}
+
+priv fn st_flatten_edits(doc: LintInput, outer: StCase, inner: StCase, floor: u64) -> Vec<IssuePatchEdit> {
+    let other = doc.tokens[outer.other].span()
+    let inner_case = doc.tokens[inner.start].span()
+    let inner_end = doc.tokens[inner.end].span()
+    let begin = st_line_start(doc.sql, floor, other.start)
+    let end = doc.tokens[outer.end].start
+    let segment = doc.sql[begin..end]
+    if segment.contains("{{") || segment.contains("{%") || segment.contains("{#") { return [] }
+    let body_token = std.num.min(inner.first_when, inner.other)
+    if body_token >= inner.end { return [] }
+    let body = doc.tokens[body_token].start
+    let first = outer.other
+    while first > outer.start && doc.tokens[first - 1].end > begin { first -= 1 }
+    if st_comments(doc.sql, doc.tokens, first, outer.end + 1) ||
+        (first > outer.start && doc.tokens[first].start >= begin && st_gap_comment(doc.sql, begin, doc.tokens[first].start)) {
+        let edits: Vec<IssuePatchEdit> = [st_edit(other, ""), st_edit(inner_case, "")]
+        if inner_case.end < body && !st_comments(doc.sql, doc.tokens, inner.start, body_token + 1) {
+            edits.push(st_edit(Span { start: inner_case.end, end: body }, ""))
+        }
+        edits.push(st_edit(inner_end, ""))
+        return move edits
+    }
+    let indent = st_indent(doc.sql, floor, other.start)
+    let prefix = st_indent(doc.sql, floor, body)
+    let replacement = ""
+    for line in doc.sql[body..inner_end.start].trim().lines() {
+        replacement.push(indent)
+        if line.starts_with(prefix) {
+            replacement.push(line[prefix.len()..line.len()])
+        } else {
+            let i: u64 = 0
+            while i < line.len() && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+            replacement.push(line[i..line.len()])
+        }
+        replacement.push("\n")
+    }
+    replacement.push(st_indent(doc.sql, floor, end))
+    [st_edit(Span { start: begin, end }, move replacement)]
+}

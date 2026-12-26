@@ -1,0 +1,120 @@
+namespace flowscope
+
+priv struct WildcardColumn {
+    priv owner: str
+    priv node_id: str
+    priv name: str
+    priv data_type: Option<str> = .None
+}
+
+/// Only columns owned by a wildcard target supply evidence. A column mentioned
+/// solely in a JOIN or filter may have been recorded for schema inference but
+/// does not establish a projection through the star.
+priv fn wildcard_owned_columns(ctx: Context, targets: Map<str, str>) -> Vec<WildcardColumn> {
+    let columns: Vec<WildcardColumn> = []
+    for edge in ctx.edges {
+        if edge.edge_type != "ownership" { continue }
+        let .Some(owner) = targets.get_view(edge.source) else { continue }
+        let .Some(i) = ctx.node_index.lookup(edge.target) else { continue }
+        let node = ctx.nodes[i]
+        if node.node_type != "column" { continue }
+        let column = WildcardColumn {
+            owner: owner.to_owned()
+            node_id: edge.target.clone()
+            name: node.label.clone()
+        }
+        if node.metadata is .Some(metadata) && metadata.get_view("data_type") is .Some(value) {
+            column.data_type = value.as_str()
+        }
+        columns.push(move column)
+    }
+    columns
+}
+
+priv fn wildcard_infer_column(mut ctx: Context, star: PendingWildcard, column: WildcardColumn) -> str {
+    let identity = if ctx.tracker.kinds.contains(star.source_name) {
+        normalize_identifier(ctx.reg, column.name)
+    } else {
+        column.name.clone()
+    }
+    let id = column_id(.Some(star.source_id.clone()), identity)
+    if !ctx.node_index.contains(id) {
+        let _ = add_node(mut ctx, Node {
+            id: id.clone()
+            node_type: "column"
+            label: column.name.clone()
+            qualified_name: .Some("${star.source_name}.$identity")
+            resolution_source: .Some("implied")
+        })
+        add_edge(mut ctx, Edge {
+            source: star.source_id.clone(), target: id.clone(), edge_type: "ownership"
+        })
+        record_source_column(mut ctx, star.source_name, identity, column.data_type)
+    }
+    // Existing source columns still need an edge to each downstream consumer.
+    add_edge(mut ctx, Edge {
+        source: id.clone(), target: column.node_id.clone(), edge_type: "data_flow"
+    })
+    id
+}
+
+// A path can use each (target, source) pair only once. An alternative path
+// to the same column may still have that pair available, so only cache a
+// traversal if no cycle cut it short. A shorter path has more depth left.
+priv fn wildcard_walk(mut ctx: Context, groups: Map<str, Vec<PendingWildcard>>, column: WildcardColumn,
+                      mut active: Set<(str, str)>, mut completed: Map<(str, str), u64>) -> bool {
+    let depth = active.len()
+    if depth >= 20 { return true }
+    let .Some(stars) = groups.get_view(column.owner) else { return true }
+    // A normalized ID can be reached with different source spellings.
+    let key = (column.node_id.clone(), column.name.clone())
+    if completed.lookup(key) is .Some(previous) && previous <= depth { return true }
+    let complete = true
+    for star in stars.view_of() {
+        let pair = (column.owner.clone(), star.source_name.clone())
+        if !active.insert(pair.clone()) {
+            complete = false
+            continue
+        }
+        let id = wildcard_infer_column(mut ctx, star, column)
+        // Self-joined CTEs have distinct source IDs but share the definition.
+        if groups.contains(star.source_name) {
+            let next = WildcardColumn {
+                owner: star.source_name.clone(), node_id: id
+                name: column.name.clone(), data_type: column.data_type.clone()
+            }
+            if !wildcard_walk(mut ctx, groups, next, mut active, mut completed) { complete = false }
+        }
+        let _ = active.remove(pair)
+    }
+    if complete { completed.insert(key, depth) }
+    complete
+}
+
+/// Trace the columns already owned by each wildcard target back to its sources.
+pub fn propagate_wildcards(mut ctx: Context) {
+    if ctx.wildcards.is_empty() { return }
+    let pending = std.mem.take(mut ctx.wildcards)
+    let groups: Map<str, Vec<PendingWildcard>> = Map.new()
+    let targets: Map<str, str> = Map.new()
+    let unique: Set<(str, str, str)> = []
+    for star in move pending {
+        // A derived alias may shadow a WITH item. Rust groups stars by name
+        // and prefers the WITH definition when looking up owned columns.
+        let target = star.target_id
+        let name = if ctx.node_index.lookup(target) is .Some(n) { ctx.nodes[n].label.clone() }
+            else { target.clone() }
+        // Repeated stars report separately but should not multiply the same
+        // recursive path. Distinct self-join instances must both survive.
+        if !unique.insert((name.clone(), star.source_name.clone(), star.source_id.clone())) { continue }
+        let owner = if ctx.ctes.get_view(name) is .Some(cte) { cte.id.clone() } else { target.clone() }
+        targets.insert(owner, name.clone())
+        groups.push_entry(name, move star)
+    }
+    let columns = wildcard_owned_columns(ctx, targets)
+    let active: Set<(str, str)> = []
+    let completed: Map<(str, str), u64> = Map.new()
+    for column in columns {
+        let _ = wildcard_walk(mut ctx, groups, column, mut active, mut completed)
+    }
+}

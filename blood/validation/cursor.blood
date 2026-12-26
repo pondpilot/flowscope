@@ -1,0 +1,191 @@
+namespace flowscope
+
+// The cursor borrows the input and advances only across significant tokens.
+// Alternative parses keep the original offsets, including after a fallback.
+priv struct ValParser {
+    priv t: [Token]
+    priv sql: view str
+    priv dialect: view str
+    priv i: u64 = 0
+    priv level: u64 = 0
+    priv connect_by: bool = false
+    priv partial_filters: Vec<u64> = []
+    priv failed_queries: Map<ValQueryProbe, ValError> = Map.new()
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct ValQueryProbe {
+    priv start: u64
+    priv level: u64
+    priv connect_by: bool
+    priv close: bool
+}
+
+priv struct ValError {
+    priv text: str
+    priv offset: Option<u64> = .None
+}
+
+priv fn val_key(p: ValParser) -> view str { val_at(p.t, p.i) }
+priv fn val_next(p: ValParser) -> view str { val_at(p.t, p.i + 1) }
+priv fn val_kind(p: ValParser, kind: str) -> bool {
+    p.i < p.t.len() && p.t[p.i].kind == kind
+}
+
+priv fn val_take(mut p: ValParser, word: str) -> bool {
+    if val_key(p) != word { return false }
+    p.i += 1
+    true
+}
+
+priv fn val_pair(mut p: ValParser, a: str, b: str) -> bool {
+    if val_key(p) != a || val_next(p) != b { return false }
+    p.i += 2
+    true
+}
+
+priv fn val_triple(mut p: ValParser, a: str, b: str, c: str) -> bool {
+    val_at(p.t, p.i + 2) == c && val_pair(mut p, a, b) && val_take(mut p, c)
+}
+
+priv fn val_need(mut p: ValParser, word: str) fails { ValError } {
+    if !val_take(mut p, word) { fail val_expected(p, word) }
+}
+
+priv fn val_error(p: ValParser, move text: str) -> ValError {
+    let offset: Option<u64> = if p.i < p.t.len() { .Some(p.t[p.i].start) } else { .None }
+    ValError { text, offset }
+}
+
+priv fn val_backtick_unsupported(t: Token, dialect: str) -> bool {
+    (dialect == "postgres" || dialect == "mssql" || dialect == "oracle") &&
+        t.kind == "quoted" && t.text.starts_with("`")
+}
+
+priv fn val_found(p: ValParser) -> str {
+    if p.i >= p.t.len() { return "EOF" }
+    if val_backtick_unsupported(p.t[p.i], p.dialect) { return "`" }
+    if (val_key(p) == "?|" || val_key(p) == "?&") &&
+        p.dialect != "postgres" && p.dialect != "redshift" { return "?" }
+    let token = p.t[p.i]
+    if token.kind == "number" && token.text.starts_with("0x") {
+        return "X'${token.text[2..token.text.len()]}'"
+    }
+    if token.kind == "string" { return val_display_literal(token, p.dialect) }
+    if token.text == "!=" { return "<>" }
+    // Geometric operators can consume a different source span than
+    // their spelling. Use the lexer's normalized operator in errors.
+    if token.kind == "operator" { return token.upper.clone() }
+    if token.kind == "quoted" && token.text.len() > 2 {
+        let last = token.text.len() - 1
+        if token.text.ends_with("\"") || token.text.ends_with("`") || token.text.ends_with("]") {
+            return "${token.text[0..1]}${unquote(token.text)}${token.text[last..token.text.len()]}"
+        }
+    }
+    p.t[p.i].text.clone()
+}
+
+priv fn val_expected(p: ValParser, what: str) -> ValError {
+    val_error(p, "Expected: $what, found: ${val_found(p)}")
+}
+
+// Some grammar rules read a token before checking its kind. Keep the
+// error at that token but leave the next one for an enclosing rule.
+priv fn val_read_expected(mut p: ValParser, what: str) -> ValError {
+    let error = val_expected(p, what)
+    if p.i < p.t.len() { p.i += 1 }
+    move error
+}
+
+// Keep the same recursion budget as sqlparser. Nested statements, queries,
+// table factors and expressions share this one budget.
+priv fn val_enter(mut p: ValParser) fails { ValError } {
+    if p.level >= 50 { fail ValError { text: "recursion limit exceeded" } }
+    p.level += 1
+}
+
+priv fn val_ident_at(p: ValParser) -> bool {
+    if p.i >= p.t.len() || val_backtick_unsupported(p.t[p.i], p.dialect) { return false }
+    p.t[p.i].ident() || val_plain_literal(p)
+}
+
+// Prefixed literals (N'...', X'...', E'...') cannot be identifiers or aliases.
+priv fn val_plain_literal(p: ValParser) -> bool {
+    if !val_kind(p, "string") { return false }
+    let s = p.t[p.i].text
+    if p.dialect == "bigquery" && (s.starts_with("'''") || s.starts_with("\"\"\"")) { return false }
+    s.starts_with("'") || s.starts_with("\"")
+}
+
+priv fn val_ident(mut p: ValParser) fails { ValError } {
+    if !val_ident_at(p) { fail val_expected(p, "identifier") }
+    p.i += 1
+}
+
+priv fn val_number_digits(p: ValParser, expected: str) -> view str fails { ValError } {
+    if !val_kind(p, "number") || p.t[p.i].text.starts_with("0x") {
+        fail val_expected(p, expected)
+    }
+    // A long suffix belongs to the token, but is not part of its digits.
+    let raw = p.t[p.i].text
+    if raw.ends_with("L") { return raw[0..raw.len() - 1] }
+    raw
+}
+
+priv fn val_uint(mut p: ValParser) fails { ValError } {
+    let n = val_number_digits(p, "literal int")?
+    let value: Option<u64> = try std.num.parse_u64(n)
+    if value.is_none() {
+        for i in 0..n.len() {
+            if !std.text.is_ascii_digit(n.byte(i)) {
+                fail val_error(p, "Could not parse '$n' as u64: invalid digit found in string")
+            }
+        }
+        fail val_error(p, "Could not parse '$n' as u64: number too large to fit in target type")
+    }
+    p.i += 1
+}
+
+priv fn val_name(mut p: ValParser) fails { ValError } {
+    let first = true
+    let generated = false
+    loop {
+        val_ident(mut p)?
+        if !generated && p.dialect == "snowflake" && p.t[p.i - 1].word("IDENTIFIER") {
+            val_table_arguments(mut p, false)?
+            generated = true
+        }
+        if !val_take(mut p, ".") { break }
+        if first && (p.dialect == "mssql" || p.dialect == "snowflake") { let _ = val_take(mut p, ".") }
+        first = false
+    }
+}
+
+priv fn val_names(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_ident(mut p)?
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_ident(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+// Vendor-specific option groups can contain arbitrary nested expressions.
+// Consume exactly the balanced group, leaving its enclosing clause untouched.
+priv fn val_group(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    val_need(mut p, "(")?
+    while p.i < p.t.len() {
+        let closes = p.t[p.i].depth == p.t[start].depth && p.t[p.i].text == ")"
+        p.i += 1
+        if closes { return }
+    }
+    fail val_expected(p, ")")
+}
+
+priv fn val_options(mut p: ValParser) fails { ValError } {
+    while p.i < p.t.len() && val_key(p) != ")" && val_key(p) != ";" {
+        if val_key(p) == "(" { val_group(mut p)? } else { p.i += 1 }
+    }
+}

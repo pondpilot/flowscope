@@ -1,0 +1,130 @@
+namespace flowscope
+
+priv fn completion_test_request(marked: str) -> CompletionRequest {
+    CompletionRequest {
+        sql: marked.replace("|", ""),
+        dialect: "generic",
+        cursor_offset: marked.find("|") ?? marked.len(),
+    }
+}
+
+priv fn completion_test_schema() -> SchemaMetadata {
+    SchemaMetadata {
+        default_schema: .Some("public"),
+        tables: [
+            SchemaTable {
+                name: "users", schema: .Some("public"),
+                columns: [ColumnSchema { name: "id", data_type: .Some("int") }, ColumnSchema { name: "name" }],
+            },
+            SchemaTable {
+                name: "orders", schema: .Some("public"),
+                columns: [ColumnSchema { name: "ID" }, ColumnSchema { name: "total" }],
+            },
+        ],
+    }
+}
+
+test "completion selects statements by token rather than whitespace boundaries" {
+    let first = completion_context(completion_test_request("  SELECT ';' ; |  SELECT 2"))
+    assert first.statement_index == 0
+    assert first.statement_span == Span { start: 2, end: 13 }
+    assert first.clause == "select" && first.token.is_none()
+    let second = completion_context(completion_test_request("SELECT 1;  |SELECT 2  "))
+    assert second.statement_index == 1
+    assert second.statement_span == Span { start: 11, end: 19 }
+    assert second.clause == "select"
+    let empty = completion_context(completion_test_request("  | "))
+    assert empty.statement_span == Span { start: 0, end: 3 }
+    assert empty.clause == "unknown" && !empty.keyword_hints.global.keywords.is_empty()
+    let separator = completion_context(completion_test_request("SELECT 1;;; |"))
+    assert separator.statement_index == 2 && separator.statement_span == Span { start: 10, end: 10 }
+}
+
+test "completion group and order by follow clause keywords outside comments" {
+    let q = completion_context(completion_test_request("SELECT id FROM users GROUP |BY id"))
+    assert q.clause == "groupBy"
+    assert q.keyword_hints.clause.keywords.contains("ROLLUP")
+    let order = completion_context(completion_test_request("SELECT a FROM t ORDER BY |"))
+    assert order.clause == "orderBy"
+    let quoted = completion_context(completion_test_request("SELECT \"where|\" FROM x"))
+    assert quoted.clause == "select"
+    assert quoted.token is .Some(t) && t.kind == "quotedIdentifier" && t.value == "\"where\""
+    let comment = completion_context(completion_test_request("SELECT -- FROM| x\r\n t"))
+    assert comment.clause == "select"
+    assert comment.token is .Some(c) && c.kind == "comment" && c.value == "-- FROM x\r\n"
+}
+
+test "completion retains a left token at a shared byte boundary" {
+    let q = completion_context(completion_test_request("SELECT u.|id FROM users u"))
+    assert q.token is .Some(dot) && dot.value == "." && dot.kind == "symbol"
+    let number = completion_context(completion_test_request("SELECT 12|3.45"))
+    assert number.token is .Some(t) && t.kind == "literal" && t.value == "123.45"
+    let keyword = completion_context(completion_test_request("SELECT i|d"))
+    assert keyword.token is .Some(k) && k.kind == "keyword"
+}
+
+test "completion reports invalid UTF-8 offsets and quiet tokenizer failures" {
+    let request = completion_test_request("SELECT '|é'")
+    request.cursor_offset += 1
+    let boundary = completion_context(request)
+    assert boundary.error == .Some("cursor_offset (9) does not land on a valid UTF-8 character boundary")
+    request.cursor_offset = 999
+    assert completion_context(request).error == .Some("cursor_offset (999) exceeds SQL length (11)")
+    for sql in ["SELECT 'unfinished", "SELECT \"unfinished", "SELECT /* unfinished"] {
+        let q = completion_context(completion_test_request(sql))
+        assert q.error.is_none() && q.clause == "unknown"
+        assert q.token.is_none() && q.keyword_hints.global.keywords.is_empty()
+    }
+}
+
+test "completion resolves tables, preserves aliases and marks duplicate column names" {
+    let request = completion_test_request("SELECT | FROM public.users AS u JOIN orders o ON u.id=o.id")
+    request.schema = .Some(completion_test_schema())
+    let q = completion_context(request)
+    assert q.tables_in_scope.len() == 2
+    assert q.tables_in_scope[0].alias == .Some("u")
+    assert q.tables_in_scope[1].canonical == "public.orders" && q.tables_in_scope[1].matched_schema
+    assert q.columns_in_scope.len() == 4
+    assert q.columns_in_scope[0].table == .Some("u") && q.columns_in_scope[0].is_ambiguous
+    assert q.columns_in_scope[0].data_type == .Some("int")
+    assert !q.columns_in_scope[1].is_ambiguous && q.columns_in_scope[2].is_ambiguous
+    let pending = completion_context(completion_test_request("SELECT * FROM public.|"))
+    assert pending.tables_in_scope.is_empty()
+}
+
+priv fn completion_test_tables(marked: str) -> Vec<CompletionTable> {
+    let request = completion_test_request(marked)
+    let ctx = completion_context(request)
+    let warnings: Vec<Issue> = []
+    let reg = schema_new(.None, request.dialect, mut warnings)
+    completion_scoped_tables(completion_tokens(request, ctx), request.cursor_offset, ctx.statement_span.end, reg)
+}
+
+test "qualified completion tracks shadowing, correlated aliases and union branches" {
+    let inner = completion_test_tables("SELECT * FROM users u WHERE EXISTS (SELECT * FROM orders u WHERE u.|)")
+    assert inner.len() == 1 && inner[0].name == "orders"
+    let outer = completion_test_tables("SELECT u.| FROM users u WHERE EXISTS (SELECT * FROM orders u)")
+    assert outer.len() == 1 && outer[0].name == "users"
+    let correlated = completion_test_tables("SELECT * FROM users u WHERE EXISTS (SELECT * FROM orders o WHERE u.|)")
+    assert correlated.len() == 2 && correlated[0].name == "orders" && correlated[1].name == "users"
+    let branch = completion_test_tables("SELECT * FROM users x UNION ALL SELECT x.| FROM orders x")
+    assert branch.len() == 1 && branch[0].name == "orders"
+    let except = completion_test_tables("SELECT * EXCEPT (id) FROM users u WHERE u.|")
+    assert except.len() == 1 && except[0].name == "users"
+}
+
+test "completion token values use source offsets inside executable comments" {
+    let q = completion_context(completion_test_request("SELECT /*! VER|SION */ x"))
+    assert q.token == .Some(CompletionToken {
+        value: "*! VERS", kind: "keyword", span: Span { start: 8, end: 15 },
+    })
+    let request = completion_test_request("/*!50000 SELECT id FROM users */|")
+    request.dialect = "mysql"
+    let executable = completion_context(request)
+    assert executable.statement_span == Span { start: 1, end: 21 }
+    assert executable.clause == "from" && executable.tables_in_scope[0].name == "users"
+    let invalid = completion_context(completion_test_request("SELECT ._bad|"))
+    assert invalid.clause == "unknown" && invalid.token.is_none()
+    let valid = completion_context(completion_test_request("SELECT t._valid|"))
+    assert valid.clause == "select" && valid.token is .Some(t) && t.value == "_valid"
+}

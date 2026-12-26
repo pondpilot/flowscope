@@ -1,0 +1,159 @@
+namespace flowscope
+
+priv const INFER_DEPTH_LIMIT: u64 = 100
+
+// A statement index enables diagnostics. Both paths use the same analysis of
+// token ranges, so type checking can reuse the types returned by its children.
+@derive(Copy)
+priv struct InferVisit {
+    statement_index: Option<u64> = .None
+    depth: u64 = 0
+    compare_bool_int: bool = false
+}
+
+/// Infer the canonical SQL type of one expression in the half-open token
+/// range. Leave unknowns to the caller's schema or CTE lookup.
+pub fn infer_expr_type(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<str> {
+    let issues: Vec<Issue> = []
+    infer_display(infer_visit(tokens, start, end, dialect, InferVisit {}, mut issues))
+}
+
+priv fn infer_literal(token: Token, dialect: str) -> InferredType {
+    if token.kind == "number" && !token.upper.starts_with("0X") { return .Float }
+    if token.kind == "string" {
+        if dialect == "bigquery" && token.text.starts_with("'''") { return .Unknown }
+        // Placeholders such as $1 share a lexer kind with dollar-quoted text.
+        if token.text.starts_with("'") || (dialect != "sqlite" && token.text.starts_with(r"$") &&
+            token.text.len() >= 4 && token.text.ends_with(r"$")) { return .Text }
+        return .Unknown
+    }
+    if token.kind != "word" { return .Unknown }
+    match token.upper {
+        "TRUE" | "FALSE" if dialect != "mssql" && dialect != "oracle" => .Boolean,
+        "CURRENT_DATE" => .Date,
+        "CURRENT_TIMESTAMP" => .Timestamp,
+        _ => .Unknown,
+    }
+}
+
+priv fn infer_visit(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                    visit: InferVisit, mut issues: Vec<Issue>) -> InferredType {
+    if start >= end || end > tokens.len() { return .Unknown }
+    if visit.depth == 0 && fmt_select_prefix(tokens, start, end, dialect) { return .Unknown }
+    if visit.depth > INFER_DEPTH_LIMIT {
+        if visit.statement_index is .Some(index) {
+            issues.push(Issue {
+                severity: "info",
+                code: "TYPE_MISMATCH",
+                message: "Type checking skipped for deeply nested expression (recursion limit reached)",
+                statement_index: .Some(index),
+            })
+            // The checker stops here, but the parent still infers operand
+            // types independently when checking its own operation.
+            return infer_visit(tokens, start, end, dialect, InferVisit {}, mut issues)
+        }
+        return .Unknown
+    }
+    if start + 1 == end { return infer_literal(tokens[start], dialect) }
+    let first = tokens[start].upper
+    let child = visit
+    child.depth += 1
+    let binary = infer_binary_value(tokens, start, end, dialect)
+    if binary > start {
+        if visit.statement_index.is_some() {
+            let _ = infer_visit(tokens, binary, end, dialect, child, mut issues)
+        }
+        return .Binary
+    }
+    let earlier: Vec<u64> = []
+    let root = infer_scan(tokens, start, end, dialect, .Arithmetic, mut earlier)
+    if root == start {
+        let inner = infer_visit(tokens, start + 1, end, dialect, child, mut issues)
+        return match first {
+            "NOT" => .Boolean,
+            "+" | "-" => inner,
+            _ => .Unknown,
+        }
+    }
+    if root < end {
+        match tokens[root].upper {
+            "::" => {
+                if visit.statement_index.is_some() {
+                    let _ = infer_visit(tokens, start, root, dialect, child, mut issues)
+                }
+                if dialect == "snowflake" && tokens[end - 1].text == "]" { return .Unknown }
+                return infer_data_type(tokens, root + 1, end, false)
+            },
+            "IN" | "BETWEEN" => {
+                if visit.statement_index.is_some() {
+                    infer_check_predicate(tokens, start, root, end, dialect, child, mut issues)
+                }
+                return .Unknown
+            },
+            "MATCH" | "REGEXP" if dialect == "sqlite" && !infer_negated(tokens, start, root) =>
+                return infer_binary(tokens, start, root, end, earlier, dialect, child, mut issues),
+            "IS" | "NOT" | "NOTNULL" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" |
+            "MATCH" | "MEMBER" | "AT" | "COLLATE" | ":" | "[" | "," => return .Unknown,
+            _ => return infer_binary(tokens, start, root, end, earlier, dialect, child, mut issues),
+        }
+    }
+    if first == "(" && matching_paren(tokens, start) == end - 1 {
+        if tokens[start + 1].upper is "SELECT" | "WITH" { return .Unknown }
+        return infer_visit(tokens, start + 1, end - 1, dialect, child, mut issues)
+    }
+    if first == "CASE" && tokens[end - 1].word("END") {
+        return infer_case(tokens, start + 1, end, dialect, child, mut issues)
+    }
+    if first == "{" && tokens[end - 1].text == "}" && end - start >= 4 {
+        // ODBC escapes produce TypedString and Function nodes directly.
+        if tokens[start + 1].word("FN") {
+            return infer_call(tokens, start + 2, end - 1, dialect, true, child, mut issues)
+        }
+        return match tokens[start + 1].text {
+            "d" => .Date,
+            "t" => .Time,
+            "ts" => .Timestamp,
+            _ => .Unknown,
+        }
+    }
+    if (dialect is "mysql" | "redshift") && tokens[start].kind == "string" && tokens[start].text.starts_with("'") {
+        for i in start + 1..end {
+            if !fmt_join_literals(tokens[i - 1], tokens[i], dialect) { return .Unknown }
+        }
+        return .Text
+    }
+    if !tokens[start].ident() { return .Unknown }
+    if end - start >= 3 && (tokens[end - 2].text is ":" | "@") &&
+        tokens[end - 2].end == tokens[end - 1].start {
+        return infer_data_type(tokens, start, end - 2, true)
+    }
+    if infer_literal_value(tokens[end - 1]) {
+        return infer_data_type(tokens, start, end - 1, true)
+    }
+    infer_call(tokens, start, end, dialect, false, child, mut issues)
+}
+
+// CASE infers the first known THEN or ELSE type. Diagnostics also visit the
+// optional operand, all conditions, and the remaining result expressions.
+priv fn infer_case(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                   child: InferVisit, mut issues: Vec<Issue>) -> InferredType {
+    let result: InferredType = .Unknown
+    let is_result = false
+    let part = start
+    let i = start
+    while i < end {
+        if i == end - 1 || fmt_case_marker(tokens, start, part, i, end) {
+            if part < i && (is_result || child.statement_index.is_some()) {
+                let t = infer_visit(tokens, part, i, dialect, child, mut issues)
+                if is_result && result == .Unknown {
+                    result = t
+                    if result != .Unknown && child.statement_index.is_none() { return result }
+                }
+            }
+            is_result = tokens[i].upper is "THEN" | "ELSE"
+            part = i + 1
+        }
+        i = infer_step(tokens, i, end)
+    }
+    result
+}

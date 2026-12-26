@@ -1,0 +1,97 @@
+namespace flowscope
+
+priv fn fmt_test_type(sql: str, dialect: str) -> str {
+    let tokens = lex(sql, dialect)
+    format_data_type(tokens, 0, fmt_type_end(tokens, 0, tokens.len(), dialect), dialect)
+}
+
+test "type angles and comparisons after a cast have separate boundaries" {
+    assert fmt_test("flag::struct < high", "postgres") == "flag::struct < high"
+    assert fmt_test("flag::struct < high and qty > 0", "generic") == "flag::struct < high AND qty > 0"
+    assert fmt_test("flag::struct < high, qty > 0", "generic") == "flag::struct < high, qty > 0"
+    assert fmt_test("flag::array < high", "snowflake") == "flag::ARRAY < high"
+    assert fmt_test("flag::struct<high>", "generic") == "flag::STRUCT<high>"
+    assert fmt_test("v::array<struct<x int, y decimal(4,2)>>", "bigquery") ==
+        "v::ARRAY<STRUCT<x INT, y DECIMAL(4,2)>>"
+    assert fmt_test_type("array<foo,bar> 1", "generic") == "ARRAY"
+    assert fmt_test_type("array<struct<x int, y int>> 1", "generic") == "ARRAY<STRUCT<x INT, y INT>>"
+    assert fmt_test_type("struct<key int> 1", "generic") == "STRUCT<key INT>"
+}
+
+test "display decimal, array, timestamp and custom types" {
+    assert fmt_test_type("decimal(012, 2) < 10", "generic") == "DECIMAL(12,2)"
+    assert fmt_test_type("number(10,2)", "snowflake") == "number(10, 2)"
+    assert fmt_test_type("timestamp (6) with time zone[]", "postgres") == "TIMESTAMP(6) WITH TIME ZONE[]"
+    assert fmt_test_type("double precision", "postgres") == "DOUBLE PRECISION"
+    assert fmt_test_type("varchar(max)", "mssql") == "VARCHAR(MAX)"
+    assert fmt_test_type("mySchema.myType", "generic") == "mySchema.myType"
+}
+
+test "type modifiers stop before dialect-specific implicit aliases" {
+    assert fmt_test_type("interval day", "postgres") == "INTERVAL DAY"
+    assert fmt_test_type("interval day to second(3)", "generic") == "INTERVAL DAY TO SECOND(3)"
+    assert fmt_test_type("interval day", "mysql") == "INTERVAL"
+    assert fmt_test_type("interval week", "postgres") == "INTERVAL"
+    assert fmt_test_type("interval year to second", "generic") == "INTERVAL YEAR"
+    assert fmt_test_type("interval(3)", "redshift") == "INTERVAL"
+    assert fmt_test_type("int signed", "generic") == "INT"
+    assert fmt_test_type("int(10) signed", "mysql") == "INT(10)"
+    assert fmt_type_end(lex("int signed", "postgres"), 0, 2, "postgres") == 1
+    assert fmt_type_end(lex("int signed", "mysql"), 0, 2, "mysql") == 2
+    assert fmt_test_type("int2 signed", "mysql") == "INT2"
+    assert fmt_test_type("int4 unsigned", "postgres") == "INT4 UNSIGNED"
+    assert fmt_test_type("numeric(8,2) unsigned", "generic") == "NUMERIC(8,2)"
+    assert fmt_test_type("double precision unsigned", "postgres") == "DOUBLE PRECISION UNSIGNED"
+    assert fmt_test_type("varchar unsigned", "mysql") == "VARCHAR"
+}
+
+test "display nested types while preserving field names" {
+    let record = "array<struct<date date, Name string, vals array<int64>>>"
+    assert fmt_test_type(record, "bigquery") == "ARRAY<STRUCT<date DATE, Name STRING, vals ARRAY<INT64>>>"
+    assert fmt_test_type("map(string, nullable(int32))", "clickhouse") == "Map(STRING, Nullable(Int32))"
+    assert fmt_test_type("table(id int primary key, x int not null)", "generic") == "TABLE(id INT PRIMARY KEY, x INT NOT NULL)"
+}
+
+test "TABLE type options format expressions independently of column types" {
+    assert fmt_test_type("table(a int check(a<3 and b>0), b int default -1+f(x,2) not null)", "generic") ==
+        "TABLE(a INT CHECK (a < 3 AND b > 0), b INT DEFAULT -1 + f(x, 2) NOT NULL)"
+    assert fmt_test_type("table(a int generated always as (x+2) stored)", "generic") ==
+        "TABLE(a INT GENERATED ALWAYS AS (x + 2) STORED)"
+    assert fmt_test_type("table(a int references q.t(id) on update cascade)", "generic") ==
+        "TABLE(a INT REFERENCES q.t (id) ON UPDATE CASCADE)"
+}
+
+test "typed literals distinguish custom arrays, named types and JSON subscripts" {
+    assert fmt_test("any type 'abc'", "generic") == "ANY TYPE 'abc'"
+    assert fmt_test("any type :arg", "postgres") == "ANY TYPE :arg"
+    assert fmt_test("integer signed 'abc'", "mysql") == "INTEGER 'abc'"
+    assert fmt_test("schema.udt[003] 'abc'", "postgres") == "schema.udt[3] 'abc'"
+    assert fmt_test("custom[] :arg", "duckdb") == "custom[] :arg"
+    assert fmt_test("jsonb[003] :arg", "snowflake") == "jsonb[003]:arg"
+}
+
+test "a merged closing angle leaves dimensions on the inner type" {
+    assert fmt_test("s.obj::array<struct<a int,b text>>[]", "generic") ==
+        "s.obj::ARRAY<STRUCT<a INT, b TEXT>[]>"
+    assert fmt_test("cast(v as array<array<int>>[2][])", "postgres") ==
+        "CAST(v AS ARRAY<ARRAY<INT>[2][]>)"
+    assert fmt_test_type("array<array<int> >[]", "generic") == "ARRAY<ARRAY<INT>>[]"
+    assert fmt_test_type("array<array<array<int>>>[]", "generic") == "ARRAY<ARRAY<ARRAY<INT>>>[]"
+    assert fmt_test_type("struct<x array<array<int>>[], id int>", "generic") ==
+        "STRUCT<x ARRAY<ARRAY<INT>[]>, id INT>"
+    assert fmt_test_type("array<array<array<int>>>[]", "postgres") == "ARRAY"
+    assert fmt_test_type("array<array<array<int>> >[]", "postgres") == "ARRAY<ARRAY<ARRAY<INT>>>[]"
+    assert fmt_test("array<int>> 'x'", "generic") == "array < int >> 'x'"
+}
+
+test "type parameters distinguish numeric scales, custom modifiers and enum values" {
+    assert fmt_test_type("decimal(05,-000)", "generic") == "DECIMAL(5,0)"
+    assert fmt_test_type("numeric(12,+02)", "postgres") == "NUMERIC(12,2)"
+    assert fmt_test_type("myType()", "generic") == "myType"
+    let members = r#"enum8("first"=-01,'second'=+2)"#
+    assert fmt_test_type(members, "generic") == "ENUM8('first' = -01, 'second' = +2)"
+    assert fmt_test_type("enum(e'abc',u&'café')", "generic") == "ENUM('abc', 'café')"
+    assert fmt_test("datetime64(1, x) 'label'", "clickhouse") == "DateTime64(1, 'x') 'label'"
+    assert fmt_test_type(r#"datetime64(03, "UTC")"#, "generic") == "DateTime64(3, 'UTC')"
+    assert fmt_test_type("datetime64(2, 'a''b')", "postgres") == "DateTime64(2, 'a'b')"
+}

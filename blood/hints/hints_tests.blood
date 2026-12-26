@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "completion hints share operators, snippets, and aggregates even for an unknown clause" {
+    let hints = keyword_hints("generic", "unknown")
+    assert hints.global.keywords.len() == 43
+    assert hints.global.keywords[0] == "SELECT"
+    assert hints.clause.keywords.is_empty()
+    assert hints.clause.operators == hints.global.operators
+    assert hints.clause.operators.contains("IS NOT")
+    assert hints.clause.aggregates == hints.global.aggregates
+    assert hints.clause.aggregates.contains("BOOL_AND")
+    assert hints.clause.snippets == hints.global.snippets
+    assert hints.clause.snippets.contains("OVER (PARTITION BY ...)")
+}
+
+test "completion keywords follow clause names and preserve order across dialects" {
+    let predicates = keyword_hints("mysql", "where").clause.keywords
+    assert predicates == keyword_hints("postgres", "on").clause.keywords
+    assert predicates == keyword_hints("bigquery", "having").clause.keywords
+    let group = keyword_hints("ansi", "groupBy").clause.keywords
+    let order = keyword_hints("sqlite", "orderBy").clause.keywords
+    assert group == ["HAVING", "ROLLUP", "CUBE", "GROUPING", "SETS"]
+    assert order == ["ASC", "DESC", "NULLS", "FIRST", "LAST"]
+    assert keyword_hints("duckdb", "qualify").clause.keywords == ["OVER", "WINDOW"]
+    assert keyword_hints("oracle", "insert").clause.keywords == ["INTO", "VALUES", "SELECT"]
+}
+
+test "completion functions preserve signature order, category, and insertion style" {
+    let items = completion_functions("snowflake")
+    let by_name: Map<str, CompletionItem> = Map.new()
+    let aggregates: u64 = 0
+    let windows: u64 = 0
+    for item in items {
+        assert item.kind == "function"
+        assert item.score == 0 && !item.clause_specific
+        assert item.detail.is_some()
+        if item.category == "aggregate" { aggregates += 1 }
+        if completion_is_window(item.label) { windows += 1 }
+        by_name.insert(item.label.clone(), item.clone())
+    }
+    assert items.len() == 447
+    assert by_name.len() == items.len()
+    assert aggregates == 57
+    assert windows == 13
+    assert by_name.get("COUNT")?.category == "aggregate"
+    assert by_name.get("ROW_NUMBER")?.category == "function"
+    assert completion_is_window("ROW_NUMBER")
+    assert by_name.get("CURRENT_DATE")?.insert_text == "CURRENT_DATE"
+    assert by_name.get("CURRENT_TIMESTAMP_LTZ")?.insert_text == "CURRENT_TIMESTAMP_LTZ"
+    assert by_name.get("PI")?.insert_text == "PI("
+    assert by_name.get("SUBSTRING")?.detail == .Some("SUBSTRING(this, [start], [length]) → TEXT")
+    assert by_name.get("MAX")?.detail == .Some("MAX(this, [expressions]) → T")
+    assert by_name.get("ARRAY_AGG")?.detail == .Some("ARRAY_AGG(this)")
+    assert by_name.get("JSONB_OBJECT_AGG")?.detail == .Some("JSONB_OBJECT_AGG(this, expression)")
+}

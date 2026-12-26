@@ -1,0 +1,54 @@
+namespace flowscope
+
+// Casts are directional. An unknown type leaves the column's score unchanged.
+priv fn items_type_score(data_type: Option<str>, expected: Option<str>) -> i32 {
+    let .Some(target) = expected else { return 0 }
+    let .Some(source) = data_type else { return 0 }
+    if types_compatible(source, target) { return 100 }
+    if normalize_type_name(source).is_some() { -50 } else { 0 }
+}
+
+priv fn items_column_type(identifier: str, tables: Vec<CompletionTable>, reg: Registry) -> Option<str> {
+    for table in tables {
+        let .Some(name) = schema_lookup_column_type(reg, table.canonical, identifier) else { continue }
+        let canonical = normalize_type_name(name)
+        if canonical.is_some() { return canonical }
+    }
+    .None
+}
+
+// Walk backwards to the comparison at the current nesting level, then to its
+// left identifier (possibly parenthesized).
+priv fn items_expected_type(
+    tokens: Vec<Token>, cursor: u64, context: CompletionContext, reg: Registry,
+) -> Option<str> {
+    if !(context.clause is "where" | "having" | "on") { return .None }
+    let index = tokens.len()
+    let depth: u64 = 0
+    let found_comparison = false
+    while index > 0 {
+        index -= 1
+        let token = tokens[index]
+        if token.end > cursor { continue }
+        if token.text == ")" {
+            depth += 1
+        } else if token.text == "(" {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if depth == 0 && token.kind == "word" && (token.upper is "AND" | "OR") {
+            return .None
+        } else if found_comparison {
+            if token.kind == "quoted" || (token.kind == "word" && !completion_keyword(token.upper)) {
+                return items_column_type(token.text, context.tables_in_scope, reg)
+            }
+        } else if depth == 0 {
+            if token.kind == "word" && (token.upper is "WHERE" | "FROM" | "SELECT" | "HAVING" | "ON" | "JOIN") {
+                return .None
+            }
+            if token.text is "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" {
+                found_comparison = true
+            }
+        }
+    }
+    .None
+}

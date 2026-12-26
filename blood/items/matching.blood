@@ -1,0 +1,143 @@
+namespace flowscope
+
+// None suppresses the popup. An empty string triggers unfiltered completions
+// after whitespace or punctuation, even without a token under the cursor.
+priv fn items_trigger_text(sql: str, cursor: u64, token: Option<CompletionToken>) -> Option<str> {
+    if token is .Some(t) {
+        if (t.kind is "literal" | "comment" | "quotedIdentifier") &&
+            t.span.start < cursor && cursor < t.span.end { return .None }
+        let end = items_trim_end(t.value, t.value.len())
+        let start: u64 = 0
+        while start < end {
+            let ch = t.value.decode_char(start)
+            if !std.text.is_whitespace(ch.c) { break }
+            start += ch.len
+        }
+        if start < end { return .Some(t.value[start..end].clone()) }
+    }
+    if cursor == 0 || !sql.is_char_boundary(cursor) { return .None }
+    let prev = sql.byte(cursor - 1)
+    let trigger = if prev < 128 {
+        prev == '.' || prev == '(' || prev == ',' || std.text.is_ascii_space(prev)
+    } else {
+        std.text.is_whitespace(sql.decode_char(sql.floor_char_boundary(cursor - 1)).c)
+    }
+    if trigger { .Some("") } else { .None }
+}
+
+priv fn items_trim_end(sql: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        let prev = sql.floor_char_boundary(i - 1)
+        if !std.text.is_whitespace(sql.decode_char(prev).c) { break }
+        i = prev
+    }
+    i
+}
+
+// Only the last identifier before the dot participates in resolution. Quoted
+// names can contain spaces and Unicode, bare names use the SQL ASCII subset.
+priv fn items_qualifier(sql: str, cursor: u64) -> Option<str> {
+    if !sql.is_char_boundary(cursor) { return .None }
+    let i = items_trim_end(sql, cursor)
+    while i > 0 && sql.byte(i - 1) != '.' {
+        i = sql.floor_char_boundary(i - 1)
+        if std.text.is_whitespace(sql.decode_char(i).c) { return .None }
+    }
+    if i == 0 { return .None }
+    let end = items_trim_end(sql, i - 1)
+    if end > 0 && sql.byte(end - 1) == '"' {
+        let start = sql[0..end - 1].rfind("\"") ?? end
+        if start < end { return .Some(sql[start + 1..end - 1].clone()) }
+        return .None
+    }
+    let start = end
+    while start > 0 {
+        let b = sql.byte(start - 1)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' { break }
+        start -= 1
+    }
+    if start < end { .Some(sql[start..end].clone()) } else { .None }
+}
+
+priv enum ItemQualifier {
+    Unqualified
+    ColumnLabel(str)
+    SchemaTable { name: str, schema: Option<str> }
+    Namespace(str)
+}
+
+priv fn items_matches(reg: Registry, value: Option<str>, normalized: str) -> bool {
+    value is .Some(name) && normalize_identifier(reg, name) == normalized
+}
+
+priv fn items_resolve_qualifier(
+    value: str, tables: Vec<CompletionTable>, schema: Option<SchemaMetadata>, reg: Registry,
+) -> ItemQualifier {
+    let key = normalize_identifier(reg, value)
+    for table in tables {
+        if items_matches(reg, table.alias, key) { return .ColumnLabel(key) }
+    }
+    let .Some(metadata) = schema else { return .Unqualified }
+
+    // An alias wins over all other names. A schema or catalog only wins when
+    // there is no table of that name in the supplied metadata.
+    let namespace_match = false
+    let found = metadata.tables.len()
+    for i in 0..metadata.tables.len() {
+        let table = metadata.tables[i]
+        if normalize_identifier(reg, table.name) == key {
+            found = i
+            break
+        }
+        if items_matches(reg, table.schema, key) || items_matches(reg, table.catalog, key) {
+            namespace_match = true
+        }
+    }
+    if found == metadata.tables.len() && namespace_match { return .Namespace(key) }
+    for table in tables {
+        if normalize_identifier(reg, table.name) == key {
+            if table.alias is .Some(alias) { return .ColumnLabel(normalize_identifier(reg, alias)) }
+            return .ColumnLabel(key)
+        }
+    }
+    if found < metadata.tables.len() {
+        let table = metadata.tables[found]
+        return .SchemaTable { name: key, schema: table.schema.clone() }
+    }
+    .Unqualified
+}
+
+// Before a FROM clause is available, SELECT falls back to columns from all
+// supplied tables. Only that fallback needs cross-table ambiguity tracking.
+priv fn items_schema_columns(
+    schema: SchemaMetadata, reg: Registry, qualifier: ItemQualifier,
+) -> Vec<CompletionColumn> {
+    let columns: Vec<CompletionColumn> = []
+    let counts: Map<str, u64> = []
+    let restrict = qualifier is .SchemaTable
+    for table in schema.tables {
+        if qualifier is .SchemaTable { name, schema: target } {
+            if normalize_identifier(reg, table.name) != name { continue }
+            if target is .Some(namespace_name) &&
+                !items_matches(reg, table.schema, normalize_identifier(reg, namespace_name)) { continue }
+        }
+        for column in table.columns {
+            if !restrict {
+                let key = normalize_identifier(reg, column.name)
+                let count = counts.lookup(key) ?? 0
+                counts.insert(key, count + 1)
+            }
+            columns.push(CompletionColumn {
+                name: column.name.clone(), data_type: column.data_type.clone(),
+                table: .Some(table.name.clone()), canonical_table: .Some(table.name.clone()),
+            })
+        }
+    }
+    if !restrict {
+        for column in mut columns {
+            column.is_ambiguous = (counts.lookup(normalize_identifier(reg, column.name)) ?? 0) > 1
+        }
+    }
+    columns
+}

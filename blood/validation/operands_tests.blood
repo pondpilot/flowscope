@@ -1,0 +1,169 @@
+namespace flowscope
+
+test "IN probes complete set queries before comma separated expressions" {
+    check_val_accept("SELECT x FROM t WHERE a IN ((SELECT b FROM u) UNION ALL (SELECT c FROM r))", "postgres")
+    check_val_accept("SELECT x FROM t WHERE a IN ((b + 1), (c * 2))", "generic")
+    check_val_error("SELECT x IN ((SELECT 1), (SELECT 2))", "generic", "Expected: ), found: ,")
+    check_val_accept("SELECT x FROM t WHERE EXISTS (WITH q AS (SELECT 1) SELECT * FROM q)", "databricks")
+}
+
+test "MySQL BINARY is a unary cast with optional precision" {
+    check_val_accept("SELECT BINARY name, BINARY 'literal', BINARY name alias FROM sales", "mysql")
+    check_val_accept("SELECT BINARY name encoded, BINARY(16) code bytes_value FROM sales", "mysql")
+    check_val_error("SELECT BINARY name encoded FROM sales", "generic", "end of statement, found: encoded")
+    check_val_error("SELECT BINARY(abc) code bytes_value FROM sales", "mysql", "end of statement, found: bytes_value")
+}
+
+test "PostgreSQL wildcard expressions require an identifier chain" {
+    check_val_accept("SELECT * FROM t WHERE t.* IS DISTINCT FROM x.*", "postgres")
+    check_val_error("SELECT (x).* FROM t", "postgres", "an identifier or a '*' after '.', found: FROM")
+    check_val_error("SELECT f().* FROM t", "postgres", "an identifier or a '*' after '.', found: FROM")
+    check_val_error("SELECT ARRAY[1,2][1].* FROM t", "postgres", "an identifier or a '*' after '.', found: FROM")
+    check_val_accept("SELECT # h FROM t", "redshift")
+    check_val_accept("SELECT @-@ x, @@ x, ?- x, ?| x FROM t", "postgres")
+}
+
+test "typed values can be roots of a nested field access" {
+    check_val_accept("SELECT t.date:field.n, t.json:field.n, t.string:field.n FROM t", "postgres")
+    check_val_accept("SELECT t.date:field[0] FROM t", "postgres")
+    check_val_error("SELECT t.date:field FROM t", "postgres", "end of statement, found: :")
+    check_val_error("SELECT t.date: field.n FROM t", "postgres", "end of statement, found: :")
+    check_val_error("SELECT t.custom:field.n FROM t", "mssql", "end of statement, found: :")
+}
+
+test "Redshift supports an exclusion on the whole SELECT list" {
+    check_val_accept("SELECT x EXCLUDE secret FROM t", "redshift")
+    check_val_accept("SELECT count(*) AS total EXCLUDE (a,b) FROM t", "redshift")
+    check_val_error("SELECT x EXCLUDE () FROM t", "redshift", "Expected: identifier, found: )")
+    check_val_error("SELECT x EXCLUDE secret FROM t", "generic", "end of statement, found: EXCLUDE")
+}
+
+test "typed arrays and structures consume a single value in the primary grammar" {
+    for dialect in ["generic", "bigquery"] {
+        for sql in [
+            "SELECT struct<key int> 1 FROM t",
+            "SELECT array<struct<x int, y int>> 1 FROM t",
+            "SELECT STRUCT<x INT,y STRING> 'abc' AS result, s.id FROM sales s",
+            "SELECT ARRAY<ARRAY<STRUCT<a INT,b TEXT>>> ? AS result, s.id FROM sales s",
+            "SELECT STRUCT<x ARRAY<INT>,y STRUCT<z INT>> NULL result, s.id FROM sales s",
+        ] {
+            assert parse_completion_statement(sql, lex_primary(sql, dialect), dialect)
+        }
+    }
+}
+
+test "Redshift concatenates plain strings only across newlines" {
+    check_val_accept("SELECT 'x'\n'foo'\n'bar' AS joined, DATE '2020'\n'-01-02' AS d FROM sales", "redshift")
+    check_val_error("SELECT 'x' 'foo' AS joined", "redshift", "end of statement, found: AS")
+    check_val_error("SELECT DATE '2020' '-01-02' AS d", "redshift", "end of statement, found: AS")
+}
+
+test "typed values include placeholders and distinguish casts from column names" {
+    for dialect in ["generic", "ansi", "bigquery", "clickhouse", "databricks", "duckdb",
+                    "hive", "mssql", "mysql", "oracle", "snowflake", "sqlite"] {
+        check_val_accept("SELECT s.x + DATE ? AS due FROM sales s", dialect)
+        check_val_accept("SELECT TIMESTAMP(3) WITH TIME ZONE ?17 AS z", dialect)
+        check_val_accept("SELECT DATE :arg AS due, INT 2 AS n", dialect)
+        check_val_accept("SELECT DATE, DATE(created_at) AS d FROM t", dialect)
+    }
+    check_val_accept("SELECT DATE $1 AS due FROM sales", "postgres")
+    check_val_accept("SELECT BIGNUMERIC '12.50' = BIGNUMERIC '12.50'", "bigquery")
+    check_val_accept("SELECT ?2 AS second", "sqlite")
+    check_val_error("SELECT DATE ?", "postgres", "Expected: an expression, found: EOF")
+    check_val_error("SELECT custom_type ? AS value", "mysql", "end of statement, found: ?")
+    check_val_error("SELECT TIMESTAMP WITH TIME ZONE FROM t", "generic", "end of statement, found: WITH")
+}
+
+test "PostgreSQL extension operators share comparison and operand grammar" {
+    check_val_accept("SELECT !! 'cat'::tsquery, x #- '{1}', y ^@ 'prefix' FROM docs", "postgres")
+    check_val_accept("SELECT * FROM t WHERE t.* IS DISTINCT FROM x.*", "postgres")
+    check_val_accept("SELECT * FROM items ORDER BY embedding <#> '[1,2,3]' LIMIT 5", "postgres")
+    check_val_accept("SELECT a &&& b, a &> b, a |=| :qt, x <<% y, x <->>> y FROM items", "postgres")
+    check_val_accept("SELECT x::vector <+> '[1,2]' FROM items", "generic")
+    check_val_error("SELECT x <+>", "postgres", "Expected: an expression, found: EOF")
+    check_val_error("SELECT x ^@ 'foo'", "sqlite", "No infix parser for token CaretAt")
+    check_val_error("SELECT x MATCH 'abc'", "generic", "No infix parser for token Word")
+    check_val_accept("SELECT x MATCH 'abc'", "sqlite")
+}
+
+test "named array literals can fall back to subscripts without replaying nested operands" {
+    check_val_accept("SELECT ARRAY[1, 2,], ARRAY[], ARRAY[,]", "duckdb")
+    check_val_accept("SELECT ARRAY[:], ARRAY[1:2], ARRAY[ARRAY[1,2]]", "generic")
+    check_val_error("SELECT ARRAY[1, from] FROM t", "duckdb", "Expected: :, found: , at Line: 1, Column: 15")
+    check_val_error("SELECT ARRAY[1, 2", "generic", "Expected: :, found: ,")
+    check_val_error("SELECT ARRAY[1, 2", "snowflake", "Expected: ], found: ,")
+    check_val_error("SELECT [1, 2", "generic", "Expected: ], found: EOF")
+    check_val_error("SELECT a[1:2 bad] FROM t", "generic", "Expected: :, found: bad")
+}
+
+test "integer parameters distinguish long numbers and hex strings" {
+    check_val_accept("SELECT CAST(x AS DECIMAL(12L, 2L)) FROM t", "generic")
+    check_val_error("SELECT CAST(x AS VARCHAR(0xff))", "generic", "Expected: literal int, found: X'ff'")
+    check_val_error("SELECT CAST(x AS VARCHAR(1.2L))", "generic", "Could not parse '1.2' as u64: invalid digit")
+    check_val_error("SELECT CAST(x AS VARCHAR(18446744073709551616L))", "generic", "Could not parse '18446744073709551616' as u64: number too large")
+}
+
+test "compound access accepts values while a projection wildcard needs names" {
+    check_val_accept("SELECT (1,2) . 2, (x) . 3, 16 . 2 FROM t WHERE t . 1 = 0", "generic")
+    check_val_accept("SELECT f(x) . 2, (x) . ? FROM t", "clickhouse")
+    check_val_error("SELECT t . 1 FROM t", "generic", "an identifier or a '*' after '.', found: 1")
+    check_val_error("SELECT t.fn(1)[] FROM t", "bigquery", "end of statement, found: (")
+    check_val_accept("SELECT t.cast(x AS int)[1] FROM t", "postgres")
+    check_val_error("SELECT t.cast(x AS int)[1] FROM t", "snowflake", "end of statement, found: (")
+    check_val_error("SELECT t.point '(1,2)'[2]", "redshift", "end of statement, found: [")
+}
+
+test "geometric values, constructors and ordinary identifiers have distinct prefixes" {
+    for dialect in ["postgres", "redshift"] {
+        check_val_accept("SELECT POINT '(1,2)' AS pt, BOX '((1,1),(2,2))' AS rect, PATH :route AS path_value", dialect)
+        check_val_accept("SELECT point(x, y), line, circle '(1,2,3)' COLLATE d FROM t", dialect)
+        check_val_error("SELECT POINT(1, )", dialect, "Expected: a value, found: (")
+        check_val_error("SELECT t.x alias &> value", dialect, "found: &> at Line: 1, Column: 18")
+        check_val_error("SELECT x + <| y", dialect, "found: <<| at Line: 1, Column: 12")
+    }
+    check_val_accept("SELECT POINT '(1,2)' <-> POINT '(3,4)' AS distance", "generic")
+    check_val_error("SELECT POINT '(1,2)' AS pt", "generic", "end of statement, found: AS")
+}
+
+test "character set introducers accept both hexadecimal literal spellings" {
+    check_val_accept("SELECT _utf8 X'aa' AS text_value, _latin1 0x41 AS b", "mysql")
+    check_val_accept("SELECT _latin1 x'41' AS b", "generic")
+    check_val_error("SELECT _latin1 41 AS b", "generic", "end of statement, found: 41")
+}
+
+test "SQL Server assigns aliases only to identifiers with an outer equality" {
+    check_val_accept("SELECT NULL = x + 1 AS alias, CURRENT_TIMESTAMP = y AS now FROM t", "mssql")
+    check_val_accept("SELECT x == SOME(y) AS alias, [a] == x, TRUE = y FROM t", "mssql")
+    check_val_error("SELECT amount == x + 1 AS alias FROM t", "mssql", "end of statement, found: AS")
+    check_val_error("SELECT [amount] == x + 1 AS alias FROM t", "mssql", "end of statement, found: AS")
+}
+
+test "subscript bounds stop at the dialect's colon precedence" {
+    check_val_accept("SELECT ARRAY[1 || 2], a[1^2], ARRAY[:x,1], ARRAY[:(1)]", "postgres")
+    check_val_accept("SELECT a[1 || 2], a[1 & 2]", "generic")
+    check_val_error("SELECT a[1 || 2]", "postgres", "Expected: :, found: ||")
+    check_val_error("SELECT a[1:2 & 3]", "postgres", "Expected: :, found: &")
+    check_val_error("SELECT ARRAY[1 > ,2]", "postgres", "Expected: :, found: >")
+}
+
+test "negated EXISTS introduces a subquery independently of the array function" {
+    check_val_accept("SELECT exists(a, x -> x IS NULL) FROM arrays", "databricks")
+    check_val_accept("SELECT u.name FROM users u WHERE NOT EXISTS (VALUES ROW(1), ROW(2)) AND u.active", "databricks")
+    check_val_error("SELECT 1 FROM t WHERE NOT EXISTS(a, x -> x IS NULL)", "databricks", "end of statement, found: EXISTS")
+}
+
+test "operator names and quoted tokens preserve the original diagnostic position" {
+    check_val_accept("SELECT ts AT TIME ZONE ALL FROM t", "postgres")
+    check_val_error("SELECT x OPERATOR(pg_catalog.+a) y", "postgres", "Expected: ), found: a at Line: 1, Column: 31")
+    check_val_error("SELECT a AS b `foo``bar`", "generic", "end of statement, found: `foo`bar`")
+    check_val_error("SELECT a AS b [foo]]bar]", "mssql", "end of statement, found: [foo]bar]")
+}
+
+test "a malformed nested IN list probes each VALUES query just once" {
+    let sql = "SELECT "
+    for _ in 0..20 { sql.push("x IN (VALUES (") }
+    sql.push("x +")
+    for _ in 0..20 { sql.push("))") }
+    check_val_error(sql, "generic", "Expected: an expression, found: ) at Line: 1, Column: 291")
+    check_val_accept("SELECT x IN (VALUES(1), 2), x IN (VALUES (1), (2))", "generic")
+}

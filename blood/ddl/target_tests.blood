@@ -1,0 +1,40 @@
+namespace flowscope
+
+test "a consumed CLONE source leaves the following column list visible" {
+    let tokens = lex("CREATE TABLE t CLONE 1 (id INT)", "postgres")
+    let open = ddl_column_list(tokens, 3, "postgres")
+    assert ddl_identifiers(tokens, open, "postgres") == ["id"]
+}
+
+test "Snowflake selects declared columns according to the CREATE grammar" {
+    for sql in [
+        "CREATE OR ALTER TABLE t (id INT) WITH (x=1)",
+        "CREATE OR ALTER TABLE t (id INT) INHERITS (parent)",
+        "CREATE DEFINER=table TABLE t (id INT) ENGINE=foo(a)",
+        "CREATE OR ALTER TABLE t PARTITION OF p (id INT) FOR VALUES IN (1)",
+        "CREATE TABLE t (a INT) WITH TAG (v='x') (id INT) CLUSTER BY (id)",
+    ] {
+        let ctx = ddl_test_context("snowflake", .None)
+        let tokens = lex(sql, "snowflake")
+        precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+        let table = schema_lookup(ctx.reg, "T") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns == [ColumnSchema { name: "id", data_type: .Some("INT") }]
+    }
+    let ctx = ddl_test_context("snowflake", .None)
+    let tokens = lex("CREATE OR ALTER TABLE t ENGINE=foo(a)", "snowflake")
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE")
+    assert schema_lookup(ctx.reg, "T").is_none()
+}
+
+test "Snowflake common CREATE grammar separates STORED AS, comments and CTAS" {
+    let sql = "CREATE OR ALTER TABLE t (id INT) STORED AS PARQUET COMMENT='target' AS SELECT 1 AS projected"
+    let tokens = lex(sql, "snowflake")
+    let layout = ddl_snow_table(tokens, 5)
+    assert tokens[layout.comment].word("COMMENT")
+    assert tokens[layout.query_start].word("SELECT") && layout.query_end == tokens.len()
+    let ctx = ddl_test_context("snowflake", .None)
+    precollect_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    analyze_ddl(mut ctx, tokens, "CREATE_TABLE_AS")
+    let table = schema_lookup(ctx.reg, "T") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [ColumnSchema { name: "PROJECTED", data_type: .Some("FLOAT") }]
+}

@@ -1,0 +1,102 @@
+namespace flowscope
+
+/// The tolerant scanner still produces tokens for these errors. Completion
+/// discards the stream, while parsing reports the first error and its
+/// absolute byte offset. Unterminated tokens have separate EOF diagnostics.
+pub fn lex_invalid(tokens: [Token], dialect: str) -> Option<(u64, str)> {
+    let geometric = dialect == "postgres" || dialect == "redshift"
+    for t in tokens {
+        if t.text == "._" {
+            return .Some((t.start, "Unexpected character '_'"))
+        }
+        if geometric && t.kind == "operator" && (t.text is "|&" | "|>" | "<-" | "@-") {
+            return .Some((t.end, "Expected a valid binary operator after '${t.text}'"))
+        }
+        if dialect == "redshift" && t.kind == "quoted" && t.text.starts_with("[") && t.unterminated(dialect) {
+            let quote = lex_skip_whitespace(t.text, 1)
+            if quote < t.text.len() && t.text.byte(quote) == '"' && !lex_quoted(t.text, quote, false).closed {
+                return .Some((t.start + quote, "Expected close delimiter '\"' before EOF."))
+            }
+            return .Some((t.start, "Expected close delimiter ']' before EOF."))
+        }
+        if t.kind == "string" && (t.upper.starts_with("E'") || t.upper.starts_with("U&'")) &&
+            t.text.contains("\\") {
+            let error = lex_invalid_escape(t)
+            if error.is_some() { return move error }
+        }
+    }
+    .None
+}
+
+/// E strings accept variable-width byte escapes and fixed-width Unicode
+/// escapes. U& strings use exactly four hex digits, or six after a plus,
+/// and report the position just after the offending character.
+priv fn lex_invalid_escape(t: Token) -> Option<(u64, str)> {
+    let unicode = t.upper.starts_with("U&'")
+    let text = t.text
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let slash = std.bytes.find_byte(text, i, n, '\\')
+        if slash == n { break }
+        i = slash + 1
+        let c: u8 = if i < n { text.byte(i) } else { 0 }
+        if c == '\\' {
+            i += 1
+            continue
+        }
+        let width: u64 = 4
+        let radix: u8 = 16
+        if unicode {
+            if c == '+' {
+                width = 6
+                i += 1
+            }
+        } else if c >= '0' && c <= '7' {
+            radix = 8
+            width = 3
+        } else {
+            i += if c < 128 { 1 } else { std.text.decode_char(text, i).len }
+            match c {
+                'x' => width = 2,
+                'u' => width = 4,
+                'U' => width = 8,
+                0 => return .Some((t.start, "Unterminated encoded string literal")),
+                _ => continue,
+            }
+        }
+        let start = i
+        let limit = i + width
+        if !unicode && width >= 4 && i < n && text.byte(i) == '+' { i += 1 }
+        let value: u64 = 0
+        while i < limit && i < n {
+            let digit = std.num.digit_value(text.byte(i))
+            if digit >= radix { break }
+            value = value * radix.to_u64() + digit.to_u64()
+            i += 1
+        }
+        let scalar = value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)
+        if unicode {
+            if i < limit {
+                if i == n {
+                    return .Some((t.start + i, "Unexpected EOF while parsing hex digit in escaped unicode string."))
+                }
+                let end = i + std.text.decode_char(text, i).len
+                return .Some((t.start + end, "Invalid hex digit in escaped unicode string: ${text[i..end]}"))
+            }
+            if !scalar {
+                let error = "Invalid unicode character: "
+                error.push_hex_u64(value, 0)
+                return .Some((t.start + i, move error))
+            }
+        } else if width < 4 {
+            // Bare \x is a literal 'x'. Octal overflow wraps to one byte.
+            if i != start && ((value & 255) == 0 || (value & 255) > 127) {
+                return .Some((t.start, "Unterminated encoded string literal"))
+            }
+        } else if i < limit || !scalar || value == 0 {
+            return .Some((t.start, "Unterminated encoded string literal"))
+        }
+    }
+    .None
+}

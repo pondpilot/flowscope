@@ -1,0 +1,167 @@
+namespace flowscope
+
+priv fn cv_comparison_boundary(word: str) -> bool {
+    word is "," | ";" | "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "PREWHERE" | "FROM" | "AS" |
+        "GROUP" | "ORDER" | "BY" | "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" | "FETCH" | "ON" |
+        "JOIN" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "XOR" | "BETWEEN" | "IN" | "LIKE" |
+        "ILIKE" | "UNION" | "EXCEPT" | "INTERSECT" | "SET" | "RETURNING" | "ASC" | "DESC" |
+        "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" | "=>" | ":="
+}
+
+priv fn cv_after_top(ts: Vec<Token>, start: u64, limit: u64) -> u64 {
+    if start + 1 >= limit || !ts[start].word("TOP") { return start }
+    let i = start + 1
+    if ts[i].text == "(" { i = matching_paren(ts, i) + 1 }
+    else if ts[i].kind == "number" { i += 1 }
+    else { return start }
+    if i < limit && ts[i].word("PERCENT") { i += 1 }
+    if i + 1 < limit && ts[i].word("WITH") && ts[i + 1].word("TIES") { i += 2 }
+    if i < limit { i } else { start }
+}
+
+// Collect both operands at comparison precedence. CASE, subscripts and
+// qualified field names can all contain clause words at the same depth.
+priv fn cv_left_operand(ts: Vec<Token>, start: u64, op: u64) -> u64 {
+    let depth = ts[op].depth
+    let cases: u64 = 0
+    let brackets: u64 = 0
+    let i = op
+    while i > start {
+        let t = ts[i - 1]
+        if t.depth < depth { break }
+        if t.depth == depth && !cv_in_brackets(t, mut brackets, true) &&
+            !(i >= start + 2 && (ts[i - 2].text is "." | ":")) {
+            if t.word("END") {
+                cases += 1
+            } else if t.word("CASE") {
+                if cases == 0 { break }
+                cases -= 1
+            } else if cases == 0 {
+                let in_list = t.word("IN") && i < op && ts[i].text == "("
+                let negated = t.word("NOT") && (i <= start + 1 || !ts[i - 2].word("IS")) && !ts[i].word("IN")
+                if negated || (!in_list && cv_comparison_boundary(t.upper)) { break }
+            }
+        }
+        i -= 1
+    }
+    if i > start && (ts[i - 1].upper is "SELECT" | "DISTINCT" | "ALL") { cv_after_top(ts, i, op) }
+    else { i }
+}
+
+priv fn cv_right_operand(ts: Vec<Token>, op: u64, end: u64) -> u64 {
+    let depth = ts[op].depth
+    let cases: u64 = 0
+    let brackets: u64 = 0
+    let i = op + 1
+    while i < end {
+        let t = ts[i]
+        if t.depth < depth { break }
+        if t.depth == depth && !cv_in_brackets(t, mut brackets) && !(ts[i - 1].text is "." | ":") {
+            if t.word("CASE") {
+                cases += 1
+            } else if t.word("END") {
+                if cases == 0 { break }
+                cases -= 1
+            } else if cases == 0 && (cv_comparison_boundary(t.upper) || t.word("IS") || t.word("NOT")) {
+                break
+            }
+        }
+        i += 1
+    }
+    // An implicit alias belongs to the select item, outside the comparison.
+    if i > op + 2 && ts[i - 1].ident() && !ts[i - 1].word("END") &&
+        (ts[i - 2].ident() || (ts[i - 2].text is ")" | "]") || (ts[i - 2].kind is "number" | "string")) &&
+        !ts[i - 2].word("OVER") && !(ts[i - 1].upper is "PRECISION" | "VARYING" | "ZONE") { i -= 1 }
+    i
+}
+
+priv fn cv_assignment(doc: LintInput, stmt: CvStatement, op: u64) -> bool {
+    let ts = doc.tokens
+    if ts[op].text != "=" { return false }
+    if doc.dialect == "duckdb" && op >= stmt.start + 2 && ts[op - 1].ident() && ts[op].depth > 0 {
+        let open = cv_enclosing_paren(ts, stmt, op)
+        if open > stmt.start && cv_argument_label(doc, op - 1, open, stmt.end) { return true }
+    }
+    // T-SQL's SELECT name = expr assigns a projection alias (or variable).
+    // It does not apply to qualified names, parentheses or WHERE predicates.
+    if doc.dialect == "mssql" && op >= stmt.start + 2 && ts[op - 1].ident() && !ts[op - 1].word("NULL") {
+        let before = op - 1
+        while before > stmt.start {
+            before -= 1
+            if ts[before].depth < ts[op].depth { break }
+            if ts[before].depth != ts[op].depth { continue }
+            if ts[before].word("SELECT") {
+                if ts[op - 2].text == "," { return true }
+                let first = before + 1
+                if ts[first].upper is "DISTINCT" | "ALL" { first += 1 }
+                return cv_after_top(ts, first, op) == op - 1
+            }
+            if ts[before].upper is "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "ON" | "SET" { break }
+        }
+    }
+    cv_set_assignment(ts, stmt, op)
+}
+
+// A SET or duplicate-key target is outside the expression visitor. A
+// T-SQL projection assignment is different because its alias is visited.
+priv fn cv_set_assignment(ts: Vec<Token>, stmt: CvStatement, op: u64) -> bool {
+    if op >= stmt.end || ts[op].text != "=" || ts[op].depth != ts[stmt.start].depth ||
+        !(ts[stmt.start].upper is "UPDATE" | "INSERT" | "MERGE" | "WITH") { return false }
+    let i = op
+    let previous_assignment = false
+    while i > stmt.start {
+        i -= 1
+        if ts[i].depth != ts[op].depth { continue }
+        if ts[i].text == "," { previous_assignment = true }
+        if ts[i].text == "=" && !previous_assignment { return false }
+        if ts[i].word("SET") || (i > stmt.start && ts[i].word("UPDATE") && ts[i - 1].word("KEY")) { return true }
+        if ts[i].upper is "WHERE" | "SELECT" | "WHEN" | "RETURNING" | "ON" | "FROM" { return false }
+    }
+    false
+}
+
+priv fn cv_lower_null(text: str) -> bool {
+    let folded = lower(text)
+    let i = folded.len()
+    while i >= 4 {
+        if folded.byte(i - 4) == 'n' && folded.byte(i - 3) == 'u' && folded.byte(i - 2) == 'l' &&
+            folded.byte(i - 1) == 'l' { return text[i - 4..i] == "null" }
+        i -= 1
+    }
+    false
+}
+
+priv fn cv_null_comparisons(doc: LintInput, stmt: CvStatement, mut issues: Vec<Issue>) {
+    let ts = doc.tokens
+    let brackets: u64 = 0
+    for op in stmt.start + 1..stmt.end {
+        if cv_in_brackets(ts[op], mut brackets) { continue }
+        if op + 1 == stmt.end || !(ts[op].text is "=" | "==" | "<>" | "!=") { continue }
+        if !ts[op - 1].word("NULL") && !ts[op + 1].word("NULL") { continue }
+        if cv_assignment(doc, stmt, op) || !cv_expression_site(doc, stmt, op) { continue }
+        let left = cv_left_operand(ts, stmt.start, op)
+        let end = cv_right_operand(ts, op, stmt.end)
+        if end > op + 2 && ts[end - 1].kind == "string" && cv_string_alias(doc, end - 1) { end -= 1 }
+        if left == op || end == op + 1 { continue }
+        if cv_unvisited_suffix(ts, end, stmt.end) ||
+            (left > stmt.start && (ts[left - 1].upper is "LIKE" | "ILIKE" | "RLIKE")) { continue }
+        let null_left = left + 1 == op && ts[left].word("NULL")
+        let null_right = op + 2 == end && ts[op + 1].word("NULL")
+        if !null_left && !null_right { continue }
+        if null_left && !null_right && left > stmt.start && (ts[left - 1].text is "=" | "==" | "<>" | "!=") &&
+            !cv_assignment(doc, stmt, left - 1) { continue }
+        let span = Span { start: ts[left].start, end: ts[end - 1].end }
+        let eq = ts[op].text == "=" || ts[op].text == "=="
+        let message = if eq { "Use IS NULL instead of = NULL." }
+            else { "Use IS NOT NULL instead of <> NULL or != NULL." }
+        if cv_has_comments(doc, left, end) {
+            issues.push(cv_issue(stmt.index, "LINT_CV_005", message, .Some(span), []))
+            continue
+        }
+        let target = if null_left { format_sql(ts, op + 1, end, doc.dialect) }
+            else { format_sql(ts, left, op, doc.dialect) }
+        let suffix = if eq { " IS NULL" } else { " IS NOT NULL" }
+        if cv_lower_null(doc.sql[span.start..span.end]) { suffix = lower(suffix) }
+        issues.push(cv_replace(stmt.index, "LINT_CV_005", message, span, "$target$suffix"))
+    }
+}

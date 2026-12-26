@@ -1,0 +1,196 @@
+namespace flowscope
+
+priv fn wire_validate(input: str, operation: u32) -> Option<str> {
+    match wire_prepare(input, operation) {
+        .Err(message) => .Some(message)
+        .Ok(_) => .None
+    }
+}
+
+priv fn wire_check_error(input: str, operation: u32, expected: str) -> bool {
+    wire_validate(input, operation) == .Some("Invalid request format: $expected")
+}
+
+test "wire validation accepts nullable options, defaults and arbitrary map values" {
+    let input = r#"{
+        "sql": "", "dialect": "postgres", "encoding": "utf16", "sourceName": null,
+        "files": [{"name":"orders.sql","content":"select * from orders"}],
+        "options": {
+            "enableColumnLineage":true, "graphDetailLevel":"column", "hideCtes":null,
+            "lint":{"enabled":false, "disabledRules":["AL01"], "ruleConfigs":{"custom":[1,true,null]}}
+        },
+        "schema": {
+            "defaultCatalog":null, "defaultSchema":"public", "caseSensitivity":"exact",
+            "searchPath":[{"schema":"public"}], "allowImplied":false,
+            "tables":[{"name":"orders","columns":[
+                {"name":"id","isPrimaryKey":true,"dataType":"INT"},
+                {"name":"user_id","foreignKey":{"table":"users","column":"id"}}
+            ]}]
+        },
+        "templateConfig":{"mode":"dbt","context":{"vars":{"regions":["us","eu"]}}}
+    }"#
+    assert wire_validate(input, 0).is_none()
+    let request = std.json.decode<AnalyzeRequest>(input)?
+    assert request.dialect == "postgres"
+    assert request.files.is_some()
+}
+
+test "wire validation checks only the fields owned by each operation" {
+    let input = r#"{"sql":"x","dialect":"generic","files":false,"options":1,"cursorOffset":0}"#
+    assert wire_validate(input, 1).is_none()
+    assert wire_validate(input, 2).is_none()
+    assert wire_validate(r#"{"sql":"x","schema":false,"cursorOffset":-1}"#, 3).is_none()
+    assert wire_validate(r#"{"sql":"select * from t"}"#, 4).is_none()
+    assert wire_validate(r#"{"sql":"x","dialect":"g\u0065neric","extra":1,"extra":2}"#, 0).is_none()
+    assert wire_validate(r#"{"sql":"x","dialect":"generic","schema":null,"files":null}"#, 0).is_none()
+    assert wire_validate("{}", 99).is_none()
+}
+
+test "wire validation diagnoses missing and duplicate fields in Serde order" {
+    assert wire_check_error("{}", 0, "missing field `sql` at line 1 column 2")
+    assert wire_check_error(r#"{"sql":"x"}"#, 0, "missing field `dialect` at line 1 column 11")
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic"}"#, 1,
+        "missing field `cursorOffset` at line 1 column 31")
+    assert wire_check_error(r#"{"files":[{"name":"x"}]}"#, 0,
+        "missing field `content` at line 1 column 24")
+    assert wire_check_error(r#"{"sql":"a","s\u0071l":"b"}"#, 0, "duplicate field `sql` at line 1 column 26")
+    assert wire_check_error(r#"{"sql":"a","s\u0071l":"b"}"#, 2, "duplicate field `sql` at line 1 column 21")
+    assert wire_check_error("{}", 4, "missing field `sql` at line 1 column 2")
+}
+
+test "wire validation reports wrapper encoding before flattened errors" {
+    let input = r#"{"sql":1,"encoding":"abc"}"#
+    assert wire_check_error(input, 0, "unknown variant `abc`, expected `utf8` or `utf16` at line 1 column 25")
+    assert wire_check_error(input, 3, "unknown variant `abc`, expected `utf8` or `utf16` at line 1 column 25")
+    assert wire_check_error(input, 1, "invalid type: integer `1`, expected a string at line 1 column 8")
+    assert wire_check_error(r#"{"sql":null,"encoding":null}"#, 3, "expected value at line 1 column 24")
+    assert wire_check_error(r#"{"dialect":false}"#, 0,
+        "invalid type: boolean `false`, expected string or map at line 1 column 17")
+    assert wire_check_error(r#"{"dialect":false}"#, 1, "expected value at line 1 column 12")
+}
+
+test "wire validation distinguishes flattened and streaming byte locations" {
+    let input = "{\n \"sql\": \"é😀\", \"dialect\":\"PG\"\n }  \n"
+    let message = "unknown variant `PG`, expected one of `generic`, `ansi`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `hive`, `mssql`, `mysql`, `oracle`, `postgres`, `redshift`, `snowflake`, `sqlite`"
+    assert wire_check_error(input, 0, "$message at line 3 column 2")
+    assert wire_check_error(input, 1, "$message at line 2 column 32")
+    assert wire_check_error(r#"{"sql":null}"#, 0, "invalid type: null, expected a string at line 1 column 12")
+    assert wire_check_error(r#"{"sql":null}"#, 2, "invalid type: null, expected a string at line 1 column 11")
+}
+
+test "wire validation checks the wasm32 cursor type independently of cursor bounds" {
+    assert wire_validate(r#"{"sql":"x","dialect":"postgres","cursorOffset":4294967295}"#, 2).is_none()
+    assert wire_check_error(r#"{"sql":"s","dialect":"generic","cursorOffset":-1}"#, 1,
+        "invalid value: integer `-1`, expected usize at line 1 column 48")
+    assert wire_check_error(r#"{"sql":"s","dialect":"generic","cursorOffset":4294967296}"#, 2,
+        "invalid value: integer `4294967296`, expected usize at line 1 column 56")
+    assert wire_check_error(r#"{"sql":"s","dialect":"generic","cursorOffset":1.25}"#, 1,
+        "invalid type: floating point `1.25`, expected usize at line 1 column 50")
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic","cursorOffset":"4"}"#, 2,
+        "invalid type: string \"4\", expected usize at line 1 column 49")
+}
+
+test "wire validation follows serde_json numeric conversion and range errors" {
+    assert wire_check_error(r#"{"cursorOffset":-0}"#, 1,
+        "invalid type: floating point `-0.0`, expected usize at line 1 column 18")
+    assert wire_check_error(r#"{"cursorOffset":1e-23}"#, 2,
+        "invalid type: floating point `1.0000000000000001e-23`, expected usize at line 1 column 21")
+    assert wire_check_error(r#"{"cursorOffset":18446744073709551616}"#, 1,
+        "invalid type: floating point `1.8446744073709552e+19`, expected usize at line 1 column 36")
+    assert wire_check_error(r#"{"cursorOffset":1e309}"#, 1, "number out of range at line 1 column 21")
+    let context = r#"{"sql":"x","dialect":"generic","templateConfig":{"mode":"dbt","context":{"v":1e2147483648999}}}"#
+    assert wire_check_error(context, 0, "number out of range at line 1 column 89")
+    let input = r#"{"sql":"x","dialect":"generic","other":1e400,"cursorOffset":1}"#
+    assert wire_check_error(input, 0, "number out of range at line 1 column 44")
+    assert wire_validate(input, 1).is_none()
+}
+
+test "wire validation accepts Serde positional records and tagged unit variants" {
+    assert wire_validate(r#"["x","generic",0]"#, 1).is_none()
+    assert wire_check_error(r#"["x","generic"]"#, 1,
+        "invalid length 2, expected struct WasmCompletionRequest with 5 elements at line 1 column 15")
+    assert wire_check_error(r#"["x","generic",0,null,"utf8","#, 1,
+        "trailing characters at line 1 column 29")
+    assert wire_validate(r#"{"sql":"x","dialect":"generic","files":[["a","select 1"]]}"#, 0).is_none()
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic","files":[["a","s",1]]}"#, 0,
+        "invalid length 3, expected 2 elements in sequence at line 1 column 53")
+    let input = r#"{"sql":"x","dialect":{"postgres":null},"cursorOffset":1,"encoding":{"utf8":null}}"#
+    assert wire_validate(input, 0).is_none()
+    assert wire_validate(input, 2).is_none()
+    let buffered = r#"{"sql":"x","dialect":{"generic":{}},"cursorOffset":1}"#
+    assert wire_validate(buffered, 0).is_none()
+    assert wire_check_error(buffered, 1, "invalid type: map, expected unit at line 1 column 32")
+}
+
+test "wire validation traverses tables, column references and namespace hints" {
+    let input = r#"{"sql":"x","dialect":"postgres","schema":{"tables":[{"name":"orders","columns":[{"name":"id","foreignKey":{"table":"users"}}]}]}}"#
+    assert wire_check_error(input, 0, "missing field `column` at line 1 column 129")
+    assert wire_check_error(input, 1, "missing field `column` at line 1 column 123")
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic","schema":{"searchPath":["public"]}}"#, 2,
+        "invalid type: string \"public\", expected struct SchemaNamespaceHint at line 1 column 63")
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic","schema":{"allowImplied":null}}"#, 0,
+        "invalid type: null, expected a boolean at line 1 column 62")
+    assert wire_check_error(r#"{"sql":"x","dialect":"postgres","schema":{"caseSensitivity":"ignore"}}"#, 1,
+        "unknown variant `ignore`, expected one of `dialect`, `lower`, `upper`, `exact` at line 1 column 68")
+}
+
+test "wire validation checks option, lint and template shapes" {
+    assert wire_check_error(r#"{"options":{"graphDetailLevel":"bad"}}"#, 0,
+        "unknown variant `bad`, expected one of `script`, `table`, `column` at line 1 column 38")
+    assert wire_check_error(r#"{"options":{"hideCtes":"true"}}"#, 0,
+        "invalid type: string \"true\", expected a boolean at line 1 column 31")
+    assert wire_check_error(r#"{"options":{"lint":{"disabledRules":[1]}}}"#, 0,
+        "invalid type: integer `1`, expected a string at line 1 column 42")
+    assert wire_check_error(r#"{"options":{"lint":{"ruleConfigs":true}}}"#, 0,
+        "invalid type: boolean `true`, expected a map at line 1 column 41")
+    assert wire_check_error(r#"{"templateConfig":{"mode":"liquid"}}"#, 0,
+        "unknown variant `liquid`, expected one of `raw`, `jinja`, `dbt` at line 1 column 36")
+    assert wire_check_error(r#"{"templateConfig":{"context":[]}}"#, 0,
+        "invalid type: sequence, expected a map at line 1 column 33")
+}
+
+test "wire validation maps malformed JSON to serde diagnostics" {
+    assert wire_check_error("", 0, "EOF while parsing a value at line 1 column 0")
+    assert wire_check_error("{", 0, "EOF while parsing an object at line 1 column 1")
+    assert wire_check_error("not json", 1, "expected ident at line 1 column 2")
+    assert wire_check_error("{bad}", 2, "key must be a string at line 1 column 2")
+    assert wire_check_error(r#"{"sql":1,}"#, 0, "trailing comma at line 1 column 10")
+    assert wire_check_error(r#"{"sql":"a\q"}"#, 0, "invalid escape at line 1 column 11")
+    assert wire_check_error(r#"{"sql":"\uD800"}"#, 3, "unexpected end of hex escape at line 1 column 15")
+    assert wire_check_error(r#"{"sql":"x","dialect":"generic","cursorOffset":0} ?"#, 1,
+        "trailing characters at line 1 column 50")
+}
+
+test "wire validation handles Unicode escapes in strings and diagnostics" {
+    assert wire_validate(r#"{"sql":"\uD842\uDFB7","dialect":"generic"}"#, 0).is_none()
+    assert wire_check_error(r#"{"sql":"\uDC00"}"#, 0, "lone leading surrogate in hex escape at line 1 column 14")
+    assert wire_check_error(r#"{"sql":"\ud800\u12??"}"#, 1, "invalid escape at line 1 column 20")
+    assert wire_check_error("{\"sql\":\"broken\njson\"}", 1,
+        r"control character (\u0000-\u001F) found while parsing a string at line 2 column 0")
+    assert wire_check_error(r#"{"cursorOffset":"\u0301\u00a0🎼"}"#, 1,
+        r#"invalid type: string "\u{301}\u{a0}🎼", expected usize at line 1 column 34"#)
+    assert wire_check_error(r#"{"cursorOffset":"🫪 𲎰"}"#, 1,
+        r#"invalid type: string "🫪 𲎰", expected usize at line 1 column 27"#)
+}
+
+test "wire validation bounds buffered nesting and skips ignored fields iteratively" {
+    let start = r#"{"sql":"x","dialect":"generic","cursorOffset":0,"extra":"#
+    let open = "[".repeat(160)
+    let close = "]".repeat(160)
+    let good = "$start${open}0$close}"
+    assert wire_check_error(good, 0, "recursion limit exceeded at line 1 column 183")
+    assert wire_validate(good, 1).is_none()
+    let damaged = r#"{"a":true,}"#
+    assert wire_check_error("$start$open$damaged$close}", 2, "key must be a string at line 1 column 227")
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wire_clean_request(input: str, operation: u32) -> bool {
+    wire_validate(input, operation).is_none()
+}
+
+test "wire validation borrows SQL and nested metadata on the healthy path" {
+    assert wire_clean_request(r#"{"sql":"select 'quoted' from foo where bar = 1\n","dialect":"duckdb","files":[{"name":"foo.sql","content":"select * from a"}],"schema":{"tables":[{"name":"foo","columns":[{"name":"bar","dataType":"INT"}]}]}}"#, 0)
+    assert wire_clean_request(r#"{"sql":"select 1","dialect":"postgres","cursorOffset":1,"encoding":"utf16"}"#, 2)
+    assert wire_clean_request(r#"{"s\u0071l":"select 1","dialect":"g\u0065neric","templateConfig":{"mode":"dbt","context":{"vars":{"x":[42,2.5,null,true,"é"]}}}}"#, 0)
+}

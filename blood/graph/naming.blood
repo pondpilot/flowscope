@@ -1,0 +1,65 @@
+namespace flowscope
+
+/// Split a display name without losing delimiters or splitting quoted dots.
+/// The source may also contain escaped quote pairs and non-ASCII identifiers.
+pub fn split_qualified_identifiers(name: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if quote != 0 {
+            if c == quote {
+                if quote != ']' && i + 1 < name.len() && name.byte(i + 1) == quote {
+                    i += 1
+                } else {
+                    quote = 0
+                }
+            }
+        } else if c == '"' || c == '\'' || c == '`' {
+            quote = c
+        } else if c == '[' {
+            quote = ']'
+        } else if c == '.' {
+            if start < i { parts.push(graph_component(name[start..i])) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < name.len() { parts.push(graph_component(name[start..name.len()])) }
+    if parts.is_empty() && !name.is_empty() { parts.push(graph_component(name)) }
+    parts
+}
+
+// Match Rust str::trim, including Unicode whitespace around identifiers.
+priv fn graph_component(name: str) -> str {
+    let start: u64 = 0
+    let end = name.len()
+    while start < end {
+        let ch = std.text.decode_char(name, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while start < end {
+        let prev = std.text.char_start_before(name, end)
+        if !std.text.is_whitespace(std.text.decode_char(name, prev).c) { break }
+        end = prev
+    }
+    name[start..end].clone()
+}
+
+pub fn parse_canonical_name(name: str) -> CanonicalName {
+    let parts = split_qualified_identifiers(name)
+    match parts.len() {
+        1 => CanonicalName { name: parts[0].clone() },
+        2 => CanonicalName { schema: .Some(parts[0].clone()), name: parts[1].clone() },
+        3 => CanonicalName {
+            catalog: .Some(parts[0].clone())
+            schema: .Some(parts[1].clone())
+            name: parts[2].clone()
+        },
+        // Keep server.database.schema.table whole rather than dropping its leading qualifier.
+        _ => CanonicalName { name: name.clone() },
+    }
+}

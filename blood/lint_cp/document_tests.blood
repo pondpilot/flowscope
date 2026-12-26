@@ -1,0 +1,103 @@
+namespace flowscope
+
+priv fn cp_test_doc(sql: str, dialect: str, config: str) -> LintInput fails { std.json.Bad } {
+    let tokens = lex_primary(sql, dialect)
+    let tokenizer_fallback = lex_failed(tokens, dialect)
+    tokens.retain { t => t.kind != "comment" }
+    LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), tokens, tokenizer_fallback,
+        spans: statement_spans(sql, dialect), config: std.json.Value.parse(config)?,
+    }
+}
+
+priv fn cp_test_document(doc: LintInput, mut issues: Vec<Issue>) {
+    lint_cp(doc, mut issues)
+    issues.retain { issue => issue.code != "LINT_CP_002" }
+}
+
+priv fn cp_test_fixed(sql: str, issues: Vec<Issue>, code: str) -> str {
+    let fixed: str = ""
+    let cursor: u64 = 0
+    for issue in issues {
+        if issue.code != code { continue }
+        let .Some(fix) = issue.autofix else { continue }
+        for edit in fix.edits {
+            fixed.push(sql[cursor..edit.span.start])
+            fixed.push(edit.replacement)
+            cursor = edit.span.end
+        }
+    }
+    fixed.push(sql[cursor..])
+    move fixed
+}
+
+test "capitalisation keyword edits share a document issue with absolute byte ranges" {
+    let sql = "SELECT 'é from', t.where, t. group FROM t; select a from t -- where"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "generic", "{}")?, mut issues)
+    assert issues.len() == 1
+    assert issues[0].code == "LINT_CP_001"
+    assert issues[0].statement_index == .Some(0)
+    assert issues[0].span.is_none()
+    let .Some(fix) = issues[0].autofix else { fail NotFound {} }
+    assert fix.edits.len() == 2
+    assert fix.applicability == "safe"
+    assert fix.edits[0].span.start == sql.find("select")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT 'é from', t.where, t. group FROM t; SELECT a FROM t -- where"
+}
+
+test "capitalisation functions skip SQL clauses, qualified calls, type precision and comments" {
+    let sql = "SELECT count(*), x.FOO(a), DATE(ts), a = ANY(b), CURRENT_DATE FROM t WHERE x IN (1,2) AND EXISTS (SELECT 1)"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "generic", "{}")?, mut issues)
+    assert issues.len() == 3
+    for issue in issues {
+        assert issue.code == "LINT_CP_003"
+        let .Some(fix) = issue.autofix else { fail NotFound {} }
+        assert fix.edits.len() == 1
+        assert issue.span == .Some(fix.edits[0].span)
+    }
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "SELECT count(*), x.FOO(a), date(ts), a = any(b), current_date FROM t WHERE x IN (1,2) AND EXISTS (SELECT 1)"
+}
+
+test "capitalisation literals use first all-upper or all-lower form, even across statements" {
+    let sql = "SELECT True, NULL; SELECT true, false, 'null' -- FALSE"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "generic", "{}")?, mut issues)
+    assert issues.len() == 3
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "SELECT TRUE, NULL; SELECT TRUE, FALSE, 'null' -- FALSE"
+}
+
+test "capitalisation types distinguish precision, casts, constructors and declared types" {
+    let sql = "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x INT, y varchar(8), z MOOD); SELECT DATE(x), ARRAY[]::text[], CAST(x AS DATE) FROM t"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "postgres", "{}")?, mut issues)
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x int, y varchar(8), z mood); SELECT DATE(x), ARRAY[]::text[], CAST(x AS DATE) FROM t"
+}
+
+test "capitalisation report-only extended styles and literal option fallback" {
+    let sql = "SELECT NULL, TRUE, a::TEXT, COUNT(*) FROM t"
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"camel"},"CP03":{"extended_capitalisation_policy":"camelcase"},"CP04":{"capitalisation_policy":"lowercase","ignore_words":true},"CP05":{"extended_capitalisation_policy":"snake"}}}"#
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "generic", config)?, mut issues)
+    assert issues.len() == 4
+    assert issues[0].autofix.is_none()
+    assert issues[3].autofix.is_none()
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "SELECT NULL, TRUE, a::TEXT, cOUNT(*) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "SELECT null, TRUE, a::TEXT, COUNT(*) FROM t"
+}
+
+test "capitalisation infers templated function style from rendered SQL and fixes the source spelling" {
+    let sql = "SELECT\n    {{ \"greatest(a, b)\" }},\n    GREATEST(i, j)\n"
+    let doc = cp_test_doc(sql, "ansi", "{}")?
+    doc.rendered_tokens = lex("SELECT\n    greatest(a, b),\n    GREATEST(i, j)\n", "ansi")
+    let issues: Vec<Issue> = []
+    cp_test_document(doc, mut issues)
+    assert issues.len() == 1
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "SELECT\n    {{ \"greatest(a, b)\" }},\n    greatest(i, j)\n"
+
+    doc.config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"ignore_templated_areas":true}}}"#)?
+    issues.clear()
+    cp_test_document(doc, mut issues)
+    assert issues.is_empty()
+}

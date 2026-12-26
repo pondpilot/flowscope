@@ -1,0 +1,284 @@
+namespace flowscope
+
+priv fn val_arguments(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let array = p.i >= 2 && p.t[p.i - 2].word("ARRAY") &&
+        p.dialect != "clickhouse" && p.dialect != "databricks"
+    if p.dialect == "snowflake" && (val_key(p) is "SELECT" | "WITH") {
+        val_derived(mut p)?
+        return
+    }
+    // ARRAY first tries a complete query, including the final ')'. A
+    // regular call can still use e.g. SELECT, TABLE or VALUES as a name.
+    // Keep the query error if neither grammar accepts the arguments.
+    if array && val_query_start(p) {
+        let .Err(primary) = try val_query_alternative(mut p, true) else { return }
+        if primary.text == "recursion limit exceeded" { fail primary }
+        if (try val_normal_arguments(mut p)) is .Err(error) {
+            if error.text == "recursion limit exceeded" { fail error }
+            fail primary
+        }
+        return
+    }
+    let start = p.i
+    if (try val_normal_arguments(mut p)) is .Err(error) {
+        if !array || error.text == "recursion limit exceeded" { fail error }
+        p.i = start
+        fail val_expected(p, "SELECT, VALUES, or a subquery in the query body")
+    }
+}
+
+priv fn val_normal_arguments(mut p: ValParser) fails { ValError } {
+    let nulls = val_argument_list(mut p)?
+    val_call_suffix(mut p, nulls)?
+}
+
+// The optional parameter list of a ClickHouse aggregate has exactly
+// the same grammar as its arguments. Report null treatment to the caller.
+priv fn val_argument_list(mut p: ValParser) -> bool fails { ValError } {
+    val_json_clauses(mut p)?
+    if val_take(mut p, ")") { return false }
+    if val_key(p) == "ALL" && val_next(p) == "DISTINCT" {
+        fail val_error(p, "Cannot specify both ALL and DISTINCT")
+    }
+    if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+    val_function_arg(mut p)?
+    val_argument_clauses(mut p)?
+}
+
+// Continue a normal call after its first argument. Several keyword
+// expressions also accept this syntax if the specialized grammar fails.
+priv fn val_arguments_tail(mut p: ValParser) fails { ValError } {
+    let nulls = val_argument_clauses(mut p)?
+    val_call_suffix(mut p, nulls)?
+}
+
+priv fn val_argument_clauses(mut p: ValParser) -> bool fails { ValError } {
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_function_arg(mut p)?
+    }
+    let nulls = false
+    if p.dialect is "generic" | "bigquery" | "snowflake" | "oracle" {
+        nulls = val_null_treatment(mut p)?
+    }
+    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "LIMIT") { val_expr(mut p)? }
+    if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "HAVING") {
+        if !val_take(mut p, "MIN") && !val_take(mut p, "MAX") {
+            fail val_expected(p, "one of MIN or MAX")
+        }
+        val_expr(mut p)?
+    }
+    if (p.dialect == "generic" || p.dialect == "mysql") && val_take(mut p, "SEPARATOR") {
+        val_value(mut p)?
+    }
+    if val_pair(mut p, "ON", "OVERFLOW") { val_overflow(mut p)? }
+    val_json_clauses(mut p)?
+    val_need(mut p, ")")?
+    nulls
+}
+
+priv fn val_null_treatment(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "IGNORE") && !val_take(mut p, "RESPECT") { return false }
+    val_need(mut p, "NULLS")?
+    true
+}
+
+priv fn val_call_suffix(mut p: ValParser, nulls: bool) fails { ValError } {
+    let inside = nulls
+    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "(") {
+        inside = val_argument_list(mut p)?
+    }
+    if val_pair(mut p, "WITHIN", "GROUP") {
+        val_need(mut p, "(")?
+        val_need(mut p, "ORDER")?
+        val_need(mut p, "BY")?
+        val_order_list(mut p)?
+        val_need(mut p, ")")?
+    }
+    if val_filter_dialect(p.dialect) && val_take(mut p, "FILTER") {
+        let filter = p.i - 1
+        if val_take(mut p, "(") && val_take(mut p, "WHERE") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        } else {
+            // sqlparser consumes the prefix even if WHERE never arrives.
+            for i in filter..p.i { p.partial_filters.push(i) }
+        }
+    }
+    if !inside { let _ = val_null_treatment(mut p)? }
+    if val_take(mut p, "OVER") {
+        if val_key(p) == "(" { val_window(mut p)? } else { val_ident(mut p)? }
+    }
+}
+
+priv fn val_overflow(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ERROR") { return }
+    val_need(mut p, "TRUNCATE")?
+    if val_kind(p, "string") { val_expr(mut p)? }
+    else if val_key(p) != "WITH" && val_key(p) != "WITHOUT" {
+        fail val_expected(p, "either filler, WITH, or WITHOUT in LISTAGG")
+    }
+    if !val_take(mut p, "WITH") && !val_take(mut p, "WITHOUT") {
+        fail val_expected(p, "either WITH or WITHOUT in LISTAGG")
+    }
+    val_need(mut p, "COUNT")?
+}
+
+priv fn val_date_field(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WEEK") {
+        if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "(") {
+            val_ident(mut p)?
+            val_need(mut p, ")")?
+        }
+        return
+    }
+    let custom = (p.dialect is "generic" | "postgres" | "snowflake") &&
+        (val_kind(p, "word") || val_kind(p, "quoted"))
+    let quoted = (p.dialect is "generic" | "postgres" | "snowflake" | "redshift" | "duckdb") &&
+        val_plain_literal(p) && p.t[p.i].text.starts_with("'")
+    if !custom && !quoted && !val_interval_unit(p) &&
+        !(val_key(p) is "DAYOFWEEK" | "DAYOFYEAR" | "DATE" | "DATETIME" | "ISOWEEK" |
+          "TIME" | "TIMEZONE_ABBR" | "TIMEZONE_REGION") { fail val_expected(p, "date/time field") }
+    p.i += 1
+}
+
+priv fn val_json_clauses(mut p: ValParser) fails { ValError } {
+    if (val_key(p) == "ABSENT" || val_key(p) == "NULL") &&
+        val_next(p) == "ON" && val_at(p.t, p.i + 2) == "NULL" { p.i += 3 }
+    if val_take(mut p, "RETURNING") { val_type(mut p)? }
+}
+
+priv fn val_argument_assignment(op: str, dialect: str) -> bool {
+    (dialect == "duckdb" && op == "=") ||
+        ((dialect == "generic" || dialect == "duckdb") && op == ":=")
+}
+
+// A failed named argument can still be a keyword expression or a
+// quantified comparison. A dotted prefix needs a second pass only
+// when the wildcard probe failed before entering the scalar expression.
+// Replaying the scalar failure at every nesting level is exponential.
+priv fn val_retry_argument(p: ValParser, start: u64, op: u64, level: u64) -> bool {
+    if (p.t[start].upper is "INTERVAL" | "EXISTS" | "TRIM" | "STRUCT") &&
+        val_keyword_prefix(p, start) { return true }
+    if p.t[start].word("NOT") && p.t[op].word("VALUE") { return true }
+    if !(p.t[op].text is "=" | ":=") { return false }
+    if p.level == level && val_at(p.t, op + 2) == "." { return true }
+    (val_at(p.t, op + 1) is "ANY" | "ALL" | "SOME") &&
+        (val_at(p.t, op + 3) is "SELECT" | "WITH")
+}
+
+priv fn val_function_arg(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    let expr_name = p.dialect == "mssql" || p.dialect == "postgres"
+    if !expr_name && val_ident_at(p) && ((val_next(p) is "=>" | "VALUE") ||
+        val_argument_assignment(val_next(p), p.dialect)) {
+        p.i += 1
+    } else {
+        let wildcard = val_argument_expr(mut p)?
+        if !expr_name { return }
+        // PostgreSQL also treats a qualified star as a scalar expression.
+        if wildcard && (p.dialect != "postgres" || val_at(p.t, start + 1) != "." ||
+            !val_identifier_expr(p.t[start], p.dialect)) { return }
+        if val_key(p) != ":" && val_key(p) != "VALUE" &&
+            (val_key(p) != "=>" || p.dialect == "mssql") { return }
+    }
+    let op = p.i
+    let level = p.level
+    let filters = p.partial_filters.len()
+    p.i += 1
+    if (try val_argument_expr(mut p)) is .Err(e) {
+        if e.text == "recursion limit exceeded" { fail e }
+        let retry = !expr_name && val_retry_argument(p, start, op, level)
+        if !retry && (p.t[op].text is "=" | ":=") { fail e }
+        p.i = if retry { start } else { op }
+        p.level = level
+        p.partial_filters.truncate(filters)
+        if retry { val_expr(mut p)? }
+    }
+}
+
+priv fn val_window(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_kind(p, "quoted") || (val_kind(p, "word") && !completion_keyword(val_key(p))) {
+        p.i += 1
+    }
+    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
+    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, ")") { return }
+    match val_key(p) {
+        "ROWS" | "RANGE" | "GROUPS" => p.i += 1,
+        _ => fail val_read_expected(mut p, "ROWS, RANGE, GROUPS"),
+    }
+    let between = val_take(mut p, "BETWEEN")
+    val_window_bound(mut p)?
+    if between {
+        val_need(mut p, "AND")?
+        val_window_bound(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_window_bound(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "CURRENT", "ROW") { return }
+    if !val_take(mut p, "UNBOUNDED") {
+        // Single-quoted frame bounds use interval grammar without the keyword.
+        if val_plain_literal(p) && p.t[p.i].text.starts_with("'") { val_interval_value(mut p)? }
+        else { val_expr(mut p)? }
+    }
+    if !val_take(mut p, "PRECEDING") && !val_take(mut p, "FOLLOWING") {
+        fail val_expected(p, "PRECEDING or FOLLOWING")
+    }
+}
+
+priv fn val_filter_dialect(dialect: str) -> bool {
+    dialect is "generic" | "postgres" | "duckdb" | "sqlite" | "hive" | "databricks"
+}
+
+// Consult the grammar only for possible partial calls. A derived table
+// can legitimately have the alias FILTER followed by a column list.
+priv fn val_partial_filter_tokens(sql: str, t: [Token], dialect: str) -> Vec<u64> {
+    for i in 1..t.len() {
+        if !t[i].word("FILTER") || t[i - 1].text != ")" ||
+            (val_at(t, i + 1) == "(" && val_at(t, i + 2) == "WHERE") { continue }
+        let p = ValParser { t, sql, dialect }
+        if (try val_statement(mut p)).is_err() { return [] }
+        return move p.partial_filters
+    }
+    []
+}
+
+// Compute byte spans before removing unmatched delimiters. Retain FILTER
+// for expression formatting so a following identifier remains an alias.
+priv fn val_normalize_filter(sql: str, mut tokens: Vec<Token>, dialect: str) {
+    if tokens.is_empty() || !val_filter_dialect(dialect) { return }
+    let last = tokens[tokens.len() - 1]
+    let openings: Vec<u64> = []
+    if last.depth > tokens[0].depth || last.text == "(" {
+        openings = val_partial_filter_tokens(sql, tokens, dialect)
+        openings.retain { i => tokens[i].text == "(" }
+    }
+    if tokens[0].depth == 0 && openings.is_empty() { return }
+    val_remove_filter_tokens(mut tokens, openings)
+}
+
+// An unmatched opening also changes the depth of subsequent statements.
+priv fn val_remove_filter_tokens(mut tokens: Vec<Token>, discarded: Vec<u64>) {
+    let source = std.mem.take(mut tokens)
+    tokens = Vec.with_capacity<Token>(source.len())
+    let depth: u64 = 0
+    let i: u64 = 0
+    let next: u64 = 0
+    for token in move source {
+        if next < discarded.len() && discarded[next] == i {
+            next += 1
+        } else {
+            if token.text == ")" && depth > 0 { depth -= 1 }
+            token.depth = depth
+            if token.text == "(" { depth += 1 }
+            tokens.push(move token)
+        }
+        i += 1
+    }
+}

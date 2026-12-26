@@ -1,0 +1,708 @@
+namespace flowscope
+
+priv fn cv_test(sql: str, dialect: str, code: str, config: str) -> Vec<Issue> fails { std.json.Bad } {
+    let doc = LintInput {
+        sql: sql.clone(), dialect: dialect.clone(), tokens: lex(sql, dialect)
+        spans: split_statements(StatementSplitRequest { sql: sql.clone(), dialect: dialect.clone() }).statements
+        config: std.json.Value.parse(config)?
+    }
+    let issues: Vec<Issue> = []
+    lint_cv(doc, mut issues)
+    issues.filter { issue => issue.code == code }
+}
+
+priv fn cv_default(sql: str, code: str) -> Vec<Issue> fails { std.json.Bad } {
+    cv_test(sql, "generic", code, "{}")?
+}
+
+priv fn cv_fixed(sql: str, issues: Vec<Issue>) -> str {
+    let edits: Vec<IssuePatchEdit> = []
+    for issue in issues {
+        if issue.autofix is .Some(fix) {
+            for edit in fix.edits { edits.push(edit.clone()) }
+        }
+    }
+    edits.sort_by { a, b => if a.span.start < b.span.start { .Less }
+        else if a.span.start > b.span.start { .Greater } else { .Equal } }
+    let cursor: u64 = 0
+    let result = ""
+    for edit in edits {
+        result.push(sql[cursor..edit.span.start])
+        result.push(edit.replacement)
+        cursor = edit.span.end
+    }
+    result.push(sql[cursor..])
+    result
+}
+
+test "CV01 groups mismatches per statement and preserves comments in split operators" {
+    let sql = "SELECT a <> b AND c != d AND e != f; SELECT x != y AND y <> z"
+    let issues = cv_default(sql, "LINT_CV_001")?
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 20, end: 22 })
+    assert issues[1].statement_index == .Some(1)
+    assert cv_fixed(sql, issues) == "SELECT a <> b AND c <> d AND e <> f; SELECT x != y AND y != z"
+    let split = "SELECT a <\n -- keep\n> b"
+    let config = r#"{"ruleConfigs":{"convention.not_equal":{"preferred_not_equal_style":"c_style"}}}"#
+    assert cv_fixed(split, cv_test(split, "generic", "LINT_CV_001", config)?) == "SELECT a !\n -- keep\n= b"
+    assert cv_default("SELECT '!=' WHERE x <> y -- !=", "LINT_CV_001")?.is_empty()
+}
+
+test "CV02 locates nested unqualified calls with UTF-8 document offsets" {
+    let sql = "SELECT '雪'; SELECT nvl(/*a*/IFNULL(x, y), z), s.nvl(a,b) FROM t"
+    let issues = cv_default(sql, "LINT_CV_002")?
+    assert issues.len() == 2
+    assert issues[0].statement_index == .Some(1)
+    assert issues[0].message == "Use 'COALESCE' instead of 'NVL'."
+    assert cv_fixed(sql, issues) == "SELECT '雪'; SELECT COALESCE(/*a*/COALESCE(x, y), z), s.nvl(a,b) FROM t"
+}
+
+test "CV04 counts only integer zero, one and unqualified wildcards" {
+    let sql = "SELECT count(01), COUNT(00), count(1.0), count(id), COUNT(distinct *), count(2)"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_004")?) ==
+        "SELECT count(*), COUNT(*), count(1.0), count(id), COUNT(distinct *), count(2)"
+    let config = r#"{"ruleConfigs":{"CV04":{"prefer_count_1":true,"prefer_count_0":true}}}"#
+    assert cv_fixed(sql, cv_test(sql, "generic", "LINT_CV_004", config)?) ==
+        "SELECT count(01), COUNT(1), count(1.0), count(id), COUNT(distinct 1), count(2)"
+}
+
+test "CV04 only changes the COUNT argument in a DuckDB FROM-first query" {
+    let sql = "FROM sales SELECT count(1, /* keep */), count(1, 2), count(0,)"
+    let issues = cv_test(sql, "duckdb", "LINT_CV_004", "{}")?
+    assert issues.len() == 2
+    assert cv_fixed(sql, issues) == "FROM sales SELECT count(*, /* keep */), count(1, 2), count(*,)"
+}
+
+test "CV07 removes only complete statement wrappers" {
+    let sql = " ((SELECT 1)); SELECT * FROM (SELECT 2) AS x"
+    let issues = cv_default(sql, "LINT_CV_007")?
+    assert issues.len() == 1
+    assert cv_fixed(sql, issues) == " SELECT 1; SELECT * FROM (SELECT 2) AS x"
+    assert cv_default("(SELECT 1) UNION (SELECT 2)", "LINT_CV_007")?.is_empty()
+    assert cv_default("(SELECT 1) ORDER BY 1", "LINT_CV_007")?[0].autofix.is_none()
+}
+
+test "CV06 moves semicolons around comments and respects SQL Server batches" {
+    let sql = "SELECT 1  ; SELECT 2 -- tail\n; SELECT 3"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_006")?) == "SELECT 1; SELECT 2; -- tail\n SELECT 3"
+    let config = r#"{"ruleConfigs":{"CV06":{"require_final_semicolon":true}}}"#
+    let batches = "SELECT 1\nGO\nSELECT 2 -- last\nGO\n"
+    assert cv_fixed(batches, cv_test(batches, "mssql", "LINT_CV_006", config)?) ==
+        "SELECT 1\nGO\nSELECT 2; -- last\nGO\n"
+}
+
+test "CV06 distinguishes multiline SQL from multiline literals and carries indentation" {
+    let config = r#"{"ruleConfigs":{"CV06":{"multiline_newline":true,"require_final_semicolon":true}}}"#
+    let sql = "SELECT 'a\nb';\n  SELECT a\n  FROM b; /* note */\n  SELECT\n    c -- tail\n"
+    let issues = cv_test(sql, "generic", "LINT_CV_006", config)?
+    assert issues.len() == 2
+    assert cv_fixed(sql, issues) == "SELECT 'a\nb';\n  SELECT a\n  FROM b\n  ; /* note */\n  SELECT\n    c -- tail\n  ;"
+    let valid = "SELECT a\nFROM b -- note\n;"
+    assert cv_test(valid, "generic", "LINT_CV_006", config)?.is_empty()
+    let block = "SELECT a\nFROM b /* keep\nthis */\n;"
+    assert cv_fixed(block, cv_test(block, "generic", "LINT_CV_006", config)?) ==
+        "SELECT a\nFROM b\n; /* keep\nthis */\n"
+}
+
+test "CV09 recognizes table, alias and expression names but excludes syntax and data" {
+    let sql = "SELECT 'foo', x AS bar FROM foo; SELECT 1 FROM t FIXME; SELECT todo(x) FROM t"
+    assert cv_default(sql, "LINT_CV_009")?.len() == 3
+    let clean = "WITH foo AS (SELECT 1) SELECT 'bar', CAST(a AS foo) FROM t JOIN u USING (foo) -- FIXME"
+    assert cv_default(clean, "LINT_CV_009")?.is_empty()
+    let config = r#"{"ruleConfigs":{"CV09":{"blocked_words":" item, note ","blocked_regex":["[","^wip_[0-9]+","^tmp_"]}}}"#
+    let matched = "SELECT foo; SELECT item; SELECT WIP_1; SELECT Tmp_A; SELECT 'note'"
+    assert cv_test(matched, "generic", "LINT_CV_009", config)?.len() == 3
+}
+
+test "CV09 checks document regexes once with optional template masking" {
+    let sql = "SELECT 1; SELECT '{{ TODO }}'"
+    let config = r#"{"ruleConfigs":{"CV09":{"blocked_words":[],"blocked_regex":"todo","match_source":true}}}"#
+    assert cv_test(sql, "generic", "LINT_CV_009", config)?.is_empty()
+    let unmasked = r#"{"ruleConfigs":{"core":{"ignore_templated_areas":false},"CV09":{"blocked_words":[],"blocked_regex":"todo","match_source":true}}}"#
+    let issues = cv_test(sql, "generic", "LINT_CV_009", unmasked)?
+    assert issues.len() == 1 && issues[0].statement_index == .Some(0)
+    assert issues[0].severity == "warning" && issues[0].autofix.is_none()
+}
+
+test "CV10 gates dialects and skips typed, dollar-quoted and template text" {
+    let sql = r#"SELECT DATE '2001-01-01', "x", '雪', $$'ignore'$$ -- 'ignore'"#
+    assert cv_default(sql, "LINT_CV_010")?.is_empty()
+    let forced = r#"{"ruleConfigs":{"CV10":{"force_enable":true}}}"#
+    let issues = cv_test(sql, "postgres", "LINT_CV_010", forced)?
+    assert issues.len() == 1
+    assert cv_fixed(sql, issues) == r#"SELECT DATE '2001-01-01', "x", "雪", $$'ignore'$$ -- 'ignore'"#
+    let config = r#"{"ruleConfigs":{"CV10":{"preferred_quoted_literal_style":"double_quotes"}}}"#
+    let template = r#"SELECT '{{ "a string" }}', {{ 'ignored' }}"#
+    let reports = cv_test(template, "bigquery", "LINT_CV_010", config)?
+    assert reports.len() == 1 && reports[0].autofix.is_none()
+}
+
+test "CV10 retains prefixes and avoids introducing extra escapes" {
+    let config = r#"{"ruleConfigs":{"CV10":{"preferred_quoted_literal_style":"double"}}}"#
+    let sql = r#"SELECT r'a"b', R'a\"b', b'c', '''x''', 'a"b', "x\'y", 'it\'s'"#
+    let issues = cv_test(sql, "bigquery", "LINT_CV_010", config)?
+    assert issues.len() == 5
+    assert cv_fixed(sql, issues) == r#"SELECT r'a"b', R"a\"b", b"c", """x""", 'a"b', "x'y", "it's""#
+    let consistent = r#"SELECT 'a', b"b"; SELECT "b", r'a'"#
+    assert cv_fixed(consistent, cv_test(consistent, "mysql", "LINT_CV_010", "{}")?) ==
+        r#"SELECT 'a', b'b'; SELECT "b", r"a""#
+}
+
+test "CV03 collects nested projection commas, including wildcard and comments" {
+    let sql = "SELECT (SELECT *, FROM t) AS x, /* comma */ FROM u"
+    let issues = cv_default(sql, "LINT_CV_003")?
+    assert issues.len() == 1 && issues[0].severity == "warning"
+    assert cv_fixed(sql, issues) == "SELECT (SELECT * FROM t) AS x /* comma */ FROM u"
+    let config = r#"{"ruleConfigs":{"CV03":{"select_clause_trailing_comma":"REQUIRE"}}}"#
+    let required = "SELECT a, b FROM t; SELECT 1"
+    let reports = cv_test(required, "generic", "LINT_CV_003", config)?
+    assert reports.len() == 2 && reports[1].autofix.is_none()
+    assert cv_fixed(required, reports) == "SELECT a, b, FROM t; SELECT 1"
+    let projected = "SELECT count(1) FROM t"
+    let insert = cv_test(projected, "generic", "LINT_CV_003", config)?
+    assert insert[0].span == .Some(cv_point(15))
+    assert cv_fixed(projected, insert) == "SELECT count(1), FROM t"
+}
+
+test "CV05 rewrites both operand orders, retaining null case and expression formatting" {
+    let sql = "SELECT NULL <> t.a, t.b = null, a+2 != Null FROM t WHERE lower(c)=NULL"
+    let issues = cv_default(sql, "LINT_CV_005")?
+    assert issues.len() == 4
+    assert cv_fixed(sql, issues) ==
+        "SELECT t.a IS NOT NULL, t.b is null, a + 2 IS NOT NULL FROM t WHERE lower(c) IS NULL"
+    assert cv_default("SELECT x IS NULL, y IS NOT NULL, z = NULL::int, x <> (NULL)", "LINT_CV_005")?.is_empty()
+    let update = "UPDATE items SET a=NULL, b = c = NULL WHERE d = null"
+    assert cv_fixed(update, cv_default(update, "LINT_CV_005")?) ==
+        "UPDATE items SET a=NULL, b = c IS NULL WHERE d is null"
+}
+
+test "CV05 preserves UTF-8 offsets and does not treat comparisons inside literals as SQL" {
+    let sql = "SELECT 'x = null'; SELECT 1 FROM t WHERE 雪 = NULL AND (x != null)"
+    let issues = cv_default(sql, "LINT_CV_005")?
+    assert issues.len() == 2 && issues[0].statement_index == .Some(1)
+    assert cv_fixed(sql, issues) == "SELECT 'x = null'; SELECT 1 FROM t WHERE 雪 IS NULL AND (x is not null)"
+}
+
+test "CV11 consistent mode converts chains and treats style arguments and comments as report-only" {
+    let sql = "SELECT cast(1 as text), convert(int, 2, 126), 3::int::text, convert(int, /* keep */ 4)"
+    let issues = cv_default(sql, "LINT_CV_011")?
+    assert issues.len() == 3 && issues[0].autofix.is_none() && issues[2].autofix.is_none()
+    assert issues[1].span.is_none()
+    if issues[1].autofix is .Some(fix) { assert fix.applicability == "unsafe" }
+    assert cv_fixed(sql, issues) ==
+        "SELECT cast(1 as text), convert(int, 2, 126), cast(cast(3 as int) as text), convert(int, /* keep */ 4)"
+    assert cv_default("SELECT 'x::int', CAST(1 AS text), convert(amount, int)", "LINT_CV_011")?.is_empty()
+}
+
+test "CV11 explicit policies preserve type text and arithmetic precedence" {
+    let shorthand = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"shorthand"}}}"#
+    let sql = "select cast(day_col||' 11:00:00' as timestamp), convert(int, 4), TRY_CAST(t.a AS FLOAT)"
+    assert cv_fixed(sql, cv_test(sql, "generic", "LINT_CV_011", shorthand)?) ==
+        "select (day_col||' 11:00:00')::timestamp, 4::int, t.a::FLOAT"
+    let convert = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"convert"}}}"#
+    let chain = "select 100::int::text, cast(a as decimal(9,2))"
+    assert cv_fixed(chain, cv_test(chain, "generic", "LINT_CV_011", convert)?) ==
+        "select convert(text, convert(int, 100)), convert(decimal(9,2), a)"
+    let cast = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"cast"}}}"#
+    let nested = "select (trim(value:Longitude::varchar))::double, col:a.b:c::varchar"
+    assert cv_fixed(nested, cv_test(nested, "snowflake", "LINT_CV_011", cast)?) ==
+        "select cast((trim(cast(value:Longitude as varchar))) as double), cast(col:a.b:c as varchar)"
+    let mixed = "SELECT CAST(a AS INT)::TEXT FROM t"
+    assert cv_fixed(mixed, cv_default(mixed, "LINT_CV_011")?) == "SELECT cast(CAST(a AS INT) as TEXT) FROM t"
+    assert cv_fixed(mixed, cv_test(mixed, "generic", "LINT_CV_011", shorthand)?) == "SELECT a::INT::TEXT FROM t"
+    assert cv_fixed(mixed, cv_test(mixed, "generic", "LINT_CV_011", convert)?) ==
+        "SELECT convert(TEXT, convert(INT, a)) FROM t"
+}
+
+test "CV08 visits derived, nested and CTE joins but not scalar subqueries" {
+    let sql = "WITH c AS (SELECT * FROM a RIGHT JOIN b ON a.id=b.id) SELECT * FROM c RIGHT OUTER JOIN (SELECT * FROM x RIGHT SEMI JOIN y ON x.id=y.id) t ON c.id=t.id"
+    let issues = cv_default(sql, "LINT_CV_008")?
+    assert issues.len() == 3 && issues[0].span.is_none() && issues[0].autofix.is_none()
+    let scalar = "SELECT * FROM t WHERE EXISTS (SELECT * FROM x RIGHT JOIN y ON x.a=y.b)"
+    assert cv_default(scalar, "LINT_CV_008")?.is_empty()
+    let nested = "SELECT * FROM a JOIN (b RIGHT JOIN c ON b.id=c.id) ON a.id=b.id"
+    assert cv_default(nested, "LINT_CV_008")?.len() == 1
+}
+
+test "CV12 attaches qualified equalities to each bare join and keeps the original filters" {
+    let sql = "SELECT * FROM a x JOIN b AS y INNER JOIN c z WHERE x.id=y.id AND x.k=y.k AND y.id=z.id AND x.val BETWEEN 1 AND 4 ORDER BY z.id"
+    let issues = cv_default(sql, "LINT_CV_012")?
+    assert issues.len() == 1 && issues[0].span.is_none() && issues[0].severity == "warning"
+    assert cv_fixed(sql, issues) ==
+        "SELECT * FROM a x JOIN b AS y ON x.id = y.id AND x.k = y.k INNER JOIN c z ON y.id = z.id WHERE x.val BETWEEN 1 AND 4 ORDER BY z.id"
+    let qualified = "SELECT a.x FROM schema.a JOIN schema.b WHERE (schema.a.x = schema.b.y) AND schema.a.x = 3"
+    assert cv_fixed(qualified, cv_default(qualified, "LINT_CV_012")?) ==
+        "SELECT a.x FROM schema.a JOIN schema.b ON (schema.a.x = schema.b.y) WHERE schema.a.x = 3"
+}
+
+test "CV12 reports ambiguous predicates without edits and rejects partially matched join chains" {
+    for predicate in ["x=y", "a.x<>b.x", "a.x=b.x OR a.y=b.y", "(a.x=b.x AND b.x=2)"] {
+        let issues = cv_default("SELECT * FROM a JOIN b WHERE $predicate", "LINT_CV_012")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    for sql in [
+        "SELECT * FROM a JOIN b JOIN c WHERE a.x=b.x AND b.y>1",
+        "SELECT * FROM a JOIN b USING(id) WHERE a.x=b.x",
+        "SELECT * FROM a NATURAL JOIN b WHERE a.x=b.x",
+        "SELECT * FROM a LEFT JOIN b ON a.x=b.x WHERE a.y=b.y",
+        "SELECT * FROM a CROSS JOIN b WHERE b.x>3",
+        "SELECT * FROM a JOIN b WHERE a.x + 1 = b.x",
+    ] {
+        assert cv_default(sql, "LINT_CV_012")?.is_empty()
+    }
+    let nested = "SELECT * FROM bar JOIN (foo1 JOIN foo2 ON (foo1.id = foo2.id)) WHERE bar.id = foo1.id"
+    assert cv_fixed(nested, cv_default(nested, "LINT_CV_012")?) ==
+        "SELECT * FROM bar JOIN (foo1 JOIN foo2 ON (foo1.id = foo2.id)) ON bar.id = foo1.id "
+}
+
+test "CV12 deduplicates repeated conditions and leaves explicit joins in place" {
+    let sql = "SELECT * FROM a JOIN b ON a.id=b.id JOIN c WHERE a.id=c.id AND a.id=c.id"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_012")?) ==
+        "SELECT * FROM a JOIN b ON a.id=b.id JOIN c ON a.id = c.id "
+    let overlapping = "SELECT 1 FROM a JOIN b WHERE a.x=b.x AND EXISTS (SELECT 1 FROM x JOIN y WHERE x.k = y.k)"
+    let issues = cv_default(overlapping, "LINT_CV_012")?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+}
+
+test "CV01 handles statementless parser fallback without guessing regular comparisons" {
+    let sql = "SELECT 1 != 2 AND 3 ! /* preserve */ = 4"
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"), spans: []
+        config: std.json.Value.parse(r#"{"ruleConfigs":{"CV01":{"preferred_not_equal_style":"ansi"}}}"#)?
+    }
+    let issues: Vec<Issue> = []
+    lint_cv(doc, mut issues)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(0)
+    assert cv_fixed(sql, issues) == "SELECT 1 != 2 AND 3 < /* preserve */ > 4"
+}
+
+test "CV05 distinguishes SQL Server name and variable assignments from comparisons" {
+    let sql = "SELECT name = NULL, @v = NULL, t.x = NULL FROM t WHERE name = null"
+    let issues = cv_test(sql, "mssql", "LINT_CV_005", "{}")?
+    assert issues.len() == 2
+    assert cv_fixed(sql, issues) == "SELECT name = NULL, @v = NULL, t.x IS NULL FROM t WHERE name is null"
+    assert cv_default("SELECT name = NULL FROM t", "LINT_CV_005")?.len() == 1
+}
+
+test "CV02 never adds a leading comment or earlier statement offset twice" {
+    let sql = "-- café 雪\nSELECT NVL(a, 0); SELECT count(1), nvl(x,2) from u;"
+    let issues = cv_default(sql, "LINT_CV_002")?
+    assert issues.len() == 2
+    let start = "-- café 雪\nSELECT ".len()
+    assert issues[0].span == .Some(Span { start, end: start + 3 })
+    let second = "-- café 雪\nSELECT NVL(a, 0); SELECT count(1), ".len()
+    assert issues[1].span == .Some(Span { start: second, end: second + 3 })
+    assert cv_fixed(sql, issues) == "-- café 雪\nSELECT COALESCE(a, 0); SELECT count(1), COALESCE(x,2) from u;"
+}
+
+test "CV03 never removes a nested function argument separator" {
+    assert cv_default("SELECT COALESCE(x, ARRAY[]::text[]) FROM t", "LINT_CV_003")?.is_empty()
+    let sql = "SELECT convert(text, convert(int, 100)) FROM t"
+    assert cv_default(sql, "LINT_CV_003")?.is_empty()
+    let projected = "SELECT convert(text, convert(int, 100)), FROM t"
+    assert cv_fixed(projected, cv_default(projected, "LINT_CV_003")?) == sql
+    let star = "SELECT my_function(col1, *) FROM my_table"
+    assert cv_test(star, "databricks", "LINT_CV_003", "{}")?.is_empty()
+    let list = "SELECT 17 IN (x,y,z,) FROM t"
+    assert cv_test(list, "duckdb", "LINT_CV_003", "{}")?.is_empty()
+}
+
+test "CV03 checks the projection location before removing a comma in a statement slice" {
+    let code = "LINT_CV_003"
+    assert cv_default("-- lead\nSELECT t.col, FROM t", code)?.is_empty()
+    assert cv_default("SELECT 1;\nSELECT\n a,\n -- next\nFROM t", code)?.is_empty()
+    let aligned = "SELECT '雪'; SELECT\n  a, FROM t"
+    let reports = cv_default(aligned, code)?
+    assert reports.len() == 1 && reports[0].statement_index == .Some(1)
+    assert cv_fixed(aligned, reports) == "SELECT '雪'; SELECT\n  a FROM t"
+    let gap = " SELECT 雪 /* keep */, FROM t"
+    assert cv_fixed(gap, cv_default(gap, code)?) == " SELECT 雪 /* keep */ FROM t"
+    assert cv_default("  SELECT 雪 /* keep */, FROM t", code)?.is_empty()
+    assert cv_default("  SELECT 雪 /* keep */, FROM longer_name", code)?.len() == 1
+}
+
+test "CV03 ignores synthesized string alias spans and preserves complete literal expressions" {
+    let code = "LINT_CV_003"
+    for sql in ["SELECT a AS 'name', FROM t", "SELECT a 'name', FROM t", "SELECT 1 'name', FROM t"] {
+        assert cv_default(sql, code)?.is_empty()
+    }
+    let require = r#"{"ruleConfigs":{"CV03":{"select_clause_trailing_comma":"require"}}}"#
+    assert cv_test("SELECT x AS 'name' FROM t", "generic", code, require)?.is_empty()
+    let sql = "SELECT DATE '2001-01-01', FROM t"
+    assert cv_fixed(sql, cv_default(sql, code)?) == "SELECT DATE '2001-01-01' FROM t"
+    let text = "SELECT 'first' 'second' FROM t"
+    assert cv_fixed(text, cv_test(text, "mysql", code, require)?) == "SELECT 'first' 'second', FROM t"
+}
+
+test "CV03 and join rules follow the entire projection past wildcard EXCEPT" {
+    let sql = "SELECT t.* EXCEPT (x), a, FROM t RIGHT JOIN u ON t.id=u.id"
+    let comma = cv_test(sql, "bigquery", "LINT_CV_003", "{}")?
+    assert cv_fixed(sql, comma) == "SELECT t.* EXCEPT (x), a FROM t RIGHT JOIN u ON t.id=u.id"
+    assert cv_test(sql, "bigquery", "LINT_CV_008", "{}")?.len() == 1
+    let require = r#"{"ruleConfigs":{"CV03":{"select_clause_trailing_comma":"require"}}}"#
+    let modified = "SELECT * EXCEPT (x) REPLACE (1 AS y) FROM t"
+    assert cv_fixed(modified, cv_test(modified, "bigquery", "LINT_CV_003", require)?) ==
+        "SELECT * EXCEPT (x) REPLACE (1 AS y), FROM t"
+    let set = "SELECT * FROM t EXCEPT (SELECT a, FROM u)"
+    assert cv_fixed(set, cv_default(set, "LINT_CV_003")?) == "SELECT * FROM t EXCEPT (SELECT a FROM u)"
+    let nested = "SELECT arr[OFFSET(0)].value AS x, FROM t"
+    assert cv_fixed(nested, cv_test(nested, "bigquery", "LINT_CV_003", "{}")?) ==
+        "SELECT arr[OFFSET(0)].value AS x FROM t"
+}
+
+test "CV05 consumes the full function or cast and leaves comments alone" {
+    let sql = "SELECT NULL = coalesce(a,0), (x+y) != NULL, CAST(x AS int) = NULL FROM t"
+    let issues = cv_default(sql, "LINT_CV_005")?
+    assert issues.len() == 3
+    assert issues[0].span == .Some(Span { start: 7, end: 27 })
+    assert cv_fixed(sql, issues) ==
+        "SELECT coalesce(a, 0) IS NULL, (x + y) IS NOT NULL, CAST(x AS INT) IS NULL FROM t"
+    let comment = "SELECT x /* keep */ = NULL"
+    assert cv_default(comment, "LINT_CV_005")?[0].autofix.is_none()
+}
+
+test "CV11 limits parenthesized shorthand fallback to its own statement" {
+    let sql = "select (trim(value:Longitude::varchar))::double as longitude;\nselect col:a.b:c::varchar as bar;\n"
+    let cast = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"cast"}}}"#
+    let issues = cv_test(sql, "snowflake", "LINT_CV_011", cast)?
+    assert issues.len() == 2 && issues[0].statement_index == .Some(0) && issues[1].statement_index == .Some(1)
+    assert cv_fixed(sql, issues) ==
+        "select cast((trim(cast(value:Longitude as varchar))) as double) as longitude;\nselect cast(col:a.b:c as varchar) as bar;\n"
+}
+
+test "CV12 moves complete predicates without leaving a dangling delimiter or suffix" {
+    let sql = "SELECT * FROM a JOIN b WHERE (a.id=b.id)"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_012")?) == "SELECT * FROM a JOIN b ON (a.id = b.id) "
+    let filtered = "SELECT * FROM a JOIN b WHERE a.id = b.id AND b.v IS NOT NULL"
+    assert cv_fixed(filtered, cv_default(filtered, "LINT_CV_012")?) ==
+        "SELECT * FROM a JOIN b ON a.id = b.id WHERE b.v IS NOT NULL"
+    let comment = "SELECT * FROM a JOIN b WHERE a.id /* keep */ = b.id AND b.v IS NOT NULL"
+    assert cv_default(comment, "LINT_CV_012")?[0].autofix.is_none()
+}
+
+test "CV09 reads rendered identifiers while source regexes use the original template" {
+    let sql = "{{ \"select\" }} a\nFROM foo\nWHERE 1; SELECT {{ bar }}; SELECT {{ name }}"
+    let rendered = "select a\nFROM foo\nWHERE 1; SELECT 1; SELECT FIXME"
+    for ignore in ["false", "true"] {
+        let doc = LintInput {
+            sql: rendered.clone(), dialect: "ansi", tokens: lex(rendered, "ansi")
+            spans: statement_spans(rendered, "ansi"), is_templated: true
+            source_sql: .Some(sql.clone())
+            config: std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"ignore_templated_areas\":$ignore}}}")?
+        }
+        let issues: Vec<Issue> = []
+        lint_cv(doc, mut issues)
+        let reports = issues.filter { issue => issue.code == "LINT_CV_009" }
+        assert reports.len() == 2 && reports[0].statement_index == .Some(0) && reports[1].statement_index == .Some(2)
+        doc.config = std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"ignore_templated_areas\":$ignore},\"CV09\":{\"blocked_words\":[],\"blocked_regex\":\"bar\",\"match_source\":true}}}")?
+        issues.clear()
+        lint_cv(doc, mut issues)
+        let matches = issues.filter { issue => issue.code == "LINT_CV_009" }
+        assert matches.len() == (if ignore == "true" { 0 } else { 1 })
+    }
+}
+
+test "CV01 split operators inside quoted text and comments are not editable operators" {
+    let sql = "SELECT 'a < > b', x != y, \"< >\" -- < >"
+    let config = r#"{"ruleConfigs":{"CV01":{"preferred_not_equal_style":"c_style"}}}"#
+    assert cv_test(sql, "generic", "LINT_CV_001", config)?.is_empty()
+}
+
+test "CV02 and CV04 exclude table names, column lists and window specifications" {
+    let sql = "INSERT INTO nvl(a,b) SELECT COUNT(1) OVER (ORDER BY IFNULL(x,0)), z FROM f(COUNT(1), nvl(x,0))"
+    assert cv_default(sql, "LINT_CV_002")?.is_empty()
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_004")?) ==
+        "INSERT INTO nvl(a,b) SELECT COUNT(*) OVER (ORDER BY IFNULL(x,0)), z FROM f(COUNT(1), nvl(x,0))"
+    let counts = "SELECT count(1L), count(1 ORDER BY a), COUNT(1,2) FROM t"
+    assert cv_fixed(counts, cv_default(counts, "LINT_CV_004")?) ==
+        "SELECT count(*), count(* ORDER BY a), COUNT(1,2) FROM t"
+}
+
+test "CV05 keeps repeated assignments and names following OVER" {
+    let update = "UPDATE t SET x=NULL, y = NULL, z = a = NULL WHERE other = NULL"
+    assert cv_fixed(update, cv_default(update, "LINT_CV_005")?) ==
+        "UPDATE t SET x=NULL, y = NULL, z = a IS NULL WHERE other IS NULL"
+    let sql = "SELECT NULL = sum(x) OVER w AS flag FROM t"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_005")?) == "SELECT sum(x) OVER w IS NULL AS flag FROM t"
+    assert cv_default("SELECT x IS NOT NULL != 1", "LINT_CV_005")?.is_empty()
+}
+
+test "CV06 preserves block comments on both sides of a moved terminator" {
+    let sql = "SELECT\n    1 /* keep */ ; /* after */"
+    let config = r#"{"ruleConfigs":{"CV06":{"multiline_newline":true}}}"#
+    assert cv_fixed(sql, cv_test(sql, "generic", "LINT_CV_006", config)?) ==
+        "SELECT\n    1\n; /* keep */  /* after */"
+}
+
+test "CV09 ignores wildcard qualifiers, CTE definitions and unvisited table arguments" {
+    let sql = "WITH foo(id) AS (SELECT 1) SELECT bar.t.* FROM s.f(FIXME) AS t"
+    assert cv_default(sql, "LINT_CV_009")?.is_empty()
+    assert cv_default("SELECT bar.t.x FROM t", "LINT_CV_009")?.len() == 1
+}
+
+test "CV09 skips wildcard options without hiding other projections or set operands" {
+    let code = "LINT_CV_009"
+    let sql = "SELECT t.* EXCEPT(foo) REPLACE (IFNULL(x,0) AS bar) FROM t"
+    assert cv_test(sql, "bigquery", code, "{}")?.is_empty()
+    assert cv_test(sql, "bigquery", "LINT_CV_002", "{}")?.is_empty()
+    assert cv_test("SELECT * REPLACE (foo AS x) FROM t", "bigquery", code, "{}")?.is_empty()
+    assert cv_test("SELECT AS VALUE * REPLACE (foo AS x) FROM t", "bigquery", code, "{}")?.is_empty()
+    assert cv_test("SELECT * EXCLUDE foo RENAME x AS bar FROM t", "snowflake", code, "{}")?.is_empty()
+    for query in [
+        "SELECT * EXCEPT(x), foo FROM t",
+        "SELECT * REPLACE (1 AS x) FROM foo",
+        "SELECT * FROM t EXCEPT (SELECT foo FROM u)",
+        "SELECT a * REPLACE(foo, 'x', 'y') FROM t",
+        "SELECT value * REPLACE(foo, 'x', 'y') FROM t",
+    ] {
+        assert cv_test(query, "bigquery", code, "{}")?.len() == 1
+    }
+}
+
+test "Convention expression rules skip array elements and subscripts and resume after the bracket" {
+    let sql = "SELECT ARRAY[ARRAY[COUNT(1)]], COUNT(1) FROM t"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_004")?) == "SELECT ARRAY[ARRAY[COUNT(1)]], COUNT(*) FROM t"
+    let literal = "SELECT x[ABS(NVL(y,0))], NVL(y,0) FROM t"
+    assert cv_fixed(literal, cv_default(literal, "LINT_CV_002")?) ==
+        "SELECT x[ABS(NVL(y,0))], COALESCE(y,0) FROM t"
+    let comparison = "SELECT ARRAY[1,x=NULL,2], x=NULL FROM t"
+    assert cv_fixed(comparison, cv_default(comparison, "LINT_CV_005")?) ==
+        "SELECT ARRAY[1,x=NULL,2], x IS NULL FROM t"
+    let operators = "SELECT ARRAY[x<>1], f(x<>1).a, x!=2, x<>3 FROM t"
+    assert cv_fixed(operators, cv_default(operators, "LINT_CV_001")?) ==
+        "SELECT ARRAY[x<>1], f(x<>1).a, x!=2, x!=3 FROM t"
+    let casts = "SELECT ARRAY[CAST(x AS INT), y::text], x[0]::text, CAST(z AS INT)"
+    assert cv_fixed(casts, cv_default(casts, "LINT_CV_011")?) ==
+        "SELECT ARRAY[CAST(x AS INT), y::text], x[0]::text, z::INT"
+}
+
+test "CV09 distinguishes field and subscript expressions from qualified identifiers" {
+    let code = "LINT_CV_009"
+    let paths = "SELECT bar::array[0], foo::variant:field::array[0]::string, value:thing[4].bar.baz[0].foo::bigint FROM t"
+    assert cv_test(paths, "snowflake", code, "{}")?.is_empty()
+    let fields = "SELECT a.inner_array[0].foo, try_element_at(a.inner_array, 1).foo, f(foo).x FROM t"
+    assert cv_test(fields, "databricks", code, "{}")?.is_empty()
+    assert cv_default("SELECT a.foo[0], foo.a[0], x[idx + bar], ARRAY[x, foo] FROM t", code)?.is_empty()
+    assert cv_default("SELECT (SELECT foo FROM u).value, CAST(x AS s.bar) FROM t", code)?.is_empty()
+    assert cv_default("SELECT (SELECT foo FROM u) AS value FROM t", code)?.len() == 1
+    assert cv_test("SELECT foo::int[2] FROM t", "postgres", code, "{}")?.len() == 1
+    for query in ["SELECT a.foo", "SELECT foo::int", "SELECT a[0] AS foo", "SELECT x:foo AS bar"] {
+        assert cv_test(query, "snowflake", code, "{}")?.len() == 1
+    }
+}
+
+test "CV09 visits DML expressions and SELECT aliases but skips RETURNING aliases" {
+    let code = "LINT_CV_009"
+    for prefix in ["DELETE FROM t WHERE a > 0", "UPDATE t SET a=1", "INSERT INTO t VALUES (1)"] {
+        let sql = "$prefix RETURNING id foo, id_2 AS bar"
+        assert cv_test(sql, "sqlite", code, "{}")?.is_empty()
+        for expression in ["foo", "t.foo", "id + foo", "f(foo) AS x", "(SELECT 1 AS foo)"] {
+            assert cv_test("$prefix RETURNING $expression", "sqlite", code, "{}")?.len() == 1
+        }
+    }
+    assert cv_default("INSERT INTO t SELECT x AS foo FROM u RETURNING id", code)?.len() == 1
+    assert cv_default("UPDATE t AS foo SET a=1 RETURNING id", code)?.is_empty()
+    assert cv_default("UPDATE t AS foo SET a=foo.x RETURNING id", code)?.len() == 1
+    assert cv_default("UPDATE t SET a=1 FROM u AS foo WHERE t.id=u.id", code)?.is_empty()
+    assert cv_default("WITH c AS (SELECT 1) UPDATE t SET foo=1", code)?.is_empty()
+    assert cv_default("WITH c AS (SELECT 1) SELECT x, foo=1 FROM t", code)?.len() == 1
+    assert cv_test("WITH c AS (SELECT 1) SELECT x, foo=1 FROM t", "mssql", code, "{}")?.len() == 1
+    let output = "MERGE INTO t USING u ON t.id=u.id WHEN MATCHED THEN DELETE OUTPUT"
+    assert cv_test("$output foo", "mssql", code, "{}")?.len() == 1
+    assert cv_test("$output x AS foo", "mssql", code, "{}")?.is_empty()
+}
+
+test "CV09 skips assignment and insert targets including qualified and tuple names" {
+    let code = "LINT_CV_009"
+    let merge = "MERGE INTO t USING u ON t.id=u.id WHEN NOT MATCHED THEN INSERT"
+    for sql in [
+        "UPDATE t SET t.foo=1, bar.x=2",
+        "WITH c AS (SELECT 1) UPDATE t SET (x, foo)=(1,2)",
+        "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE foo=1, t.bar=2",
+        "$merge (x, foo) VALUES (1,2)",
+    ] {
+        assert cv_default(sql, code)?.is_empty()
+    }
+    assert cv_default("UPDATE t SET t.x=u.foo", code)?.len() == 1
+    assert cv_default("$merge (x, y) VALUES (1,foo)", code)?.len() == 1
+}
+
+test "Convention rules visit derived USING queries but skip JOIN key lists" {
+    let sql = "-- note\nMERGE INTO t USING (SELECT NVL(x,0) AS y FROM u) s ON (t.id=s.id) WHEN MATCHED THEN DELETE"
+    assert cv_fixed(sql, cv_test(sql, "oracle", "LINT_CV_002", "{}")?) ==
+        "-- note\nMERGE INTO t USING (SELECT COALESCE(x,0) AS y FROM u) s ON (t.id=s.id) WHEN MATCHED THEN DELETE"
+    let code = "LINT_CV_009"
+    for query in ["SELECT foo FROM u", "SELECT x FROM foo", "SELECT 1 AS foo", "VALUES (foo)"] {
+        assert cv_default("DELETE FROM t USING ($query) s WHERE t.id=s.id", code)?.len() == 1
+    }
+    assert cv_default("SELECT * FROM t JOIN u USING (foo, x)", code)?.is_empty()
+}
+
+test "CV09 visits subquery aliases inside window and filter clauses" {
+    let code = "LINT_CV_009"
+    for query in ["SELECT 1 AS foo FROM t", "SELECT 1 FROM t foo"] {
+        assert cv_default("SELECT count(*) OVER (ORDER BY ($query)) FROM u", code)?.len() == 1
+        assert cv_default("SELECT count(*) FILTER (WHERE ($query)) FROM u", code)?.len() == 1
+    }
+    assert cv_default("SELECT count(*) OVER (ORDER BY (SELECT foo FROM t)) FROM u", code)?.is_empty()
+    assert cv_default("SELECT (SELECT 1 AS foo FROM t).x", code)?.is_empty()
+}
+
+test "CV09 distinguishes string aliases from concatenated, typed and JSON literals" {
+    let code = "LINT_CV_009"
+    let lines = "SELECT 'x'\n'bar'"
+    let commented = "SELECT 'x' -- note\n'bar'"
+    assert cv_test(lines, "redshift", code, "{}")?.is_empty()
+    assert cv_test(commented, "redshift", code, "{}")?.len() == 1
+    for sql in [lines, commented] {
+        assert cv_test(sql, "postgres", code, "{}")?.len() == 1
+        assert cv_test(sql, "mysql", code, "{}")?.is_empty()
+    }
+    assert cv_default("SELECT 'foo' 'x', DATE 'foo', JSON 'bar'", code)?.is_empty()
+    assert cv_test("SELECT JSON_OBJECT ('name' VALUE 'Foo') FROM DUAL", "oracle", code, "{}")?.is_empty()
+    assert cv_test("SELECT JSON_OBJECT ('name' VALUE foo) FROM DUAL", "oracle", code, "{}")?.len() == 1
+}
+
+test "CV09 follows table and function name components but keeps quoted aliases intact" {
+    let code = "LINT_CV_009"
+    for sql in ["SELECT * FROM `project.foo.tbl`", "SELECT `project.foo`(x) FROM t"] {
+        assert cv_test(sql, "bigquery", code, "{}")?.len() == 1
+    }
+    assert cv_test("SELECT `a.foo` AS `a.bar` FROM t", "bigquery", code, "{}")?.is_empty()
+    assert cv_test("SELECT * FROM 'tenant.foo'", "mysql", code, "{}")?.len() == 1
+}
+
+test "CV09 inspects expression keys but skips identifier labels of named arguments" {
+    let code = "LINT_CV_009"
+    let named = "SELECT JSON_OBJECT(foo VALUE 1) FROM t"
+    assert cv_test(named, "oracle", code, "{}")?.is_empty()
+    for dialect in ["postgres", "mssql"] {
+        assert cv_test(named, dialect, code, "{}")?.len() == 1
+        assert cv_test("SELECT JSON_OBJECT('x': foo) FROM t", dialect, code, "{}")?.len() == 1
+        assert cv_test("SELECT f(:foo) FROM t", dialect, code, "{}")?.is_empty()
+    }
+    assert cv_default("SELECT f(foo => x, bar := y)", code)?.is_empty()
+    assert cv_default("SELECT f(x => foo)", code)?.len() == 1
+    assert cv_test("SELECT f(foo=1)", "duckdb", code, "{}")?.is_empty()
+    assert cv_test("SELECT (foo=1)", "duckdb", code, "{}")?.len() == 1
+}
+
+test "CV05 preserves DuckDB named arguments when a call also contains comparisons" {
+    let sql = "SELECT f(x=NULL, y=NULL), f((x=NULL)), f(t.x=NULL) FROM t WHERE x=NULL"
+    assert cv_fixed(sql, cv_test(sql, "duckdb", "LINT_CV_005", "{}")?) ==
+        "SELECT f(x=NULL, y=NULL), f((x IS NULL)), f(t.x IS NULL) FROM t WHERE x IS NULL"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_005")?) ==
+        "SELECT f(x IS NULL, y IS NULL), f((x IS NULL)), f(t.x IS NULL) FROM t WHERE x IS NULL"
+}
+
+test "CV05 preserves complete array and field operands, implicit aliases and comments" {
+    let code = "LINT_CV_005"
+    let sql = "SELECT ARRAY[1,2] = NULL, NULL = ARRAY[1,2] a, NULL = x[1] b, NULL = x 'name' FROM t"
+    assert cv_fixed(sql, cv_default(sql, code)?) ==
+        "SELECT ARRAY[1, 2] IS NULL, ARRAY[1, 2] IS NULL a, x[1] IS NULL b, x IS NULL 'name' FROM t"
+    let nested = "SELECT NULL = arr[OFFSET(0)].value, arr[OFFSET(0)] = NULL FROM t"
+    assert cv_fixed(nested, cv_test(nested, "bigquery", code, "{}")?) ==
+        "SELECT arr[OFFSET(0)].value IS NULL, arr[OFFSET(0)] IS NULL FROM t"
+    let fields = "SELECT NULL = t.from.x, t.order = NULL, NULL = DATE '2020-01-01' FROM t"
+    assert cv_fixed(fields, cv_default(fields, code)?) ==
+        "SELECT t.from.x IS NULL, t.order IS NULL, DATE '2020-01-01' IS NULL FROM t"
+    let note = "SELECT NULL = ARRAY[1, /* preserve */ 2] FROM t"
+    let issues = cv_default(note, code)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+}
+
+test "Convention rules skip operands under collation and time zone expressions" {
+    for sql in [
+        "SELECT foo COLLATE x", "SELECT x COLLATE foo", "SELECT f(foo) COLLATE x",
+        "SELECT foo AT TIME ZONE 'UTC'", "SELECT x AT TIME ZONE foo",
+        "SELECT x AT TIME ZONE f(foo)", "SELECT x LIKE f(foo)", "SELECT * FROM t LIMIT f(foo)",
+    ] {
+        assert cv_default(sql, "LINT_CV_009")?.is_empty()
+    }
+    let sql = "SELECT COUNT(1) COLLATE x, COUNT(1) AT TIME ZONE 'UTC', COUNT(1)"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_004")?) ==
+        "SELECT COUNT(1) COLLATE x, COUNT(1) AT TIME ZONE 'UTC', COUNT(*)"
+}
+
+test "CV09 and CV04 distinguish Hive directory writes from table inserts" {
+    for code in ["LINT_CV_009", "LINT_CV_004"] {
+        let sql = "INSERT OVERWRITE LOCAL DIRECTORY '/path' SELECT count(1) FROM foo"
+        assert cv_test(sql, "hive", code, "{}")?.is_empty()
+        let table = "INSERT OVERWRITE TABLE dest SELECT count(1) FROM foo"
+        assert cv_test(table, "hive", code, "{}")?.len() == 1
+    }
+}
+
+test "CV11 includes the complete call for mixed CAST and TRY_CAST shorthand" {
+    for name in ["CAST", "TRY_CAST"] {
+        let sql = "SELECT $name(amount AS INT)::TEXT FROM t"
+        let issues = cv_default(sql, "LINT_CV_011")?
+        assert issues.len() == 1
+        if issues[0].autofix is .Some(fix) {
+            assert fix.edits[0].span == Span { start: 7, end: sql.len() - 7 }
+        }
+        assert cv_fixed(sql, issues) == "SELECT cast($name(amount AS INT) as TEXT) FROM t"
+    }
+}
+
+test "CV11 preserves typed literals, window expressions and array bases" {
+    let config = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"cast"}}}"#
+    let sql = "SELECT DATE '2001-01-01'::text, SUM(a) OVER w::int, count(*) OVER (PARTITION BY x)::int, x[1][2]::text, [1,2]::text, x IS NOT NULL::int"
+    assert cv_fixed(sql, cv_test(sql, "generic", "LINT_CV_011", config)?) ==
+        "SELECT cast(DATE '2001-01-01' as text), cast(SUM(a) OVER w as int), cast(count(*) OVER (PARTITION BY x) as int), cast(x[1][2] as text), cast([1,2] as text), cast(x IS NOT NULL as int)"
+}
+
+test "CV12 adds ON only after converting a qualified CROSS JOIN to INNER JOIN" {
+    let sql = "SELECT * FROM a CROSS JOIN b WHERE a.x=b.y AND b.z > 0"
+    assert cv_fixed(sql, cv_default(sql, "LINT_CV_012")?) == "SELECT * FROM a INNER JOIN b ON a.x = b.y WHERE b.z > 0"
+}
+
+test "CV02 and CV04 use physical positions in MySQL executable comments" {
+    let sql = "SELECT /*!50000 NVL(x,0) */ FROM t; SELECT /*! COUNT(1) */ FROM t"
+    let tokens = lex_primary(sql, "mysql")
+    tokens.retain { token => token.kind != "comment" }
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "mysql", tokens: move tokens
+        spans: statement_spans(sql, "mysql")
+    }
+    let issues: Vec<Issue> = []
+    lint_cv(doc, mut issues)
+    assert cv_fixed(sql, issues) == "SELECT /*!50000 COALESCE(x,0) */ FROM t; SELECT /*! COUNT(*) */ FROM t"
+}
+
+test "CV05 respects TOP aliases, comparisons and unvisited predicates" {
+    let sql = "SELECT TOP (1) name = NULL, y = NULL, t.x = NULL FROM t WHERE z = NULL"
+    assert cv_fixed(sql, cv_test(sql, "mssql", "LINT_CV_005", "{}")?) ==
+        "SELECT TOP (1) name = NULL, y = NULL, t.x IS NULL FROM t WHERE z IS NULL"
+    let tests = "SELECT (x = NULL) IS TRUE, a = NULL IS NOT FALSE, y LIKE z = NULL"
+    assert cv_default(tests, "LINT_CV_005")?.is_empty()
+    let inside = "SELECT a IN (1,2) = NULL"
+    assert cv_fixed(inside, cv_default(inside, "LINT_CV_005")?) == "SELECT a IN (1, 2) IS NULL"
+}
+
+test "CV08 distinguishes a comma in a SELECT list from a comma in FROM" {
+    let query = "(SELECT x FROM a RIGHT JOIN b ON a.id=b.id) AS k"
+    assert cv_default("SELECT 1, $query", "LINT_CV_008")?.is_empty()
+    assert cv_default("SELECT * FROM t, $query", "LINT_CV_008")?.len() == 1
+}
+
+test "CV11 retains filtered aggregates, field paths and interval qualifiers" {
+    let config = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"cast"}}}"#
+    let sql = "SELECT left(x,1)::int, AVG(x) FILTER (WHERE y=0) OVER (PARTITION BY z)::text, INTERVAL '3' DAY::text"
+    assert cv_fixed(sql, cv_test(sql, "generic", "LINT_CV_011", config)?) ==
+        "SELECT cast(left(x,1) as int), cast(AVG(x) FILTER (WHERE y=0) OVER (PARTITION BY z) as text), cast(INTERVAL '3' DAY as text)"
+    let path = "SELECT payload[0]:b::int, a:b.c[0]:d::text"
+    assert cv_fixed(path, cv_test(path, "snowflake", "LINT_CV_011", config)?) ==
+        "SELECT cast(payload[0]:b as int), cast(a:b.c[0]:d as text)"
+    let shorthand = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"shorthand"}}}"#
+    let concat = "SELECT cast('a'||b AS text)"
+    assert cv_fixed(concat, cv_test(concat, "generic", "LINT_CV_011", shorthand)?) == "SELECT ('a'||b)::text"
+}
+
+test "CV11 avoids invalid compound type arguments to CONVERT" {
+    let config = r#"{"ruleConfigs":{"CV11":{"preferred_type_casting_style":"convert"}}}"#
+    let sql = "SELECT x::double precision, y::int[], z::varchar(30)"
+    let issues = cv_test(sql, "generic", "LINT_CV_011", config)?
+    assert issues.len() == 3 && issues[0].autofix.is_none() && issues[1].autofix.is_none()
+    assert cv_fixed(sql, issues) == "SELECT x::double precision, y::int[], convert(varchar(30), z)"
+}

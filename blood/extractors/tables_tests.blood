@@ -1,0 +1,249 @@
+namespace flowscope
+
+test "extract_tables includes single, joined and schema-qualified tables" {
+    assert extract_tables(parse_sql("SELECT * FROM users")?) == ["users"]
+    let joined = parse_sql("SELECT * FROM users JOIN orders ON users.id = orders.user_id")?
+    assert extract_tables(joined) == ["users", "orders"]
+    assert extract_tables(parse_sql("SELECT * FROM public.users")?) == ["public.users"]
+    let quoted = parse_sql(r#"SELECT * FROM "Db" /* gap */ . "o""t" a, `project.dataset.table`"#)?
+    assert extract_tables(quoted) == [r#""Db"."o""t""#, "`project.dataset.table`"]
+}
+
+test "extract_tables visits nested joins, derived tables and set operands in order" {
+    let joins = parse_sql("SELECT * FROM (t1 JOIN (t2 JOIN t3 USING (k)) USING (k)) g JOIN t4 ON t4.k=g.k, t5")?
+    assert extract_tables(joins) == ["t1", "t2", "t3", "t4", "t5"]
+    let derived = parse_sql("SELECT * FROM (((SELECT * FROM a) UNION ALL (SELECT * FROM b)) AS q NATURAL JOIN c) AS x, d")?
+    assert extract_tables(derived) == ["a", "b", "c", "d"]
+    let set = parse_sql("SELECT * FROM a UNION ALL SELECT * FROM b INTERSECT SELECT * FROM a EXCEPT (SELECT * FROM c)")?
+    assert extract_tables(set) == ["a", "b", "a", "c"]
+    assert extract_tables(parse_sql("SELECT 1 UNION TABLE schema_name.tbl")?) == ["tbl"]
+    let values = parse_sql("SELECT * FROM (VALUES (1) EXCEPT SELECT x FROM t JOIN u USING(x)) d")?
+    assert extract_tables(values) == ["t", "u"]
+}
+
+test "extract_tables skips MySQL index hints before and inside joins" {
+    let sql = "SELECT * FROM `table``name` t USE KEY (idx) LEFT JOIN tbl FORCE INDEX FOR JOIN (idx) ON t.id=tbl.id"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["`table``name`", "tbl"]
+    let update = "UPDATE orders IGNORE INDEX FOR ORDER BY (idx) SET price=1"
+    assert extract_tables(parse_sql_with_dialect(update, "mysql")?) == ["orders"]
+}
+
+test "extract_tables follows joins after PostgreSQL JSON, range and similarity operators" {
+    let sql = "SELECT a.j #- '{1,b}', b.name <% 'cat' FROM foo a JOIN bar b ON a.r &> b.r ORDER BY a.embedding <+> '[3,1,2]' LIMIT 5"
+    assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["foo", "bar"]
+    let retry = "SELECT doc #>> '{field}' FROM docs WHERE doc ?| array['id', 'name']"
+    assert extract_tables(parse_sql(retry)?) == ["docs"]
+}
+
+test "extract_tables follows Snowflake nested joins and trailing table commas" {
+    let sql = "SELECT * FROM a JOIN b JOIN c ON b.x=c.x USING(id) JOIN d ON true, WHERE a.x=1"
+    assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?) == ["a", "b", "c", "d"]
+    let comma = "SELECT * FROM a, b, ORDER BY a.x"
+    assert extract_tables(parse_sql_with_dialect(comma, "snowflake")?) == ["a", "b"]
+}
+
+test "extract_tables renders dialect-specific table names and preserves source offsets" {
+    let sql = r"SELECT * FROM `my\`Id`, my-project.dataset.tbl"
+    let bq = parse_sql_with_dialect(sql, "bigquery")?
+    let name = bq[0].tokens[3]
+    assert name.text == "`my_id`"
+    assert sql[name.start..name.end] == r"`my\`Id`"
+    assert extract_tables(bq) == ["`my_id`", "my-project.dataset.tbl"]
+    let snow = parse_sql_with_dialect("SELECT * FROM identifier('db.schema.x')", "snowflake")?
+    assert extract_tables(snow) == ["identifier('db.schema.x')"]
+    let generated = parse_sql_with_dialect("SELECT * FROM db.identifier('sch').identifier('tbl')", "snowflake")?
+    assert extract_tables(generated) == ["db.identifier('sch').identifier"]
+    let quoted = parse_sql_with_dialect(r#"SELECT * FROM db . "schema" . orders, schema.'my.data'"#, "mysql")?
+    assert extract_tables(quoted) == [r#"db."schema".orders"#, "schema.'my.data'"]
+}
+
+test "extract_tables preserves runs of escaped quotes in object names" {
+    let wrapped = r#"SELECT * FROM """""a"""""."""""b"""""."""""c""""""#
+    let expected = [r#""""a"""."""b"""."""c""""#]
+    for dialect in ["ansi", "snowflake"] {
+        assert extract_tables(parse_sql_with_dialect(wrapped, dialect)?) == expected
+    }
+    let escaped = r#"SELECT * FROM "x\""""c""#
+    assert extract_tables(parse_sql(escaped)?) == [r#""x\""c""#]
+    let mysql = parse_sql_with_dialect(r#"SELECT * FROM 'a\'b', "c\"d""#, "mysql")?
+    assert extract_tables(mysql) == ["'a''b'", r#""c""d""#]
+    let mssql = parse_sql_with_dialect("SELECT * FROM [foo]]bar].[baz]]qux]", "mssql")?
+    assert extract_tables(mssql) == ["[foo]bar].[baz]qux]"]
+}
+
+test "extract_tables omits CTE definitions and expression subqueries" {
+    let cte = parse_sql("WITH active_users AS (SELECT * FROM users WHERE active = true) SELECT * FROM active_users")?
+    assert cte[0].kind == "WITH"
+    assert extract_tables(cte) == ["active_users"]
+    let recursive = parse_sql("WITH RECURSIVE c(a) AS (SELECT id FROM base), d AS (SELECT a FROM c) SELECT * FROM d JOIN c ON c.a=d.a")?
+    assert extract_tables(recursive) == ["d", "c"]
+    let sql = "SELECT (SELECT x FROM a) FROM t JOIN t AS other ON EXISTS (SELECT 1 FROM b) WHERE t.x IN (SELECT x FROM c)"
+    assert extract_tables(parse_sql(sql)?) == ["t", "t"]
+    assert extract_tables(parse_sql("SELECT x IS NOT DISTINCT FROM y FROM z")?) == ["z"]
+    assert extract_tables(parse_sql("SELECT t.from, t.and FROM people t")?) == ["people"]
+    assert extract_tables(parse_sql("SELECT x + FROM y FROM t")?) == ["t"]
+}
+
+test "extract_tables honors a trailing comma after one or more DuckDB CTEs" {
+    let sql = "WITH q AS (SELECT amount FROM sales), SELECT amount FROM q"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["q"]
+    let nested = "SELECT * FROM (WITH a AS (SELECT 1), b AS (SELECT * FROM a), SELECT * FROM b) t"
+    assert extract_tables(parse_sql_with_dialect(nested, "duckdb")?) == ["b"]
+}
+
+test "extract_tables respects contextual keywords in nested joins and expressions" {
+    let joined = parse_sql("SELECT * FROM (update a JOIN b USING (k)) n JOIN c ON n.id=where JOIN d ON c.id=d.id")?
+    assert extract_tables(joined) == ["update", "b", "c", "d"]
+    let projection = parse_sql("SELECT * FROM (SELECT join FROM existing) n")?
+    assert extract_tables(projection) == ["existing"]
+    let update = parse_sql("UPDATE db.and AS t SET x=and FROM src s WHERE t.id=s.id")?
+    assert extract_tables(update) == ["db.and", "src"]
+    let distinct = parse_sql("SELECT * FROM a JOIN b ON a.x IS DISTINCT FROM like JOIN c ON 1=1")?
+    assert extract_tables(distinct) == ["a", "b", "c"]
+    let expressions = parse_sql("SELECT CASE WHEN from THEN x ELSE y END, arr[from] FROM src")?
+    assert extract_tables(expressions) == ["src"]
+    let condition = parse_sql("SELECT * FROM a JOIN b ON CASE WHEN b.x THEN join ELSE where END JOIN c USING(k)")?
+    assert extract_tables(condition) == ["a", "b", "c"]
+    let assignment = parse_sql("UPDATE dst SET x = CASE WHEN from THEN a ELSE b END FROM src")?
+    assert extract_tables(assignment) == ["dst", "src"]
+}
+
+test "extract_tables distinguishes set operators from calls and aliases" {
+    let calls = "SELECT minus((SELECT * FROM hidden)) FROM union(x) u JOIN y ON true"
+    let query = parse_sql(calls)?
+    assert query[0].kind == "SELECT" && extract_tables(query) == ["union", "y"]
+    let set = parse_sql("$calls UNION ALL SELECT * FROM z")?
+    assert set[0].kind == "UNION" && extract_tables(set) == ["union", "y", "z"]
+    let wildcard = "SELECT * EXCEPT (secret) FROM users UNION ALL SELECT * FROM people"
+    assert extract_tables(parse_sql_with_dialect(wildcard, "bigquery")?) == ["users", "people"]
+}
+
+test "extract_tables visits joins and set operands only in the query body before pipe stages" {
+    let joined = parse_sql("SELECT * FROM base JOIN src USING(id) |> LEFT JOIN extra ON src.id=extra.id |> SELECT base.*")?
+    assert extract_tables(joined) == ["base", "src"]
+    let sql = "SELECT * FROM base UNION ALL SELECT * FROM other |> UNION ALL (SELECT * FROM third)"
+    let set = parse_sql_with_dialect(sql, "bigquery")?
+    assert set[0].kind == "UNION" && extract_tables(set) == ["base", "other"]
+}
+
+test "extract_tables uses the grammar that accepted the whole document" {
+    let query = "SELECT * FROM values(1) v"
+    assert extract_tables(parse_sql(query)?).is_empty()
+    let json = parse_sql("$query; SELECT data ? 'id' FROM docs")?
+    assert extract_tables(json) == ["values", "docs"]
+    let comma = parse_sql("$query; UPDATE dst SET x=a::int, FROM src")?
+    assert extract_tables(comma) == ["dst", "src"]
+}
+
+test "extract_tables distinguishes DML clause names from columns and targets" {
+    let insert = parse_sql("INSERT INTO dst SELECT returning FROM a JOIN returning USING (id) RETURNING x, y")?
+    assert extract_tables(insert) == ["dst", "a", "returning"]
+    let upsert = parse_sql("INSERT INTO dst SELECT x FROM a JOIN b ON conflict(id) JOIN c ON TRUE ON CONFLICT (id) DO UPDATE SET x=1, y=2")?
+    assert extract_tables(upsert) == ["dst", "a", "b", "c"]
+    assert extract_tables(parse_sql("UPDATE dst SET x=42, from=1 FROM src")?) == ["dst", "src"]
+    let delete = parse_sql_with_dialect("DELETE lateral, b FROM src AS lateral JOIN other b ON 1=1", "mysql")?
+    assert extract_tables(delete) == ["lateral", "b", "src", "other"]
+}
+
+test "extract_tables distinguishes projection wildcards from multiplication" {
+    assert extract_tables(parse_sql("SELECT TOP (10) PERCENT * FROM t")?) == ["t"]
+    assert extract_tables(parse_sql("SELECT DISTINCT ON (x) * FROM t")?) == ["t"]
+    let sql = "SELECT SQL_NO_CACHE * FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["t"]
+    assert extract_tables(parse_sql(sql)?).is_empty()
+    assert extract_tables(parse_sql("SELECT 123 * FROM t")?).is_empty()
+}
+
+test "extract_tables distinguishes plain table calls from specialized factors" {
+    let functions = parse_sql("SELECT * FROM TABLE(f()), LATERAL f(), UNNEST(items), OPENJSON('[1]'), my_schema.series(1, 2)")?
+    assert extract_tables(functions) == ["my_schema.series"]
+    let lateral = parse_sql("SELECT * FROM events ev JOIN LATERAL (SELECT * FROM inner_source i WHERE i.id = ev.id) sub ON TRUE")?
+    assert extract_tables(lateral) == ["events", "inner_source"]
+    let pivot = parse_sql("SELECT * FROM t PIVOT (SUM(x) FOR y IN (1,2)) p JOIN z ON p.x=z.x")?
+    assert extract_tables(pivot) == ["z"]
+    let values = parse_sql("SELECT * FROM VALUES (1,2), (3,4) AS t(x,y), xyz")?
+    assert extract_tables(values) == ["xyz"]
+    let grouped = parse_sql("SELECT * FROM (VALUES (1), (2) AS v(id) JOIN actual USING(id)) joined")?
+    assert extract_tables(grouped) == ["actual"]
+    let table = parse_sql("SELECT * FROM (TABLE(f()) t JOIN x USING(k)) g")?
+    assert extract_tables(table) == ["x"]
+}
+
+test "extract_tables discards a truncated join list and keeps earlier statements" {
+    let batch = parse_sql("SELECT * FROM ok; SELECT * FROM discarded JOIN incomplete")?
+    batch[1].tokens.truncate(5)
+    assert extract_tables(batch) == ["ok"]
+}
+
+test "extract_tables skips actual wrappers and retains keyword-shaped table names" {
+    let project = "SELECT * FROM my-pivot.dataset.tbl JOIN db.my-unpivot.x USING(id)"
+    assert extract_tables(parse_sql_with_dialect(project, "bigquery")?) == ["my-pivot.dataset.tbl", "db.my-unpivot.x"]
+    let version = "SELECT * FROM history FOR SYSTEM_TIME AS OF pivot(now) JOIN other USING(id)"
+    assert extract_tables(parse_sql_with_dialect(version, "mssql")?) == ["history", "other"]
+    let sampled = "SELECT * FROM log TABLESAMPLE match_recognize (100), unrelated"
+    assert extract_tables(parse_sql(sampled)?) == ["log", "unrelated"]
+    let wrapped = "SELECT * FROM (SELECT * FROM hidden) UNPIVOT (v FOR k IN (x,y)) AS u, visible"
+    assert extract_tables(parse_sql(wrapped)?) == ["visible"]
+    let pattern = "SELECT * FROM hidden MATCH_RECOGNIZE (ORDER BY time PATTERN (A B) DEFINE A AS x>1, B AS x<1) AS p JOIN visible ON true"
+    assert extract_tables(parse_sql(pattern)?) == ["visible"]
+}
+
+test "extract_tables visits INSERT targets before sources and ignores directories" {
+    let insert = parse_sql("INSERT INTO archive SELECT * FROM users WHERE deleted = true")?
+    assert extract_tables(insert) == ["archive", "users"]
+    let more = parse_sql("INSERT INTO t1 VALUES (1); INSERT INTO t2 DEFAULT VALUES; INSERT INTO t3 (SELECT * FROM t4)")?
+    assert extract_tables(more) == ["t1", "t2", "t3", "t4"]
+    let with_cte = parse_sql("INSERT OVERWRITE TABLE db.target (id) PARTITION (p) WITH c AS (SELECT * FROM x) SELECT * FROM c")?
+    assert extract_tables(with_cte) == ["db.target", "c"]
+    assert extract_tables(parse_sql("INSERT OVERWRITE DIRECTORY 's3://ds' SELECT * FROM inp")?).is_empty()
+    let hive = parse_sql_with_dialect("INSERT INTO tab (x) (y) SELECT id FROM users", "hive")?
+    assert extract_tables(hive) == ["tab", "users"]
+    let target = "INSERT INTO FUNCTION remote('host','table') (x,y) SELECT * FROM src"
+    let click = parse_sql_with_dialect(target, "clickhouse")?
+    assert extract_tables(click) == ["FUNCTION remote('host', 'table')(x, y)", "src"]
+}
+
+test "extract_tables follows dialect-specific DML prefixes and aliases" {
+    let mysql = "INSERT LOW_PRIORITY IGNORE INTO log_archive SELECT * FROM logs"
+    assert extract_tables(parse_sql_with_dialect(mysql, "mysql")?) == ["log_archive", "logs"]
+    let sqlite = "INSERT OR REPLACE INTO archive SELECT * FROM inbox; UPDATE OR ABORT customer SET name='ok' FROM source"
+    assert extract_tables(parse_sql_with_dialect(sqlite, "sqlite")?) == ["archive", "inbox", "customer", "source"]
+    let postgres = "WITH s AS MATERIALIZED (SELECT * FROM src) INSERT INTO dst AS d (id) SELECT * FROM s"
+    assert extract_tables(parse_sql_with_dialect(postgres, "postgres")?) == ["dst", "s"]
+}
+
+test "extract_tables handles UPDATE joins and FROM on either side of SET" {
+    let after = parse_sql("UPDATE users u JOIN roles r USING (id) SET name = s.name FROM src s LEFT JOIN settings k ON s.k=k.id, other WHERE u.id=s.id")?
+    assert extract_tables(after) == ["users", "roles", "src", "settings", "other"]
+    let before = parse_sql("UPDATE a FROM b, c SET val=(SELECT x FROM skip) WHERE a.id=b.id AND b.id=c.id")?
+    assert extract_tables(before) == ["a", "b", "c"]
+    let cte = parse_sql("WITH x AS (SELECT * FROM raw) UPDATE target SET value=x.value FROM x WHERE x.id=target.id")?
+    assert extract_tables(cte) == ["target", "x"]
+}
+
+test "extract_tables handles DELETE targets, joined relations and USING tables" {
+    assert extract_tables(parse_sql("DELETE FROM users WHERE id = 1")?) == ["users"]
+    assert extract_tables(parse_sql("DELETE users WHERE id = 1")?) == ["users"]
+    let joined = parse_sql("DELETE FROM users u JOIN roles r USING (id) USING src s LEFT JOIN settings k ON s.k=k.id, other WHERE u.id=s.id")?
+    assert extract_tables(joined) == ["users", "roles", "src", "settings", "other"]
+    let multi = parse_sql_with_dialect("DELETE a, b FROM table1 a JOIN table2 b USING (id)", "mysql")?
+    assert extract_tables(multi) == ["a", "b", "table1", "table2"]
+}
+
+test "extract_tables follows a MERGE source without visiting its actions" {
+    let merge = parse_sql("MERGE INTO target t USING source s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.val = s.val")?
+    assert extract_tables(merge) == ["target", "source"]
+    let nested = parse_sql("MERGE t USING (SELECT * FROM a JOIN b USING (k)) s ON t.id=s.id WHEN MATCHED THEN DELETE")?
+    assert extract_tables(nested) == ["t", "a", "b"]
+    let cte = parse_sql("WITH x AS (SELECT * FROM raw) MERGE INTO tgt USING x ON 1=1 WHEN MATCHED THEN DELETE")?
+    assert extract_tables(cte) == ["tgt", "x"]
+}
+
+test "extract_tables visits derived DML and ignores subqueries in expressions" {
+    let sql = "SELECT * FROM (UPDATE dst SET val=(SELECT x FROM hidden) FROM src RETURNING val) u, (DELETE FROM logs RETURNING id) d"
+    assert extract_tables(parse_sql(sql)?) == ["dst", "src", "logs"]
+    let more = "SELECT * FROM (INSERT INTO archive SELECT * FROM items RETURNING id) i"
+    assert extract_tables(parse_sql(more)?) == ["archive", "items"]
+    let merge = "SELECT * FROM (MERGE INTO t USING src ON 1=1 WHEN MATCHED THEN DELETE) m"
+    assert extract_tables(parse_sql(merge)?) == ["t", "src"]
+}

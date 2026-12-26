@@ -1,0 +1,66 @@
+namespace flowscope
+
+priv fn dml_merge_insert(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                         target: Option<str>, mut expressions: Vec<DmlExpression>) {
+    let i = start
+    if i < end && t[i].text == "(" {
+        let close = matching_paren(t, i)
+        if close >= end { return }
+        for (a, b) in dml_list(t, i + 1, close) {
+            if dml_assignment_name(ctx.reg, t, a, b, mut expressions) is .Some(name) {
+                dml_column(mut ctx, target, name, .None)
+            }
+        }
+        i = close + 1
+    }
+    if i >= end || !t[i].word("VALUES") { return }
+    i += 1
+    while i < end {
+        if t[i].word("ROW") { i += 1 }
+        if i >= end || t[i].text != "(" { break }
+        let close = matching_paren(t, i)
+        if close >= end { return }
+        for (a, b) in dml_list(t, i + 1, close) { expressions.push(.Value(a, b)) }
+        if dml_at(t, close + 1) != "," { break }
+        i = close + 2
+    }
+}
+
+priv fn dml_merge(mut ctx: Context, t: Vec<Token>) {
+    let start: u64 = 1
+    if dml_at(t, start) == "INTO" { start += 1 }
+    let using = dml_clause(t, start, t.len(), "USING")
+    if using >= t.len() { return }
+    let on = dml_clause(t, using + 1, t.len(), "ON")
+    if on >= t.len() { return }
+    let target = dml_target(mut ctx, t, start, using)
+    if target.is_none() { dml_factor(mut ctx, t, start, using, .None, 0) }
+    dml_factor(mut ctx, t, using + 1, on, target, 0)
+
+    let end = dml_body_end(t, on + 1)
+    let clause = dml_clause(t, on + 1, end, "WHEN")
+    let expressions: Vec<DmlExpression> = [.Value(on + 1, clause)]
+    while clause < end {
+        let next = dml_clause(t, clause + 1, end, "WHEN")
+        let then = dml_clause(t, clause + 1, next, "THEN")
+        let action = then + 1
+        if action < next {
+            match t[action].upper {
+                "UPDATE" if dml_at(t, action + 1) == "SET" => {
+                    // UPDATE can end in WHERE or DELETE WHERE. Neither
+                    // predicate is part of the final assignment value.
+                    let limit = dml_clause(t, action + 2, next, "WHERE")
+                    if limit < next && limit > action + 2 && t[limit - 1].word("DELETE") &&
+                        query_after_value(t, limit - 1, action + 2) { limit -= 1 }
+                    dml_assignment_list(mut ctx, t, action + 2, limit, target, mut expressions)
+                },
+                "INSERT" => dml_merge_insert(mut ctx, t, action + 1, next, target, mut expressions),
+                _ => (),
+            }
+        }
+        let predicate = dml_clause(t, clause + 1, then, "AND")
+        if predicate < then { expressions.push(.Value(predicate + 1, then)) }
+        clause = next
+    }
+    dml_expressions(mut ctx, t, expressions)
+}

@@ -1,0 +1,139 @@
+namespace flowscope
+
+/// LT02 checks each statement independently, including a lexical fallback
+/// for documents with no parsed statements. All edits use source byte spans.
+pub fn lint_indent(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.sql.trim_view().is_empty() { return }
+    let options = indent_options(doc)
+    let projection = indent_projection(doc)
+    // The shared stream excludes comments. Re-lex only documents that may
+    // contain them or need lexical fallback after tokenization failed.
+    let rescan = !projection.active && (doc.tokens.is_empty() || doc.sql.contains("--") ||
+        doc.sql.contains("/*") || doc.sql.contains("#") ||
+        (doc.dialect == "snowflake" && doc.sql.contains("//")))
+    let full: Vec<Token> = if rescan { lex_primary(doc.sql, doc.dialect) } else { [] }
+    let tokens = if rescan { full.view_of() } else { doc.tokens.view_of() }
+    if doc.spans.is_empty() {
+        let whole = Span { start: 0, end: doc.sql.len() }
+        let failed = doc.tokenizer_fallback || if rescan {
+            lex_failed(full, doc.dialect)
+        } else { lex_failed(doc.tokens, doc.dialect) }
+        indent_statement(doc, whole, 0, tokens, failed, options, mut projection, mut issues)
+    } else {
+        let cursor: u64 = 0
+        for i in 0..doc.spans.len() {
+            let span = doc.spans[i]
+            if span.start >= span.end || span.end > doc.sql.len() ||
+                !doc.sql.is_char_boundary(span.start) || !doc.sql.is_char_boundary(span.end) { continue }
+            // Recovery can associate multiple statements with one range
+            // when the public splitter treats a #temp identifier as a comment.
+            cursor = lint_seek(tokens, span.start, cursor)
+            let begin = cursor
+            while cursor < tokens.len() && tokens[cursor].start < span.end { cursor += 1 }
+            // One failed token elsewhere in the document must not disable
+            // structural checks for a statement the parser recovered.
+            let failed = doc.tokenizer_fallback &&
+                lex_failed(lex_primary(doc.sql[span.start..span.end], doc.dialect), doc.dialect)
+            indent_statement(doc, span, i, tokens[begin..cursor], failed, options, mut projection, mut issues)
+        }
+    }
+}
+
+priv fn indent_statement(
+    doc: LintInput, span: Span, index: u64, tokens: [Token], failed: bool, options: IndentOptions,
+    mut projection: IndentProjection, mut issues: Vec<Issue>,
+) {
+    let lines = indent_scan(doc.sql, span, tokens, failed, options)
+    if lines.is_empty() { return }
+    if projection.active { indent_map_lines(mut projection, mut lines, span.end) }
+    let has_marker = indent_marker(doc.sql[span.start..span.end])
+    let controls_wrong = indent_mark_templates(mut lines, options.unit)
+    let syntax = indent_syntax(doc, span, index, lines, options)
+    // A templater can change clause boundaries even if this particular
+    // statement contains no template tags. Width checks still apply.
+    let structural: Vec<IssuePatchEdit> = if failed || syntax || doc.is_templated ||
+        (has_marker && options.ignore_templated_areas) {
+        []
+    } else { indent_structural(lines, options) }
+    let normalize = syntax || !structural.is_empty()
+    let detected = !normalize && (controls_wrong ||
+        (indent_detect(lines, options, doc.dialect == "mssql") && (!has_marker || indent_template_confident(lines))))
+    let tsql = !normalize && doc.dialect == "mssql" && index == 0 && span.end < doc.sql.len() &&
+        indent_tsql_chain(doc.sql, options)
+    let postgres = doc.dialect == "postgres"
+    let plan = if postgres { indent_postgres(lines, options) } else { IndentPgPlan {} }
+    if !normalize && !detected && !tsql && plan.edits.is_empty() { return }
+    // PostgreSQL clause shaping wins over width normalization, which takes
+    // precedence over generic structural edits at the same byte offset.
+    if normalize {
+        indent_append_uncovered(mut plan.edits, indent_normalize(doc.sql, lines, options))
+        indent_append_uncovered(mut plan.edits, move structural)
+    }
+    let edits = indent_collapse(move plan.edits)
+    if postgres {
+        if !edits.is_empty() || !plan.extra.is_empty() {
+            indent_pg_report(doc.sql, span, index, move edits, move plan.extra, mut issues)
+            return
+        }
+        if detected && !normalize { return }
+    }
+    issues.push(indent_issue(index, .None, move edits))
+}
+
+priv fn indent_pg_report(sql: str, span: Span, index: u64, move edits: Vec<IssuePatchEdit>, move extra: Vec<u64>, mut issues: Vec<Issue>) {
+    let covered: Set<u64> = []
+    for edit in move edits {
+        let location = edit.span
+        let _ = covered.insert(location.start)
+        issues.push(indent_issue(index, .Some(location), [move edit]))
+    }
+    extra.sort()
+    extra.dedup()
+    for start in extra {
+        if covered.contains(start) { continue }
+        // Rust also checks each statement-relative report offset against
+        // the set of absolute patch starts before emitting the diagnostic.
+        if covered.contains(start - span.start) { continue }
+        // A keyword break edits the space just before its report location.
+        // Suppress that duplicate only when both positions are on one line.
+        if start > span.start && sql.byte(start - 1) != '\n' && covered.contains(start - 1) { continue }
+        if start < span.end && sql.byte(start) != '\n' && covered.contains(start + 1) { continue }
+        let end = std.num.min(start + 1, span.end)
+        issues.push(indent_issue(index, .Some(Span { start, end }), []))
+    }
+}
+
+priv fn indent_append_uncovered(mut edits: Vec<IssuePatchEdit>, move candidates: Vec<IssuePatchEdit>) {
+    if candidates.is_empty() { return }
+    if edits.is_empty() {
+        edits = move candidates
+        return
+    }
+    let covered: Set<u64> = []
+    for edit in edits { let _ = covered.insert(edit.span.start) }
+    for edit in move candidates {
+        if !covered.contains(edit.span.start) { edits.push(move edit) }
+    }
+}
+
+// Same-start conflicts follow the fix planner. Prefer the shorter range,
+// then the lexicographically smaller replacement, regardless of scan order.
+priv fn indent_collapse(move edits: Vec<IssuePatchEdit>) -> Vec<IssuePatchEdit> {
+    if edits.len() < 2 { return move edits }
+    edits.sort_by { a, b =>
+        a.span.start.cmp(b.span.start).then(a.span.end.cmp(b.span.end)).then(a.replacement.cmp(b.replacement))
+    }
+    edits.dedup_by { a, b => a.span.start == b.span.start }
+    move edits
+}
+
+priv fn indent_issue(index: u64, span: Option<Span>, move edits: Vec<IssuePatchEdit>) -> Issue {
+    let issue = Issue {
+        severity: "info", code: "LINT_LT_002", message: "Indentation appears inconsistent.",
+        statement_index: .Some(index), span,
+    }
+    if !edits.is_empty() {
+        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: move edits })
+    }
+    move issue
+}

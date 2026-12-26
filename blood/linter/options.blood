@@ -1,0 +1,190 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum LintRuleKind { Ast, SemanticHeuristic, Lexical, Document }
+
+@derive(Copy, Eq)
+priv enum LintSource {
+    Rendered,
+    Mapped,
+    TrailingWhitespace,
+    Whole,
+    MaskedDocument,
+    OriginalDocument,
+}
+
+priv struct LintRule {
+    priv code: str
+    priv name: str
+    priv kind: LintRuleKind
+    priv source: LintSource = .Rendered
+    priv fallback: bool = false
+}
+
+// One registry for name resolution in both directions, scheduling and provenance.
+// Statement rules marked fallback can inspect the SQL when no statement parsed.
+priv const LINT_RULES: [LintRule; 72] = [
+    LintRule { code: "LINT_AL_001", name: "aliasing.table", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_AL_002", name: "aliasing.column", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_AL_003", name: "aliasing.expression", kind: .Ast },
+    LintRule { code: "LINT_AL_004", name: "aliasing.unique.table", kind: .Ast },
+    LintRule { code: "LINT_AL_005", name: "aliasing.unused", kind: .Ast },
+    LintRule { code: "LINT_AL_006", name: "aliasing.length", kind: .Ast },
+    LintRule { code: "LINT_AL_007", name: "aliasing.forbid", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AL_008", name: "aliasing.unique.column", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AL_009", name: "aliasing.self_alias.column", kind: .Ast },
+    LintRule { code: "LINT_AM_001", name: "ambiguous.distinct", kind: .Ast },
+    LintRule { code: "LINT_AM_002", name: "ambiguous.union", kind: .Ast },
+    LintRule { code: "LINT_AM_003", name: "ambiguous.order_by", kind: .Ast },
+    LintRule { code: "LINT_AM_004", name: "ambiguous.column_count", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AM_005", name: "ambiguous.join", kind: .Ast },
+    LintRule { code: "LINT_AM_006", name: "ambiguous.column_references", kind: .Ast },
+    LintRule { code: "LINT_AM_007", name: "ambiguous.set_columns", kind: .Ast },
+    LintRule { code: "LINT_AM_008", name: "ambiguous.join_condition", kind: .Ast },
+    LintRule { code: "LINT_AM_009", name: "ambiguous.order_by_limit", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CP_001", name: "capitalisation.keywords", kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CP_002", name: "capitalisation.identifiers", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_CP_003", name: "capitalisation.functions", kind: .Lexical, source: .OriginalDocument, fallback: true },
+    LintRule { code: "LINT_CP_004", name: "capitalisation.literals", kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CP_005", name: "capitalisation.types", kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CV_001", name: "convention.not_equal", kind: .SemanticHeuristic, fallback: true },
+    LintRule { code: "LINT_CV_002", name: "convention.coalesce", kind: .Ast },
+    LintRule { code: "LINT_CV_003", name: "convention.select_trailing_comma", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_004", name: "convention.count_rows", kind: .Ast },
+    LintRule { code: "LINT_CV_005", name: "convention.is_null", kind: .Ast },
+    LintRule { code: "LINT_CV_006", name: "convention.terminator", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_007", name: "convention.statement_brackets", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_008", name: "convention.left_join", kind: .Ast },
+    LintRule { code: "LINT_CV_009", name: "convention.blocked_words", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_010", name: "convention.quoted_literals", kind: .SemanticHeuristic, source: .Mapped },
+    LintRule { code: "LINT_CV_011", name: "convention.casting_style", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_012", name: "convention.join_condition", kind: .Ast },
+    LintRule { code: "LINT_JJ_001", name: "jinja.padding", kind: .Lexical, source: .OriginalDocument },
+    LintRule { code: "LINT_LT_001", name: "layout.spacing", kind: .Lexical, source: .TrailingWhitespace, fallback: true },
+    LintRule { code: "LINT_LT_002", name: "layout.indent", kind: .Lexical, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_LT_003", name: "layout.operators", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_LT_004", name: "layout.commas", kind: .Lexical, source: .Mapped },
+    LintRule { code: "LINT_LT_005", name: "layout.long_lines", kind: .Lexical, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_LT_006", name: "layout.functions", kind: .Lexical },
+    LintRule { code: "LINT_LT_007", name: "layout.cte_bracket", kind: .Lexical, source: .Mapped },
+    LintRule { code: "LINT_LT_008", name: "layout.cte_newline", kind: .Lexical },
+    LintRule { code: "LINT_LT_009", name: "layout.select_targets", kind: .Lexical },
+    LintRule { code: "LINT_LT_010", name: "layout.select_modifiers", kind: .Lexical },
+    LintRule { code: "LINT_LT_011", name: "layout.set_operators", kind: .Lexical },
+    LintRule { code: "LINT_LT_012", name: "layout.end_of_file", kind: .Document, source: .Whole, fallback: true },
+    LintRule { code: "LINT_LT_013", name: "layout.start_of_file", kind: .Document, source: .Whole },
+    LintRule { code: "LINT_LT_014", name: "layout.keyword_newline", kind: .Lexical },
+    LintRule { code: "LINT_LT_015", name: "layout.newlines", kind: .Document },
+    LintRule { code: "LINT_RF_001", name: "references.from", kind: .Ast },
+    LintRule { code: "LINT_RF_002", name: "references.qualification", kind: .Ast },
+    LintRule { code: "LINT_RF_003", name: "references.consistent", kind: .Ast },
+    LintRule { code: "LINT_RF_004", name: "references.keywords", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_RF_005", name: "references.special_chars", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_RF_006", name: "references.quoting", kind: .SemanticHeuristic, fallback: true },
+    LintRule { code: "LINT_ST_001", name: "structure.else_null", kind: .Ast },
+    LintRule { code: "LINT_ST_002", name: "structure.simple_case", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_ST_003", name: "structure.unused_cte", kind: .Ast },
+    LintRule { code: "LINT_ST_004", name: "structure.nested_case", kind: .Ast, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_ST_005", name: "structure.subquery", kind: .Ast },
+    LintRule { code: "LINT_ST_006", name: "structure.column_order", kind: .Ast },
+    LintRule { code: "LINT_ST_007", name: "structure.using", kind: .Ast },
+    LintRule { code: "LINT_ST_008", name: "structure.distinct", kind: .Ast },
+    LintRule { code: "LINT_ST_009", name: "structure.join_condition_order", kind: .Ast },
+    LintRule { code: "LINT_ST_010", name: "structure.constant_expression", kind: .Ast },
+    LintRule { code: "LINT_ST_011", name: "structure.unused_join", kind: .Ast },
+    LintRule { code: "LINT_ST_012", name: "structure.consecutive_semicolons", kind: .Document },
+    LintRule { code: "LINT_TQ_001", name: "tsql.sp_prefix", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_TQ_002", name: "tsql.procedure_begin_end", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_TQ_003", name: "tsql.empty_batch", kind: .Lexical },
+]
+
+priv fn lint_trim_end(text: str) -> u64 {
+    let last = text.len()
+    while last > 0 {
+        let prev = std.text.char_start_before(text, last)
+        if !std.text.is_whitespace(std.text.decode_char(text, prev).c) { break }
+        last = prev
+    }
+    last
+}
+
+// Rust's str::trim recognizes Unicode whitespace around rule references.
+priv fn lint_trim(text: str) -> str {
+    let first: u64 = 0
+    let last = lint_trim_end(text)
+    while first < last {
+        let ch = std.text.decode_char(text, first)
+        if !std.text.is_whitespace(ch.c) { break }
+        first += ch.len
+    }
+    text[first..last].clone()
+}
+
+pub fn canonicalize_rule_code(reference: str) -> Option<str> {
+    let key = upper(lint_trim(reference))
+    if key.len() < 3 { return .None }
+    let code = match key {
+        "AMBIGUOUS.JOIN.CONDITION" => "LINT_AM_008",
+        "CONVENTION.STAR_COUNT" => "LINT_CV_004",
+        "CONVENTION.JOIN" => "LINT_CV_012",
+        "JJ.PADDING" | "JJ.JJ01" => "LINT_JJ_001",
+        _ if key.contains(".") => {
+            for rule in LINT_RULES {
+                if std.text.eq_ignore_ascii_case(rule.name, key) { return .Some(rule.code.clone()) }
+            }
+            return .None
+        },
+        _ if key.starts_with("LINT_") => key.clone(),
+        _ if key.len() == 6 && key.byte(2) == '_' => "LINT_$key",
+        _ => {
+            if !std.text.is_ascii_alpha(key.byte(0)) || !std.text.is_ascii_alpha(key.byte(1)) {
+                return .None
+            }
+            let number: u64 = 0
+            for i in 2..key.len() {
+                let b = key.byte(i)
+                if !std.text.is_ascii_digit(b) { return .None }
+                number = number * 10 + (b - '0').to_u64()
+                if number > 999 { return .None }
+            }
+            let pad = if number < 10 { "00" } else if number < 100 { "0" } else { "" }
+            "LINT_${key[..2]}_$pad$number"
+        },
+    }
+    for rule in LINT_RULES {
+        if rule.code == code { return .Some(code) }
+    }
+    .None
+}
+
+priv fn sqlfluff_name_for_code(code: str) -> Option<str> {
+    let .Some(canonical) = canonicalize_rule_code(code) else { return .None }
+    for rule in LINT_RULES {
+        if rule.code == canonical { return .Some(rule.name.clone()) }
+    }
+    .None
+}
+
+/// Resolve a rule reference or a named SQLFluff section such as core or indentation.
+pub fn lint_options(doc: LintInput, code: str) -> std.json.Value {
+    let .Some(configs) = doc.config.get_view("ruleConfigs") else { return .Null }
+    let .Object { keys, values } = configs else { return .Null }
+    let target = canonicalize_rule_code(code)
+    // Rust uses BTreeMap order, even when several aliases configure the same rule.
+    let selected = keys.len()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let matches = if target.is_some() {
+            canonicalize_rule_code(key) == target
+        } else {
+            std.text.eq_ignore_ascii_case(key, code)
+        }
+        if matches && (selected == keys.len() || key <= keys.get(selected)) {
+            selected = i
+        }
+    }
+    if selected < values.len() && values.get(selected).is_object() {
+        return values.get(selected).clone()
+    }
+    .Null
+}

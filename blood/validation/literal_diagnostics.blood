@@ -1,0 +1,79 @@
+namespace flowscope
+
+// The token in "Expected ..., found ..." is the tokenizer's decoded value.
+// Keep the original quotes, but collapse doubled quotes and escape sequences.
+priv fn val_display_literal(token: Token, dialect: str) -> str {
+    let s = token.text
+    if s.len() < 2 || s.starts_with("$") { return s.clone() }
+    let first: u64 = if token.upper.starts_with("U&'") { 2 }
+        else if std.text.is_ascii_alpha(s.byte(0)) { 1 }
+        else { 0 }
+    if first + 1 >= s.len() || !(s.byte(first) is '\'' | '"') ||
+        s.byte(first) != s.byte(s.len() - 1) { return s.clone() }
+    let prefix = token.upper[0..first]
+    if prefix == "Q" { return s.clone() }
+    let quote = s.byte(first)
+    let repeated = first + 6 <= s.len() && (dialect == "bigquery" || prefix == "R") &&
+        s.byte(first + 1) == quote && s.byte(first + 2) == quote
+    let width: u64 = if repeated { 3 } else { 1 }
+    let delimiter = s[first..first + width]
+    let i = first + width
+    let end = s.len() - width
+    if !s.is_char_boundary(end) { return s.clone() }
+    let escaped = (prefix is "E" | "U&" | "X") || (!(prefix is "B" | "R") && lex_backslash(dialect))
+    let output = "$prefix$delimiter"
+    while i < end {
+        let ch = std.text.decode_char(s, i)
+        i += ch.len
+        if ch.c == '\\' && escaped && i < end {
+            output.push_scalar(val_literal_escape(s, mut i, end, prefix, dialect))
+        } else {
+            if !repeated && ch.c == quote.to_u32() && i < end && s.byte(i) == quote { i += 1 }
+            output.push_scalar(ch.c)
+        }
+    }
+    output.push(delimiter)
+    move output
+}
+
+priv fn val_literal_escape(s: str, mut i: u64, end: u64, prefix: str, dialect: str) -> u32 {
+    let next = std.text.decode_char(s, i)
+    let c = next.c
+    if dialect == "mysql" && (c == '%' || c == '_') { return '\\' }
+    i += next.len
+    let digits: u64 = 0
+    let radix: u8 = 16
+    if prefix == "U&" && c != '\\' {
+        digits = if c == '+' { 6 } else { 4 }
+        if c != '+' { i -= next.len }
+    } else if prefix == "E" {
+        if c == 'u' { digits = 4 }
+        else if c == 'U' { digits = 8 }
+        else if c == 'x' { digits = 2 }
+        else if c >= '0' && c <= '7' {
+            digits = 3
+            radix = 8
+            i -= 1
+        }
+    }
+    if digits > 0 {
+        let start = i
+        while i < end && i - start < digits && std.num.digit_value(s.byte(i)) < radix { i += 1 }
+        if i > start {
+            let n = std.num.parse_u64_radix(s[start..i], radix) ?? 0
+            if radix == 8 { return (n & 255).to_u32() }
+            if n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) { return n.to_u32() }
+        }
+    }
+    match c {
+        '0' => 0,
+        'a' if prefix != "E" => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'Z' if prefix != "E" => 26,
+        _ => c,
+    }
+}

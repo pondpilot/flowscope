@@ -1,0 +1,168 @@
+namespace flowscope
+
+priv fn val_create_secret(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    if val_key(p) != "(" {
+        // Both the secret name and the IN storage specifier are optional.
+        if val_key(p) != "IN" && p.i < p.t.len() { p.i += 1 }
+        if val_take(mut p, "IN") && p.i < p.t.len() { p.i += 1 }
+    }
+    val_need(mut p, "(")?
+    val_need(mut p, "TYPE")?
+    val_ident(mut p)?
+    if val_take(mut p, ",") {
+        loop {
+            val_ident(mut p)?
+            val_ident(mut p)?
+            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_create_server(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    if val_take(mut p, "TYPE") { val_ident(mut p)? }
+    if val_take(mut p, "VERSION") { val_ident(mut p)? }
+    val_need(mut p, "FOREIGN")?
+    val_need(mut p, "DATA")?
+    val_need(mut p, "WRAPPER")?
+    val_name(mut p)?
+    if val_take(mut p, "OPTIONS") {
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            val_ident(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_create_database(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    while val_take(mut p, "LOCATION") || val_take(mut p, "MANAGEDLOCATION") { val_literal_string(mut p)? }
+    if val_take(mut p, "CLONE") { val_name(mut p)? }
+    let charset = false
+    loop {
+        let start = p.i
+        let _ = val_take(mut p, "DEFAULT")
+        if (!charset && val_pair(mut p, "CHARACTER", "SET")) || val_take(mut p, "CHARSET") {
+            charset = true
+        } else if !val_take(mut p, "COLLATE") {
+            p.i = start
+            break
+        }
+        let _ = val_take(mut p, "=")
+        val_ident(mut p)?
+    }
+}
+
+priv fn val_create_user(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_ident(mut p)?
+    val_ddl_key_values(mut p, false, true)?
+    let _ = val_take(mut p, "WITH")
+    if val_take(mut p, "TAG") { val_ddl_key_values(mut p, true)? }
+}
+
+// User, stage and COPY properties accept both space-separated and
+// comma-separated key/value pairs.
+priv fn val_ddl_key_values(mut p: ValParser, parens: bool, before_tags: bool = false) fails { ValError } {
+    val_enter(mut p)?
+    if parens { val_need(mut p, "(")? }
+    // This parser consumes a semicolon, unlike ordinary SQL option lists.
+    // A following statement requires the analyzer's per-statement recovery.
+    while p.i < p.t.len() && !val_take(mut p, ";") {
+        if val_take(mut p, ")") {
+            if !parens { fail val_expected(p, " another option or EOF") }
+            break
+        }
+        if before_tags && (val_key(p) == "WITH" || val_key(p) == "TAG") { break }
+        if val_take(mut p, ",") { continue }
+        if !p.t[p.i].ident() {
+            p.i += 1
+            fail val_expected(p, "another option, EOF, SemiColon, Comma or ')'")
+        }
+        p.i += 1
+        val_snow_option(mut p)?
+    }
+    p.level -= 1
+}
+
+priv fn val_ddl_values(mut p: ValParser) fails { ValError } {
+    if val_take_empty_list(mut p) { return }
+    val_need(mut p, "(")?
+    loop {
+        val_value(mut p)?
+        if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_create_stage(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_stage_params(mut p)?
+    val_ddl_stage_options(mut p, "DIRECTORY")?
+    val_ddl_stage_options(mut p, "FILE_FORMAT")?
+    val_ddl_stage_options(mut p, "COPY_OPTIONS")?
+    if val_take(mut p, "COMMENT") {
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+    }
+}
+
+priv fn val_ddl_stage_options(mut p: ValParser, keyword: str) fails { ValError } {
+    if val_take(mut p, keyword) {
+        val_need(mut p, "=")?
+        val_ddl_key_values(mut p, true)?
+    }
+}
+
+priv fn val_ddl_stage_string(mut p: ValParser, expected: str) fails { ValError } {
+    val_need(mut p, "=")?
+    let quoted = val_kind(p, "string") && p.t[p.i].text.starts_with("'")
+    if p.i < p.t.len() { p.i += 1 }
+    if !quoted { fail val_expected(p, expected) }
+}
+
+priv fn val_snow_database(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    while p.i < p.t.len() && !val_take(mut p, ";") {
+        let start = p.i
+        p.i += 1
+        match p.t[start].upper {
+            "CLONE" => val_name(mut p)?,
+            "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" |
+            "REPLACE_INVALID_CHARACTERS" | "STORAGE_SERIALIZATION_POLICY" |
+            "EXTERNAL_VOLUME" | "CATALOG" | "DEFAULT_DDL_COLLATION" | "COMMENT" |
+            "CATALOG_SYNC" | "CATALOG_SYNC_NAMESPACE_FLATTEN_DELIMITER" |
+            "CATALOG_SYNC_NAMESPACE_MODE" => val_snow_property(mut p, start)?,
+            "WITH" => {
+                if val_take(mut p, "TAG") {
+                    val_snow_tags(mut p)?
+                } else if val_take(mut p, "CONTACT") {
+                    val_need(mut p, "(")?
+                    loop {
+                        val_ident(mut p)?
+                        val_need(mut p, "=")?
+                        val_ident(mut p)?
+                        if !val_take(mut p, ",") { break }
+                    }
+                    val_need(mut p, ")")?
+                } else {
+                    p.i = start
+                    fail val_expected(p, "TAG or CONTACT")
+                }
+            },
+            _ => {
+                p.i = start
+                fail val_expected(p, "end of statement")
+            },
+        }
+    }
+}

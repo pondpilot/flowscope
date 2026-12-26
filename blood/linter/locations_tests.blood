@@ -1,0 +1,25 @@
+namespace flowscope
+
+test "lint location mapping follows characters and recovers on a new line" {
+    let sql = "é\nπq\nabc"
+    let pos = LintLocation {}
+    lint_advance_location(sql, "x", mut pos)
+    assert pos.valid && pos.offset == 2
+    lint_advance_location(sql, "yz", mut pos)
+    assert !pos.valid && pos.offset == 2
+    lint_advance_location(sql, "\nαβ", mut pos)
+    assert pos.valid && pos.offset == 6
+    lint_advance_location(sql, "\na", mut pos)
+    assert pos.valid && pos.offset == 8
+    lint_advance_location(sql, "\n", mut pos)
+    assert !pos.valid && pos.offset == sql.len()
+}
+
+test "lint projected tokens retain individual whitespace and comment terminators" {
+    let sql = "  -- c\r\n\r\n/* a */b"
+    assert lint_read_token(sql, 0, "generic", 0).0 == 1
+    assert lint_read_token(sql, 2, "generic", 0).0 == 8
+    assert lint_read_token(sql, 2, "postgres", 0).0 == 7
+    assert lint_read_token(sql, 8, "generic", 0).0 == 10
+    assert lint_read_token(sql, 10, "generic", 0).0 == 17
+}

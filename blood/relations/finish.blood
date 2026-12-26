@@ -1,0 +1,68 @@
+namespace flowscope
+
+// The statement graph keys dependency edges using Debug for Option<JoinType>.
+// This is distinct from the upper snake case spelling on the wire.
+priv fn rel_join_dependency_id(source: str, sink: str, kind: str, condition: Option<str>) -> str {
+    let variant = ""
+    for part in kind.split("_") {
+        if part.is_empty() { continue }
+        variant.push(part[0..1])
+        variant.push(lower(part[1..part.len()].clone()))
+    }
+    let suffix = condition ?? ""
+    edge_id("join_dependency:$source:Some($variant):$suffix", sink)
+}
+
+/// Annotate column lineage and add dependencies for joins that affect row
+/// selection but contribute no columns directly to the output.
+pub fn finish_joins(mut ctx: Context) {
+    if ctx.joins.is_empty() { return }
+    let owners: Map<str, str> = Map.new()
+    let sink = ctx.sink ?? ""
+    let has_output = !ctx.column_lineage
+    for edge in ctx.edges {
+        if edge.edge_type == "ownership" {
+            owners.insert(edge.target.clone(), edge.source.clone())
+            if edge.source == sink { has_output = true }
+        }
+    }
+
+    let contributors: Set<str> = Set.new()
+    for edge in mut ctx.edges {
+        let flow = edge.edge_type is "data_flow" | "derivation"
+        if !flow && edge.edge_type != "join_dependency" { continue }
+        let source = if ctx.joins.contains(edge.source) {
+            edge.source.clone()
+        } else {
+            owners.get(edge.source) ?? ""
+        }
+        if ctx.column_lineage && flow && (edge.target == sink || owners.get_view(edge.target) is .Some(owner) && owner == sink) {
+            has_output = true
+            let _ = contributors.insert(source.clone())
+        }
+        if edge.join_type.is_none() && ctx.joins.get_view(source) is .Some(kind) {
+            edge.join_type = .Some(kind.to_owned())
+            if edge.join_condition.is_none() { edge.join_condition = ctx.join_conditions.lookup(source) }
+        }
+    }
+
+    // An ambiguous projection may legitimately leave an empty sink. Do not
+    // reintroduce output edges when column analysis discarded the projection.
+    if ctx.sink.is_none() || !has_output { return }
+    for i in 0..ctx.nodes.len() {
+        if !(ctx.nodes[i].node_type is "table" | "view" | "cte") { continue }
+        let source = ctx.nodes[i].id.clone()
+        if contributors.contains(source) { continue }
+        let .Some(kind) = ctx.joins.lookup(source) else { continue }
+        let condition = ctx.join_conditions.lookup(source)
+        let id = rel_join_dependency_id(source, sink, kind, condition)
+        add_edge(mut ctx, Edge {
+            id
+            source
+            target: sink.clone()
+            edge_type: "join_dependency"
+            join_type: .Some(kind)
+            join_condition: condition
+        })
+    }
+}

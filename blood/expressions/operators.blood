@@ -1,0 +1,99 @@
+namespace flowscope
+
+// Parenthesized operands, bracket literals and nested CASE blocks are a
+// single step. A keyword following a dot is a field of a qualified name.
+priv fn expr_find(tokens: Vec<Token>, start: u64, end: u64, key: str) -> u64 {
+    infer_separator(tokens, start, end, key)
+}
+
+priv fn expr_in(mut scan: ExprScan, tokens: Vec<Token>, start: u64, left_end: u64, rhs: u64,
+                end: u64, dialect: str, depth: u64) {
+    if rhs + 1 >= end || tokens[end - 1].text != ")" { return }
+    if tokens[rhs].word("UNNEST") {
+        if scan.pass == .Identifiers {
+            expr_visit(mut scan, tokens, start, left_end, dialect, depth)
+            expr_visit(mut scan, tokens, rhs + 2, end - 1, dialect, depth)
+        }
+        return
+    }
+    if tokens[rhs].text != "(" { return }
+    if fmt_query_body(tokens, rhs + 1, end - 1, dialect) {
+        // The IN-subquery visitor only visits the inner query, never the
+        // left operand. IN lists instead contribute all of their operands.
+        expr_query(mut scan, rhs + 1, end - 1)
+    } else if scan.pass is .Columns | .Identifiers {
+        expr_visit(mut scan, tokens, start, left_end, dialect, depth)
+        expr_list(mut scan, tokens, rhs + 1, end - 1, dialect, depth, "")
+    }
+}
+
+priv fn expr_operator(mut scan: ExprScan, tokens: Vec<Token>, start: u64, op: u64,
+                      end: u64, dialect: str, depth: u64) {
+    let word = tokens[op].upper
+    let left = if infer_negated(tokens, start, op) { op - 1 } else { op }
+    let right = op + 1
+    let sources = scan.pass is .Columns | .Identifiers
+    match word {
+        "::" => {
+            if scan.pass != .Subqueries { expr_visit(mut scan, tokens, start, op, dialect, depth) }
+        }
+        "IN" => expr_in(mut scan, tokens, start, left, right, end, dialect, depth)
+        "BETWEEN" => {
+            if !sources { return }
+            let mid = expr_find(tokens, right, end, "AND")
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, right, mid, dialect, depth)
+            if mid < end { expr_visit(mut scan, tokens, mid + 1, end, dialect, depth) }
+        }
+        "IS" | "NOT" | "NOTNULL" => {
+            if !sources { return }
+            let test_at = if right < end && tokens[right].word("NOT") { right + 1 } else { right }
+            if word == "NOTNULL" || (test_at < end && (tokens[test_at].upper is "NULL" | "TRUE" | "FALSE")) {
+                expr_visit(mut scan, tokens, start, op, dialect, depth)
+            } else if scan.pass == .Identifiers && test_at < end {
+                if tokens[test_at].word("UNKNOWN") {
+                    expr_visit(mut scan, tokens, start, op, dialect, depth)
+                } else if tokens[test_at].word("DISTINCT") {
+                    expr_visit(mut scan, tokens, start, op, dialect, depth)
+                    expr_visit(mut scan, tokens, test_at + 2, end, dialect, depth)
+                }
+            }
+        }
+        "REGEXP" if dialect == "sqlite" && left == op => {
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+            expr_visit(mut scan, tokens, right, end, dialect, depth)
+        }
+        "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" => {
+            if !sources || (scan.pass == .Columns && !(word is "LIKE" | "ILIKE")) { return }
+            let any = (word is "LIKE" | "ILIKE") && right < end && tokens[right].word("ANY")
+            let pattern = if word == "SIMILAR" || any { right + 1 } else { right }
+            let last = expr_find(tokens, pattern, end, "ESCAPE")
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, pattern, last, dialect, depth)
+        }
+        "AT" | ":" | "[" => {
+            if scan.pass != .Identifiers { return }
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+            if word == "AT" { expr_visit(mut scan, tokens, right + 2, end, dialect, depth) }
+        }
+        "COLLATE" | "MEMBER" | "," => ()
+        _ => {
+            right = infer_rhs_start(tokens, op, end, dialect)
+            if right + 1 < end && (tokens[right].upper is "ANY" | "ALL" | "SOME") &&
+                tokens[right + 1].text == "(" {
+                if scan.pass != .Identifiers { return }
+                expr_visit(mut scan, tokens, start, op, dialect, depth)
+                if expr_is_query(tokens, right + 2, end - 1) {
+                    // A subquery uses its own parentheses. Any following
+                    // arithmetic still belongs to the quantified operand.
+                    expr_visit(mut scan, tokens, right + 1, end, dialect, depth)
+                } else {
+                    expr_visit(mut scan, tokens, right + 2, end - 1, dialect, depth)
+                }
+                return
+            }
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+            expr_visit(mut scan, tokens, right, end, dialect, depth)
+        }
+    }
+}

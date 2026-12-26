@@ -1,0 +1,169 @@
+namespace flowscope
+
+test "schema registration distinguishes forward declarations, known names and stored columns" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, "postgres", mut issues)
+    assert schema_has_no_known_tables(reg)
+    assert resolved_schema(reg).is_none()
+    let table = ResolvedSchemaTable {
+        name: "public.users"
+        columns: [ColumnSchema { name: "id", data_type: .Some("integer") }]
+        source_statement_index: .Some(2)
+    }
+    schema_register(mut reg, table, true, mut issues)
+    assert schema_has_no_known_tables(reg)
+    assert schema_is_ddl_seeded(reg, "public.users")
+    assert resolve_table(reg, "Public.Users") == TableResolution { canonical: "public.users", matched: true }
+    schema_register(mut reg, table, false, mut issues)
+    assert !schema_has_no_known_tables(reg)
+    assert !schema_is_imported(reg, "public.users")
+    assert schema_lookup(reg, "public.users") is .Some(t) && t.name == "users"
+    assert resolved_schema(reg) is .Some(metadata) && metadata.tables[0].columns[0].origin == .Some("implied")
+    schema_remove(mut reg, "public.users")
+    assert !schema_is_known(reg, "public.users")
+    assert !schema_is_ddl_seeded(reg, "public.users")
+    assert !resolve_table(reg, "Public.Users").matched
+    assert resolved_schema(reg).is_none()
+    assert issues.is_empty()
+}
+
+test "schema imports win over DDL, inferred columns and DROP, with one warning per conflicting definition" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        tables: [SchemaTable {
+            schema: .Some("Public")
+            name: "Users"
+            columns: [ColumnSchema { name: "ID", data_type: .Some("integer") }, ColumnSchema { name: "email" }]
+        }]
+    }), "postgres", mut issues)
+    let other = ResolvedSchemaTable {
+        name: "public.users"
+        columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "id" }]
+        source_statement_index: .Some(7)
+    }
+    let same = ResolvedSchemaTable {
+        name: "public.users"
+        columns: [ColumnSchema { name: "email" }, ColumnSchema { name: "ID", data_type: .Some("text") }]
+    }
+    schema_register(mut reg, other, true, mut issues)
+    assert !schema_has_no_known_tables(reg)
+    schema_register(mut reg, same, false, mut issues)
+    schema_register_as(mut reg, other, false, "SELECT", mut issues)
+    assert issues.is_empty()
+    schema_register(mut reg, other, false, mut issues)
+    assert issues == [Issue {
+        code: "SCHEMA_CONFLICT"
+        severity: "warning"
+        message: "DDL for 'public.users' conflicts with imported schema. Using imported schema (imported has 2 columns, DDL has 1 columns)"
+        statement_index: .Some(7)
+    }]
+    schema_register_as(mut reg, other, false, "VIEW definition", mut issues)
+    assert issues[1].message == "VIEW definition for 'public.users' conflicts with imported schema. Using imported schema (imported has 2 columns, VIEW definition has 1 columns)"
+    schema_remove(mut reg, "public.users")
+    assert schema_is_known(reg, "public.users")
+    assert schema_is_imported(reg, "public.users")
+    assert schema_lookup_column_type(reg, "public.users", "id") == .Some("integer")
+    assert schema_lookup(reg, "public.users") is .Some(t) && t.name == "Users" && t.schema == .Some("Public")
+}
+
+test "schema duplicate imports keep the last original spelling and column metadata at the normalized key" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        tables: [
+            SchemaTable { name: "public.orders" },
+            SchemaTable {
+                name: "PUBLIC.Orders"
+                columns: [
+                    ColumnSchema { name: "id", is_primary_key: .Some(true) },
+                    ColumnSchema { name: "user_id", foreign_key: .Some(ForeignKeyRef { table: "public.users", column: "id" }) },
+                ]
+            },
+        ]
+    }), "postgres", mut issues)
+    assert schema_lookup(reg, "PUBLIC.Orders").is_none()
+    assert schema_is_imported(reg, "public.orders")
+    assert resolved_schema(reg) is .Some(data) && data.tables.len() == 1 &&
+        data.tables[0].name == "PUBLIC.Orders" && data.tables[0].schema.is_none() &&
+        data.tables[0].columns[0].origin == .Some("imported") &&
+        data.tables[0].columns[0].is_primary_key == .Some(true) &&
+        data.tables[0].columns[1].foreign_key == .Some(ForeignKeyRef { table: "public.users", column: "id" })
+    assert issues.is_empty()
+}
+
+test "schema empty and disabled captures retain known names without inventing columns" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata { allow_implied: false }), "postgres", mut issues)
+    let table = ResolvedSchemaTable { name: "plain", columns: [ColumnSchema { name: "x" }] }
+    assert !reg.allow_implied
+    schema_register_as(mut reg, table, false, "SELECT", mut issues)
+    assert !schema_is_known(reg, "plain")
+    schema_register(mut reg, table, false, mut issues)
+    assert resolve_table(reg, "PLAIN").matched
+    assert !schema_has_no_known_tables(reg)
+    assert schema_lookup(reg, "plain").is_none()
+    assert resolved_schema(reg).is_none()
+    let empty = schema_new(.None, "postgres", mut issues)
+    schema_mark_known(mut empty, "v")
+    assert schema_has_no_known_tables(empty)
+    assert !schema_is_ddl_seeded(empty, "v")
+    schema_register(mut empty, ResolvedSchemaTable { name: "v" }, false, mut issues)
+    assert !schema_has_no_known_tables(empty)
+    assert schema_lookup(empty, "v").is_none()
+    assert resolve_table(empty, "V").matched
+    assert issues.is_empty()
+}
+
+test "schema inferred SELECT columns cannot overwrite a seeded DDL table or completed CTAS" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, "postgres", mut issues)
+    let full = ResolvedSchemaTable {
+        name: "orders"
+        columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "price" }]
+        source_statement_index: .Some(1)
+    }
+    let partial = ResolvedSchemaTable { name: "orders", columns: [ColumnSchema { name: "price" }] }
+    schema_register(mut reg, full, true, mut issues)
+    schema_register_as(mut reg, partial, false, "SELECT", mut issues)
+    assert schema_lookup(reg, "orders") is .Some(t) && t.columns == full.columns
+    schema_remove(mut reg, "orders")
+    schema_register_as(mut reg, partial, false, "SELECT", mut issues)
+    assert schema_lookup(reg, "orders") is .Some(t) && t.columns == partial.columns
+    schema_register_as(mut reg, full, false, "CREATE TABLE AS", mut issues)
+    schema_register_as(mut reg, partial, false, "SELECT", mut issues)
+    assert schema_lookup(reg, "orders") is .Some(t) && t.columns == full.columns
+    assert issues.is_empty()
+}
+
+test "resolved schema sorts by simple name and retains constraints, source index, time and true temporary flag" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata { tables: [SchemaTable { name: "users" }] }), "postgres", mut issues)
+    let constraint = TableConstraintInfo {
+        constraint_type: "foreign_key"
+        columns: ["order_id"]
+        referenced_table: .Some("orders")
+        referenced_columns: .Some(["id"])
+    }
+    let table = ResolvedSchemaTable {
+        name: "items"
+        schema: .Some("public")
+        catalog: .Some("warehouse")
+        columns: [ColumnSchema { name: "order_id" }]
+        source_statement_index: .Some(0)
+        temporary: .Some(true)
+        updated_at: "2026-01-01T00:00:00Z"
+        constraints: [constraint.clone()]
+    }
+    schema_register(mut reg, table, false, mut issues)
+    schema_register(mut reg, ResolvedSchemaTable {
+        name: "server.db.dbo.orders"
+        columns: [ColumnSchema { name: "id" }]
+        temporary: .Some(false)
+    }, false, mut issues)
+    assert schema_lookup(reg, "server.db.dbo.orders") is .Some(t) &&
+        t.name == "orders" && t.catalog.is_none() && t.schema.is_none() && t.temporary.is_none()
+    assert resolved_schema(reg) is .Some(data) && data.tables.len() == 3 &&
+        data.tables[0].name == "items" && data.tables[1].name == "orders" && data.tables[2].name == "users" &&
+        data.tables[0].schema == .Some("public") && data.tables[0].catalog == .Some("warehouse") &&
+        data.tables[0].source_statement_index == .Some(0) && data.tables[0].temporary == .Some(true) &&
+        data.tables[0].updated_at == table.updated_at && data.tables[0].constraints == [constraint]
+}

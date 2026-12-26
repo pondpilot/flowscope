@@ -1,0 +1,56 @@
+namespace flowscope
+
+priv fn rel_schema_from(sql: str, names: Vec<str>) -> Context {
+    let schema = SchemaMetadata { tables: names.map { name => SchemaTable { name: name.clone() } } }
+    let issues: Vec<Issue> = []
+    let ctx = Context { reg: schema_new(.Some(schema), "generic", mut issues) }
+    push_scope(mut ctx)
+    let tokens = lex(sql, "generic")
+    analyze_from(mut ctx, tokens, 0, tokens.len(), .None)
+    ctx
+}
+
+test "TABLE(expr) visits only supported expression forms and unnamed arguments" {
+    let sql = "TABLE(f(CAST(a AS TEXT), b::int, c IS NULL, d LIKE e, x => f, (g,h), COUNT(DISTINCT i), CASE WHEN j IN (k,l) THEN -m ELSE n+o END, unknown)) AS val"
+    let names: Vec<str> = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"]
+    let ctx = rel_schema_from(sql, names)
+    let sources = ctx.tracker.consumed.map { source => source.canonical.clone() }
+    assert sources == ["i", "j", "k", "l", "m", "n", "o"]
+    assert ctx.issues.len() == 1 && ctx.issues[0].severity == "info"
+    assert ctx.issues[0].code == "UNSUPPORTED_SYNTAX"
+    assert !ctx.scopes[0].has_table_function
+    assert ctx.scopes[0].subquery_aliases.contains("val") && ctx.subquery_aliases.contains("val")
+}
+
+test "UNNEST resolves an array owner and stores the raw table-function alias" {
+    let ctx = rel_from("users u CROSS JOIN UNNEST(u.tags) AS \"Tag\"", "postgres", .None)
+    assert ctx.nodes.len() == 1 && ctx.nodes[0].qualified_name == .Some("users")
+    assert ctx.tracker.consumed.len() == 2
+    assert ctx.scopes[0].subquery_aliases.contains("\"Tag\"")
+    assert ctx.subquery_aliases.contains("\"Tag\"")
+    assert !ctx.scopes[0].has_table_function && ctx.issues.is_empty()
+    let value = rel_from("TABLE(flatten(input => data)) AS f", "snowflake", .None)
+    assert value.scopes[0].has_table_function && value.nodes.is_empty()
+    let other = rel_from("TABLE(flatten(input => data)) AS f", "generic", .None)
+    assert !other.scopes[0].has_table_function
+}
+
+test "PIVOT visits aggregates, value columns and lists while UNPIVOT visits only its list" {
+    let names: Vec<str> = ["sales", "revenue", "month", "year", "jan", "feb"]
+    let pivot = rel_schema_from("sales PIVOT (SUM(revenue) FOR (month,year) IN (jan,feb)) AS p", names)
+    assert (pivot.tracker.consumed.map { source => source.canonical.clone() }) == names
+    assert pivot.subquery_aliases.contains("p")
+    assert pivot.issues.len() == 1 && pivot.issues[0].severity == "warning"
+    let unpivot = rel_schema_from("sales UNPIVOT INCLUDE NULLS (revenue FOR month IN (jan,feb)) AS u", names)
+    assert (unpivot.tracker.consumed.map { source => source.canonical.clone() }) == ["sales", "jan", "feb"]
+    assert unpivot.scopes[0].subquery_aliases.contains("u")
+}
+
+test "value table functions with a window or filter protect ambiguous projections" {
+    for suffix in ["OVER ()", "FILTER (WHERE TRUE)", "WITHIN GROUP (ORDER BY x)"] {
+        let ctx = rel_from("t a, t b, TABLE(generate_series(1,3) $suffix) tmp", "generic", .None)
+        assert ctx.scopes[0].has_table_function
+    }
+    let expression = rel_from("t a, t b, TABLE(generate_series(1,3) + 1) tmp", "generic", .None)
+    assert !expression.scopes[0].has_table_function
+}

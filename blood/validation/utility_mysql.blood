@@ -1,0 +1,64 @@
+namespace flowscope
+
+priv fn val_flush(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect != "generic" && p.dialect != "mysql" { fail val_error(p, "Unsupported statement FLUSH") }
+    if !val_take(mut p, "NO_WRITE_TO_BINLOG") { let _ = val_take(mut p, "LOCAL") }
+    match val_key(p) {
+        "BINARY" | "ENGINE" | "ERROR" | "GENERAL" | "SLOW" if val_next(p) == "LOGS" => p.i += 2,
+        "RELAY" if val_next(p) == "LOGS" => {
+            p.i += 2
+            if val_pair(mut p, "FOR", "CHANNEL") { val_name(mut p)? }
+        },
+        "HOSTS" | "PRIVILEGES" | "OPTIMIZER_COSTS" | "STATUS" | "USER_RESOURCES" | "LOGS" => p.i += 1,
+        "TABLES" => val_flush_tables(mut p)?,
+        _ => fail val_expected(p, "BINARY LOGS, ENGINE LOGS, ERROR LOGS, GENERAL LOGS, HOSTS, LOGS, PRIVILEGES, OPTIMIZER_COSTS,RELAY LOGS [FOR CHANNEL channel], SLOW LOGS, STATUS, USER_RESOURCES"),
+    }
+}
+
+// The TABLES branch in sqlparser 0.61 reads words until it consumes
+// the first non-word token. Only a non-keyword can start the name list.
+priv fn val_flush_tables(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    while p.i < p.t.len() {
+        if !p.t[p.i].ident() {
+            p.i += 1
+            break
+        }
+        if val_take(mut p, "WITH") { let _ = val_pair(mut p, "READ", "LOCK") }
+        else if val_take(mut p, "FOR") { let _ = val_take(mut p, "EXPORT") }
+        else if val_kind(p, "word") && completion_keyword(val_key(p)) { p.i += 1 }
+        else {
+            val_name(mut p)?
+            while val_take(mut p, ",") { val_name(mut p)? }
+        }
+    }
+}
+
+priv fn val_lock_tables(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    loop {
+        val_ident(mut p)?
+        if val_take(mut p, "AS") {
+            if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+            p.i += 1
+        } else if val_ident_at(p) && !(val_key(p) is "READ" | "WRITE" | "LOW_PRIORITY") {
+            p.i += 1
+        }
+        if val_take(mut p, "READ") { let _ = val_take(mut p, "LOCAL") }
+        else if !val_take(mut p, "WRITE") && !val_pair(mut p, "LOW_PRIORITY", "WRITE") {
+            fail val_expected(p, "an lock type in LOCK TABLES")
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_kill(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let mutation = val_take(mut p, "MUTATION")
+    if !mutation && !val_take(mut p, "QUERY") { let _ = val_take(mut p, "CONNECTION") }
+    val_uint(mut p)?
+    if mutation && p.dialect != "generic" && p.dialect != "clickhouse" {
+        fail val_expected(p, "Unsupported type for KILL, allowed: CONNECTION | QUERY")
+    }
+}

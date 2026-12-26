@@ -1,0 +1,401 @@
+namespace flowscope
+
+// Positions in these structures are token indices. Ranges are half-open,
+// except for paired delimiters (open, close).
+@derive(Copy, Eq)
+priv enum StClause {
+    Query
+    Projection
+    Relation
+    JoinCondition
+    Filter
+    Other
+}
+
+@derive(Copy)
+priv struct StCte {
+    priv with_at: u64
+    priv name: u64
+    priv open: u64
+    priv close: u64
+    priv scope_end: u64
+    priv context: StClause
+}
+
+@derive(Copy)
+priv struct StItem {
+    priv start: u64
+    priv end: u64
+    priv expr_start: u64
+    priv expr_end: u64
+    priv band: u64
+}
+
+priv struct StSource {
+    priv root: u64
+    priv start: u64
+    priv close: u64
+    priv end: u64
+    priv constraint: u64
+    priv limit: u64
+    priv table: str = ""
+    priv name: str = ""
+    priv join: bool = false
+    priv outer: bool = false
+    priv derived: bool = false
+    priv nested: bool = false
+}
+
+priv struct StSelect {
+    priv at: u64
+    priv scope: u64
+    priv from_at: u64
+    priv tail: u64
+    priv end: u64
+    priv in_set: bool
+    priv context: StClause
+    priv items: Vec<StItem> = []
+    priv sources: Vec<StSource> = []
+}
+
+priv struct StScopes {
+    priv ctes: Vec<StCte> = []
+    priv selects: Vec<StSelect> = []
+}
+
+priv fn st_scopes(t: Vec<Token>, start: u64, end: u64, dialect: str) -> StScopes {
+    let scopes = StScopes {}
+    let parents: Vec<(u64, StClause)> = []
+    let bodies: Set<u64> = []
+    let leading_from: Map<u64, u64> = Map.new()
+    let from_first = dialect is "duckdb" | "generic" | "clickhouse"
+    let clause = StClause.Query
+    for i in start..end {
+        if t[i].text == "(" {
+            parents.push((i, clause))
+        } else if t[i].text == ")" {
+            if parents.try_pop() is .Some(parent) { clause = parent.1 }
+        } else if t[i].word("WITH") || t[i].word("SELECT") ||
+            (from_first && t[i].word("FROM") && (i == start || bodies.contains(i) ||
+                t[i - 1].text == "(" || t[i - 1].word("AS") || st_follows_set(t, start, i))) {
+            let (scope, context) = if parents.is_empty() { (start, StClause.Query) } else { parents[parents.len() - 1] }
+            if t[i].word("WITH") {
+                let body = st_ctes(t, i, end, dialect, context, mut scopes.ctes)
+                if body < end { let _ = bodies.insert(body) }
+                clause = .Query
+            } else if t[i].word("FROM") {
+                // A leading table list can contain nested SELECTs, or end
+                // the query itself. Let the grammar find its boundary.
+                let p = ValParser { t: t.view_of()[..end], i: i + 1, sql: "", dialect }
+                if (try val_tables(mut p)).is_ok() {
+                    if p.i < end && t[p.i].word("SELECT") {
+                        leading_from.insert(p.i, i)
+                    } else {
+                        let query = StSelect {
+                            at: i, scope, from_at: p.i, tail: p.i, end: p.i, context,
+                            in_set: st_follows_set(t, scope, i) || (p.i < end && st_set_word(t[p.i])),
+                        }
+                        st_sources(t, i + 1, p.i, 0, dialect, mut query.sources)
+                        scopes.selects.push(move query)
+                    }
+                }
+                clause = .Relation
+            } else {
+                let query = st_select(t, i, scope, end, dialect, context)
+                if leading_from.lookup(i) is .Some(from) {
+                    query.in_set = query.in_set || st_follows_set(t, scope, from)
+                    st_sources(t, from + 1, i, 0, dialect, mut query.sources)
+                }
+                // Parenthesized arms of a set operation share the enclosing
+                // scope with unparenthesized arms, including wildcard flow.
+                if !parents.is_empty() && query.end < end && t[query.end].text == ")" &&
+                    (st_follows_set(t, start, scope) || (query.end + 1 < end && st_set_word(t[query.end + 1]))) {
+                    query.in_set = true
+                    query.scope = if parents.len() == 1 { start } else { parents[parents.len() - 2].0 }
+                }
+                scopes.selects.push(move query)
+                clause = .Projection
+            }
+        } else if i == start || t[i - 1].text != "." {
+            clause = match t[i].upper {
+                "FROM" | "JOIN" | "USING" => .Relation,
+                "ON" if clause == .Relation => .JoinCondition,
+                "WHERE" => .Filter,
+                "SET" => .Projection,
+                "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => .Query,
+                "HAVING" | "QUALIFY" | "GROUP" | "ORDER" | "WINDOW" | "LIMIT" | "RETURNING" => .Other,
+                _ => clause,
+            }
+        }
+    }
+    move scopes
+}
+
+priv fn st_ctes(t: Vec<Token>, at: u64, end: u64, dialect: str, context: StClause, mut ctes: Vec<StCte>) -> u64 {
+    let scope_end = end
+    if t[at].depth > 0 {
+        for j in at + 1..end {
+            if t[j].depth < t[at].depth {
+                scope_end = j
+                break
+            }
+        }
+    }
+    let (body, declarations) = query_with_ranges(t, at, scope_end, dialect)
+    for decl in declarations {
+        ctes.push(StCte {
+            with_at: at, name: decl.name, open: decl.query.start - 1, close: decl.query.end, scope_end, context
+        })
+    }
+    body
+}
+
+priv fn st_set_word(t: Token) -> bool {
+    t.upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"
+}
+
+priv fn st_follows_set(t: Vec<Token>, scope: u64, at: u64) -> bool {
+    let previous = at
+    while previous > scope && (t[previous - 1].upper is "ALL" | "DISTINCT" | "NAME" | "BY") {
+        previous -= 1
+    }
+    previous > scope && st_set_word(t[previous - 1])
+}
+
+priv fn st_tail_word(t: Vec<Token>, i: u64, end: u64) -> bool {
+    match t[i].upper {
+        "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" | "WINDOW" | "LIMIT" | "OFFSET" |
+        "FETCH" | "RETURNING" => true,
+        "GROUP" | "ORDER" | "SORT" | "CLUSTER" | "DISTRIBUTE" | "CONNECT" => i + 1 < end && t[i + 1].word("BY"),
+        "LATERAL" => i + 1 < end && t[i + 1].word("VIEW"),
+        "START" => i + 1 < end && t[i + 1].word("WITH"),
+        "ON" => i + 1 < end && (t[i + 1].upper is "CONFLICT" | "DUPLICATE"),
+        _ => false,
+    }
+}
+
+priv fn st_select(t: Vec<Token>, at: u64, scope: u64, limit: u64, dialect: str, context: StClause) -> StSelect {
+    let depth = t[at].depth
+    let end = limit
+    let from_at = limit
+    let tail = limit
+    let in_set = st_follows_set(t, scope, at)
+    for i in at + 1..limit {
+        if t[i].depth < depth || t[i].text == ";" {
+            end = i
+            break
+        }
+        if t[i].depth != depth || (i > at && t[i - 1].text == ".") { continue }
+        if st_set_word(t[i]) && !(t[i].word("EXCEPT") && i + 1 < limit && t[i + 1].text == "(" &&
+            i > at && t[i - 1].text == "*") {
+            in_set = true
+            end = i
+            break
+        }
+        if t[i].word("FROM") && from_at == limit && tail == limit &&
+            !(i > at + 1 && t[i - 1].word("DISTINCT")) {
+            from_at = i
+        } else if tail == limit && st_tail_word(t, i, limit) {
+            tail = i
+            if t[i].word("RETURNING") || t[i].word("ON") {
+                end = i
+                break
+            }
+        }
+    }
+    tail = std.num.min(tail, end)
+    from_at = std.num.min(from_at, tail)
+    let query = StSelect { at, scope, from_at, tail, end, in_set, context }
+    let projection = at + 1
+    while projection < from_at && (t[projection].upper is "DISTINCT" | "DISTINCTROW" | "ALL") {
+        projection += 1
+    }
+    if projection + 1 < from_at && t[projection].word("ON") && t[projection + 1].text == "(" {
+        projection = matching_paren(t, projection + 1) + 1
+    }
+    if projection < from_at {
+        st_items(t, projection, from_at, dialect, mut query.items)
+    }
+    if from_at + 1 < tail {
+        st_sources(t, from_at + 1, tail, 0, dialect, mut query.sources)
+    }
+    move query
+}
+
+priv fn st_items(t: Vec<Token>, start: u64, end: u64, dialect: str, mut items: Vec<StItem>) {
+    let part = start
+    let brackets: u64 = 0
+    for i in start..=end {
+        if i < end {
+            if t[i].depth != t[start].depth { continue }
+            if t[i].text == "[" || t[i].text == "{" { brackets += 1 }
+            if (t[i].text == "]" || t[i].text == "}") && brackets > 0 { brackets -= 1 }
+            if brackets > 0 || t[i].text != "," { continue }
+        }
+        if part < i {
+            // T-SQL permits a projection alias on the left of an equals sign.
+            let assignment = dialect == "mssql" && part + 2 < i && t[part].ident() && t[part + 1].text == "="
+            let expr_start = if assignment { part + 2 } else { part }
+            let expr_end = if assignment { i } else { st_projection_end(t, part, i) }
+            let band = st_item_band(t, expr_start, expr_end, dialect)
+            items.push(StItem { start: part, end: i, expr_start, expr_end, band })
+        }
+        part = i + 1
+    }
+}
+
+priv fn st_projection_end(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    if end < start + 2 { return end }
+    let before = t[end - 2]
+    if end > start + 2 && before.word("AS") && (t[end - 1].ident() || t[end - 1].kind == "string") { return end - 2 }
+    if !t[end - 1].ident() { return end }
+    if before.word("TO") && (t[end - 1].upper is "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND") { return end }
+    if before.kind == "operator" || before.text == "." ||
+        (before.upper is "IS" | "NOT" | "AND" | "OR" | "OVER" | "COLLATE" | "AT" | "THEN" | "ELSE") ||
+        (t[end - 1].upper is "END" | "NULL" | "TRUE" | "FALSE") { return end }
+    end - 1
+}
+
+priv fn st_item_band(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let groups = st_outer_groups(t, start, end)
+    let a = start + groups
+    let b = end - groups
+    if a >= b { return 2 }
+    if t[a].text == "*" { return 0 }
+    let name_end = qualified_end(t, a)
+    if name_end + 1 < b && t[name_end].text == "." && t[name_end + 1].text == "*" { return 0 }
+    if a + 1 == b && (t[a].upper is "CURRENT_TIME" | "CURRENT_DATE" | "CURRENT_TIMESTAMP" |
+        "CURRENT_USER" | "CURRENT_CATALOG" | "SESSION_USER" | "LOCALTIME" | "LOCALTIMESTAMP") { return 2 }
+    if name_end == b || st_literal(t, a, b, dialect) { return 1 }
+    if name_end > a && name_end < b && t[name_end].text == "(" &&
+        (t[name_end - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") && matching_paren(t, name_end) == b - 1 {
+        return 1
+    }
+    // A postfix cast binds tighter than arithmetic. An operator outside the
+    // cast keeps the entire target in the calculations band.
+    let cast = false
+    for i in a..b {
+        if t[i].depth != t[a].depth { continue }
+        if t[i].text == "::" { cast = true }
+        else if t[i].word("AT") || (t[i].text == "[" && i + 1 < b && t[i + 1].text != "]") {
+            // Accessing an element of a cast value isn't itself a cast.
+            cast = false
+        }
+        else if (t[i].kind == "operator" && t[i].text != ":") || (t[i].upper is "AND" | "OR" | "IS" | "IN") { return 2 }
+    }
+    if cast { 1 } else { 2 }
+}
+
+priv fn st_table_name(t: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, str) {
+    let i = std.num.min(qualified_end(t, start), end)
+    if i == start { return (i, "") }
+    let name = unquote(t[i - 1].text)
+    if dialect == "bigquery" {
+        // In a FROM path BigQuery permits unquoted hyphens, whereas a
+        // projection parses the same sequence as subtraction.
+        while i + 1 < end && (t[i].text is "-" | ".") && t[i - 1].end == t[i].start &&
+            t[i].end == t[i + 1].start && (t[i + 1].ident() || t[i + 1].kind == "number") {
+            if t[i].text == "." {
+                name = unquote(t[i + 1].text)
+            } else {
+                name.push("-")
+                name.push(t[i + 1].text)
+            }
+            i += 2
+        }
+    }
+    (i, move name)
+}
+
+priv fn st_join_modifier(t: Token) -> bool {
+    t.upper is "NATURAL" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "INNER" | "SEMI" | "ANTI" |
+        "CROSS" | "ASOF" | "GLOBAL"
+}
+
+priv fn st_sources(t: Vec<Token>, start: u64, end: u64, nesting: u64, dialect: str, mut sources: Vec<StSource>) {
+    if start >= end || nesting > 64 { return }
+    let depth = t[start].depth
+    let root = start
+    let first = start
+    let outer = false
+    for i in start..=end {
+        if i < end && (t[i].depth != depth || !(t[i].upper is "," | "JOIN" | "STRAIGHT_JOIN" | "APPLY")) {
+            continue
+        }
+        let boundary = i
+        let next_outer = false
+        if i < end && t[i].text != "," {
+            while boundary > first && st_join_modifier(t[boundary - 1]) {
+                boundary -= 1
+                if t[boundary].upper is "LEFT" | "RIGHT" | "FULL" { next_outer = true }
+                if t[boundary].upper is "SEMI" | "ANTI" { next_outer = false }
+            }
+            if i > first && (t[i - 1].upper is "SEMI" | "ANTI") { next_outer = false }
+        }
+        if first < boundary {
+            let source = st_source(t, first, boundary, root, outer, nesting > 0, dialect)
+            if t[source.start].text == "(" && !source.derived && source.close < boundary {
+                st_sources(t, source.start + 1, source.close, nesting + 1, dialect, mut sources)
+            }
+            sources.push(move source)
+        }
+        if i < end && t[i].text == "," { root = i + 1 }
+        first = i + 1
+        outer = next_outer
+    }
+}
+
+priv fn st_source(t: Vec<Token>, first: u64, limit: u64, root: u64, outer: bool, nested: bool, dialect: str) -> StSource {
+    let start = first
+    if start + 1 < limit && (t[start].upper is "LATERAL" | "ONLY") { start += 1 }
+    let constraint = limit
+    for i in start + 1..limit {
+        if t[i].depth == t[start].depth && (t[i].upper is "ON" | "USING") {
+            constraint = i
+            break
+        }
+    }
+    let source = StSource {
+        root, start, close: limit, end: start, constraint, limit,
+        join: first != root, outer, nested,
+    }
+    let i = start
+    if t[start].text == "(" {
+        source.close = std.num.min(matching_paren(t, start), constraint)
+        source.derived = start + 1 < source.close && (t[start + 1].upper is "SELECT" | "FROM" | "WITH" | "VALUES" | "TABLE")
+        i = std.num.min(source.close + 1, constraint)
+    } else {
+        let (name_end, table) = st_table_name(t, start, constraint, dialect)
+        i = name_end
+        if i > start {
+            if i < constraint && t[i].text == "(" {
+                // A table with arguments keeps its name, except when the
+                // dialect parses it as a dedicated table factor.
+                if start == first && !t[start].word("TABLE") &&
+                    !(t[start].word("UNNEST") && (dialect is "generic" | "postgres" | "bigquery")) {
+                    source.table = table.clone()
+                    source.name = source.table.clone()
+                }
+                source.close = std.num.min(matching_paren(t, i), constraint)
+                i = std.num.min(source.close + 1, constraint)
+            } else {
+                source.table = table.clone()
+                source.name = source.table.clone()
+            }
+        }
+    }
+    // Snowflake time travel attaches to a relation before its alias.
+    if i + 1 < constraint && (t[i].upper is "AT" | "BEFORE") && t[i + 1].text == "(" {
+        i = std.num.min(matching_paren(t, i + 1) + 1, constraint)
+    }
+    if i < constraint && t[i].word("AS") { i += 1 }
+    let index_hint = i + 1 < constraint && (t[i].upper is "USE" | "FORCE" | "IGNORE") &&
+        (t[i + 1].upper is "INDEX" | "KEY")
+    if i < constraint && t[i].ident() && !index_hint &&
+        !(t[i].upper is "WITH" | "PIVOT" | "UNPIVOT" | "SAMPLE" | "TABLESAMPLE") {
+        source.name = unquote(t[i].text)
+        i += 1
+    }
+    source.end = i
+    move source
+}

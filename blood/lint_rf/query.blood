@@ -1,0 +1,340 @@
+namespace flowscope
+
+priv fn rf_ctes(
+    tokens: Vec<Token>, start: u64, end: u64, parent: RfScope, rules: RfOptions, mut out: RfFindings
+) -> u64 {
+    let (body, declarations) = query_with_ranges(tokens, start, end, rules.dialect)
+    for cte in declarations {
+        if parent.names is .All | .Ctes {
+            rf_candidate(tokens[cte.name], .TableAlias, rules, mut out)
+            rf_column_aliases(tokens, cte.columns.start, cte.columns.end, false, rules, mut out)
+        }
+        let scope = parent.clone()
+        scope.external = 0
+        out.pending.push(RfTask { start: cte.query.start, end: cte.query.end, scope })
+    }
+    body
+}
+
+priv fn rf_alias_token(token: Token) -> bool {
+    token.ident() || (token.kind == "string" && token.text.len() > 1 &&
+        ((token.text.starts_with("'") && token.text.ends_with("'")) ||
+         (token.text.starts_with("\"") && token.text.ends_with("\""))))
+}
+
+// Redshift concatenates literals only across a newline token. A line
+// comment consumes its terminator, and a block comment may contain newlines.
+priv fn rf_literal_newline(gap: str) -> bool {
+    let cursor: u64 = 0
+    for comment in lex_with_comments(gap, "redshift") {
+        if gap[cursor..comment.start].contains("\n") { return true }
+        cursor = comment.end
+        if comment.text.starts_with("--") {
+            if cursor < gap.len() && gap.byte(cursor) == '\r' { cursor += 1 }
+            if cursor < gap.len() && gap.byte(cursor) == '\n' { cursor += 1 }
+        }
+    }
+    gap[cursor..].contains("\n")
+}
+
+// A prefix still waiting for its value can consume FROM as an identifier.
+// Requiring an operand position distinguishes a cast from an alias named
+// BINARY, as in SELECT x AS binary FROM t.
+priv fn rf_from_operand(tokens: Vec<Token>, start: u64, at: u64, dialect: str) -> bool {
+    let i = at
+    while i > start {
+        i -= 1
+        if tokens[i].depth != tokens[at].depth { continue }
+        if i > start && tokens[i - 1].text != "," &&
+            !(tokens[i - 1].kind == "operator" && tokens[i - 1].text != "::") { continue }
+        if tokens[i].word("NOT") { return i + 1 == at }
+        if tokens[i].word("INTERVAL") { return infer_interval_value(tokens, i, at + 1, dialect) == at }
+        return dialect == "mysql" && tokens[i].word("BINARY") && fmt_binary_arg(tokens, i, at + 1) == at
+    }
+    false
+}
+
+priv fn rf_implicit_alias(doc: LintInput, start: u64, last: u64) -> bool {
+    let tokens = doc.tokens
+    let dialect = doc.dialect
+    if last <= start || !rf_alias_token(tokens[last]) || tokens[last].word("END") ||
+        tokens[last].depth != tokens[start].depth { return false }
+    if tokens[last].word("NOTNULL") && (dialect is "postgres" | "duckdb" | "sqlite") { return false }
+    let prev = tokens[last - 1]
+    if prev.kind == "operator" || prev.text == "." || prev.text == "(" { return false }
+    if dialect == "mysql" && rf_binary_operand(tokens, last) { return false }
+    if prev.word("FROM") && rf_from_operand(tokens, start, last - 1, dialect) { return true }
+    if fmt_plain_string(prev) && fmt_plain_string(tokens[last]) &&
+        (dialect == "mysql" || (dialect == "redshift" && rf_literal_newline(doc.sql[prev.end..tokens[last].start]))) {
+        return false
+    }
+    let literal = fmt_typed_value(tokens, last, last + 1, dialect)
+    for i in start..last {
+        if tokens[i].depth != tokens[last].depth { continue }
+        // A complete cast followed by one identifier has an alias, even
+        // after TIME, INTERVAL or a type which can introduce a typed string.
+        if tokens[i].text == "::" {
+            let after = fmt_type_end(tokens, i + 1, last + 1, dialect)
+            if after == last { return true }
+            if after == last + 1 { return false }
+        }
+        if (literal || tokens[i].word("INTERVAL")) && (i == start || tokens[i - 1].text != ".") &&
+            rf_literal_end(tokens, i, last + 1, dialect) == last + 1 { return false }
+    }
+    if last >= start + 2 && tokens[last - 2].text == "." { return true }
+    match prev.upper {
+        "AND" | "OR" | "NOT" | "IS" | "LIKE" | "ILIKE" | "BETWEEN" | "IN" | "WHEN" |
+        "THEN" | "ELSE" | "COLLATE" | "OVER" | "AT" | "ESCAPE" |
+        "INTERVAL" | "DISTINCT" | "DIV" | "MOD" | "SIMILAR" | "REGEXP" | "RLIKE" | "TO" |
+        "FROM" | "XOR" | "OVERLAPS" | "CONNECT_BY_ROOT" => return false,
+        "ZONE" if last >= start + 3 && tokens[last - 2].word("TIME") && tokens[last - 3].word("AT") => return false,
+        "MATCH" if dialect == "sqlite" => return false,
+        ")" if dialect == "postgres" || dialect == "generic" => {
+            for i in start..last - 1 {
+                if tokens[i].word("OPERATOR") && tokens[i + 1].text == "(" &&
+                    rf_close(tokens, i + 1, last) == last - 1 { return false }
+            }
+        },
+        _ => (),
+    }
+    match tokens[last].upper {
+        "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "ASC" | "DESC" | "FIRST" | "LAST" => false,
+        _ => true,
+    }
+}
+
+priv fn rf_mysql_modifier(token: Token) -> bool {
+    token.upper is "DISTINCT" | "DISTINCTROW" | "ALL" | "HIGH_PRIORITY" | "STRAIGHT_JOIN" |
+        "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" | "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS"
+}
+
+priv fn rf_projection_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return end }
+    let first = start
+    if dialect == "mysql" {
+        while first < end && rf_mysql_modifier(tokens[first]) { first += 1 }
+    } else if tokens[first].word("DISTINCT") || tokens[first].word("ALL") || tokens[first].word("DISTINCTROW") {
+        first += 1
+        if first + 1 < end && tokens[first].word("ON") && tokens[first + 1].text == "(" {
+            first = std.num.min(rf_close(tokens, first + 1, end) + 1, end)
+        }
+    }
+    if first + 1 < end && tokens[first].word("AS") &&
+        (tokens[first + 1].word("STRUCT") || tokens[first + 1].word("VALUE")) { first += 2 }
+    if first + 1 < end && tokens[first].word("TOP") {
+        first += 1
+        if tokens[first].text == "(" { first = std.num.min(rf_close(tokens, first, end) + 1, end) }
+        else { first += 1 }
+        if first < end && tokens[first].word("PERCENT") { first += 1 }
+        if first + 1 < end && tokens[first].word("WITH") && tokens[first + 1].word("TIES") { first += 2 }
+    }
+    first
+}
+
+priv fn rf_projection(
+    doc: LintInput, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let tokens = doc.tokens
+    let first = rf_projection_start(tokens, start, end, doc.dialect)
+    if first >= end { return }
+    let depth = tokens[first].depth
+    let item = first
+    let delimiters = RfDelimiters {}
+    for i in first..=end {
+        if i != end && (tokens[i].depth != depth || rf_delimited(tokens, i, end, doc.dialect, mut delimiters) ||
+            tokens[i].text != ",") { continue }
+        if i > item {
+            // RENAME and REPLACE belong to the wildcard, including any AS
+            // in the modifier. Only the qualified wildcard itself is visited.
+            if tokens[item].text == "*" {
+                item = i + 1
+                continue
+            }
+            let path = qualified_end(tokens, item)
+            if path + 1 < i && tokens[path].text == "." && tokens[path + 1].text == "*" {
+                rf_add(mut block, item, path + 2, .Projection)
+                item = i + 1
+                continue
+            }
+            let last = i - 1
+            let explicit = last > item && tokens[last - 1].word("AS") && tokens[last - 1].depth == depth &&
+                rf_alias_token(tokens[last])
+            let assigned = rules.dialect == "mssql" && item + 2 < i && tokens[item].ident() &&
+                tokens[item + 1].text == "="
+            let limit = i
+            let value = item
+            if assigned || explicit || rf_implicit_alias(doc, item, last) {
+                let alias = if assigned { item } else { last }
+                if assigned { value = item + 2 }
+                else { limit = if explicit { last - 1 } else { last } }
+                let key = upper(unquote(tokens[alias].text))
+                // RF02 sees only earlier projection aliases. RF03 sees them all.
+                if !block.scope.aliases.contains(key) { block.scope.aliases.insert(key, i) }
+                if block.scope.names is .All | .Select | .Declarations {
+                    rf_candidate(tokens[alias], .ColumnAlias, rules, mut out)
+                }
+            }
+            rf_add(mut block, value, limit, .Projection)
+        }
+        item = i + 1
+    }
+}
+
+priv fn rf_group_by(tokens: Vec<Token>, start: u64, end: u64, dialect: str, mut block: RfBlock) {
+    if start >= end { return }
+    let grouping = match dialect {
+        "bigquery" | "clickhouse" | "databricks" | "duckdb" | "generic" | "oracle" | "postgres" |
+        "snowflake" => true,
+        _ => false,
+    }
+    let item = start
+    let limit = end
+    for i in start..end {
+        if tokens[i].depth != tokens[start].depth || i + 1 >= end { continue }
+        if (tokens[i].word("WITH") && (tokens[i + 1].upper is "CUBE" | "ROLLUP" | "TOTALS")) ||
+            (i > start && tokens[i - 1].text != "," && tokens[i].word("GROUPING") && tokens[i + 1].word("SETS")) {
+            limit = i
+            break
+        }
+    }
+    for i in start..=limit {
+        if i != limit && (tokens[i].depth != tokens[start].depth || tokens[i].text != ",") { continue }
+        if item < i && !(grouping && (tokens[item].word("ROLLUP") || tokens[item].word("CUBE") ||
+            (item + 1 < i && tokens[item].word("GROUPING") && tokens[item + 1].word("SETS")))) {
+            rf_add(mut block, item, i, .Condition)
+        }
+        item = i + 1
+    }
+}
+
+priv fn rf_clause(tokens: Vec<Token>, clause: u64, i: u64, end: u64, dialect: str) -> bool {
+    if tokens[i - 1].text is "." | ":" { return false }
+    let qualified = i > clause + 1 && (tokens[i - 2].text is "." | ":")
+    if !qualified && (tokens[i - 1].upper is "AS" | "FOR") { return false }
+    if !qualified && tokens[clause].word("SELECT") && !tokens[i].word("FROM") &&
+        (tokens[i - 1].upper is "SELECT" | "," | "DISTINCT" | "ALL") { return false }
+    match tokens[i].upper {
+        "FROM" => {
+            if tokens[clause].word("SELECT") &&
+                rf_from_operand(tokens, rf_projection_start(tokens, clause + 1, i, dialect), i, dialect) { return false }
+            // A star following an expression is multiplication. In that
+            // position a word such as FROM is the right operand.
+            if i > clause + 1 && tokens[clause].word("SELECT") && tokens[i - 1].text == "*" &&
+                !(tokens[i - 2].text is "." | ",") {
+                return rf_projection_start(tokens, clause + 1, i, dialect) == i - 1
+            }
+            qualified || !tokens[i - 1].word("DISTINCT")
+        },
+        "INTO" | "PREWHERE" | "WHERE" | "HAVING" | "QUALIFY" | "WINDOW" => true,
+        "LATERAL" => i + 1 < end && tokens[i + 1].word("VIEW"),
+        "GROUP" | "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT" => i + 1 < end && tokens[i + 1].word("BY"),
+        "START" => i + 1 < end && tokens[i + 1].word("WITH"),
+        _ => false,
+    }
+}
+
+priv fn rf_select(
+    doc: LintInput, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let tokens = doc.tokens
+    let depth = tokens[start].depth
+    let clause = start
+    // In a leading FROM list, SELECT after a comma is a table name.
+    // Only the keyword after the complete list starts a projection.
+    let projection = end
+    if tokens[start].word("FROM") {
+        let p = ValParser { t: tokens.view_of()[..end], i: start + 1, sql: doc.sql, dialect: rules.dialect }
+        if (try val_tables(mut p)).is_ok() { projection = p.i }
+    }
+    let brackets: u64 = 0
+    for i in start + 1..=end {
+        if i != end && (tokens[i].depth != depth || rf_in_array(tokens[i], mut brackets) ||
+            (!rf_clause(tokens, clause, i, end, rules.dialect) &&
+            !(i == projection && tokens[i].word("SELECT")))) { continue }
+        let first = clause + 1
+        match tokens[clause].upper {
+            "SELECT" => rf_projection(doc, first, i, rules, mut block, mut out),
+            "FROM" => rf_tables(tokens, first, i, false, false, rules, mut block, mut out),
+            "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" => rf_add(mut block, first, i, .Condition),
+            "GROUP" => rf_group_by(tokens, first + 1, i, rules.dialect, mut block),
+            "SORT" => rf_add(mut block, first + 1, i, .Condition),
+            _ => (),
+        }
+        clause = i
+    }
+}
+
+priv fn rf_set_operator(tokens: Vec<Token>, i: u64, end: u64) -> bool {
+    match tokens[i].upper {
+        "UNION" | "INTERSECT" | "MINUS" => true,
+        "EXCEPT" => i + 1 >= end || tokens[i + 1].text != "(" || rf_query_at(tokens, i + 2, end),
+        _ => false,
+    }
+}
+
+priv fn rf_query(
+    doc: LintInput, rules: RfOptions, start: u64, end: u64, parent: RfScope,
+    inherited_orders: Vec<RfRange>, mut out: RfFindings
+) {
+    let tokens = doc.tokens
+    let depth = tokens[start].depth
+    let limit = end
+    let order = end
+    let brackets: u64 = 0
+    for i in start + 1..end {
+        if tokens[i].depth != depth || rf_in_array(tokens[i], mut brackets) { continue }
+        // These parsers permit a trailing projection comma before the
+        // statement terminator END.
+        if tokens[i - 1].text == "," && tokens[i].word("END") &&
+            (rules.dialect is "bigquery" | "duckdb" | "generic") {
+            limit = i
+            break
+        }
+        if tokens[i - 1].text is "." | ":" | "," { continue }
+        if (i == start + 1 || !(tokens[i - 2].text is "." | ":")) &&
+            (tokens[i - 1].upper is "AS" | "FOR" | "SELECT" | "FROM" | "WHERE" | "AND" | "OR" | "BY") { continue }
+        if tokens[i].word("ORDER") && i + 1 < end && tokens[i + 1].word("BY") { order = i }
+        let format = (rules.dialect is "clickhouse" | "generic") && i + 1 < end &&
+            ((tokens[i].word("FORMAT") && i + 2 == end && tokens[i + 1].ident()) ||
+             (tokens[i].word("SETTINGS") && i + 2 < end && tokens[i + 2].text == "="))
+        let output = tokens[i].word("FOR") && i + 1 < end &&
+            (tokens[i + 1].upper is "JSON" | "XML" | "BROWSE" | "UPDATE" | "SHARE" | "NO" | "KEY")
+        if format || output || tokens[i].text == "|>" || tokens[i].word("LIMIT") || tokens[i].word("FETCH") ||
+            (tokens[i].word("OFFSET") && !tokens[i - 1].word("WITH")) {
+            limit = i
+            break
+        }
+    }
+    let body_end = std.num.min(limit, order)
+    // ORDER BY belongs to the entire query. Pass it down the left branch
+    // even if that branch is a parenthesized query with its own ORDER BY.
+    let orders = inherited_orders.clone()
+    if order + 2 < limit { orders.push(RfRange { start: order + 2, end: limit, role: .Order }) }
+    let branch = start
+    brackets = 0
+    for i in start..=body_end {
+        if i != body_end && (tokens[i].depth != depth || rf_in_array(tokens[i], mut brackets) ||
+            (i > start && (tokens[i - 1].upper is "." | ":" | "AS")) || !rf_set_operator(tokens, i, body_end)) { continue }
+        if branch < i && (tokens[branch].upper is "SELECT" | "VALUES" | "FROM") {
+            let block = RfBlock { scope: parent.clone() }
+            if !tokens[branch].word("VALUES") {
+                rf_select(doc, branch, i, rules, mut block, mut out)
+            } else {
+                rf_rows(tokens, branch + 1, i, .Expressions, mut block)
+            }
+            if branch == start {
+                for expr in orders { block.expressions.push(expr) }
+            }
+            rf_visit_block(doc, rules, branch, i, block, mut out)
+        } else if branch < i && tokens[branch].text == "(" {
+            let close = rf_close(tokens, branch, i)
+            out.pending.push(RfTask {
+                start: branch + 1, end: close, scope: parent.clone(),
+                orders: if branch == start { orders.clone() } else { [] },
+            })
+        }
+        branch = i + 1
+        while branch < body_end && (tokens[branch].word("ALL") || tokens[branch].word("DISTINCT") ||
+            tokens[branch].word("BY") || tokens[branch].word("NAME")) { branch += 1 }
+    }
+}

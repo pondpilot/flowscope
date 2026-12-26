@@ -1,0 +1,92 @@
+namespace flowscope
+
+// Keep the ordered modifiers in one place. The analyzer distinguishes SHOW
+// VARIABLE(S) from every structured SHOW statement, including SHOW STATUS.
+priv fn val_show_kind(mut p: ValParser) -> view str fails { ValError } {
+    val_need(mut p, "SHOW")?
+    let _ = val_take(mut p, "TERSE")
+    if p.dialect == "snowflake" && val_take(mut p, "OBJECTS") { return "OBJECTS" }
+    let extended = val_take(mut p, "EXTENDED")
+    let full = val_take(mut p, "FULL")
+    let _ = val_take(mut p, "SESSION")
+    let _ = val_take(mut p, "GLOBAL")
+    let external = val_take(mut p, "EXTERNAL")
+    if val_take(mut p, "COLUMNS") || val_take(mut p, "FIELDS") { return "COLUMNS" }
+    if val_take(mut p, "TABLES") {
+        if !external { let _ = val_take(mut p, "HISTORY") }
+        return "TABLES"
+    }
+    if val_pair(mut p, "MATERIALIZED", "VIEWS") || val_take(mut p, "VIEWS") { return "VIEWS" }
+    if val_take(mut p, "FUNCTIONS") { return "FUNCTIONS" }
+    if extended || full {
+        fail ValError { text: "EXTENDED/FULL are not supported with this type of SHOW query" }
+    }
+    if val_take(mut p, "CREATE") { return "CREATE" }
+    if val_take(mut p, "COLLATION") { return "COLLATION" }
+    // sqlparser consumes these keywords even when the active dialect
+    // continues on to a different SHOW form.
+    let mysql = p.dialect == "mysql" || p.dialect == "generic"
+    if val_take(mut p, "VARIABLES") && mysql { return "VARIABLES" }
+    if val_take(mut p, "STATUS") && mysql { return "STATUS" }
+    if val_take(mut p, "DATABASES") {
+        let _ = val_take(mut p, "HISTORY")
+        return "DATABASES"
+    }
+    if val_take(mut p, "SCHEMAS") {
+        let _ = val_take(mut p, "HISTORY")
+        return "SCHEMAS"
+    }
+    if val_pair(mut p, "CHARACTER", "SET") || val_take(mut p, "CHARSET") { return "CHARSET" }
+    "VARIABLE"
+}
+
+priv fn val_show(mut p: ValParser) fails { ValError } {
+    match val_show_kind(mut p)? {
+        "CREATE" => {
+            if !(val_key(p) is "TABLE" | "TRIGGER" | "FUNCTION" | "PROCEDURE" | "EVENT" | "VIEW") {
+                fail val_expected(p, "one of TABLE or TRIGGER or FUNCTION or PROCEDURE or EVENT or VIEW")
+            }
+            p.i += 1
+            val_name(mut p)?
+        },
+        "OBJECTS" | "COLUMNS" | "TABLES" | "VIEWS" | "DATABASES" | "SCHEMAS" => {
+            if p.dialect == "snowflake" { val_show_filter(mut p)? }
+            if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_show_in(mut p)? }
+            if p.dialect != "snowflake" { val_show_filter(mut p)? }
+            if val_pair(mut p, "STARTS", "WITH") { val_value(mut p)? }
+            if val_take(mut p, "LIMIT") && !val_take(mut p, "ALL") { val_expr(mut p)? }
+            if val_take(mut p, "FROM") { val_value(mut p)? }
+        },
+        "VARIABLE" => {
+            // The variable form collects words and ignores intervening
+            // punctuation until an assignment, pipe or statement boundary.
+            while p.i < p.t.len() && !(val_key(p) is ";" | "=") {
+                if val_key(p) == "|>" && (p.dialect == "generic" || p.dialect == "bigquery") { break }
+                p.i += 1
+            }
+        },
+        _ => val_show_filter(mut p)?,
+    }
+}
+
+priv fn val_show_filter(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") { val_literal_string(mut p)? }
+    else if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    else {
+        // Without a filter keyword the literal is optional. Leave the next
+        // clause untouched if it cannot be read as a string.
+        let start = p.i
+        if (try val_literal_string(mut p)).is_err() { p.i = start }
+    }
+}
+
+priv fn val_show_in(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "DATABASE") || val_take(mut p, "SCHEMA") {
+        if val_key(p) == "LIMIT" || (val_key(p) == "STARTS" && val_next(p) == "WITH") { return }
+    } else if !val_take(mut p, "ACCOUNT") && !val_take(mut p, "TABLE") && !val_take(mut p, "VIEW") {
+        val_name(mut p)?
+        if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_ident(mut p)? }
+        return
+    }
+    let _ = val_optional_name(mut p)?
+}

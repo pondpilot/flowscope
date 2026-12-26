@@ -1,0 +1,64 @@
+namespace flowscope
+
+@derive(Eq, std.Hash)
+priv struct DescriptionKey {
+    priv table: str
+    priv column: Option<str> = .None
+}
+
+/// Structured SQL comments from all sources in statement order.
+pub struct Descriptions {
+    priv entries: Map<DescriptionKey, str> = Map.new()
+}
+
+/// Collect before DDL registration, using the request's original search path.
+/// Tokens cover one successfully parsed statement without its terminator.
+pub fn collect_descriptions(mut descriptions: Descriptions, tokens: Vec<Token>, reg: Registry) {
+    if tokens.is_empty() { return }
+    if tokens[0].word("COMMENT") {
+        desc_comment_on(mut descriptions, tokens, reg)
+    } else if tokens[0].word("CREATE") && (tokens.any { token => token.word("COMMENT") }) {
+        desc_create_table(mut descriptions, tokens, reg)
+    }
+}
+
+// NULL and Unicode blank text both revoke a previous comment.
+priv fn desc_set(mut descriptions: Descriptions, move key: DescriptionKey, text: str) {
+    let trimmed = schema_trim(text)
+    if trimmed.is_empty() {
+        let _ = descriptions.entries.remove(key)
+    } else {
+        descriptions.entries.insert(move key, trimmed.to_owned())
+    }
+}
+
+/// Match the flat graph against the final registry. Only ownership edges
+/// from relations can identify a column, including self-join instances.
+pub fn apply_descriptions(mut result: AnalyzeResult, descriptions: Descriptions, reg: Registry) {
+    if descriptions.entries.is_empty() { return }
+    let tables: Map<str, str> = Map.new()
+    for node in result.nodes {
+        if node.node_type == "table" || node.node_type == "view" {
+            let path = node.qualified_name ?? node.label
+            let resolution = resolve_table(reg, path)
+            tables.insert(node.id.clone(), move resolution.canonical)
+        }
+    }
+    let owners: Map<str, str> = Map.new()
+    for edge in result.edges {
+        if edge.edge_type == "ownership" && tables.get_cloned(edge.source) is .Some(table) {
+            owners.insert(edge.target.clone(), move table)
+        }
+    }
+    for node in mut result.nodes {
+        if node.description.is_some() { continue }
+        if node.node_type == "table" || node.node_type == "view" {
+            let .Some(table) = tables.get_cloned(node.id) else { continue }
+            node.description = descriptions.entries.get_cloned(DescriptionKey { table })
+        } else if node.node_type == "column" {
+            let .Some(table) = owners.get_cloned(node.id) else { continue }
+            let column = normalize_identifier(reg, node.label)
+            node.description = descriptions.entries.get_cloned(DescriptionKey { table, column: .Some(column) })
+        }
+    }
+}

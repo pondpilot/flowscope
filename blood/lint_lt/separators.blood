@@ -1,0 +1,201 @@
+namespace flowscope
+
+priv struct LtPositions {
+    priv operators_leading: bool
+    priv commas_leading: bool
+    priv cte_commas_leading: bool
+    priv set_position: str
+}
+
+priv fn lt_positions(doc: LintInput) -> LtPositions {
+    let operators = lint_options(doc, "LINT_LT_003")
+    let commas = lint_options(doc, "LINT_LT_004")
+    let operators_leading = if lt_field(operators, "line_position").as_str() is .Some(pos) {
+        lower(pos) != "trailing"
+    } else {
+        lt_string(operators, "operator_new_lines") != "before"
+    }
+    let commas_leading = if lt_field(commas, "line_position").as_str() is .Some(pos) {
+        lower(pos) == "leading"
+    } else {
+        lt_string(commas, "comma_style") == "leading"
+    }
+    LtPositions {
+        operators_leading, commas_leading,
+        cte_commas_leading: lt_string(lt_section(doc, "layout.commas"), "line_position") == "leading",
+        set_position: lt_string(lint_options(doc, "LINT_LT_011"), "line_position")
+    }
+}
+
+priv fn lt_comment(gap: str) -> bool {
+    gap.contains("--") || gap.contains("/*")
+}
+
+// Anchor next to a protected comment by replacing the preceding character.
+// The anchor must be a UTF-8 boundary even when the identifier ends in Unicode.
+priv fn lt_append_after(sql: str, at: u64, comment: bool, suffix: str) -> IssuePatchEdit {
+    let start = if comment && at > 0 { sql.floor_char_boundary(at - 1) } else { at }
+    lt_edit(start, at, "${sql[start..at]}$suffix")
+}
+
+priv fn lt_layout_operator(t: Token) -> bool {
+    match t.upper {
+        "+" | "-" | "*" | "/" | "%" | "||" | "|" | "^" | "<<" | ">>" |
+        "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" | "==" |
+        "->" | "->>" | "#>" | "@>" | "<@" | "AND" | "OR" => true,
+        _ => false,
+    }
+}
+
+priv fn lt_operators(doc: LintInput, tokens: [Token], index: u64, leading: bool, mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    let stage_end: u64 = 0
+    for i in 1..tokens.len() {
+        if doc.dialect == "snowflake" && tokens[i - 1].text == "@" {
+            stage_end = lt_compact_path_end(tokens, i - 1, doc.dialect)
+        }
+        let op = tokens[i]
+        if i + 1 >= tokens.len() || !lt_layout_operator(op) { continue }
+        let prev = tokens[i - 1].end
+        let next = tokens[i + 1].start
+        let before = sql[prev..op.start]
+        let after = sql[op.end..next]
+        // Token line numbers advance only at LF. A bare CR in an inline
+        // gap still makes it unsafe to rewrite the operator placement.
+        if before.contains("\n") == leading || after.contains("\n") != leading { continue }
+        let comments = lt_comment(before) || lt_comment(after)
+        let edits: Vec<IssuePatchEdit> = []
+        let inline = if leading { before } else { after }
+        // A slash ending a stage path belongs to the path on this line.
+        if i >= stage_end && (comments || (!lt_newline(inline) && lt_whitespace(before) && lt_whitespace(after))) {
+            if leading {
+                if !comments && op.text == "*" && tokens[i + 1].word("INTERVAL") {
+                    edits.push(lt_edit(op.end, next, " "))
+                } else {
+                    edits.push(lt_edit(lt_before_inline(sql, op.start, prev), op.end, ""))
+                    edits.push(lt_edit(next, next, "${op.text} "))
+                }
+            } else {
+                edits.push(lt_append_after(sql, prev, lt_comment(before), " ${op.text}"))
+                edits.push(lt_edit(op.start, lt_skip_inline(sql, op.end), ""))
+            }
+        }
+        issues.push(lt_issue("LINT_LT_003", "Operator line placement appears inconsistent.",
+            index, .Some(op.span()), move edits))
+    }
+}
+
+priv fn lt_comma_move(sql: str, floor: u64, prev: u64, comma: Token, next: u64, leading: bool, mut edits: Vec<IssuePatchEdit>) {
+    let before = sql[prev..comma.start]
+    let after = sql[comma.end..next]
+    let context = sql[lt_line_start(sql, prev, floor)..comma.start]
+    let template = lt_template(context) || context.contains("}}") || context.contains("%}") || context.contains("#}")
+    let comments = lt_comment(before) || lt_comment(after)
+    let fallback = (!leading && template) ||
+        (!comments && (!lt_whitespace(before) || !lt_whitespace(after)))
+    if fallback {
+        // A delimiter inside a template is not a reliable token anchor.
+        if leading {
+            let line = sql.find_from("\n", comma.end) ?? sql.len()
+            if line >= sql.len() { return }
+            let insert = lt_skip_inline(sql, line + 1)
+            edits.push(lt_edit(comma.start, lt_skip_inline(sql, comma.end), ""))
+            edits.push(lt_edit(line + 1, insert, "${sql[line + 1..insert]}, "))
+        } else {
+            let line = lt_line_start(sql, comma.start, floor)
+            if line <= floor { return }
+            let insert = lt_before_inline(sql, line - 1, floor)
+            edits.push(lt_edit(insert, insert, ","))
+            edits.push(lt_edit(comma.start, lt_skip_inline(sql, comma.end), ""))
+        }
+        return
+    }
+    let indent = lt_indent(sql, next, floor)
+    if !comments {
+        let text = if leading { "\n$indent, " } else { ",\n$indent" }
+        edits.push(lt_edit(prev, next, text))
+    } else if leading {
+        edits.push(lt_edit(lt_before_inline(sql, comma.start, prev), comma.end, ""))
+        edits.push(lt_edit(lt_line_start(sql, next, floor), next, "$indent, "))
+    } else {
+        edits.push(lt_append_after(sql, prev, lt_comment(before), ","))
+        edits.push(lt_edit(lt_line_start(sql, comma.start, floor), lt_skip_inline(sql, comma.end), indent))
+    }
+}
+
+// Count spacing tokens outside block comments, not spaces in their text.
+priv fn lt_comma_space(gap: str) -> bool {
+    let i: u64 = 0
+    while i < gap.len() {
+        if std.text.is_whitespace(std.text.decode_char(gap, i).c) { return true }
+        if gap.byte(i) != '/' || i + 1 >= gap.len() || gap.byte(i + 1) != '*' { return false }
+        i = (gap.find_from("*/", i + 2) ?? gap.len()) + 2
+    }
+    false
+}
+
+priv fn lt_commas(doc: LintInput, st: LtStatement, tokens: [Token], leading: bool, mut issues: Vec<Issue>) {
+    if !doc.tokenizer_fallback && st.index == 0 && st.start == 0 && st.end < doc.sql.len() &&
+        !lt_whitespace(doc.sql[st.end..]) {
+        if lt_comma_list(doc.sql, doc.tokens, st, leading, mut issues) { return }
+    }
+    let _ = lt_comma_list(doc.sql, tokens, st, leading, mut issues)
+}
+
+priv fn lt_comma_list(sql: str, tokens: [Token], st: LtStatement, leading: bool, mut issues: Vec<Issue>) -> bool {
+    let edits: Vec<IssuePatchEdit> = []
+    let first: Option<Span> = .None
+    for i in 1..tokens.len() {
+        let comma = tokens[i]
+        if i + 1 >= tokens.len() || comma.text != "," { continue }
+        if i >= 4 && tokens[i - 4].text == "::" && tokens[i - 3].ident() && tokens[i - 2].text == "(" &&
+            tokens[i - 1].kind == "number" && tokens[i + 1].kind == "number" { continue }
+        let prev = tokens[i - 1].end
+        let next = tokens[i + 1].start
+        let before = sql[prev..comma.start]
+        let after = sql[comma.end..next]
+        let break_before = lt_newline(before)
+        let break_after = lt_newline(after)
+        if break_before != leading && break_after == leading {
+            lt_comma_move(sql, st.start, prev, comma, next, leading, mut edits)
+        } else {
+            let pre_space = !break_before && lt_comma_space(before)
+            let missing = !break_after && !(leading && break_before) && !lt_comma_space(after)
+            if !pre_space && !missing { continue }
+            if pre_space && lt_whitespace(before) { edits.push(lt_edit(prev, comma.start, "")) }
+            if missing && lt_whitespace(after) { edits.push(lt_edit(comma.end, next, " ")) }
+        }
+        if first.is_none() { first = .Some(comma.span()) }
+    }
+    if first.is_none() { return false }
+    issues.push(lt_issue("LINT_LT_004", "Comma spacing appears inconsistent.", st.index, first, move edits))
+    true
+}
+
+// On tokenizer failure only a trailing operator followed by a template
+// expression is detectable. There is no safe token anchor for a move.
+priv fn lt_template_operators(sql: str, st: LtStatement, mut issues: Vec<Issue>) {
+    if !lt_template(sql[st.start..st.end]) { return }
+    let pending: Option<Span> = .None
+    let cursor = st.start
+    while cursor < st.end {
+        let start = cursor
+        let end = std.bytes.find_byte(sql, start, st.end, '\n')
+        cursor = end + 1
+        let line = sql[start..end].trim_view()
+        if line.is_empty() { continue }
+        if pending is .Some(span) && (line.starts_with("{{") || line.starts_with("{%") || line.starts_with("{#")) {
+            issues.push(lt_issue("LINT_LT_003", "Operator line placement appears inconsistent.", st.index, .Some(span), []))
+        }
+        pending = .None
+        for op in ["AND", "OR", "||", ">=", "<=", "!=", "<>", "=", "+", "-", "*", "/", "<", ">"] {
+            if !line.ends_with(op) { continue }
+            let stop = start + sql[start..end].trim_end_view().len()
+            let at = stop - op.len()
+            if (op == "AND" || op == "OR") && at > start &&
+                (std.text.is_ascii_alnum(sql.byte(at - 1)) || sql.byte(at - 1) == '_') { break }
+            pending = .Some(Span { start: at, end: stop })
+            break
+        }
+    }
+}

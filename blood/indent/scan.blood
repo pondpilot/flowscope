@@ -1,0 +1,197 @@
+namespace flowscope
+
+// Token facts distinguish a standalone keyword from a quoted identifier or
+// expression. The text scan also examines partial SQL and template fragments.
+@derive(Copy)
+priv struct IndentTokens {
+    present: bool = false
+    offset: u64 = 0
+    clause: bool = false
+    standalone: bool = false
+    modifier: bool = false
+    comments_only: bool = false
+}
+
+priv struct IndentLine {
+    // Both offsets are absolute UTF-8 bytes. Width counts expanded tabs.
+    start: u64
+    content: u64
+    width: u64
+    wrong_style: bool
+    text: str
+    first: str = ""
+    second: str = ""
+    words: u64 = 0
+    has_end: bool = false
+    comment: bool = false
+    marker: bool = false
+    template_only: bool = false
+    in_template: bool = false
+    prev: Option<u64> = .None
+    next: Option<u64> = .None
+    join_parent: Option<u64> = .None
+    parens: i64 = 0
+    tokens: IndentTokens = IndentTokens {}
+}
+
+priv fn indent_content_keyword(word: str) -> bool {
+    match word {
+        "SELECT" | "FROM" | "WHERE" | "SET" | "RETURNING" | "HAVING" | "LIMIT" |
+        "QUALIFY" | "WINDOW" | "DECLARE" | "VALUES" | "UPDATE" => true,
+        _ => false,
+    }
+}
+
+priv fn indent_clause_keyword(word: str) -> bool {
+    match word {
+        "INSERT" | "DELETE" | "MERGE" | "USING" | "INTO" | "WITH" | "BEGIN" |
+        "IF" | "RETURNS" | "CREATE" | "DROP" | "ON" | "JOIN" | "INNER" | "LEFT" |
+        "RIGHT" | "FULL" | "CROSS" | "OUTER" => true,
+        _ => indent_content_keyword(word),
+    }
+}
+
+priv fn indent_boundary(line: IndentLine) -> bool {
+    match line.first {
+        "SELECT" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "QUALIFY" |
+        "WINDOW" | "RETURNING" | "SET" | "UPDATE" | "DELETE" | "INSERT" | "MERGE" | "WITH" |
+        "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS" | "USING" | "ON" |
+        "WHEN" | "THEN" | "ELSE" | "END" => true,
+        _ => line.text.starts_with(")"),
+    }
+}
+
+priv fn indent_join_modifier(word: str) -> bool {
+    match word {
+        "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "OUTER" | "NATURAL" => true,
+        _ => false,
+    }
+}
+
+priv fn indent_join(line: IndentLine) -> bool {
+    line.first == "JOIN" || line.first == "APPLY" ||
+        (indent_join_modifier(line.first) && (line.second == "JOIN" || line.second == "APPLY"))
+}
+
+priv fn indent_and_or(line: IndentLine) -> bool {
+    line.first == "AND" || line.first == "OR"
+}
+
+priv fn indent_significant(line: IndentLine) -> bool {
+    !line.text.is_empty() && !line.comment
+}
+
+priv fn indent_marker(text: str) -> bool {
+    text.contains("{{") || text.contains("{%") || text.contains("{#")
+}
+
+priv fn indent_skip_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn indent_prefix(text: str, options: IndentOptions) -> (u64, u64, bool) {
+    let spaces: u64 = 0
+    let tabs: u64 = 0
+    while spaces + tabs < text.len() {
+        match text.byte(spaces + tabs) {
+            ' ' => spaces += 1,
+            '\t' => tabs += 1,
+            _ => break,
+        }
+    }
+    let wrong = if options.tabs { spaces > 0 } else { tabs > 0 }
+    (spaces + tabs, spaces + tabs * options.tab_size, wrong)
+}
+
+priv fn indent_word_byte(b: u8) -> bool {
+    b == '_' || std.text.is_ascii_alnum(b)
+}
+
+// Text-only rules use ASCII words even inside punctuation. Keep the first
+// two and a count, so long expression lists do not allocate per word.
+priv fn indent_scan_line(sql: str, start: u64, stop: u64, options: IndentOptions) -> IndentLine {
+    let raw = sql[start..stop]
+    let prefix = indent_prefix(raw, options)
+    let text = upper(raw[indent_skip_space(raw, prefix.0)..].clone())
+    let line = IndentLine {
+        start, content: start + prefix.0, width: prefix.1, wrong_style: prefix.2,
+        comment: text.starts_with("--") || text.starts_with("/*") || text.starts_with("*"),
+        marker: indent_marker(text),
+        text,
+    }
+    let i: u64 = 0
+    while i < line.text.len() {
+        let b = line.text.byte(i)
+        if !indent_word_byte(b) {
+            if b == '(' { line.parens += 1 }
+            if b == ')' { line.parens -= 1 }
+            i += 1
+            continue
+        }
+        let begin = i
+        while i < line.text.len() && indent_word_byte(line.text.byte(i)) { i += 1 }
+        if line.words == 0 { line.first = line.text[begin..i].clone() }
+        if line.words == 1 { line.second = line.text[begin..i].clone() }
+        if line.text[begin..i] == "END" { line.has_end = true }
+        line.words += 1
+    }
+    move line
+}
+
+priv fn indent_token_info(tokens: [Token], start: u64, end: u64) -> IndentTokens {
+    if start == end { return IndentTokens {} }
+    let clause = tokens[start].kind == "word" && indent_clause_keyword(tokens[start].upper)
+    let standalone = clause && indent_content_keyword(tokens[start].upper)
+    let comments_only = true
+    for i in start..end {
+        if tokens[i].kind == "comment" { continue }
+        comments_only = false
+        if tokens[i].text != ";" && !(tokens[i].kind == "word" && indent_clause_keyword(tokens[i].upper)) {
+            standalone = false
+        }
+    }
+    IndentTokens {
+        present: true, offset: tokens[start].start, clause, standalone, comments_only,
+        modifier: tokens[start].word("DISTINCT") || tokens[start].word("ALL"),
+    }
+}
+
+priv fn indent_scan(sql: str, span: Span, tokens: [Token], fallback: bool, options: IndentOptions) -> Vec<IndentLine> {
+    let lines: Vec<IndentLine> = []
+    let cursor: u64 = 0
+    let start = span.start
+    let prev: Option<u64> = .None
+    let join_parent: Option<u64> = .None
+    while start < span.end {
+        let end = std.text.find_byte_in(sql, start, span.end, '\n')
+        let stop = if end < span.end && end > start && sql.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = indent_scan_line(sql, start, stop, options)
+        let begin = cursor
+        while cursor < tokens.len() && tokens[cursor].start < end { cursor += 1 }
+        // A failed tokenizer leaves no trustworthy structural facts. Check
+        // physical nonblank lines, including the tail of an unclosed literal.
+        line.tokens = if fallback {
+            IndentTokens { present: !line.text.is_empty(), offset: line.content }
+        } else { indent_token_info(tokens, begin, cursor) }
+        line.prev = prev
+        line.join_parent = join_parent
+        if indent_join(line) || line.first == "USING" { join_parent = .Some(line.width) }
+        if indent_significant(line) { prev = .Some(lines.len()) }
+        lines.push(move line)
+        start = end + 1
+    }
+    let next: Option<u64> = .None
+    let idx = lines.len()
+    while idx > 0 {
+        idx -= 1
+        lines[idx].next = next
+        if indent_significant(lines[idx]) { next = .Some(idx) }
+    }
+    move lines
+}

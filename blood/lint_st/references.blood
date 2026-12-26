@@ -1,0 +1,246 @@
+namespace flowscope
+
+// sqlparser stores trailing clauses separately from a function's arguments.
+// The reference visitor sees FILTER, WITHIN GROUP and OVER expressions, but
+// does not visit the ORDER BY or other clauses inside the argument list.
+priv fn st_argument_clause(t: Vec<Token>, start: u64, at: u64, end: u64) -> bool {
+    if at == start || t[at].depth <= t[start].depth || t[at - 1].text == "." { return false }
+    match t[at].upper {
+        "ORDER" if t[at + 1].word("BY") => (),
+        "ON" if t[at + 1].word("OVERFLOW") => (),
+        "ABSENT" | "NULL" if t[at + 1].word("ON") => (),
+        "HAVING" if t[at + 1].upper is "MIN" | "MAX" => (),
+        "SEPARATOR" | "LIMIT" | "RETURNING" => (),
+        _ => return false,
+    }
+    let open = at
+    while open > start && t[open].depth >= t[at].depth { open -= 1 }
+    if open == start || t[open].text != "(" || !t[open - 1].ident() ||
+        (t[open - 1].upper is "OVER" | "GROUP" | "AS" | "FILTER" | "IN" | "EXISTS") ||
+        (t[open + 1].upper is "SELECT" | "WITH" | "VALUES") { return false }
+    fmt_after_operand(t, open + 1, at, end) || t[at - 1].text == "*"
+}
+
+priv fn st_distinct_rhs(t: Vec<Token>, at: u64, end: u64) -> u64 {
+    if at + 2 >= end || !t[at].word("IS") { return at }
+    let op = if t[at + 1].word("NOT") { at + 2 } else { at + 1 }
+    if op + 1 < end && t[op].word("DISTINCT") && t[op + 1].word("FROM") { op + 2 } else { at }
+}
+
+// The semantic reference walker only descends through ordinary function
+// calls. SQLParser models these constructs as separate expression variants
+// whose children are not visited, even when their syntax resembles a call.
+priv fn st_opaque_end(t: Vec<Token>, start: u64, at: u64, end: u64) -> u64 {
+    if at + 1 >= end { return at }
+    let rhs = st_distinct_rhs(t, at, end)
+    if rhs != at {
+        // The right operand of IS DISTINCT FROM is a full expression.
+        // ST11's reference visitor does not descend into this AST node.
+        for i in rhs..end {
+            if t[i].depth < t[at].depth || (t[i].depth == t[at].depth &&
+                ((t[i].upper is "," | "THEN" | "ELSE" | "END" | "WHEN") || st_tail_word(t, i, end))) { return i }
+        }
+        return end
+    }
+    if st_argument_clause(t, start, at, end) {
+        for i in at + 1..end {
+            if t[i].depth < t[at].depth { return i }
+        }
+        return end
+    }
+    if t[at + 1].text == "(" && (t[at].upper is "STRUCT" | "OVERLAPS" | "EXTRACT" |
+        "SUBSTRING" | "TRIM" | "POSITION" | "OVERLAY" | "CONVERT") {
+        return std.num.min(matching_paren(t, at + 1) + 1, end)
+    }
+    if t[at].text == "[" {
+        let nested: u64 = 1
+        for i in at + 1..end {
+            if t[i].text == "[" { nested += 1 }
+            if t[i].text == "]" { nested -= 1 }
+            if nested == 0 { return i + 1 }
+        }
+        return end
+    }
+    if t[at].text == "(" && (at == start || !t[at - 1].ident() ||
+        (t[at - 1].upper is "WHERE" | "HAVING" | "AND" | "OR" | "NOT" | "WHEN" | "THEN" | "ELSE")) &&
+        !(t[at + 1].upper is "SELECT" | "WITH" | "VALUES") {
+        // Parentheses with a top-level comma denote a tuple. Keep ordinary
+        // grouping and argument lists visible to the reference walker.
+        for i in at + 1..end {
+            if t[i].depth <= t[at].depth { break }
+            if t[i].text == "," && t[i].depth == t[at].depth + 1 {
+                return std.num.min(matching_paren(t, at) + 1, end)
+            }
+        }
+    }
+    if t[at].word("INTERVAL") {
+        for i in at + 1..end {
+            if t[i].depth < t[at].depth { return i }
+            if t[i].depth > t[at].depth { continue }
+            if t[i].text == "," || (t[i].upper is "AND" | "OR" | "THEN" | "WHEN" | "ELSE" | "END") { return i }
+            if i > at + 1 && (t[i].upper is "YEAR" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE" |
+                "SECOND" | "MILLISECOND" | "MICROSECOND" | "NANOSECOND") { return i + 1 }
+        }
+        return end
+    }
+    at
+}
+
+priv fn st_opaque_reference(t: Vec<Token>, start: u64, at: u64, next: u64, end: u64) -> bool {
+    if at > start && (t[at - 1].upper is "LIKE" | "ILIKE" | "RLIKE" | "REGEXP") { return true }
+    if next >= end { return false }
+    let op = if t[next].word("NOT") { next + 1 } else { next }
+    (op < end && (t[op].upper is "[" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP")) ||
+        st_truth_test(t, next, end) || st_distinct_rhs(t, next, end) != next
+}
+
+// Ordinary qualified references use the first identifier. A qualified star
+// uses the last component of the relation name, e.g. schema.table.*.
+priv fn st_prefixes(t: Vec<Token>, start: u64, end: u64, exclude: str, mut used: Set<str>) {
+    let i = start
+    while i + 2 < end {
+        let skip = st_opaque_end(t, start, i, end)
+        if skip > i {
+            i = skip
+            continue
+        }
+        if !t[i].ident() || t[i + 1].text != "." {
+            i += 1
+            continue
+        }
+        let next = std.num.min(qualified_end(t, i), end)
+        let wildcard = next + 1 < end && t[next].text == "." && t[next + 1].text == "*"
+        if (next >= i + 3 || wildcard) && !(next < end && t[next].text == "(") &&
+            !st_opaque_reference(t, start, i, next, end) {
+            let key = if wildcard { st_key(t[next - 1]) } else { st_key(t[i]) }
+            if key != exclude { let _ = used.insert(move key) }
+        }
+        i = next
+    }
+}
+
+priv fn st_expr_keyword(word: str) -> bool {
+    word is "AS" | "DISTINCT" | "ALL" | "ON" | "TOP" |
+        "AND" | "OR" | "NOT" | "LIKE" | "ILIKE" | "IS" | "BETWEEN" | "IN" | "EXISTS" | "ANY" |
+        "CASE" | "WHEN" | "THEN" | "ELSE" | "END" | "CAST" | "FILTER" | "OVER" | "WITHIN" |
+        "PARTITION" | "BY" | "ORDER" | "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST" | "GROUP" |
+        "RANGE" | "ROWS" | "ROW" | "CURRENT" | "UNBOUNDED" | "PRECEDING" | "FOLLOWING" | "GROUPS" |
+        "WHERE" | "PREWHERE" | "HAVING" | "QUALIFY" | "SORT" | "DISTRIBUTE" | "CLUSTER" | "WINDOW" |
+        "LATERAL" | "VIEW" | "START" | "WITH" | "CONNECT" | "PRIOR" | "NOCYCLE" | "INTERVAL" |
+        "AT" | "TIME" | "ZONE" | "IGNORE" | "RESPECT" | "ESCAPE" | "COLLATE" | "EXCLUDE"
+}
+
+priv fn st_date_part(t: Vec<Token>, start: u64, at: u64) -> bool {
+    if !(t[at].upper is "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "DOW" | "DOY" |
+        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" | "NANOSECOND") { return false }
+    let i = at
+    let commas: u64 = 0
+    while i > start {
+        i -= 1
+        if t[i].text == "," && t[i].depth == t[at].depth { commas += 1 }
+        if t[i].text == "(" && t[i].depth + 1 == t[at].depth {
+            return commas < 2 && i > start && (t[i - 1].upper is "DATEDIFF" | "DATE_DIFF" |
+                "DATEADD" | "DATE_ADD" | "DATE_PART" | "DATETIME_TRUNC" | "TIME_TRUNC" |
+                "TIMESTAMP_TRUNC" | "TIMESTAMP_DIFF" | "TIMESTAMPDIFF" | "EXTRACT")
+        }
+    }
+    false
+}
+
+priv fn st_unqualified(t: Vec<Token>, start: u64, end: u64, aliases: Set<str>, dialect: str) -> bool {
+    let i = start
+    while i < end {
+        let skip = st_opaque_end(t, start, i, end)
+        if skip > i {
+            i = skip
+            continue
+        }
+        if t[i].text == "(" && i + 1 < end && (t[i + 1].upper is "SELECT" | "WITH" | "VALUES") {
+            // Bare names in a subquery have their own scope.
+            i = matching_paren(t, i) + 1
+            continue
+        }
+        let at = i
+        i += 1
+        if !val_identifier_expr(t[at], dialect) { continue }
+        if at > start && ((t[at - 1].upper is "." | "::" | "AS" | "OVER" | "WINDOW" | "COLLATE") ||
+            lint_parameter_prefix(t[at - 1], dialect)) { continue }
+        if (t[at].upper is "TRUE" | "FALSE" | "UNKNOWN") && lint_truth_suffix(t, at) { continue }
+        if val_literal_type(t[at].upper) {
+            let literal = rf_literal_end(t, at, end, dialect)
+            if literal > at {
+                i = literal
+                continue
+            }
+        }
+        if i < end && (t[i].text is "." | "(" | "=>") { continue }
+        if st_opaque_reference(t, start, at, i, end) { continue }
+        if t[at].kind == "word" && (st_expr_keyword(t[at].upper) || st_date_part(t, start, at)) { continue }
+        if !aliases.contains(st_key(t[at])) { return true }
+    }
+    false
+}
+
+priv fn st_unused_joins(
+    t: Vec<Token>, start: u64, scopes: StScopes, index: u64, dialect: str, mut issues: Vec<Issue>
+) {
+    if !(t[start].upper is "SELECT" | "FROM" | "WITH" | "INSERT" | "CREATE" | "(") { return }
+    for query in scopes.selects {
+        if query.sources.len() < 2 || query.context == .JoinCondition { continue }
+        let unused = st_unused_count(t, query, dialect)
+        for _ in 0..unused {
+            issues.push(st_issue(index, "LINT_ST_011", "Joined source appears unused."))
+        }
+    }
+}
+
+priv fn st_unused_count(t: Vec<Token>, query: StSelect, dialect: str) -> u64 {
+    let joined: Set<str> = []
+    for source in query.sources {
+        if !source.nested && source.outer && !source.name.is_empty() {
+            let _ = joined.insert(upper(source.name))
+        }
+    }
+    if joined.is_empty() { return 0 }
+    let aliases: Set<str> = []
+    for item in query.items {
+        if t[item.expr_start].text == "*" { return 0 }
+        if item.expr_start != item.start { let _ = aliases.insert(st_key(t[item.start])) }
+        if item.expr_end < item.end { let _ = aliases.insert(st_key(t[item.end - 1])) }
+    }
+    let used: Set<str> = []
+    for source in query.sources {
+        if !source.join || source.nested { continue }
+        if source.constraint < source.limit && t[source.constraint].word("ON") {
+            // A source's own join condition doesn't establish external use.
+            st_prefixes(t, source.constraint + 1, source.limit, upper(source.name), mut used)
+        }
+        if !source.derived && source.close < source.limit && t[source.start].text != "(" {
+            st_prefixes(t, source.start, source.close, "", mut used)
+        }
+    }
+    if !query.items.is_empty() {
+        let first = query.items[0].start
+        if st_unqualified(t, query.at + 1, first, aliases, dialect) { return 0 }
+        st_prefixes(t, query.at + 1, first, "", mut used)
+    }
+    for item in query.items {
+        if item.band != 0 && st_unqualified(t, item.expr_start, item.expr_end, aliases, dialect) { return 0 }
+        st_prefixes(t, item.expr_start, item.expr_end, "", mut used)
+    }
+    let end = query.end
+    for i in query.tail..query.end {
+        if t[i].depth != t[query.at].depth { continue }
+        if (t[i].upper is "LIMIT" | "OFFSET" | "FETCH") || (query.in_set && t[i].word("ORDER")) {
+            end = i
+            break
+        }
+    }
+    if st_unqualified(t, query.tail, end, aliases, dialect) { return 0 }
+    st_prefixes(t, query.tail, end, "", mut used)
+    let count: u64 = 0
+    for name in joined.items_view() {
+        if !used.contains(name) { count += 1 }
+    }
+    count
+}

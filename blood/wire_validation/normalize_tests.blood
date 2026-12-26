@@ -1,0 +1,84 @@
+namespace flowscope
+
+test "wire normalization leaves ordinary requests and opaque maps alone" {
+    let input = r#"{
+        "sql":"select 1","dialect":"generic",
+        "options":{"lint":{"ruleConfigs":{"a":[1,true,null,{"postgres":null}]}}},
+        "templateConfig":{"context":{"vars":{"mode":[{"dbt":null}]}}}
+    }"#
+    let .Ok(bytes) = wire_prepare(input, 0) else { assert false; return }
+    assert bytes.is_empty()
+}
+
+test "wire normalization rewrites only record fields and tagged units" {
+    let input = r#"{
+        "sql":"SELECT 1","dialect":{"g\u0065neric":{}},"files":[["a.sql","SELECT 2"]],
+        "options":[true,{"column":null},false,
+            [false,["AL01"],{"custom":[1.230e-04, true, null, {"generic":null}]}]],
+        "templateConfig":[{"dbt":{}},{"vars":{"x":[["α", "β"]],"mode":{"raw":null}}}]
+    }"#
+    let expected = r#"{
+        "sql":"SELECT 1","dialect":"g\u0065neric","files":[{"name":"a.sql","content":"SELECT 2"}],
+        "options":{"enableColumnLineage":true,"graphDetailLevel":"column","hideCtes":false,
+            "lint":{"enabled":false,"disabledRules":["AL01"],"ruleConfigs":{"custom":[1.230e-04, true, null, {"generic":null}]}}},
+        "templateConfig":{"mode":"dbt","context":{"vars":{"x":[["α", "β"]],"mode":{"raw":null}}}}
+    }"#
+    let .Ok(bytes) = wire_prepare(input, 0) else { assert false; return }
+    assert bytes.to_str()? == expected
+    let request = std.json.decode_bytes<AnalyzeRequest>(bytes.view_of())?
+    assert request.dialect == "generic"
+}
+
+test "wire normalization names positional schema fields in Serde order" {
+    let input = r#"[
+        "SELECT * FROM t", {"postgres":null}, 15,
+        [null, "public", [[null,"public"]], {"lower":null},
+            [[null,"public","t",[["id","INT",true,["users","id"]]]]], false],
+        {"utf16":null}
+    ]"#
+    let .Ok(bytes) = wire_prepare(input, 1) else { assert false; return }
+    let request = std.json.decode_bytes<CompletionRequest>(bytes.view_of())?
+    assert request.dialect == "postgres" && request.encoding == .Some("utf16")
+    let schema = request.schema.get()?
+    assert !schema.allow_implied && schema.default_schema == .Some("public")
+    assert schema.case_sensitivity == .Some("lower")
+    assert schema.search_path.get()?[0].schema == "public"
+    let table = schema.tables[0]
+    assert table.catalog.is_none() && table.name == "t" && table.schema == .Some("public")
+    assert table.columns[0].foreign_key == .Some(ForeignKeyRef { table: "users", column: "id" })
+}
+
+test "wire normalization skips deeply nested ignored fields while retaining adjacent fields" {
+    let input = r#"{"sql":"x","ignored":"#
+    input.push("[".repeat(256))
+    input.push("0")
+    input.push("]".repeat(256))
+    input.push(r#","cursorOffset":1,"dialect":{"generic":null}}"#)
+    let .Ok(bytes) = wire_prepare(input, 2) else { assert false; return }
+    let request = std.json.decode_bytes<CompletionRequest>(bytes.view_of())?
+    assert request.sql == "x" && request.dialect == "generic" && request.cursor_offset == 1
+}
+
+test "wire normalization ignores resolved column metadata in request schemas" {
+    let input = r#"{
+        "sql":"x","dialect":"generic","cursorOffset":1,
+        "schema":{"tables":[{"name":"t","columns":[{"name":"id","or\u0069gin":{"unknown":true}}]}]}
+    }"#
+    let .Ok(bytes) = wire_prepare(input, 1) else { assert false; return }
+    let request = std.json.decode_bytes<CompletionRequest>(bytes.view_of())?
+    assert request.schema.get()?.tables[0].columns[0].origin.is_none()
+}
+
+test "wire normalization drops repeated origin keys before, between and after accepted fields" {
+    let input = r#"{
+        "sql":"select id from t","dialect":"generic",
+        "schema":{"tables":[{"name":"t","columns":[{
+            "origin":0, "origin":true, "name":"id",
+            "origin":[], "dataType":"INT", "origin":"a", "origin":"b"
+        }]}]}
+    }"#
+    let .Ok(bytes) = wire_prepare(input, 0) else { assert false; return }
+    let request = std.json.decode_bytes<AnalyzeRequest>(bytes.view_of())?
+    let schema = request.schema.get()?
+    assert schema.tables[0].columns == [ColumnSchema { name: "id", data_type: .Some("INT") }]
+}

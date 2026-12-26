@@ -1,0 +1,86 @@
+namespace flowscope
+
+priv fn cp_test_upper(sql: str, dialect: str) -> str fails { std.json.Bad } {
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}}"#
+    cp_test_fixed(sql, cp_test_identifiers(cp_test_doc(sql, dialect, config)?), "LINT_CP_002")
+}
+
+priv fn cp_test_upper_aliases(sql: str, dialect: str) -> Vec<Issue> fails { std.json.Bad } {
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"aliases"}}}"#
+    cp_test_identifiers(cp_test_doc(sql, dialect, config)?)
+}
+
+test "capitalisation starts each projection after dialect-specific modifiers" {
+    for (dialect, sql) in [
+        ("mysql", "select distinctrow * from table1"),
+        ("mssql", "SELECT DISTINCT TOP(5) PERCENT col1 FROM my_table"),
+        ("mssql", "SELECT TOP(10)JobTitle FROM human.Employee"),
+        ("snowflake", "SELECT ALL TOP 10 col1 FROM my_table"),
+        ("postgres", "SELECT DISTINCT ON (a) col FROM my_table"),
+        ("bigquery", "select distinct as value x from src"),
+        ("snowflake", "select * exclude (col1, col2) rename col1 as alias1 from table1"),
+    ] {
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    assert cp_test_upper("select distinctrow * from table1", "mysql")? == "select distinctrow * from TABLE1"
+    assert cp_test_upper("select as struct 1 as bb, 2 as aa", "bigquery")? == "select as struct 1 as BB, 2 as AA"
+    assert cp_test_upper("select * into newevent from event", "redshift")? == "select * into NEWEVENT from EVENT"
+}
+
+test "capitalisation detects SQL Server assignment aliases without editing comparisons" {
+    for sql in [
+        "SELECT TOP 1 alias_name=col FROM src",
+        "SELECT TOP 1 @target = id, @full_name = first_name FROM src",
+        "SELECT name = NULL FROM src",
+    ] {
+        let issues = cp_test_upper_aliases(sql, "mssql")?
+        assert issues.len() == 1 && issues[0].span.is_none() && issues[0].autofix.is_none()
+    }
+    assert cp_test_upper_aliases("SELECT a = b AND c = d FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT a = ANY (SELECT b FROM src) FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT col1 FROM src WHERE a=b", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT alias_name=col FROM src", "postgres")?.is_empty()
+}
+
+test "capitalisation keeps BigQuery hyphenated names out of alias checks" {
+    for sql in [
+        "SELECT * FROM project-a.dataset-b.table-c",
+        "SELECT * FROM a-1.b.c",
+        "SELECT id FROM project-1.`RawDataset`.table-a",
+    ] {
+        assert cp_test_upper_aliases(sql, "bigquery")?.is_empty()
+    }
+    let sql = "SELECT * FROM project-a.dataset-b.table-c"
+    // The identifier set contains "table-c", so the separate "table"
+    // keyword token remains untouched in the lexical edit pass.
+    assert cp_test_upper(sql, "bigquery")? == "SELECT * FROM PROJECT-A.DATASET-B.table-C"
+    let name = "SELECT id FROM project-1.`RawDataset`.table-a"
+    assert cp_test_upper(name, "bigquery")? == "SELECT ID FROM PROJECT-1.`RawDataset`.table-A"
+}
+
+test "capitalisation excludes function argument subqueries and pipe operators from aliases" {
+    for (dialect, sql) in [
+        ("bigquery", "SELECT ARRAY(SELECT x AS inner_col FROM tab AS inner_table) AS xs FROM src"),
+        ("snowflake", "SELECT f(SELECT x AS inner_col FROM tab AS inner_table) AS xs FROM src"),
+        ("bigquery", "SELECT 1 AS xs |> AS t |> SELECT *, t.xs AS another"),
+    ] {
+        let issues = cp_test_upper_aliases(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("AS xs", "AS XS")
+    }
+}
+
+test "capitalisation keeps typed suffixes, parameters and path fields out of identifier detection" {
+    assert cp_test_upper("SELECT a::double precision FROM my_table", "postgres")? ==
+        "SELECT A::double precision FROM MY_TABLE"
+    assert cp_test_upper("SELECT @variable FROM table1 WHERE @variable = 1", "sqlite")? ==
+        "SELECT @variable FROM TABLE1 WHERE @variable = 1"
+    assert cp_test_upper("SELECT messages[0].format FROM src", "redshift")? ==
+        "SELECT MESSAGES[0].format FROM SRC"
+    assert cp_test_upper("SELECT list_transform([4, 5, 6], lambda x: x + 1)", "duckdb")? ==
+        "SELECT list_transform([4, 5, 6], lambda X: X + 1)"
+    let sql = "SELECT value:point:from:latitude::NUMBER(10, 6) AS lat FROM table1"
+    let aliases = cp_test_upper_aliases(sql, "snowflake")?
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") == sql.replace("AS lat", "AS LAT")
+    assert cp_test_upper("SELECT PARSE_JSON(t.metadata)['names'][0] AS first_name FROM tickets AS t", "snowflake")? ==
+        "SELECT PARSE_JSON(T.metadata)['names'][0] AS FIRST_NAME FROM TICKETS AS T"
+}

@@ -1,0 +1,216 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LexExtent {
+    priv end: u64
+    priv closed: bool = true
+}
+
+/// Scan a quoted token, returning the exclusive end even for incomplete input.
+/// The closing delimiter can be doubled to include it in the token.
+priv fn lex_quoted(sql: str, start: u64, escape: bool) -> LexExtent {
+    let close = if sql.byte(start) == '[' { ']' } else { sql.byte(start) }
+    let i = start + 1
+    while i < sql.len() {
+        let b = sql.byte(i)
+        i += 1
+        if b == close {
+            if i == sql.len() || sql.byte(i) != close { return LexExtent { end: i } }
+            i += 1
+        } else if escape && b == '\\' && i < sql.len() {
+            i += 1
+        }
+    }
+    LexExtent { end: i, closed: false }
+}
+
+priv fn lex_line_end(sql: str, start: u64) -> u64 {
+    std.bytes.find_byte2(sql, start, sql.len(), '\r', '\n')
+}
+
+priv fn lex_block(sql: str, start: u64, nested: bool) -> LexExtent {
+    let i = start + 2
+    let levels: u64 = 1
+    while i + 1 < sql.len() {
+        if sql.byte(i) == '*' && sql.byte(i + 1) == '/' {
+            levels -= 1
+            i += 2
+            if levels == 0 { return LexExtent { end: i } }
+        } else if nested && sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
+            levels += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    LexExtent { end: sql.len(), closed: false }
+}
+
+/// Return start if this is a parameter rather than a dollar-quoted string.
+priv fn lex_dollar(sql: str, start: u64, unicode: bool) -> LexExtent {
+    let i = start + 1
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '$' {
+            let delim = sql[start..i + 1]
+            let last = sql.find_from(delim, i + 1) ?? sql.len()
+            if last == sql.len() { return LexExtent { end: last, closed: false } }
+            return LexExtent { end: last + delim.len() }
+        }
+        if b == '_' || std.text.is_ascii_alnum(b) {
+            i += 1
+        } else if unicode && b >= 128 {
+            let ch = std.text.decode_char(sql, i)
+            if !std.text.is_alphanumeric(ch.c) { break }
+            i += ch.len
+        } else {
+            break
+        }
+    }
+    LexExtent { end: start }
+}
+
+priv fn lex_nested_comments(dialect: str) -> bool {
+    match dialect {
+        "generic" | "postgres" | "mssql" | "ansi" | "databricks" | "clickhouse" => true,
+        _ => false,
+    }
+}
+
+priv fn lex_backslash(dialect: str) -> bool {
+    match dialect {
+        "mysql" | "bigquery" | "snowflake" | "clickhouse" | "redshift" => true,
+        _ => false,
+    }
+}
+
+/// Dollar literals, raw strings and quoted identifiers have different escape
+/// rules. Keep literal recognition here so EOF diagnostics use the same scan.
+priv fn lex_string(sql: str, start: u64, dialect: str) -> LexExtent {
+    let first = std.text.ascii_upper(sql.byte(start))
+    let next: u8 = if start + 1 < sql.len() { sql.byte(start + 1) } else { 0 }
+    let escape = lex_backslash(dialect)
+    let triple = dialect == "bigquery"
+    let i = start
+    if first != '\'' && first != '"' {
+        let not_literal = LexExtent { end: start }
+        if next != '\'' && next != '"' && next != '&' && std.text.ascii_upper(next) != 'Q' {
+            return not_literal
+        }
+        i += 1
+        match first {
+            'Q' | 'N' if (dialect == "oracle" || dialect == "generic") &&
+                (first == 'Q' || std.text.ascii_upper(next) == 'Q') => {
+                if first == 'N' { i += 1 }
+                if i >= sql.len() || sql.byte(i) != '\'' { return not_literal }
+                return lex_oracle_literal(sql, i)
+            },
+            'U' if (dialect == "generic" || dialect == "postgres") && next == '&' &&
+                i + 1 < sql.len() && sql.byte(i + 1) == '\'' => i += 1,
+            'N' if next == '\'' => triple = false,
+            'X' if next == '\'' => {
+                escape = true
+                triple = false
+            },
+            'E' if next == '\'' && (dialect == "postgres" || dialect == "generic" || dialect == "redshift") => escape = true,
+            'B' if (next == '\'' || next == '"') &&
+                (dialect == "postgres" || dialect == "generic" || dialect == "mysql" || dialect == "bigquery") => escape = false,
+            'R' if (next == '\'' || next == '"') && (dialect == "bigquery" || dialect == "generic") => {
+                escape = false
+                triple = true
+            },
+            _ => return not_literal,
+        }
+    }
+    let delim = sql.byte(i)
+    if triple && i + 2 < sql.len() && sql.byte(i + 1) == delim && sql.byte(i + 2) == delim {
+        i += 3
+        while i + 2 < sql.len() {
+            if sql.byte(i) == delim && sql.byte(i + 1) == delim && sql.byte(i + 2) == delim {
+                return LexExtent { end: i + 3 }
+            }
+            i += if escape && sql.byte(i) == '\\' { 2 } else { 1 }
+        }
+        return LexExtent { end: sql.len(), closed: false }
+    }
+    lex_quoted(sql, i, escape)
+}
+
+priv fn lex_oracle_literal(sql: str, quote: u64) -> LexExtent {
+    let start = quote + 1
+    let incomplete = LexExtent { end: sql.len(), closed: false }
+    if start == sql.len() || lex_trim_byte(sql.byte(start)) { return incomplete }
+    let after = start + std.text.decode_char(sql, start).len
+    let close = match sql.byte(start) {
+        '[' => "]'",
+        '(' => ")'",
+        '{' => "}'",
+        '<' => ">'",
+        _ => {
+            let mark = sql[start..after].clone()
+            mark.push("'")
+            move mark
+        },
+    }
+    let end = sql.find_from(close, after) ?? sql.len()
+    if end == sql.len() { return incomplete }
+    LexExtent { end: end + close.len() }
+}
+
+/// Unlike checking the last byte, this distinguishes a closing quote from
+/// escaped quotes at EOF and tracks the nesting level of block comments.
+pub fn Token.unterminated(t: Token, dialect: str) -> bool {
+    lex_unterminated(t.text, t.kind, dialect)
+}
+
+priv fn lex_unterminated(text: str, kind: str, dialect: str) -> bool {
+    if text.is_empty() { return false }
+    if kind == "comment" {
+        return text.starts_with("/*") && !lex_block(text, 0, lex_nested_comments(dialect)).closed
+    }
+    if kind == "quoted" {
+        return !lex_delimited_name(text, 0, dialect).closed
+    }
+    if kind != "string" { return false }
+    match text.byte(0) {
+        '$' => dialect != "sqlite" && !lex_dollar(text, 0, true).closed,
+        _ => !lex_string(text, 0, dialect).closed,
+    }
+}
+
+/// The tolerant lexer returns partial tokens for editor and error recovery.
+/// Completion instead discards the whole stream when SQL tokenization fails.
+pub fn lex_failed(tokens: Vec<Token>, dialect: str) -> bool {
+    if tokens.is_empty() { return false }
+    let last = tokens[tokens.len() - 1]
+    if last.kind == "quoted" && (dialect == "bigquery" || dialect == "clickhouse") {
+        if !lex_quoted(last.text, 0, false).closed { return true }
+    } else if last.unterminated(dialect) { return true }
+    lex_invalid(tokens, dialect).is_some()
+}
+
+/// Keep line terminators outside the token. PostgreSQL treats a bare CR as
+/// a line break. Other dialects continue to the next LF.
+priv fn lex_comment_end(sql: str, start: u64, dialect: str) -> u64 {
+    if dialect == "postgres" { return lex_line_end(sql, start) }
+    let end = std.bytes.find_byte(sql, start, sql.len(), '\n')
+    if end < sql.len() && end > start && sql.byte(end - 1) == '\r' { return end - 1 }
+    end
+}
+
+priv fn lex_parameter_end(sql: str, start: u64, dollar: bool) -> u64 {
+    let i = start + 1
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '_' || std.text.is_ascii_alnum(b) || (dollar && b == '$') {
+            i += 1
+        } else if b >= 128 {
+            let ch = std.text.decode_char(sql, i)
+            if !std.text.is_alphanumeric(ch.c) { break }
+            i += ch.len
+        } else {
+            break
+        }
+    }
+    i
+}

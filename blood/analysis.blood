@@ -1,0 +1,163 @@
+namespace flowscope
+
+/// Shared workload state survives statement boundaries. Only the latest writer
+/// of a relation participates when we construct cross-statement edges.
+pub struct Tracker {
+    pub kinds: Map<str, str> = Map.new()
+    pub produced: Map<str, u64> = Map.new()
+    pub consumed: Vec<Consumption> = []
+}
+
+pub struct Consumption {
+    pub canonical: str
+    pub index: u64
+}
+
+pub struct OutputColumn {
+    pub name: str
+    pub node_id: str
+    pub data_type: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct ColumnRef {
+    pub table: Option<str> = .None
+    pub column: str
+}
+
+pub struct Relation {
+    pub canonical: str
+    pub id: str
+    pub alias: Option<str> = .None
+    pub kind: str = "table"
+    pub columns: Vec<OutputColumn> = []
+}
+
+pub struct Scope {
+    pub id: u64
+    pub relations: Vec<Relation> = []
+    pub registered_tables: Set<str> = Set.new()
+    pub alias_instances: Map<str, u64> = Map.new()
+    pub subquery_aliases: Set<str> = Set.new()
+    pub has_table_function: bool = false
+}
+
+pub struct PendingWildcard {
+    pub source_id: str
+    pub source_name: str
+    pub target_id: str
+}
+
+pub struct SourceColumn {
+    pub table: str
+    pub column: str
+    pub data_type: Option<str> = .None
+}
+
+/// Per-statement lineage. Relations in different SELECT blocks occupy
+/// separate lexical scopes even when they have the same alias.
+pub struct Context {
+    pub reg: Registry
+    // Diagnostics name the requested dialect even after a parser retry.
+    pub requested_dialect: str = ""
+    pub tracker: Tracker = Tracker {}
+    pub index: u64 = 0
+    pub column_lineage: bool = true
+    pub nodes: Vec<Node> = []
+    pub edges: Vec<Edge> = []
+    pub issues: Vec<Issue> = []
+    pub node_index: Map<str, u64> = Map.new()
+    pub edge_ids: Set<str> = Set.new()
+    pub sink: Option<str> = .None
+    pub scopes: Vec<Scope> = []
+    pub next_scope_id: u64 = 0
+    pub instance_limit_reached: bool = false
+    pub identifier_spans: Map<str, Span> = Map.new()
+    pub diagnostic_sql: str = ""
+    pub diagnostic_offset: u64 = 0
+    // ORDER BY and set operations may resolve relations after a SELECT scope ends.
+    pub table_aliases: Map<str, str> = Map.new()
+    pub table_node_ids: Map<str, str> = Map.new()
+    pub subquery_aliases: Set<str> = Set.new()
+    pub ctes: Map<str, Relation> = Map.new()
+    pub current_join: Option<str> = .None
+    pub current_condition: Option<str> = .None
+    pub relation_cursors: Map<str, u64> = Map.new()
+    // Alias occurrences advance even if their nodes share an identity.
+    pub span_search_cursor: u64 = 0
+    pub joins: Map<str, str> = Map.new()
+    pub join_conditions: Map<str, str> = Map.new()
+    pub operation: Option<str> = .None
+    pub implied_columns: Vec<SourceColumn> = []
+    pub foreign_keys: Map<str, ForeignKeyRef> = Map.new()
+    pub pending_filters: Map<str, Vec<FilterPredicate>> = Map.new()
+    pub wildcards: Vec<PendingWildcard> = []
+    pub grouping_columns: Set<str> = Set.new()
+    pub query_columns: Vec<OutputColumn> = []
+    pub query_depth: u64 = 0
+    pub depth_warned: bool = false
+}
+
+pub fn add_node(mut ctx: Context, move node: Node) -> str {
+    let id = node.id.clone()
+    if !ctx.node_index.contains(id) {
+        ctx.node_index.insert(id.clone(), ctx.nodes.len())
+        ctx.nodes.push(move node)
+    }
+    id
+}
+
+pub fn add_edge(mut ctx: Context, move edge: Edge) {
+    if edge.id.is_empty() { edge.id = edge_id(edge.source, edge.target) }
+    if ctx.edge_ids.insert(edge.id.clone()) { ctx.edges.push(move edge) }
+}
+
+pub fn add_name_span(mut ctx: Context, id: str, span: Span) {
+    if ctx.node_index.lookup(id) is .Some(i) && !ctx.nodes[i].name_spans.contains(span) {
+        ctx.nodes[i].name_spans.push(span)
+    }
+}
+
+pub fn push_scope(mut ctx: Context) {
+    ctx.scopes.push(Scope { id: ctx.next_scope_id })
+    ctx.next_scope_id += 1
+}
+
+pub fn pop_scope(mut ctx: Context) {
+    if !ctx.scopes.is_empty() { let _ = ctx.scopes.pop() ?? Scope { id: 0 } }
+}
+
+pub fn relation_kind(tracker: Tracker, name: str) -> str {
+    tracker.kinds.get(name) ?? "table"
+}
+
+pub fn record_produced(mut ctx: Context, name: str, kind: str) {
+    // A table written by DDL or DML is a producer, but is only a declared
+    // model if the dbt prepass registered it. Column identity uses this distinction.
+    if kind != "table" { ctx.tracker.kinds.insert(name.clone(), kind.clone()) }
+    if kind != "cte" { ctx.tracker.produced.insert(name.clone(), ctx.index) }
+}
+
+pub fn record_consumed(mut ctx: Context, name: str) {
+    ctx.tracker.consumed.push(Consumption { canonical: name.clone(), index: ctx.index })
+}
+
+pub fn record_source_column(mut ctx: Context, table: str, column: str, data_type: Option<str>) {
+    if ctx.reg.allow_implied {
+        ctx.implied_columns.push(SourceColumn {
+            table: table.clone()
+            column: column.clone()
+            data_type: data_type.clone()
+        })
+    }
+}
+
+pub fn simple_name(name: str) -> str {
+    let parts = split_qualified_identifiers(name)
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn foreign_key_id(table: str, column: str) -> str {
+    "${table.len()}:$table$column"
+}

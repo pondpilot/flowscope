@@ -1,0 +1,104 @@
+namespace flowscope
+
+// The last byte position is inclusive, since a finding can be an insertion
+// immediately before a newline or at EOF. An empty set suppresses every code.
+priv struct LintNoqaRange {
+    priv first: u64
+    priv last: u64
+    priv codes: Set<str> = []
+}
+
+priv enum LintNoqaDirective {
+    Suppress(Set<str>),
+    DisableAll,
+    EnableAll,
+}
+
+priv fn lint_noqa_rule_quote(c: u8) -> bool {
+    c == '"' || c == '\'' || c == '`' || c == ';'
+}
+
+priv fn lint_noqa_comment(text: str) -> Option<LintNoqaDirective> {
+    let raw = lower(lint_trim(text))
+    let body = if raw.len() >= 4 && raw.starts_with("/*") && raw.ends_with("*/") {
+        lint_trim(raw[2..raw.len() - 2])
+    } else if raw.starts_with("--") {
+        lint_trim(raw[2..])
+    } else if raw.starts_with("#") {
+        lint_trim(raw[1..])
+    } else {
+        raw.clone()
+    }
+    let from: u64 = 0
+    while from < body.len() {
+        let marker = body.find_from("noqa", from) ?? return .None
+        from = marker + 4
+        let prefix_end = lint_trim_end(body[..marker])
+        if prefix_end > 0 && !body[..prefix_end].ends_with("--") { continue }
+
+        let suffix = lint_trim(body[from..])
+        if !suffix.starts_with(":") { return .Some(.Suppress([])) }
+        let list = lint_trim(suffix[1..])
+        if list.is_empty() { return .Some(.Suppress([])) }
+        if list == "disable=all" { return .Some(.DisableAll) }
+        if list == "enable=all" { return .Some(.EnableAll) }
+
+        let codes: Set<str> = []
+        for item in list.split(",") {
+            let name = lint_trim(item)
+            let start: u64 = 0
+            let end = name.len()
+            while start < end && lint_noqa_rule_quote(name.byte(start)) { start += 1 }
+            while start < end && lint_noqa_rule_quote(name.byte(end - 1)) { end -= 1 }
+            if canonicalize_rule_code(name[start..end]) is .Some(code) {
+                let _ = codes.insert(code)
+            }
+        }
+        if codes.is_empty() { return .None }
+        return .Some(.Suppress(codes))
+    }
+    .None
+}
+
+// Only comment tokens can open a directive. Consume them in source order so
+// both ends of the resulting ranges stay sorted, including overlapping lines.
+priv fn lint_noqa_ranges(sql: str, tokens: Vec<Token>) -> Vec<LintNoqaRange> {
+    let ranges: Vec<LintNoqaRange> = []
+    let disabled: Option<u64> = .None
+    for token in tokens {
+        if token.kind != "comment" { continue }
+        let .Some(directive) = lint_noqa_comment(token.text) else { continue }
+        let first = if std.bytes.rfind_byte(sql[..token.start], '\n') is .Some(pos) { pos + 1 } else { 0 }
+        let last = std.bytes.find_byte(sql, token.end - 1, sql.len(), '\n')
+        match move directive {
+            .DisableAll => {
+                if disabled.is_none() { disabled = .Some(first) }
+            },
+            .EnableAll => {
+                if disabled is .Some(start) {
+                    ranges.push(LintNoqaRange { first: start, last })
+                    disabled = .None
+                }
+            },
+            .Suppress(codes) => {
+                if disabled.is_none() { ranges.push(LintNoqaRange { first, last, codes }) }
+            },
+        }
+    }
+    if disabled is .Some(first) { ranges.push(LintNoqaRange { first, last: sql.len() }) }
+    move ranges
+}
+
+priv fn lint_noqa_suppressed(ranges: Vec<LintNoqaRange>, offset: u64, code: str) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ranges[mid].last < offset { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..ranges.len() {
+        if ranges[i].first > offset { break }
+        if ranges[i].codes.is_empty() || ranges[i].codes.contains(code) { return true }
+    }
+    false
+}

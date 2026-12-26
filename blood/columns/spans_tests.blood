@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "indexed source candidates preserve the first complete match at UTF-8 byte offsets" {
+    let ctx = column_test_context([])
+    let text = "SELECT "
+    for i in 0..24 { text.push("$i AS v$i, ") }
+    text.push(r#"'ignored', /* α */ "a.b", "β" /* . */ . [item], "a""c", ident"suffix", "#)
+    text.push(r#"$tag$ignored$tag$, "𐀀", `quite`, "a" . "item", ignored, "x.y" "#)
+    ctx.diagnostic_sql = text.clone()
+    ctx.diagnostic_offset = 81
+    index_column_identifiers(mut ctx, lex(text, "generic"))
+    assert column_text_start(ctx, ["a"]) == text.find(r#""a.b""#)?
+    assert column_text_start(ctx, ["a", "item"]) == text.find(r#""a" . "item""#)?
+    assert column_text_start(ctx, ["a.b"]) == 0
+    assert column_text_start(ctx, ["suffix"]) == text.find("suffix")?
+    assert column_text_start(ctx, ["ignored"]) == text.find("ignored,")?
+    assert column_text_start(ctx, ["𐀀"]) == text.find(r#""𐀀""#)?
+    assert column_text_start(ctx, ["missing"]) == 0
+    for name in ["a", "A.B", "b", "c", "β.item", "suffix", "ignored", "𐀀", "quite", "a.item", "x.y"] {
+        let parts = split_qualified_identifiers(name)
+        let expected = column_find_span(text, 0, parts)
+        assert expected.is_some()
+        assert column_find_span(text, column_text_start(ctx, parts), parts) == expected
+        let span = column_issue_span(ctx, name)
+        assert span is .Some(range) && expected is .Some(full) &&
+            range == Span { start: 81 + full.0.start, end: 81 + full.0.end }
+    }
+}
+
+test "indexed searches and full scans agree across comments and quote boundaries" {
+    for prefix in [
+        r#""x.y" "#, r#"x"y" "#, r#""x""y" "#, r#"x /* y */ "#, r#""x　.　y" "#,
+        r#"'x''y' "#, r#"'x\'y' "#, r#"$$x.y$$ "#, r#"`x`.`y` "#, r#"[x].[y] "#,
+        "x -- y\n", "# x.y\n", "x𐀀y ", "x_y ", "1x.y7 ", "x\t.\n", "𐀀\n",
+        "x /* c */ . 'y' ", "x-- comment\n . y ", "x . y9 ", "x . y𐀀 ",
+    ] {
+        let ctx = column_test_context([])
+        ctx.diagnostic_sql = "${prefix}x.y, y, x"
+        column_index_text(ctx.diagnostic_sql, 0, mut ctx.identifier_spans)
+        for name in ["x", "y", "x.y"] {
+            let parts = split_qualified_identifiers(name)
+            let start = column_text_start(ctx, parts)
+            assert column_find_span(ctx.diagnostic_sql, start, parts) == column_find_span(ctx.diagnostic_sql, 0, parts)
+        }
+    }
+}
+
+test "hyphens and doubled delimiters preserve source spelling in indexed candidates" {
+    let ctx = column_test_context([])
+    ctx.diagnostic_sql = r#"'x-y', x-y, "x-y", "a""b", [a]]b], `a``b`, x-- y
+        . z"#
+    column_index_text(ctx.diagnostic_sql, 0, mut ctx.identifier_spans)
+    for name in ["x-y", r#"a""b"#, "a]]b", "a``b"] {
+        let parts: Vec<str> = [name.clone()]
+        let start = column_text_start(ctx, parts)
+        assert start > 0
+        let expected = column_find_span(ctx.diagnostic_sql, 0, parts)
+        assert expected.is_some() && column_find_span(ctx.diagnostic_sql, start, parts) == expected
+    }
+    assert column_text_start(ctx, ["x", "z"]) == ctx.diagnostic_sql.find("x--")?
+}

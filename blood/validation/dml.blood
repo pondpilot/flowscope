@@ -1,0 +1,201 @@
+namespace flowscope
+
+priv fn val_dml(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    match p.t[start].upper {
+        "INSERT" | "REPLACE" => {
+            if p.t[start].word("REPLACE") && p.dialect != "mysql" &&
+                p.dialect != "generic" && p.dialect != "sqlite" {
+                fail val_error(p, "Unsupported statement REPLACE")
+            }
+            val_insert(mut p)?
+        },
+        "UPDATE" => val_update(mut p)?,
+        "DELETE" => val_delete(mut p)?,
+        "MERGE" => val_merge(mut p)?,
+        _ => fail val_expected(p, "an SQL statement"),
+    }
+}
+
+priv fn val_conflict(mut p: ValParser) {
+    if val_key(p) == "OR" {
+        match val_next(p) {
+            "REPLACE" | "ROLLBACK" | "ABORT" | "FAIL" | "IGNORE" => p.i += 2,
+            _ => (),
+        }
+    } else { let _ = val_take(mut p, "REPLACE") }
+}
+
+priv fn val_insert_prefix(mut p: ValParser) {
+    val_conflict(mut p)
+    if p.dialect == "mysql" || p.dialect == "generic" {
+        match val_key(p) {
+            "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" => p.i += 1,
+            _ => (),
+        }
+        let _ = val_take(mut p, "IGNORE")
+    }
+    let _ = val_take(mut p, "OVERWRITE")
+    let _ = val_take(mut p, "INTO")
+    let _ = val_take(mut p, "LOCAL")
+}
+
+priv fn val_insert(mut p: ValParser) fails { ValError } {
+    val_insert_prefix(mut p)
+    if val_take(mut p, "DIRECTORY") {
+        if !val_kind(p, "string") { fail val_expected(p, "literal string") }
+        p.i += 1
+        if val_pair(mut p, "STORED", "AS") { val_file_format(mut p)? }
+        val_query(mut p)?
+        return
+    }
+    let _ = val_take(mut p, "TABLE")
+    if p.dialect == "clickhouse" && val_take(mut p, "FUNCTION") {
+        val_name(mut p)?
+        val_arguments(mut p)?
+    } else { val_name(mut p)? }
+    if p.dialect == "postgres" && val_take(mut p, "AS") { val_ident(mut p)? }
+    if !val_pair(mut p, "DEFAULT", "VALUES") {
+        let columns = val_key(p) == "(" && val_next(p) != "SELECT"
+        if columns {
+            if p.dialect == "mysql" && val_next(p) == ")" { p.i += 2 } else { val_names(mut p)? }
+        }
+        let partition = val_take(mut p, "PARTITION")
+        if partition {
+            val_need(mut p, "(")?
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+        }
+        if p.dialect == "hive" && (columns || partition) && val_key(p) == "(" { val_names(mut p)? }
+        if p.dialect == "mysql" && val_take(mut p, "SET") {
+            val_assignments(mut p)?
+        } else if p.dialect == "clickhouse" && (val_key(p) == "FORMAT" || val_key(p) == "SETTINGS") {
+            if val_take(mut p, "SETTINGS") { val_assignments(mut p)? }
+            if val_take(mut p, "FORMAT") {
+                val_ident(mut p)?
+                val_options(mut p)?
+            }
+        } else {
+            val_query(mut p)?
+        }
+    }
+    if (p.dialect == "mysql" || p.dialect == "generic") && val_take(mut p, "AS") {
+        val_name(mut p)?
+        if val_key(p) == "(" { val_names(mut p)? }
+    }
+    if val_take(mut p, "ON") {
+        if val_take(mut p, "CONFLICT") {
+            if val_pair(mut p, "ON", "CONSTRAINT") {
+                val_name(mut p)?
+            } else if val_key(p) == "(" { val_names(mut p)? }
+            val_need(mut p, "DO")?
+            if !val_take(mut p, "NOTHING") {
+                val_need(mut p, "UPDATE")?
+                val_need(mut p, "SET")?
+                val_assignments(mut p)?
+                if val_take(mut p, "WHERE") { val_expr(mut p)? }
+            }
+        } else {
+            val_need(mut p, "DUPLICATE")?
+            val_need(mut p, "KEY")?
+            val_need(mut p, "UPDATE")?
+            val_assignments(mut p)?
+        }
+    }
+    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
+}
+
+priv fn val_assignments(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "(") {
+            val_name(mut p)?
+            while val_take(mut p, ",") { val_name(mut p)? }
+            val_need(mut p, ")")?
+        } else { val_name(mut p)? }
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+}
+
+priv fn val_update(mut p: ValParser) fails { ValError } {
+    val_conflict(mut p)
+    let _ = val_joins(mut p)?
+    let early_from = val_take(mut p, "FROM")
+    if early_from { val_tables(mut p)? }
+    val_need(mut p, "SET")?
+    val_assignments(mut p)?
+    if !early_from && val_take(mut p, "FROM") { val_tables(mut p)? }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
+    if val_take(mut p, "LIMIT") { val_expr(mut p)? }
+}
+
+priv fn val_delete(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FROM") && p.dialect != "generic" &&
+        p.dialect != "bigquery" && p.dialect != "oracle" {
+        val_name(mut p)?
+        while val_take(mut p, ",") { val_name(mut p)? }
+        val_need(mut p, "FROM")?
+    }
+    val_tables(mut p)?
+    if val_take(mut p, "USING") { val_tables(mut p)? }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
+    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "LIMIT") && !val_take(mut p, "ALL") { val_expr(mut p)? }
+}
+
+priv fn val_merge(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "INTO")
+    val_factor(mut p)?
+    val_need(mut p, "USING")?
+    val_factor(mut p)?
+    val_need(mut p, "ON")?
+    val_expr(mut p)?
+    while val_take(mut p, "WHEN") {
+        let negated = val_take(mut p, "NOT")
+        val_need(mut p, "MATCHED")?
+        let source = negated && val_pair(mut p, "BY", "SOURCE")
+        let target = negated && !source && val_pair(mut p, "BY", "TARGET")
+        if val_take(mut p, "AND") { val_expr(mut p)? }
+        val_need(mut p, "THEN")?
+        let insert = negated && !source
+        if (insert && (val_key(p) == "UPDATE" || val_key(p) == "DELETE")) ||
+            (!insert && val_key(p) == "INSERT") {
+            let clause = if source { "NOT MATCHED BY SOURCE" } else if target { "NOT MATCHED BY TARGET" }
+                else if negated { "NOT MATCHED" } else { "MATCHED" }
+            fail val_error(p, "${val_key(p)} is not allowed in a $clause merge clause")
+        }
+        if val_take(mut p, "INSERT") {
+            if val_take(mut p, "(") {
+                if p.dialect != "mysql" || val_key(p) != ")" {
+                    val_name(mut p)?
+                    while val_take(mut p, ",") { val_name(mut p)? }
+                }
+                val_need(mut p, ")")?
+            }
+            if (p.dialect != "generic" && p.dialect != "bigquery") || !val_take(mut p, "ROW") {
+                val_need(mut p, "VALUES")?
+                val_values(mut p)?
+            }
+            if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        } else if val_take(mut p, "UPDATE") {
+            val_need(mut p, "SET")?
+            val_assignments(mut p)?
+            if val_take(mut p, "WHERE") { val_expr(mut p)? }
+            if val_take(mut p, "DELETE") {
+                val_need(mut p, "WHERE")?
+                val_expr(mut p)?
+            }
+        } else if !val_take(mut p, "DELETE") {
+            fail val_error(p, "expected UPDATE, DELETE or INSERT in merge clause")
+        }
+    }
+    if val_take(mut p, "OUTPUT") || val_take(mut p, "RETURNING") {
+        val_projection(mut p)?
+        if val_take(mut p, "INTO") { val_name(mut p)? }
+    }
+}

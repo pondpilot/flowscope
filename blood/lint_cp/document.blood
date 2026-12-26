@@ -1,0 +1,182 @@
+namespace flowscope
+
+// CP01 and CP03–05 share a style across the entire file. Only CP02 infers
+// its policy per statement, using the identifiers in that statement.
+priv fn cp_document(doc: LintInput, mut issues: Vec<Issue>) {
+    let tokens = doc.tokens.view_of()
+    let keywords = cp_rule(doc, "LINT_CP_001")
+    let functions = cp_rule(doc, "LINT_CP_003")
+    let literals = cp_rule(doc, "LINT_CP_004")
+    let types = cp_rule(doc, "LINT_CP_005")
+    let keyword_indices: Vec<u64> = []
+    let function_indices: Vec<u64> = []
+    let literal_indices: Vec<u64> = []
+    let type_indices: Vec<u64> = []
+    let declared = cp_declared_types(tokens)
+    for i in 0..tokens.len() {
+        if !tokens[i].ident() { continue }
+        let value = cp_value(tokens[i])
+        let key = upper(value)
+        if cp_keyword(key) && (i == 0 || tokens[i - 1].text != ".") && !cp_ignored(keywords, value) {
+            keyword_indices.push(i)
+        }
+        if cp_function(tokens, i, key, false) && !cp_ignored(functions, value) {
+            function_indices.push(i)
+        }
+        if (key == "NULL" || key == "TRUE" || key == "FALSE") && !cp_ignored(literals, value) {
+            literal_indices.push(i)
+        }
+        if tokens[i].kind == "word" && (cp_type(key) || declared.contains(key)) &&
+            cp_type_position(tokens, i) && !cp_ignored(types, value) {
+            type_indices.push(i)
+        }
+    }
+    cp_check(tokens, keyword_indices, keywords, 0, mut issues)
+    cp_functions(doc, tokens, function_indices, functions, mut issues)
+    cp_check(tokens, literal_indices, literals, 0, mut issues)
+    cp_check(tokens, type_indices, types, 0, mut issues)
+}
+
+// Templating may introduce functions absent from the source. They participate
+// in policy inference, but only original source positions can receive edits.
+priv fn cp_functions(doc: LintInput, source: [Token], indices: Vec<u64>, rule: CpRule, mut issues: Vec<Issue>) {
+    if indices.is_empty() { return }
+    if !doc.rendered_tokens.is_empty() {
+        let core = lint_options(doc, "core")
+        if (core.get("ignore_templated_areas") ?? .Null).as_bool() != .Some(true) {
+            let rendered = doc.rendered_tokens.view_of()
+            let found: Vec<u64> = []
+            for i in 0..rendered.len() {
+                if !rendered[i].ident() { continue }
+                let value = cp_value(rendered[i])
+                if cp_function(rendered, i, upper(value), true) && !cp_ignored(rule, value) { found.push(i) }
+            }
+            if !found.is_empty() {
+                if cp_violates(rendered, found, rule.policy) {
+                    cp_report(source, indices, rule.code, 0, cp_target(rendered, found, rule), mut issues)
+                }
+                return
+            }
+        }
+    }
+    cp_check(source, indices, rule, 0, mut issues)
+}
+
+priv fn cp_check(tokens: [Token], indices: Vec<u64>, rule: CpRule, index: u64, mut issues: Vec<Issue>) {
+    if cp_violates(tokens, indices, rule.policy) {
+        cp_report(tokens, indices, rule.code, index, cp_target(tokens, indices, rule), mut issues)
+    }
+}
+
+priv fn cp_report(tokens: [Token], indices: Vec<u64>, code: str, index: u64, target: CpPolicy, mut issues: Vec<Issue>) {
+    let message = match code {
+        "LINT_CP_001" => "SQL keywords use inconsistent capitalisation.",
+        "LINT_CP_002" => "Identifiers use inconsistent capitalisation.",
+        "LINT_CP_003" => "Function names use inconsistent capitalisation.",
+        "LINT_CP_004" => "Literal keywords (NULL/TRUE/FALSE) use inconsistent capitalisation.",
+        _ => "Type names use inconsistent capitalisation.",
+    }
+    let issue = Issue { severity: "info", code: code.clone(), message, statement_index: .Some(index) }
+    let extended = target is .Camel | .Pascal | .Snake
+    if extended && code != "LINT_CP_002" && code != "LINT_CP_003" {
+        issues.push(issue)
+        return
+    }
+
+    let before = issues.len()
+    let edits: Vec<IssuePatchEdit> = []
+    for i in indices {
+        let value = cp_value(tokens[i])
+        let replacement = cp_transform(value, target)
+        if value == replacement { continue }
+        let span = tokens[i].span()
+        let edit = IssuePatchEdit { span, replacement }
+        if code == "LINT_CP_001" {
+            edits.push(edit)
+        } else {
+            let single = issue.clone()
+            single.span = .Some(span)
+            single.autofix = .Some(IssueAutofix { applicability: "safe", edits: [edit] })
+            issues.push(single)
+        }
+    }
+    // CP01 groups every edit, and a violation without a locatable edit is
+    // reported once without a token span or an autofix.
+    if issues.len() == before {
+        if !edits.is_empty() {
+            issue.autofix = .Some(IssueAutofix { applicability: "safe", edits })
+        }
+        issues.push(issue)
+    }
+}
+
+priv fn cp_keyword(key: str) -> bool {
+    match key {
+        "SELECT" | "FROM" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" |
+        "ON" | "GROUP" | "BY" | "ORDER" | "HAVING" | "UNION" | "INSERT" | "INTO" | "UPDATE" |
+        "DELETE" | "CREATE" | "ALTER" | "TABLE" | "WITH" | "AS" | "CASE" | "WHEN" | "THEN" |
+        "ELSE" | "END" | "AND" | "OR" | "NOT" | "IS" | "IN" | "EXISTS" | "DISTINCT" | "LIMIT" |
+        "OFFSET" | "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "WEEK" | "MONDAY" |
+        "TUESDAY" | "WEDNESDAY" | "THURSDAY" | "FRIDAY" | "SATURDAY" | "SUNDAY" | "CUBE" |
+        "ASC" | "DESC" | "CROSS" | "NATURAL" | "OVER" | "PARTITION" | "BETWEEN" | "LIKE" |
+        "SET" | "QUALIFY" | "LATERAL" | "ROLLUP" | "GROUPING" | "SETS" | "ALL" | "EXCEPT" |
+        "INTERSECT" | "VALUES" | "DROP" | "IF" | "VIEW" | "USING" | "FETCH" | "NEXT" | "ROWS" |
+        "ONLY" | "FIRST" | "LAST" | "RECURSIVE" | "WINDOW" | "RANGE" | "UNBOUNDED" | "PRECEDING" |
+        "FOLLOWING" | "CURRENT" | "ROW" | "NULLS" | "TOP" | "PERCENT" | "GRANT" | "REVOKE" => true,
+        _ => false,
+    }
+}
+
+priv fn cp_function(tokens: [Token], i: u64, key: str, rendered: bool) -> bool {
+    // The qualifier test uses the immediately preceding raw token. Trivia
+    // between a period and the word breaks adjacency, unlike CP01.
+    if i > 0 && tokens[i - 1].text == "." && tokens[i - 1].end == tokens[i].start { return false }
+    match key {
+        "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" => return true,
+        "IN" | "NOT" | "EXISTS" | "BETWEEN" | "LIKE" | "ILIKE" | "AND" | "OR" | "IS" | "AS" |
+        "ON" | "USING" | "OVER" | "FILTER" | "WITHIN" | "VALUES" | "SET" | "INTO" | "FROM" |
+        "WHERE" | "HAVING" | "SELECT" | "TABLE" | "JOIN" | "CONFLICT" | "UNION" | "INTERSECT" |
+        "EXCEPT" | "WITH" | "RECURSIVE" | "WHEN" | "THEN" | "ELSE" | "END" | "CASE" | "GROUP" |
+        "ORDER" | "PARTITION" | "LIMIT" | "OFFSET" | "FETCH" | "NULL" | "TRUE" | "FALSE" |
+        "DISTINCT" | "LATERAL" if !rendered => return false,
+        _ => (),
+    }
+    i + 1 < tokens.len() && tokens[i + 1].text == "(" && (key == "DATE" || !cp_type(key))
+}
+
+priv fn cp_declared_types(tokens: [Token]) -> Set<str> {
+    let names: Set<str> = []
+    for i in 2..tokens.len() {
+        if tokens[i].ident() && tokens[i - 1].word("TYPE") &&
+            (tokens[i - 2].word("CREATE") || tokens[i - 2].word("ALTER")) {
+            let _ = names.insert(upper(cp_value(tokens[i])))
+        }
+    }
+    move names
+}
+
+priv fn cp_type_position(tokens: [Token], i: u64) -> bool {
+    if i > 0 && tokens[i - 1].word("AS") { return false }
+    if i + 1 == tokens.len() { return true }
+    match tokens[i + 1].text {
+        "[" => !tokens[i].word("ARRAY"),
+        "(" => cp_takes_precision(tokens[i].upper),
+        _ => true,
+    }
+}
+
+priv fn cp_takes_precision(key: str) -> bool {
+    match key {
+        "VARCHAR" | "CHAR" | "NUMERIC" | "DECIMAL" | "FLOAT" | "DOUBLE" | "TIMESTAMP" |
+        "TIME" | "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" => true,
+        _ => false,
+    }
+}
+
+priv fn cp_type(key: str) -> bool {
+    match key {
+        "TEXT" | "BOOLEAN" | "BOOL" | "STRING" | "INT64" | "FLOAT64" | "BYTES" | "DATE" |
+        "INTERVAL" | "STRUCT" | "ARRAY" | "MAP" | "ENUM" => true,
+        _ => cp_takes_precision(key),
+    }
+}

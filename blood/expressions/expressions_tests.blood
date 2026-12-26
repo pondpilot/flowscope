@@ -1,0 +1,332 @@
+namespace flowscope
+
+priv fn expr_test_refs(sql: str, dialect: str) -> Vec<str> {
+    let tokens = lex(sql, dialect)
+    let refs = column_refs(tokens, 0, tokens.len(), dialect)
+    refs.map { reference =>
+        if reference.table is .Some(table) { "$table.${reference.column}" } else { reference.column.clone() }
+    }
+}
+
+priv fn expr_test_agg(sql: str) -> Option<AggregationInfo> {
+    let tokens = lex(sql, "generic")
+    detect_aggregation(tokens, 0, tokens.len(), "generic")
+}
+
+priv fn expr_test_name(sql: str) -> str {
+    let tokens = lex(sql, "generic")
+    derive_column_name(tokens, 0, tokens.len(), 7, "generic")
+}
+
+test "column references preserve source order and identifier spelling" {
+    let sql = "CASE t.status WHEN 'paid' THEN CAST(t.amount AS DECIMAL(9, 2)) ELSE COALESCE(t.amount, fallback) END"
+    assert expr_test_refs(sql, "generic") == ["t.status", "t.amount", "t.amount", "fallback"]
+    assert expr_test_refs("db.sch.\"T\".\"a\"\"b\" + [Other Name]", "mssql") == ["db.sch.T.a\"b", "Other Name"]
+    assert expr_test_refs("(x, y::int, (t.a + b) * -c)", "postgres") == ["x", "y", "t.a", "b", "c"]
+    assert expr_test_refs("t.'a b' + t.'x'.'it''s' + 'literal'", "generic") == ["t.a b", "t.x.it's"]
+    assert expr_test_refs("t.not IS NULL AND t.not IN (x, y)", "generic") == ["t.not", "t.not", "x", "y"]
+}
+
+test "geometric literal parameters are values and qualified operators still have two sources" {
+    for dialect in ["postgres", "redshift"] {
+        assert expr_test_refs("POINT @route + t.x", dialect) == ["t.x"]
+        assert expr_test_refs("t.POINT @route", dialect) == ["t.POINT", "route"]
+        assert expr_test_refs("POINT(t.x, t.y)", dialect) == ["t.x", "t.y"]
+    }
+}
+
+test "qualified names stay intact inside CASE and NOT expressions" {
+    let sql = "CASE WHEN case.flag THEN case.x ELSE case.y END = case.z AND case.thing"
+    assert expr_test_refs(sql, "generic") == ["case.flag", "case.x", "case.y", "case.z", "case.thing"]
+    let arms = "CASE WHEN when.flag THEN then.x ELSE else.y END + end.z"
+    assert expr_test_refs(arms, "generic") == ["when.flag", "then.x", "else.y", "end.z"]
+    assert expr_test_refs("NOT not.x IN (a,b)", "generic") == ["not.x", "a", "b"]
+    assert expr_test_refs("case.fn(x) + not.fn(y)", "generic") == ["x", "y"]
+    assert expr_test_name("not.fn(t.x)") == "not.fn"
+    assert expr_test_refs("case(x) + y", "generic") == ["x", "y"]
+    assert expr_test_refs("case + end", "generic") == ["case", "end"]
+    assert expr_test_refs("CASE WHEN x THEN case(y) ELSE case END + z", "generic") == ["x", "y", "case", "z"]
+    assert expr_test_refs("CASE WHEN a THEN end ELSE b END + c", "generic") == ["a", "end", "b", "c"]
+    assert expr_test_refs("CASE WHEN when > 0 THEN then ELSE when END + c", "generic") ==
+        ["when", "then", "when", "c"]
+    assert expr_test_refs("CASE WHEN x THEN y ELSE z END.k + n", "generic") == ["n"]
+    assert expr_test_refs("COALESCE(not = NULL, true)", "generic") == ["not"]
+    assert expr_test_refs("CASE WHEN NOT then THEN x ELSE y END", "generic") == ["then", "x", "y"]
+    assert expr_test_refs("CASE WHEN NOT end THEN x ELSE y END", "postgres") == ["end", "x", "y"]
+    assert expr_test_refs("NOT interval in (t.x,t.y)", "postgres").is_empty()
+}
+
+test "a row wildcard completes a CASE arm while multiplication needs an operand" {
+    assert expr_test_refs("CASE WHEN s.ready THEN s.* ELSE s.id END", "postgres") == ["s.ready", "s.id"]
+    assert expr_test_refs("CASE WHEN s.ready THEN s.id ELSE s.* END + s.x", "postgres") ==
+        ["s.ready", "s.id", "s.x"]
+    assert expr_test_refs("CASE s.* WHEN s.id THEN a ELSE b END", "postgres") == ["s.id", "a", "b"]
+    assert expr_test_refs("CASE WHEN a THEN b ELSE c * else END + d", "generic") ==
+        ["a", "b", "c", "else", "d"]
+}
+
+test "an interval captures the signed value and leaves outer operators visible" {
+    assert expr_test_refs("interval day @x", "redshift") == ["x"]
+    for dialect in ["generic", "postgres", "sqlite", "duckdb"] {
+        assert expr_test_refs("ts - INTERVAL -2 DAY", dialect) == ["ts"]
+        assert expr_test_refs("INTERVAL +n DAY + t.created", dialect) == ["t.created"]
+        assert expr_test_refs("INTERVAL -t.x * t.y + t.z", dialect) == ["t.y", "t.z"]
+        assert expr_test_refs("INTERVAL ~n DAY * t.rate", dialect) == ["t.rate"]
+        assert expr_test_refs("t.interval + x", dialect) == ["t.interval", "x"]
+    }
+    assert expr_test_refs("INTERVAL(3) -SUM(t.n) + t.z", "postgres") == ["t.z"]
+    assert expr_test_refs("INTERVAL DAY -t.n * t.z", "generic") == ["t.z"]
+    assert expr_test_refs("INTERVAL -t.x * t.y DAY + t.z", "mysql") == ["t.z"]
+    assert expr_test_refs("INTERVAL -t.day * t.y DAY + t.z", "mysql") == ["t.z"]
+    assert expr_test_refs("INTERVAL -? DAY + t.z", "mysql") == ["t.z"]
+}
+
+test "MySQL BINARY length is a type parameter only before a cast operand" {
+    assert expr_test_refs("BINARY(16) t.x + t.y", "mysql") == ["t.x", "t.y"]
+    assert expr_test_refs("BINARY(16) SUM(t.x)", "mysql") == ["t.x"]
+    assert expr_test_refs("BINARY(x) + t.y", "mysql") == ["x", "t.y"]
+    assert expr_test_refs("BINARY = t.x", "mysql") == ["BINARY", "t.x"]
+    assert expr_test_refs("BINARY.id = t.x", "mysql") == ["BINARY.id", "t.x"]
+    assert expr_test_refs("binary(x) ? AS", "generic") == ["x", "AS"]
+}
+
+test "postfix STRUCT casts preserve comparison operands outside type arguments" {
+    assert expr_test_refs("f(array<array<int>>[] 'x',t.b)", "postgres") == ["t.b"]
+    assert expr_test_refs("t.c + array<struct<a int,b text>>[2][] 'x'", "generic") == ["t.c"]
+    for dialect in ["postgres", "ansi"] {
+        assert expr_test_refs("flag::struct < high AND qty > 0", dialect) == ["flag", "high", "qty"]
+        assert expr_test_refs("flag::struct<high> AS", dialect) == ["flag", "high", "AS"]
+    }
+    for dialect in ["generic", "bigquery"] {
+        assert expr_test_refs("flag::struct<high>", dialect) == ["flag"]
+        assert expr_test_refs("coalesce(ARRAY<STRUCT<a int, b text>> 'abc', t.x)", dialect) == ["t.x"]
+        assert expr_test_refs("(t.x, STRUCT<a int, b text> 'abc', t.y)", dialect) == ["t.x", "t.y"]
+    }
+}
+
+test "collation after a postfix operand can apply to its enclosing unary expression" {
+    assert expr_test_refs("NOT x = y COLLATE en_US", "generic") == ["x"]
+    assert expr_test_refs("NOT x = y::INT COLLATE en_US", "generic").is_empty()
+    assert expr_test_refs("NOT NOT x = y::INT COLLATE en_US", "generic").is_empty()
+    assert expr_test_refs("NOT x::INT + t.y COLLATE en_US", "generic").is_empty()
+}
+
+test "expression names come from an outer identifier or ordinary function only" {
+    assert expr_test_name("\"ΟΣ\"(x)") == "\"ος\""
+    assert expr_test_name("\"İ\"(x)") == "\"i̇\""
+    assert expr_test_name("\"ΟΣ\".current_user") == "\"ος\".current_user"
+    let mysql = lex("t.'child\\'s'", "mysql")
+    assert derive_column_name(mysql, 0, mysql.len(), 0, "mysql") == "child's"
+    assert expr_test_refs("t.'child\\'s'.'other\\'s'", "mysql") == ["t.child's.other's"]
+    assert expr_test_name("t.\"Mixed Case\"") == "Mixed Case"
+    assert expr_test_name("Util.Foo(x) OVER w") == "util.foo"
+    assert expr_test_name("CURRENT_TIMESTAMP") == "current_timestamp"
+    for sql in ["(a)", "MAX(a) + 1", "CAST(a AS TEXT)", "EXTRACT(YEAR FROM d)", "42", "NULL"] {
+        assert expr_test_name(sql) == "col_7"
+    }
+}
+
+test "SQL syntax and dialect units stay out of source lineage" {
+    assert expr_test_refs("foo MEMBER OF(arr) + SUM(z)", "mysql") == ["z"]
+    assert expr_test_refs("DATE_TRUNC(d, MONTH) + TIMESTAMP_ADD(t, INTERVAL n DAY)", "bigquery") == ["d", "t"]
+    assert expr_test_refs("DaTe_Diff(day, a, b) + DATEADD(month, n, d)", "snowflake") == ["a", "b", "n", "d"]
+    assert expr_test_refs("DATE_PART(year, t.date) + EXTRACT(MONTH FROM d)", "postgres") == ["t.date", "d"]
+    assert expr_test_refs("datediff(day, a, b)", "generic") == ["day", "a", "b"]
+    assert expr_test_refs("SYSDATE + rownum + t.level + n", "oracle") == ["t.level", "n"]
+    assert expr_test_refs("_partitiontime + _file_name + t._TABLE_SUFFIX", "bigquery") == ["t._TABLE_SUFFIX"]
+    assert expr_test_refs("CURRENT_DATE + CURRENT_USER + TRUE + NULL", "postgres").is_empty()
+    assert expr_test_refs("INTERVAL(x, 1) + t.created_at", "postgres") == ["t.created_at"]
+    assert expr_test_name("INTERVAL(x)") == "col_7"
+    assert expr_test_name("EXTRACT('day', d)") == "col_7"
+    assert expr_test_agg("EXTRACT('hour', sum(x))").is_none()
+}
+
+test "window, filter and function argument clauses are not column arguments" {
+    let sql = "SUM(o.cost) FILTER (WHERE o.paid) OVER (PARTITION BY o.id ORDER BY o.d ROWS 1 PRECEDING)"
+    assert expr_test_refs(sql, "postgres") == ["o.cost"]
+    assert expr_test_refs("ROW_NUMBER() OVER (ORDER BY x)", "generic").is_empty()
+    assert expr_test_refs("ARRAY_AGG(DISTINCT x ORDER BY k, ts LIMIT 3)", "bigquery") == ["x"]
+    assert expr_test_refs("fn(input => t.x, opt => alt)", "snowflake") == ["t.x", "alt"]
+    assert expr_test_refs("COUNT(t.*)", "generic").is_empty()
+}
+
+test "a consumed FILTER without WHERE leaves the original aggregate intact" {
+    for dialect in ["postgres", "generic", "duckdb", "sqlite", "hive", "databricks"] {
+        let tokens = lex("COUNT(*) FILTER", dialect)
+        assert derive_column_name(tokens, 0, tokens.len(), 1, dialect) == "count"
+        assert detect_aggregation(tokens, 0, tokens.len(), dialect) == .Some(AggregationInfo {
+            is_grouping_key: false, function: .Some("COUNT"),
+        })
+        assert expr_test_refs("sum(t.x) filter over (order by y)", dialect) == ["t.x"]
+        assert expr_test_refs("sum(t.x) filter + t.y", dialect) == ["t.x", "t.y"]
+        assert expr_test_refs("coalesce(sum(t.x) filter ignore nulls, t.y)", dialect) == ["t.x", "t.y"]
+    }
+}
+
+test "first aggregate follows AST traversal and keeps distinct" {
+    let sql = "COALESCE(CASE WHEN flag THEN CAST(COUNT(DISTINCT t.id) AS INT) ELSE SUM(cost) END, 0)"
+    assert expr_test_agg(sql) == .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("COUNT"), distinct: .Some(true),
+    })
+    assert expr_test_agg("sum(x) OVER w") == .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("SUM"),
+    })
+    for other in ["(SELECT SUM(x) FROM t)", "sch.sum(x)", "x BETWEEN MIN(a) AND MAX(b)", "MAX(x) IS NULL"] {
+        assert expr_test_agg(other).is_none()
+    }
+}
+
+test "alias identifiers and lineage sources use different expression variants" {
+    let sql = "SUBSTRING(name FROM off FOR len) || FLOOR(val) || DATE_PART(year, d) || t.id || name"
+    let tokens = lex(sql, "postgres")
+    assert simple_identifiers(tokens, 0, tokens.len(), "postgres") == ["name", "off", "len", "val", "year", "d"]
+    assert expr_test_refs(sql, "postgres") == ["d", "t.id", "name"]
+    let quantified = lex("outer_key = ANY(SELECT inner_key FROM s) + offset_key", "postgres")
+    assert simple_identifiers(quantified, 0, quantified.len(), "postgres") == ["outer_key", "offset_key"]
+    assert column_refs(quantified, 0, quantified.len(), "postgres").is_empty()
+}
+
+test "visitors distinguish NOT, positional arguments and dialect-specific named arguments" {
+    assert expr_test_name("NOT (x IS NULL)") == "col_7"
+    assert expr_test_refs("NOT (a AND b)", "generic") == ["a", "b"]
+    assert expr_test_refs("SUM(t.value) + fn(arg => n)", "postgres") == ["t.value"]
+    assert expr_test_refs("fn(arg := t.x)", "generic") == ["t.x"]
+    assert expr_test_refs("fn(arg := t.x)", "snowflake") == ["arg", "t.x"]
+    assert expr_test_refs("t.user + t.\"user\" + t.current_date + t.true", "generic") == ["t.user"]
+    assert expr_test_name("u.current_user") == "u.current_user"
+}
+
+test "subqueries are separate scopes and have distinct traversal boundaries" {
+    for sql in ["a IN ((SELECT x FROM t))", "a IN (VALUES (1), (2))", "EXISTS (SELECT 1 FROM t)"] {
+        assert expr_test_refs(sql, "generic").is_empty()
+    }
+    let sql = "CASE WHEN EXISTS (SELECT 1 FROM q) THEN f((SELECT x FROM r)) ELSE CAST((SELECT y FROM s) AS INT) END"
+    let tokens = lex(sql, "generic")
+    let scan = expr_scan(tokens, 0, tokens.len(), "generic", .Subqueries)
+    let queries = scan.queries.map { q => format_sql(tokens, q.start, q.end, "generic") }
+    assert queries == ["SELECT 1 FROM q", "SELECT x FROM r"]
+    assert expr_test_name("EXISTS ((SELECT 1 FROM q))") == "col_7"
+    assert expr_test_name("EXISTS (VALUES(1))") == "col_7"
+}
+
+test "IN and ARRAY distinguish query bodies from ordinary list arguments" {
+    for sql in ["z IN (VALUE(x))", "z IN (VALUES ROW(x), ROW(y))", "z IN (TABLE db.items)", "ARRAY(VALUES(x))"] {
+        assert expr_test_refs(sql, "generic").is_empty()
+    }
+    assert expr_test_refs("z IN (values(x),y)", "generic") == ["z", "x", "y"]
+    assert expr_test_refs("z IN (values, other)", "generic") == ["z", "values", "other"]
+    assert expr_test_refs("z IN (FROM items SELECT id)", "duckdb").is_empty()
+    assert expr_test_refs("f(with, other)", "generic") == ["with", "other"]
+    assert expr_test_refs("ARRAY(values(x))", "databricks") == ["x"]
+    let sql = "ARRAY((SELECT id FROM a)) + f((SELECT id FROM b))"
+    let tokens = lex(sql, "generic")
+    let scan = expr_scan(tokens, 0, tokens.len(), "generic", .Subqueries)
+    assert scan.queries.map { q => format_sql(tokens, q.start, q.end, "generic") } == ["SELECT id FROM b"]
+}
+
+test "negated EXISTS and wildcard arguments use no additional expression depth" {
+    let exists = lex("NOT EXISTS (SELECT 1 FROM items)", "postgres")
+    let visit = ExprScan { pass: .Subqueries }
+    expr_visit(mut visit, exists, 0, exists.len(), "postgres", EXPR_MAX_DEPTH)
+    assert visit.queries.len() == 1 && visit.limited_after.is_none()
+    for sql in ["COUNT(*)", "COUNT(t.*)", "COUNT(DISTINCT db.t.*)", "COUNT(t.x)"] {
+        let tokens = lex(sql, "postgres")
+        let scan = ExprScan { pass: .Columns }
+        expr_visit(mut scan, tokens, 0, tokens.len(), "postgres", EXPR_MAX_DEPTH)
+        assert scan.limited_after.is_some() == (sql == "COUNT(t.x)")
+    }
+}
+
+test "type positions distinguish CONVERT syntax from ordinary function arguments" {
+    assert expr_test_refs("CONVERT(int, 1)", "generic") == ["int"]
+    assert expr_test_refs("convert(int, 1, 126)", "generic") == ["int"]
+    assert expr_test_refs("convert(timestamp, calendar_date||' 11:00:00')", "generic") == ["timestamp", "calendar_date"]
+    assert expr_test_name("TRY_CONVERT(INT, 1)") == "try_convert"
+    assert expr_test_refs("CONVERT(x, DECIMAL(9, 2))", "generic").is_empty()
+    assert expr_test_refs("CONVERT(value USING utf8)", "mysql").is_empty()
+    assert expr_test_refs("CONVERT(int, t.x, 126)", "mssql").is_empty()
+    assert expr_test_refs("TRY_CONVERT(int, t.x)", "mssql").is_empty()
+}
+
+test "custom operators, PostgreSQL prefix operators and SQL parameters" {
+    assert expr_test_refs("x OPERATOR(pg_catalog.+) y", "postgres") == ["x", "y"]
+    assert expr_test_refs("x ?| y AND z ?& w", "generic") == ["x", "y", "z", "w"]
+    assert expr_test_refs("(a,b) OVERLAPS (x,y)", "generic") == ["a", "b", "x", "y"]
+    assert expr_test_refs("a ILIKE ANY b", "generic") == ["a", "b"]
+    assert expr_test_refs("!!n + @x + @@y", "postgres") == ["n", "x", "y"]
+    assert expr_test_refs("t.x = @flag", "redshift") == ["t.x"]
+    assert expr_test_refs("t.x = @flag", "snowflake") == ["t.x"]
+    assert expr_test_refs("x = ANY(z) || SUM(y)", "generic") == ["y"]
+    assert expr_test_refs("x AT TIME ZONE -COUNT(t.val)", "generic").is_empty()
+}
+
+test "ordinary function fallbacks and ODBC escapes preserve names and arguments" {
+    assert expr_test_name("NOT()") == "not"
+    assert expr_test_name("not(*)") == "not"
+    assert expr_test_name("not(x)") == "col_7"
+    assert expr_test_refs("not(x order by y)", "generic") == ["x"]
+    let quoted = lex("{fn \"A\".\"FOO\"(x)}", "mysql")
+    assert derive_column_name(quoted, 0, quoted.len(), 0, "mysql") == "\"a\".\"foo\""
+    assert expr_test_refs("{fn 'A'.'FOO'(t.x)}", "bigquery") == ["t.x"]
+    assert expr_test_name("{fn FLOOR(t.x)}") == "floor"
+    assert expr_test_refs("{fn FLOOR(t.x)}", "generic") == ["t.x"]
+    assert expr_test_refs("FLOOR(t.x, 2)", "generic").is_empty()
+    assert expr_test_refs("FLOOR(t.x, precision_value)", "generic") == ["t.x", "precision_value"]
+    assert expr_test_refs("EXTRACT(a, b, c)", "generic") == ["b", "c"]
+    assert expr_test_refs("CAST(a,b)", "generic") == ["a", "b"]
+    assert expr_test_name("USER.f(x)") == "col_7"
+    assert expr_test_refs("USER.f(t.x)", "postgres").is_empty()
+}
+
+test "keywords as operands do not end arguments, CASE arms or predicate bounds" {
+    assert expr_test_refs("t.a BETWEEN t.b + and AND t.c", "postgres") == ["t.a", "t.b", "and", "t.c"]
+    assert expr_test_refs("x LIKE escape ESCAPE '#'", "generic") == ["x", "escape"]
+    assert expr_test_refs("f(t.x + limit, t.y)", "generic") == ["t.x", "limit", "t.y"]
+    assert expr_test_refs("CASE WHEN a AND then THEN b ELSE c END + d", "generic") ==
+        ["a", "then", "b", "c", "d"]
+    assert expr_test_refs("CAST(as AS INT)", "postgres") == ["as"]
+    assert expr_test_refs("EXTRACT(not FROM t.d)", "generic") == ["t.d"]
+    assert expr_test_refs("POSITION(t.x IN (y), z)", "generic") == ["t.x", "y", "z"]
+    assert expr_test_refs("substring(distinct x)", "generic") == ["x"]
+    assert expr_test_refs("ceil(x => y)", "generic") == ["y"]
+    assert expr_test_refs("convert(utf8, cast(t.x as int))", "generic") == ["utf8", "t.x"]
+}
+
+test "PartiQL JSON paths expose only their value to alias checks" {
+    for dialect in ["redshift", "snowflake"] {
+        let tokens = lex("x[0].field", dialect)
+        assert simple_identifiers(tokens, 0, tokens.len(), dialect) == ["x"]
+        assert column_refs(tokens, 0, tokens.len(), dialect).is_empty()
+    }
+    let tokens = lex("x[0].field", "postgres")
+    assert simple_identifiers(tokens, 0, tokens.len(), "postgres").is_empty()
+}
+
+test "JSON access after a Snowflake cast hides its source and aggregate" {
+    for sql in ["bar::array[0][1]", "payload::variant::object:name::text",
+                "foo::variant:field::array[0]::string", "t.x::array[0].field"] {
+        assert expr_test_refs(sql, "snowflake").is_empty()
+    }
+    assert expr_test_refs("t.x::array[0] + t.y", "snowflake") == ["t.y"]
+    assert expr_test_refs("payload::variant::object", "snowflake") == ["payload"]
+    assert expr_test_refs("t.x::int[1]", "postgres") == ["t.x"]
+    let path = lex("SUM(amount)::array[1]", "snowflake")
+    assert detect_aggregation(path, 0, path.len(), "snowflake").is_none()
+    assert simple_identifiers(path, 0, path.len(), "snowflake") == ["amount"]
+}
+
+test "outer function arguments continue after a nested window null treatment" {
+    let sql = "coalesce(first_value(t.x) ignore nulls over (order by e), t.y)"
+    assert expr_test_refs(sql, "snowflake") == ["t.x", "t.y"]
+    assert expr_test_refs("f(first_value(x) respect nulls, y)", "generic") == ["x", "y"]
+    assert expr_test_agg("f(first_value(x) ignore nulls over w, SUM(y))").is_some()
+}
+
+test "CONNECT_BY_ROOT wraps the complete select item" {
+    for dialect in ["oracle", "snowflake"] {
+        assert expr_test_refs("connect_by_root x + y", dialect).is_empty()
+        assert expr_test_refs("connect_by_root(t.x)", dialect).is_empty()
+        assert expr_test_refs("f(connect_by_root(t.x))", dialect) == ["t.x"]
+    }
+    assert expr_test_refs("connect_by_root(t.x)", "generic") == ["t.x"]
+}

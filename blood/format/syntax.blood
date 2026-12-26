@@ -1,0 +1,171 @@
+namespace flowscope
+
+// CONNECT_BY_ROOT is a SELECT item prefix, not a function around the
+// following expression. The same word inside an argument can be a name.
+priv fn fmt_select_prefix(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    at + 1 < end && (dialect is "oracle" | "snowflake") && tokens[at].word("CONNECT_BY_ROOT") &&
+        (at == 0 || (tokens[at - 1].upper is "SELECT" | "DISTINCT" | "ALL" | ","))
+}
+
+// In both case.id and t.case the keyword is part of a qualified name.
+// A cast type following :: is likewise never an expression keyword.
+priv fn fmt_name_part(tokens: Vec<Token>, at: u64, end: u64) -> bool {
+    (at > 0 && (tokens[at - 1].text is "." | "::")) || (at + 1 < end && tokens[at + 1].text == ".")
+}
+
+// A delimiter such as THEN, AND or AS may itself be an operand. Walk
+// adjacent infix words back to their starting value, so a + and AND b
+// and a AND and THEN b both preserve the column named "and".
+priv fn fmt_after_operand(tokens: Vec<Token>, start: u64, at: u64, end: u64) -> bool {
+    let i = at
+    let infix = false
+    while i > start {
+        i -= 1
+        let token = tokens[i]
+        if token.text is "." | "::" | "," | "(" { return infix }
+        if token.kind == "operator" {
+            let value = token.text == "!" || token.text.starts_with("?") ||
+                (token.text == "*" && i > start && tokens[i - 1].text == ".")
+            return value != infix
+        }
+        if fmt_name_part(tokens, i, end) { return !infix }
+        match token.upper {
+            "NOT" if i + 1 == at => return false
+            "NOT" if tokens[i + 1].upper is "LIKE" | "ILIKE" | "BETWEEN" | "IN" | "RLIKE" | "REGEXP" => ()
+            "NOT" | "WHEN" | "THEN" | "ELSE" if i + 1 < at => return infix
+            "AND" | "OR" | "XOR" | "DIV" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" |
+            "IS" | "BETWEEN" | "IN" | "COLLATE" => infix = !infix
+            _ => return !infix
+        }
+    }
+    infix
+}
+
+// An arm's first token is a value even when it is spelled WHEN or THEN.
+// The first WHEN may follow CASE directly, with no optional operand.
+priv fn fmt_case_marker(tokens: Vec<Token>, start: u64, part: u64, at: u64, end: u64) -> bool {
+    if !(tokens[at].upper is "WHEN" | "THEN" | "ELSE") || fmt_name_part(tokens, at, end) { return false }
+    if at == part { return at == start && tokens[at].word("WHEN") }
+    fmt_after_operand(tokens, part, at, end)
+}
+
+// At an arm boundary a bare case or case(x) can itself be the result.
+priv fn fmt_case_start(tokens: Vec<Token>, at: u64, end: u64) -> bool {
+    if fmt_name_part(tokens, at, end) { return false }
+    let next = at + 1
+    if next < end && tokens[next].text == "(" { next = matching_paren(tokens, next) + 1 }
+    next < end && !(tokens[next].upper is "," | "THEN" | "ELSE" | "END")
+}
+
+// A CASE group needs a WHEN at its own level. A candidate without
+// one is an ordinary identifier, even when followed by a nested CASE.
+priv fn fmt_case_end(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    if !fmt_case_start(tokens, at, end) { return at + 1 }
+    let level: u64 = 1
+    let group = false
+    for i in at + 1..end {
+        let current = tokens[i]
+        if current.depth < tokens[at].depth { break }
+        if current.depth != tokens[at].depth { continue }
+        if current.word("CASE") && fmt_case_start(tokens, i, end) {
+            level += 1
+        } else if current.word("END") {
+            // END can also be an operand. A dot following a closing END
+            // instead starts field access on the entire CASE.
+            let after_marker = i >= at + 2 && fmt_case_marker(tokens, at + 1, at + 1, i - 1, end) &&
+                !(tokens[i - 2].upper is "WHEN" | "THEN" | "ELSE")
+            if !fmt_after_operand(tokens, at + 1, i, end) || after_marker { continue }
+            level -= 1
+            if level == 0 { return if group { i + 1 } else { at + 1 } }
+        } else if level == 1 && current.word("WHEN") && !fmt_name_part(tokens, i, end) {
+            group = true
+        }
+    }
+    if group { end } else { at + 1 }
+}
+
+priv fn fmt_named_operator(op: str, dialect: str) -> bool {
+    if dialect is "postgres" | "mssql" { return false }
+    (op is "VALUE" | "=>") || (op == ":=" && (dialect is "generic" | "duckdb")) ||
+        (op == "=" && dialect == "duckdb")
+}
+
+priv fn fmt_named_argument(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start + 2 >= end || !(tokens[start].ident() || tokens[start].kind == "string") { return false }
+    if tokens[start + 2].text is "," | ")" { return false }
+    let op = tokens[start + 1].upper
+    if !fmt_named_operator(op, dialect) { return false }
+    // DuckDB tries x = any(y) as a named argument. A direct subquery is
+    // invalid in that function call and triggers a quantified comparison.
+    !(op == "=" && start + 4 < end && (tokens[start + 2].upper is "ANY" | "ALL" | "SOME") &&
+        tokens[start + 3].text == "(" && (tokens[start + 4].upper is "SELECT" | "WITH"))
+}
+
+priv fn fmt_argument_start(tokens: Vec<Token>, i: u64, scope: FmtScope) -> bool {
+    scope.group == .Arguments && (i == scope.start || (i > scope.start && tokens[i - 1].text == ",") ||
+        (i == scope.start + 1 && (tokens[scope.start].upper is "ALL" | "DISTINCT")))
+}
+
+priv fn fmt_starts_value(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if i >= end { return false }
+    let token = tokens[i]
+    if token.text == ":" || (token.text == "@" && dialect != "postgres") {
+        return i + 1 < end && tokens[i + 1].start == token.end &&
+            (tokens[i + 1].ident() || tokens[i + 1].kind == "number")
+    }
+    if token.text.starts_with("?") && (dialect is "postgres" | "redshift") {
+        return token.text is "?-" | "?|"
+    }
+    token.ident() || (token.kind is "number" | "string") || (token.text is "(" | "[" | "{" | "@") ||
+        token.text.starts_with("?") || (token.text is "+" | "-" | "~" | "!" | "!!" | "|/" | "||/") ||
+        ((dialect is "postgres" | "redshift") && (token.text is "#" | "@@" | "@-@"))
+}
+
+priv fn fmt_after_precision(tokens: Vec<Token>, i: u64, end: u64) -> u64 {
+    if i + 2 < end && tokens[i].text == "(" && tokens[i + 2].text == ")" {
+        let size: Option<u64> = try std.num.parse_u64(tokens[i + 1].text)
+        if size.is_some() { return i + 3 }
+    }
+    i
+}
+
+// MySQL tries BINARY[(length)] expr as a cast, then falls back to an
+// ordinary function or identifier if the type or its operand fails.
+priv fn fmt_binary_arg(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    if at + 1 >= end { return at }
+    let value = fmt_after_precision(tokens, at + 1, end)
+    if value == at + 1 && tokens[value].text == "(" { return at }
+    if fmt_starts_value(tokens, value, end, "mysql") { value } else { at }
+}
+
+priv fn infer_interval_field(word: str) -> bool {
+    word is "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND"
+}
+
+priv fn fmt_interval_range(first: str, last: str) -> bool {
+    match first {
+        "YEAR" => last == "MONTH"
+        "DAY" => last is "HOUR" | "MINUTE" | "SECOND"
+        "HOUR" => last is "MINUTE" | "SECOND"
+        "MINUTE" => last == "SECOND"
+        _ => false
+    }
+}
+
+// PostgreSQL and generic SQL allow fields and precision in the interval
+// type itself. INTERVAL(3) x consumes x, while INTERVAL(3.5) x aliases it.
+priv fn infer_interval_value(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    let i = at + 1
+    if !(dialect is "postgres" | "generic") { return i }
+    if i < end && infer_interval_field(tokens[i].upper) {
+        i += 1
+        if i + 1 < end && tokens[i].word("TO") && fmt_interval_range(tokens[i - 1].upper, tokens[i + 1].upper) {
+            i += 2
+        }
+    }
+    let value = fmt_after_precision(tokens, i, end)
+    // If (...) isn't a precision, the attempted type parse rolls back.
+    // For example INTERVAL day(x) uses the function day as its value.
+    if value == i && i < end && tokens[i].text == "(" { return at + 1 }
+    value
+}

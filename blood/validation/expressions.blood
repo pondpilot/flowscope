@@ -1,0 +1,411 @@
+namespace flowscope
+
+priv fn val_expr_list(mut p: ValParser) fails { ValError } {
+    val_expr(mut p)?
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_expr(mut p: ValParser) fails { ValError } { val_subexpr(mut p, 0)? }
+
+// Pratt binding powers keep chains iterative while preserving boundaries in
+// BETWEEN, CASE, function arguments, window frames and nested predicates.
+priv fn val_precedence(p: ValParser) -> u64 {
+    // PostgreSQL places predicates between comparison and extension
+    // operators, and exponentiation above unary plus and minus.
+    if p.dialect == "postgres" {
+        match val_key(p) {
+            "=" | "==" | ":=" | "<>" | "!=" | "<=" | ">=" | "<" | ">" | "<=>" => return 18,
+            "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "MATCH" | "SIMILAR" | "MEMBER" => return 20,
+            "NOT" if val_next(p) is "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "MATCH" | "SIMILAR" | "MEMBER" => return 20,
+            "->" | "->>" | "#>" | "#>>" | "#-" | "@>" | "<@" | "@?" | "@@" | "?" | "?|" |
+            "?&" | "!" | "&&" | "||" | "#" | "<<" | ">>" | "|" => return 23,
+            "^" => return 41,
+            "AT" if val_next(p) == "TIME" && val_at(p.t, p.i + 2) == "ZONE" => return 42,
+            _ => (),
+        }
+    }
+    match val_key(p) {
+        "OR" => 5,
+        "AND" => 10,
+        "->" | "->>" | "#>" | "#>>" | "#-" | "@>" | "<@" | "@?" | "@@" => 16,
+        "^@" => 23,
+        "?" | "?|" | "?&" if p.dialect == "postgres" || p.dialect == "redshift" => 16,
+        "IS" => 17,
+        "NOTNULL" if p.dialect == "sqlite" || p.dialect == "duckdb" || p.dialect == "postgres" => 17,
+        "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "MATCH" | "SIMILAR" | "MEMBER" => 19,
+        "NOT" => match val_next(p) {
+            "IN" | "BETWEEN" => 20,
+            "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "MATCH" | "SIMILAR" | "MEMBER" => 19,
+            "NULL" => 17,
+            _ => 0,
+        },
+        "=" | "==" | ":=" | "<>" | "!=" | "<=" | ">=" | "<" | ">" | "<=>" | "~" |
+        "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" |
+        "BETWEEN" | "IN" | "OVERLAPS" | "OPERATOR" => 20,
+        "|" | "&&" | "@" => 21,
+        "<->" | "?-" | "##" | "&<" | "&>" | "?-|" | "&<|" | "|&>" | "<^" | ">^" |
+        "?#" | "?||" | "~=" | "<<|" | "|>>" if p.dialect == "postgres" || p.dialect == "redshift" => 21,
+        ":" if p.dialect == "mssql" || p.dialect == "postgres" => 0,
+        ":" if p.dialect != "snowflake" && p.i + 1 < p.t.len() &&
+            (p.t[p.i + 1].kind == "number" || p.t[p.i + 1].text.starts_with("'")) => 0,
+        ":" => 21,
+        "^" | "#" | "<<" | ">>" | ">>>" => 22,
+        "&" => 23,
+        "XOR" => 24,
+        "+" | "-" => 30,
+        "*" | "/" | "//" | "%" | "||" | "DIV" | "**" => 40,
+        "AT" if val_next(p) == "TIME" && val_at(p.t, p.i + 2) == "ZONE" => 41,
+        "::" | "!" | "[" => 50,
+        "COLLATE" if p.dialect == "postgres" => 50,
+        _ if p.dialect == "postgres" && p.i < p.t.len() && lex_pg_custom_operator(p.t[p.i]) => 23,
+        _ => 0,
+    }
+}
+
+priv fn val_subexpr(mut p: ValParser, minimum: u64) fails { ValError } {
+    let _ = val_expr_root(mut p, minimum)?
+}
+
+// Return the final infix operator so a caller can distinguish an assignment
+// from a comparison nested inside a larger expression.
+priv fn val_expr_root(mut p: ValParser, minimum: u64) -> u64 fails { ValError } {
+    val_enter(mut p)?
+    let first = p.i
+    if (try val_prefix(mut p)) is .Err(error) {
+        // The prefix parser consumes the first token. A failed keyword
+        // expression rolls back to just after its keyword, while keeping
+        // the original diagnostic. SET uses that cursor for its own error.
+        if first < p.t.len() && (p.i == first || val_keyword_prefix(p, first)) {
+            p.i = first + 1
+        }
+        fail error
+    }
+    let ident = p.i == first + 1 && val_identifier_expr(p.t[first], p.dialect)
+    val_access(mut p, ident)?
+    let root = val_infix(mut p, minimum)?
+    p.level -= 1
+    root
+}
+
+priv fn val_keyword_prefix(p: ValParser, first: u64) -> bool {
+    match p.t[first].upper {
+        "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "CURRENT_DATE" | "LOCALTIME" |
+        "LOCALTIMESTAMP" | "CASE" | "CONVERT" | "CAST" | "TRY_CAST" | "SAFE_CAST" |
+        "EXTRACT" | "CEIL" | "FLOOR" | "POSITION" | "SUBSTR" | "SUBSTRING" |
+        "OVERLAY" | "TRIM" | "INTERVAL" | "NOT" => true,
+        "EXISTS" => p.dialect != "databricks" || (val_at(p.t, first + 2) is "SELECT" | "WITH"),
+        "TRY_CONVERT" => p.dialect == "generic" || p.dialect == "mssql",
+        "ARRAY" => val_at(p.t, first + 1) == "(" && p.dialect != "clickhouse" && p.dialect != "databricks",
+        "MATCH" => p.dialect == "mysql" || p.dialect == "generic",
+        "STRUCT" => p.dialect is "bigquery" | "generic" | "databricks",
+        "LAMBDA" => p.dialect is "generic" | "duckdb" | "clickhouse" | "databricks",
+        "PRIOR" => p.connect_by,
+        _ => val_geometric(p.t[first], p.dialect),
+    }
+}
+
+priv fn val_identifier_expr(token: Token, dialect: str) -> bool {
+    if !token.ident() { return false }
+    match token.upper {
+        "NULL" | "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" => false,
+        "TRUE" | "FALSE" => dialect == "mssql" || dialect == "oracle",
+        "USER" | "SESSION_USER" | "CURRENT_USER" | "CURRENT_CATALOG" =>
+            dialect != "generic" && dialect != "postgres",
+        _ => true,
+    }
+}
+
+priv fn val_infix(mut p: ValParser, minimum: u64) -> u64 fails { ValError } {
+    let root = p.t.len()
+    loop {
+        let power = val_precedence(p)
+        if power <= minimum { break }
+        root = p.i
+        let negated = val_take(mut p, "NOT")
+        match val_key(p) {
+            "IS" => val_is(mut p)?,
+            "MATCH" | "MEMBER" if negated => fail val_expected(p, "IN or BETWEEN after NOT"),
+            "SIMILAR" if val_next(p) != "TO" => fail val_expected(p, "IN or BETWEEN after NOT"),
+            "MEMBER" => {
+                p.i += 1
+                if !val_take(mut p, "OF") { fail val_expected(p, "OF after MEMBER") }
+                val_need(mut p, "(")?
+                val_expr(mut p)?
+                val_need(mut p, ")")?
+            },
+            "&&" if !(p.dialect is "generic" | "mysql" | "postgres" | "redshift") =>
+                fail val_error(p, "No infix parser for token Overlap"),
+            "COLLATE" => fail val_error(p, "No infix parser for token Word(Word { value: \"${p.t[p.i].text}\", quote_style: None, keyword: COLLATE })"),
+            "[" => {
+                if p.dialect == "snowflake" || p.dialect == "redshift" { val_json_path(mut p)? }
+                else { fail val_error(p, "No infix parser for token LBracket") }
+            },
+            "DIV" | "MATCH" | "OPERATOR" if (val_key(p) == "DIV" && p.dialect != "mysql") ||
+                (val_key(p) == "OPERATOR" && p.dialect != "postgres" && p.dialect != "generic") ||
+                (val_key(p) == "MATCH" && p.dialect != "sqlite") =>
+                fail val_error(p, "No infix parser for token Word(Word { value: \"${p.t[p.i].text}\", quote_style: None, keyword: ${p.t[p.i].upper} })"),
+            "^@" if p.dialect != "postgres" && p.dialect != "generic" =>
+                fail val_error(p, "No infix parser for token CaretAt"),
+            "!" if p.dialect != "postgres" => fail val_error(p, "No infix parser for token ExclamationMark"),
+            "@" if p.dialect != "postgres" && p.dialect != "redshift" =>
+                fail val_error(p, "No infix parser for token AtSign"),
+            "<<" | ">>" if p.dialect != "generic" && p.dialect != "postgres" &&
+                p.dialect != "redshift" && p.dialect != "mysql" && p.dialect != "duckdb" => {
+                let token = if val_key(p) == "<<" { "ShiftLeft" } else { "ShiftRight" }
+                fail val_error(p, "No infix parser for token $token")
+            },
+            "#" if p.dialect != "postgres" && p.dialect != "redshift" =>
+                fail val_error(p, "No infix parser for token Sharp"),
+            "NOTNULL" | "NULL" | "!" => p.i += 1,
+            "IN" => val_in(mut p)?,
+            "BETWEEN" => {
+                p.i += 1
+                val_subexpr(mut p, power)?
+                val_need(mut p, "AND")?
+                val_subexpr(mut p, power)?
+            },
+            "LIKE" | "ILIKE" | "SIMILAR" | "RLIKE" | "REGEXP" | "MATCH" => {
+                let similar = val_key(p) == "SIMILAR"
+                let like = val_key(p) == "LIKE" || val_key(p) == "ILIKE"
+                p.i += 1
+                if similar { val_need(mut p, "TO")? }
+                if like { let _ = val_take(mut p, "ANY") }
+                val_subexpr(mut p, power)?
+                if (like || similar) && val_take(mut p, "ESCAPE") { val_value(mut p)? }
+            },
+            "::" => {
+                p.i += 1
+                val_type(mut p)?
+            },
+            ":" => val_json_path(mut p)?,
+            "AT" => {
+                p.i += 3
+                val_subexpr(mut p, power)?
+            },
+            _ => {
+                let op = p.i
+                if val_take(mut p, "OPERATOR") {
+                    val_need(mut p, "(")?
+                    val_operator_name(mut p)
+                    val_need(mut p, ")")?
+                } else {
+                    p.i += 1
+                }
+                if val_take(mut p, "ANY") || val_take(mut p, "SOME") || val_take(mut p, "ALL") {
+                    val_need(mut p, "(")?
+                    if val_key(p) == "SELECT" || val_key(p) == "WITH" {
+                        // For subqueries the parentheses belong to the
+                        // right-hand expression, including its suffixes.
+                        p.i -= 1
+                        val_subexpr(mut p, power)?
+                    } else {
+                        val_subexpr(mut p, power)?
+                        val_need(mut p, ")")?
+                    }
+                    match p.t[op].upper {
+                        "=" | "==" | ">" | "<" | ">=" | "<=" | "<>" | "!=" | "~" | "~*" |
+                        "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" => (),
+                        _ => fail ValError {
+                            text: "Expected one of [=, >, <, =>, =<, !=, ~, ~*, !~, !~*, ~~, ~~*, !~~, !~~*] as comparison operator, found: ${p.t[op].text}",
+                            offset: .Some(p.t[op].start)
+                        },
+                    }
+                } else { val_subexpr(mut p, power)? }
+            },
+        }
+    }
+    root
+}
+
+priv fn val_is(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "NOT")
+    if val_key(p) is "NULL" | "TRUE" | "FALSE" | "UNKNOWN" { p.i += 1 }
+    else if val_pair(mut p, "DISTINCT", "FROM") { val_expr(mut p)? }
+    else {
+        if val_key(p) is "NFC" | "NFD" | "NFKD" | "NFKC" { p.i += 1 }
+        if !val_take(mut p, "NORMALIZED") {
+            fail val_expected(p, "[NOT] NULL | TRUE | FALSE | DISTINCT | [form] NORMALIZED FROM after IS")
+        }
+    }
+}
+
+priv fn val_in(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "UNNEST") {
+        val_need(mut p, "(")?
+        val_expr(mut p)?
+    } else {
+        val_need(mut p, "(")?
+        if val_key(p) == ")" && p.dialect == "sqlite" {
+            p.i += 1
+            return
+        }
+        val_expr_or_query(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_expr_or_query(mut p: ValParser) fails { ValError } {
+    if val_query_start(p) {
+        let .Err(error) = try val_query_alternative(mut p, false) else { return }
+        if error.text == "recursion limit exceeded" { fail error }
+    }
+    val_expr_list(mut p)?
+}
+
+priv fn val_outer_join(mut p: ValParser) -> bool {
+    if (p.dialect is "oracle" | "snowflake" | "mssql") &&
+        val_key(p) == "(" && val_next(p) == "+" && val_at(p.t, p.i + 2) == ")" {
+        p.i += 3
+        return true
+    }
+    false
+}
+
+// In Snowflake and Redshift brackets begin a separate JSON path. They
+// cannot turn a non-identifier into the root of a compound field.
+priv fn val_access_continues(p: ValParser) -> bool {
+    (val_key(p) == "." && val_next(p) != "*") ||
+        (val_key(p) == "[" && p.dialect != "redshift" && p.dialect != "snowflake")
+}
+
+priv fn val_access(mut p: ValParser, identifier: bool) fails { ValError } {
+    let all_idents = identifier
+    let last_call = p.t.len()
+    let level = p.level
+    loop {
+        if p.dialect == "postgres" && val_pair(mut p, ".", "*") {
+            if last_call < p.t.len() {
+                p.i = last_call
+                break
+            }
+            if !all_idents { fail val_expected(p, "an identifier or a '*' after '.'") }
+            break
+        }
+        if val_key(p) == "." && val_next(p) != "*" {
+            p.i += 1
+            let field = p.i
+            if val_key(p) is "(" | "[" | "{" {
+                val_enter(mut p)?
+                let prefix = try val_prefix(mut p)
+                p.level = level
+                if prefix is .Err(error) {
+                    if error.text == "recursion limit exceeded" { fail error }
+                } else if val_access_continues(p) {
+                    all_idents = false
+                    continue
+                }
+                p.i = field
+                fail val_expected(p, "identifier")
+            }
+            if !val_ident_at(p) && val_take_value(mut p) {
+                all_idents = false
+                continue
+            }
+            val_ident(mut p)?
+            // A typed value alone cannot follow a dot, but the root of
+            // another access chain can. Otherwise keep the field name.
+            if val_typed_prefix(mut p, field) ||
+                (val_geometric(p.t[field], p.dialect) && val_take_value(mut p)) {
+                if val_access_continues(p) {
+                    all_idents = false
+                    continue
+                }
+                p.i = field + 1
+            }
+            if val_outer_join(mut p) { continue }
+            if val_key(p) == "(" {
+                if !val_field_callable(p, field) { break }
+                let start = p.i
+                // A specialized expression can be the root of a longer
+                // access chain, but it cannot be its final field.
+                let valid = match try val_invocation(mut p, field) {
+                    .Ok(ordinary) => ordinary || val_access_continues(p),
+                    .Err(e) => {
+                        if e.text == "recursion limit exceeded" { fail e }
+                        false
+                    },
+                }
+                if !valid {
+                    p.level = level
+                    p.i = start
+                    break
+                }
+                last_call = start
+                all_idents = false
+            }
+        } else if p.dialect != "redshift" && p.dialect != "snowflake" && val_take(mut p, "[") {
+            all_idents = false
+            if (try val_subscript(mut p)) is .Err(e) {
+                if last_call == p.t.len() || e.text == "recursion limit exceeded" { fail e }
+                // A failed dotted function expression can still be a
+                // simple field. Keep the opening parenthesis unconsumed.
+                p.level = level
+                p.i = last_call
+                break
+            }
+        } else { break }
+    }
+}
+
+priv fn val_slice_power(p: ValParser) -> u64 {
+    if p.dialect == "postgres" { 23 } else { 21 }
+}
+
+priv fn val_subscript(mut p: ValParser) fails { ValError } {
+    // Stop at the colon's binding power so a lower or upper bound
+    // cannot consume the slice separator as a JSON path operator.
+    if val_key(p) != ":" { val_subexpr(mut p, val_slice_power(p))? }
+    if !val_take(mut p, "]") { val_slice_suffix(mut p)? }
+}
+
+priv fn val_field_callable(p: ValParser, field: u64) -> bool {
+    if p.t[field].kind == "string" { return false }
+    match p.t[field].upper {
+        "NULL" => false,
+        "TRUE" | "FALSE" => p.dialect == "mssql" || p.dialect == "oracle",
+        "USER" | "CURRENT_CATALOG" | "CURRENT_USER" | "SESSION_USER" =>
+            p.dialect != "generic" && p.dialect != "postgres",
+        "EXISTS" => p.dialect == "databricks" && !(val_next(p) is "SELECT" | "WITH"),
+        "STRUCT" => !(p.dialect is "generic" | "bigquery" | "databricks"),
+        "INTERVAL" => p.dialect == "snowflake" && val_next(p) == ")",
+        "NOT" => val_next(p) == ")",
+        _ => true,
+    }
+}
+
+// A colon starts a JSON path in every dialect that treats it as an
+// operator. In PartiQL a bracket also starts a path, even without a colon.
+priv fn val_json_path(mut p: ValParser) fails { ValError } {
+    let first = true
+    loop {
+        if val_take(mut p, "[") {
+            val_expr(mut p)?
+            val_need(mut p, "]")?
+        } else if (first && val_take(mut p, ":")) || (!first && val_take(mut p, ".")) {
+            if !val_kind(p, "word") && !(p.i < p.t.len() && p.t[p.i].text.starts_with("\"")) {
+                fail val_read_expected(mut p, "variant object key name")
+            }
+            p.i += 1
+        } else { break }
+        first = false
+    }
+}
+
+priv fn val_slice_suffix(mut p: ValParser) fails { ValError } {
+    val_need(mut p, ":")?
+    if val_take(mut p, "]") { return }
+    val_subexpr(mut p, val_slice_power(p))?
+    val_slice_stride(mut p)?
+}
+
+priv fn val_slice_stride(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "]") { return }
+    val_need(mut p, ":")?
+    if val_key(p) != "]" { val_expr(mut p)? }
+    val_need(mut p, "]")?
+}

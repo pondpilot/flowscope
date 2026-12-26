@@ -1,0 +1,28 @@
+namespace flowscope
+
+/// Edges can share endpoints and a kind but describe different SQL operations.
+/// User metadata and local IDs are not part of the structural key.
+@derive(Eq, std.Hash)
+priv struct GraphEdgeKey {
+    priv source: str
+    priv target: str
+    priv edge_type: str
+    priv expression: Option<str>
+    priv operation: Option<str>
+    priv join_type: Option<str>
+    priv join_condition: Option<str>
+    priv approximate: Option<bool>
+}
+
+priv fn graph_edge_key(edge: Edge) -> GraphEdgeKey {
+    GraphEdgeKey {
+        source: edge.source.clone()
+        target: edge.target.clone()
+        edge_type: edge.edge_type.clone()
+        expression: edge.expression.clone()
+        operation: edge.operation.clone()
+        join_type: edge.join_type.clone()
+        join_condition: edge.join_condition.clone()
+        approximate: edge.approximate
+    }
+}

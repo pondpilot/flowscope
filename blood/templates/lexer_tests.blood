@@ -1,0 +1,26 @@
+namespace flowscope
+
+test "dbt test blocks are dropped while snapshots keep the original inner bytes" {
+    let input = "a\n{%- test x() -%}{{ invalid {% endtest %}\n{% snapshot s %}{{ ref('t') }}{% endsnapshot %}\nb\r\n"
+    assert tmpl_source(input, true) == "a\n\n{{ ref('t') }}\nb"
+    assert tmpl_source("x\n\n", false) == "x\n"
+    assert tmpl_source("{% test model %}X", true) == "{% test model %}X"
+    assert tmpl_source("{% snapshot t %}X{% endsnapshot %}", false) == "{% snapshot t %}X{% endsnapshot %}"
+    let accented = "{% test\u{301} %}X{% endtest %}"
+    assert tmpl_source(accented, true) == accented
+    assert tmpl_source("{% snapshot² %}X{% endsnapshot %}", true) == "X"
+}
+
+test "Jinja recognizes quoted delimiters, raw text, trim controls and escaped strings" {
+    let input = "a \n {#- hidden -#} b {%- raw -%} {{ x }}{% endraw %} {{ {'k': '}}'} }}{{ '\\n\\x41\\u2603\\101' }}"
+    let tokens = tmpl_lex(input)
+    assert tokens[0].text == "a"
+    assert tokens[1].text == "b"
+    assert tokens[2].text == "{{ x }}"
+    assert tokens[3].text == " "
+    assert tokens[4].line == 2
+    assert tokens[8].kind == "string"
+    assert tokens[8].text == "}}"
+    assert tokens[12].text == "\nA☃A"
+    assert tokens[14].kind == "end of input"
+}

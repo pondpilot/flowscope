@@ -1,0 +1,158 @@
+namespace flowscope
+
+// Unit arguments from generated/function_rules.rs. The argument itself may
+// be a nested expression, so skip the entire range before visiting children.
+priv fn expr_skip_arg(name: str, index: u64, dialect: str) -> bool {
+    match name {
+        "DATEDIFF" => index == 0 && (dialect is "mssql" | "redshift" | "snowflake")
+        "DATEADD" => index == 0 && (dialect is "mssql" | "snowflake")
+        "DATEPART" => index == 0 && (dialect is "postgres" | "redshift" | "snowflake")
+        "DATETRUNC" => (index == 1 && dialect == "bigquery") ||
+            (index == 0 && (dialect is "databricks" | "duckdb" | "postgres" | "redshift" | "snowflake"))
+        "EXTRACT" => index == 0
+        "TIMESTAMPADD" => (index == 1 && dialect == "bigquery") || (index == 0 && dialect == "snowflake")
+        "TIMESTAMPSUB" => index == 1 && dialect == "bigquery"
+        _ => false
+    }
+}
+
+// Tuples and IN lists have plain comma-separated items. A function can
+// include named arguments, DISTINCT and clauses such as ORDER BY and LIMIT.
+priv fn expr_list(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
+                  dialect: str, depth: u64, name: str) {
+    let call = !name.is_empty()
+    let i = start
+    if call && i < end && (tokens[i].upper is "DISTINCT" | "ALL") { i += 1 }
+    let index: u64 = 0
+    while i < end {
+        let stop = if call { infer_arg_end(tokens, i, end, dialect) } else { infer_separator(tokens, i, end, ",", dialect) }
+        if !call || scan.pass != .Columns || !expr_skip_arg(name, index, scan.rules_dialect) {
+            let first = if call { infer_arg_start(tokens, i, stop, dialect) } else { i }
+            expr_visit(mut scan, tokens, first, stop, dialect, depth)
+        }
+        if stop >= end || tokens[stop].text != "," || scan.aggregate.is_some() { return }
+        i = stop + 1
+        index += 1
+    }
+}
+
+// A window, FILTER, and WITHIN GROUP affect the formatted expression but do
+// not add sources, nested aggregates or subqueries to the function visitor.
+priv fn expr_call_tail(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "") -> bool {
+    let i = start
+    while i < end {
+        let skip = fmt_omitted_filter(tokens, i, end, dialect)
+        if skip > 0 {
+            i += skip
+            continue
+        }
+        if i + 1 >= end { return false }
+        match tokens[i].upper {
+            "WITHIN" if tokens[i + 1].word("GROUP") => i += 2
+            "IGNORE" | "RESPECT" if tokens[i + 1].word("NULLS") => {
+                i += 2
+                continue
+            }
+            "FILTER" => i += 1
+            "OVER" => {
+                i += 1
+                if tokens[i].ident() { return i + 1 == end }
+            }
+            _ => return false
+        }
+        if i >= end || tokens[i].text != "(" { return false }
+        i = infer_step(tokens, i, end)
+    }
+    true
+}
+
+// sqlparser represents these syntactic forms as separate expression variants.
+// Each has its own rules for column extraction and alias visibility.
+priv fn expr_special_call(mut scan: ExprScan, tokens: Vec<Token>, name: str, start: u64, end: u64,
+                          dialect: str, depth: u64) -> bool {
+    if start >= end { return false }
+    if name == "EXISTS" && (dialect != "databricks" || expr_is_query(tokens, start, end)) {
+        expr_query(mut scan, start, end)
+        return true
+    }
+    if name is "CAST" | "TRY_CAST" | "SAFE_CAST" {
+        let stop = expr_find(tokens, start, end, "AS")
+        if stop == end { return false }
+        if scan.pass != .Subqueries { expr_visit(mut scan, tokens, start, stop, dialect, depth) }
+        return true
+    }
+    if !infer_special_call(tokens, start, end, name, dialect) { return false }
+    match name {
+        "EXTRACT" if scan.pass is .Columns | .Identifiers => {
+            let field_end = fmt_extract_marker(tokens, start, end, dialect)
+            expr_visit(mut scan, tokens, field_end + 1, end, dialect, depth)
+        }
+        "POSITION" if scan.pass == .Identifiers => {
+            let mid = expr_find(tokens, start, end, "IN")
+            expr_visit(mut scan, tokens, start, mid, dialect, depth)
+            expr_visit(mut scan, tokens, mid + 1, end, dialect, depth)
+        }
+        "CEIL" | "FLOOR" if scan.pass == .Identifiers => {
+            let comma = expr_find(tokens, start, end, ",")
+            let stop = expr_find(tokens, start, comma, "TO")
+            expr_visit(mut scan, tokens, start, stop, dialect, depth)
+        }
+        "SUBSTR" | "SUBSTRING" if scan.pass == .Identifiers => {
+            let part = start
+            let i = start
+            while i < end {
+                if tokens[i].text == "," || ((tokens[i].upper is "FROM" | "FOR") &&
+                    fmt_after_operand(tokens, part, i, end) && !fmt_name_part(tokens, i, end)) {
+                    expr_visit(mut scan, tokens, part, i, dialect, depth)
+                    part = i + 1
+                }
+                i = infer_step(tokens, i, end)
+            }
+            expr_visit(mut scan, tokens, part, end, dialect, depth)
+        }
+        _ => ()
+    }
+    true
+}
+
+priv fn expr_call(mut scan: ExprScan, tokens: Vec<Token>, start: u64, open: u64,
+                  end: u64, dialect: str, depth: u64, odbc: bool) -> bool {
+    let args = open + 1
+    let close = matching_paren(tokens, open)
+    if close >= end { return false }
+    if close + 1 < end && tokens[close + 1].text == "(" && (dialect is "generic" | "clickhouse") {
+        // Parametric aggregates have two lists. Only the second is arguments.
+        args = close + 2
+        close = matching_paren(tokens, close + 1)
+    }
+    if close >= end || !expr_call_tail(tokens, close + 1, end, dialect) { return false }
+    if args + 1 == close && tokens[args].text == "+" { return true }
+    if !odbc {
+        if open == start + 1 && expr_special_call(mut scan, tokens, tokens[start].upper, args, close, dialect, depth) {
+            return true
+        }
+        // A method on a value or function is compound field access.
+        let part = start
+        while part + 1 < open {
+            let word = tokens[part].upper
+            if expr_value_keyword(word, dialect) || expr_bare_function(word, dialect) { return true }
+            part += 2
+        }
+    }
+    let name = expr_function_name(tokens, start, open)
+    if scan.pass == .Name {
+        scan.name = .Some(unicode_lower(name))
+    } else if scan.pass == .Aggregate && aggregate_function(name, dialect) {
+        let distinct = args < close && tokens[args].word("DISTINCT")
+        scan.aggregate = .Some(AggregationInfo {
+            is_grouping_key: false
+            function: .Some(upper(name))
+            distinct: if distinct { .Some(true) } else { .None }
+        })
+    } else {
+        let head = if !odbc && open == start + 1 { tokens[start].upper } else { "" }
+        if infer_subquery_args(tokens, args, close, head, dialect) { return true }
+        expr_list(mut scan, tokens, args, close, dialect, depth, upper(name).replace("_", ""))
+    }
+    true
+}

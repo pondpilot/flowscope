@@ -1,0 +1,30 @@
+namespace flowscope
+
+test "capitalisation transformations respect ASCII, separators and digit boundaries" {
+    assert cp_transform("_éhELLO_äWORLD", .Capitalise) == "_éHello_äworld"
+    assert cp_transform("pASCal_case", .Pascal) == "PASCal_Case"
+    assert cp_transform("cAMEL_CASE", .Camel) == "cAMEL_cASE"
+    assert cp_transform("Apple123Fritter", .Snake) == "apple_123__fritter"
+    assert cp_transform("ALL5CAPS", .Snake) == "all_5_caps"
+    assert cp_transform("éAbC3", .Snake) == "éab_c_3"
+    assert cp_styles("A") == (CP_UPPER | CP_CAPITALISE)
+    assert cp_styles("A_b") == CP_CAPITALISE
+    assert cp_styles("_one") == CP_LOWER
+    assert cp_styles("Ä") == (CP_LOWER | CP_UPPER)
+    assert cp_styles("FooBar") == 0
+}
+
+test "capitalisation ignores words and patterns case insensitively" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"CP02":{"ignore_words":"Alpha,bEta, ","ignore_words_regex":" ^(name|key)[0-9]+$ "}}}"#)?
+    let doc = LintInput { sql: "", tokens: [], dialect: "generic", spans: [], config }
+    let rule = cp_rule(doc, "LINT_CP_002")
+    assert cp_ignored(rule, "alpha")
+    assert cp_ignored(rule, "BETA")
+    assert cp_ignored(rule, "NaMe15")
+    assert !cp_ignored(rule, "key")
+    assert !cp_ignored(rule, "akey1")
+    assert cp_ignore_regex("[").is_none()
+    assert cp_ignore_regex("(?!a)").is_none()
+    assert cp_ignored_words(std.json.Value.parse("true")?).contains("TRUE")
+    assert cp_ignored_words(std.json.Value.parse(r#"["from",7]"#)?).len() == 0
+}

@@ -1,0 +1,188 @@
+namespace flowscope
+
+// PostgreSQL's E and U& literals decode numeric escapes before Display
+// quotes the value again. Only consume complete UTF-8 scalars on bad input.
+priv fn fmt_read_escape(s: str, mut i: u64, prefix: str, dialect: str) -> u32 {
+    let ch = s.decode_char(i)
+    i += ch.len
+    let c: u32 = ch.c
+    let width: u64 = 0
+    let radix: u8 = 16
+    if prefix == "U&" && c != '\\' {
+        width = if c == '+' { 6 } else { 4 }
+        if c != '+' { i -= ch.len }
+    } else if prefix == "E" {
+        if c == 'x' { width = 2 }
+        if c == 'u' { width = 4 }
+        if c == 'U' { width = 8 }
+        if c >= '0' && c <= '7' {
+            radix = 8
+            width = 3
+            i -= 1
+        }
+    } else {
+        match c {
+            '0' => return 0
+            'a' => return 7
+            'Z' => return 26
+            '%' | '_' if dialect == "mysql" => {
+                i -= 1
+                return '\\'
+            }
+            _ => ()
+        }
+    }
+    if width > 0 {
+        let start = i
+        while i < s.len() && i - start < width && std.text.is_ascii_hexdigit(s.byte(i)) &&
+            (radix == 16 || s.byte(i) <= '7') { i += 1 }
+        if i > start {
+            let n = std.num.parse_u64_radix(s[start..i], radix) ?? c.to_u64()
+            return if radix == 8 { (n & 255).to_u32() } else { n.to_u32() }
+        }
+    }
+    match c {
+        'b' => 8
+        'f' => 12
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        _ => c
+    }
+}
+
+priv fn fmt_string_body(
+    mut out: str, token: Token, first: u64, triple: bool, dialect: str, target: Option<u32>, raw: bool = false,
+) {
+    let prefix = token.upper[0..first]
+    let delimiter = token.text.byte(first).to_u32()
+    let quote = target ?? delimiter
+    let n: u64 = if triple { 3 } else { 1 }
+    let body = token.text[first + n..token.text.len() - n]
+    let escape = (prefix is "E" | "U&" | "X") || (token.kind == "string" && !(prefix is "R" | "B") &&
+        (dialect is "mysql" | "bigquery" | "snowflake" | "redshift" | "clickhouse"))
+    let i: u64 = 0
+    let previous: u32 = 0
+    let pending_quote = false
+    while i < body.len() {
+        let ch = body.decode_char(i)
+        i += ch.len
+        let c: u32 = ch.c
+        if c == '\\' && escape && i < body.len() {
+            c = fmt_read_escape(body, mut i, prefix, dialect)
+        } else if !triple && c == delimiter && i < body.len() && body.byte(i).to_u32() == delimiter {
+            i += 1
+        }
+        if raw {
+            out.push_scalar(c)
+        } else if target.is_none() && prefix == "E" {
+            match c {
+                '\'' => out.push("\\'")
+                '\\' => out.push("\\\\")
+                '\n' => out.push("\\n")
+                '\t' => out.push("\\t")
+                '\r' => out.push("\\r")
+                _ => out.push_scalar(c)
+            }
+        } else if target.is_none() && prefix == "U&" {
+            if c >= 128 {
+                out.push(if c <= 65535 { "\\" } else { "\\+" })
+                std.text.push_hex_u64_upper(mut out, c.to_u64(), if c <= 65535 { 4 } else { 6 })
+            } else {
+                if c == '\'' || c == '\\' { out.push_scalar(c) }
+                out.push_scalar(c)
+            }
+        } else {
+            // EscapeQuotedString leaves pairs and backslash-quoted delimiters intact.
+            if pending_quote { out.push_scalar(quote) }
+            let paired = pending_quote && c == quote
+            pending_quote = !paired && !triple && (prefix.is_empty() || target.is_some()) &&
+                c == quote && previous != '\\'
+            if !paired { out.push_scalar(c) }
+            if c != quote || previous != '\\' { previous = c }
+        }
+    }
+    if pending_quote { out.push_scalar(quote) }
+}
+
+priv fn fmt_plain_string(t: Token) -> bool {
+    t.kind == "string" && t.text.len() >= 2 && (t.text.byte(0) is '\'' | '"') &&
+        t.text.byte(0) == t.text.byte(t.text.len() - 1)
+}
+
+// MySQL joins adjacent plain strings. Redshift requires a newline between
+// single-quoted strings, outside any intervening comment.
+priv fn fmt_join_literals(first: Token, next: Token, dialect: str) -> bool {
+    if !fmt_plain_string(first) || !fmt_plain_string(next) { return false }
+    dialect == "mysql" || (dialect == "redshift" && next.newline_before &&
+        first.text.starts_with("'") && next.text.starts_with("'"))
+}
+
+priv fn fmt_literals(mut out: str, tokens: Vec<Token>, mut i: u64, end: u64, dialect: str) {
+    if i + 1 < end && fmt_join_literals(tokens[i], tokens[i + 1], dialect) {
+        let quote = tokens[i].text.byte(0).to_u32()
+        out.push_scalar(quote)
+        loop {
+            fmt_string_body(mut out, tokens[i], 0, false, dialect, .Some(quote))
+            if i + 1 == end || !fmt_join_literals(tokens[i], tokens[i + 1], dialect) { break }
+            i += 1
+        }
+        out.push_scalar(quote)
+    } else {
+        fmt_literal(mut out, tokens[i], dialect)
+    }
+}
+
+priv fn fmt_literal(mut out: str, token: Token, dialect: str) {
+    let s = token.text
+    if token.kind == "number" && s.starts_with("0x") {
+        out.push("X'")
+        out.push(s[2..s.len()])
+        out.push("'")
+        return
+    }
+    if token.kind == "quoted" && s.starts_with("[") {
+        if dialect == "redshift" && s.ends_with("]") {
+            let name = s[1..s.len() - 1].trim()
+            if name.starts_with("\"") {
+                out.push("[")
+                out.push(name.replace("\"\"", "\""))
+                out.push("]")
+                return
+            }
+        }
+        out.push(s.replace("]]", "]"))
+        return
+    }
+    if !(token.kind is "string" | "quoted") || s.len() < 2 || s.starts_with(r"$") {
+        out.push(s)
+        return
+    }
+    let first: u64 = 0
+    while first < s.len() && std.text.is_ascii_alpha(s.byte(first)) { first += 1 }
+    if first < s.len() && s.byte(first) == '&' { first += 1 }
+    let prefix = token.upper[0..first]
+    out.push(prefix)
+    if first + 2 > s.len() || s.byte(first) != s.byte(s.len() - 1) || (prefix is "Q" | "NQ") {
+        out.push(s[first..s.len()])
+        return
+    }
+    let quote = s.byte(first)
+    let triple = token.kind == "string" && (dialect == "bigquery" || prefix == "R") &&
+        s.len() >= first + 6 && s.byte(first + 1) == quote && s.byte(first + 2) == quote
+    // A partial editor token can end with one or two quotes after a
+    // multibyte character. Only strip a complete closing delimiter.
+    if triple && !s.ends_with(s[first..first + 3]) {
+        out.push(s[first..s.len()])
+        return
+    }
+    let n: u64 = if triple { 3 } else { 1 }
+    let body = s[first + n..s.len() - n]
+    if !(prefix is "E" | "U&") && !body.contains("\\") && !body.contains(s[first..first + 1]) {
+        out.push(s[first..s.len()])
+        return
+    }
+    out.push(s[first..first + n])
+    fmt_string_body(mut out, token, first, triple, dialect, .None)
+    out.push(s[s.len() - n..s.len()])
+}

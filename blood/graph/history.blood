@@ -1,0 +1,139 @@
+namespace flowscope
+
+/// Keep location triples together until serialization. The public parallel arrays
+/// must stay aligned, including null source names and duplicate offsets across files.
+priv struct GraphOccurrence {
+    priv span: Span
+    priv statement: u64
+    priv source: Option<str>
+}
+
+priv struct GraphAnnotations {
+    priv filters: Vec<FilterPredicate> = []
+    priv aggregation: Option<AggregationInfo> = .None
+}
+
+priv struct GraphNodeRecord {
+    priv node: Node
+    priv occurrences: Vec<GraphOccurrence> = []
+    priv definitions: Vec<GraphOccurrence> = []
+    priv bodies: Vec<GraphOccurrence> = []
+    priv annotations: Map<u64, GraphAnnotations> = Map.new()
+}
+
+priv fn graph_record_use(mut record: GraphNodeRecord, node: Node, meta: StatementMeta) {
+    let statement = meta.statement_index
+    if !node.filters.is_empty() || node.aggregation.is_some() || !record.annotations.is_empty() {
+        if record.annotations.is_empty() {
+            // Earlier statements that lacked a filter or aggregation must not
+            // inherit one from a later use of the same global node.
+            for id in record.node.statement_ids {
+                record.annotations.insert(id, GraphAnnotations {})
+            }
+        }
+        record.annotations.insert(statement, GraphAnnotations {
+            filters: node.filters.clone(), aggregation: node.aggregation.clone()
+        })
+    }
+
+    let definition = graph_flag(node.metadata, "definitionOccurrence")
+    let start = record.occurrences.len()
+    for span in node.name_spans {
+        record.occurrences.push(GraphOccurrence { span, statement, source: meta.source_name.clone() })
+    }
+    if node.name_spans.is_empty() && node.span is .Some(span) {
+        record.occurrences.push(GraphOccurrence { span, statement, source: meta.source_name.clone() })
+    }
+    if definition {
+        for i in start..record.occurrences.len() {
+            record.definitions.push(record.occurrences[i].clone())
+        }
+    }
+    if node.body_span is .Some(span) {
+        record.bodies.push(GraphOccurrence { span, statement, source: meta.source_name.clone() })
+    }
+    // Rust fills absent metadata after recording locations and annotations.
+    // An internal definition flag alone does not count as retained metadata.
+    if record.occurrences.is_empty() && record.bodies.is_empty() && record.annotations.is_empty() {
+        if record.node.metadata.is_none() { record.node.metadata = node.metadata.clone() }
+        if record.node.metadata is .Some(obj) && (obj.len() == 0 ||
+            (obj.len() == 1 && obj.get_view("definitionOccurrence").is_some())) {
+            record.node.metadata = .None
+        }
+    }
+    record.node.statement_ids.push(statement)
+}
+
+priv fn graph_field(mut obj: std.json.ObjectBuilder, key: str, move value: std.json.Value) {
+    obj.keys.push(key.clone())
+    obj.values.push(move value)
+}
+
+priv fn graph_write_uses(mut obj: std.json.ObjectBuilder, prefix: str, uses: Vec<GraphOccurrence>) {
+    if uses.is_empty() { return }
+    let spans: buf<std.json.Value> = std.buf.new()
+    let statements: buf<std.json.Value> = std.buf.new()
+    let sources: buf<std.json.Value> = std.buf.new()
+    for entry in uses {
+        let span = std.json.object()
+        graph_field(mut span, "start", std.json.Value.from_u64(entry.span.start))
+        graph_field(mut span, "end", std.json.Value.from_u64(entry.span.end))
+        spans.push(span.finish())
+        statements.push(std.json.Value.from_u64(entry.statement))
+        if entry.source is .Some(name) { sources.push(.Str(name.clone())) }
+        else { sources.push(.Null) }
+    }
+    graph_field(mut obj, "${prefix}Spans", .List(move spans))
+    graph_field(mut obj, "${prefix}StatementIds", .List(move statements))
+    graph_field(mut obj, "${prefix}SourceNames", .List(move sources))
+}
+
+priv fn graph_filters(filters: Vec<FilterPredicate>) -> std.json.Value {
+    let values: buf<std.json.Value> = std.buf.new()
+    for filter in filters {
+        let obj = std.json.object()
+        graph_field(mut obj, "expression", .Str(filter.expression.clone()))
+        graph_field(mut obj, "clauseType", .Str(filter.clause_type.clone()))
+        values.push(obj.finish())
+    }
+    .List(move values)
+}
+
+priv fn graph_aggregation(aggregation: Option<AggregationInfo>) -> std.json.Value {
+    let .Some(info) = aggregation else { return .Null }
+    let obj = std.json.object()
+    graph_field(mut obj, "isGroupingKey", .Bool(info.is_grouping_key))
+    if info.function is .Some(name) { graph_field(mut obj, "function", .Str(name.clone())) }
+    if info.distinct is .Some(flag) { graph_field(mut obj, "distinct", .Bool(flag)) }
+    obj.finish()
+}
+
+priv fn graph_metadata(record: GraphNodeRecord) -> Option<std.json.Value> {
+    let obj = std.json.object()
+    if record.node.metadata is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys[i] != "definitionOccurrence" {
+                graph_field(mut obj, keys[i], values[i].clone())
+            }
+        }
+    }
+    graph_write_uses(mut obj, "occurrence", record.occurrences)
+    graph_write_uses(mut obj, "definitionOccurrence", record.definitions)
+    graph_write_uses(mut obj, "body", record.bodies)
+    if !record.node.filters.is_empty() {
+        let by_statement = std.json.object()
+        record.annotations.for_each { id, note =>
+            graph_field(mut by_statement, "$id", graph_filters(note.filters))
+        }
+        graph_field(mut obj, "statementFilters", by_statement.finish())
+    }
+    if record.node.aggregation.is_some() {
+        let by_statement = std.json.object()
+        record.annotations.for_each { id, note =>
+            graph_field(mut by_statement, "$id", graph_aggregation(note.aggregation))
+        }
+        graph_field(mut obj, "statementAggregations", by_statement.finish())
+    }
+    if obj.keys.len() == 0 { return .None }
+    .Some(obj.finish())
+}

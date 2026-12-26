@@ -1,0 +1,120 @@
+namespace flowscope
+
+/// JJ01 reports once for the original document and fixes every eligible tag,
+/// including tags in SQL strings and comments.
+pub fn lint_jj(doc: LintInput, mut issues: Vec<Issue>) {
+    if !doc.sql.contains("{") && !doc.sql.contains("}") { return }
+    // Rust scans the two kinds independently. An expression inside a
+    // statement can therefore produce overlapping edit ranges.
+    let edits: Vec<IssuePatchEdit> = []
+    jj_tag_edits(doc.sql, "{{", "}}", mut edits)
+    jj_tag_edits(doc.sql, "{%", "%}", mut edits)
+    edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
+
+    let span = jj_violation(doc) ?? {
+        if edits.is_empty() { return }
+        edits[0].span
+    }
+    let issue = Issue {
+        severity: "info", code: "LINT_JJ_001", statement_index: .Some(0), span: .Some(span),
+        message: "Jinja tag spacing appears inconsistent."
+    }
+    if !edits.is_empty() {
+        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits })
+    }
+    issues.push(issue)
+}
+
+priv fn jj_marker(b: u8) -> bool {
+    b == '+' || b == '-'
+}
+
+priv fn jj_bad_after(sql: str, at: u64) -> bool {
+    if at >= sql.len() { return true }
+    if jj_marker(sql.byte(at)) {
+        return at + 1 == sql.len() || sql.byte(at + 1) != ' '
+    }
+    sql.byte(at) != ' ' || (at + 1 < sql.len() && sql.byte(at + 1) == ' ')
+}
+
+priv fn jj_bad_before(sql: str, at: u64) -> bool {
+    if at == 0 { return true }
+    if jj_marker(sql.byte(at - 1)) {
+        return at == 1 || sql.byte(at - 2) != ' '
+    }
+    sql.byte(at - 1) != ' ' || (at > 1 && sql.byte(at - 2) == ' ')
+}
+
+priv fn jj_token_span(sql: str, text: str, offset: u64) -> Option<Span> {
+    if text.len() < 2 || (!text.contains("{") && !text.contains("}")) { return .None }
+    for pattern in ["{{", "{%", "{#", "}}", "%}", "#}"] {
+        let cursor: u64 = 0
+        while cursor < text.len() {
+            let found = text.find_from(pattern, cursor) ?? break
+            let start = offset + found
+            let end = start + 2
+            let bad = if pattern.byte(0) == '{' {
+                jj_bad_after(sql, end)
+            } else {
+                jj_bad_before(sql, start)
+            }
+            if bad { return .Some(Span { start, end }) }
+            cursor = found + 2
+        }
+    }
+    .None
+}
+
+// Jinja's padding check specifically requires ASCII spaces. Normalization,
+// like Rust str::trim, removes Unicode whitespace around the tag's content.
+priv fn jj_trim(text: str) -> view str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let prev = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, prev).c) { break }
+        end = prev
+    }
+    text[start..end]
+}
+
+priv fn jj_padded(open: str, inner: str, close: str) -> str {
+    let text = jj_trim(inner)
+    let first: u64 = if !text.is_empty() && jj_marker(text.byte(0)) { 1 } else { 0 }
+    let last = text.len()
+    if last > first && jj_marker(text.byte(last - 1)) { last -= 1 }
+    let content = jj_trim(text[first..last])
+    "$open${text[..first]} $content ${text[last..]}$close"
+}
+
+priv fn jj_tag_edits(sql: str, open: str, close: str, mut edits: Vec<IssuePatchEdit>) {
+    let cursor: u64 = 0
+    while cursor < sql.len() {
+        let start = sql.find_from(open, cursor) ?? break
+        let body = start + 2
+        // An expression cannot contain braces and a statement cannot
+        // contain a percent sign. Stop at the first such byte so malformed
+        // or nested tags never force repeated scans to the end of the file.
+        let stop = if open == "{{" {
+            std.bytes.find_byte2(sql, body, sql.len(), '{', '}')
+        } else {
+            std.bytes.find_byte(sql, body, sql.len(), '%')
+        }
+        let end = stop + 2
+        if end > sql.len() { break }
+        if stop == body || sql.byte(stop) != close.byte(0) || sql.byte(stop + 1) != '}' {
+            cursor = start + 1
+            continue
+        }
+        let replacement = jj_padded(open, sql[body..stop], close)
+        if replacement != sql[start..end] {
+            edits.push(IssuePatchEdit { span: Span { start, end }, replacement })
+        }
+        cursor = end
+    }
+}

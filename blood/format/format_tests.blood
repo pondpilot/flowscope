@@ -1,0 +1,277 @@
+namespace flowscope
+
+priv fn fmt_test(sql: str, dialect: str) -> str {
+    let tokens = lex(sql, dialect)
+    format_sql(tokens, 0, tokens.len(), dialect)
+}
+
+test "display expressions and predicates with contextual casing" {
+    let sql = "case when a<>-1 and (b between 1 and 8 or flag is not false) then coalesce(b, null) else TRUE end"
+    assert fmt_test(sql, "generic") == "CASE WHEN a <> -1 AND (b BETWEEN 1 AND 8 OR flag IS NOT FALSE) THEN coalesce(b, NULL) ELSE true END"
+    assert fmt_test("x!=-y and t.a not in(1,2,null)", "generic") == "x <> -y AND t.a NOT IN (1, 2, NULL)"
+    assert fmt_test("t.case+t.end + year(date)", "generic") == "t.case + t.end + year(date)"
+    assert fmt_test("a is not distinct from b", "postgres") == "a IS NOT DISTINCT FROM b"
+    assert fmt_test("substr(x is distinct from y,1,3)", "generic") == "SUBSTR(x IS DISTINCT FROM y, 1, 3)"
+    assert fmt_test("not(a=TRUE)", "mysql") == "NOT (a = true)"
+    assert fmt_test("x not null and a is not null", "sqlite") == "x IS NOT NULL AND a IS NOT NULL"
+}
+
+test "expression syntax falls back to identifiers and ordinary calls" {
+    assert fmt_test("coalesce(not = null, true)", "generic") == "coalesce(not = NULL, true)"
+    assert fmt_test("coalesce(interval = null, true)", "snowflake") == "coalesce(interval = NULL, true)"
+    assert fmt_test("x in (from(1), y=null)", "duckdb") == "x IN (from(1), y = NULL)"
+    assert fmt_test("case + case when p then x else y end", "generic") ==
+        "case + CASE WHEN p THEN x ELSE y END"
+    assert fmt_test("case when a then end else b end.z", "postgres") ==
+        "CASE WHEN a THEN end ELSE b END.z"
+    assert fmt_test("case when a then b else end end", "postgres") == "CASE WHEN a THEN b ELSE end END"
+    assert fmt_test("case when when > 0 then then else when end", "postgres") ==
+        "CASE WHEN when > 0 THEN then ELSE when END"
+    assert fmt_test("count(distinct TRUE = x)", "duckdb") == "count(DISTINCT TRUE = x)"
+}
+
+test "MySQL BINARY accepts unsigned precision and a complete operand" {
+    assert fmt_test("binary(16) (t.x) and t.ok", "mysql") == "CAST((t.x) AND t.ok AS BINARY)"
+    assert fmt_test("binary(3.5) - x", "mysql") == "binary(3.5) - x"
+    assert fmt_test("binary(18446744073709551616) - x", "mysql") == "binary(18446744073709551616) - x"
+    assert fmt_test("cast(x as binary(8))", "mysql") == "CAST(x AS BINARY(8))"
+    assert fmt_test("binary(x) :var", "generic") == "binary(x):var"
+    assert fmt_test("binary(16) :var", "generic") == "BINARY(16) :var"
+}
+
+test "keyword operands and ordinary calls preserve their spelling" {
+    assert fmt_test("cast(as as int)", "postgres") == "CAST(as AS INT)"
+    assert fmt_test("substring(from from t.n for 2)", "generic") == "SUBSTRING(from FROM t.n FOR 2)"
+    assert fmt_test("extract(not from)", "generic") == "extract(NOT from)"
+    assert fmt_test("extract(from from t.x)", "generic") == "EXTRACT(from FROM t.x)"
+    assert fmt_test("position(t.x > 1 in (t.y))", "generic") == "position(t.x > 1 IN (t.y))"
+    assert fmt_test("position(distinct in t.x)", "generic") == "POSITION(distinct IN t.x)"
+    assert fmt_test("overlay(a,b)", "postgres") == "overlay(a, b)"
+    assert fmt_test("floor(t.x, 1+t.y)", "generic") == "floor(t.x, 1 + t.y)"
+    assert fmt_test("floor(distinct + t.x)", "generic") == "FLOOR(distinct + t.x)"
+    assert fmt_test("not()", "mysql") == "not()"
+    assert fmt_test("not(distinct x)", "generic") == "not(DISTINCT x)"
+    assert fmt_test("not(distinct + t.x)", "generic") == "NOT (distinct + t.x)"
+    assert fmt_test("{FN floor(t.x)}", "generic") == "{fn floor(t.x)}"
+    assert fmt_test("{Fn \"A\".\"FOO\"(x=null)}", "mysql") == "{fn \"A\".\"FOO\"(x = NULL)}"
+}
+
+test "display window bounds and aggregate modifiers" {
+    let sql = "first_value(x) ignore nulls over(partition by a,b order by ts desc nulls last rows between 2 preceding and current row)"
+    assert fmt_test(sql, "snowflake") == "first_value(x) IGNORE NULLS OVER (PARTITION BY a, b ORDER BY ts DESC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"
+    assert fmt_test("sum(distinct a) filter(where b>0) over()", "postgres") == "sum(DISTINCT a) FILTER (WHERE b > 0) OVER ()"
+    assert fmt_test("array_agg(a ignore nulls order by b desc limit 3)", "bigquery") == "array_agg(a IGNORE NULLS ORDER BY b DESC LIMIT 3)"
+    let overflow = "listagg(a, ',' on overflow truncate '...' without count) within group (order by x)"
+    assert fmt_test(overflow, "oracle") ==
+        "listagg(a, ',' ON OVERFLOW TRUNCATE '...' WITHOUT COUNT) WITHIN GROUP (ORDER BY x)"
+    assert fmt_test("listagg(x on overflow error)", "generic") == "listagg(x ON OVERFLOW ERROR)"
+    let named = "(select min(x) over w from t window w as (partition by y order by id desc))"
+    assert fmt_test(named, "postgres") == "(SELECT min(x) OVER w FROM t WINDOW w AS (PARTITION BY y ORDER BY id DESC))"
+}
+
+test "only a quoted window bound introduces an implicit interval" {
+    let range = "sum(x) over(order by ts range between '1' day to second(3) preceding and '2' month following)"
+    assert fmt_test(range, "postgres") ==
+        "sum(x) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1' DAY TO SECOND (3) PRECEDING AND INTERVAL '2' MONTH FOLLOWING)"
+    assert fmt_test("f() over(rows '1' preceding)", "postgres") == "f() OVER (ROWS INTERVAL '1' PRECEDING)"
+    assert fmt_test("f() over(rows t.x and 'a' preceding)", "generic") == "f() OVER (ROWS t.x AND 'a' PRECEDING)"
+    assert fmt_test("f() over(rows '''1''' preceding)", "bigquery") == "f() OVER (ROWS '''1''' PRECEDING)"
+}
+
+test "geometry prefixes use distinct display rules from function calls and casts" {
+    for dialect in ["postgres", "redshift"] {
+        assert fmt_test("POINT '(1,2)'", dialect) == "point '(1,2)'"
+        assert fmt_test("PATH :shape", dialect) == "path :shape"
+        assert fmt_test("POINT(a,b)", dialect) == "POINT(a, b)"
+        assert fmt_test("t.x::PoiNt", dialect) == "t.x::PoiNt"
+    }
+    assert fmt_test("_utf8 x'ff'", "mysql") == "_utf8 X'ff'"
+    assert fmt_test("_latin1 0x41", "mysql") == "_latin1 X'41'"
+}
+
+test "prefix operators and trailing argument separators follow dialect display" {
+    assert fmt_test("connect_by_root title", "snowflake") == "CONNECT_BY_ROOT title"
+    assert fmt_test("connect_by_root(x)", "oracle") == "CONNECT_BY_ROOT (x)"
+    assert fmt_test("connect_by_root(x)", "generic") == "connect_by_root(x)"
+    assert fmt_test("17 in (x,y,z,)", "duckdb") == "17 IN (x, y, z)"
+    assert fmt_test("f(x, [y,z,],)", "duckdb") == "f(x, [y, z])"
+}
+
+test "an omitted FILTER differs from a real predicate or an alias" {
+    assert fmt_test("COUNT(*) FILTER", "postgres") == "COUNT(*)"
+    assert fmt_test("sum(x) filter (", "sqlite") == "sum(x)"
+    assert fmt_test("sum(x) filter over w", "duckdb") == "sum(x) OVER w"
+    assert fmt_test("sum(x) filter(where y)", "postgres") == "sum(x) FILTER (WHERE y)"
+    assert fmt_test("quantile(0.5)(distinct x) filter", "generic") == "quantile(0.5)(DISTINCT x)"
+    assert fmt_test("sum(x) within group(order by y) filter", "postgres") == "sum(x) WITHIN GROUP (ORDER BY y)"
+    assert fmt_test("(select f(x) filter from t)", "mysql") == "(SELECT f(x) AS filter FROM t)"
+    assert fmt_test("(select (x) filter from t)", "postgres") == "(SELECT (x) AS filter FROM t)"
+    assert fmt_test("(select current_time(2) filter)", "postgres") == "(SELECT current_time(2) AS filter)"
+    assert fmt_test("(select struct(x) filter)", "generic") == "(SELECT STRUCT(x) AS filter)"
+    assert fmt_test("(select x=any(y) filter)", "postgres") == "(SELECT x = ANY(y) AS filter)"
+}
+
+test "nested queries canonicalize row limits and keep each query's own offset" {
+    assert fmt_test("select x from t offset 2 limit 5", "postgres") == "SELECT x FROM t LIMIT 5 OFFSET 2"
+    assert fmt_test("(select x from t offset 2 rows limit 5)", "postgres") ==
+        "(SELECT x FROM t LIMIT 5 OFFSET 2 ROWS)"
+    assert fmt_test("(select x from t offset (n+1) limit (select y from q offset 3 limit 1))", "generic") ==
+        "(SELECT x FROM t LIMIT (SELECT y FROM q LIMIT 1 OFFSET 3) OFFSET (n + 1))"
+    assert fmt_test("(select x from t offset 2 fetch next 4 rows with ties)", "generic") ==
+        "(SELECT x FROM t OFFSET 2 FETCH FIRST 4 ROWS WITH TIES)"
+    assert fmt_test("(select x from t offset 1 limit 3 for update skip locked)", "postgres") ==
+        "(SELECT x FROM t LIMIT 3 OFFSET 1 FOR UPDATE SKIP LOCKED)"
+}
+
+test "display casts and date fields" {
+    assert fmt_test("cast(a+b as decimal(12, 3))::text", "postgres") == "CAST(a + b AS DECIMAL(12,3))::TEXT"
+    assert fmt_test("extract(year from date)+1", "generic") == "EXTRACT(YEAR FROM date) + 1"
+    assert fmt_test("date '2020-01-01'+interval 3 day", "generic") == "DATE '2020-01-01' + INTERVAL 3 DAY"
+    assert fmt_test("try_convert(varchar(10),x,101)", "mssql") == "TRY_CONVERT(VARCHAR(10), x, 101)"
+    assert fmt_test("convert(array[1,2],int)", "generic") == "CONVERT(ARRAY[1, 2], INT)"
+    assert fmt_test("convert(int,1)", "generic") == "convert(int, 1)"
+    assert fmt_test("safe_cast(t.x as array<int64>)", "bigquery") == "SAFE_CAST(t.x AS ARRAY<INT64>)"
+    assert fmt_test("cast(array[1,2] as int[])", "postgres") == "CAST(ARRAY[1, 2] AS INT[])"
+    assert fmt_test("cast(x as MyType(10,2))", "generic") == "CAST(x AS MyType(10, 2))"
+    assert fmt_test("array<struct<a int,b text>> 'abc'", "generic") == "ARRAY<STRUCT<a INT, b TEXT>> 'abc'"
+    assert fmt_test("struct<x int,y string> 1", "bigquery") == "STRUCT<x INT, y STRING> 1"
+    assert fmt_test("t.date:key.n", "snowflake") == "t.DATE :key.n"
+    assert fmt_test("array:field", "generic") == "array:field"
+}
+
+test "interval display omits leading type options only when a value follows" {
+    assert fmt_test("interval (3) -1 day", "postgres") == "INTERVAL -1 DAY"
+    assert fmt_test("interval day to second (3) '2' hour", "generic") == "INTERVAL '2' HOUR"
+    assert fmt_test("interval day (x) day", "generic") == "INTERVAL day(x) DAY"
+    assert fmt_test("interval day day", "postgres") == "INTERVAL day"
+    assert fmt_test("interval (3) * 2", "generic") == "INTERVAL (3) * 2"
+    assert fmt_test("interval (3) ? x", "postgres") == "INTERVAL (3) ? x"
+    assert fmt_test("interval (3) - x", "snowflake") == "INTERVAL (3) - x"
+    assert fmt_test("interval (3) (2) * 3", "redshift") == "INTERVAL (3) (2) * 3"
+}
+
+test "argument modifiers and prefixes preserve operand names" {
+    assert fmt_test("count(distinct value = t.a)", "generic") == "count(DISTINCT value = t.a)"
+    assert fmt_test("count(all value := t.a)", "mysql") == "count(ALL value := t.a)"
+    assert fmt_test("not: x", "generic") == "not:x"
+    assert fmt_test("not:x", "generic") == "NOT :x"
+    assert fmt_test("not ? x", "postgres") == "not ? x"
+    assert fmt_test("not over", "postgres") == "NOT over"
+    assert fmt_test("t.x and not like", "generic") == "t.x AND NOT like"
+    assert fmt_test("not filter(v)", "generic") == "NOT filter(v)"
+    assert fmt_test("coalesce(not value,t.y)", "generic") == "coalesce(NOT value, t.y)"
+    assert fmt_test("x not like y and not regexp", "mysql") == "x NOT LIKE y AND NOT regexp"
+    assert fmt_test("f(x=any(a))", "duckdb") == "f(x = any(a))"
+    assert fmt_test("f(x=all((select 1)))", "duckdb") == "f(x = all((SELECT 1)))"
+    assert fmt_test("f(x=any(select 1)+y)", "duckdb") == "f(x = ANY((SELECT 1) + y))"
+    assert fmt_test("foo member of (arr)+sum(y)", "mysql") == "foo MEMBER OF(arr) + sum(y)"
+}
+
+test "display strings, placeholders and dialect-specific operators" {
+    assert fmt_test(r"e'it''s\t\x41'", "postgres") == r"E'it\'s\tA'"
+    assert fmt_test("u&'café'", "generic") == r"U&'caf\00E9'"
+    assert fmt_test("0x3ABf", "mysql") == "X'3ABf'"
+    assert fmt_test("x=:id or y=?2", "generic") == "x = :id OR y = ?2"
+    assert fmt_test("dt between date :lo and date :hi", "oracle") == "dt BETWEEN DATE :lo AND DATE :hi"
+    assert fmt_test(r#"f(x,:"Case Name")"#, "generic") == "f(x, :Case Name)"
+    assert fmt_test("j ?& array['a','b']", "generic") == "j ?& ARRAY['a', 'b']"
+    assert fmt_test("date ?& array['a']", "generic") == "DATE ? & ARRAY['a']"
+    assert fmt_test("date ?& array['a']", "postgres") == "date ?& ARRAY['a']"
+    assert fmt_test("a operator(+) b", "postgres") == "a OPERATOR(+) b"
+    assert fmt_test("a <|+ b", "postgres") == "a <<|+ b"
+    assert fmt_test("a &> b", "postgres") == "a &> b"
+    assert fmt_test("a.id=b.id(+)", "oracle") == "a.id = b.id (+)"
+}
+
+test "display triple quoted and concatenated string literals" {
+    let triple = r#"'''abc" '''"#
+    assert fmt_test(triple, "bigquery") == triple
+    assert fmt_test("'''😀'", "bigquery") == "'''😀'"
+    assert fmt_test(r#"concat('a' "b'" 'c','x')"#, "mysql") == "concat('ab''c', 'x')"
+    assert fmt_test("'foo'\n  'b''ar'\n'baz'", "redshift") == "'foob''arbaz'"
+    assert fmt_test("DATE '2020'\n'-01-02'", "redshift") == "DATE '2020-01-02'"
+    assert fmt_test("'foo' 'bar'", "redshift") == "'foo' 'bar'"
+}
+
+test "BigQuery doubled backticks inside a quoted name do not start a triple string" {
+    let name = lex_primary(r"```\```", "bigquery")
+    assert name.len() == 1 && name[0].kind == "quoted"
+    assert format_sql(name, 0, 1, "bigquery") == r"```\``"
+    let partial = lex_primary(r"```\``\`", "bigquery")
+    assert partial.len() == 1 && format_sql(partial, 0, 1, "bigquery") == r"```\`\`"
+}
+
+test "display qualified identifiers and nested access" {
+    assert fmt_test(r#"using(id,"Name",date)"#, "generic") == r#"USING (id, "Name", date)"#
+    assert fmt_test(r#"a . "a""b" = b . "a""b""#, "postgres") == r#"a."a""b" = b."a""b""#
+    assert fmt_test("array[1,2,3][1:2]", "postgres") == "ARRAY[1, 2, 3][1:2]"
+    assert fmt_test("filter(ident,i->i:value>0)", "snowflake") == "filter(ident, i -> i:value > 0)"
+    assert fmt_test("not exists(select 1 from a x where x.id=t.id)", "generic") == "NOT EXISTS (SELECT 1 FROM a x WHERE x.id = t.id)"
+}
+
+test "display subqueries with signed values, projection aliases and join constraints" {
+    let sql = "(select -1 NewValue from a t left join b using(id,Name))"
+    assert fmt_test(sql, "generic") == "(SELECT -1 AS NewValue FROM a t LEFT JOIN b USING(id, Name))"
+    assert fmt_test("x=any(select -1)", "postgres") == "x = ANY(SELECT -1)"
+    assert fmt_test("x=all((select v from t))", "generic") == "x = ALL(SELECT v FROM t)"
+    assert fmt_test("max(select+1)", "generic") == "max(select + 1)"
+    assert fmt_test("(using(x))", "generic") == "(using(x))"
+    assert fmt_test("x in (values(1),(2))", "generic") == "x IN (VALUES (1), (2))"
+    assert fmt_test("values(name)", "mysql") == "values(name)"
+}
+
+test "quantified subqueries extend through higher precedence operators" {
+    assert fmt_test("x=any(select 1)+y and z", "generic") == "x = ANY((SELECT 1) + y) AND z"
+    assert fmt_test("x=any(y)+z", "generic") == "x = ANY(y) + z"
+    assert fmt_test("x=some((select 1))+y", "generic") == "x = SOME(SELECT 1) + y"
+    assert fmt_test("x~all(select 1)::text", "postgres") == "x ~ ALL((SELECT 1)::TEXT)"
+    assert fmt_test("x=any(select 1) between a and b and c", "postgres") ==
+        "x = ANY((SELECT 1) BETWEEN a AND b) AND c"
+    assert fmt_test("x=any(select 1) between a and b and c", "generic") ==
+        "x = ANY(SELECT 1) BETWEEN a AND b AND c"
+    assert fmt_test("coalesce(x=any(select a)+f(y,z),false)", "generic") ==
+        "coalesce(x = ANY((SELECT a) + f(y, z)), false)"
+    assert fmt_test("case when x=all(select a)+y then z end", "generic") ==
+        "CASE WHEN x = ALL((SELECT a) + y) THEN z END"
+}
+
+test "display MySQL BINARY prefix casts up to the end of the operand" {
+    let tokens = lex("SELECT BINARY name, BINARY 'literal' FROM sales", "mysql")
+    assert format_sql(tokens, 1, 3, "mysql") == "CAST(name AS BINARY)"
+    assert format_sql(tokens, 4, 6, "mysql") == "CAST('literal' AS BINARY)"
+    assert fmt_test("concat(binary x,binary y)", "mysql") == "concat(CAST(x AS BINARY), CAST(y AS BINARY))"
+    assert fmt_test("binary x = binary y", "mysql") == "CAST(x = CAST(y AS BINARY) AS BINARY)"
+    assert fmt_test("binary(16) x", "mysql") == "CAST(x AS BINARY)"
+    assert fmt_test("binary.name+1", "mysql") == "binary.name + 1"
+    assert fmt_test("binary x is distinct from y", "mysql") == "CAST(x IS DISTINCT FROM y AS BINARY)"
+    assert fmt_test("cast(x as binary)", "mysql") == "CAST(x AS BINARY)"
+}
+
+test "IN lists with a values function are distinct from VALUES queries" {
+    assert fmt_test("z in (values(x),y)", "generic") == "z IN (values(x), y)"
+    assert fmt_test("z in (values(x),(y),other)", "postgres") == "z IN (values(x), (y), other)"
+    assert fmt_test("z in (values(x),(select v from t))", "generic") == "z IN (values(x), (SELECT v FROM t))"
+    assert fmt_test("z in (values())", "postgres") == "z IN (values())"
+    assert fmt_test("z in (values())", "mysql") == "z IN (VALUES ())"
+    assert fmt_test("z in (values(x),(y))", "generic") == "z IN (VALUES (x), (y))"
+    assert fmt_test("z in (values(x),row(y))", "generic") == "z IN (VALUES ROW(x), ROW(y))"
+    let set = "z in ((select a from t) union (select b from u))"
+    assert fmt_test(set, "generic") == "z IN ((SELECT a FROM t) UNION (SELECT b FROM u))"
+    assert fmt_test("exists(values(1),(2))", "databricks") == "exists(values(1), (2))"
+    assert fmt_test("not exists(values(1),(2))", "databricks") == "NOT EXISTS (VALUES (1), (2))"
+}
+
+test "formatting a token range excludes aliases and tolerates empty ranges" {
+    let tokens = lex("select 1+2 as x", "generic")
+    assert format_sql(tokens, 1, 4, "generic") == "1 + 2"
+    assert format_sql(tokens, 2, 2, "generic") == ""
+    assert format_sql(tokens, 5, std.u64.MAX, "generic") == "x"
+}
+
+test "format nested expressions without recursive descent" {
+    let sql = ""
+    for _ in 0..1024 { sql.push("(") }
+    sql.push("x")
+    for _ in 0..1024 { sql.push(")") }
+    assert fmt_test(sql, "generic") == sql
+}

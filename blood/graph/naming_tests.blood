@@ -1,0 +1,26 @@
+namespace flowscope
+
+test "graph names keep quoted dots and escaped delimiters" {
+    assert split_qualified_identifiers(r#"[db].[schema]."Table"."Col""#) ==
+        ["[db]", "[schema]", "\"Table\"", "\"Col\""]
+    assert split_qualified_identifiers(r#""table""with"".quotes".column"#) ==
+        ["\"table\"\"with\"\".quotes\"", "column"]
+    assert split_qualified_identifiers("[schema.with.dots].table") == ["[schema.with.dots]", "table"]
+    assert split_qualified_identifiers("`schema.with.dots`.table") == ["`schema.with.dots`", "table"]
+    assert split_qualified_identifiers("  schema  .  table  ") == ["schema", "table"]
+    assert split_qualified_identifiers("　表　. [名.字] ") == ["表", "[名.字]"]
+    assert split_qualified_identifiers("...") == ["..."]
+    assert split_qualified_identifiers("").is_empty()
+}
+
+test "graph canonical names match the Rust graph representation" {
+    assert parse_canonical_name("db.sch.t") == CanonicalName {
+        catalog: .Some("db"), schema: .Some("sch"), name: "t"
+    }
+    assert parse_canonical_name(r#""my.catalog"."my.schema"."my.table""#) == CanonicalName {
+        catalog: .Some("\"my.catalog\""), schema: .Some("\"my.schema\""), name: "\"my.table\""
+    }
+    assert parse_canonical_name("数据库.スキーマ.表名").name == "表名"
+    assert parse_canonical_name("srv.db.sch.t") == CanonicalName { name: "srv.db.sch.t" }
+    assert parse_canonical_name("") == CanonicalName { name: "" }
+}

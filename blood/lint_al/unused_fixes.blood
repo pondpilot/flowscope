@@ -1,0 +1,150 @@
+namespace flowscope
+
+// Rust builds a single patch for simple FROM/JOIN declarations across the
+// whole statement. Its conservative text check also sees references inside
+// comments or strings, independent of semantic scope and liveness.
+priv fn al_unused_edits(doc: LintInput, stmt: AlStatement, mode: str) -> Vec<IssuePatchEdit> {
+    if stmt.tokenizer_failed { return [] }
+    let used = al_text_qualifiers(doc, stmt, mode)
+    if al_batch_go(doc, stmt.end - 1) {
+        let _ = used.insert(al_prefix(doc.tokens[stmt.end - 1], mode, doc.dialect))
+    }
+    if !stmt.original.is_empty() {
+        return al_unused_declarations(stmt.original, 0, stmt.original.len(), doc.dialect, mode, used)
+    }
+    al_unused_declarations(doc.tokens, stmt.first, stmt.end, doc.dialect, mode, used)
+}
+
+priv fn al_unused_declarations(tokens: Vec<Token>, first: u64, end: u64, dialect: str,
+                               mode: str, used: Set<str>) -> Vec<IssuePatchEdit> {
+    let decided: Map<str, bool> = []
+    let edits: Vec<IssuePatchEdit> = []
+    let i = first
+    while i < end {
+        if !tokens[i].word("FROM") && !tokens[i].word("JOIN") {
+            i += 1
+            continue
+        }
+        i += 1
+        while i < end {
+            let .Some(factor) = al_simple_declaration(tokens, i, end, dialect) else { break }
+            if factor.alias is .Some(alias) {
+                let token = tokens[alias]
+                let name = unquote(token.text)
+                let key = lower(name)
+                if token.text.starts_with("'") || (token.ident() && al_raw_name(name, true)) {
+                    if !decided.contains(key) {
+                        let remove = !al_protected_alias(name) && !used.contains(al_prefix(token, mode, dialect)) &&
+                            !(dialect == "redshift" && al_qualify_prefix(tokens, first, end, name))
+                        decided.insert(key.clone(), remove)
+                    }
+                    if decided.get(key) ?? false {
+                        edits.push(al_patch(tokens[factor.end - 1].end, tokens[factor.next - 1].end, ""))
+                    }
+                }
+            }
+            i = factor.next
+            if i >= end || tokens[i].text != "," { break }
+            i += 1
+        }
+    }
+    move edits
+}
+
+priv fn al_simple_declaration(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) -> Option<AlFactor> {
+    if tokens[start].word("LATERAL") || (dialect == "databricks" && tokens[start].text == "(") {
+        let .Some(parsed) = al_factor(tokens, start, limit, dialect) else { return .None }
+        let factor = parsed
+        if factor.kind == .Values { return .Some(factor) }
+        if factor.kind == .Lateral && factor.name_end == factor.start + 1 {
+            if factor.alias is .Some(alias) { factor.next = alias + 1 }
+            return .Some(factor)
+        }
+        return .None
+    }
+    let end = if dialect == "sqlite" {
+        al_object_end(tokens, start, limit, dialect)
+    } else {
+        std.num.min(qualified_end(tokens, start), limit)
+    }
+    if end == start { return .None }
+    for i in start..end {
+        if tokens[i].text != "." && !al_raw_name(unquote(tokens[i].text), true) { return .None }
+    }
+    let factor = AlFactor { start, name_end: end, end, next: end, kind: .Table }
+    let alias = if end < limit && tokens[end].word("AS") { end + 1 } else { end }
+    if alias < limit && al_alias_token(tokens[alias]) {
+        factor.alias = .Some(alias)
+        factor.next = alias + 1
+    }
+    .Some(move factor)
+}
+
+priv fn al_text_qualifiers(doc: LintInput, stmt: AlStatement, mode: str) -> Set<str> {
+    let used: Set<str> = []
+    // SQLite accepts single-quoted identifiers on either side of a dot.
+    // They are string tokens to the expression visitor, but removing a
+    // referenced alias would leave a broken qualified column reference.
+    if doc.dialect == "sqlite" {
+        for i in stmt.first..stmt.end - 1 {
+            if doc.tokens[i].text.starts_with("'") && doc.tokens[i + 1].text == "." {
+                let _ = used.insert(al_prefix(doc.tokens[i], mode, doc.dialect))
+            }
+        }
+    }
+    let end = doc.spans[stmt.index].end
+    let i = stmt.offset
+    while i < end {
+        let b = doc.sql.byte(i)
+        let quoted = b == '"' || b == '`' || b == '['
+        let start = i
+        if quoted {
+            let close = if b == '[' { ']' } else { b }
+            start += 1
+            i = start
+            while i < end && doc.sql.byte(i) != close { i += 1 }
+            if i == end { break }
+        } else if std.text.is_ascii_alpha(b) || b == '_' || b == '#' {
+            i += 1
+            while i < end && (std.text.is_ascii_alnum(doc.sql.byte(i)) || doc.sql.byte(i) == '_') { i += 1 }
+        } else {
+            i += 1
+            continue
+        }
+        let stop = i
+        if quoted { i += 1 }
+        if i < end && doc.sql.byte(i) == '.' {
+            let _ = used.insert(al_usage_key(doc.sql[start..stop].clone(), quoted, mode, doc.dialect))
+        }
+    }
+    move used
+}
+
+priv fn al_qualify_prefix(tokens: Vec<Token>, first: u64, end: u64, name: str) -> bool {
+    let qualify = false
+    let prefix = "${upper(name)}_"
+    for i in first..end {
+        if !qualify && tokens[i].word("WHERE") { return false }
+        if tokens[i].word("QUALIFY") { qualify = true }
+        if qualify && tokens[i].ident() && upper(unquote(tokens[i].text)).starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn al_protected_alias(name: str) -> bool {
+    if name.starts_with("t") && name.len() > 1 {
+        let generated = for i in 1..name.len() {
+            if !std.text.is_ascii_digit(name.byte(i)) { break false }
+        } else { true }
+        if generated { return true }
+    }
+    upper(name) is "ALL" | "ALTER" | "AND" | "ANY" | "AS" | "ASC" | "BEGIN" | "BETWEEN" |
+        "BOOLEAN" | "BY" | "CASE" | "CAST" | "CHECK" | "COLUMN" | "CONSTRAINT" | "CREATE" |
+        "CROSS" | "DEFAULT" | "DELETE" | "DESC" | "DISTINCT" | "DROP" | "ELSE" | "END" | "EXCEPT" |
+        "EXISTS" | "FALSE" | "FETCH" | "FOR" | "FOREIGN" | "FROM" | "FULL" | "GROUP" | "HAVING" |
+        "IF" | "IN" | "INDEX" | "INNER" | "INSERT" | "INT" | "INTEGER" | "INTERSECT" | "INTO" |
+        "IS" | "JOIN" | "KEY" | "LEFT" | "LIKE" | "LIMIT" | "NOT" | "NULL" | "OFFSET" | "ON" |
+        "OR" | "ORDER" | "OUTER" | "OVER" | "PARTITION" | "PRIMARY" | "REFERENCES" | "RIGHT" |
+        "SELECT" | "SET" | "TABLE" | "TEXT" | "THEN" | "TRUE" | "UNION" | "UNIQUE" | "UPDATE" |
+        "USING" | "VALUES" | "VARCHAR" | "VIEW" | "WHEN" | "WHERE" | "WINDOW" | "WITH"
+}

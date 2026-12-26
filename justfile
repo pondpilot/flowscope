@@ -10,6 +10,24 @@ default:
 # Build all components
 build: build-wasm build-ts
 
+# Portable engine, independent of the Rust and TypeScript build.
+build-blood:
+    cd blood && BLOOD_CPU=generic blood build flowscope.main --release -o flowscope
+
+build-blood-wasm:
+    cd blood && BLOOD_CPU=-mno-simd128 blood build flowscope --release --target wasm32-unknown-unknown --emit cdylib -o flowscope.wasm
+
+build-blood-lib:
+    cd blood && BLOOD_CPU=generic blood build flowscope --release --emit staticlib --emit-header flowscope.h -o libflowscope.a
+
+[positional-arguments]
+test-blood *ARGS:
+    cd blood && blood test --all-reaching "$@"
+
+check-blood:
+    cd blood && blood check && blood lint
+    node blood/hints/generate.mjs --check
+
 # Build Rust workspace
 build-rust:
     cargo build --workspace

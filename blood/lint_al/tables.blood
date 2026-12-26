@@ -1,0 +1,109 @@
+namespace flowscope
+
+priv fn al_duplicate_table(mut seen: AlNames, doc: LintInput, name: AlTableName, mode: str) -> bool {
+    let token = doc.tokens[name.index]
+    if name.inferred && doc.dialect == "bigquery" && (token.kind is "quoted" | "string") {
+        let path = unquote(token.text)
+        let dot = path.rfind(".") ?? path.len()
+        if dot < path.len() { return al_duplicate_name(mut seen, path[dot + 1..].clone(), true, mode) }
+    }
+    al_duplicate(mut seen, token, mode)
+}
+
+priv fn al_tables(doc: LintInput, options: AlOptions, stmt: AlStatement, query: AlQuery,
+                  factors: Vec<AlFactor>, mut found: AlFindings) {
+    let select = al_select(doc.tokens[query.start]) && !query.table_style_only
+    let check_forbid = select && options.forbid
+    let seen = AlNames {}
+    let tables: Set<str> = []
+    let repeated: Set<str> = []
+    if query.unique_tables {
+        for parent in query.parents {
+            let _ = al_duplicate_table(mut seen, doc, parent, options.table_case)
+        }
+    }
+    for factor in factors {
+        if query.unique_tables && !found.duplicate_table {
+            if al_table_name(factor) is .Some(name) {
+                // Members of a parenthesized join are collected once in the
+                // enclosing scope and again when visiting the nested join.
+                found.duplicate_table = factor.nested_member || al_duplicate_table(mut seen, doc, name, options.table_case)
+            }
+        }
+        if check_forbid && al_base(factor) {
+            let key = upper(al_object(doc, factor))
+            if !tables.insert(key.clone()) { let _ = repeated.insert(move key) }
+        }
+        let .Some(alias) = factor.alias else { continue }
+        if query.style { al_style(doc, stmt, alias, true, options.implicit_table, mut found.issues) }
+        if select && (options.min_length > 0 || options.max_length != std.u64.MAX) {
+            let length = unquote(doc.tokens[alias].text).len()
+            if length < options.min_length || length > options.max_length {
+                let issue = al_issue(stmt, "LINT_AL_006", "Alias length violates configured bounds.")
+                al_semantic_issue(mut found.issues, query, move issue)
+            }
+        }
+    }
+    if !check_forbid { return }
+    for factor in factors {
+        let .Some(alias) = factor.alias else { continue }
+        if !al_base(factor) { continue }
+        let table = al_object(doc, factor)
+        if repeated.contains(upper(table)) { continue }
+        found.forbidden = true
+        let issue = al_forbid(doc, stmt, table, alias)
+        al_semantic_issue(mut found.issues, query, move issue)
+    }
+}
+
+// Rust's shared Select visitor reaches an ON subquery through the join and
+// through the select expressions. Spanless occurrences survive deduplication.
+priv fn al_semantic_issue(mut issues: Vec<Issue>, query: AlQuery, move issue: Issue) {
+    for _ in 1..query.visits { issues.push(issue.clone()) }
+    issues.push(move issue)
+}
+
+priv fn al_forbid(doc: LintInput, stmt: AlStatement, table: str, alias: u64) -> Issue {
+    let token = doc.tokens[alias]
+    let issue = al_issue(stmt, "LINT_AL_007", "Avoid unnecessary table aliases.")
+    if !al_batch_go(doc, alias) && al_declaration(doc, stmt, alias) is .Some(decl) {
+        let name = unquote(token.text)
+        let edits: Vec<IssuePatchEdit> = [al_patch(decl.leading, decl.span.end, "")]
+        // Both the declaration and its uses have the parser's spelling and
+        // the input's byte ranges, even when an escape was normalized.
+        al_expand_references(doc.tokens, stmt.first, stmt.end, name, table, mut edits)
+        issue.autofix = al_safe(move edits)
+    }
+    move issue
+}
+
+priv fn al_expand_references(tokens: Vec<Token>, start: u64, end: u64,
+                             name: str, table: str, mut edits: Vec<IssuePatchEdit>) {
+    for i in start..end - 1 {
+        if tokens[i + 1].text != "." || !tokens[i].ident() || (i > start && tokens[i - 1].text == ".") { continue }
+        if std.text.eq_ignore_ascii_case(unquote(tokens[i].text), name) {
+            edits.push(al_patch(tokens[i].start, tokens[i].end, table))
+        }
+    }
+}
+
+// T-SQL batches can contain a SELECT inside an otherwise unparsed statement.
+priv fn al_fallback_forbid(doc: LintInput, stmt: AlStatement, mut issues: Vec<Issue>) {
+    for i in stmt.first..stmt.end {
+        match doc.tokens[i].upper {
+            "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" => return,
+            _ => {},
+        }
+    }
+    for i in stmt.first..stmt.end - 1 {
+        if !doc.tokens[i].word("FROM") || !doc.tokens[i + 1].ident() { continue }
+        let alias = qualified_end(doc.tokens, i + 1)
+        if alias >= stmt.end || !doc.tokens[alias].ident() || al_table_reserved(doc.tokens[alias], doc.dialect, alias + 1 == stmt.end) ||
+            doc.tokens[alias].word("AS") { continue }
+        let table = doc.sql[doc.tokens[i + 1].start..doc.tokens[alias - 1].end]
+        let issue = al_forbid(doc, stmt, table, alias)
+        issue.span = .Some(doc.tokens[alias].span())
+        issues.push(move issue)
+        return
+    }
+}

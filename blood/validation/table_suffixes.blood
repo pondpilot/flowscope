@@ -1,0 +1,77 @@
+namespace flowscope
+
+priv fn val_table_version(mut p: ValParser) fails { ValError } {
+    if val_key(p) == "FOR" && val_next(p) == "SYSTEM_TIME" &&
+        val_at(p.t, p.i + 2) == "AS" && val_at(p.t, p.i + 3) == "OF" {
+        p.i += 4
+        val_expr(mut p)?
+    } else if val_key(p) == "AT" || val_key(p) == "BEFORE" {
+        val_name(mut p)?
+        val_arguments(mut p)?
+    } else if (val_key(p) == "TIMESTAMP" || val_key(p) == "VERSION") &&
+        val_next(p) == "AS" && val_at(p.t, p.i + 2) == "OF" {
+        let version = val_key(p) == "VERSION"
+        p.i += 3
+        if version { val_ddl_number(mut p, false)? } else { val_expr(mut p)? }
+    }
+}
+
+// Only Hive samples ordinary tables before the alias. Derived tables
+// accept a sample after the alias in all dialects.
+priv fn val_table_sample(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "SAMPLE") && !val_take(mut p, "TABLESAMPLE") { return }
+    if val_key(p) is "BERNOULLI" | "ROW" | "SYSTEM" | "BLOCK" { p.i += 1 }
+    let parenthesized = val_take(mut p, "(")
+    if parenthesized && val_take(mut p, "BUCKET") {
+        val_ddl_number(mut p, false)?
+        val_need(mut p, "OUT")?
+        val_need(mut p, "OF")?
+        val_ddl_number(mut p, false)?
+        if val_take(mut p, "ON") { val_expr(mut p)? }
+    } else {
+        // A dialect may tokenize a byte length such as 100M as one word.
+        let start = p.i
+        let level = p.level
+        if (try val_expr(mut p)) is .Err(e) {
+            if e.text == "recursion limit exceeded" { fail e }
+            p.level = level
+            p.i = std.num.min(start + 1, p.t.len())
+            if start == p.t.len() || !p.t[start].ident() {
+                fail val_error(p, "Expecting number or byte length e.g. 100M")
+            }
+        }
+        if !val_take(mut p, "ROWS") { let _ = val_take(mut p, "PERCENT") }
+    }
+    if parenthesized { val_need(mut p, ")")? }
+    if val_take(mut p, "REPEATABLE") || val_take(mut p, "SEED") {
+        val_need(mut p, "(")?
+        val_ddl_number(mut p, false)?
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "OFFSET") { val_expr(mut p)? }
+}
+
+priv fn val_table_arguments(mut p: ValParser, settings: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if settings && val_settings(mut p)? { break }
+        val_function_arg(mut p)?
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_settings(mut p: ValParser) -> bool fails { ValError } {
+    if (p.dialect != "generic" && p.dialect != "clickhouse") || !val_take(mut p, "SETTINGS") {
+        return false
+    }
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    true
+}

@@ -1,0 +1,368 @@
+namespace flowscope
+
+/// Advance one token or skip a complete parenthesis, CASE, bracket, or brace
+/// group. Without a WHEN arm, CASE can be a column, function, or table alias.
+pub fn infer_step(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    if at >= end || end > tokens.len() { return end }
+    if tokens[at].text == "(" {
+        let close = matching_paren(tokens, at)
+        return if close < end { close + 1 } else { end }
+    }
+    let open = tokens[at].upper
+    let close = match open {
+        "CASE" => return fmt_case_end(tokens, at, end),
+        "[" => "]",
+        "{" => "}",
+        _ => return at + 1,
+    }
+    let level: u64 = 1
+    for i in at + 1..end {
+        if tokens[i].depth != tokens[at].depth { continue }
+        if tokens[i].upper == open { level += 1 }
+        if tokens[i].upper == close {
+            level -= 1
+            if level == 0 { return i + 1 }
+        }
+    }
+    end
+}
+
+/// Find the outer operator, returning start for a prefix operator and end
+/// if there is no operator. In a tuple the first top-level comma separates
+/// expressions. The AND in a BETWEEN expression belongs to its bounds.
+pub fn infer_root(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let earlier: Vec<u64> = []
+    infer_scan(tokens, start, end, dialect, .Root, mut earlier)
+}
+
+/// Locate the right operand of a binary operator. The generic lexer splits
+/// some operators that sqlparser accepts on its PostgreSQL fallback path.
+/// Combine only adjacent symbols so that e.g. a separate minus stays unary.
+pub fn infer_rhs_start(tokens: Vec<Token>, op: u64, end: u64, dialect: str) -> u64 {
+    if op >= end || end > tokens.len() || op + 1 == end { return end }
+    let next = op + 1
+    if tokens[op].word("OPERATOR") && tokens[next].text == "(" {
+        return infer_step(tokens, next, end)
+    }
+    if dialect != "generic" || tokens[op].kind != "operator" ||
+        tokens[next].kind != "operator" || tokens[op].end != tokens[next].start { return next }
+    let pair = "${tokens[op].text}${tokens[next].text}"
+    if next + 1 < end && tokens[next].end == tokens[next + 1].start {
+        if (pair is "&<" | "?-") && tokens[next + 1].text == "|" { return next + 2 }
+        if pair == "|&" && tokens[next + 1].text == ">" { return next + 2 }
+    }
+    if pair is "?|" | "?&" | "?-" | "?#" | "?||" | "&<" | "&>" | "~=" | "##" |
+        "<^" | ">^" | "<->" | "<<|" | "|>>" { return next + 1 }
+    next
+}
+
+priv fn infer_arithmetic_op(op: str) -> bool {
+    op is "+" | "-" | "*" | "/" | "%"
+}
+
+priv fn infer_prefix_precedence(op: str, dialect: str) -> u64 {
+    match op {
+        "NOT" | "!" => 15,
+        "+" | "-" => 40,
+        "~" | "|/" | "||/" | "!!" => 30,
+        "@" | "#" | "@@" | "@-@" | "?-" | "?|" if dialect is "postgres" | "redshift" => 30,
+        _ => 0,
+    }
+}
+
+priv fn infer_binary_value(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    if dialect != "mysql" || at + 1 >= end || !tokens[at].word("BINARY") ||
+        fmt_name_part(tokens, at, end) { return at }
+    fmt_binary_arg(tokens, at, end)
+}
+
+// These operators finish at a fixed suffix. A higher-precedence operator
+// that follows it applies to the completed expression. Quantified subqueries
+// are different because sqlparser parses the entire right-hand expression.
+priv fn infer_fixed_suffix(tokens: Vec<Token>, op: str, rhs: u64, end: u64) -> bool {
+    if op is "IS" | "NOT" | "NOTNULL" | ":" | "IN" | "MEMBER" | "COLLATE" { return true }
+    rhs + 2 < end && (tokens[rhs].upper is "ANY" | "ALL" | "SOME") && tokens[rhs + 1].text == "(" &&
+        !(tokens[rhs + 2].upper is "SELECT" | "WITH") &&
+        fmt_comparison(op)
+}
+
+priv fn infer_negated(tokens: Vec<Token>, start: u64, op: u64) -> bool {
+    op > start && tokens[op - 1].word("NOT") &&
+        (op == start + 1 || !(tokens[op - 2].text is "." | "::"))
+}
+
+priv fn infer_infix_precedence(tokens: Vec<Token>, at: u64, rhs: u64, end: u64, dialect: str) -> u64 {
+    let op = tokens[at].upper
+    if op == "NOT" {
+        return if rhs < end && tokens[rhs].word("NULL") { 17 } else { 0 }
+    }
+    if op == "AT" && (rhs + 1 >= end || !tokens[rhs].word("TIME") || !tokens[rhs + 1].word("ZONE")) {
+        return 0
+    }
+    if dialect == "generic" && (op == "?" || (rhs > at + 1 && op != "OPERATOR")) { return 23 }
+    let prec = fmt_precedence(op, dialect)
+    if prec != 0 || tokens[at].kind != "operator" { return prec }
+    // PostgreSQL supports custom operators. sqlparser also consumes one
+    // extra character in the source span of its geometric &> operator.
+    if dialect == "postgres" { return 23 }
+    if dialect == "redshift" && op.starts_with("&>") { return 21 }
+    0
+}
+
+// Retain the left spine of a same-precedence chain when the caller needs
+// every operand. This keeps long arithmetic and AND chains linear without
+// reinterpreting keywords that the scanner already recognized as names.
+@derive(Copy, Eq)
+priv enum InferChain {
+    Root
+    Arithmetic
+    Conjunction
+}
+
+priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                   collect: InferChain, mut earlier: Vec<u64>) -> u64 {
+    if start >= end || end > tokens.len() || end - start == 1 { return end }
+    let root = end
+    let best = std.u64.MAX
+    let interval_outer: Option<u64> = .None
+    let nested_prefixes: Vec<u64> = []
+    let postfix = false
+    let expect_operand = true
+    let operand_start = start
+    let between = false
+    let lambdas = infer_supports_lambdas(dialect)
+    let i = start
+    while i < end {
+        let op = tokens[i].upper
+        if op == "," { return i }
+        if interval_outer is .Some(outer) && !expect_operand && infer_interval_unit(op) &&
+            !fmt_name_part(tokens, i, end) {
+            // A unit closes the signed value. A following cast or other
+            // tight-binding operator now applies to the entire interval.
+            best = outer
+            interval_outer = .None
+        }
+        if op == "AND" && between && !expect_operand {
+            between = false
+            expect_operand = true
+            i += 1
+            operand_start = i
+            continue
+        }
+        if op == "<" {
+            let after = infer_type_arguments(tokens, start, i, end, dialect)
+            if after > i {
+                i = after
+                expect_operand = false
+                continue
+            }
+        }
+        let prec: u64 = 0
+        let rhs = i + 1
+        if expect_operand {
+            // Field names, cast types, and the list after IN are never
+            // prefixes or lambda parameters, even before a JSON arrow.
+            if !fmt_name_part(tokens, i, end) && (i == start || !tokens[i - 1].word("IN")) {
+                if lambdas && infer_lambda(tokens, i, end) { return root }
+                if op == "BINARY" && infer_binary_value(tokens, i, end, dialect) > i { return root }
+                if op == "INTERVAL" {
+                    if dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql" {
+                        let after = infer_interval_end(tokens, i, end)
+                        if after > i {
+                            i = after
+                            expect_operand = false
+                            continue
+                        }
+                    } else {
+                        // Optional-unit dialects parse one prefix expression
+                        // as the value. Its sign belongs to the interval.
+                        let value = infer_interval_value(tokens, i, end, dialect)
+                        if fmt_starts_value(tokens, value, end, dialect) {
+                            if infer_prefix_precedence(tokens[value].upper, dialect) > 0 {
+                                interval_outer = .Some(best)
+                            }
+                            i = value
+                            operand_start = i
+                            continue
+                        }
+                    }
+                }
+                let prefix = infer_prefix_precedence(op, dialect)
+                if prefix > 0 && (op != "NOT" || fmt_not_prefix(tokens, i, end, dialect)) {
+                    if !(op == "NOT" && i + 1 < end && tokens[i + 1].word("EXISTS")) {
+                        // A prefix inside the right operand can bind more weakly
+                        // than the binary operator, e.g. x = NOT y IS NULL.
+                        if root == start { nested_prefixes.push(prefix) }
+                        best = std.num.min(best, prefix)
+                        if i == start { root = i }
+                    }
+                    i += 1
+                    operand_start = i
+                    continue
+                }
+            }
+        } else if (op is "?" | ":" | "@") &&
+            infer_typed_parameter(tokens, operand_start, i, end, dialect) {
+            // A typed parameter binds to its type even on the right of +.
+            i += if op == "?" { 1 } else { 2 }
+            continue
+        } else {
+            rhs = infer_rhs_start(tokens, i, end, dialect)
+            prec = infer_infix_precedence(tokens, i, rhs, end, dialect)
+        }
+        if prec > 0 {
+            // SQLParser attaches COLLATE at the end of parse_prefix. After
+            // e.g. a qualified field, :: cast, or IN list, it belongs to the
+            // nearest enclosing unary expression whose operand is still open.
+            if root == start {
+                if op == "COLLATE" && postfix {
+                    if nested_prefixes.is_empty() { prec = best }
+                    else { let _ = nested_prefixes.try_pop() }
+                } else {
+                    while !nested_prefixes.is_empty() && nested_prefixes[nested_prefixes.len() - 1] >= prec {
+                        let _ = nested_prefixes.try_pop()
+                    }
+                }
+            }
+            let fixed = infer_fixed_suffix(tokens, op, rhs, end)
+            postfix = fixed || op == "::"
+            if prec <= best {
+                if collect != .Root && root > start && root < end {
+                    let keep = if collect == .Arithmetic {
+                        infer_arithmetic_op(op) && infer_arithmetic_op(tokens[root].text)
+                    } else {
+                        (op == "AND" || (op == "&&" && dialect == "mysql")) && tokens[root].upper == op
+                    }
+                    if keep { earlier.push(root) } else { earlier.clear() }
+                }
+                root = i
+                interval_outer = .None
+                best = if fixed { std.u64.MAX } else { prec }
+            }
+            // sqlparser parses the right operand of DISTINCT FROM as a full
+            // expression, including any subsequent logical operators.
+            if op == "IS" && i + 1 < end && (tokens[i + 1].word("DISTINCT") ||
+                (i + 2 < end && tokens[i + 1].word("NOT") && tokens[i + 2].word("DISTINCT"))) {
+                return root
+            }
+            if op == "IS" && i + 1 < end && tokens[i + 1].word("NOT") { rhs += 1 }
+            if op == "AT" { rhs += 2 }
+            if op == "DIV" && dialect == "mysql" { return root }
+            if (op is "MATCH" | "REGEXP") && dialect == "sqlite" && !infer_negated(tokens, start, i) {
+                return root
+            }
+            if op == "BETWEEN" { between = true }
+            operand_start = rhs
+            expect_operand = true
+            i = rhs
+            continue
+        }
+        // Snowflake parses a bracket following a cast as JSON access,
+        // while PostgreSQL includes integer dimensions in the cast type.
+        if op == "[" && dialect == "snowflake" && root < end && tokens[root].text == "::" {
+            root = i
+        }
+        if op is "." | "[" { postfix = true }
+        expect_operand = op == "."
+        i = infer_step(tokens, i, end)
+    }
+    root
+}
+
+priv fn infer_typed_parameter(tokens: Vec<Token>, start: u64, at: u64, end: u64, dialect: str) -> bool {
+    if start >= at || !tokens[start].ident() { return false }
+    // A field following a cast (x::variant:key) is not a parameter.
+    if start > 0 && (tokens[start - 1].text is "::" | "." | ":") { return false }
+    if tokens[start].word("INTERVAL") && infer_interval_value(tokens, start, end, dialect) != at {
+        return false
+    }
+    if tokens[start].word("BINARY") && start + 1 < at && tokens[start + 1].text == "(" &&
+        fmt_after_precision(tokens, start + 1, at) != at { return false }
+    if tokens[at].text == "?" {
+        if (dialect is "postgres" | "redshift") ||
+            (at + 1 < end && infer_literal_value(tokens[at + 1])) { return false }
+    } else if at + 1 >= end || tokens[at].end != tokens[at + 1].start {
+        return false
+    }
+    fmt_type_end(tokens, start, at, dialect) == at && fmt_literal_type(tokens, start, at, dialect)
+}
+
+priv fn infer_interval_unit(word: str) -> bool {
+    word is "YEAR" | "YEARS" | "MONTH" | "MONTHS" | "WEEK" | "WEEKS" | "DAY" | "DAYS" |
+        "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS" | "CENTURY" |
+        "DECADE" | "DOW" | "DOY" | "EPOCH" | "ISODOW" | "ISOYEAR" | "JULIAN" |
+        "MICROSECOND" | "MICROSECONDS" | "MILLENIUM" | "MILLENNIUM" | "MILLISECOND" |
+        "MILLISECONDS" | "NANOSECOND" | "NANOSECONDS" | "QUARTER" | "TIMEZONE" |
+        "TIMEZONE_HOUR" | "TIMEZONE_MINUTE"
+}
+
+// Dialects requiring a unit parse the complete expression preceding it as
+// the interval's value. That expression is opaque to the type checker.
+priv fn infer_interval_end(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end {
+        if tokens[i].text == "," { break }
+        if i > at + 1 && infer_interval_unit(tokens[i].upper) && !fmt_name_part(tokens, i, end) &&
+            (tokens[i - 1].kind != "operator" || tokens[i - 1].text.starts_with("?")) { return i + 1 }
+        i = infer_step(tokens, i, end)
+    }
+    at
+}
+
+priv fn infer_supports_lambdas(dialect: str) -> bool {
+    dialect is "generic" | "duckdb" | "clickhouse" | "databricks"
+}
+
+// LAMBDA x, y: ... has parameter commas at the same depth as the arguments.
+priv fn infer_lambda_body(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
+    let i = at + 1
+    if i < end && tokens[i].text == "(" {
+        i = infer_step(tokens, i, end)
+    } else {
+        while i < end && tokens[i].ident() {
+            i += 1
+            if i >= end || tokens[i].text != "," { break }
+            i += 1
+        }
+    }
+    if i < end && tokens[i].text == ":" { i + 1 } else { at }
+}
+
+// In dialects with lambda syntax a parameter list followed by -> consumes a
+// whole expression. Other uses of -> remain regular JSON operators.
+priv fn infer_lambda(tokens: Vec<Token>, at: u64, end: u64) -> bool {
+    if at + 1 >= end { return false }
+    if tokens[at].word("LAMBDA") && infer_lambda_body(tokens, at, end) > at { return true }
+    if tokens[at].ident() && tokens[at + 1].text == "->" {
+        return !(tokens[at].upper is "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" |
+            "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP")
+    }
+    if tokens[at].text != "(" { return false }
+    let i = at + 1
+    while i + 2 < end && tokens[i].ident() {
+        if tokens[i + 1].text == ")" { return tokens[i + 2].text == "->" }
+        if tokens[i + 1].text != "," { return false }
+        i += 2
+    }
+    false
+}
+
+priv fn infer_literal_value(token: Token) -> bool {
+    (token.kind is "string" | "number") || (token.upper is "NULL" | "TRUE" | "FALSE") ||
+        (token.kind == "quoted" && token.text.starts_with("\"")) ||
+        (token.text.starts_with("?") && (token.text.len() == 1 ||
+            std.text.is_ascii_digit(token.text.byte(1)) || token.text.byte(1) >= 128))
+}
+
+// Skip type parameters for postfix casts and typed literals. Bare
+// ARRAY<type>[...] parses as comparisons in sqlparser.
+priv fn infer_type_arguments(tokens: Vec<Token>, start: u64, open: u64, end: u64, dialect: str) -> u64 {
+    if open == start || !(tokens[open - 1].upper is "ARRAY" | "STRUCT") { return open }
+    let after = fmt_type_end(tokens, open - 1, end, dialect)
+    if after == open { return open }
+    if (open > start + 1 && tokens[open - 2].text == "::") || tokens[open - 1].word("STRUCT") {
+        return after
+    }
+    if fmt_typed_value(tokens, after, end, dialect) { return after }
+    open
+}

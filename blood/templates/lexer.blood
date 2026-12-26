@@ -1,0 +1,349 @@
+namespace flowscope
+
+priv struct TmplError {
+    unknown: str = ""
+    message: str
+}
+
+priv fn tmpl_syntax(line: u64, detail: str) -> TmplError {
+    TmplError { message: "template syntax error: syntax error: $detail (in sql:$line)" }
+}
+
+priv fn tmpl_error(line: u64, detail: str) -> TmplError {
+    TmplError { message: "render error: $detail (in sql:$line)" }
+}
+
+priv fn tmpl_invalid(line: u64, detail: str) -> TmplError {
+    tmpl_error(line, "invalid operation: $detail")
+}
+
+priv fn tmpl_limit(line: u64) -> TmplError {
+    tmpl_invalid(line, "template expansion limit exceeded")
+}
+
+priv struct TmplToken {
+    kind: str
+    text: str
+    line: u64
+    plain_string: bool = false
+}
+
+priv fn tmpl_trim_end(s: str, start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start {
+        let prev = s.char_start_before(i)
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        i = prev
+    }
+    i
+}
+
+priv fn tmpl_control(s: str, i: u64) -> bool {
+    i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+')
+}
+
+priv fn tmpl_next_line(line: u64, s: str) -> u64 {
+    std.num.min(line + s.count("\n"), 65_535)
+}
+
+priv fn tmpl_bad_escape(line: u64) -> TmplError {
+    tmpl_error(line, "bad string escape")
+}
+
+priv fn tmpl_escape_digits(s: str, at: u64, count: u64, radix: u8, line: u64) -> u32 fails { TmplError } {
+    if at + count > s.len() { fail tmpl_bad_escape(line) }
+    for i in at..at + count {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { fail tmpl_bad_escape(line) }
+    }
+    let n = std.num.parse_u64_radix(s[at..at + count], radix) catch {
+        std.Malformed {} | std.Overflow {} => fail tmpl_bad_escape(line)
+    }
+    n.to_u32()
+}
+
+priv fn tmpl_unescape(s: str, line: u64) -> str fails { TmplError } {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let at = s.find_from("\\", pos) ?? s.len()
+        out.push(s[pos..at])
+        if at == s.len() { break }
+        if at + 1 == s.len() { fail tmpl_bad_escape(line) }
+        let b = s.byte(at + 1)
+        pos = at + 2
+        match b {
+            '"' | '\'' | '/' | '\\' => out.push(s[at + 1..pos])
+            'b' => out.push_scalar(8)
+            'f' => out.push_scalar(12)
+            'r' => out.push("\r")
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'x' | 'u' => {
+                let count: u64 = if b == 'x' { 2 } else { 4 }
+                let cp = tmpl_escape_digits(s, pos, count, 16, line)?
+                pos += count
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    if !s.matches_at(pos, "\\u") { fail tmpl_bad_escape(line) }
+                    let tail = tmpl_escape_digits(s, pos + 2, 4, 16, line)?
+                    if tail < 0xdc00 || tail > 0xdfff { fail tmpl_bad_escape(line) }
+                    cp = 0x10000 + (cp - 0xd800) * 1024 + (tail - 0xdc00)
+                    pos += 6
+                } else if cp >= 0xdc00 && cp <= 0xdfff {
+                    fail tmpl_bad_escape(line)
+                }
+                out.push_scalar(cp)
+            }
+            _ => {
+                if b < '0' || b > '7' { fail tmpl_bad_escape(line) }
+                while pos < s.len() && pos < at + 4 && s.byte(pos) >= '0' && s.byte(pos) <= '7' {
+                    pos += 1
+                }
+                let cp = tmpl_escape_digits(s, at + 1, pos - at - 1, 8, line)?
+                if cp > 255 { fail tmpl_bad_escape(line) }
+                out.push_scalar(cp)
+            }
+        }
+    }
+    out
+}
+
+priv fn tmpl_quoted(s: str, mut pos: u64, line: u64, previous_line: u64) -> str fails { TmplError } {
+    let quote = s.byte(pos)
+    pos += 1
+    let start = pos
+    while pos < s.len() {
+        let b = s.byte(pos)
+        pos += 1
+        if b == quote { return tmpl_unescape(s[start..pos - 1], previous_line)? }
+        if b == '\\' && pos < s.len() { pos += 1 }
+    }
+    fail tmpl_syntax(tmpl_next_line(line, s[start..pos]), "unexpected end of string")
+}
+
+priv fn tmpl_lex_number(s: str, mut pos: u64, line: u64) -> TmplToken fails { TmplError } {
+    let radix: u8 = if s.byte(pos) == '0' && pos + 1 < s.len() {
+        match std.text.ascii_lower(s.byte(pos + 1)) {
+            'x' => 16
+            'o' => 8
+            'b' => 2
+            _ => 10
+        }
+    } else { 10 }
+    if radix != 10 { pos += 2 }
+    let start = pos
+    let dot = false
+    let exponent = false
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == '_' || std.text.is_ascii_digit(b) || (radix == 16 && std.text.is_ascii_hexdigit(b)) {
+            pos += 1
+        } else if b == '.' && !dot && !exponent && radix == 10 {
+            dot = true
+            pos += 1
+        } else if (b == 'e' || b == 'E') && !exponent && radix == 10 {
+            exponent = true
+            pos += 1
+            if tmpl_control(s, pos) { pos += 1 }
+        } else { break }
+    }
+    if pos > start && s.byte(pos - 1) == '_' {
+        fail tmpl_syntax(line, "'_' may not occur at end of number")
+    }
+    let digits = s[start..pos].clone().replace("_", "")
+    if dot || exponent {
+        let n = std.num.parse_f64(digits) catch { std.Malformed {} => fail tmpl_syntax(line, "invalid float") }
+        return TmplToken { kind: "float", text: tmpl_float(n), line }
+    }
+    let n: Option<u64> = try std.num.parse_u64_radix(digits, radix)
+    if n is .Some(small) { return TmplToken { kind: "integer", text: "$small", line } }
+    // MiniJinja also accepts unsigned 128-bit literals. Bound the number of
+    // significant digits before invoking arbitrary-precision conversion.
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if digits.len() - first <= 128 {
+        let wide = try std.bigint.BigInt.parse_radix(digits[first..digits.len()], radix.to_u32())
+        if wide is .Ok(v) && v.bit_len() <= 128 {
+            return TmplToken { kind: "integer", text: v.to_str(), line }
+        }
+    }
+    fail tmpl_syntax(line, "invalid integer (too large)")
+}
+
+priv fn tmpl_float(n: f64) -> str {
+    if n.is_nan() { return "NaN" }
+    if n.is_infinite() { return if n < 0.0 { "-inf" } else { "inf" } }
+    let text = ""
+    std.text.push_f64_shortest(mut text, n)
+    if !text.contains(".") && !text.contains("e") { text.push(".0") }
+    // Rust rounds shortest-decimal ties away from zero. Blood picks the
+    // even digit. After d decimals a tie rounds down only when |n| * 10^d
+    // is even + 0.5. Multiplying by 2^d instead is exact and preserves this
+    // test since 5^d is 1 modulo 4.
+    let end = text.find("e") ?? text.len()
+    let last = text.byte(end - 1)
+    if last >= '0' && last <= '8' && last % 2 == 0 && n.trunc() != n {
+        let dot = text.find(".") ?? end
+        let decimals = if dot < end { (end - dot - 1).to_i64() } else { 0 }
+        let exponent = if end < text.len() { std.num.parse_i64(text[end + 1..text.len()]) ?? 0 } else { 0 }
+        let scaled = n.abs()
+        while decimals > exponent && scaled.trunc() != scaled {
+            scaled *= 2.0
+            decimals -= 1
+        }
+        if scaled % 2.0 == 0.5 {
+            let rounded = text[0..end - 1].clone()
+            rounded.push_scalar(last.to_u32() + 1)
+            rounded.push(text[end..text.len()])
+            return rounded
+        }
+    }
+    text
+}
+
+priv fn tmpl_operator(s: str, mut pos: u64, line: u64) -> str fails { TmplError } {
+    let start = pos
+    let b = s.byte(pos)
+    pos += 1
+    let next: u8 = if pos < s.len() { s.byte(pos) } else { 0 }
+    if ((b == '/' || b == '*') && b == next) ||
+        ((b == '=' || b == '!' || b == '<' || b == '>') && next == '=') {
+        pos += 1
+    } else {
+        match b {
+            '+' | '-' | '*' | '/' | '%' | '.' | ',' | ':' | '~' | '|' | '=' | '<' | '>' |
+                '(' | ')' | '[' | ']' | '{' | '}' => ()
+            _ => fail tmpl_syntax(line, "unexpected character")
+        }
+    }
+    s[start..pos].clone()
+}
+
+// A matching close only terminates a tag outside nested brackets and strings.
+priv fn tmpl_lex_tag(s: str, mut pos: u64, mut line: u64, close: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
+    let opened: u64 = 0
+    let closed: u64 = 0
+    while pos < s.len() {
+        if tokens.len() >= TMPL_ITEM_LIMIT { fail tmpl_limit(line) }
+        let at = pos
+        let b = s.byte(at)
+        if std.text.is_ascii_space(b) {
+            pos = s.skip_bytes(at, std.text.is_ascii_space)
+        } else if opened == closed && (s.matches_at(at, close) || (tmpl_control(s, at) && s.matches_at(at + 1, close))) {
+            let kind = if close == "}}" { "end of variable block" } else { "end of block" }
+            tokens.push(TmplToken { kind, text: close.clone(), line })
+            pos += if tmpl_control(s, at) { 3 } else { 2 }
+            if b == '-' { pos = tmpl_skip_space(s, pos) }
+            line = tmpl_next_line(line, s[at..pos])
+            return
+        } else if b == '\'' || b == '"' {
+            // MiniJinja attaches a decoder failure to the last complete
+            // token. An unterminated string uses its own end location.
+            let text = tmpl_quoted(s, mut pos, line, tokens[tokens.len() - 1].line)?
+            let plain_string = !s[at..pos].contains("\\")
+            tokens.push(TmplToken { kind: "string", text, line, plain_string })
+        } else if std.text.is_ascii_digit(b) {
+            tokens.push(tmpl_lex_number(s, mut pos, line)?)
+        } else if tmpl_word(b) {
+            pos = s.skip_bytes(pos, tmpl_word)
+            tokens.push(TmplToken { kind: "identifier", text: s[at..pos].clone(), line })
+        } else {
+            let text = tmpl_operator(s, mut pos, line)?
+            match b {
+                '(' | '[' | '{' => opened += 1
+                ')' | ']' | '}' => closed += 1
+                _ => ()
+            }
+            tokens.push(TmplToken { kind: "`$text`", text, line })
+        }
+        line = tmpl_next_line(line, s[at..pos])
+    }
+}
+
+priv fn tmpl_basic_tag(s: str, start: u64, name: str) -> Option<u64> {
+    let pos = s.skip_bytes(start, std.text.is_ascii_space)
+    if !s.matches_at(pos, name) { return .None }
+    pos = s.skip_bytes(pos + name.len(), std.text.is_ascii_space)
+    if tmpl_control(s, pos) { pos += 1 }
+    if s.matches_at(pos, "%}") { .Some(pos + 2) } else { .None }
+}
+
+priv fn tmpl_raw(s: str, start: u64, mut pos: u64, line: u64) -> str fails { TmplError } {
+    let body = if s.byte(start - 3) == '-' { tmpl_skip_space(s, start) } else { start }
+    pos = body
+    while pos < s.len() {
+        let at = s.find_from("{%", pos) ?? s.len()
+        if at == s.len() { break }
+        pos = at + 2
+        if tmpl_control(s, pos) { pos += 1 }
+        if tmpl_basic_tag(s, pos, "endraw") is .Some(end) {
+            let stop = if s.byte(at + 2) == '-' { tmpl_trim_end(s, body, at) } else { at }
+            pos = if s.byte(end - 3) == '-' { tmpl_skip_space(s, end) } else { end }
+            return s[body..stop].clone()
+        }
+    }
+    fail tmpl_syntax(tmpl_next_line(line, s[start..s.len()]), "unexpected end of raw block")
+}
+
+priv fn tmpl_tokenize(s: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
+    let pos: u64 = 0
+    let line: u64 = 1
+    while pos < s.len() {
+        if tokens.len() >= TMPL_ITEM_LIMIT { fail tmpl_limit(line) }
+        let start = pos
+        while pos + 1 < s.len() {
+            if s.byte(pos) == '{' {
+                let b = s.byte(pos + 1)
+                if b == '{' || b == '%' || b == '#' { break }
+            }
+            pos += 1
+        }
+        if pos + 1 >= s.len() { pos = s.len() }
+        let at = pos
+        let trim = at + 2 < s.len() && s.byte(at + 2) == '-'
+        let end = if trim { tmpl_trim_end(s, start, at) } else { at }
+        if end > start { tokens.push(TmplToken { kind: "text", text: s[start..end].clone(), line }) }
+        line = tmpl_next_line(line, s[start..at])
+        if at == s.len() { break }
+        pos += 2
+        if tmpl_control(s, pos) { pos += 1 }
+        let b = s.byte(at + 1)
+        if b == '#' {
+            let stop = s.find_from("#}", pos) ?? s.len()
+            if stop == s.len() {
+                fail tmpl_syntax(tmpl_next_line(line, s[at..stop]), "unexpected end of comment")
+            }
+            pos = stop + 2
+            if s.byte(stop - 1) == '-' { pos = tmpl_skip_space(s, pos) }
+            line = tmpl_next_line(line, s[at..pos])
+        } else {
+            if b == '%' && tmpl_basic_tag(s, pos, "raw") is .Some(body) {
+                let raw_line = tmpl_next_line(line, s[at..body])
+                let text = tmpl_raw(s, body, mut pos, raw_line)?
+                tokens.push(TmplToken { kind: "text", text, line: raw_line })
+                line = tmpl_next_line(line, s[at..pos])
+                continue
+            }
+            let close = if b == '%' { "%}" } else { "}}" }
+            tokens.push(TmplToken { kind: "open", text: s[at..at + 2].clone(), line })
+            tmpl_lex_tag(s, mut pos, mut line, close, mut tokens)?
+        }
+    }
+}
+
+// Keep a lexical error on the terminal token. As with a streaming parser,
+// an earlier syntax error in the already scanned tokens takes precedence.
+priv fn tmpl_lex(s: str) -> Vec<TmplToken> {
+    let tokens: Vec<TmplToken> = []
+    let result = try tmpl_tokenize(s, mut tokens)
+    let n = tokens.len()
+    let line = if n > 0 { tokens[n - 1].line } else { 1 }
+    let text = ""
+    if result is .Err(error) {
+        // MiniJinja peeks past a single unescaped literal to detect
+        // adjacent strings. A failed peek ends that token stream.
+        let peek = n > 0 && tokens[n - 1].plain_string && (n < 2 || tokens[n - 2].kind != "string")
+        if !peek { text = error.message }
+    }
+    tokens.push(TmplToken { kind: "end of input", text, line })
+    tokens
+}

@@ -1,0 +1,182 @@
+namespace flowscope
+
+priv struct AmJoin {
+    start: u64 = 0
+    end: u64 = 0
+    kind: str = ""
+    natural: bool = false
+    outer: bool = false
+}
+
+priv fn am_side(keyword: str) -> bool {
+    keyword == "LEFT" || keyword == "RIGHT" || keyword == "FULL"
+}
+
+priv fn am_join(tokens: Vec<Token>, floor: u64, at: u64) -> AmJoin {
+    let op = AmJoin { start: at, end: at + 1, kind: tokens[at].upper.clone() }
+    // The preceding word may belong to the relation or its ON expression,
+    // as in FROM schema.left JOIN or ON x = u.right JOIN.
+    if at <= floor + 1 || am_operand_position(tokens, at - 1) { return move op }
+    if tokens[at].word("APPLY") {
+        op.start -= 1
+    } else if tokens[at].word("JOIN") {
+        let previous = tokens[at - 1].upper
+        if previous == "OUTER" && at >= floor + 2 && am_side(tokens[at - 2].upper) {
+            op.kind = tokens[at - 2].upper.clone()
+            op.start -= 2
+            op.outer = true
+        } else {
+            match previous {
+                "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "SEMI" | "ANTI" | "ASOF" => {
+                    op.kind = previous.clone()
+                    op.start -= 1
+                    if (previous == "SEMI" || previous == "ANTI") && op.start > floor &&
+                        am_side(tokens[op.start - 1].upper) { op.start -= 1 }
+                },
+                _ => (),
+            }
+        }
+    }
+    if op.start > floor + 1 && tokens[op.start - 1].word("NATURAL") &&
+        !am_operand_position(tokens, op.start - 1) {
+        op.natural = true
+        op.start -= 1
+    }
+    move op
+}
+
+priv fn am_unnest_dialect(dialect: str) -> bool {
+    dialect == "generic" || dialect == "bigquery" || dialect == "postgres"
+}
+
+priv fn am_count_join(doc: LintInput, start: u64, end: u64, op: AmJoin, has_where: bool,
+    constrained: bool, visits: u64, mut checks: AmChecks) {
+    match op.kind {
+        "JOIN" => checks.plain_joins += visits,
+        "FULL" => checks.full_joins += visits,
+        "LEFT" | "RIGHT" => {
+            if !op.outer { checks.side_joins += visits }
+        },
+        "INNER" | "STRAIGHT_JOIN" => (),
+        _ => return,
+    }
+    if has_where || constrained || op.natural { return }
+    // Other dialects parse UNNEST as a regular function table factor.
+    if start + 1 < end && doc.tokens[start].word("UNNEST") && doc.tokens[start + 1].text == "(" &&
+        am_unnest_dialect(doc.dialect) { return }
+    checks.implicit_cross += visits
+}
+
+// The patch scanners compare tokenizer Word values, which include delimited
+// identifiers. The semantic visitor above only accepts actual SQL keywords.
+priv fn am_lex_word(token: Token) -> str {
+    if token.kind == "quoted" { return upper(unquote(token.text)) }
+    token.upper.clone()
+}
+
+priv fn am_plain_join(previous: str) -> bool {
+    match previous {
+        "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "SEMI" | "ANTI" | "ASOF" | "OUTER" |
+        "APPLY" | "STRAIGHT" | "STRAIGHT_JOIN" => false,
+        _ => true,
+    }
+}
+
+priv fn am_cross_start(tokens: Vec<Token>, floor: u64, at: u64) -> Option<u64> {
+    let word = am_lex_word(tokens[at])
+    if word == "STRAIGHT_JOIN" { return .Some(at) }
+    if word != "JOIN" { return .None }
+    if at == floor { return .Some(at) }
+    let previous = am_lex_word(tokens[at - 1])
+    if previous == "INNER" || previous == "STRAIGHT" || am_side(previous) { return .Some(at - 1) }
+    if previous == "OUTER" && at >= floor + 2 && am_side(am_lex_word(tokens[at - 2])) { return .Some(at - 2) }
+    match previous {
+        "OUTER" | "CROSS" | "NATURAL" | "POSITIONAL" | "SEMI" | "ANTI" | "ASOF" | "STRAIGHT_JOIN" => .None,
+        _ => .Some(at),
+    }
+}
+
+priv fn am_explicit_constraint(tokens: Vec<Token>, start: u64, at: u64, end: u64) -> bool {
+    for i in at + 1..end {
+        if tokens[i].depth < tokens[at].depth { break }
+        if tokens[i].depth > tokens[at].depth { continue }
+        match am_lex_word(tokens[i]) {
+            "ON" | "USING" => return true,
+            "," | ";" | "NATURAL" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" |
+            "LIMIT" | "FETCH" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "WINDOW" |
+            "RETURNING" | "CONNECT" | "START" | "MODEL" => break,
+            "JOIN" | "STRAIGHT_JOIN" if am_cross_start(tokens, start, i).is_some() => break,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn am_cross_fix(doc: LintInput, start: u64, at: u64, end: u64) -> Option<AmFix> {
+    let .Some(first) = am_cross_start(doc.tokens, start, at) else { return .None }
+    if first > start {
+        let previous = am_lex_word(doc.tokens[first - 1])
+        if previous == "NATURAL" || previous == "POSITIONAL" { return .None }
+    }
+    let i = at + 1
+    while i < end && am_lex_word(doc.tokens[i]) == "LATERAL" { i += 1 }
+    if i < end && am_lex_word(doc.tokens[i]) == "UNNEST" { return .None }
+    if am_explicit_constraint(doc.tokens, start, at, end) { return .None }
+    let span = Span { start: doc.tokens[first].start, end: doc.tokens[at].end }
+    .Some(am_replacement(span, "CROSS JOIN"))
+}
+
+// AM08 protects actual comment tokens inside the operator. A gap in the
+// significant tokens may also contain the delimiters of executable SQL.
+priv fn am_join_comments(doc: LintInput, index: u64) -> Vec<Span> {
+    let statement = doc.spans[index]
+    let sql = doc.sql[statement.start..statement.end]
+    if !sql.contains("/*") && !sql.contains("--") && !sql.contains("#") && !sql.contains("//") { return [] }
+    let comments: Vec<Span> = []
+    for token in lex_primary(sql, doc.dialect) {
+        if token.kind == "comment" {
+            comments.push(Span { start: statement.start + token.start, end: statement.start + token.end })
+        }
+    }
+    move comments
+}
+
+priv fn am_join_issues(doc: LintInput, start: u64, end: u64, index: u64, checks: AmChecks, mut issues: Vec<Issue>) {
+    let inner = checks.join_mode != "outer"
+    let outer = checks.join_mode == "outer" || checks.join_mode == "both"
+    let count: u64 = if inner { checks.plain_joins } else { 0 }
+    if outer { count += checks.side_joins + checks.full_joins }
+    let cross = checks.implicit_cross
+    if count == 0 && cross == 0 { return }
+    let full = checks.full_joins
+    let style_fixes: Vec<AmFix> = []
+    let cross_fixes: Vec<AmFix> = []
+    let comments: Vec<Span> = if cross > 0 { am_join_comments(doc, index) } else { [] }
+    let comment: u64 = 0
+    for at in start..end {
+        let word = am_lex_word(doc.tokens[at])
+        if word != "JOIN" && word != "STRAIGHT_JOIN" { continue }
+        if word == "JOIN" && at > start {
+            let previous = am_lex_word(doc.tokens[at - 1])
+            if previous == "POSITIONAL" && cross > 0 { cross -= 1 }
+            if outer && full > 0 && at >= start + 2 && doc.tokens[at - 2].word("FULL") &&
+                doc.tokens[at - 1].word("OUTER") && doc.tokens[at].word("JOIN") {
+                full -= 1
+                count -= 1
+            }
+            let needs_inner = inner && am_plain_join(previous)
+            if needs_inner || (outer && am_side(previous)) {
+                let replacement = if needs_inner { "INNER JOIN" } else { "OUTER JOIN" }
+                let text = if unquote(doc.tokens[at].text) == "join" { lower(replacement) } else { replacement }
+                style_fixes.push(am_replacement(doc.tokens[at].span(), move text))
+            }
+        }
+        if checks.implicit_cross > 0 && am_cross_fix(doc, start, at, end) is .Some(fix) {
+            while comment < comments.len() && comments[comment].start < fix.span.start { comment += 1 }
+            if comment < comments.len() && comments[comment].end <= fix.span.end { continue }
+            cross_fixes.push(move fix)
+        }
+    }
+    am_report(mut issues, index, "LINT_AM_005", "Join clauses should be fully qualified.", count, style_fixes)
+    am_report(mut issues, index, "LINT_AM_008", "Implicit cross join detected.", cross, cross_fixes)
+}

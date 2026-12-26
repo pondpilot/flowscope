@@ -1,0 +1,215 @@
+namespace flowscope
+
+priv fn wildcard_test_context(dialect: str, tables: Vec<SchemaTable>) -> Context {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata { tables: tables.clone() }), dialect, mut issues)
+    Context { reg, issues }
+}
+
+priv fn wildcard_test_owned(mut ctx: Context, owner: str, name: str) -> str {
+    let id = column_id(.Some(owner.clone()), name)
+    let _ = add_node(mut ctx, Node { id: id.clone(), node_type: "column", label: name.clone() })
+    add_edge(mut ctx, Edge { source: owner.clone(), target: id.clone(), edge_type: "ownership" })
+    id
+}
+
+priv fn wildcard_test_link(mut ctx: Context, source: str, target: str) {
+    ctx.wildcards.push(PendingWildcard {
+        source_id: source.clone(), source_name: source.clone(), target_id: target.clone()
+    })
+}
+
+test "wildcard inference follows owned columns through a chain and preserves declared identity" {
+    let ctx = wildcard_test_context("postgres", [])
+    ctx.tracker.kinds.insert("raw", "view")
+    wildcard_test_link(mut ctx, "raw", "s")
+    wildcard_test_link(mut ctx, "s", "t")
+    let last = wildcard_test_owned(mut ctx, "t", "UserID")
+    ctx.nodes[0].metadata = .Some(std.json.Value.parse(r#"{"data_type":"INTEGER"}"#)?)
+    record_source_column(mut ctx, "t", "filter_only", .None)
+    propagate_wildcards(mut ctx)
+    let middle = column_id(.Some("s"), "UserID")
+    let first = column_id(.Some("raw"), "userid")
+    assert ctx.wildcards.is_empty()
+    assert ctx.nodes.len() == 3
+    assert ctx.nodes[ctx.node_index.get(first)?].qualified_name == .Some("raw.userid")
+    assert ctx.nodes[ctx.node_index.get(middle)?].qualified_name == .Some("s.UserID")
+    assert ctx.nodes[ctx.node_index.get(first)?].resolution_source == .Some("implied")
+    assert ctx.nodes[ctx.node_index.get(first)?].label == "UserID"
+    assert ctx.nodes[ctx.node_index.get(first)?].metadata.is_none()
+    assert ctx.edge_ids.contains(edge_id("raw", first))
+    assert ctx.edge_ids.contains(edge_id(first, middle))
+    assert ctx.edge_ids.contains(edge_id(middle, last))
+    assert ctx.implied_columns.len() == 3
+    assert ctx.implied_columns[2].column == "userid"
+    assert ctx.implied_columns[2].data_type == .Some("INTEGER")
+    propagate_wildcards(mut ctx)
+    assert ctx.edges.len() == 5
+}
+
+test "wildcard inference preserves both branches, reuses existing columns and terminates cycles" {
+    let ctx = wildcard_test_context("generic", [])
+    wildcard_test_link(mut ctx, "base", "a")
+    wildcard_test_link(mut ctx, "base", "b")
+    wildcard_test_link(mut ctx, "raw", "base")
+    wildcard_test_link(mut ctx, "a", "base")
+    let a = wildcard_test_owned(mut ctx, "a", "id")
+    let b = wildcard_test_owned(mut ctx, "b", "id")
+    let raw = wildcard_test_owned(mut ctx, "raw", "id")
+    propagate_wildcards(mut ctx)
+    let base = column_id(.Some("base"), "id")
+    assert ctx.nodes.len() == 4
+    assert ctx.edges.len() == 8
+    assert ctx.edge_ids.contains(edge_id(base, a))
+    assert ctx.edge_ids.contains(edge_id(base, b))
+    assert ctx.edge_ids.contains(edge_id(raw, base))
+    assert ctx.edge_ids.contains(edge_id(a, base))
+    assert ctx.implied_columns.len() == 1
+    assert ctx.implied_columns[0].table == "base"
+}
+
+test "wildcard inference limits depth and respects disabled implied schema capture" {
+    let ctx = wildcard_test_context("generic", [])
+    ctx.reg.allow_implied = false
+    for i in 0..25 { wildcard_test_link(mut ctx, "step${i + 1}", "step$i") }
+    let _ = wildcard_test_owned(mut ctx, "step0", "id")
+    propagate_wildcards(mut ctx)
+    assert ctx.nodes.len() == 21
+    assert ctx.node_index.contains(column_id(.Some("step20"), "id"))
+    assert !ctx.node_index.contains(column_id(.Some("step21"), "id"))
+    assert ctx.implied_columns.is_empty()
+}
+
+test "a shorter route to a shared wildcard chain has more inference depth left" {
+    let ctx = wildcard_test_context("generic", [])
+    for i in 0..40 { wildcard_test_link(mut ctx, "step${i + 1}", "step$i") }
+    wildcard_test_link(mut ctx, "step18", "step0")
+    let _ = wildcard_test_owned(mut ctx, "step0", "id")
+    propagate_wildcards(mut ctx)
+    assert ctx.node_index.contains(column_id(.Some("step37"), "id"))
+    assert !ctx.node_index.contains(column_id(.Some("step38"), "id"))
+}
+
+priv fn wildcard_test_query(mut ctx: Context, sql: str) -> Vec<OutputColumn> {
+    ctx.sink = .Some(add_node(mut ctx, Node {
+        id: output_id(0), node_type: "output", label: "Output"
+    }))
+    let tokens = lex(sql, ctx.reg.dialect)
+    let outputs = analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+    propagate_wildcards(mut ctx)
+    outputs
+}
+
+test "wildcard inference traces downstream group and aggregate inputs through CTEs" {
+    let ctx = wildcard_test_context("postgres", [])
+    let sql = """
+        WITH orders AS (SELECT * FROM raw_orders),
+             recent AS (SELECT * FROM orders)
+        SELECT r.customer_id, count(r.order_id) AS order_count
+        FROM recent r WHERE r.cancelled = false GROUP BY r.customer_id
+        """
+    let _ = wildcard_test_query(mut ctx, sql)
+    let raw = node_id("table", "raw_orders")
+    let orders = scoped_id("cte", 0, "orders")
+    let recent = scoped_id("cte", 0, "recent")
+    for name in ["customer_id", "order_id"] {
+        let first = column_id(.Some(raw.clone()), name)
+        let middle = column_id(.Some(orders.clone()), name)
+        let last = column_id(.Some(recent.clone()), name)
+        assert ctx.edge_ids.contains(edge_id(first, middle))
+        assert ctx.edge_ids.contains(edge_id(middle, last))
+    }
+    assert !ctx.node_index.contains(column_id(.Some(raw.clone()), "order_count"))
+    assert !ctx.node_index.contains(column_id(.Some(raw.clone()), "cancelled"))
+    assert ctx.issues.count { issue => issue.code == "APPROXIMATE_LINEAGE" } == 2
+}
+
+test "both instances of a self-joined wildcard CTE inherit the same upstream column" {
+    let ctx = wildcard_test_context("postgres", [])
+    let sql = """
+        WITH base AS (SELECT * FROM events),
+             pairs AS (SELECT l.*, l.*, r.* FROM base l JOIN base r ON l.id = r.parent_id)
+        SELECT pairs.id FROM pairs
+        """
+    let _ = wildcard_test_query(mut ctx, sql)
+    let source = column_id(.Some(node_id("table", "events")), "id")
+    let target = column_id(.Some(scoped_id("cte", 0, "pairs")), "id")
+    let instances: u64 = 0
+    for node in ctx.nodes {
+        if node.node_type != "cte" || node.label != "base" { continue }
+        let middle = column_id(.Some(node.id.clone()), "id")
+        assert ctx.edge_ids.contains(edge_id(source, middle))
+        assert ctx.edge_ids.contains(edge_id(middle, target))
+        instances += 1
+    }
+    assert instances == 2
+    assert ctx.issues.count { issue => issue.code == "APPROXIMATE_LINEAGE" } == 4
+}
+
+test "wildcard targets sharing a derived alias and CTE name use the definition's columns" {
+    let ctx = wildcard_test_context("postgres", [])
+    let _ = wildcard_test_query(mut ctx, "WITH a AS (SELECT * FROM users) SELECT a.id FROM (SELECT * FROM orders) a")
+    let target = column_id(.Some(scoped_id("cte", 0, "a")), "id")
+    for table in ["users", "orders"] {
+        let source = column_id(.Some(node_id("table", table)), "id")
+        assert ctx.edge_ids.contains(edge_id(source, target))
+    }
+}
+
+test "recursive wildcard stops when a normalized column comes back with a different ID" {
+    let ctx = wildcard_test_context("oracle", [])
+    let sql = "WITH RECURSIVE q AS (SELECT * FROM users UNION ALL SELECT * FROM q) SELECT q.id FROM q"
+    let _ = wildcard_test_query(mut ctx, sql)
+    let q = scoped_id("cte", 0, "q")
+    let inferred = column_id(.Some(q.clone()), "id")
+    let referenced = column_id(.Some(q), "ID")
+    let raw = column_id(.Some(node_id("table", "USERS")), "id")
+    assert ctx.edge_ids.contains(edge_id(inferred, referenced))
+    assert ctx.edge_ids.contains(edge_id(raw, inferred))
+    assert !ctx.edge_ids.contains(edge_id(inferred, inferred))
+}
+
+test "alternative recursive paths can reuse a pair blocked on the first path" {
+    let ctx = wildcard_test_context("oracle", [])
+    let sql = """
+        WITH RECURSIVE p0 AS (SELECT * FROM p1),
+             p1 AS (SELECT u.*, v.* FROM p0 u, p1 v)
+        SELECT q.row_id FROM p1 q
+        """
+    let _ = wildcard_test_query(mut ctx, sql)
+    let p1 = scoped_id("cte", 0, "p1")
+    let inferred = column_id(.Some(p1.clone()), "row_id")
+    let referenced = column_id(.Some(p1), "ROW_ID")
+    assert ctx.edge_ids.contains(edge_id(inferred, referenced))
+    assert ctx.edge_ids.contains(edge_id(inferred, inferred))
+}
+
+test "recursive wildcard keeps a second spelling that reaches an existing normalized column" {
+    let ctx = wildcard_test_context("oracle", [wildcard_test_users()])
+    let sql = "WITH RECURSIVE q AS (SELECT * FROM a), a AS (SELECT * FROM q UNION ALL SELECT * FROM users) SELECT q.id FROM q"
+    let _ = wildcard_test_query(mut ctx, sql)
+    let q = column_id(.Some(scoped_id("cte", 0, "q")), "ID")
+    let a = column_id(.Some(scoped_id("cte", 0, "a")), "ID")
+    assert ctx.edge_ids.contains(edge_id(q, a))
+    assert ctx.edge_ids.contains(edge_id(a, q))
+}
+
+test "a mixed-schema BigQuery join infers only projected columns from the unknown star" {
+    let ctx = wildcard_test_context("bigquery", [wildcard_test_users()])
+    let sql = """
+        WITH profiles AS (SELECT u.* EXCEPT (token) REPLACE (LOWER(email) AS email) FROM users u),
+             sales AS (SELECT * FROM orders)
+        SELECT p.token, p.email, s.total FROM profiles p JOIN sales s ON p.id = s.user_id
+        """
+    let outputs = wildcard_test_query(mut ctx, sql)
+    assert outputs.len() == 3 && outputs[0].name == "token"
+    assert outputs[1].name == "email" && outputs[1].data_type == .Some("TEXT")
+    let orders = node_id("table", "orders")
+    let inferred = column_id(.Some(orders.clone()), "total")
+    let projected = column_id(.Some(scoped_id("cte", 0, "sales")), "total")
+    assert ctx.edge_ids.contains(edge_id(inferred, projected))
+    assert ctx.edge_ids.contains(edge_id(projected, outputs[2].node_id))
+    assert !ctx.node_index.contains(column_id(.Some(orders), "user_id"))
+    assert ctx.issues.len() == 2 && ctx.issues[0].code == "UNRESOLVED_REFERENCE"
+    assert ctx.issues[1].code == "APPROXIMATE_LINEAGE" && ctx.issues[1].span == ctx.issues[0].span
+}

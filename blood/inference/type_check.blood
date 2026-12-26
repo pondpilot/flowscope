@@ -1,0 +1,134 @@
+namespace flowscope
+
+/// Append structural type diagnostics in expression-tree order. The caller
+/// assigns the source name, and the Rust analyzer supplies no expression span.
+pub fn check_expr_types(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                        statement_index: u64, mut issues: Vec<Issue>, requested_dialect: str = "") {
+    let rules = if requested_dialect.is_empty() { dialect } else { requested_dialect }
+    let visit = InferVisit {
+        statement_index: .Some(statement_index)
+        compare_bool_int: rules is "mysql" | "mssql" | "sqlite" | "generic"
+    }
+    let _ = infer_visit(tokens, start, end, dialect, visit, mut issues)
+}
+
+// Comparability is stricter than implicit casting. In particular, coercing
+// a number to text would hide suspicious comparisons like 1 = 'a'.
+priv fn infer_comparable(left: InferredType, right: InferredType, compare_bool_int: bool) -> bool {
+    if left == right || (infer_numeric(left) && infer_numeric(right)) { return true }
+    if (left is .Date | .Timestamp) && (right is .Date | .Timestamp) { return true }
+    compare_bool_int && (left is .Boolean | .Integer) && (right is .Boolean | .Integer)
+}
+
+priv fn infer_mismatch(op: str, left: InferredType, right: InferredType, has_null: bool,
+                       compare_bool_int: bool, index: u64, mut issues: Vec<Issue>) {
+    let message: str = ""
+    if has_null && (op is "=" | "<>") {
+        let suggestion = if op == "=" { "IS NULL" } else { "IS NOT NULL" }
+        message = "Comparison with NULL using '$op' will always be NULL. Use $suggestion instead"
+    } else {
+        let .Some(l) = infer_display(left) else { return }
+        let .Some(r) = infer_display(right) else { return }
+        if op is "=" | "<>" | ">" | ">=" | "<" | "<=" {
+            if infer_comparable(left, right, compare_bool_int) { return }
+            message = "Type mismatch in comparison: $l $op $r"
+        } else if infer_arithmetic_op(op) {
+            if op == "+" && left == .Text && right == .Text { return }
+            if infer_implicit_cast(left, .Float) && infer_implicit_cast(right, .Float) { return }
+            message = "Type mismatch in arithmetic operation: $l $op $r"
+        } else {
+            return
+        }
+    }
+    issues.push(Issue {
+        severity: "warning",
+        code: "TYPE_MISMATCH",
+        message,
+        statement_index: .Some(index),
+    })
+}
+
+priv fn infer_binary(tokens: Vec<Token>, start: u64, op_at: u64, end: u64, earlier: Vec<u64>, dialect: str,
+                     child: InferVisit, mut issues: Vec<Issue>) -> InferredType {
+    let rhs = infer_rhs_start(tokens, op_at, end, dialect)
+    let op = match tokens[op_at].upper {
+        _ if rhs > op_at + 1 => "OPERATOR",
+        "!=" => "<>",
+        "==" => "=",
+        "&&" if dialect == "mysql" => "AND",
+        other => other.clone(),
+    }
+    let boolean = op is "AND" | "OR" | "=" | "<>" | "<" | "<=" | ">" | ">="
+    let arithmetic = infer_arithmetic_op(op)
+    if rhs + 1 < end && (tokens[rhs].upper is "ANY" | "ALL" | "SOME") &&
+        tokens[rhs + 1].text == "(" { return .Unknown }
+    if !arithmetic && child.statement_index.is_none() {
+        return if boolean { .Boolean } else { .Unknown }
+    }
+    // Visit the left spine of an arithmetic expression iteratively. The
+    // diagnostic depth still counts each binary node in the original tree.
+    let operand = child
+    let i: u64 = 0
+    if child.statement_index.is_some() {
+        let depth = child.depth + earlier.len()
+        operand.depth = std.num.min(depth, INFER_DEPTH_LIMIT + 1)
+        i = depth - operand.depth
+    }
+    let first = if i < earlier.len() { earlier[i] } else { op_at }
+    let left = infer_visit(tokens, start, first, dialect, operand, mut issues)
+    while i < earlier.len() {
+        let at = earlier[i]
+        i += 1
+        let stop = if i < earlier.len() { earlier[i] } else { op_at }
+        let right = infer_visit(tokens, at + 1, stop, dialect, operand, mut issues)
+        if child.statement_index is .Some(index) {
+            infer_mismatch(tokens[at].text, left, right, false, child.compare_bool_int, index, mut issues)
+            operand.depth -= 1
+        }
+        left = infer_arithmetic_result(tokens[at].text, left, right)
+    }
+    let right = infer_visit(tokens, rhs, end, dialect, child, mut issues)
+    if child.statement_index is .Some(index) {
+        // Parenthesized or cast NULL is a different AST node from a literal.
+        let has_null = (op_at == start + 1 && tokens[start].word("NULL")) ||
+            (end == op_at + 2 && tokens[op_at + 1].word("NULL"))
+        infer_mismatch(op, left, right, has_null, child.compare_bool_int, index, mut issues)
+    }
+    if boolean { return .Boolean }
+    if !arithmetic { return .Unknown }
+    infer_arithmetic_result(op, left, right)
+}
+
+priv fn infer_arithmetic_result(op: str, left: InferredType, right: InferredType) -> InferredType {
+    if infer_numeric(left) || infer_numeric(right) { return .Float }
+    if op == "+" && (left == .Text || right == .Text) { return .Text }
+    if left == .Unknown { right } else { left }
+}
+
+// BETWEEN and IN-list operands are checked independently. The predicates
+// themselves have no inferred type or compatibility rule in the analyzer.
+priv fn infer_check_predicate(tokens: Vec<Token>, start: u64, op: u64, end: u64, dialect: str,
+                             child: InferVisit, mut issues: Vec<Issue>) {
+    let left_end = if infer_negated(tokens, start, op) { op - 1 } else { op }
+    if tokens[op].word("IN") {
+        if op + 2 >= end || tokens[op + 1].text != "(" || tokens[end - 1].text != ")" { return }
+        if fmt_query_body(tokens, op + 2, end - 1, dialect) { return }
+        let _ = infer_visit(tokens, start, left_end, dialect, child, mut issues)
+        let item = op + 2
+        let i = item
+        while i < end {
+            if i == end - 1 || tokens[i].text == "," {
+                let _ = infer_visit(tokens, item, i, dialect, child, mut issues)
+                item = i + 1
+            }
+            i = infer_list_step(tokens, i, end, dialect)
+        }
+        return
+    }
+    let i = infer_separator(tokens, op + 1, end, "AND")
+    if i < end {
+        let _ = infer_visit(tokens, start, left_end, dialect, child, mut issues)
+        let _ = infer_visit(tokens, op + 1, i, dialect, child, mut issues)
+        let _ = infer_visit(tokens, i + 1, end, dialect, child, mut issues)
+    }
+}

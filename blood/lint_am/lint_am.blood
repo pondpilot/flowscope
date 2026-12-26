@@ -1,0 +1,143 @@
+namespace flowscope
+
+// The statement walk decides which constructs are violations. A separate token
+// pass locates edits. As in the Rust rules, a count mismatch drops all edits
+// for that rule in this statement, while retaining the diagnostics.
+priv struct AmFix {
+    span: Span
+    edits: Vec<IssuePatchEdit>
+}
+
+priv struct AmChecks {
+    join_mode: str
+    reference_style: str
+    distinct: u64 = 0
+    unions: Vec<bool> = []
+    mixed_order: u64 = 0
+    unknown_width: bool = false
+    plain_joins: u64 = 0
+    side_joins: u64 = 0
+    full_joins: u64 = 0
+    mixed_refs: u64 = 0
+    set_mismatches: u64 = 0
+    implicit_cross: u64 = 0
+    unordered_limits: u64 = 0
+}
+
+priv fn am_option(doc: LintInput, code: str, key: str) -> str {
+    let options = lint_options(doc, code)
+    let .Some(value) = options.get_view(key) else { return "" }
+    lower(value.as_str() ?? "")
+}
+
+pub fn lint_am(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.spans.is_empty() {
+        if am_unknown_cte_chain(doc.sql) {
+            am_report(mut issues, 0, "LINT_AM_004", "Query produces an unknown number of result columns.", 1, [])
+        }
+        return
+    }
+    let mode = am_option(doc, "LINT_AM_005", "fully_qualify_join_types")
+    let policy = am_option(doc, "LINT_AM_006", "group_by_and_order_by_style")
+    let ranges = lint_query_ranges(doc)
+    for index in 0..doc.spans.len() {
+        let (start, end) = ranges[index]
+        if end > start && doc.tokens[end - 1].end > doc.spans[index].end { end -= 1 }
+        if start >= end { continue }
+        let checks = AmChecks {
+            join_mode: mode.clone(),
+            reference_style: if policy == "implicit" || policy == "explicit" { policy.clone() } else { "" },
+        }
+        am_statement(doc, start, end, mut checks)
+        am_emit(doc, start, end, index, checks, mut issues)
+    }
+}
+
+// The only AM rule with a statementless parser fallback is AM04.
+priv fn am_unknown_cte_chain(sql: str) -> bool {
+    let compact = lower(std.text.join(std.text.split_whitespace(sql), " "))
+    compact.starts_with("with ") && compact.contains("),") && compact.contains(" as (") &&
+        compact.split("select * from").len() >= 4
+}
+
+priv fn am_replacement(span: Span, move replacement: str) -> AmFix {
+    AmFix { span, edits: [IssuePatchEdit { span, replacement }] }
+}
+
+priv fn am_report(mut issues: Vec<Issue>, index: u64, code: str, message: str, count: u64, fixes: Vec<AmFix>) {
+    for i in 0..count {
+        let issue = Issue {
+            severity: "warning", code: code.clone(), message: message.clone(),
+            statement_index: .Some(index),
+        }
+        if fixes.len() == count {
+            issue.span = .Some(fixes[i].span)
+            issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: fixes[i].edits.clone() })
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn am_emit(doc: LintInput, start: u64, end: u64, index: u64, checks: AmChecks, mut issues: Vec<Issue>) {
+    if checks.distinct > 0 {
+        am_report(mut issues, index, "LINT_AM_001", "DISTINCT is redundant when GROUP BY is present.",
+            checks.distinct, am_distinct_fixes(doc.tokens, start, end))
+    }
+    if doc.dialect != "postgres" && !checks.unions.is_empty() {
+        am_unions(doc, start, end, index, checks.unions, mut issues)
+    }
+    if checks.mixed_order > 0 {
+        am_report(mut issues, index, "LINT_AM_003",
+            "Ambiguous ORDER BY clause. Specify ASC/DESC for all columns or none.",
+            checks.mixed_order, am_order_fixes(doc.tokens, start, end))
+    }
+    if checks.unknown_width {
+        am_report(mut issues, index, "LINT_AM_004", "Query produces an unknown number of result columns.", 1, [])
+    }
+    am_join_issues(doc, start, end, index, checks, mut issues)
+    am_report(mut issues, index, "LINT_AM_006", "Inconsistent column references in 'GROUP BY/ORDER BY' clauses.",
+        checks.mixed_refs, [])
+    am_report(mut issues, index, "LINT_AM_007", "Set operation branches resolve to different column counts.",
+        checks.set_mismatches, [])
+    am_report(mut issues, index, "LINT_AM_009",
+        "LIMIT/OFFSET used without ORDER BY may lead to non-deterministic results.", checks.unordered_limits, [])
+}
+
+// DISTINCT ON's complete parenthesized key list belongs to the removal
+// range, along with trivia up to the next significant token.
+priv fn am_distinct_fixes(tokens: Vec<Token>, start: u64, end: u64) -> Vec<AmFix> {
+    let fixes: Vec<AmFix> = []
+    for i in start..end {
+        if !tokens[i].word("DISTINCT") { continue }
+        let next = i + 1
+        if next < end && tokens[next].word("ON") {
+            let close = matching_paren(tokens, next + 1)
+            if close >= end { continue }
+            next = close + 1
+        }
+        let offset = if next < end { tokens[next].start } else { tokens[next - 1].end }
+        fixes.push(am_replacement(Span { start: tokens[i].start, end: offset }, ""))
+    }
+    move fixes
+}
+
+priv fn am_unions(doc: LintInput, start: u64, end: u64, index: u64, bare: Vec<bool>, mut issues: Vec<Issue>) {
+    let cursor = start
+    for needs_quantifier in bare {
+        while cursor < end && !doc.tokens[cursor].word("UNION") { cursor += 1 }
+        let fixes: Vec<AmFix> = []
+        if needs_quantifier && cursor < end {
+            // Rust uses the original source at the reported token location,
+            // including locations projected out of MySQL executable comments.
+            let span = doc.tokens[cursor].span()
+            let keyword = doc.sql[span.start..span.end].clone()
+            let quantifier = if keyword == lower(keyword) { "distinct" } else { "DISTINCT" }
+            fixes.push(am_replacement(span, "$keyword $quantifier"))
+        }
+        if needs_quantifier {
+            am_report(mut issues, index, "LINT_AM_002",
+                "Use UNION DISTINCT or UNION ALL instead of bare UNION.", 1, fixes)
+        }
+        if cursor < end { cursor += 1 }
+    }
+}

@@ -1,0 +1,120 @@
+namespace flowscope
+
+// PRIMARY KEY and UNIQUE store the display form of the index expression.
+// Ordering, operator classes and WITH FILL are separate index modifiers.
+priv fn ddl_index_columns(tokens: Vec<Token>, open: u64, dialect: str) -> Vec<str> {
+    let columns: Vec<str> = []
+    for (start, end) in ddl_items(tokens, open, dialect) {
+        let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: start }
+        let stop = if (try val_expr(mut p)).is_ok() { p.i } else { end }
+        columns.push(format_sql(tokens, start, stop, dialect))
+    }
+    columns
+}
+
+// Both sides of a table-level foreign key and explicit view columns use
+// parsed identifier values. A view column can also have a default expression.
+priv fn ddl_identifiers(tokens: Vec<Token>, open: u64, dialect: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for (start, _) in ddl_items(tokens, open, dialect) {
+        names.push(unquote(tokens[start].text))
+    }
+    names
+}
+
+priv fn ddl_reference(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<(str, Vec<str>)> {
+    let stop = ddl_name_end(tokens, start, dialect)
+    if start >= stop || stop > end { return .None }
+    let table = ddl_name(tokens, start, stop, dialect)
+    let columns = if stop < end { ddl_identifiers(tokens, stop, dialect) } else { [] }
+    .Some((table, columns))
+}
+
+priv fn ddl_table_constraint(tokens: Vec<Token>, start: u64, end: u64,
+                             dialect: str) -> Option<TableConstraintInfo> {
+    let kind = match tokens[start].upper {
+        "PRIMARY" => "primary_key"
+        "FOREIGN" => "foreign_key"
+        "UNIQUE" => "unique"
+        _ => return .None
+    }
+    let open = start + 1
+    while open < end && tokens[open].text != "(" { open += 1 }
+    if open == end { return .None }
+    if kind != "foreign_key" {
+        return .Some(TableConstraintInfo {
+            constraint_type: kind
+            columns: ddl_index_columns(tokens, open, dialect)
+        })
+    }
+    let at = matching_paren(tokens, open) + 1
+    if at >= end || !tokens[at].word("REFERENCES") { return .None }
+    let .Some((table, columns)) = ddl_reference(tokens, at + 1, end, dialect) else { return .None }
+    .Some(TableConstraintInfo {
+        constraint_type: kind
+        columns: ddl_identifiers(tokens, open, dialect)
+        referenced_table: .Some(table)
+        referenced_columns: .Some(columns)
+    })
+}
+
+priv fn ddl_column(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> ColumnSchema {
+    let first = start + 1
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: first }
+    // SQLite permits a missing type, including when an option follows the name.
+    p.i = if val_sqlite_untyped(p) { first } else { fmt_type_end(tokens, first, end, dialect) }
+    let column = ColumnSchema {
+        name: unquote(tokens[start].text)
+        data_type: .Some(format_data_type(tokens, first, p.i, dialect))
+    }
+    // Only the start of an option can declare a key. In particular, a
+    // masking policy named "references" can be followed by USING (cols).
+    // Consume the same options as validation, keeping keys parsed before
+    // any incomplete clause left by recovery.
+    while p.i < end {
+        if val_take(mut p, "CONSTRAINT") && (try val_ident(mut p)).is_err() { break }
+        let at = p.i
+        if !(val_column_option(mut p) ?? false) { break }
+        if tokens[at].word("PRIMARY") {
+            column.is_primary_key = .Some(true)
+        } else if tokens[at].word("REFERENCES") {
+            // REFERENCES parent without a column is not enough to infer a link.
+            if ddl_reference(tokens, at + 1, p.i, dialect) is .Some((table, columns)) && !columns.is_empty() {
+                column.foreign_key = .Some(ForeignKeyRef { table, column: columns[0].clone() })
+            }
+        }
+    }
+    column
+}
+
+/// Use the same layout for precollection and the defining statement. A
+/// table-level key can appear before or after the columns it describes.
+priv fn ddl_columns(mut table: ResolvedSchemaTable, tokens: Vec<Token>, open: u64, dialect: str) {
+    let primary: Set<str> = Set.new()
+    for (start, end) in ddl_items(tokens, open, dialect) {
+        let named = tokens[start].word("CONSTRAINT")
+        let at = start
+        if named {
+            at += 1
+            if at < end && !((dialect is "generic" | "mysql") &&
+                (tokens[at].upper is "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK")) {
+                at += 1
+            }
+        }
+        if at >= end { continue }
+        if ddl_table_constraint(tokens, at, end, dialect) is .Some(constraint) {
+            if constraint.constraint_type == "primary_key" {
+                for name in constraint.columns { let _ = primary.insert(name.clone()) }
+            }
+            table.constraints.push(move constraint)
+        } else if !named && !tokens[start].word("CHECK") &&
+            !((dialect is "mysql" | "generic") && (tokens[start].upper is "KEY" | "INDEX" | "FULLTEXT" | "SPATIAL")) {
+            table.columns.push(ddl_column(tokens, start, end, dialect))
+        }
+    }
+    if !primary.is_empty() {
+        for column in mut table.columns {
+            if primary.contains(column.name) { column.is_primary_key = .Some(true) }
+        }
+    }
+}

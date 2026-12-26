@@ -1,0 +1,26 @@
+namespace flowscope
+
+test "privilege actions separate column lists from action and grantee lists" {
+    check_val_accept("GRANT SELECT(a,b),UPDATE(c) ON TABLE s.t,s.u TO ROLE reader,writer WITH GRANT OPTION", "postgres")
+    check_val_accept("GRANT SELECT(x,), INSERT(y) ON TABLE t TO reader", "duckdb")
+    check_val_accept("GRANT SELECT ON reporting.* TO 'analyst'@'localhost'", "mysql")
+    check_val_accept("REVOKE EXECUTE ON FUNCTION reports.f(INT, VARCHAR(12)) FROM PUBLIC RESTRICT", "postgres")
+    check_val_accept("GRANT ALL PRIVILEGES ON FUTURE MATERIALIZED VIEWS IN SCHEMA mart TO DATABASE ROLE db.analytics", "snowflake")
+    check_val_accept("GRANT APPLY ROW ACCESS POLICY, MANAGE ACCOUNT SUPPORT CASES ON ACCOUNT TO ROLE admin", "snowflake")
+    check_val_accept("GRANT ROLE db.r TO USER external:user1", "redshift")
+    let sql = "DENY SELECT ON t TO reader CASCADE AS owner; GRANT USAGE ON SCHEMA s TO reader"
+    let ranges: Vec<Span> = []
+    let _ = val_parse_ranges(sql, lex(sql, "mssql"), "mssql", mut ranges)?
+    assert ranges.len() == 2
+}
+
+test "privileges reject malformed actions, targets and grant options at their first token" {
+    check_val_error("GRANT SELECT, ON t TO x", "generic", "Expected: a privilege keyword, found: ON")
+    check_val_error("GRANT SELECT ON SCHEMA::sales TO x", "mssql", "Expected: identifier, found: ::")
+    check_val_error("DENY SELECT TO x", "mssql", "DENY statements must specify an object")
+    check_val_error("GRANT CREATE TABLE ON db TO x", "postgres", "Expected: TO, found: TABLE")
+    check_val_error("GRANT APPLY MASKING ON db TO x", "snowflake", "Expected: GRANT APPLY type, found: MASKING")
+    check_val_error("GRANT ALL ON db TO x WITH ADMIN OPTION", "generic", "end of statement, found: WITH")
+    check_val_error("REVOKE ALL ON t FROM x WITH GRANT OPTION", "generic", "end of statement, found: WITH")
+    check_val_error("GRANT ALL ON t TO x AS", "generic", "Expected: identifier, found: EOF")
+}

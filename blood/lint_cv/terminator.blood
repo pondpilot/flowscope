@@ -1,0 +1,159 @@
+namespace flowscope
+
+// CV06 treats a line comment's terminating newline as part of the comment.
+priv fn cv_line_comment_end(sql: str, end: u64) -> u64 {
+    let i = end
+    if i < sql.len() && sql.byte(i) == '\r' { i += 1 }
+    if i < sql.len() && sql.byte(i) == '\n' { i += 1 }
+    i
+}
+
+priv fn cv_line_start(sql: str, start: u64) -> u64 {
+    let i = start
+    while i > 0 && sql.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn cv_indent(sql: str, at: u64) -> str {
+    let start = cv_line_start(sql, at)
+    let end = start
+    while end < at && std.text.is_ascii_space(sql.byte(end)) { end += 1 }
+    sql[start..end].clone()
+}
+
+priv fn cv_is_last(doc: LintInput, stmt: CvStatement) -> bool {
+    for i in stmt.end..doc.tokens.len() {
+        let token = doc.tokens[i]
+        if token.text == ";" { continue }
+        if doc.dialect != "mssql" || !token.word("GO") { return false }
+        let start = cv_line_start(doc.sql, token.start)
+        let end = doc.sql.find_from("\n", token.end) ?? doc.sql.len()
+        if doc.sql[start..end].trim() != token.text { return false }
+    }
+    true
+}
+
+priv fn cv_line_breaks(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\r' || (b == '\n' && (i == 0 || text.byte(i - 1) != '\r')) { count += 1 }
+    }
+    count
+}
+
+// Look only between code tokens so newlines inside literals and block
+// comments never turn a one-line statement into a multi-line one.
+priv fn cv_multiline(doc: LintInput, stmt: CvStatement) -> bool {
+    for i in stmt.start + 1..stmt.end {
+        let gap = doc.sql[doc.tokens[i - 1].end..doc.tokens[i].start]
+        if !gap.contains("\n") && !gap.contains("\r") { continue }
+        if gap.trim().is_empty() { return true }
+        let offset: u64 = 0
+        for token in lex_with_comments(gap, doc.dialect) {
+            if cv_line_breaks(gap[offset..token.start]) > 0 { return true }
+            offset = if token.text.starts_with("/*") { token.end }
+                else { cv_line_comment_end(gap, token.end) }
+        }
+        if cv_line_breaks(gap[offset..]) > 0 { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct CvTail {
+    priv anchor: u64
+    priv standalone: bool = false
+    priv outside: bool = false
+}
+
+priv fn cv_comment_tail(doc: LintInput, stmt: CvStatement, limit: u64) -> CvTail {
+    let token = doc.tokens[stmt.end - 1]
+    let tail = CvTail { anchor: token.end }
+    if token.end >= limit { return tail }
+    let gap = doc.sql[token.end..limit]
+    if gap.trim().is_empty() { return tail }
+    for comment in lex_with_comments(gap, doc.dialect) {
+        if comment.kind != "comment" { continue }
+        let start = token.end + comment.start
+        let block = comment.text.starts_with("/*")
+        let inline = !block && !gap[..comment.start].contains("\n") &&
+            (comment.start > 0 || start >= stmt.span.end)
+        if inline && tail.anchor == token.end {
+            tail.anchor = cv_line_comment_end(doc.sql, token.end + comment.end)
+        } else if start >= stmt.span.end {
+            tail.outside = true
+        }
+        tail.standalone = doc.sql[token.start..start].contains("\n") ||
+            (block && comment.text.contains("\n"))
+    }
+    tail
+}
+
+priv fn cv_newline_semi(sql: str, anchor: u64, indent: str) -> str {
+    if anchor > 0 && sql.byte(anchor - 1) == '\n' { "$indent;" } else { "\n$indent;" }
+}
+
+priv fn cv_multiline_edits(doc: LintInput, stmt: CvStatement, semi: Span) -> Vec<IssuePatchEdit> {
+    let sql = doc.sql
+    let code_end = doc.tokens[stmt.end - 1].end
+    let tail = cv_comment_tail(doc, stmt, semi.start)
+    let gap = sql[stmt.span.end..semi.start]
+    if !tail.standalone && !tail.outside && cv_line_breaks(gap) == 1 &&
+        (gap.trim().is_empty() || tail.anchor > stmt.span.end) { return [] }
+
+    let indent = cv_indent(sql, stmt.span.start)
+    let line_end = sql.find_from("\n", semi.end) ?? sql.len()
+    let after = sql[semi.end..line_end].trim()
+    if after.starts_with("--") {
+        let at = if line_end < sql.len() { line_end + 1 } else { line_end }
+        return [cv_edit(semi, ""), cv_edit(cv_point(at), cv_newline_semi(sql, at, indent))]
+    }
+    let end = if after.is_empty() { line_end } else { semi.end }
+    if sql[code_end..semi.start].trim().is_empty() {
+        return [cv_edit(Span { start: code_end, end }, "\n$indent;")]
+    }
+    // Keep intervening comments in place by moving only the semicolon.
+    let insert = cv_edit(cv_point(tail.anchor), cv_newline_semi(sql, tail.anchor, indent))
+    let remove = cv_edit(Span { start: semi.start, end }, "")
+    if tail.anchor == semi.start { [remove, insert] } else { [insert, remove] }
+}
+
+priv fn cv_terminator(doc: LintInput, stmt: CvStatement, options: std.json.Value, mut issues: Vec<Issue>) {
+    // Terminators lie outside the parsed statement. A partial token stream
+    // cannot establish the trailing trivia or the final statement.
+    if doc.tokenizer_fallback { return }
+    let multiline = cv_bool(options, "multiline_newline", false)
+    let code_end = doc.tokens[stmt.end - 1].end
+    if stmt.end == doc.tokens.len() || doc.tokens[stmt.end].text != ";" {
+        if !cv_bool(options, "require_final_semicolon", false) || !cv_is_last(doc, stmt) { return }
+        let at = code_end
+        let replacement = ";"
+        if multiline && cv_line_breaks(doc.sql[stmt.span.start..code_end]) > 0 {
+            let limit = if stmt.end == doc.tokens.len() { doc.sql.len() } else { doc.tokens[stmt.end].start }
+            at = cv_comment_tail(doc, stmt, limit).anchor
+            replacement = cv_newline_semi(doc.sql, at, cv_indent(doc.sql, stmt.span.start))
+        }
+        issues.push(cv_replace(stmt.index, "LINT_CV_006", "Final statement must end with a semi-colon.",
+            cv_point(at), replacement))
+        return
+    }
+
+    let semi = doc.tokens[stmt.end].span()
+    let message = "Statement terminator style is inconsistent."
+    let edits: Vec<IssuePatchEdit> = []
+    if multiline && cv_multiline(doc, stmt) {
+        message = "Multi-line statements must place the semi-colon on a new line."
+        edits = cv_multiline_edits(doc, stmt, semi)
+    } else if semi.start != stmt.span.end {
+        if code_end == stmt.span.end && doc.sql[code_end..semi.start].trim().is_empty() {
+            edits.push(cv_edit(Span { start: code_end, end: semi.end }, ";"))
+        } else {
+            edits.push(cv_edit(cv_point(code_end), ";"))
+            edits.push(cv_edit(semi, ""))
+        }
+    }
+    if edits.is_empty() { return }
+    let span = edits[0].span
+    issues.push(cv_issue(stmt.index, "LINT_CV_006", message, .Some(span), move edits))
+}

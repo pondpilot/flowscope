@@ -1,0 +1,93 @@
+namespace flowscope
+
+@derive(Copy)
+priv enum IndentImplicit { Forbid, Allow, Require }
+
+@derive(Copy)
+priv struct IndentOptions {
+    unit: u64 = 4
+    tab_size: u64 = 4
+    tabs: bool = false
+    indented_joins: bool = false
+    indented_using_on: bool = true
+    indented_on_contents: bool = true
+    ignore_comment_lines: bool = false
+    indented_ctes: bool = false
+    indented_then: bool = true
+    indented_then_contents: bool = true
+    implicit: IndentImplicit = .Forbid
+    ignore_templated_areas: bool = true
+}
+
+// Resolve each type independently. A string indent_unit selects the style,
+// while a numeric indent_unit in a lower-priority section can still set width.
+priv fn indent_bool(sections: [std.json.Value], key: str, fallback: bool) -> bool {
+    for section in sections {
+        if section.get_view(key) is .Some(value) && value.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn indent_size(sections: [std.json.Value], key: str, fallback: u64) -> u64 {
+    for section in sections {
+        if section.get_view(key) is .Some(value) && value.as_u64() is .Some(n) {
+            return std.num.max(n, 1)
+        }
+    }
+    fallback
+}
+
+priv fn indent_string(sections: [std.json.Value], key: str) -> str {
+    for section in sections {
+        if section.get_view(key) is .Some(value) && value.as_str() is .Some(s) {
+            return lower(s)
+        }
+    }
+    ""
+}
+
+priv fn indent_options(doc: LintInput) -> IndentOptions {
+    if doc.config.is_null() || doc.config.get_view("ruleConfigs").is_none() {
+        return IndentOptions {}
+    }
+    let sections: [std.json.Value; 3] = [
+        lint_options(doc, "LINT_LT_002"), lint_options(doc, "indentation"), lint_options(doc, "rules"),
+    ]
+    let tab_size = indent_size(sections, "tab_space_size", 4)
+    let core = lint_options(doc, "core")
+    let implicit: IndentImplicit = match indent_string(sections, "implicit_indents") {
+        "allow" => .Allow,
+        "require" => .Require,
+        _ => .Forbid,
+    }
+    IndentOptions {
+        unit: indent_size(sections, "indent_unit", tab_size),
+        tab_size,
+        tabs: indent_string(sections, "indent_unit") == "tab",
+        indented_joins: indent_bool(sections, "indented_joins", false),
+        indented_using_on: indent_bool(sections, "indented_using_on", true),
+        indented_on_contents: indent_bool(sections, "indented_on_contents", true),
+        ignore_comment_lines: indent_bool(sections, "ignore_comment_lines", false),
+        indented_ctes: indent_bool(sections, "indented_ctes", false),
+        indented_then: indent_bool(sections, "indented_then", true),
+        indented_then_contents: indent_bool(sections, "indented_then_contents", true),
+        implicit,
+        ignore_templated_areas: if core.get_view("ignore_templated_areas") is .Some(v) {
+            v.as_bool() ?? true
+        } else { true },
+    }
+}
+
+priv fn indent_text(options: IndentOptions, width: u64) -> str {
+    if width == 0 { return "" }
+    if options.tabs { "\t".repeat(1 + (width - 1) / options.tab_size) }
+    else { " ".repeat(width) }
+}
+
+// A nonzero indent always rounds to at least one unit. Ties round down.
+priv fn indent_round(width: u64, unit: u64) -> u64 {
+    let remainder = width % unit
+    if remainder == 0 { return width }
+    let down = width - remainder
+    if down != 0 && remainder <= unit - remainder { down } else { down + unit }
+}

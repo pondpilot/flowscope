@@ -1,0 +1,349 @@
+namespace flowscope
+
+test "relation identity uses scoped aliases only for repeated physical tables" {
+    let ctx = rel_context("postgres")
+    let tokens = lex("SELECT e.name FROM public.staff e JOIN public.staff m ON e.boss = m.id", "postgres")
+    rel_source(mut ctx, tokens, "public.staff", .Some("e"), .None)
+    ctx.current_join = .Some("INNER")
+    ctx.current_condition = .Some("e.boss = m.id")
+    rel_source(mut ctx, tokens, "public.staff", .Some("m"), .None)
+    assert ctx.nodes.len() == 2
+    assert ctx.nodes[0].id == node_id("table", "public.staff")
+    assert ctx.nodes[1].id == node_id("table", "public.staff::m::scope_0")
+    assert ctx.nodes[0].name_spans == [Span { start: 26, end: 31 }]
+    assert ctx.nodes[1].name_spans == [Span { start: 46, end: 51 }]
+    assert ctx.joins.lookup(ctx.nodes[1].id) == .Some("INNER")
+    assert ctx.scopes[0].relations[1].alias == .Some("m")
+    assert ctx.tracker.consumed.len() == 2
+}
+
+test "CTE self-join creates independent typed columns and connects the definition" {
+    let ctx = rel_context("generic")
+    ctx.index = 7
+    let def = scoped_id("cte", 7, "q")
+    let _ = add_node(mut ctx, Node { id: def.clone(), label: "q", node_type: "cte", span: .Some(Span { start: 5, end: 6 }) })
+    ctx.relation_cursors.insert("q", 6)
+    ctx.ctes.insert("q", Relation {
+        canonical: "q", id: def.clone(), kind: "cte"
+        columns: [OutputColumn { name: "id", node_id: "original", data_type: .Some("INT") }]
+    })
+    let tokens = lex("WITH q AS (SELECT 1 AS id) SELECT * FROM q a JOIN q b ON a.id = b.id", "generic")
+    rel_source(mut ctx, tokens, "q", .Some("a"), .None)
+    ctx.current_join = .Some("INNER")
+    rel_source(mut ctx, tokens, "q", .Some("b"), .None)
+    let second = node_id("cte", "statement_7::scope_0::q::b")
+    let column = column_id(.Some(second.clone()), "id")
+    assert ctx.nodes.len() == 3
+    assert ctx.nodes[1].id == second
+    assert ctx.nodes[2].id == column
+    assert ctx.nodes[2].metadata == .Some(std.json.Value.parse(r#"{"data_type":"INT"}"#)?)
+    assert ctx.scopes[0].relations[0].columns[0].node_id == "original"
+    assert ctx.scopes[0].relations[1].columns[0].node_id == column
+    assert ctx.nodes[0].name_spans == [Span { start: 41, end: 42 }]
+    assert ctx.nodes[1].name_spans == [Span { start: 50, end: 51 }]
+    assert ctx.edges.len() == 3
+    assert ctx.edges[0].source == def && ctx.edges[0].target == second
+    assert ctx.edges[1].source == second && ctx.edges[1].target == column
+    assert ctx.edges[2].source == "original" && ctx.edges[2].target == column
+    assert ctx.tracker.consumed.is_empty()
+}
+
+test "BigQuery shares source cursors for singly and separately quoted paths" {
+    let sql = "SELECT * FROM `my-project.dataset.users` u JOIN `my-project`.`dataset`.`users` m ON u.lead=m.id"
+    let tokens = lex(sql, "bigquery")
+    let ctx = rel_context("bigquery")
+    analyze_from(mut ctx, tokens, 3, tokens.len(), .None)
+    assert ctx.nodes.len() == 2
+    assert ctx.nodes[0].qualified_name == .Some("my-project.dataset.users")
+    assert ctx.nodes[1].qualified_name == ctx.nodes[0].qualified_name
+    assert ctx.nodes[0].name_spans.len() == 1 && ctx.nodes[1].name_spans.len() == 1
+    let a = ctx.nodes[0].name_spans[0]
+    let b = ctx.nodes[1].name_spans[0]
+    assert a.start < b.start && sql[a.start..a.end] == "users" && sql[b.start..b.end] == "users"
+    let mixed = rel_from("`a.b`.c t", "bigquery", .None)
+    assert mixed.nodes[0].name_spans.is_empty()
+}
+
+test "BigQuery unquoted numeric project and hyphenated table names retain the full path" {
+    let ctx = rel_from("project-123.data-set.order-lines o", "bigquery", .None)
+    assert ctx.nodes[0].qualified_name == .Some("project-123.data-set.order-lines")
+    assert ctx.nodes[0].name_spans == [Span { start: 21, end: 32 }]
+    assert ctx.scopes[0].relations[0].alias == .Some("o")
+}
+
+test "BigQuery backtick paths are fully qualified before schema defaults are applied" {
+    let schema = SchemaMetadata {
+        default_catalog: .Some("project"), default_schema: .Some("dataset")
+        tables: [SchemaTable { name: "project.dataset.users" }]
+    }
+    let issues: Vec<Issue> = []
+    let ctx = Context { reg: schema_new(.Some(schema), "bigquery", mut issues) }
+    push_scope(mut ctx)
+    let sql = "SELECT id FROM `project-a.dataset-b.users`"
+    let tokens = lex(sql, "bigquery")
+    analyze_from(mut ctx, tokens, 3, tokens.len(), .None)
+    assert ctx.nodes[0].qualified_name == .Some("project-a.dataset-b.users")
+    assert ctx.nodes[0].resolution_source == .Some("unknown")
+    assert ctx.nodes[0].name_spans == [Span { start: 36, end: 41 }]
+    assert ctx.issues.len() == 1 && ctx.issues[0].span == .Some(Span { start: 16, end: 41 })
+}
+
+test "quoted strings in FROM remain relation names regardless of lexer token kind" {
+    for dialect in ["mysql", "bigquery", "databricks"] {
+        let ctx = rel_from("\"foo\".users a JOIN foo.\"orders\" b ON a.id=b.uid", dialect, .None)
+        assert ctx.nodes[0].qualified_name == .Some("foo.users")
+        assert ctx.nodes[0].name_spans == [Span { start: 6, end: 11 }]
+        assert ctx.nodes[1].qualified_name == .Some("foo.orders")
+        assert ctx.nodes[1].name_spans == [Span { start: 24, end: 30 }]
+        assert ctx.scopes[0].relations[0].alias == .Some("a")
+        assert ctx.scopes[0].relations[1].alias == .Some("b")
+    }
+    let path = rel_from("'data/file.csv' src", "duckdb", .None)
+    assert path.nodes[0].qualified_name == .Some("data/file.csv")
+    assert path.nodes[0].name_spans.is_empty()
+}
+
+test "unquoted hash-prefixed tables are bound but skipped by the span finder" {
+    for dialect in ["redshift", "mssql"] {
+        let tokens = lex("SELECT * FROM #store_sales AS ss", dialect)
+        let ctx = rel_context(dialect)
+        ctx.identifier_spans.insert("#store_sales", tokens[3].span())
+        analyze_from(mut ctx, tokens, 3, tokens.len(), .None)
+        assert ctx.nodes[0].qualified_name == .Some("#store_sales")
+        assert ctx.nodes[0].name_spans.is_empty()
+        assert rel_issue_span(ctx, tokens, "#store_sales").is_none()
+    }
+}
+
+test "imported, forward-declared and unresolved sources carry distinct metadata" {
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "imported" }] }
+    let issues: Vec<Issue> = []
+    let ctx = Context { reg: schema_new(.Some(schema), "generic", mut issues), index: 4 }
+    ctx.tracker.kinds.insert("upcoming", "view")
+    ctx.tracker.kinds.insert("transient", "cte")
+    push_scope(mut ctx)
+    let sql = "imported i, upcoming u, transient t, other.missing m"
+    let tokens = lex(sql, "generic")
+    analyze_from(mut ctx, tokens, 0, tokens.len(), .None)
+    assert ctx.nodes[0].resolution_source == .Some("imported")
+    assert ctx.nodes[1].node_type == "view" && ctx.nodes[1].resolution_source.is_none()
+    assert ctx.nodes[2].node_type == "cte" && ctx.nodes[2].metadata.is_none()
+    assert ctx.nodes[3].resolution_source == .Some("unknown")
+    assert ctx.nodes[3].metadata == .Some(std.json.Value.parse(r#"{"placeholder":true}"#)?)
+    assert ctx.issues.len() == 1 && ctx.issues[0].statement_index == .Some(4)
+    let span = ctx.issues[0].span ?? Span { start: 0, end: 0 }
+    assert sql[span.start..span.end] == "other.missing"
+    assert ctx.tracker.consumed.len() == 4
+}
+
+test "the relation instance cap counts qualified keys and warns once per statement" {
+    let ctx = rel_context("generic")
+    // 249 qualified names and one simple name occupy 499 keys.
+    for i in 0..249 { rel_source(mut ctx, [], "db.table_$i", .None, .None) }
+    rel_source(mut ctx, [], "simple", .None, .None)
+    assert ctx.scopes[0].alias_instances.len() == 499 && ctx.issues.is_empty()
+    rel_source(mut ctx, [], "db.final", .None, .None)
+    assert ctx.instance_limit_reached && ctx.issues.is_empty()
+    assert ctx.scopes[0].relations.len() == 251
+    assert ctx.scopes[0].alias_instances.contains("final")
+    assert !ctx.scopes[0].alias_instances.contains("db.final")
+    rel_source(mut ctx, [], "excess", .None, .None)
+    assert ctx.issues.is_empty() && column_instances(ctx.scopes[0]).len() == 251
+    assert ctx.scopes[0].relations.len() == 252 && ctx.scopes[0].relations[251].canonical == "excess"
+    assert !ctx.scopes[0].alias_instances.contains("excess")
+    assert ctx.table_node_ids.contains("excess")
+    rel_source(mut ctx, [], "explicit", .Some("x"), .None)
+    assert ctx.table_aliases.lookup("x") == .Some("explicit")
+    assert ctx.scopes[0].relations.len() == 253 && column_instances(ctx.scopes[0]).len() == 252
+    finish_relation_warnings(mut ctx)
+    finish_relation_warnings(mut ctx)
+    assert ctx.issues.len() == 1 && ctx.issues[0].code == "MEMORY_LIMIT_EXCEEDED"
+    ctx.index = 1
+    rel_source(mut ctx, [], "another", .None, .None)
+    finish_relation_warnings(mut ctx)
+    assert ctx.issues.len() == 2 && ctx.issues[1].statement_index == .Some(1)
+}
+
+test "the alias cap checks repeated keys and preserves previously registered instances" {
+    let ctx = rel_context("postgres")
+    for i in 0..500 { rel_source(mut ctx, [], "t$i", .None, .None) }
+    assert ctx.issues.is_empty() && ctx.scopes[0].alias_instances.len() == 500
+    rel_source(mut ctx, [], "t0", .None, .None)
+    assert ctx.instance_limit_reached && ctx.issues.is_empty()
+    rel_source(mut ctx, [], "extra", .Some("t0"), .None)
+    let owner = ctx.scopes[0].alias_instances.get("t0")?
+    assert ctx.scopes[0].relations[owner].id == node_id("table", "t0")
+    assert ctx.table_aliases.lookup("t0") == .Some("extra")
+    rel_source(mut ctx, [], "skipped", .None, .None)
+    assert ctx.scopes[0].registered_tables.contains("skipped")
+    assert !ctx.scopes[0].alias_instances.contains("skipped")
+    rel_source(mut ctx, [], "skipped", .Some("new_alias"), .None)
+    let instance = ctx.scopes[0].alias_instances.get("new_alias")?
+    assert ctx.scopes[0].relations[instance].id == node_id("table", "skipped::new_alias::scope_0")
+    finish_relation_warnings(mut ctx)
+    assert ctx.issues.len() == 1 && ctx.issues[0].code == "MEMORY_LIMIT_EXCEEDED"
+}
+
+test "alias limits count only the active SELECT scopes" {
+    let ctx = rel_context("generic")
+    for i in 0..498 { rel_source(mut ctx, [], "t$i", .None, .None) }
+    push_scope(mut ctx)
+    rel_source(mut ctx, [], "inner1", .None, .None)
+    rel_source(mut ctx, [], "inner2", .None, .None)
+    assert ctx.issues.is_empty()
+    rel_source(mut ctx, [], "inner3", .None, .None)
+    assert ctx.instance_limit_reached && !ctx.scopes[1].alias_instances.contains("inner3")
+    pop_scope(mut ctx)
+    rel_source(mut ctx, [], "outer1", .None, .None)
+    assert ctx.scopes[0].alias_instances.len() == 499
+    assert ctx.scopes[0].alias_instances.contains("outer1")
+    assert !ctx.scopes[0].registered_tables.contains("inner1")
+    finish_relation_warnings(mut ctx)
+    assert ctx.issues.len() == 1 && ctx.issues[0].code == "MEMORY_LIMIT_EXCEEDED"
+}
+
+test "a derived alias shadowing a CTE supplies the instance's existing projected columns" {
+    let ctx = rel_context("generic")
+    let definition = scoped_id("cte", 0, "q")
+    ctx.ctes.insert("q", Relation {
+        id: definition, canonical: "q", kind: "cte"
+        columns: [OutputColumn { name: "original", node_id: "original" }]
+    })
+    let tokens = lex("(SELECT k FROM z) q JOIN q ON q.k=q.k", "generic")
+    analyze_from(mut ctx, tokens, 0, tokens.len(), .None)
+    let left = ctx.scopes[0].relations[0]
+    let right = ctx.scopes[0].relations[1]
+    assert left.id != right.id
+    assert right.columns[0].name == "k" && right.columns[0].node_id == left.columns[0].node_id
+    assert !ctx.node_index.contains(column_id(.Some(right.id.clone()), "original"))
+}
+
+test "hash comments hide later source spans up to the next newline without hiding the join" {
+    let ctx = rel_context("redshift")
+    ctx.diagnostic_sql = "SELECT * FROM #store s JOIN users u ON s.id=u.id"
+    let tokens = lex(ctx.diagnostic_sql, "redshift")
+    analyze_from(mut ctx, tokens, 3, tokens.len(), .None)
+    assert ctx.nodes.len() == 2 && ctx.nodes[0].name_spans.is_empty() && ctx.nodes[1].name_spans.is_empty()
+    assert rel_issue_span(ctx, tokens, "users").is_none()
+    assert ctx.join_conditions.lookup(ctx.nodes[1].id) == .Some("s.id = u.id")
+    assert ctx.foreign_keys.len() == 2
+
+    let next_line = rel_context("redshift")
+    next_line.diagnostic_sql = "SELECT * FROM #store s\nJOIN users u ON s.id=u.id"
+    let split = lex(next_line.diagnostic_sql, "redshift")
+    analyze_from(mut next_line, split, 3, split.len(), .None)
+    assert next_line.nodes[1].name_spans == [split[6].span()]
+    assert rel_issue_span(next_line, split, "users") == .Some(split[6].span())
+}
+
+test "SELECT INTO hash targets suppress later same-line matches while quoted literals do not" {
+    let ctx = rel_context("mssql")
+    ctx.diagnostic_sql = "SELECT a INTO #temp FROM t"
+    let tokens = lex(ctx.diagnostic_sql, "mssql")
+    analyze_from(mut ctx, tokens, 5, tokens.len(), .None)
+    assert ctx.nodes[0].qualified_name == .Some("t") && ctx.nodes[0].name_spans.is_empty()
+    let quoted = rel_context("mssql")
+    quoted.diagnostic_sql = "SELECT '#temp' AS note FROM t"
+    let literal = lex(quoted.diagnostic_sql, "mssql")
+    analyze_from(mut quoted, literal, 5, literal.len(), .None)
+    assert quoted.nodes[0].name_spans == [literal[5].span()]
+}
+
+test "relation spans use the source scanner across backslash and doubled apostrophes" {
+    for dialect in ["mysql", "redshift", "snowflake", "bigquery", "clickhouse"] {
+        // The parser accepts backslash escapes here. The separate span
+        // scanner recognizes doubled quotes, so it can resume at a
+        // different quote or find a qualifier before the literal.
+        for sql in [r"SELECT t.'child\'s' FROM tbl t", r"SELECT t.'child\'s'.other FROM tbl t"] {
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert result.issues.is_empty() && result.summary.table_count == 1
+            assert result.nodes.any { node => node.node_type == "table" && node.name_spans.is_empty() }
+        }
+        for text in [
+            r"SELECT 'one\'s' AS a, 'two\'s' AS b FROM tbl t",
+            r"SELECT 'one''s' AS a FROM tbl t",
+            r"SELECT tbl.id, 'child\'s' FROM tbl",
+        ] {
+            let result = analyze_at(AnalyzeRequest { sql: text.clone(), dialect: dialect.clone() }, 0)
+            let start = text.find("tbl")?
+            assert result.issues.is_empty() && result.summary.table_count == 1
+            assert result.nodes.any { node => node.node_type == "table" &&
+                node.name_spans == [Span { start, end: start + 3 }] }
+        }
+    }
+}
+
+test "MySQL adjacent minus operators and separated minus operators have distinct span anchors" {
+    for adjacent in [true, false] {
+        let minus = if adjacent { "--" } else { "- -" }
+        let sql = "SELECT 1${minus}src\nFROM src t, other u"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "mysql" }, 0)
+        let expected = if adjacent { Span { start: 19, end: 22 } } else { Span { start: 11, end: 14 } }
+        assert result.nodes.any { n => n.node_type == "table" && n.label == "src" && n.name_spans == [expected] }
+        assert result.issues.len() == 1 && result.issues[0].code == "UNRESOLVED_REFERENCE"
+        assert result.issues[0].span == .Some(expected)
+    }
+    let removed = analyze_at(AnalyzeRequest { sql: "DELETE FROM src WHERE item=1--src\n", dialect: "mysql" }, 0)
+    assert removed.nodes.any { n => n.node_type == "table" && n.name_spans == [Span { start: 12, end: 15 }] }
+}
+
+test "quoted path occurrences use absolute UTF-8 offsets and independent source cursors" {
+    let ctx = rel_context("postgres")
+    ctx.diagnostic_offset = 81
+    ctx.diagnostic_sql = "SELECT * FROM \"résumé\".t x JOIN \"résumé\".t y ON x.k=y.k"
+    let tokens = lex(ctx.diagnostic_sql, "postgres")
+    for token in mut tokens {
+        token.start += ctx.diagnostic_offset
+        token.end += ctx.diagnostic_offset
+    }
+    analyze_from(mut ctx, tokens, 3, tokens.len(), .None)
+    assert ctx.nodes[0].name_spans == [tokens[5].span()]
+    assert ctx.nodes[1].name_spans == [tokens[10].span()]
+    assert rel_issue_span(ctx, tokens, "résumé.t") == .Some(Span { start: tokens[3].start, end: tokens[5].end })
+}
+
+test "the first indexed component is only a starting point for qualified source spans" {
+    let ctx = rel_context("postgres")
+    let sql = "SELECT db.other, x.k FROM db.src x JOIN db.src y ON x.k=y.k"
+    let tokens = lex(sql, "postgres")
+    index_column_identifiers(mut ctx, tokens)
+    analyze_from(mut ctx, tokens, 9, tokens.len(), .None)
+    assert ctx.nodes[0].name_spans == [tokens[11].span()]
+    assert ctx.nodes[1].name_spans == [tokens[16].span()]
+    assert rel_issue_span(ctx, tokens, "db.src") == .Some(Span { start: tokens[9].start, end: tokens[11].end })
+}
+
+test "text indexes leave later relation cursors independent of the first visible occurrence" {
+    let ctx = rel_context("postgres")
+    let sql = "SELECT "
+    for i in 0..24 { sql.push("$i AS v$i, ") }
+    sql.push(r#"1 /* tbl */ AS "t" FROM "tbl" a JOIN "tbl" b ON a.id = b.id"#)
+    ctx.diagnostic_sql = sql.clone()
+    ctx.diagnostic_offset = 19
+    let tokens = lex(sql, "postgres")
+    index_column_identifiers(mut ctx, tokens)
+    let first = sql.find(r#""tbl""#)?
+    let second = sql.find_from(r#""tbl""#, first + 5)?
+    assert column_text_start(ctx, ["tbl"]) == first
+    // A nonzero cursor resumes at its exact byte, even inside a comment.
+    let inside = 19 + sql.find("tbl")?
+    assert rel_find_occurrence(ctx, tokens, "tbl", inside) is .Some(found) &&
+        found.full == Span { start: inside, end: inside + 3 }
+    rel_source(mut ctx, tokens, "tbl", .Some("a"), .None)
+    rel_source(mut ctx, tokens, "tbl", .Some("b"), .None)
+    assert ctx.nodes[0].name_spans == [Span { start: 19 + first + 1, end: 19 + first + 4 }]
+    assert ctx.nodes[1].name_spans == [Span { start: 19 + second + 1, end: 19 + second + 4 }]
+}
+
+test "repeated quoted delimiters use the rendered identity for every relation component" {
+    for dialect in ["ansi", "snowflake"] {
+        let ctx = rel_context(dialect)
+        ctx.diagnostic_sql = r#""""""a"""""."""""b"""""."""""c""""" AS """""alias""""""#
+        let tokens = lex(ctx.diagnostic_sql, dialect)
+        analyze_from(mut ctx, tokens, 0, tokens.len(), .None)
+        assert ctx.nodes.len() == 1
+        assert ctx.nodes[0].qualified_name == .Some(r#"""a"".""b"".""c"""#)
+        assert ctx.nodes[0].name_spans.is_empty()
+        assert ctx.scopes[0].relations[0].alias == .Some(r#""""alias""""#)
+    }
+}

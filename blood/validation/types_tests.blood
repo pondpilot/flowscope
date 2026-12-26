@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "recursive types preserve generic boundaries and error tokens" {
+    check_val_accept("SELECT x::ARRAY<STRUCT<a INT, b ARRAY<INT>>> AS y FROM t", "generic")
+    check_val_accept("SELECT CAST(r AS STRUCT<id INT OPTIONS(description='column')>) FROM t", "bigquery")
+    check_val_error("SELECT flag::array < high AS b FROM t", "postgres", "Expected: >, found: AS")
+    check_val_error("SELECT x::array<array<array<int>>>[] FROM t", "postgres", "Expected: >, found: >>>")
+    check_val_error("SELECT CAST(x AS array<int>>) FROM t", "generic", "unmatched > after parsing data type ARRAY<INT>)")
+    check_val_error("SELECT CAST(x AS array<int>>[2])", "generic", "unmatched > after parsing data type ARRAY<INT>[2])")
+    check_val_error("SELECT x::struct<id int, amount decimal(10,-2)>> FROM s", "generic", "unmatched > after parsing data type STRUCT<id INT, amount DECIMAL(10,-2)>FROM")
+    check_val_error("SELECT struct < 3 FROM t", "bigquery", "Expected: a data type name, found: 3")
+    check_val_error("SELECT x::foo(a*b) FROM t", "postgres", "Expected: type modifiers, found: *")
+    check_val_error("SELECT CAST(x AS ARRAY(MYTYPE)) FROM t", "snowflake", "Expected: ), found: (")
+    check_val_error("SELECT x::INT[2.3] FROM t", "generic", "Expected: ], found: 2.3")
+    let deep = "SELECT x::"
+    for _ in 0..200 { deep.push("ARRAY<") }
+    deep.push("INT")
+    for _ in 0..200 { deep.push(">") }
+    check_val_error(deep, "generic", "recursion limit exceeded")
+}
+
+test "array dimensions make custom types usable as typed literals" {
+    for dialect in ["generic", "postgres", "redshift", "duckdb"] {
+        check_val_accept("SELECT foo[] 'value', foo[3] 'abc' AS result FROM tbl", dialect)
+        check_val_accept("SELECT s.foo(4)[] 'value' AS result FROM t", dialect)
+        check_val_error("SELECT s.foo(4) 'value' AS result FROM t", dialect, "end of statement, found: AS")
+    }
+    check_val_accept("SELECT ANY TYPE 'abc' AS t FROM x", "mysql")
+    check_val_accept("SELECT NESTED(x INT,y TEXT) 'val' AS n", "clickhouse")
+    check_val_accept("SELECT TABLE(x INT,y TEXT) 'val' AS n", "generic")
+}
+
+test "dialect-specific collection declarations use their own delimiters" {
+    check_val_accept("CREATE TABLE t (v Map(String, Array(Nullable(UInt64))), data Tuple(x Int32, y String))", "clickhouse")
+    check_val_accept("CREATE TABLE t (s STRUCT(a INT, b TEXT), v UNION(i INTEGER, s VARCHAR))", "duckdb")
+    check_val_accept("CREATE TABLE t (v Map(STRING, ARRAY<INT>), tags SET('a','b'))", "generic")
+    check_val_error("CREATE TABLE t (v MAP<STRING, INT>)", "generic", "Expected: (, found: <")
+    check_val_error("CREATE TABLE t (s STRUCT(a INT, b TEXT))", "bigquery", "after column definition, found: (")
+    check_val_error("CREATE TABLE t (v SET MASKING POLICY)", "snowflake", "Expected: (, found: MASKING")
+    check_val_error("CREATE TABLE t (v TEXT(500))", "mysql", "after column definition, found: (")
+}
+
+test "DuckDB checks a STRUCT delimiter before returning a field error" {
+    check_val_error("SELECT x::STRUCT(y) AS z", "duckdb", "Expected: ), found: AS at Line: 1, Column: 21")
+    check_val_error("SELECT x::STRUCT(y VARCHAR(x))", "duckdb", "Expected: literal int, found: x")
+    check_val_error("SELECT x::STRUCT(y NUMERIC(2.2,3))", "duckdb", "Expected: ), found: ,")
+    check_val_error("SELECT x::UNION(y)", "duckdb", "Expected: a data type name, found: )")
+    check_val_error("SELECT a::STRUCT(", "duckdb", "Expected: ), found: EOF")
+}
+
+test "typed STRUCT literals have positional fields" {
+    for dialect in ["generic", "databricks", "bigquery"] {
+        check_val_accept("SELECT STRUCT(x AS a, y AS b) FROM t", dialect)
+        check_val_accept("SELECT STRUCT<x INT, y STRING>(1, 'x') FROM t", dialect)
+        check_val_error("SELECT STRUCT<x INT>(1 AS x)", dialect, "Typed syntax does not allow AS")
+        check_val_error("SELECT STRUCT()", dialect, "Expected: an expression, found: )")
+        check_val_error("SELECT STRUCT<x INT>>(1)", dialect, "unmatched > in STRUCT literal")
+    }
+}
+
+test "numeric, character and time type parameters are validated" {
+    check_val_accept("SELECT x::DECIMAL(10,-2), t::TIMESTAMP(4) WITH TIME ZONE FROM data", "postgres")
+    check_val_accept("SELECT CAST(x AS CHAR VARYING(45 OCTETS)), CAST(y AS VARBINARY(MAX)) FROM data", "mssql")
+    check_val_accept("SELECT CAST(t AS DateTime64(3, 'UTC')) FROM data", "clickhouse")
+    check_val_error("SELECT CAST(x AS CHAR(f))", "mysql", "Expected: literal int, found: f")
+    check_val_error("SELECT CAST(x AS DECIMAL(10,1.5))", "generic", "Could not parse '1.5' as i64")
+    check_val_error("SELECT CAST(x AS DECIMAL(10,-a))", "generic", "Expected: number, found: a")
+    check_val_error("SELECT x::TIMESTAMP WITH LOCAL TIME ZONE FROM t", "postgres", "Expected: TIME, found: LOCAL")
+}

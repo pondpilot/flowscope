@@ -1,0 +1,281 @@
+namespace flowscope
+
+// A table's column names are alias candidates. Its name and the expressions
+// in clustering, row policy, and tag options are outside the identifier walk.
+priv fn rf_definition_open(tokens: Vec<Token>, name: u64, end: u64, dialect: str) -> u64 {
+    let i = qualified_end(tokens, name)
+    if i >= end { return end }
+    if dialect == "snowflake" {
+        if tokens[name].word("IDENTIFIER") && tokens[i].text == "(" { i = rf_close(tokens, i, end) + 1 }
+        // Snowflake permits table options both before and after the schema.
+        let first = i
+        while i < end && !tokens[i].word("AS") {
+            if tokens[i].text == "(" {
+                if i == first || !(tokens[i - 1].upper is "BY" | "ON" | "TAG" | "AT" | "BEFORE") { return i }
+                i = rf_close(tokens, i, end)
+            }
+            i += 1
+        }
+        return end
+    }
+    if dialect == "bigquery" && tokens[i].text == "-" { i = rf_bigquery_path(tokens, name, end).0 }
+    if i + 2 < end && tokens[i].word("PARTITION") && tokens[i + 1].word("OF") {
+        i = qualified_end(tokens, i + 2)
+    }
+    if i + 2 < end && tokens[i].word("ON") && tokens[i + 1].word("CLUSTER") { i += 3 }
+    if i + 1 < end && (tokens[i].upper is "LIKE" | "CLONE") { i = qualified_end(tokens, i + 1) }
+    if i < end && tokens[i].text == "(" { i } else { end }
+}
+
+priv fn rf_create(
+    doc: LintInput, rules: RfOptions, start: u64, end: u64, parent: RfScope, mut out: RfFindings
+) {
+    let tokens = doc.tokens
+    let depth = tokens[start].depth
+    let kind = start + 1
+    while kind < end {
+        if tokens[kind].word("POLICY") || tokens[kind].word("TRIGGER") {
+            rf_policy_trigger(doc, rules, kind, end, parent, mut out)
+            return
+        }
+        if tokens[kind].word("TABLE") || tokens[kind].word("VIEW") { break }
+        match tokens[kind].upper {
+            "OR" | "REPLACE" | "ALTER" | "TEMP" | "TEMPORARY" | "TRANSIENT" | "EXTERNAL" | "MATERIALIZED" |
+            "UNLOGGED" | "GLOBAL" | "LOCAL" | "SECURE" | "DYNAMIC" | "ICEBERG" | "CONSTRAINT" |
+            "VOLATILE" => kind += 1,
+            _ => return,
+        }
+    }
+    if kind >= end || tokens[start].word("ALTER") { return }
+    let name = kind + 1
+    if name + 2 < end && tokens[name].word("IF") && tokens[name + 2].word("EXISTS") { name += 3 }
+    if tokens[kind].word("TABLE") {
+        let open = rf_definition_open(tokens, name, end, rules.dialect)
+        if open < end { rf_column_aliases(tokens, open + 1, rf_close(tokens, open, end), true, rules, mut out) }
+    }
+    for i in kind + 1..end {
+        if tokens[i].depth != depth { continue }
+        if (tokens[i].upper is "SELECT" | "VALUES") && !tokens[i - 1].word("FOR") {
+            out.pending.push(RfTask { start: i, end, scope: parent.clone() })
+            return
+        }
+        if tokens[i].word("AS") && i + 1 < end && (rf_query_at(tokens, i + 1, end) || tokens[i + 1].text == "(") {
+            out.pending.push(RfTask { start: i + 1, end, scope: parent.clone() })
+            return
+        }
+    }
+}
+
+priv fn rf_copy_name(tokens: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if first >= end { return }
+    if tokens[first].text == "@" {
+        let stage = "@"
+        let stop = first + 1
+        while stop < end && tokens[stop].start == tokens[stop - 1].end && tokens[stop].text != ")" {
+            if tokens[stop].text == "." {
+                rf_identifier(stage, 0, .Other, rules, mut out)
+                stage = ""
+            } else {
+                stage.push(tokens[stop].text)
+            }
+            stop += 1
+        }
+        if !stage.is_empty() { rf_identifier(stage, 0, .Other, rules, mut out) }
+    } else if tokens[first].kind == "string" {
+        rf_candidate(tokens[first], .Other, rules, mut out)
+    } else {
+        let stop = std.num.min(end, qualified_end(tokens, first))
+        for i in first..stop {
+            if tokens[i].ident() { rf_candidate(tokens[i], .Other, rules, mut out) }
+        }
+    }
+}
+
+priv fn rf_copy(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start + 1 >= end { return }
+    if !tokens[start + 1].word("INTO") {
+        if tokens[start + 1].text == "(" {
+            rf_copy_query(tokens, start + 1, end, mut out)
+        } else {
+            rf_copy_name(tokens, start + 1, end, rules, mut out)
+        }
+        return
+    }
+    let target = start + 2
+    let depth = tokens[start].depth
+    let from = rf_next_keyword(tokens, target, end, depth, "FROM")
+    rf_copy_name(tokens, target, from, rules, mut out)
+    if from + 1 >= end { return }
+    // Snowflake loads may wrap stage references in a transformation SELECT.
+    // When unloading into a location the SELECT is an ordinary source query.
+    if tokens[from + 1].text == "(" {
+        if tokens[target].text == "@" || tokens[target].text.contains("://") {
+            rf_copy_query(tokens, from + 1, end, mut out)
+            return
+        }
+        from = rf_next_keyword(tokens, from + 2, end, depth + 1, "FROM")
+    }
+    rf_copy_name(tokens, from + 1, end, rules, mut out)
+}
+
+priv fn rf_copy_query(tokens: Vec<Token>, open: u64, end: u64, mut out: RfFindings) {
+    out.pending.push(RfTask {
+        start: open + 1, end: rf_close(tokens, open, end), scope: RfScope { names: .Ctes },
+    })
+}
+
+priv fn rf_task(doc: LintInput, rules: RfOptions, task: RfTask, mut out: RfFindings) {
+    let tokens = doc.tokens
+    let start = task.start
+    let end = task.end
+    while start < end && tokens[start].text == "(" && rf_close(tokens, start, end) == end - 1 {
+        start += 1
+        end -= 1
+    }
+    if start < end && tokens[start].word("WITH") {
+        start = rf_ctes(tokens, start, end, task.scope, rules, mut out)
+    }
+    if start >= end || task.scope.names == .Ctes { return }
+    match tokens[start].upper {
+        "SELECT" | "VALUES" | "(" | "FROM" => rf_query(doc, rules, start, end, task.scope, task.orders, mut out),
+        "CREATE" | "ALTER" => rf_create(doc, rules, start, end, task.scope, mut out),
+        "INSERT" | "REPLACE" => rf_insert(doc, rules, start, end, task.scope, mut out),
+        "UPDATE" | "DELETE" => rf_update_delete(doc, rules, start, end, task.scope, mut out),
+        "MERGE" => rf_merge(doc, rules, start, end, task.scope, mut out),
+        "COPY" => rf_copy(tokens, start, end, rules, mut out),
+        "SHOW" if start + 1 < end && tokens[start + 1].word("TBLPROPERTIES") => {
+            for i in start + 2..end {
+                if tokens[i].ident() { rf_candidate(tokens[i], .Other, rules, mut out) }
+            }
+        },
+        _ => (),
+    }
+}
+
+// BigQuery and ClickHouse parser recovery folds escaped delimiters and
+// punctuation to underscores. Keep the original source and byte offsets.
+priv fn rf_recover_names(mut tokens: Vec<Token>) {
+    for token in mut tokens {
+        if token.kind != "quoted" { continue }
+        let delimiter = token.text[..1]
+        let value = unquote(token.text)
+        if !value.contains(delimiter) { continue }
+        let normalized = std.bytes.Bytes.new()
+        let alnum = false
+        for ch in value.chars() {
+            if ch < 128 && std.text.is_ascii_alnum(ch.to_u8()) {
+                normalized.push_byte(std.text.ascii_lower(ch.to_u8()))
+                alnum = true
+            } else {
+                normalized.push_byte('_')
+            }
+        }
+        let name = if alnum { normalized.to_str() ?? "" } else { "escaped_identifier" }
+        token.text = "$delimiter$name$delimiter"
+        token.upper = upper(token.text)
+    }
+}
+
+pub fn lint_rf(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokens.is_empty() { return }
+    if (doc.dialect is "bigquery" | "clickhouse") && doc.sql.contains("\\") &&
+        (doc.tokens.any { t => t.kind == "quoted" && t.text.contains("\\${t.text[..1]}") }) {
+        let parsed = doc.clone()
+        rf_recover_names(mut parsed.tokens)
+        rf_statements(parsed, mut issues)
+    } else {
+        rf_statements(doc, mut issues)
+    }
+}
+
+// Recovery may report one range for several parsed statements (e.g. a
+// T-SQL #temp batch). Repeated copies of the same source can also share
+// ranges. Detect using the individual statements, retaining the entire
+// reported range for RF04 and RF06 edits.
+priv fn rf_batch_parts(tokens: [Token], start: u64, end: u64) -> Vec<Span> {
+    let parts: Vec<Span> = []
+    let first = start
+    for i in start..=end {
+        if i != end && (tokens[i].depth != 0 || tokens[i].text != ";") { continue }
+        if first < i { parts.push(Span { start: first, end: i }) }
+        first = i + 1
+    }
+    move parts
+}
+
+// A gap other than semicolons indicates recovery from individual statement
+// slices. BigQuery's variable lookup reparses the whole document, while the
+// T-SQL parser can consume a final GO as an alias only on a full parse.
+priv fn rf_complete_source(doc: LintInput, end: u64) -> bool {
+    let span: u64 = 0
+    for i in 0..end {
+        if doc.tokens[i].text == ";" { continue }
+        let at = doc.tokens[i].start
+        while span < doc.spans.len() && doc.spans[span].end <= at { span += 1 }
+        if span == doc.spans.len() || doc.spans[span].start > at { return false }
+    }
+    true
+}
+
+// Nested queries are queued only after the entire enclosing FROM list is known.
+priv fn rf_statements(doc: LintInput, mut issues: Vec<Issue>) {
+    let rules = rf_options(doc)
+    if doc.spans.is_empty() {
+        if rf_spark_options(doc.sql, rules) {
+            rf_finish(doc, rules, 0, Span { start: 0, end: doc.sql.len() },
+                0, doc.tokens.len(), RfFindings {}, mut issues)
+        }
+        return
+    }
+    let tokens = doc.tokens
+    rules.trailing_go = rules.dialect == "mssql" && tokens[tokens.len() - 1].word("GO") &&
+        rf_complete_source(doc, tokens.len() - 1)
+    let declarations = rules.dialect == "bigquery" && (tokens.any { token => token.word("DECLARE") }) &&
+        rf_complete_source(doc, tokens.len())
+    let cursor: u64 = 0
+    let batch_index: u64 = 0
+    let batch_start: u64 = 0
+    let parts: Vec<Span> = []
+    for index in 0..doc.spans.len() {
+        let span = doc.spans[index]
+        if index == 0 || doc.spans[index - 1] != span {
+            batch_start = lint_seek(tokens, span.start, cursor)
+            cursor = lint_seek(tokens, span.end, batch_start)
+            batch_index = index
+            parts.clear()
+            if index + 1 < doc.spans.len() && doc.spans[index + 1] == span {
+                parts = rf_batch_parts(tokens, batch_start, cursor)
+                // Recovery shares one raw range. A span merged from several
+                // raw ranges is a compound statement repeated across files.
+                if parts.len() > 1 && statement_spans(doc.sql[span.start..span.end], rules.dialect).len() > 1 {
+                    parts.clear()
+                }
+            }
+        }
+        let start = batch_start
+        let end = cursor
+        if parts.len() > 1 {
+            let part = parts[(index - batch_index) % parts.len()]
+            start = part.start
+            end = part.end
+        }
+        while end > start && tokens[end - 1].text == ";" { end -= 1 }
+        if start >= end { continue }
+        if declarations && tokens[start].word("DECLARE") {
+            let name = start + 1
+            while name < end && tokens[name].ident() {
+                let _ = rules.declared.insert(upper(unquote(tokens[name].text)))
+                if name + 1 >= end || tokens[name + 1].text != "," { break }
+                name += 2
+            }
+            continue
+        }
+        let out = RfFindings {}
+        out.pending.push(RfTask { start, end, scope: RfScope {} })
+        while !out.pending.is_empty() {
+            let task = out.pending.pop() ?? break
+            rf_task(doc, rules, task, mut out)
+        }
+        rf_finish(doc, rules, index, span, batch_start, cursor, move out, mut issues)
+    }
+}

@@ -1,0 +1,72 @@
+namespace flowscope
+
+priv fn debug_unicode_in(ranges: [regex.Chars], c: u32) -> bool {
+    let i = ranges.partition_point { range => range.hi <= c.to_u64() }
+    i < ranges.len() && ranges[i].lo <= c.to_u64()
+}
+
+// The regex package uses Unicode 16 and Rust's Debug uses Unicode 17.
+// Inclusive ranges added to the printable set in UCD 17.0, obtained by
+// subtracting General_Category C, Z and Grapheme_Extend from new assignments.
+// Verify against Rust 1.95 per plane p = 0..17. Format a string collected
+// from (p*65536..(p+1)*65536).filter_map(char::from_u32) with {:?} and
+// compare every byte to rust_debug_push_quoted for the same input.
+priv const DEBUG_PRINTABLE_17: [(u32, u32); 49] = [
+    (0x88f, 0x88f), (0xc5c, 0xc5c), (0xcdc, 0xcdc), (0x20c1, 0x20c1),
+    (0x2b96, 0x2b96), (0xa7ce, 0xa7cf), (0xa7d2, 0xa7d2), (0xa7d4, 0xa7d4),
+    (0xa7f1, 0xa7f1), (0xfbc3, 0xfbd2), (0xfd90, 0xfd91), (0xfdc8, 0xfdce),
+    (0x10940, 0x10959), (0x10ec5, 0x10ec7), (0x10ed0, 0x10ed8), (0x11b61, 0x11b61),
+    (0x11b65, 0x11b65), (0x11b67, 0x11b67), (0x11db0, 0x11ddb), (0x11de0, 0x11de9),
+    (0x16ea0, 0x16eb8), (0x16ebb, 0x16ed3), (0x16ff2, 0x16ff6), (0x187f8, 0x187ff),
+    (0x18d09, 0x18d1e), (0x18d80, 0x18df2), (0x1ccfa, 0x1ccfc), (0x1ceba, 0x1ced0),
+    (0x1cee0, 0x1cef0), (0x1e6c0, 0x1e6de), (0x1e6e0, 0x1e6e2), (0x1e6e4, 0x1e6e5),
+    (0x1e6e7, 0x1e6ed), (0x1e6f0, 0x1e6f4), (0x1e6fe, 0x1e6ff), (0x1f6d8, 0x1f6d8),
+    (0x1f777, 0x1f77a), (0x1f8d0, 0x1f8d8), (0x1fa54, 0x1fa57), (0x1fa8a, 0x1fa8a),
+    (0x1fa8e, 0x1fa8e), (0x1fac8, 0x1fac8), (0x1facd, 0x1facd), (0x1faea, 0x1faea),
+    (0x1faef, 0x1faef), (0x1fbfa, 0x1fbfa), (0x2b73a, 0x2b73f), (0x2cea2, 0x2cead),
+    (0x323b0, 0x33479),
+]
+
+priv fn debug_new_printable(c: u32) -> bool {
+    let i = DEBUG_PRINTABLE_17.partition_point { range => range.1 < c }
+    i < DEBUG_PRINTABLE_17.len() && DEBUG_PRINTABLE_17[i].0 <= c
+}
+
+// Decode the Unicode ranges at most once per render, and only when a nested
+// string contains non-ASCII text. Serde diagnostics use the same quoting.
+priv struct RustDebug {
+    controls: buf<regex.Chars> = std.buf.new()
+    extensions: buf<regex.Chars> = std.buf.new()
+}
+
+// On overflow the caller discards the partial output. Escapes can be much
+// larger than their source, so enforce the byte budget while writing.
+priv fn rust_debug_push_quoted(mut debug: RustDebug, mut out: str, value: str, limit: u64) -> bool {
+    if out.len() + value.len() + 2 > limit { return false }
+    if debug.controls.len() == 0 && !value.is_ascii() {
+        debug.controls = regex.ucd.general_ranges("C")
+        debug.extensions = regex.ucd.lookup_script_chars("Grapheme_Extend") ?? std.buf.new()
+    }
+    out.push("\"")
+    for c in value.chars() {
+        match c {
+            0 => out.push("\\0")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            _ if c < 32 || c == 127 || (c >= 128 && (std.text.is_whitespace(c) ||
+                (debug_unicode_in(debug.controls.view_of(), c) && !debug_new_printable(c)) ||
+                debug_unicode_in(debug.extensions.view_of(), c))) => {
+                out.push("\\u{")
+                out.push_hex_u64(c.to_u64(), 0)
+                out.push("}")
+            }
+            _ => out.push_char(c)
+        }
+        if out.len() >= limit { return false }
+    }
+    out.push("\"")
+    true
+}

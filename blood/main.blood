@@ -1,0 +1,24 @@
+namespace flowscope
+
+/// One request on stdin and one response on stdout. CLI and library callers
+/// share validation, offset conversion and response serialization.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let command = if args.is_empty() { "analyze" } else { args[0].clone() }
+    let operation = match command {
+        "analyze" => ANALYZE
+        "completion-context" => COMPLETION_CONTEXT
+        "completion-items" => COMPLETION_ITEMS
+        "split" => SPLIT
+        "extract-tables" => EXTRACT_TABLES
+        _ => {
+            std.sys.Stdio.eprintln("Usage: flowscope [analyze|completion-context|completion-items|split|extract-tables] < request.json")
+            return if command == "--help" || command == "-h" { 0 } else { 2 }
+        }
+    }
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let response = request_json(operation, std.time.wall_ns(), input)
+    response.push("\n")
+    std.sys.Stdio.write_out(response)?
+    0
+}

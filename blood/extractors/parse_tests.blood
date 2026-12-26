@@ -1,0 +1,266 @@
+namespace flowscope
+
+test "parse_sql returns significant tokens and document byte ranges" {
+    let sql = "-- 🌱\n SELECT 'one;two' FROM café; /* note */ SELECT * FROM orders; "
+    let statements = parse_sql(sql)?
+    assert statements.len() == 2
+    let a = statements[0].span
+    let b = statements[1].span
+    assert sql[a.start..a.end] == "SELECT 'one;two' FROM café"
+    assert sql[b.start..b.end] == "SELECT * FROM orders"
+    for statement in statements {
+        assert statement.kind == "SELECT"
+        assert statement.tokens.len() == 4
+        for t in statement.tokens { assert sql[t.start..t.end] == t.text }
+    }
+    assert extract_tables(statements) == ["café", "orders"]
+    assert parse_sql(" -- nothing\n ; /* here */ ; ")?.is_empty()
+}
+
+test "parse_sql fails the entire batch at the first syntax error" {
+    let .Err(e) = try parse_sql("SELECT * FROM") else { assert false; return }
+    assert e.message == "sql parser error: Expected: identifier, found: EOF"
+    assert e.legacy_message() == "Parse error: Parse error: sql parser error: Expected: identifier, found: EOF"
+    let .Err(second) = try parse_sql("SELECT 1;\n   SELECT * FROM 234") else { assert false; return }
+    assert second.message == "sql parser error: Expected: identifier, found: 234 at Line: 2, Column: 18"
+    let .Err(end) = try parse_sql("SELECT '🌱'; SELECT * FROM ; SELECT * FROM skipped") else { assert false; return }
+    assert end.legacy_message() == "Parse error: Parse error at line 1, column 27: sql parser error: Expected: identifier, found: ; at Line: 1, Column: 27"
+    assert (try parse_sql("SELECT * FROM foo; /* missing end")).is_err()
+}
+
+test "parse_sql reports lexical errors against the entire input" {
+    let .Err(e) = try parse_sql("SELECT * FROM 123; SELECT '") else { assert false; return }
+    assert e.message == "sql parser error: Unterminated string literal at Line: 1, Column: 27"
+    let .Err(block) = try parse_sql("SELECT a FROM t /* unterminated ") else { assert false; return }
+    assert block.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 33"
+    let .Err(tail) = try parse_sql("SELECT 1; /* open\n") else { assert false; return }
+    assert tail.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 2, Column: 1"
+    let .Err(comment) = try parse_sql("/* open") else { assert false; return }
+    assert comment.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 8"
+}
+
+test "parse_sql consumes procedure bodies without analyzer recovery" {
+    let sql = "SELECT * FROM visible; CREATE PROCEDURE p AS SELECT 1; SELECT * FROM hidden;"
+    let statements = parse_sql(sql)?
+    assert statements.len() == 2
+    assert statements[1].kind == "CREATE_PROCEDURE"
+    assert statements[1].span.end == sql.len() - 1
+    assert extract_tables(statements) == ["visible"]
+    let block = parse_sql("CREATE PROCEDURE p AS BEGIN SELECT 1; END; SELECT * FROM visible;")?
+    assert block.len() == 2 && extract_tables(block) == ["visible"]
+    let .Err(e) = try parse_sql("CREATE PROCEDURE p AS SELECT 1; SELECT 2") else { assert false; return }
+    assert e.message == "sql parser error: Expected: ;, found: EOF"
+    let loop_body = parse_sql("WHILE 1=1 SELECT * FROM a; SELECT * FROM b;")?
+    assert loop_body.len() == 1 && extract_tables(loop_body).is_empty()
+    let trigger = "CREATE TRIGGER p ON t AFTER INSERT AS SELECT 1; SELECT * FROM names;"
+    let parsed = parse_sql_with_dialect(trigger, "mssql")?
+    assert parsed.len() == 1 && parsed[0].span.end == trigger.len() - 1
+    assert extract_tables(parsed).is_empty()
+}
+
+test "parse_sql preserves dialect-specific batch and comment tokens" {
+    let .Err(batch) = try parse_sql_with_dialect("SELECT * FROM foo\nGO\nSELECT * FROM bar", "mssql") else {
+        assert false
+        return
+    }
+    assert batch.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 3, Column: 1"
+    let sql = "SELECT 1; # comment\nSELECT * FROM t"
+    let .Err(hash) = try parse_sql(sql) else { assert false; return }
+    assert hash.message == "sql parser error: Expected: an SQL statement, found: # at Line: 1, Column: 11"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["t"]
+}
+
+test "parse_sql preserves SQL Server IF chains with internal separators" {
+    let sql = "IF (1>1) PRINT 'A'; ELSE IF (2>2) PRINT 'B'; ELSE PRINT 'D'; SELECT * FROM foo;"
+    let statements = parse_sql_with_dialect(sql, "mssql")?
+    assert statements.len() == 2 && extract_tables(statements) == ["foo"]
+    let first = statements[0]
+    assert sql[first.span.start..first.span.end].ends_with("ELSE PRINT 'D'")
+    assert first.tokens.filter { t => t.text == ";" }.len() == 2
+    let block = "IF 1=1 BEGIN SELECT * FROM a; SELECT * FROM b; END ELSE SELECT * FROM c; SELECT * FROM d;"
+    assert extract_tables(parse_sql_with_dialect(block, "mssql")?) == ["d"]
+}
+
+test "parse_sql keeps the whitespace needed to recognize a MySQL line comment" {
+    let comment = parse_sql_with_dialect("SELECT 1 -- ", "mysql")?
+    assert comment.len() == 1 && comment[0].tokens.len() == 2
+    assert comment[0].span.end == 11
+    let sql = "SELECT * FROM users --\n; SELECT * FROM logs;"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["users", "logs"]
+    assert (try parse_sql_with_dialect("SELECT 1 --", "mysql")).is_err()
+    assert (try parse_sql_with_dialect("SELECT 1 --;", "mysql")).is_err()
+}
+
+test "parse_sql preserves statement boundaries and diagnostics in executable comments" {
+    let sql = "/*!50001 SELECT * FROM a; SELECT * FROM b */; SELECT * FROM c"
+    let statements = parse_sql_with_dialect(sql, "mysql")?
+    assert statements.len() == 3 && extract_tables(statements) == ["a", "b", "c"]
+    assert sql[statements[0].span.start..statements[0].span.end] == "SELECT * FROM a"
+    assert sql[statements[1].span.start..statements[1].span.end] == "SELECT * FROM b"
+    for stmt in statements {
+        for token in stmt.tokens { assert sql[token.start..token.end] == token.text }
+    }
+    let single = "/* before */ /*!50000 SELECT id FROM users */ /* trailing */ ;"
+    let wrapped = parse_sql_with_dialect(single, "mysql")?[0].span
+    assert single[wrapped.start..wrapped.end] == "/*!50000 SELECT id FROM users */ /* trailing */"
+    let mixed = parse_sql("SELECT 1 /*! ; SELECT 2 */; /*! SELECT 3 */;")?
+    assert mixed.len() == 3 && mixed[0].span.end == 8
+    assert parse_sql("/*!*/;")?.is_empty()
+    let .Err(e) = try parse_sql("/*!50100 SELECT * FROM 123 */") else { assert false; return }
+    assert e.message == "sql parser error: Expected: identifier, found: 123 at Line: 1, Column: 16"
+    let .Err(utf) = try parse_sql("/*!50001 SELECT '🌱' FROM 234 */") else { assert false; return }
+    assert utf.message == "sql parser error: Expected: identifier, found: 234 at Line: 1, Column: 18"
+    let .Err(next) = try parse_sql("/*!50001 SELECT '🌱'\nFROM 234 */") else { assert false; return }
+    assert next.message == "sql parser error: Expected: identifier, found: 234 at Line: 2, Column: 6"
+    let nested = "/*!50001 SELECT 1 /* comment */ FROM 0 */"
+    let .Err(inner) = try parse_sql_with_dialect(nested, "mysql") else { assert false; return }
+    assert inner.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 22"
+}
+
+test "parse_sql leaves COPY payloads and consumed delimiters inside their statements" {
+    let sql = "COPY t FROM STDIN;\n1\tfirst\n2\tsecond\n\\.; SELECT * FROM visible;"
+    let statements = parse_sql_with_dialect(sql, "postgres")?
+    assert statements.len() == 2 && statements[0].kind == "COPY"
+    assert sql[statements[0].span.start..statements[0].span.end].ends_with("\\.")
+    assert extract_tables(statements) == ["visible"]
+    let header = "COPY t FROM STDIN;"
+    assert parse_sql_with_dialect(header, "postgres")?[0].span.end == header.len()
+    let copy = "COPY INTO @stage FROM t; SELECT 2"
+    let .Err(e) = try parse_sql_with_dialect(copy, "snowflake") else { assert false; return }
+    assert e.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 1, Column: 26"
+    let separate = "COPY INTO @stage FROM t;; SELECT 2"
+    let parsed = parse_sql_with_dialect(separate, "snowflake")?
+    assert parsed.len() == 2 && separate[..parsed[0].span.end] == "COPY INTO @stage FROM t;"
+}
+
+test "parse_sql rolls malformed Redshift UNLOAD options back to their first keyword" {
+    let base = "unload ('select * from venue')\nto 's3://bucket/venue/'\niam_role default\n"
+    for option in ["fixedwidth 'id:3,name:9'", "DELIMITER \"\"\"\"", "ROWGROUPSIZE $1 MB MAXFILESIZE :size GB"] {
+        let parsed = parse_sql_with_dialect("$base$option", "redshift")?
+        assert parsed.len() == 1 && parsed[0].kind == "UNLOAD"
+        assert extract_tables(parsed).is_empty()
+    }
+    let .Err(width) = try parse_sql_with_dialect("${base}fixedwidth as 'id:3,name:9'", "redshift") else {
+        assert false; return
+    }
+    assert width.message == "sql parser error: Expected: end of statement, found: fixedwidth at Line: 4, Column: 1"
+    for literal in [r"$$1$$", "0xFF", ":3L"] {
+        let .Err(size) = try parse_sql_with_dialect("${base}ROWGROUPSIZE $literal MB", "redshift") else {
+            assert false; return
+        }
+        assert size.message == "sql parser error: Expected: end of statement, found: ROWGROUPSIZE at Line: 4, Column: 1"
+    }
+}
+
+test "COPY character errors report the decoded value" {
+    let sql = r"COPY t TO 'file' WITH (DELIMITER '\bab')"
+    let .Err(error) = try parse_sql_with_dialect(sql, "redshift") else { assert false; return }
+    assert error.message == "sql parser error: Expect a char, found \"\\u{8}ab\" at Line: 1, Column: 34"
+}
+
+test "parse_sql_with_dialect accepts the public parser examples" {
+    let pg = parse_sql_with_dialect("SELECT * FROM users WHERE name ILIKE '%test%'", "postgres")?
+    assert extract_tables(pg) == ["users"]
+    let sf = parse_sql_with_dialect("SELECT * FROM db.schema.table", "snowflake")?
+    assert extract_tables(sf) == ["db.schema.table"]
+    let bq = parse_sql_with_dialect("SELECT * FROM `project.dataset.table`", "bigquery")?
+    assert extract_tables(bq) == ["`project`.`dataset`.`table`"]
+    let server = parse_sql_with_dialect("SELECT * FROM [my db]..[users]", "mssql")?
+    assert extract_tables(server) == ["[my db]..[users]"]
+}
+
+test "parse_sql delegates parser retries to shared validation" {
+    let json = parse_sql("SELECT usage_metadata ? 'pipeline_id' FROM ledger.usage_line_item")?
+    let cast = parse_sql("SELECT workspace_id::text FROM ledger.usage_line_item")?
+    assert extract_tables(json) == ["ledger.usage_line_item"]
+    assert extract_tables(cast) == ["ledger.usage_line_item"]
+    assert parse_sql_with_dialect("SELECT widget.id,\nwidget.name,\nFROM widget", "ansi")?.len() == 1
+    assert parse_sql_with_dialect("SELECT a + N 'b' + N 'c' FROM tbl;", "ansi")?.len() == 1
+    let raw = parse_sql_with_dialect(r#"SELECT r'Tricky "quote', r"Not-so-tricky \"quote""#, "bigquery")?
+    assert raw.len() == 1
+    let escaped = parse_sql_with_dialect(r"SELECT `\`a`.col1 FROM tab1 as `\`A`", "bigquery")?
+    assert extract_tables(escaped) == ["tab1"]
+    let ch = parse_sql_with_dialect("SELECT \"\\\"`a`\"\"\".col1,\nFROM tab1 as `\"\\`a``\"`", "clickhouse")?
+    assert extract_tables(ch) == ["tab1"]
+}
+
+test "parse_sql keeps original UTF-8 offsets across token rewrites" {
+    let sql = "-- 🌱\nSELECT r\"a'b\\\"c\" FROM `café`; SELECT * FROM `résumé`"
+    let batch = parse_sql_with_dialect(sql, "bigquery")?
+    assert extract_tables(batch) == ["`café`", "`résumé`"]
+    let literal = batch[0].tokens[1]
+    assert sql[literal.start..literal.end] == r#"r"a'b\"c""#
+    assert sql[batch[1].span.start..batch[1].span.end] == "SELECT * FROM `résumé`"
+    let national = "-- 🌱\nSELECT a + N 'text' + N 'more' FROM \"é\"; SELECT * FROM \"résumé\""
+    let ansi = parse_sql_with_dialect(national, "ansi")?
+    let merged = ansi[0].tokens[3]
+    assert merged.text == "N'text'" && national[merged.start..merged.end] == "N 'text'"
+    assert extract_tables(ansi) == ["\"é\"", "\"résumé\""]
+}
+
+test "parse_sql requires one successful fallback for the entire document" {
+    let mixed = "SELECT data ? 'x' FROM t; SELECT * FROM `u`;"
+    let .Err(e) = try parse_sql(mixed) else { assert false; return }
+    assert e.message == "sql parser error: Expected: end of statement, found: ? at Line: 1, Column: 13"
+    let sql = "SELECT 0; SELECT payload ?| array['id'] FROM t"
+    let statements = parse_sql(sql)?
+    let op = statements[1].tokens[2]
+    assert op.text == "?|" && sql[op.start..op.end] == "?|"
+    let .Err(comment) = try parse_sql("SELECT x::int FROM a; /* open") else { assert false; return }
+    assert comment.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 30"
+    let raw = r#"SELECT r"a\"b" FROM logs; SELECT * FROM;"#
+    let .Err(quoted) = try parse_sql_with_dialect(raw, "bigquery") else { assert false; return }
+    assert quoted.message == "sql parser error: Unterminated string literal at Line: 1, Column: 15"
+}
+
+test "parse_sql retries executable comments as ordinary PostgreSQL comments" {
+    let sql = "/*! SELECT * FROM t */; SELECT data ? 'id' FROM docs"
+    let batch = parse_sql(sql)?
+    assert batch.len() == 1 && extract_tables(batch) == ["docs"]
+    assert batch[0].dialect == "postgres"
+    assert sql[batch[0].span.start..batch[0].span.end] == "SELECT data ? 'id' FROM docs"
+    assert parse_sql("/*! SELECT data ? 'id' FROM docs */")?.is_empty()
+    let comment = parse_sql("/* :: */ SELECT a <+> b FROM docs")?
+    assert comment[0].dialect == "postgres" && comment[0].span.start == 9
+    assert extract_tables(comment) == ["docs"]
+}
+
+test "parse_sql classifies common query forms even when table extraction is empty" {
+    let statements = parse_sql("CREATE TABLE users_backup AS SELECT * FROM users; SELECT id FROM users UNION ALL SELECT id FROM admins")?
+    assert statements[0].kind == "CREATE_TABLE_AS"
+    assert statements[1].kind == "UNION"
+    assert extract_tables(statements) == ["users", "admins"]
+    assert parse_sql("SELECT 1")?.len() == 1
+    assert parse_sql("SELECT * FROM users; SELECT * FROM orders;")?.len() == 2
+}
+
+test "parse_sql classifies single and batched statements in the effective dialect" {
+    // DuckDB parses CREATE FUNCTION as a macro, which the analyzer labels UNKNOWN.
+    let sql = "CREATE FUNCTION add1(x) AS x + 1"
+    assert parse_sql_with_dialect(sql, "duckdb")?[0].kind == "UNKNOWN"
+    let batch = parse_sql_with_dialect("$sql; SELECT * FROM things", "duckdb")?
+    assert batch[0].kind == "UNKNOWN" && batch[1].kind == "SELECT"
+    assert extract_tables(batch) == ["things"]
+    let function = parse_sql("CREATE FUNCTION f() RETURNS INT AS 'hello' LANGUAGE SQL")?
+    assert function[0].kind == "CREATE_FUNCTION"
+    // A PostgreSQL retry changes the AST of earlier statements too.
+    assert parse_sql("SHOW STATUS")?[0].kind == "UNKNOWN"
+    let retry = parse_sql("SHOW STATUS; SELECT data ? 'id' FROM docs")?
+    assert retry[0].dialect == "postgres" && retry[0].kind == "SHOW"
+}
+
+test "ParseError reads line and column together with optional whitespace" {
+    assert extract_message_position("Error at Line:1,Column:5") == .Some((1, 5))
+    assert extract_message_position("Error at Line:  42 ,  Column:   99") == .Some((42, 99))
+    assert extract_message_position("Error at Line: 99999, Column: 88888") == .Some((99999, 88888))
+    for invalid in ["Unexpected token", "Line: 1", "Column: 5", "Column: 2, Line: 1",
+                    "Line: abc, Column: 5", "Line: 1, Column: xyz", "Line: , Column: ", "Line: -1, Column: -5"] {
+        assert extract_message_position(invalid).is_none()
+    }
+    assert extract_message_position("Line: 18446744073709551616, Column: 1 at Line: 1, Column: 11").is_none()
+}
+
+test "ParseError uses the first position even if it belongs to a quoted token" {
+    let .Err(e) = try parse_sql("SELECT 1; 'Line:2,Column:5'") else { assert false; return }
+    assert e.legacy_message() == "Parse error: Parse error at line 2, column 5: sql parser error: Expected: an SQL statement, found: 'Line:2,Column:5' at Line: 1, Column: 11"
+}

@@ -1,0 +1,131 @@
+namespace flowscope
+
+test "quantified comparisons distinguish a subquery from a parenthesized value" {
+    check_val_accept("SELECT x = ANY(SELECT y FROM t).value AS yes", "generic")
+    check_val_accept("SELECT x = ALL(SELECT 1)[2] AS yes", "postgres")
+    check_val_accept("SELECT x = SOME(SELECT 1) COLLATE x.y = t.z AS yes FROM t", "mysql")
+    check_val_accept("SELECT x = ANY(vals) AS result FROM tbl t", "mssql")
+    check_val_accept("SELECT NULL = ANY(a ILIKE ANY (flag, t.zz)) AS result FROM tbl t", "postgres")
+    check_val_accept("SELECT COALESCE(a = all((select b)) collate x.y = t.z,t.a) AS r FROM tbl t", "duckdb")
+    check_val_error("SELECT x = ANY((SELECT 1))[2] AS f", "generic", "No infix parser for token LBracket")
+    check_val_error("SELECT x = ALL((SELECT 1)) COLLATE x AS f", "postgres", "keyword: COLLATE")
+}
+
+test "function names can also be reserved expression names" {
+    for dialect in ["generic", "postgres", "mysql", "mssql", "duckdb", "bigquery"] {
+        check_val_accept("SELECT ARRAY(with), ARRAY(select, y), CAST(), TRY_CAST(x,y) FROM t", dialect)
+        check_val_accept("SELECT case(x) + case(z), CASE WHEN x THEN case(y) ELSE 0 END FROM t", dialect)
+        check_val_accept("SELECT {fn SUM(x)}, {d '2025-01-01'} FROM t", dialect)
+    }
+    check_val_error("SELECT CAST(x", "generic", "Expected: AS, found: EOF")
+    check_val_error("SELECT CAST(x AS DATE FORMAT fmt)", "generic", "Expected: a concrete value, found: fmt")
+    check_val_error("SELECT ARRAY(with)", "snowflake", "Expected: identifier, found: )")
+    check_val_accept("SELECT MATCH(x,y) AGAINST ('needle' IN BOOLEAN MODE) FROM t", "mysql")
+    check_val_accept("SELECT MAP {t.x:t.y, t.a:t.b} FROM t", "duckdb")
+}
+
+test "the collation suffix attaches to a prefix, before field access" {
+    check_val_accept("SELECT (t.x) COLLATE c AS b FROM t", "generic")
+    check_val_accept("SELECT x COLLATE schema.name AS label FROM t", "postgres")
+    check_val_error("SELECT t.x COLLATE c AS b FROM t", "generic", "end of statement, found: c")
+    check_val_error("SELECT t.x COLLATE c AS b FROM t", "postgres", "keyword: COLLATE")
+    check_val_error("SELECT BINARY t.x COLLATE abc AS result FROM tbl t", "mysql", "end of statement, found: abc")
+    check_val_error("SELECT DATE '2025-01-01' COLLATE n FROM t", "generic", "end of statement, found: n")
+}
+
+test "BINARY precision is a literal unsigned integer" {
+    for precision in ["3.5", "1e2", "18446744073709551616"] {
+        let sql = "SELECT BINARY($precision) name AS r FROM t"
+        check_val_error(sql, "mysql", "end of statement, found: AS")
+    }
+    check_val_accept("SELECT INTERVAL -s.qty ^ s.x DAY AS delta FROM sales s", "postgres")
+}
+
+test "argument modifiers, operators and hex literals preserve diagnostics" {
+    check_val_accept("SELECT FIRST_VALUE(x IGNORE NULLS) OVER () FROM t", "oracle")
+    check_val_error("SELECT FIRST_VALUE(x IGNORE NULLS) OVER () FROM t", "postgres", "Expected: ), found: IGNORE")
+    check_val_error("SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...') FROM t", "oracle", "either WITH or WITHOUT in LISTAGG")
+    check_val_error("SELECT x NOT MEMBER OF (a)", "mysql", "Expected: IN or BETWEEN after NOT, found: MEMBER")
+    check_val_error("SELECT x IS NOT y FROM t", "sqlite", "NORMALIZED FROM after IS, found: y")
+    check_val_error("SELECT x OPERATOR(pg_catalog.+) y", "mysql", "keyword: OPERATOR")
+    check_val_error("SELECT 1 AS 0x01abCD", "generic", "an identifier after AS, found: X'01abCD'")
+    check_val_error("SET CONTEXT_INFO 0x01010101", "generic", "found: X'01010101'")
+}
+
+test "date fields and trim characters have dialect-specific syntax" {
+    check_val_accept("SELECT EXTRACT(WEEK(MONDAY) FROM d), TRIM(name, 'x') FROM t", "bigquery")
+    check_val_accept("SELECT EXTRACT('day' FROM t.ts), TRIM('x' FROM name) FROM t", "redshift")
+    check_val_accept("SELECT EXTRACT(custom_field FROM ts), EXTRACT(year, d) FROM t", "postgres")
+    check_val_error("SELECT EXTRACT(yr FROM ts)", "redshift", "Expected: date/time field, found: yr")
+    check_val_error("SELECT EXTRACT(WEEK(MONDAY) FROM d)", "postgres", "Expected 'FROM' or ','")
+    check_val_error("SELECT TRIM(BOTH FROM ' x ')", "ansi", "Expected: ), found: ' x '")
+    check_val_error("SELECT TRIM(x, y)", "postgres", "Expected: ), found: y")
+    check_val_error("SELECT TRIM()", "generic", "Expected: an expression, found: )")
+}
+
+test "SQL string expressions validate their operands and reuse normal call syntax" {
+    check_val_accept("SELECT SUBSTRING(a FROM b FOR c), OVERLAY(s PLACING x FROM 4 FOR n), POSITION(x IN y)", "generic")
+    check_val_accept("SELECT SUBSTR(), SUBSTR(x,y,z,w), POSITION(a,b), OVERLAY(a,b), EXTRACT()", "generic")
+    check_val_error("SELECT POSITION(x IN", "generic", "Expected: (, found: EOF")
+    check_val_error("SELECT OVERLAY(a PLACING b)", "generic", "Expected: FROM, found: )")
+    check_val_error("SELECT SUBSTR(a FROM b FOR )", "generic", "Expected: an expression, found: )")
+    check_val_error("SELECT SUBSTR(SUM(x) FILTER (WHERE y) FROM 2)", "mysql", "Expected: ), found: FILTER")
+}
+
+test "conversion distinguishes type-first syntax from character set conversion" {
+    check_val_accept("SELECT CONVERT(x USING utf8), CONVERT(x, CHAR CHARACTER SET utf8)", "mysql")
+    check_val_accept("SELECT TRY_CONVERT(DECIMAL(12, 3), x), CONVERT(VARCHAR(12), ts, 120)", "mssql")
+    check_val_accept("SELECT CONVERT(x), CONVERT(x, y, z), CONVERT(x, ARRAY<INT>)", "generic")
+    check_val_accept("SELECT CAST(distinct AS int), CAST(t.*), CAST(v => t.y), CAST(t.x ORDER BY t.y) FROM t", "generic")
+    check_val_error("SELECT CONVERT(interval, col1) FROM tbl1", "generic", "Expected: an expression, found: , at Line: 1, Column: 24")
+    check_val_error("SELECT CONVERT(x USING utf8)", "redshift", "Expected: ,, found: USING")
+}
+
+test "a qualified call requires a function and not a keyword expression" {
+    check_val_accept("SELECT t.SUBSTR(), t.CEIL(x, y), t.fn(y), t.CAST(x), t.OVERLAY(a, b) FROM t", "generic")
+    check_val_accept("SELECT t.USER(), t.TRUE() FROM t", "mssql")
+    check_val_accept("SELECT t.CEIL(y).x FROM t", "generic")
+    check_val_error("SELECT SAFE.SUBSTR('foo', 0, -2)", "bigquery", "end of statement, found: (")
+    check_val_error("SELECT t.USER() FROM t", "postgres", "end of statement, found: (")
+    check_val_error("SELECT t.TRUE() FROM t", "generic", "end of statement, found: (")
+    check_val_error("SELECT t.'fn'() FROM t", "generic", "end of statement, found: (")
+}
+
+test "named argument fallback preserves unary NOT and quantified comparisons" {
+    check_val_accept("SELECT coalesce(not value, t.y), f(not VALUE t.x) FROM tbl t", "duckdb")
+    check_val_accept("SELECT x = SOME(subcol) AS alias_2, t.id FROM tbl t", "mssql")
+    check_val_accept("SELECT x LIKE 'abc' ESCAPE '!' 'label' AS test FROM t", "mysql")
+    check_val_error("SELECT NOT (a + )", "generic", "Expected: an expression, found: )")
+}
+
+test "a JSON path takes keys after dots, including in PartiQL subscripts" {
+    check_val_accept("SELECT t.arr[1].obj[2].key, x:field[0].name FROM t", "snowflake")
+    check_val_accept("SELECT (t.arr[1]).*, ARRAY[1,2].* FROM t", "snowflake")
+    check_val_error("SELECT ARRAY[1,2][1].*, other_col FROM t", "snowflake", "variant object key name, found: *")
+    check_val_error("SELECT x:field.'name' FROM t", "generic", "variant object key name, found: 'name'")
+}
+
+test "placeholder names are adjacent words or ordinary numeric tokens" {
+    check_val_accept("SELECT :1, :12.5, :column FROM t", "generic")
+    check_val_error("SELECT :123L", "generic", "Expected: placeholder, found: 123L")
+    check_val_error("SELECT :0xFF", "generic", "Expected: placeholder, found: X'FF'")
+    check_val_error("SELECT :/*test*/p", "generic", "Expected: placeholder, found: /*test*/ at Line: 1, Column: 9")
+    check_val_error("SELECT :--comment\np", "generic", "Expected: placeholder, found: --comment\n at Line: 1, Column: 9")
+}
+
+test "keyword calls retain their ordinary argument alternatives" {
+    check_val_accept("SELECT POSITION(t.x > 1 IN (t.y)), POSITION(t.and IN t.c) FROM tbl t", "generic")
+    check_val_accept("SELECT POSITION(and IN t.c), EXTRACT(NOT FROM) FROM tbl t", "postgres")
+    check_val_accept("SELECT CONVERT(t.x, 1 ORDER BY t.y), TRY_CONVERT(t.x, 1 ORDER BY t.y) FROM tbl t", "mssql")
+    check_val_error("SELECT CASE (s.*) WHEN s.y THEN 1 END FROM sales s", "generic", "end of statement, found: s")
+    check_val_error("SELECT CASE (s).* WHEN s.y THEN 1 END FROM sales s", "generic", "end of statement, found: .")
+}
+
+test "NOT can introduce a call when a parenthesized operand is not valid" {
+    check_val_accept("SELECT NOT(t.*), NOT(a.x, t.*), NOT(x => y), NOT(label VALUE t.x), NOT(x ORDER BY y) FROM t", "generic")
+    check_val_accept("SELECT COALESCE(NOT(t.*), t.a), NOT(label VALUE t.x) FROM t", "mssql")
+    check_val_error("SELECT NOT(x => )", "generic", "Expected: ), found: =>")
+    check_val_error("SELECT NOT(x ORDER BY )", "generic", "Expected: ), found: ORDER")
+    check_val_error("SELECT NOT((x).*)", "generic", "Expected: ), found: .")
+    check_val_error("SELECT NOT(t.* + 1)", "generic", "Expected: ), found: .")
+}

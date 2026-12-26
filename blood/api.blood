@@ -1,0 +1,97 @@
+namespace flowscope
+
+// Operation numbers are shared with the native C header and the WASM adapter.
+pub const ANALYZE: u32 = 0
+pub const COMPLETION_CONTEXT: u32 = 1
+pub const COMPLETION_ITEMS: u32 = 2
+pub const SPLIT: u32 = 3
+pub const EXTRACT_TABLES: u32 = 4
+
+@derive(std.Json)
+priv struct ExtractionResult {
+    priv tables: Vec<str> = []
+    @std.Json(omit_empty: true) priv error: Option<str> = .None
+}
+
+priv fn wire_error(operation: u32, message: str) -> str {
+    match operation {
+        COMPLETION_CONTEXT => std.json.encode(CompletionContext { error: .Some(message.clone()) })
+        COMPLETION_ITEMS => std.json.encode(CompletionItemsResult { error: .Some(message.clone()) })
+        SPLIT => std.json.encode(StatementSplitResult { error: .Some(message.clone()) })
+        EXTRACT_TABLES => std.json.encode(ExtractionResult { error: .Some(message.clone()) })
+        _ => {
+            let issue = Issue { severity: "error", code: "INVALID_REQUEST", message: message.clone() }
+            let result = AnalyzeResult { issues: [issue] }
+            result.summary = build_summary(result, 0)
+            std.json.encode(result)
+        }
+    }
+}
+
+priv fn wire_complete(operation: u32, input: [u8]) -> str fails { std.json.Bad } {
+    let request = std.json.decode_bytes<CompletionRequest>(input)?
+    let utf16 = request.encoding == .Some("utf16")
+    if utf16 {
+        match try utf16_to_utf8_offset(request.sql, request.cursor_offset) {
+            .Ok(offset) => request.cursor_offset = offset
+            .Err(error) => return wire_error(operation, error.message)
+        }
+    }
+    let result = if operation == COMPLETION_CONTEXT {
+        std.json.encode(completion_context(request))
+    } else {
+        std.json.encode(completion_items(request))
+    }
+    if utf16 { convert_spans_to_utf16(request.sql, result) } else { result }
+}
+
+priv fn wire_dispatch(operation: u32, now_ns: i64, input: [u8]) -> str fails { std.json.Bad } {
+    match operation {
+        ANALYZE => {
+            let request = std.json.decode_bytes<AnalyzeRequest>(input)?
+            let result = std.json.encode(analyze_at(request, now_ns))
+            if request.encoding == .Some("utf16") { convert_spans_to_utf16(request.sql, result) } else { result }
+        }
+        COMPLETION_CONTEXT | COMPLETION_ITEMS => wire_complete(operation, input)?
+        SPLIT => {
+            let request = std.json.decode_bytes<StatementSplitRequest>(input)?
+            let result = std.json.encode(split_statements(request))
+            if request.encoding == .Some("utf16") { convert_spans_to_utf16(request.sql, result) } else { result }
+        }
+        EXTRACT_TABLES => {
+            let request = std.json.decode_bytes<StatementSplitRequest>(input)?
+            let parsed = if request.dialect == "generic" {
+                try parse_sql(request.sql)
+            } else { try parse_sql_with_dialect(request.sql, request.dialect) }
+            match parsed {
+                .Ok(statements) => std.json.encode(ExtractionResult { tables: extract_tables(statements) })
+                .Err(e) => wire_error(operation, e.legacy_message())
+            }
+        }
+        _ => wire_error(operation, "Unknown operation")
+    }
+}
+
+/// Run one JSON request without retaining any state or host handles.
+pub fn request_json(operation: u32, now_ns: i64, input: str) -> str {
+    let normalized = match wire_prepare(input, operation) {
+        .Ok(bytes) => bytes
+        .Err(error) => return wire_error(operation, error)
+    }
+    let bytes: [u8] = if normalized.is_empty() { input } else { normalized.view_of() }
+    wire_dispatch(operation, now_ns, bytes) ?? wire_error(operation, "Invalid request format")
+}
+
+/// Return the required response byte count. A short caller buffer is left
+/// untouched, so callers can retry with exactly that many bytes.
+@export("flowscope_request")
+pub fn flowscope_request(operation: u32, now_ns: i64, input: [u8], mut output: [u8]) -> u64 {
+    let json = match try std.text.from_utf8_slice(input) {
+        .Ok(s) => request_json(operation, now_ns, s)
+        .Err(_) => wire_error(operation, "Invalid request format: expected UTF-8")
+    }
+    if json.len() <= output.len() {
+        let _ = std.slice.copy_from(mut output[0..json.len()], json)
+    }
+    json.len()
+}

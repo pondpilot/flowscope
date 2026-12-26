@@ -1,0 +1,93 @@
+namespace flowscope
+
+// Rust's Hash for str writes UTF-8 followed by a byte that cannot occur in UTF-8.
+priv fn id_push_str(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_str(value)
+    bytes.push_byte(0xff)
+}
+
+// Both statement indices and Option discriminants use the Rust target's word size.
+priv fn id_push_word(mut bytes: std.bytes.Bytes, value: u64) {
+    if std.os.target() is .Wasm {
+        bytes.push_u32_le(value.to_u32())
+    } else {
+        bytes.push_u64_le(value)
+    }
+}
+
+priv fn id_push_optional_str(mut bytes: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(text) {
+        id_push_word(mut bytes, 1)
+        id_push_str(mut bytes, text)
+    } else {
+        id_push_word(mut bytes, 0)
+    }
+}
+
+// Match DefaultHasher::new() for the public graph ID format.
+priv fn id_finish(prefix: str, bytes: std.bytes.Bytes) -> str {
+    let result = "${prefix}_"
+    std.text.push_hex_u64(mut result, std.crypto.siphash13(0, 0, bytes), 16)
+    result
+}
+
+priv fn id_pair(prefix: str, first: str, second: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(first.len() + second.len() + 2)
+    id_push_str(mut bytes, first)
+    id_push_str(mut bytes, second)
+    id_finish(prefix, bytes)
+}
+
+pub fn node_id(kind: str, name: str) -> str {
+    id_pair(kind, kind, name)
+}
+
+pub fn scoped_id(kind: str, index: u64, name: str) -> str {
+    node_id(kind, "statement_${index}::$name")
+}
+
+pub fn output_id(index: u64) -> str {
+    scoped_id("output", index, "output")
+}
+
+pub fn column_id(parent: Option<str>, name: str) -> str {
+    // The helper hashes the parent only when present, with no Option tag.
+    let .Some(owner) = parent else { return node_id("column", name) }
+    let bytes = std.bytes.Bytes.with_capacity("column".len() + owner.len() + name.len() + 3)
+    id_push_str(mut bytes, "column")
+    id_push_str(mut bytes, owner)
+    id_push_str(mut bytes, name)
+    id_finish("column", bytes)
+}
+
+pub fn edge_id(source: str, target: str) -> str {
+    id_pair("edge", source, target)
+}
+
+pub fn flat_edge_id(edge: Edge) -> str {
+    // Preserve the field order of global.rs's derived Hash for EdgeIndexKey.
+    // The join type uses an empty string for None, unlike the tagged fields.
+    let bytes = std.bytes.Bytes.new()
+    id_push_str(mut bytes, edge.source)
+    id_push_str(mut bytes, edge.target)
+    id_push_str(mut bytes, edge.edge_type)
+    id_push_optional_str(mut bytes, edge.expression)
+    id_push_optional_str(mut bytes, edge.operation)
+    id_push_str(mut bytes, edge.join_type ?? "")
+    id_push_optional_str(mut bytes, edge.join_condition)
+    if edge.approximate is .Some(value) {
+        id_push_word(mut bytes, 1)
+        bytes.push_byte(if value { 1 } else { 0 })
+    } else {
+        id_push_word(mut bytes, 0)
+    }
+    id_finish("edge", bytes)
+}
+
+pub fn cross_edge_id(table: str, producer: u64, consumer: u64) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(table.len() + 1 + 2 * 8)
+    id_push_str(mut bytes, table)
+    id_push_word(mut bytes, producer)
+    id_push_word(mut bytes, consumer)
+    id_finish("cross", bytes)
+}

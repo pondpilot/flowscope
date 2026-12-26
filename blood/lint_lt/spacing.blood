@@ -1,0 +1,305 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LtSpacing {
+    priv ignore_templates: bool
+    priv align_alias: bool
+    priv align_columns: bool
+    priv tabs: bool
+    priv tab_size: u64
+}
+
+priv fn lt_align_before(section: std.json.Value, key: str) -> bool {
+    lt_string(lt_field(section, key), "spacing_before").starts_with("align")
+}
+
+priv fn lt_spacing_config(doc: LintInput) -> LtSpacing {
+    let layout = lt_section(doc, "layout.keyword_newline")
+    let indent = lint_options(doc, "indentation")
+    let rules = lint_options(doc, "rules")
+    let unit = lt_field(indent, "indent_unit").as_str() ?? lt_string(rules, "indent_unit")
+    let size = lt_field(indent, "tab_space_size").as_u64() ?? (lt_field(rules, "tab_space_size").as_u64() ?? 4)
+    LtSpacing {
+        ignore_templates: lt_field(lint_options(doc, "core"), "ignore_templated_areas").as_bool() ?? true
+        align_alias: lt_align_before(layout, "alias_expression")
+        align_columns: lt_align_before(layout, "data_type") || lt_align_before(layout, "column_constraint_segment")
+        tabs: lower(unit) == "tab"
+        tab_size: std.num.max(size, 1)
+    }
+}
+
+priv struct LtGap {
+    priv span: Span
+    priv replacement: Option<str> = .None
+}
+
+priv fn lt_gap(start: u64, end: u64, replacement: str) -> LtGap {
+    LtGap { span: Span { start, end }, replacement: .Some(replacement.clone()) }
+}
+
+priv fn lt_spacing(doc: LintInput, st: LtStatement, config: LtSpacing, mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    // Adjacent copies of the same file restart at byte zero. The next
+    // statement can limit trailing whitespace, never shorten this one.
+    let end = st.end
+    let limit = if st.index + 1 < doc.spans.len() { doc.spans[st.index + 1].start } else { sql.len() }
+    while end < limit && lt_inline(sql.byte(end)) { end += 1 }
+    if end < limit && sql.byte(end) == '\r' { end += 1 }
+    if end < limit && sql.byte(end) == '\n' { end += 1 }
+    let gaps: Vec<LtGap> = []
+    lt_collect_spaces(doc, doc.tokens.view_of()[st.first..st.limit], st.start, end, config, mut gaps)
+
+    // The parser may have recognized only the beginning of the source. The
+    // first statement also checks the full text and merges fixes by span.
+    // Both passes already return absolute source offsets.
+    if !doc.tokenizer_fallback && st.index == 0 && ((st.start == 0 && end < sql.len() && !lt_whitespace(sql[end..]) &&
+        !sql[..end].trim_end_view().ends_with(";")) ||
+        ((st.start > 0 || end < sql.len()) && lt_template(sql))) {
+        lt_collect_spaces(doc, doc.tokens, 0, sql.len(), config, mut gaps)
+    }
+    gaps.sort_by { a, b =>
+        if a.span.start == b.span.start { a.span.end.cmp(b.span.end) } else { a.span.start.cmp(b.span.start) }
+    }
+    let i: u64 = 0
+    while i < gaps.len() {
+        let span = gaps[i].span
+        let edits: Vec<IssuePatchEdit> = []
+        while i < gaps.len() && gaps[i].span == span {
+            if gaps[i].replacement is .Some(text) {
+                let edit = lt_edit(span.start, span.end, text)
+                if !edits.contains(edit) { edits.push(move edit) }
+            }
+            i += 1
+        }
+        issues.push(lt_issue("LINT_LT_001", "Inappropriate spacing found.", st.index, .Some(span), move edits))
+    }
+}
+
+priv fn lt_collect_spaces(doc: LintInput, tokens: [Token], start: u64, end: u64, config: LtSpacing, mut gaps: Vec<LtGap>) {
+    let sql = doc.sql
+    let body = sql[start..end]
+    if body.contains(" \n") || body.contains("\t\n") || (end > start && lt_inline(sql.byte(end - 1))) {
+        lt_whitespace_spans(doc, start, end) { span =>
+            let line = span.start
+            while line < span.end {
+                let last = std.bytes.find_byte(sql, line, span.end, '\n')
+                if last == span.end && last != end { break }
+                let trimmed = lt_before_inline(sql, last, line)
+                if trimmed < last { gaps.push(lt_gap(trimmed, last, "")) }
+                line = last + 1
+            }
+        }
+    }
+    let templates = lt_template_spans(sql, start, end)
+    lt_space_pairs(sql, tokens, doc.dialect, templates, mut gaps)
+    if !config.ignore_templates {
+        for template in templates { lt_template_spacing(sql, template, doc.dialect, mut gaps) }
+    }
+    if config.align_alias || config.align_columns {
+        lt_alignment(body, start, config, mut gaps)
+    }
+}
+
+priv fn lt_template_spans(sql: str, start: u64, end: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let i = start
+    while i + 1 < end {
+        if sql.byte(i) != '{' {
+            i += 1
+            continue
+        }
+        let close = match sql.byte(i + 1) {
+            '{' => "}}",
+            '%' => "%}",
+            '#' => "#}",
+            _ => {
+                i += 1
+                continue
+            },
+        }
+        let stop = std.num.min((sql.find_from(close, i + 2) ?? end) + 2, end)
+        spans.push(Span { start: i, end: stop })
+        i = stop
+    }
+    spans
+}
+
+// Quoted SQL inside a template is checked in isolation. Its spans can be
+// reported, but rewriting the source would change the generated SQL.
+priv fn lt_template_spacing(sql: str, span: Span, dialect: str, mut gaps: Vec<LtGap>) {
+    let i = span.start
+    while i < span.end {
+        let quote = sql.byte(i)
+        i += 1
+        if quote != '\'' && quote != '"' { continue }
+        let start = i
+        while i < span.end && sql.byte(i) != quote {
+            if sql.byte(i) == '\\' { i += 1 }
+            i += 1
+        }
+        if i >= span.end { break }
+        let content = sql[start..i]
+        let inner: Vec<LtGap> = []
+        let tokens = lex(content, dialect)
+        if !lex_failed(tokens, dialect) { lt_space_pairs(content, tokens, dialect, [], mut inner) }
+        for gap in inner {
+            if gap.span.start < gap.span.end {
+                gaps.push(LtGap { span: Span { start: start + gap.span.start, end: start + gap.span.end } })
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lt_angle(tokens: [Token], i: u64, mut depth: u64) -> bool {
+    match tokens[i].text {
+        "<" if tokens[i - 1].word("ARRAY") || tokens[i - 1].word("STRUCT") ||
+            tokens[i - 1].word("MAP") => depth += 1,
+        ">" if depth > 0 => depth -= 1,
+        ">>" if depth >= 2 => depth -= 2,
+        _ => return false,
+    }
+    true
+}
+
+priv fn lt_space_pairs(sql: str, tokens: [Token], dialect: str, templates: [Span], mut gaps: Vec<LtGap>) {
+    let angles = dialect == "bigquery" || dialect == "hive" || dialect == "databricks"
+    let angle_depth: u64 = 0
+    let angle = false
+    let pattern = false
+    let pattern_end: u64 = 0
+    let path_end: u64 = 0
+    let template: u64 = 0
+    if dialect != "mssql" {
+        for token in tokens {
+            if token.kind != "string" || !token.upper.starts_with("N'") || token.text.len() < 3 { continue }
+            while template < templates.len() && templates[template].end <= token.start { template += 1 }
+            if template < templates.len() && templates[template].start < token.end { continue }
+            gaps.push(lt_gap(token.start, token.end, "${token.text[..1]} ${token.text[1..]}"))
+        }
+        template = 0
+    }
+    for i in 1..tokens.len() {
+        let a = tokens[i - 1]
+        let b = tokens[i]
+        if i > path_end && (dialect is "snowflake" | "bigquery") {
+            path_end = lt_compact_path_end(tokens, i - 1, dialect)
+        }
+        if dialect == "snowflake" {
+            // PATTERN inside a skipped group cannot start a second one.
+            if i <= pattern_end { continue }
+            if a.word("PATTERN") { pattern = true }
+            if pattern && b.text == "(" {
+                pattern = false
+                let close = lt_close(tokens, i)
+                if close < tokens.len() {
+                    pattern_end = close + 1
+                    continue
+                }
+            }
+        }
+        let left_angle = angle
+        angle = angles && lt_angle(tokens, i, mut angle_depth)
+        while template < templates.len() && templates[template].end <= a.start { template += 1 }
+        if template < templates.len() && templates[template].start < b.start { continue }
+        let gap = sql[a.end..b.start]
+        if !lt_whitespace(gap) { continue }
+        let tight_angle = angle || (left_angle && (a.text == "<" || b.text == "," ||
+            b.text == ")" || b.text == "]" || b.text == "[" || b.text == ">"))
+        let expected: LtSpace = if tight_angle { .Tight } else { lt_expected_space(tokens, i - 1, dialect) }
+        let before = gaps.len()
+        match expected {
+            .Skip => (),
+            .Tight | .Join => {
+                if !gap.is_empty() && (expected is .Join || !lt_newline(gap)) {
+                    gaps.push(lt_gap(a.end, b.start, ""))
+                }
+            },
+            .Single | .Inline => {
+                if gap == " " || (expected is .Single && lt_newline(gap)) { continue }
+                if gap.is_empty() && (a.text == "," || a.word("EXISTS")) {
+                    gaps.push(lt_gap(a.start, a.end, "${a.text} "))
+                } else {
+                    gaps.push(lt_gap(a.end, b.start, " "))
+                }
+            },
+        }
+        // Keep the reference diagnostic. Neither splitting a path nor
+        // joining a trailing slash to the next option is a safe fix.
+        if gaps.len() > before && (i < path_end || (i == path_end && a.text == "/")) {
+            gaps[before].replacement = .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LtAlign {
+    priv at: u64
+    priv column: u64
+}
+
+priv fn lt_visual_width(text: str, size: u64) -> u64 {
+    let width: u64 = 0
+    for ch in text.chars() {
+        if ch == '\t' {
+            let step = size - width % size
+            width += std.num.min(step, std.u64.MAX - width)
+        } else if width < std.u64.MAX { width += 1 }
+    }
+    width
+}
+
+priv fn lt_alignment_group(mut group: Vec<LtAlign>, width: u64, tabs: bool, mut gaps: Vec<LtGap>) {
+    if group.len() > 1 {
+        let target: u64 = 0
+        for entry in group { target = std.num.max(target, entry.column) }
+        for entry in group {
+            if tabs || entry.column != target {
+                gaps.push(LtGap { span: Span { start: entry.at, end: entry.at + width } })
+            }
+        }
+    }
+    group.clear()
+}
+
+priv fn lt_alignment(sql: str, start: u64, config: LtSpacing, mut gaps: Vec<LtGap>) {
+    let offset = start
+    let aliases: Vec<LtAlign> = []
+    let columns: Vec<LtAlign> = []
+    let create_table = false
+    for line in sql.split("\n") {
+        let text = upper(line)
+        let trimmed = text.trim_start_view()
+        if config.align_alias {
+            let pos = text.find(" AS ") ?? text.len()
+            if pos < text.len() && !trimmed.starts_with("FROM ") {
+                aliases.push(LtAlign { at: offset + pos + 1, column: lt_visual_width(line[..pos + 1], config.tab_size) })
+            } else {
+                lt_alignment_group(mut aliases, 2, config.tabs, mut gaps)
+            }
+        }
+        if config.align_columns {
+            if trimmed.starts_with("CREATE TABLE") {
+                create_table = true
+            } else if create_table && (trimmed.starts_with(")") || trimmed.starts_with(";")) {
+                lt_alignment_group(mut columns, 1, false, mut gaps)
+                create_table = false
+            } else if create_table && !trimmed.starts_with("(") && !trimmed.starts_with("--") {
+                let seen_space = false
+                for (at, ch) in trimmed.char_indices() {
+                    if std.text.is_whitespace(ch) { seen_space = true }
+                    else if seen_space {
+                        columns.push(LtAlign {
+                            at: offset + line.len() - trimmed.len() + at
+                            column: lt_visual_width(trimmed[..at], config.tab_size)
+                        })
+                        break
+                    }
+                }
+            }
+        }
+        offset += line.len() + 1
+    }
+    lt_alignment_group(mut aliases, 2, config.tabs, mut gaps)
+    lt_alignment_group(mut columns, 1, false, mut gaps)
+}

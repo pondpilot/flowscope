@@ -1,0 +1,199 @@
+namespace flowscope
+
+priv struct RfStyleCheck {
+    priv qualified: bool = false
+    priv unqualified: bool = false
+    priv correlated: bool = false
+    priv edits: Vec<IssuePatchEdit> = []
+}
+
+@derive(Copy)
+priv struct RfWalk {
+    priv source: bool = true
+    priv multi: bool = true
+    priv style: bool = true
+    priv identifiers: bool = true
+}
+
+priv fn rf_walk(scope: RfScope, role: RfRole, rules: RfOptions) -> RfWalk {
+    if role == .Expressions {
+        return RfWalk { source: false, multi: false, style: false, identifiers: scope.names != .None }
+    }
+    RfWalk {
+        source: rules.check_sources && scope.check_from && role != .Candidates,
+        multi: rules.check_qualification && scope.check_qualification && role != .Dml && role != .Candidates,
+        style: rules.style != .Disabled && scope.check_style && role != .Order && role != .TableArg,
+        identifiers: scope.names != .None && role != .NestedJoin && role != .TableArg,
+    }
+}
+
+priv fn rf_unqualified(
+    name: str, pos: u64, role: RfRole, scope: RfScope, rules: RfOptions
+) -> bool {
+    let key = upper(name)
+    if scope.aliases.lookup(key) is .Some(alias) && (role != .Projection || alias < pos) { return false }
+    !scope.values.contains(key) && !rules.declared.contains(key) && !name.starts_with("@") &&
+        !rf_ignored(rules.qualification, name, true)
+}
+
+priv fn rf_style_reference(
+    doc: LintInput, rules: RfOptions, scope: RfScope, start: u64, end: u64, mut check: RfStyleCheck
+) {
+    let first = upper(unquote(doc.tokens[start].text))
+    if first.starts_with("@") { return }
+    let qualified = end > start + 1
+    if !qualified {
+        if scope.aliases.contains(first) { return }
+    } else if !scope.local.contains(first) {
+        if scope.ancestors.contains(first) {
+            check.correlated = true
+            return
+        }
+        if rf_object_dialect(rules.dialect) { qualified = false }
+    }
+    if qualified { check.qualified = true } else { check.unqualified = true }
+    if scope.prefix.is_empty() || qualified != (rules.style == .Unqualified) { return }
+    // Deliberate exception to Rust parity: after partial parse recovery the
+    // Rust offset fallback can apply statement-relative line numbers to the
+    // full source, overwriting unrelated SQL. Tokens retain absolute offsets.
+    let span = Span { start: doc.tokens[start].start, end: doc.tokens[end - 1].end }
+    let original = doc.sql[span.start..span.end]
+    let replacement = if qualified {
+        let dot = original.find(".") ?? return
+        if dot + 1 >= original.len() { return }
+        original[dot + 1..].clone()
+    } else {
+        "${scope.prefix}.$original"
+    }
+    check.edits.push(IssuePatchEdit { span, replacement })
+}
+
+priv fn rf_reference(
+    doc: LintInput, rules: RfOptions, scope: RfScope, role: RfRole,
+    start: u64, end: u64, wildcard: bool, walk: RfWalk, mut check: RfStyleCheck, mut out: RfFindings
+) {
+    let compound = end > start + 1
+    if walk.source && (compound || wildcard) {
+        let stop = if wildcard { end } else { end - 2 }
+        let parts = rf_parts(doc.tokens, start, stop)
+        if !rf_resolves(parts, scope.sources, role, rules) {
+            // The Rust visitor sees a top-level ON expression both in the
+            // SELECT expression walk and again while walking table factors.
+            out.unresolved += if role == .Join { scope.visits * 2 } else { scope.visits }
+        }
+    }
+    let select = role == .Projection || role == .Condition || role == .Join
+    let style = select && walk.style && !scope.skip_style && scope.factors == 1
+    if wildcard {
+        if style && role == .Projection { check.qualified = true }
+        return
+    }
+    if walk.identifiers {
+        let i = start
+        while i < end {
+            rf_candidate(doc.tokens[i], .Other, rules, mut out)
+            i += 2
+        }
+    }
+    if select && walk.multi && scope.normal + scope.external > 1 && !compound &&
+        rf_unqualified(unquote(doc.tokens[start].text), start, role, scope, rules) {
+        out.unqualified += scope.visits
+    }
+    if style { rf_style_reference(doc, rules, scope, start, end, mut check) }
+}
+
+// sqlparser bounds a SELECT by the union of its child spans. Group delimiters,
+// postfix predicates and cast types have no span of their own.
+priv fn rf_select_span_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let stop = start + 1
+    let i = stop
+    while i < end {
+        let token = tokens[i]
+        i += 1
+        if token.text is "(" | ")" | "[" | "]" { continue }
+        if (dialect is "postgres" | "duckdb" | "sqlite") && i > start + 2 &&
+            !(tokens[i - 2].upper is "." | "WHERE" | "HAVING" | "AND" | "OR") {
+            if token.word("NOTNULL") { continue }
+            if token.word("NOT") && i < end && tokens[i].word("NULL") { i += 1; continue }
+        }
+        if token.word("IS") {
+            let predicate = if i < end && tokens[i].word("NOT") { i + 1 } else { i }
+            if predicate < end && (tokens[predicate].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") {
+                i = predicate + 1
+                continue
+            }
+        }
+        let cast = token.text == "::"
+        if token.word("AS") && token.depth > tokens[start].depth {
+            let open = i - 1
+            while open > start && tokens[open].depth >= token.depth { open -= 1 }
+            cast = open > start && (tokens[open - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST")
+        }
+        if cast {
+            i = fmt_type_end(tokens, i, end, dialect)
+            continue
+        }
+        stop = i
+    }
+    stop
+}
+
+// A qualified projection wildcard counts for RF03, but has no expression
+// span. The unqualified style falls back to a single SELECT-level edit.
+priv fn rf_strip_prefix(
+    doc: LintInput, start: u64, limit: u64, prefix: str, mut edits: Vec<IssuePatchEdit>
+) {
+    if start >= limit || prefix.is_empty() { return }
+    let tokens = doc.tokens
+    let end = rf_select_span_end(tokens, start, limit, doc.dialect)
+    let span = Span { start: tokens[start].start, end: tokens[end - 1].end }
+    let replacement = ""
+    let cursor = span.start
+    // Deliberate exception to Rust parity: copy unchanged UTF-8 slices. The
+    // Rust fallback converts individual bytes to characters, corrupting text
+    // outside the qualifier, including the contents of SQL string literals.
+    for i in start + 1..end {
+        if tokens[i].text != "." || tokens[i - 1].kind != "word" || tokens[i - 1].end != tokens[i].start ||
+            !std.text.eq_ignore_ascii_case(tokens[i - 1].text, prefix) { continue }
+        replacement.push(doc.sql[cursor..tokens[i - 1].start])
+        cursor = tokens[i].end
+    }
+    if cursor > span.start {
+        replacement.push(doc.sql[cursor..span.end])
+        edits.push(IssuePatchEdit { span, replacement })
+    }
+}
+
+priv fn rf_visit_block(
+    doc: LintInput, rules: RfOptions, start: u64, end: u64, block: RfBlock, mut out: RfFindings
+) {
+    let check = RfStyleCheck {}
+    // UPDATE and DELETE register their tables for RF01, but do not recurse
+    // into table arguments or derived queries when checking qualifiers.
+    let register_only = doc.tokens[start].word("UPDATE") || doc.tokens[start].word("DELETE")
+    for expr in block.expressions {
+        let walk = rf_walk(block.scope, expr.role, rules)
+        let derived = expr.role is .Derived | .Wrapped | .Lateral
+        if register_only && (derived || expr.role == .TableArg) { walk.source = false }
+        if derived {
+            let scope = rf_child(block.scope, expr.role, rules, walk)
+            out.pending.push(RfTask { start: expr.start, end: expr.end, scope })
+        } else {
+            if block.scope.names == .Declarations { walk.identifiers = false }
+            rf_expression(doc, rules, block.scope, expr, walk, mut check, mut out)
+        }
+    }
+    let violation = match rules.style {
+        .Consistent => check.qualified && check.unqualified,
+        .Qualified => check.unqualified,
+        .Unqualified => check.qualified && !check.correlated,
+        .Disabled => false,
+    }
+    if !violation { return }
+    out.inconsistent += block.scope.visits
+    if check.edits.is_empty() && rules.style == .Unqualified {
+        let limit = if block.table_suffix is .Some(tail) && tail.end == end { tail.start } else { end }
+        rf_strip_prefix(doc, start, limit, block.scope.prefix, mut out.style_edits)
+    }
+    for edit in move check.edits { out.style_edits.push(edit) }
+}

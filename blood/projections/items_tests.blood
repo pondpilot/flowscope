@@ -1,0 +1,258 @@
+namespace flowscope
+
+test "projection lists keep nested commas in arrays, structs, subqueries and wildcard modifiers" {
+    let items: Vec<str> = [
+        "t.* EXCEPT (a, b) REPLACE (x + 1 AS x, y AS z)",
+        "ARRAY[1, 2, 3] xs",
+        "STRUCT<a INT64, b STRING>(1, 'hi') AS rec",
+        "t.array < duration",
+        "map < threshold",
+        "COALESCE((SELECT max(b) FROM q WHERE key IN (1, 2)), 0) max_b",
+        "(a, b)",
+        "x * y",
+        "COUNT(*)",
+        "*",
+    ]
+    let sql = "(SELECT ${std.text.join(items, ", ")} FROM t)"
+    let tokens = lex(sql, "generic")
+    let start: u64 = 2
+    let end = tokens.len() - 3
+    for i in 0..items.len() {
+        let stop = projection_item_end(tokens, start, end, "generic")
+        assert sql[tokens[start].start..tokens[stop - 1].end] == items[i]
+        assert projection_item(tokens, start, stop, "generic").wildcard == (i == 0 || i == items.len() - 1)
+        start = stop + 1
+    }
+    assert start == end + 1
+}
+
+test "projection aliases leave operation arguments and type names inside expressions" {
+    for sql in [
+        "qualified.name", "a + b", "a * b", "a BETWEEN b AND c", "a IS NOT NULL", "x IS FALSE",
+        "x IS NOT DISTINCT FROM y", "NOT flag", "dept LIKE 'C%'", "a COLLATE utf8", "count(*) OVER w",
+        "DATE '2024-12-01'", "ts + INTERVAL '1' DAY", "v::double precision", "v::timestamp with time zone",
+        "a AT TIME ZONE 'UTC'", "CASE WHEN x = 1 THEN 'a' ELSE 'b' END",
+        "time(3) '12:34:56'", "timestamp with time zone '2020-12-07 09:53:58 +01'", "active NOTNULL",
+        "a OVERLAPS b", "s.data ? key", "s.data ? 'key'", "x ILIKE ANY y", "x NOT LIKE ANY y",
+        "x IS NFKC NORMALIZED", "x IS NOT NFC NORMALIZED", "x OPERATOR(+) y",
+        "FIRST_VALUE(s.x) RESPECT NULLS", "LAST_VALUE(x) IGNORE NULLS", "arr[1] 'value'",
+        r#"TIME(3) "12:34:56""#,
+    ] {
+        let tokens = lex(sql, "postgres")
+        let item = projection_item(tokens, 0, tokens.len(), "postgres")
+        assert item.start == 0 && item.end == tokens.len() && item.alias.is_none()
+    }
+    for sql in [
+        "a result", "a AS result", "a * price result", "CASE WHEN x THEN y END result",
+        "over result", "to result", "interval '3' day result", "id! result",
+        "CAST(amount AS DECIMAL(10,2)) result", "DATE '2024-12-01' AS result", "x 'result'",
+        "a::timestamp with time zone result", r#"t."Mixed Case" "result""#,
+        "DATE(a) 'result'", "BINARY(a) 'result'", "a::integer unsigned 'result'",
+        "ARRAY[1] 'result'", "x OPERATOR(+) y result", "s.AS result",
+    ] {
+        let tokens = lex(sql, "postgres")
+        let item = projection_item(tokens, 0, tokens.len(), "postgres")
+        assert item.start == 0 && item.end < tokens.len()
+        assert item.alias is .Some(i) && unquote(tokens[i].text) == "result"
+    }
+}
+
+test "the lexer determines string prefixes and projection aliases respect dialect operators" {
+    let pg = lex("E'hi'", "postgres")
+    let ansi = lex("E'hi'", "ansi")
+    assert projection_item(pg, 0, pg.len(), "postgres").alias.is_none()
+    assert projection_item(ansi, 0, ansi.len(), "ansi").alias == .Some(1)
+    for sql in ["BINARY name", "BINARY(16) name", "x + BINARY(32) other"] {
+        let binary = lex(sql, "mysql")
+        assert projection_item(binary, 0, binary.len(), "mysql").alias.is_none()
+    }
+    for sql in ["BINARY(16) name result", "BINARY(3.5) result", "BINARY(s.name) result", "s.binary result"] {
+        let tokens = lex(sql, "mysql")
+        assert projection_item(tokens, 0, tokens.len(), "mysql").alias == .Some(tokens.len() - 1)
+    }
+    for sql in ["N'hello' 'greeting'", "X'ff' 'byte'"] {
+        let tokens = lex(sql, "mysql")
+        assert projection_item(tokens, 0, tokens.len(), "mysql").alias == .Some(1)
+    }
+    let introduced = lex("_utf8'hello' 'greeting'", "mysql")
+    assert projection_item(introduced, 0, introduced.len(), "mysql").alias == .Some(2)
+    let joined = lex("'hello' 'world'", "mysql")
+    assert projection_item(joined, 0, joined.len(), "mysql").alias.is_none()
+    for sql in ["ARRAY<foo,bar>(x,y)", "ARRAY < foo, bar > 'value'"] {
+        let comparisons = lex(sql, "generic")
+        assert projection_item_end(comparisons, 0, comparisons.len(), "generic") == 3
+    }
+}
+
+test "postfix array types can contain nested decimal parameters before a projection alias" {
+    for dialect in ["generic", "postgres", "bigquery"] {
+        let expr = "s.obj::array<array<decimal(10, 2)>>"
+        let tokens = lex("$expr result, s.id", dialect)
+        let stop = projection_item_end(tokens, 0, tokens.len(), dialect)
+        let item = projection_item(tokens, 0, stop, dialect)
+        assert item.alias == .Some(stop - 1) && tokens[stop - 1].text == "result"
+        assert tokens[item.end - 1].end == expr.len()
+    }
+}
+
+test "typed struct literals keep field commas before an optional alias" {
+    for dialect in ["generic", "bigquery"] {
+        for expr in ["STRUCT<x INT, y STRING> 'value'", "ARRAY<STRUCT<x INT, y STRING>> 'value'",
+            "STRUCT<INT64, STRING> NULL", "STRUCT<foo,bar> 3", "STRUCT<a STRUCT<x INT,y STRING>, b STRING> ?"] {
+            let tokens = lex("$expr AS result, s.id", dialect)
+            let stop = projection_item_end(tokens, 0, tokens.len(), dialect)
+            let item = projection_item(tokens, 0, stop, dialect)
+            assert item.alias == .Some(stop - 1) && tokens[stop - 1].text == "result"
+            assert tokens[item.end - 1].end == expr.len()
+        }
+    }
+}
+
+test "quoted aliases follow ordinary function calls but stay inside typed literals" {
+    for sql in [
+        "TIME(3) '14:05:00'", "DECIMAL(8,-2) '100'", "CHAR(8 OCTETS) 'value'",
+        "VARCHAR(MAX) 'example'", "VARBINARY(MAX) 'data'", "INT[2] '{1, 2}'",
+    ] {
+        let tokens = lex(sql, "generic")
+        assert projection_item(tokens, 0, tokens.len(), "generic").alias.is_none()
+    }
+    for sql in [
+        "TIME(3, 0) 'label'", "DECIMAL(8, scale) 'label'", "CHAR(first_code + 1) 'label'",
+        "BINARY(2 + 2) 'label'", "BINARY(MAX) 'label'", "TEXT(1) 'label'", "DATE(2) 'label'",
+        "DATETIME64(ts) 'label'", "MAP(x) 'label'", "TUPLE(1, x) 'label'", "SET(x) 'label'",
+        "MAP(x + 1)[2] 'label'", "DECIMAL(5,9223372036854775808) 'label'",
+    ] {
+        let tokens = lex(sql, "generic")
+        let item = projection_item(tokens, 0, tokens.len(), "generic")
+        assert item.alias == .Some(tokens.len() - 1) && item.end == tokens.len() - 1
+    }
+}
+
+test "ANY TYPE consumes a literal or placeholder while ANY alone can take an alias" {
+    for dialect in ["generic", "bigquery", "postgres", "redshift", "mysql"] {
+        for sql in ["any type 'abc'", "s.value || ANY TYPE 'text'", "ANY TYPE NULL"] {
+            let tokens = lex(sql, dialect)
+            let item = projection_item(tokens, 0, tokens.len(), dialect)
+            assert item.end == tokens.len() && item.alias.is_none()
+        }
+        for sql in ["any 'label'", "t.any type", "t.value::any type 'label'"] {
+            let tokens = lex(sql, dialect)
+            let item = projection_item(tokens, 0, tokens.len(), dialect)
+            assert item.end == tokens.len() - 1 && item.alias == .Some(item.end)
+        }
+        if !(dialect is "postgres" | "redshift") {
+            let tokens = lex("any type ? AS v", dialect)
+            let item = projection_item(tokens, 0, tokens.len(), dialect)
+            assert item.end == 3 && item.alias == .Some(4)
+        }
+    }
+}
+
+test "interval qualifiers consume a full value only where the unit is required" {
+    for dialect in ["generic", "postgres", "duckdb", "mysql", "hive", "bigquery"] {
+        let required = dialect is "mysql" | "hive" | "bigquery"
+        for sql in ["INTERVAL n - x DAY", "INTERVAL 1 + x DAY", "INTERVAL t.n::int DAY", "INTERVAL t.n DAY"] {
+            let tokens = lex(sql, dialect)
+            let item = projection_item(tokens, 0, tokens.len(), dialect)
+            assert item.alias.is_none() == required
+            if !required { assert item.alias == .Some(tokens.len() - 1) }
+        }
+        for sql in ["INTERVAL -n DAY", "INTERVAL (n + x) DAY", "INTERVAL COALESCE(n, 0) DAY"] {
+            let tokens = lex(sql, dialect)
+            assert projection_item(tokens, 0, tokens.len(), dialect).alias.is_none()
+        }
+        let cast = lex("cost::INTERVAL DAY", dialect)
+        let modifier = dialect is "generic" | "postgres"
+        assert projection_item(cast, 0, cast.len(), dialect).alias.is_none() == modifier
+        if !required {
+            let precision = lex("INTERVAL(3) value", dialect)
+            assert projection_item(precision, 0, precision.len(), dialect).alias.is_none() == modifier
+            for sql in ["INTERVAL(3.5) value", "INTERVAL(1e2) value", "INTERVAL(18446744073709551616) value"] {
+                let tokens = lex(sql, dialect)
+                assert projection_item(tokens, 0, tokens.len(), dialect).alias == .Some(tokens.len() - 1)
+            }
+        }
+    }
+    let power = lex("INTERVAL -s.qty ^ s.x DAY", "postgres")
+    assert projection_item(power, 0, power.len(), "postgres").alias.is_none()
+}
+
+test "T-SQL assignment uses only an outer equality with a bare identifier" {
+    for sql in ["[Amount due] = price * units", "tag = CASE WHEN a = b THEN x ELSE y END",
+        "label == s.id", "[NULL] == s.x", "TRUE = s.x"] {
+        let tokens = lex(sql, "mssql")
+        let item = projection_item(tokens, 0, tokens.len(), "mssql")
+        assert item.alias == .Some(0) && item.start == 2 && item.end == tokens.len()
+    }
+    for sql in ["a = b AND c = d", "a = b IS NULL", "a = b = c", "t.x = y", "a == ANY(x)",
+        "NULL = s.x", "CURRENT_DATE = s.x"] {
+        let tokens = lex(sql, "mssql")
+        assert projection_item(tokens, 0, tokens.len(), "mssql").alias.is_none()
+    }
+    for sql in ["a = ANY(x) AS result", "a = SOME(y) result", "a = ALL(SELECT id FROM s) result"] {
+        let tokens = lex(sql, "mssql")
+        let item = projection_item(tokens, 0, tokens.len(), "mssql")
+        assert item.start == 0 && item.alias == .Some(tokens.len() - 1)
+        assert tokens[item.end - 1].text == ")"
+    }
+    let tokens = lex("a = b", "postgres")
+    assert projection_item(tokens, 0, tokens.len(), "postgres").alias.is_none()
+}
+
+test "Snowflake accepts END as an alias outside a CASE expression" {
+    for expr in ["s.id", "CASE WHEN ok THEN x ELSE y END", "x + CASE WHEN ok THEN CASE WHEN y THEN z END END"] {
+        let tokens = lex(expr, "snowflake")
+        assert projection_item(tokens, 0, tokens.len(), "snowflake").alias.is_none()
+        let named = lex("$expr END", "snowflake")
+        assert projection_item(named, 0, named.len(), "snowflake").alias == .Some(tokens.len())
+    }
+}
+
+test "words that look like operators can name operands, casts, collations and windows" {
+    for expr in [
+        "x + over", "x::match", "x LIKE like", "NOT over", "x COLLATE binary",
+        "SUM(x) OVER interval", "x IS NOT DISTINCT FROM ?", "t.x AND NOT like", "NOT NOT between",
+        "coalesce(not value, t.y)", "F(not VALUE t.a, t.b)",
+    ] {
+        let tokens = lex("$expr result", "generic")
+        let item = projection_item(tokens, 0, tokens.len(), "generic")
+        assert item.alias == .Some(tokens.len() - 1) && item.end == tokens.len() - 1
+        let explicit = lex("$expr AS result", "generic")
+        let named = projection_item(explicit, 0, explicit.len(), "generic")
+        assert named.alias == .Some(explicit.len() - 1) && named.end == item.end
+    }
+    for sql in [
+        "s.over LIKE y", "x LIKE over LIKE y", "like NOT LIKE y", "x NOT BETWEEN a AND b",
+        "x IS NOT NULL", "? LIKE y", "? AND y", "SUM(x) OVER sales", "name COLLATE utf8",
+    ] {
+        let tokens = lex(sql, "generic")
+        assert projection_item(tokens, 0, tokens.len(), "generic").alias.is_none()
+    }
+}
+
+priv fn projection_test_groups(dialect: str, grouping: str) -> Set<str> {
+    let ctx = projection_test_context(dialect, [])
+    let tokens = lex("SELECT 1 FROM sales t GROUP BY $grouping", dialect)
+    let _ = analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+    std.mem.take(mut ctx.grouping_columns)
+}
+
+test "grouping compares whole expressions and keeps qualified keys distinct" {
+    let groups = projection_test_groups("snowflake", r#"((t."Region")), q, LOWER( Name ), (a, b), q WITH ROLLUP"#)
+    assert groups.len() == 4
+    assert groups.contains("T.REGION") && !groups.contains("REGION")
+    assert groups.contains("Q") && groups.contains("lower(name)") && groups.contains("(a, b)")
+    assert projection_test_groups("snowflake", "ALL").is_empty()
+}
+
+test "grouping operations differ from function calls and trailing GROUPING SETS modifiers" {
+    let issues: Vec<Issue> = []
+    let pg = schema_new(.None, "postgres", mut issues)
+    let sql = "ROLLUP((a), b), ROLLUP(a, b), CUBE((a, b), c), GROUPING SETS ((a), (b)), x GROUPING SETS((x),())"
+    let groups = projection_test_groups("postgres", sql)
+    assert groups.len() == 4 && groups.contains("rollup (a, b)") && groups.contains("cube ((a, b), c)")
+    assert groups.contains("grouping sets ((a), (b))") && groups.contains("x")
+    let call = lex("ROLLUP(a, b)", "postgres")
+    assert !groups.contains(projection_group_key(pg, call, 0, call.len(), false))
+    assert projection_test_groups("mysql", "ROLLUP(a, b)").contains("rollup(a, b)")
+}

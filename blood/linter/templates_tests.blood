@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "lint template masking preserves lines and handles incomplete tags" {
+    assert lint_mask_template("A{{ é }}B\nC{% x\ny %}D") == "A       B\nC    \n    D"
+    assert lint_mask_template("x{# y #}z{{") == "x       z  "
+    assert lint_mask_template("x{ y") == "x{ y"
+}
+
+test "lint template masking changes keyword checks while original Jinja is checked independently" {
+    let raw = "{{\"select\"}} a\nFROM foo\nWHERE 1"
+    let errors: Vec<Issue> = []
+    let sql = render_template(raw, std.json.Value.parse(r#"{"mode":"jinja"}"#)?, mut errors)
+    assert errors.is_empty()
+    assert sql == "select a\nFROM foo\nWHERE 1"
+    let spans = statement_spans(sql, "ansi")
+    let original: Vec<Option<Span>> = [.Some(Span { start: 0, end: raw.len() })]
+    for ignore in [true, false] {
+        let config = std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"ignore_templated_areas\":$ignore}}}")?
+        let findings = lint_template_document(sql, "ansi", config, spans, 0, .None, raw, original)
+        let keyword = false
+        let jinja = false
+        let blocked = false
+        for issue in findings {
+            if issue.code == "LINT_CP_001" { keyword = true }
+            if issue.code == "LINT_JJ_001" { jinja = true }
+            if issue.code == "LINT_CV_009" { blocked = true }
+        }
+        assert keyword != ignore
+        assert jinja
+        assert blocked
+    }
+}
+
+test "lint blocked source regex uses the original file only when the first statement maps" {
+    let raw = "SELECT a FROM t {# WIP #}"
+    let sql = "SELECT a FROM t"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"CV09":{"blocked_words":[],"blocked_regex":"WIP","match_source":true},"core":{"ignore_templated_areas":false}}}"#)?
+    let spans = statement_spans(sql, "ansi")
+    let ranges: Vec<Option<Span>> = [.Some(Span { start: 0, end: raw.len() }), .None]
+    for range in ranges {
+        let issues = lint_template_document(sql, "ansi", config, spans, 0, .None, raw, [range])
+        assert (issues.any { issue => issue.code == "LINT_CV_009" }) == range.is_some()
+    }
+}
+
+test "lint templated whole-source findings retain statement indices and original byte offsets" {
+    let raw = "SELECT {{ 1 }}; SELECT 2;"
+    let sql = "SELECT 1; SELECT 2;"
+    let mapped: Vec<Option<Span>> = [.Some(Span { start: 0, end: 14 }), .None]
+    let issues = lint_template_document(sql, "generic", .Null, statement_spans(sql, "generic"), 0, .None, raw, mapped)
+    let count: u64 = 0
+    for issue in issues {
+        if issue.code != "LINT_LT_012" { continue }
+        assert issue.statement_index == .Some(count)
+        assert issue.span == .Some(Span { start: raw.len(), end: raw.len() })
+        count += 1
+    }
+    assert count == 2
+}

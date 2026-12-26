@@ -1,0 +1,102 @@
+namespace flowscope
+
+priv fn projection_relation_type(ctx: Context, relation: Relation, column: str) -> Option<str> {
+    let normalized = normalize_identifier(ctx.reg, column)
+    // Type lookup uses the canonical name even for an aliased instance.
+    // A derived table in the active scope can shadow a CTE's columns.
+    let outputs = if column_named_outputs(ctx, relation.canonical) is .Some(visible) {
+        visible.columns.view_of()
+    } else { relation.columns.view_of() }
+    for output in outputs {
+        if output.name != normalized { continue }
+        if output.data_type.is_some() { return output.data_type.clone() }
+        break
+    }
+    if schema_lookup_column_type(ctx.reg, relation.canonical, column) is .Some(name) {
+        return .Some(normalize_schema_type(name))
+    }
+    .None
+}
+
+// Type inference wins over a single source's declared type. Only a direct
+// reference can safely pass its output type back to the implied schema.
+priv fn projection_type(mut ctx: Context, sources: Vec<ColumnRef>, simple: bool,
+                        move inferred: Option<str>) -> Option<str> {
+    if !ctx.reg.allow_implied && (inferred.is_some() || sources.len() != 1) { return move inferred }
+    if sources.len() == 1 && sources[0].table.is_none() && inferred.is_none() && !ctx.scopes.is_empty() {
+        for relation in ctx.scopes[ctx.scopes.len() - 1].relations {
+            let found = projection_relation_type(ctx, relation, sources[0].column)
+            if found.is_some() { return found }
+        }
+    }
+    for source in sources {
+        if source.table.is_none() { continue }
+        let .Some(relation) = resolve_column(ctx, source) else { continue }
+        if inferred.is_none() && sources.len() == 1 {
+            inferred = projection_relation_type(ctx, relation, source.column)
+        }
+        if simple {
+            record_source_column(mut ctx, relation.canonical, source.column, inferred)
+        } else {
+            record_source_column(mut ctx, relation.canonical, source.column, .None)
+        }
+    }
+    move inferred
+}
+
+priv fn projection_column(mut ctx: Context, tokens: Vec<Token>, item: ProjectionItem, index: u64,
+                          target: Option<str>, groups: Set<str>, mut aliases: Map<str, Vec<ColumnRef>>,
+                          lateral: bool) -> Option<OutputColumn> {
+    let start = item.start
+    let end = item.end
+    let used = projection_aliases(mut ctx, tokens, item, aliases, lateral)
+    let sources = column_refs_with_warning(mut ctx, tokens, start, end)
+    if lateral && !aliases.is_empty() {
+        sources = projection_expand_aliases(ctx.reg, move sources, aliases, used)
+    }
+    let name = if item.alias is .Some(i) { projection_alias_name(tokens[i], ctx.reg.dialect) }
+        else { derive_column_name(tokens, start, end, index, ctx.reg.dialect) }
+    let aggregation: Option<AggregationInfo> = if !groups.is_empty() &&
+        groups.contains(projection_group_key(ctx.reg, tokens, start, end, false)) {
+        .Some(AggregationInfo { is_grouping_key: true })
+    } else { detect_aggregation(tokens, start, end, ctx.reg.dialect) }
+    let simple = projection_simple(tokens, start, end, ctx.reg.dialect)
+    let expression: Option<str> = if simple { .None } else { .Some(format_sql(tokens, start, end, ctx.reg.dialect)) }
+    let inferred = infer_expr_type(tokens, start, end, ctx.reg.dialect)
+    let data_type = projection_type(mut ctx, sources, simple, move inferred)
+    let column = add_output(mut ctx, target, name, sources, expression, data_type, aggregation, false)
+    // Keep the alias visible even if add_output discarded an ambiguous
+    // column. Once the edges exist the alias map can own the sources.
+    if item.alias.is_some() {
+        aliases.insert(normalize_identifier(ctx.reg, name), if lateral { move sources } else { [] })
+    }
+    column
+}
+
+/// Use grouping keys already normalized by the query visitor. The index
+/// counts SELECT items, even after a wildcard expands or a column is dropped.
+pub fn analyze_projection_grouped(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                                  groups: Set<str>, target: Option<str>) -> Vec<OutputColumn> {
+    let columns: Vec<OutputColumn> = []
+    if start >= end || end > tokens.len() { return columns }
+    let aliases: Map<str, Vec<ColumnRef>> = Map.new()
+    let lateral = projection_supports_lateral(ctx.reg.dialect)
+    let index: u64 = 0
+    let i = start
+    while i < end {
+        let next = projection_item_end(tokens, i, end, ctx.reg.dialect)
+        if next > i {
+            let item = projection_item(tokens, i, next, ctx.reg.dialect)
+            if item.wildcard {
+                let expanded = expand_wildcard(mut ctx, tokens, item.start, item.end, target)
+                columns.append_move(move expanded)
+            } else {
+                let column = projection_column(mut ctx, tokens, item, index, target, groups, mut aliases, lateral)
+                if column is .Some(output) { columns.push(output) }
+            }
+            index += 1
+        }
+        i = next + 1
+    }
+    move columns
+}

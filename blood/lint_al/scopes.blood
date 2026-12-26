@@ -1,0 +1,259 @@
+namespace flowscope
+
+// Each rule visits a different subset of the query tree. In particular,
+// expression subqueries can shadow parent tables, whereas CTEs are independent.
+priv struct AlQuery {
+    priv start: u64
+    priv end: u64
+    priv parents: Vec<AlTableName> = []
+    priv style: bool = true
+    priv table_style_only: bool = false
+    priv computed: bool = true
+    priv columns_bound: bool = false
+    priv allow_scalar: bool = true
+    priv unique_tables: bool = true
+    priv unused: bool = true
+    priv unique_columns: bool = true
+    priv set_rhs: bool = false
+    priv visits: u64 = 1
+}
+
+priv fn al_walk(doc: LintInput, options: AlOptions, stmt: AlStatement, mut found: AlFindings) {
+    // Keep the editable range unchanged when the AST includes a final GO.
+    let end = stmt.end
+    if !stmt.reparsed && end + 1 == doc.tokens.len() && al_batch_go(doc, end) { end += 1 }
+    let pending: Vec<AlQuery> = [AlQuery { start: stmt.first, end, allow_scalar: options.allow_scalar }]
+    while pending.try_pop() is .Some(query) {
+        al_visit(doc, options, stmt, move query, mut pending, mut found)
+    }
+}
+
+priv fn al_query_start(t: Token) -> bool {
+    al_select(t) || t.word("WITH") || t.word("VALUES")
+}
+
+// DuckDB also accepts FROM t [SELECT ...].
+priv fn al_select(t: Token) -> bool {
+    t.word("SELECT") || t.word("FROM")
+}
+
+priv fn al_visit(doc: LintInput, options: AlOptions, stmt: AlStatement, move query: AlQuery,
+                 mut pending: Vec<AlQuery>, mut found: AlFindings) {
+    let tokens = doc.tokens
+    let i = query.start
+    let end = query.end
+    while i < end {
+        if tokens[i].text == "(" && matching_paren(tokens, i) == end - 1 {
+            i += 1
+            end -= 1
+            query.set_rhs = false
+        } else if tokens[i].word("WITH") {
+            i = al_ctes(doc, i, end, query, mut pending)
+            if i < end && (tokens[i].upper is "INSERT" | "DELETE") { query.unused = false }
+        } else if tokens[i].word("CREATE") || tokens[i].word("INSERT") || tokens[i].word("REPLACE") {
+            let depth = tokens[i].depth
+            let source = !tokens[i].word("CREATE")
+            i = if source { lint_after_insert_target(tokens, i, end) } else { i + 1 }
+            while i < end {
+                if tokens[i].depth == depth {
+                    // CREATE POLICY ... FOR SELECT has no query output, and
+                    // WITH (...) on a table is an option list, not a CTE.
+                    if !source && (tokens[i].upper is "MACRO" | "FUNCTION" | "PROCEDURE" | "TRIGGER") { return }
+                    if tokens[i].word("TABLE") || tokens[i].word("VIEW") { source = true }
+                    if source && (tokens[i].word("SELECT") || tokens[i].word("VALUES") ||
+                        (tokens[i].word("WITH") && i + 1 < end && tokens[i + 1].ident()) ||
+                        (tokens[i].text == "(" && i + 1 < end && al_query_start(tokens[i + 1]))) { break }
+                }
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    if i >= end { return }
+    let first = tokens[i]
+    let select = al_select(first)
+    let dml = first.word("DELETE") || first.word("UPDATE") || first.word("MERGE")
+    if !select && !dml && !first.word("VALUES") && first.text != "(" { return }
+
+    if !dml {
+        for k in i + 1..end {
+            if tokens[k].depth != first.depth { continue }
+            if doc.dialect == "bigquery" && (tokens[k].text == "|>" ||
+                (tokens[k].text == "|" && k + 1 < end && tokens[k + 1].text == ">")) {
+                end = k
+                break
+            }
+            if !lint_set_operator(tokens[k]) { continue }
+            let next = k + 1
+            while next < end && (tokens[next].word("ALL") || tokens[next].word("DISTINCT") ||
+                tokens[next].word("BY") || tokens[next].word("NAME")) { next += 1 }
+            if next == end { break }
+            // EXCEPT (...) on a wildcard is a projection modifier.
+            if tokens[k].word("EXCEPT") && tokens[next].text == "(" &&
+                (next + 1 == end || !al_query_start(tokens[next + 1])) { continue }
+            let right = query.clone()
+            right.start = next
+            right.end = end
+            right.allow_scalar = false
+            right.set_rhs = true
+            pending.push(move right)
+            end = k
+            break
+        }
+    }
+    query.start = i
+    query.end = end
+    if first.text == "(" {
+        let close = matching_paren(tokens, i)
+        if close < end {
+            query.start = i + 1
+            query.end = close
+            pending.push(move query)
+        }
+        return
+    }
+    if !select && !dml {
+        // INSERT ... VALUES visits RETURNING expressions separately from
+        // the VALUES query. Only the shared SELECT visitor reaches them.
+        for k in i + 1..end {
+            if tokens[k].depth == first.depth && tokens[k].word("RETURNING") {
+                query.start = k
+                query.unique_tables = false
+                let skip = al_expression_skips(tokens, query)
+                al_children(doc, query, [], mut skip, mut pending)
+                break
+            }
+        }
+        return
+    }
+    let expressions = AlExpressions { skip: al_expression_skips(tokens, query) }
+    if dml {
+        query.unique_tables = false
+        query.unique_columns = false
+        query.computed = false
+        query.unused = query.unused && first.word("DELETE")
+    } else if !query.table_style_only {
+        al_projection(doc, options, stmt, query, mut expressions, mut found)
+    }
+    let factors = al_factors(tokens, query, doc.dialect)
+    al_tables(doc, options, stmt, query, factors, mut found)
+    al_children(doc, query, factors, mut expressions.skip, mut pending)
+    if query.unused {
+        al_unused(doc, options, query, factors, move expressions, mut found.unused)
+    }
+}
+
+priv fn al_ctes(doc: LintInput, start: u64, end: u64, query: AlQuery, mut pending: Vec<AlQuery>) -> u64 {
+    let (body, declarations) = query_with_ranges(doc.tokens, start, end, doc.dialect)
+    for decl in declarations {
+        let cte = query.clone()
+        cte.parents.clear()
+        cte.start = decl.query.start
+        cte.end = decl.query.end
+        cte.columns_bound = decl.columns.start < decl.columns.end
+        cte.set_rhs = false
+        pending.push(move cte)
+    }
+    body
+}
+
+priv fn al_children(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
+                    mut skip: Map<u64, u64>, mut pending: Vec<AlQuery>) {
+    let tokens = doc.tokens
+    let start = query.start
+    let is_select = al_select(tokens[start])
+    let i = start + 1
+    let clause = tokens[start].upper.clone()
+    let style_after = start
+    while i + 1 < query.end {
+        if skip.lookup(i) is .Some(next) {
+            i = next
+            continue
+        }
+        if tokens[i].depth == tokens[start].depth {
+            if al_clause(tokens[i]) || tokens[i].word("SELECT") { clause = tokens[i].upper.clone() }
+            if tokens[i].word("ON") && clause == "FROM" { clause = "ON" }
+            if tokens[i].word("JOIN") { clause = "FROM" }
+        }
+        if tokens[i].text == "(" && (tokens[i - 1].upper is "ANY" | "ALL" | "OVER" | "FILTER") {
+            style_after = std.num.max(style_after, matching_paren(tokens, i) + 1)
+        }
+        if tokens[i].text != "(" || (tokens[i + 1].text != "(" && !al_query_start(tokens[i + 1]) &&
+            !lint_merge_query(tokens, i + 1, query.end)) {
+            i += 1
+            continue
+        }
+        let close = matching_paren(tokens, i)
+        if close >= query.end { break }
+        if tokens[i + 1].text == "(" && !lint_grouped_query(tokens, i + 1, close, doc.dialect) {
+            i += 1
+            continue
+        }
+        let derived = false
+        let nested_join = false
+        let argument = false
+        let own_alias: Option<u64> = .None
+        for factor in factors {
+            if factor.start > i || factor.end <= close { continue }
+            if factor.kind == .Nested {
+                nested_join = true
+            } else if factor.kind == .Derived {
+                derived = true
+                own_alias = factor.alias
+                break
+            } else {
+                // The shared SELECT visitor does not visit the arguments of
+                // a table function. AL05 collects their references separately.
+                argument = true
+                break
+            }
+        }
+        // ORDER BY and LIMIT belong to the Query rather than the Select node.
+        let excluded = is_select && !derived && (clause == "ORDER" || clause == "LIMIT" ||
+            clause == "OFFSET" || clause == "WINDOW" || clause == "FETCH")
+        if !argument && !excluded {
+            // Only AL01 descends into a function's query argument. AL05
+            // must not use prefixes from it to mark outer aliases as used.
+            let open = i
+            while open > start + 1 && tokens[open - 1].text == "(" { open -= 1 }
+            let subquery_arg = !derived && lint_query_argument(doc, open)
+            if subquery_arg { skip.insert(i, close + 1) }
+            let child = AlQuery {
+                start: i + 1, end: close,
+                style: query.style && i >= style_after && (derived || clause == "WHERE" ||
+                    (is_select && !nested_join && (clause is "SELECT" | "HAVING" | "QUALIFY" | "ON"))),
+                table_style_only: query.table_style_only || subquery_arg,
+                computed: false,
+                unique_tables: query.unique_tables && !subquery_arg && clause != "RETURNING",
+                unused: query.unused && derived,
+                unique_columns: query.unique_columns && derived,
+                visits: query.visits,
+            }
+            if is_select && !derived && clause == "ON" {
+                // The Rust visitor follows both join and expression paths.
+                // Bound duplicate spanless output on pathological nesting.
+                child.visits = std.num.min(query.visits * 2, tokens.len())
+            }
+            if child.unique_tables {
+                child.parents = query.parents.clone()
+                for factor in factors {
+                    if al_table_name(factor) is .Some(name) && own_alias != .Some(name.index) {
+                        child.parents.push(name)
+                    }
+                }
+            }
+            pending.push(move child)
+        }
+        i = close + 1
+    }
+}
+
+priv fn al_clause(token: Token) -> bool {
+    match token.upper {
+        "FROM" | "WHERE" | "PREWHERE" | "GROUP" | "HAVING" | "ORDER" | "SORT" | "LIMIT" |
+        "OFFSET" | "FETCH" | "QUALIFY" | "WINDOW" | "CLUSTER" | "DISTRIBUTE" | "RETURNING" |
+        "INTO" | "SET" | "FOR" | "CONNECT" | "START" | "SETTINGS" | "FORMAT" => true,
+        _ => false,
+    }
+}

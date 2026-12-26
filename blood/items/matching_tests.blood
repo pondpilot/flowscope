@@ -1,0 +1,56 @@
+namespace flowscope
+
+test "completion qualifiers use the last quoted or bare name at a UTF-8 boundary" {
+    let quoted = "SELECT \"Mi Tabla 東京\" .   "
+    assert items_qualifier(quoted, quoted.len()) == .Some("Mi Tabla 東京")
+    assert items_qualifier("schema.table.", 13) == .Some("table")
+    assert items_qualifier("SELECT u.em", 11) == .Some("u")
+    assert items_qualifier("SELECT u. em", 12).is_none()
+    assert items_qualifier("users", 7).is_none()
+    assert items_qualifier("SELECT 🎉.", 8).is_none()
+    assert items_qualifier("SELECT 🎉.", 12).is_none()
+}
+
+test "completion triggers honor token interiors and Unicode whitespace" {
+    assert items_trigger_text("", 0, .None).is_none()
+    assert items_trigger_text("u", 1, .None).is_none()
+    assert items_trigger_text("u.", 2, .None) == .Some("")
+    assert items_trigger_text("x(", 2, .None) == .Some("")
+    assert items_trigger_text("x,", 2, .None) == .Some("")
+    assert items_trigger_text("x　", 4, .None) == .Some("")
+    assert items_trigger_text("x　", 2, .None).is_none()
+    assert items_trigger_text("x", 2, .None).is_none()
+    let word = CompletionToken { value: "　sum　", kind: "identifier", span: Span { start: 0, end: 9 } }
+    assert items_trigger_text(word.value, 9, .Some(word.clone())) == .Some("sum")
+    for kind in ["comment", "literal", "quotedIdentifier"] {
+        let token = CompletionToken { value: "abc", kind: kind.clone(), span: Span { start: 0, end: 3 } }
+        assert items_trigger_text("abc", 2, .Some(token.clone())).is_none()
+        assert items_trigger_text("abc", 3, .Some(token)) == .Some("abc")
+    }
+}
+
+test "completion comparison type uses grouped identifiers and stops at boolean boundaries" {
+    let schema = SchemaMetadata {
+        tables: [SchemaTable { name: "users", columns: [
+            ColumnSchema { name: "age", data_type: .Some("INT64") },
+        ] }],
+    }
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(schema), "duckdb", mut issues)
+    let context = CompletionContext {
+        clause: "where",
+        tables_in_scope: [CompletionTable { name: "users", canonical: "users" }],
+    }
+    for sql in ["WHERE age > ", "WHERE ((age)) != ", "WHERE NOT age <= ", "WHERE u.age = (1 + 2)"] {
+        assert items_expected_type(lex(sql, "duckdb"), sql.len(), context, reg) == .Some("INTEGER")
+    }
+    for sql in ["WHERE age > 10 AND ", "WHERE age = 42 OR ", "WHERE (age > 1)", "WHERE age = ("] {
+        assert items_expected_type(lex(sql, "duckdb"), sql.len(), context, reg).is_none()
+    }
+    assert items_type_score(.Some("smallint"), .Some("FLOAT")) == 100
+    assert items_type_score(.Some("numeric"), .Some("INTEGER")) == -50
+    assert items_type_score(.Some("bool"), .Some("INTEGER")) == 100
+    assert items_type_score(.Some("date"), .Some("TIMESTAMP")) == 100
+    assert items_type_score(.Some("blob"), .Some("TEXT")) == -50
+    assert items_type_score(.Some("unknown"), .Some("FLOAT")) == 0
+}

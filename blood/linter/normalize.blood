@@ -1,0 +1,60 @@
+namespace flowscope
+
+priv fn lint_fix_rank(applicability: str) -> u64 {
+    match applicability {
+        "safe" => 0,
+        "unsafe" => 1,
+        _ => 2, // displayOnly
+    }
+}
+
+// The order of edits within a fix matters. Compare the complete edit vectors
+// lexicographically, keeping insertion and replacement offsets untouched.
+priv fn lint_fix_order(left: Option<IssueAutofix>, right: Option<IssueAutofix>) -> Ordering {
+    let .Some(a) = left else { return if right.is_some() { .Less } else { .Equal } }
+    let .Some(b) = right else { return .Greater }
+    let rank = lint_fix_rank(a.applicability).cmp(lint_fix_rank(b.applicability))
+    if !(rank is .Equal) { return rank }
+    for i in 0..std.num.min(a.edits.len(), b.edits.len()) {
+        let x = a.edits[i]
+        let y = b.edits[i]
+        let at = x.span.start.cmp(y.span.start).then(x.span.end.cmp(y.span.end))
+        if !(at is .Equal) { return at }
+        let text = x.replacement.cmp(y.replacement)
+        if !(text is .Equal) { return text }
+    }
+    a.edits.len().cmp(b.edits.len())
+}
+
+priv fn lint_severity_rank(severity: str) -> u64 {
+    match severity {
+        "error" => 0,
+        "warning" => 1,
+        _ => 2,
+    }
+}
+
+priv fn lint_issue_order(left: Issue, right: Issue) -> Ordering {
+    let missing = Span { start: std.u64.MAX, end: std.u64.MAX }
+    let a = left.span ?? missing
+    let b = right.span ?? missing
+    let at = (left.statement_index ?? std.u64.MAX).cmp(right.statement_index ?? std.u64.MAX)
+        .then(a.start.cmp(b.start))
+        .then(a.end.cmp(b.end))
+        .then(lint_severity_rank(left.severity).cmp(lint_severity_rank(right.severity)))
+    if !(at is .Equal) { return at }
+    let code = left.code.cmp(right.code)
+    if !(code is .Equal) { return code }
+    let message = left.message.cmp(right.message)
+    if !(message is .Equal) { return message }
+    lint_fix_order(left.autofix, right.autofix)
+}
+
+priv fn lint_normalize(mut issues: Vec<Issue>) {
+    issues.sort_by(lint_issue_order)
+    // Spanless diagnostics can represent distinct occurrences in the same statement.
+    issues.dedup_by { a, b =>
+        a.span.is_some() && a.span == b.span && a.statement_index == b.statement_index &&
+            a.severity == b.severity && a.code == b.code && a.message == b.message && a.autofix == b.autofix
+    }
+}

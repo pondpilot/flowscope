@@ -1,0 +1,290 @@
+namespace flowscope
+
+/// Serde supports positional records and externally tagged unit variants in
+/// addition to the usual JSON forms. An empty buffer means the typed decoder
+/// can use the original request directly.
+priv fn wire_prepare(input: str, operation: u32) -> Result<std.bytes.Bytes, str> {
+    let request: WireType = match operation {
+        0 => .Analyze
+        1 | 2 => .Completion
+        3 | 4 => .Split
+        _ => return .Ok(std.bytes.Bytes.new())
+    }
+    let p = WireReader { src: input, at: std.json.skip_ws(input, 0) }
+    let mode: WireMode = if request is .Completion { .Direct } else { .Flatten }
+    if (try wire_read(mut p, request, mode)) is .Err(error) {
+        return .Err(wire_message(input, error.at, error.message))
+    }
+    let end = std.json.skip_ws(input, p.at)
+    if end < input.len() { return .Err(wire_message(input, end + 1, "trailing characters")) }
+    let out = move p.normalized
+    if p.copied != 0 { out.push_bytes(p.src[p.copied..p.src.len()]) }
+    .Ok(move out)
+}
+
+@derive(Copy)
+priv enum WireType {
+    Analyze, Completion, Split,
+    File, Options, Lint, Schema, Namespace, Table, Column, Reference, Template,
+    Files, Strings, Namespaces, Tables, Columns,
+    Text, Boolean, Cursor, Map, Dialect, Encoding, Graph, Case, Mode
+}
+
+@derive(Copy)
+priv enum WirePresence { Required, Default, Optional }
+
+// Serde flattens the inner analyze/split struct. Only the wrapper's encoding
+// is read directly. Errors from buffered fields point to the closing brace.
+@derive(Copy)
+priv enum WireMode { Direct, Flatten, Buffered }
+
+// Keep fields in Serde declaration order for missing-field diagnostics and
+// the positional representation accepted by non-flattened structs.
+priv fn wire_read(
+    mut p: WireReader, shape: WireType, mode: WireMode,
+) fails { WireProblem } {
+    match shape {
+        .Analyze => wire_record(mut p, mode, "WasmAnalyzeRequest", [
+            ("sql", .Text, .Required),
+            ("files", .Files, .Optional),
+            ("dialect", .Dialect, .Required),
+            ("sourceName", .Text, .Optional),
+            ("options", .Options, .Optional),
+            ("schema", .Schema, .Optional),
+            ("templateConfig", .Template, .Optional),
+            ("encoding", .Encoding, .Default),
+        ])?
+        .Completion => wire_record(mut p, mode, "WasmCompletionRequest", [
+            ("sql", .Text, .Required),
+            ("dialect", .Dialect, .Required),
+            ("cursorOffset", .Cursor, .Required),
+            ("schema", .Schema, .Optional),
+            ("encoding", .Encoding, .Default),
+        ])?
+        .Split => wire_record(mut p, mode, "WasmStatementSplitRequest", [
+            ("sql", .Text, .Required),
+            ("dialect", .Dialect, .Default),
+            ("encoding", .Encoding, .Default),
+        ])?
+        .File => wire_record(mut p, mode, "FileSource", [
+            ("name", .Text, .Required),
+            ("content", .Text, .Required),
+        ])?
+        .Options => wire_record(mut p, mode, "AnalysisOptions", [
+            ("enableColumnLineage", .Boolean, .Optional),
+            ("graphDetailLevel", .Graph, .Optional),
+            ("hideCtes", .Boolean, .Optional),
+            ("lint", .Lint, .Optional),
+        ])?
+        .Lint => wire_record(mut p, mode, "LintConfig", [
+            ("enabled", .Boolean, .Default),
+            ("disabledRules", .Strings, .Default),
+            ("ruleConfigs", .Map, .Default),
+        ])?
+        .Schema => wire_record(mut p, mode, "SchemaMetadata", [
+            ("defaultCatalog", .Text, .Optional),
+            ("defaultSchema", .Text, .Optional),
+            ("searchPath", .Namespaces, .Optional),
+            ("caseSensitivity", .Case, .Optional),
+            ("tables", .Tables, .Default),
+            ("allowImplied", .Boolean, .Default),
+        ])?
+        .Namespace => wire_record(mut p, mode, "SchemaNamespaceHint", [
+            ("catalog", .Text, .Optional),
+            ("schema", .Text, .Required),
+        ])?
+        .Table => wire_record(mut p, mode, "SchemaTable", [
+            ("catalog", .Text, .Optional),
+            ("schema", .Text, .Optional),
+            ("name", .Text, .Required),
+            ("columns", .Columns, .Default),
+        ])?
+        .Column => wire_record(mut p, mode, "ColumnSchema", [
+            ("name", .Text, .Required),
+            ("dataType", .Text, .Optional),
+            ("isPrimaryKey", .Boolean, .Optional),
+            ("foreignKey", .Reference, .Optional),
+        ])?
+        .Reference => wire_record(mut p, mode, "ForeignKeyRef", [
+            ("table", .Text, .Required),
+            ("column", .Text, .Required),
+        ])?
+        .Template => wire_record(mut p, mode, "TemplateConfig", [
+            ("mode", .Mode, .Default),
+            ("context", .Map, .Default),
+        ])?
+        .Files => wire_list(mut p, mode, .File)?
+        .Strings => wire_list(mut p, mode, .Text)?
+        .Namespaces => wire_list(mut p, mode, .Namespace)?
+        .Tables => wire_list(mut p, mode, .Table)?
+        .Columns => wire_list(mut p, mode, .Column)?
+        .Text => {
+            if wire_peek(p)? != '"' { wire_unexpected(mut p, "a string")? }
+            wire_string(mut p, false)?
+        }
+        .Boolean => {
+            let c = wire_peek(p)?
+            if c != 't' && c != 'f' { wire_unexpected(mut p, "a boolean")? }
+            wire_scalar(mut p, false)?
+        }
+        .Map => {
+            if wire_peek(p)? != '{' { wire_unexpected(mut p, "a map")? }
+            let _ = wire_dynamic(mut p, false)?
+        }
+        .Cursor => wire_cursor(mut p)?
+        .Encoding => wire_enum(mut p, mode, ["utf8", "utf16"])?
+        .Dialect => wire_enum(mut p, mode, [
+            "generic", "ansi", "bigquery", "clickhouse", "databricks", "duckdb", "hive",
+            "mssql", "mysql", "oracle", "postgres", "redshift", "snowflake", "sqlite",
+        ])?
+        .Graph => wire_enum(mut p, mode, ["script", "table", "column"])?
+        .Case => wire_enum(mut p, mode, ["dialect", "lower", "upper", "exact"])?
+        .Mode => wire_enum(mut p, mode, ["raw", "jinja", "dbt"])?
+    }
+}
+
+priv fn wire_list(mut p: WireReader, mode: WireMode, item: WireType) fails { WireProblem } {
+    if wire_peek(p)? != '[' { wire_unexpected(mut p, "a sequence")? }
+    let first = true
+    while wire_next(mut p, ']', first, false)? {
+        first = false
+        wire_read(mut p, item, mode)?
+    }
+}
+
+priv fn wire_field(
+    mut p: WireReader, mode: WireMode, field: (str, WireType, WirePresence),
+) fails { WireProblem } {
+    if field.2 is .Optional && wire_peek(p)? == 'n' {
+        wire_scalar(mut p, false)?
+    } else {
+        wire_read(mut p, field.1, mode)?
+    }
+}
+
+// Drop one ignored object member after checking its original syntax. Prefer
+// the preceding comma. Leading members must consume their following comma,
+// including a sequence of ignored keys at the start of an object.
+priv fn wire_drop_member(mut p: WireReader, key: u64) {
+    let before = key
+    while before > p.copied && p.src[before - 1] <= ' ' { before -= 1 }
+    if before > p.copied && p.src[before - 1] == ',' {
+        wire_replace(mut p, before - 1, p.at, "")
+    } else {
+        let end = std.json.skip_ws(p.src, p.at)
+        if end < p.src.len() && p.src[end] == ',' { end += 1 }
+        wire_replace(mut p, key, end, "")
+    }
+}
+
+priv fn wire_record(
+    mut p: WireReader, mode: WireMode, name: str, fields: [(str, WireType, WirePresence)],
+) fails { WireProblem } {
+    let c = wire_peek(p)?
+    if c == '[' && !(mode is .Flatten) {
+        wire_positional(mut p, mode, name, fields)?
+        return
+    }
+    if c != '{' {
+        let expected = "struct $name"
+        wire_unexpected(mut p, expected)?
+        return
+    }
+    let seen: u64 = 0
+    let first = true
+    let deferred: Option<str> = .None
+    while wire_next(mut p, '}', first, false)? {
+        first = false
+        let start = p.at + 1
+        wire_key(mut p, false)?
+        let key = p.src[start..p.at - 1]
+        let i: u64 = 0
+        while i < fields.len() && !std.json.key_eq(key, fields[i].0) { i += 1 }
+        if i == fields.len() {
+            // ColumnSchema is shared with resolved output in Blood. Rust
+            // ignores the output-only origin field when reading a request.
+            let output_only = name == "ColumnSchema" && std.json.key_eq(key, "origin")
+            wire_colon(mut p)?
+            let too_deep = wire_dynamic(mut p, mode is .Direct)?
+            if output_only || too_deep { wire_drop_member(mut p, start - 1) }
+            continue
+        }
+        let bit: u64 = 1 << i
+        let buffered = mode is .Flatten && !(fields[i].1 is .Encoding)
+        if (seen & bit) != 0 {
+            let message = "duplicate field `${fields[i].0}`"
+            if !buffered {
+                let end = std.json.skip_ws(p.src, p.at)
+                let closed = end < p.src.len() && p.src[end] == '}'
+                fail wire_problem(if closed { end + 1 } else { end }, message)
+            }
+            if deferred.is_none() { deferred = .Some(message) }
+        }
+        seen |= bit
+        wire_colon(mut p)?
+        if buffered {
+            if deferred.is_some() {
+                let _ = wire_dynamic(mut p, false)?
+                continue
+            }
+            let at = p.at
+            let depth = p.depth
+            wire_field(mut p, .Buffered, fields[i]) catch {
+                WireProblem { message, .. } => {
+                    // Syntax and wrapper errors take precedence over the
+                    // buffered struct. Re-read only the offending value.
+                    deferred = .Some(message)
+                    p.at = at
+                    p.depth = depth
+                    let _ = wire_dynamic(mut p, false)?
+                }
+            }
+        } else {
+            wire_field(mut p, if mode is .Flatten { .Direct } else { mode }, fields[i])?
+        }
+    }
+    if deferred is .Some(message) { fail wire_problem(p.at, message) }
+    for i in 0..fields.len() {
+        if fields[i].2 is .Required && (seen & (1 << i)) == 0 {
+            fail wire_problem(p.at, "missing field `${fields[i].0}`")
+        }
+    }
+}
+
+priv fn wire_positional(
+    mut p: WireReader, mode: WireMode, name: str, fields: [(str, WireType, WirePresence)],
+) fails { WireProblem } {
+    wire_replace(mut p, p.at, p.at + 1, "{")
+    let i: u64 = 0
+    while wire_next(mut p, ']', i == 0, false)? {
+        if i < fields.len() {
+            wire_replace(mut p, p.at, p.at, "\"")
+            p.normalized.push_str(fields[i].0)
+            p.normalized.push_str("\":")
+            wire_field(mut p, mode, fields[i])?
+        } else {
+            let _ = wire_dynamic(mut p, false)?
+        }
+        i += 1
+        if mode is .Direct && i == fields.len() {
+            // The direct visitor is done. serde_json now expects the list to end.
+            let end = std.json.skip_ws(p.src, p.at)
+            if end < p.src.len() && p.src[end] != ']' {
+                if p.src[end] == ',' {
+                    end = std.json.skip_ws(p.src, end + 1)
+                    if end < p.src.len() && p.src[end] == ']' { fail wire_problem(end + 1, "trailing comma") }
+                }
+                fail wire_problem(end + 1, "trailing characters")
+            }
+        }
+    }
+    for j in i..fields.len() {
+        if fields[j].2 is .Required {
+            fail wire_problem(p.at, "invalid length $j, expected struct $name with ${fields.len()} elements")
+        }
+    }
+    if i > fields.len() {
+        fail wire_problem(p.at, "invalid length $i, expected ${fields.len()} elements in sequence")
+    }
+    wire_replace(mut p, p.at - 1, p.at, "}")
+}

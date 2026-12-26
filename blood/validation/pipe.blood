@@ -1,0 +1,115 @@
+namespace flowscope
+
+// Pipe operators terminate at their own clause boundaries. In particular,
+// a following query, comma or trailing token is not part of a pipe merely
+// because the previous stage was valid.
+priv fn val_pipe_operator(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "SELECT" | "EXTEND" => {
+            p.i += 1
+            val_projection_item(mut p)?
+            while val_take(mut p, ",") { val_projection_item(mut p)? }
+        },
+        "SET" => {
+            p.i += 1
+            val_assignments(mut p)?
+        },
+        "DROP" => {
+            // The DROP stage uses sqlparser's loose identifier list.
+            p.i += 1
+            while p.i < p.t.len() && !(val_key(p) is "=" | ";" | "|>") { p.i += 1 }
+        },
+        "AS" => {
+            p.i += 1
+            val_ident(mut p)?
+        },
+        "WHERE" | "LIMIT" => {
+            let limit = val_key(p) == "LIMIT"
+            p.i += 1
+            val_expr(mut p)?
+            if limit && val_take(mut p, "OFFSET") { val_expr(mut p)? }
+        },
+        "AGGREGATE" => {
+            p.i += 1
+            if val_key(p) != "GROUP" { val_pipe_aggregates(mut p)? }
+            if val_pair(mut p, "GROUP", "BY") { val_pipe_aggregates(mut p)? }
+        },
+        "ORDER" => {
+            p.i += 1
+            if !val_take(mut p, "BY") { fail val_expected(p, "one of BY") }
+            val_order_list(mut p)?
+        },
+        "TABLESAMPLE" => val_table_sample(mut p)?,
+        "RENAME" => {
+            p.i += 1
+            loop {
+                val_ident(mut p)?
+                let _ = val_take(mut p, "AS")
+                val_ident(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+        },
+        "UNION" | "INTERSECT" | "EXCEPT" => val_pipe_set(mut p)?,
+        "CALL" => {
+            p.i += 1
+            val_name(mut p)?
+            val_arguments(mut p)?
+            val_pipe_alias(mut p)?
+        },
+        "PIVOT" => {
+            p.i += 1
+            val_pivot(mut p, true)?
+            val_pipe_alias(mut p)?
+        },
+        "UNPIVOT" => {
+            p.i += 1
+            val_need(mut p, "(")?
+            val_ident(mut p)?
+            val_need(mut p, "FOR")?
+            val_ident(mut p)?
+            val_need(mut p, "IN")?
+            val_names(mut p)?
+            val_need(mut p, ")")?
+            val_pipe_alias(mut p)?
+        },
+        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => {
+            if val_join_tail(mut p, { _, _ => () })? != 1 {
+                fail ValError { text: "Join pipe operator must have a single join" }
+            }
+        },
+        _ => fail val_expected(p, "one of SELECT or EXTEND or SET or DROP or AS or WHERE or LIMIT or AGGREGATE or ORDER or TABLESAMPLE or RENAME or UNION or INTERSECT or EXCEPT or CALL or PIVOT or UNPIVOT or JOIN or INNER or LEFT or RIGHT or FULL or CROSS"),
+    }
+}
+
+priv fn val_pipe_alias(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "AS") || val_ident_at(p) { val_ident(mut p)? }
+}
+
+priv fn val_pipe_aggregates(mut p: ValParser) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        if val_take(mut p, "AS") {
+            if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+            p.i += 1
+        } else if val_ident_at(p) && !(val_key(p) is "ASC" | "DESC" | "GROUP") { p.i += 1 }
+        if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_pipe_set(mut p: ValParser) fails { ValError } {
+    let op = p.i
+    p.i += 1
+    if !val_take(mut p, "DISTINCT") {
+        if !p.t[op].word("UNION") {
+            fail ValError { text: "${p.t[op].upper} pipe operator requires DISTINCT modifier" }
+        }
+        let _ = val_take(mut p, "ALL")
+    }
+    let _ = val_pair(mut p, "BY", "NAME")
+    loop {
+        val_need(mut p, "(")?
+        val_derived(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}

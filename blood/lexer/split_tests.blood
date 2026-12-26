@@ -1,0 +1,136 @@
+namespace flowscope
+
+priv fn lex_assert_split(sql: str, dialect: str, expected: Vec<str>) {
+    let result = split_statements(StatementSplitRequest { sql: sql.clone(), dialect: dialect.clone() })
+    assert result.error.is_none()
+    assert result.statements.len() == expected.len()
+    let pos: u64 = 0
+    for i in 0..expected.len() {
+        let span = result.statements[i]
+        assert pos <= span.start && span.start < span.end && span.end <= sql.len()
+        assert sql.is_char_boundary(span.start) && sql.is_char_boundary(span.end)
+        assert sql[span.start..span.end] == expected[i]
+        pos = span.end
+    }
+}
+
+test "statement ranges discard leading comments and empty statements" {
+    lex_assert_split("", "generic", [])
+    lex_assert_split("  \n\t\r\n  ", "generic", [])
+    lex_assert_split("-- just a comment\n/* another comment */", "generic", [])
+    lex_assert_split("; ;;; # comment\n; /* another */ ;", "mysql", [])
+    lex_assert_split("SELECT 1; -- comment; still comment\nSELECT 2; /* block; comment */ SELECT 3;",
+        "generic", ["SELECT 1", "SELECT 2", "SELECT 3"])
+    lex_assert_split("/* before */ SELECT 1 /* after */ ; -- comment\nSELECT 2 -- last  ",
+        "generic", ["SELECT 1 /* after */", "SELECT 2 -- last"])
+}
+
+test "the editor splitter protects all quoting styles including dollar tags" {
+    lex_assert_split("SELECT ';' as value;SELECT 2;", "generic", ["SELECT ';' as value", "SELECT 2"])
+    lex_assert_split(r#"SELECT 'a'';b'; SELECT "a"";b"; SELECT [a]];b]; SELECT `c``;d`;"#, "ansi",
+        ["SELECT 'a'';b'", r#"SELECT "a"";b""#, "SELECT [a]];b]", "SELECT `c``;d`"])
+    lex_assert_split(r#"DO $$ BEGIN RAISE NOTICE ';'; END $$; SELECT 1;"#, "postgres",
+        [r#"DO $$ BEGIN RAISE NOTICE ';'; END $$"#, "SELECT 1"])
+    lex_assert_split(r#"SELECT $tag_2$a;b$tag_2$; SELECT $1; SELECT $open$;"#, "postgres",
+        [r#"SELECT $tag_2$a;b$tag_2$"#, r#"SELECT $1"#, r#"SELECT $open$;"#])
+}
+
+test "statement offsets use UTF-8 bytes with Unicode identifiers and strings" {
+    lex_assert_split("SELECT '日本語' AS 名前; SELECT '🎉' AS emoji;", "generic",
+        ["SELECT '日本語' AS 名前", "SELECT '🎉' AS emoji"])
+    lex_assert_split("SELECT '你好;世界' AS greeting; SELECT 2;", "generic",
+        ["SELECT '你好;世界' AS greeting", "SELECT 2"])
+    lex_assert_split("SELECT 'café' AS drink; SELECT 'naïve' AS word; SELECT 'Müller' AS name;", "generic",
+        ["SELECT 'café' AS drink", "SELECT 'naïve' AS word", "SELECT 'Müller' AS name"])
+    let spans = statement_spans("☃;🎉;", "generic")
+    assert spans[0].start == 0 && spans[0].end == 3
+    assert spans[1].start == 4 && spans[1].end == 8
+}
+
+test "MSSQL splits batch separators including repeated and trailing GO lines" {
+    lex_assert_split("CREATE SCHEMA staging;\nGO\nCREATE TABLE test (id INT)\n", "mssql",
+        ["CREATE SCHEMA staging", "CREATE TABLE test (id INT)"])
+    let batches = [
+        "SELECT 1;\nGO\nSELECT 2;\nGO\n",
+        "SELECT 1;\r\n  go  \r\nSELECT 2;\r\nGO\r\n",
+        "SELECT 1\nGO\nGO\nSELECT 2\nGO\n",
+        "GO\nSELECT 1;\nGO\nSELECT 2;\nGO\n",
+    ]
+    for sql in batches { lex_assert_split(sql, "mssql", ["SELECT 1", "SELECT 2"]) }
+    lex_assert_split("SELECT 'GO' AS literal;\nSELECT [GO] FROM [source];\n-- GO\n/* GO */\nGO\nSELECT 'inside\nGO\nstring' AS literal;",
+        "mssql", ["SELECT 'GO' AS literal", "SELECT [GO] FROM [source]", "SELECT 'inside\nGO\nstring' AS literal"])
+    lex_assert_split("SELECT 1\nGO\nSELECT 2", "generic", ["SELECT 1\nGO\nSELECT 2"])
+}
+
+test "analysis combines procedure ranges and leaves a following query intact" {
+    let sql = "CREATE PROCEDURE demo() LANGUAGE SQL AS BEGIN SELECT 'a'; SELECT 'b'; RETURN 'done'; END; SELECT 1;"
+    let raw = statement_spans(sql, "snowflake")
+    assert raw.len() == 5
+    let aligned = align_statement_ranges(sql, "snowflake", 2) { span =>
+        let candidate = sql[span.start..span.end]
+        candidate.ends_with("END") || candidate == "SELECT 1"
+    }?
+    assert aligned.len() == 2
+    assert sql[aligned[0].start..aligned[0].end] == "CREATE PROCEDURE demo() LANGUAGE SQL AS BEGIN SELECT 'a'; SELECT 'b'; RETURN 'done'; END"
+    assert sql[aligned[1].start..aligned[1].end] == "SELECT 1"
+}
+
+test "analysis recovers separate statements from errors and incomplete blocks" {
+    let sql = "SELECT 1;\nGO\nSELECT FROM;\nGO\nSELECT 2;\nGO\n"
+    let spans = statement_spans(sql, "mssql")
+    assert spans.len() == 3 && sql[spans[1].start..spans[1].end] == "SELECT FROM"
+    assert statement_spans("CREATE PROCEDURE p AS BEGIN SELECT 1; SELECT 2;", "generic").len() == 2
+}
+
+test "MSSQL requires a valid token stream for GO and trims Unicode line padding" {
+    let incomplete = [
+        "SELECT 1\nGO\nSELECT 'oops",
+        "SELECT 1\nGO\n/* open",
+        "SELECT 1\nGO\nSELECT [incomplete",
+        "SELECT 1\nGO\nSELECT ._x FROM t",
+    ]
+    for sql in incomplete { lex_assert_split(sql, "mssql", [sql.clone()]) }
+    lex_assert_split("SELECT 1\n GO　\nSELECT 2", "mssql", ["SELECT 1", "SELECT 2"])
+    lex_assert_split("SELECT 1 /* first /* nested */\nGO\n*/ SELECT 2;\nGO\nSELECT 3", "mssql",
+        ["SELECT 1 /* first /* nested */\nGO\n*/ SELECT 2", "SELECT 3"])
+    lex_assert_split("SELECT 1\nGO 2\nSELECT 2;", "mssql", ["SELECT 1\nGO 2\nSELECT 2"])
+    lex_assert_split("SELECT 1\nGO -- comment\nSELECT 2;", "mssql", ["SELECT 1\nGO -- comment\nSELECT 2"])
+}
+
+test "line comments can force best-effort recovery without hiding a later statement" {
+    let sql = "SELECT 1 -- example\rSELECT 2; SELECT 3;"
+    let spans = statement_spans(sql, "generic")
+    assert spans.len() == 2 && sql[spans[1].start..spans[1].end] == "SELECT 3"
+}
+
+test "range alignment stops at the first accepted candidate and checks for leftovers" {
+    let sql = "a;b;c;d"
+    let merged = align_statement_ranges(sql, "generic", 2) { span =>
+        let candidate = sql[span.start..span.end]
+        candidate == "a;b" || candidate == "c;d"
+    }?
+    assert merged == [Span { start: 0, end: 3 }, Span { start: 4, end: 7 }]
+    let .Err(extra) = try align_statement_ranges(sql, "generic", 2, { _ => true }) else { assert false }
+    assert extra.detail == "failed to merge ranges to match statement count"
+    let .Err(short) = try align_statement_ranges(sql, "generic", 2, { s => s.end == sql.len() }) else { assert false }
+    assert short.detail == extra.detail
+    let .Err(none) = try align_statement_ranges("", "generic", 2, { _ => false }) else { assert false }
+    assert none.detail == "no ranges provided when 2 statements were expected"
+    let .Err(few) = try align_statement_ranges(sql, "generic", 5, { _ => false }) else { assert false }
+    assert few.detail == "fewer ranges (4) than statements (5), cannot split ranges"
+}
+
+test "matching counts skip reparsing and range merges stop after ten thousand attempts" {
+    let sql = ""
+    for _ in 0..10_000 { sql.push("x;") }
+    let matching = align_statement_ranges(sql, "generic", 10_000) { _ =>
+        assert false
+        false
+    }?
+    assert matching.len() == 10_000 && matching[9_999].end == 19_999
+    let limit = align_statement_ranges(sql, "generic", 1) { s => s.end == 19_999 }?
+    assert limit == [Span { start: 0, end: 19_999 }]
+    sql.push("y")
+    let .Err(err) = try align_statement_ranges(sql, "generic", 1, { s => s.end == 20_001 }) else { assert false }
+    assert err.detail == "iteration limit (10000) exceeded during merge, possible infinite loop"
+}

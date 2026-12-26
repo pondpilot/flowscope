@@ -1,0 +1,141 @@
+namespace flowscope
+
+test "query HAVING matches bare output names once and respects dialect visibility" {
+    let sql = "SELECT count(*) AS N FROM t GROUP BY c HAVING n > 2 AND n < 4 AND t.n > 3 ORDER BY n"
+    for dialect in ["generic", "postgres", "ansi", "oracle", "snowflake", "mssql"] {
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        let alias = normalize_identifier(ctx.reg, "n")
+        assert ctx.issues.len() == 1
+        assert ctx.issues[0].code == "UNSUPPORTED_SYNTAX" && ctx.issues[0].statement_index == .Some(3)
+        assert ctx.issues[0].message.contains("in HAVING (alias '$alias' used)")
+    }
+    for dialect in ["mysql", "duckdb", "sqlite", "bigquery", "clickhouse", "databricks", "hive", "redshift"] {
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "query HAVING visits identifiers in expression order and keeps the first matching output" {
+    let ctx = query_test_context("postgres")
+    ctx.query_columns = [
+        OutputColumn { name: "first", node_id: "a" },
+        OutputColumn { name: "second", node_id: "b" },
+        OutputColumn { name: "FIRST", node_id: "c" },
+    ]
+    let tokens = lex("coalesce(second, missing, first, second) > 1", "postgres")
+    query_having_aliases(mut ctx, tokens, 0, tokens.len())
+    assert ctx.issues.len() == 2
+    assert ctx.issues[0].message.contains("in HAVING (alias 'second' used)")
+    assert ctx.issues[1].message.contains("in HAVING (alias 'first' used)")
+}
+
+test "query GROUP BY precedes projection and sees earlier set operands" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT f AS g FROM t GROUP BY g UNION SELECT b AS h FROM u GROUP BY (g), g HAVING g > 3 AND g < 9 ORDER BY h"
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.len() == 3
+    assert ctx.issues[0].message == "Dialect 'Postgres' does not support referencing aliases in GROUP BY (alias 'g' used). This may fail at runtime."
+    assert ctx.issues[0] == ctx.issues[1]
+    assert ctx.issues[2].message.contains("in HAVING (alias 'g' used)")
+}
+
+test "query alias warnings name the requested dialect after a PostgreSQL parser retry" {
+    let sql = "SELECT 0 AS prior UNION SELECT COUNT(*) AS n FROM t WHERE value ? 'key' GROUP BY prior HAVING n > 1"
+    for pair in [("generic", "Generic"), ("postgres", "Postgres")] {
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: pair.0.clone() }, 0)
+        assert result.statements.len() == 1 && result.statements[0].statement_type == "UNION"
+        assert result.issues == [
+            Issue {
+                severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(0)
+                message: "Dialect '${pair.1}' does not support referencing aliases in GROUP BY (alias 'prior' used). This may fail at runtime."
+            },
+            Issue {
+                severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(0)
+                message: "Dialect '${pair.1}' does not support referencing aliases in HAVING (alias 'n' used). This may fail at runtime."
+            },
+        ]
+    }
+}
+
+test "query derived table isolates its projection while preserving earlier set aliases" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT k AS prior FROM p UNION ALL SELECT d.k AS n FROM (SELECT b AS k FROM bsrc GROUP BY prior HAVING prior > 0) d GROUP BY prior HAVING k > 0 AND prior > 0"
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { col => col.name.clone() } == ["prior", "n"]
+    assert ctx.issues.len() == 4
+    assert ctx.issues[0].message.contains("in GROUP BY (alias 'prior' used)")
+    assert ctx.issues[1].message.contains("in HAVING (alias 'prior' used)")
+    assert ctx.issues[2] == ctx.issues[0] && ctx.issues[3] == ctx.issues[1]
+    assert ctx.next_scope_id == 3 && ctx.scopes.is_empty() && ctx.query_columns.is_empty()
+}
+
+test "query expression subqueries share outputs and ORDER BY runs outside SELECT" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT x AS a FROM t WHERE EXISTS (SELECT y AS b FROM u) HAVING b > 1 ORDER BY (SELECT z AS c FROM v) DESC NULLS LAST LIMIT 1"
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { col => col.name.clone() } == ["a", "b", "c"]
+    assert ctx.issues.len() == 1 && ctx.issues[0].message.contains("in HAVING (alias 'b' used)")
+    assert ctx.next_scope_id == 3 && ctx.scopes.is_empty() && ctx.query_columns.is_empty()
+    let tables = query_test_context("postgres")
+    tables.column_lineage = false
+    assert query_test_sql(mut tables, sql).is_empty()
+    assert tables.node_index.contains(node_id("table", "t"))
+    assert !tables.node_index.contains(node_id("table", "u"))
+    assert tables.node_index.contains(node_id("table", "v"))
+    assert tables.next_scope_id == 2 && tables.issues.is_empty()
+}
+
+test "query ORDER BY all can name the first item in a PostgreSQL expression list" {
+    let ctx = query_test_context("postgres")
+    let columns = query_test_sql(mut ctx, "SELECT a FROM t ORDER BY all, (SELECT x FROM q) DESC LIMIT 1")
+    assert columns.map { col => col.name.clone() } == ["a", "x"]
+    assert ctx.node_index.contains(node_id("table", "q"))
+}
+
+test "query filters and grouping stay attached to their SELECT" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT q.id, sum(q.x) AS total FROM items q WHERE q.x > 1 GROUP BY (q.id), q.id HAVING sum(q.x) > 5 ORDER BY q.id DESC"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 2 && ctx.issues.is_empty()
+    let id = ctx.node_index.get(cols[0].node_id)?
+    assert ctx.nodes[id].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+    let table = ctx.node_index.get(node_id("table", "items"))?
+    assert ctx.nodes[table].filters == [
+        FilterPredicate { expression: "q.x > 1", clause_type: "WHERE" },
+        FilterPredicate { expression: "sum(q.x) > 5", clause_type: "HAVING" },
+    ]
+}
+
+test "query grouping sets can be an expression or a trailing modifier" {
+    for expected in ["a", "GROUPING SETS ((a), (b))", "a, GROUPING SETS ((b), ())"] {
+        let suffix = if expected == "a" { " GROUPING SETS ((a), (b))" } else { "" }
+        let sql = "SELECT a, sum(x) FROM t GROUP BY $expected$suffix HAVING sum(x) > 1"
+        let tokens = lex(sql, "postgres")
+        let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
+        assert query_test_text(sql, tokens, parts.grouping) == expected
+        assert query_test_text(sql, tokens, parts.having) == "sum(x) > 1"
+    }
+}
+
+test "query a SELECT inside GROUP BY starts a fresh grouping set in traversal order" {
+    let ctx = query_test_context("postgres")
+    let sql = "SELECT x AS xx, y AS yy, z AS zz FROM t GROUP BY x, (SELECT n FROM u GROUP BY z), (x), y"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["n", "xx", "yy", "zz"]
+    let x = ctx.node_index.get(cols[1].node_id)?
+    let y = ctx.node_index.get(cols[2].node_id)?
+    let z = ctx.node_index.get(cols[3].node_id)?
+    // x was visited before the nested SELECT and its duplicate is ignored.
+    assert ctx.nodes[x].aggregation.is_none()
+    assert ctx.nodes[y].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+    assert ctx.nodes[z].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+}
+
+test "query a GROUP BY subquery with only VALUES preserves earlier grouping keys" {
+    let ctx = query_test_context("postgres")
+    let cols = query_test_sql(mut ctx, "SELECT x FROM t GROUP BY x, (VALUES (1))")
+    let x = ctx.node_index.get(cols[0].node_id)?
+    assert ctx.nodes[x].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+}

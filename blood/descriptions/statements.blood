@@ -1,0 +1,82 @@
+namespace flowscope
+
+priv fn desc_comment_on(mut descriptions: Descriptions, tokens: Vec<Token>, reg: Registry) {
+    if !(reg.dialect is "postgres" | "generic" | "oracle" | "snowflake") || tokens.len() < 6 {
+        return
+    }
+    let on: u64 = if tokens[1].word("IF") && tokens[2].word("EXISTS") { 3 } else { 1 }
+    if !tokens[on].word("ON") { return }
+    let is_column = tokens[on + 1].word("COLUMN")
+    if !is_column && !tokens[on + 1].word("TABLE") { return }
+
+    let start = on + 2
+    let end = ddl_name_end(tokens, start, reg.dialect)
+    if start == end || end + 2 != tokens.len() || !tokens[end].word("IS") { return }
+    let .Some(text) = desc_statement_value(tokens[end + 1], reg.dialect) else { return }
+    let table_end = end
+    let column: Option<str> = .None
+    if is_column {
+        // A Snowflake IDENTIFIER(...) can span several tokens in either part.
+        for i in start + 1..end {
+            if tokens[i].depth == 0 && tokens[i].text == "." { table_end = i }
+        }
+        if table_end + 1 >= end { return }
+        let part = ddl_name(tokens, table_end + 1, end, reg.dialect)
+        column = .Some(normalize_identifier(reg, part))
+    }
+    let name = ddl_name(tokens, start, table_end, reg.dialect)
+    let resolution = resolve_table(reg, name)
+    desc_set(mut descriptions, DescriptionKey { table: move resolution.canonical, column }, text)
+}
+
+priv fn desc_create_table(mut descriptions: Descriptions, tokens: Vec<Token>, reg: Registry) {
+    let kind = statement_type(tokens)
+    if !(kind is "CREATE_TABLE" | "CREATE_TABLE_AS") { return }
+    let .Some(target) = ddl_target(tokens, kind, reg.dialect) else { return }
+    let resolution = resolve_table(reg, target.name)
+    // A Snowflake CTAS can resume its table options after the query. Use
+    // the query boundary from DDL so a COMMENT predicate stays in the query.
+    let (open, options) = if reg.dialect == "snowflake" {
+        let layout = ddl_snow_table(tokens, target.end)
+        (layout.open, layout.comment)
+    } else {
+        (ddl_column_list(tokens, target.end, reg.dialect), target.end)
+    }
+    for (start, end) in ddl_items(tokens, open, reg.dialect) {
+        match tokens[start].upper {
+            "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" => continue,
+            "KEY" | "INDEX" | "FULLTEXT" | "SPATIAL" if reg.dialect is "mysql" | "generic" => continue,
+            _ => (),
+        }
+        for i in start + 1..end {
+            if tokens[i].depth != tokens[start].depth || !tokens[i].word("COMMENT") || i + 1 >= end {
+                continue
+            }
+            let .Some(text) = desc_inline_value(tokens[i + 1], reg.dialect, true) else { continue }
+            // Inline ColumnDef exposes an unquoted identifier value, while
+            // a COMMENT ON target retains the SQL spelling of its last part.
+            let name = normalize_identifier(reg, unquote(tokens[start].text))
+            let key = DescriptionKey { table: resolution.canonical.clone(), column: .Some(name) }
+            desc_set(mut descriptions, move key, text)
+        }
+    }
+
+    // The first plain table option wins even when its text is blank.
+    // Ignore parenthesized WITH, OPTIONS and TBLPROPERTIES lists and CTAS queries.
+    for i in options..tokens.len() {
+        if tokens[i].depth != 0 { continue }
+        if tokens[i].word("SELECT") { break }
+        if tokens[i].word("AS") && !(tokens[i - 1].upper is "STORED" | "DEFINED") { break }
+        if !tokens[i].word("COMMENT") { continue }
+        let value = i + 1
+        if value < tokens.len() && tokens[value].text == "=" {
+            if reg.dialect == "hive" { return }
+            value += 1
+        }
+        if value < tokens.len() &&
+            desc_inline_value(tokens[value], reg.dialect, reg.dialect == "snowflake") is .Some(text) {
+            desc_set(mut descriptions, DescriptionKey { table: resolution.canonical.clone() }, text)
+            return
+        }
+    }
+}

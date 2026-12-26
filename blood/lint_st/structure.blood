@@ -1,0 +1,177 @@
+namespace flowscope
+
+/// Structure rules share statement boundaries and the query scopes discovered
+/// in the significant token stream. All edits point into the original source.
+pub fn lint_st(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.spans.is_empty() {
+        // Only ST02 and ST04 have statementless parser fallbacks.
+        st_cases(doc, 0, doc.tokens.len(), 0, mut issues)
+        return
+    }
+    st_semicolons(doc.tokens, mut issues)
+    let opts = lint_options(doc, "LINT_ST_009")
+    let later = lower((opts.get("preferred_first_table_in_join_clause") ?? .Null).as_str() ?? "") == "later"
+    let subqueries = lint_options(doc, "LINT_ST_005")
+    let mode = lower((subqueries.get("forbid_subquery_in") ?? .Null).as_str() ?? "join")
+    let ranges = lint_query_ranges(doc)
+    let cursor: u64 = 0
+    let reparsed: Option<bool> = .None
+    for index in 0..doc.spans.len() {
+        let span = doc.spans[index]
+        if span.end > doc.sql.len() || span.start >= span.end { continue }
+        cursor = lint_seek(doc.tokens, span.start, cursor)
+        let first = cursor
+        while cursor < doc.tokens.len() && doc.tokens[cursor].end <= span.end { cursor += 1 }
+        if first == cursor { continue }
+        st_distinct(doc.tokens, first, cursor, index, mut issues)
+        let (start, end) = ranges[index]
+        if start == end || !st_visits_expressions(doc.tokens, start, end) { continue }
+        st_cases(doc, start, end, index, mut issues)
+        let scopes = st_scopes(doc.tokens, start, end, doc.dialect)
+        if !scopes.ctes.is_empty() {
+            if reparsed.is_none() { reparsed = .Some(st_separate_statements(doc)) }
+            st_unused_ctes(doc.tokens, start, end, scopes, index, reparsed ?? false, mut issues)
+        }
+        st_subqueries(doc, start, end, scopes, index, mode, mut issues)
+        st_column_order(doc, start, end, scopes, index, mut issues)
+        st_join_rules(doc, start, scopes, index, later, mut issues)
+        st_constant_predicates(doc, start, end, scopes, index, mut issues)
+        st_unused_joins(doc.tokens, start, scopes, index, doc.dialect, mut issues)
+    }
+}
+
+// The expression visitors walk query-bearing statements. Other statements
+// can contain SQL tokens too, e.g. the body of a cursor declaration.
+priv fn st_visits_expressions(t: Vec<Token>, start: u64, end: u64) -> bool {
+    match t[start].upper {
+        "SELECT" | "WITH" | "(" | "VALUES" | "FROM" | "INSERT" | "REPLACE" |
+        "UPDATE" | "DELETE" | "MERGE" => true,
+        "CREATE" => {
+            for i in start + 1..end {
+                if t[i].upper is "TABLE" | "VIEW" { return true }
+                if !(t[i].upper is "OR" | "REPLACE" | "ALTER" | "IF" | "NOT" | "EXISTS" | "TEMP" |
+                    "TEMPORARY" | "EXTERNAL" | "MATERIALIZED" | "TRANSIENT" | "GLOBAL" | "LOCAL" |
+                    "UNLOGGED" | "SECURE" | "RECURSIVE") { break }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn st_issue(index: u64, code: str, move message: str) -> Issue {
+    let severity = match code {
+        "LINT_ST_003" | "LINT_ST_004" | "LINT_ST_007" |
+        "LINT_ST_010" | "LINT_ST_011" | "LINT_ST_012" => "warning",
+        _ => "info",
+    }
+    Issue { code: code.clone(), message, severity, statement_index: .Some(index) }
+}
+
+priv fn st_edit(span: Span, move replacement: str) -> IssuePatchEdit {
+    IssuePatchEdit { span, replacement }
+}
+
+priv fn st_fix(mut issue: Issue, span: Span, applicability: str, move edits: Vec<IssuePatchEdit>) {
+    issue.span = .Some(span)
+    if !edits.is_empty() {
+        issue.autofix = .Some(IssueAutofix { applicability: applicability.clone(), edits })
+    }
+}
+
+priv fn st_span(t: Vec<Token>, start: u64, end: u64) -> Span {
+    Span { start: t[start].start, end: t[end - 1].end }
+}
+
+// Count the grouping pairs enclosing the entire range in one pass. A token
+// at a shallower depth rules out a pair, as in ((x) + (y)).
+priv fn st_outer_groups(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while start + n + 1 < end - n && t[start + n].text == "(" && t[end - n - 1].text == ")" &&
+        t[start + n].depth == t[end - n - 1].depth { n += 1 }
+    if n == 0 { return 0 }
+    let depth = t[start].depth
+    for i in start + n..end - n {
+        if t[i].depth <= depth { return 0 }
+        n = std.num.min(n, t[i].depth - depth)
+    }
+    n
+}
+
+// Significant tokens exclude comments. Anything besides whitespace in their
+// gaps is trivia that a source rewrite must account for. Quoted text is opaque.
+priv fn st_comments(sql: str, t: Vec<Token>, start: u64, end: u64) -> bool {
+    for i in start + 1..end {
+        if st_gap_comment(sql, t[i - 1].end, t[i].start) { return true }
+    }
+    false
+}
+
+priv fn st_gap_comment(sql: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        if !std.text.is_ascii_space(sql.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn st_line_start(sql: str, floor: u64, offset: u64) -> u64 {
+    let pos = offset
+    while pos > floor && sql.byte(pos - 1) != '\n' { pos -= 1 }
+    pos
+}
+
+priv fn st_indent(sql: str, floor: u64, offset: u64) -> str {
+    let start = st_line_start(sql, floor, offset)
+    let end = start
+    while end < offset && std.text.is_ascii_space(sql.byte(end)) { end += 1 }
+    sql[start..end].clone()
+}
+
+priv fn st_semicolons(t: Vec<Token>, mut issues: Vec<Issue>) {
+    let edits: Vec<IssuePatchEdit> = []
+    for i in 1..t.len() {
+        if t[i].text == ";" && t[i - 1].text == ";" {
+            edits.push(st_edit(t[i].span(), ""))
+        }
+    }
+    if edits.is_empty() { return }
+    let span = edits[0].span
+    let issue = st_issue(0, "LINT_ST_012", "Consecutive semicolons detected.")
+    st_fix(mut issue, span, "safe", move edits)
+    issues.push(move issue)
+}
+
+priv fn st_distinct(t: Vec<Token>, start: u64, end: u64, index: u64, mut issues: Vec<Issue>) {
+    for i in start..end {
+        if !t[i].word("DISTINCT") || i + 1 >= end || t[i + 1].text != "(" { continue }
+        let close = matching_paren(t, i + 1)
+        if close >= end { continue }
+        let grouped = for j in i + 2..close {
+            if t[j].depth == t[i].depth + 1 && (t[j].text == "," || t[j].word("SELECT")) {
+                break true
+            }
+        } else { false }
+        if grouped { continue }
+        let remove = close + 1 == end || st_distinct_boundary(t[close + 1].upper)
+        let pos = t[i].end
+        if !remove && t[i + 1].start > pos { continue }
+        let edits: Vec<IssuePatchEdit> = []
+        if remove {
+            edits.push(st_edit(Span { start: pos, end: t[i + 1].end }, " "))
+            edits.push(st_edit(t[close].span(), ""))
+        } else {
+            edits.push(st_edit(Span { start: pos, end: pos }, " "))
+        }
+        let issue = st_issue(index, "LINT_ST_008", "DISTINCT used with parentheses.")
+        st_fix(mut issue, t[i].span(), "safe", move edits)
+        issues.push(move issue)
+    }
+}
+
+priv fn st_distinct_boundary(next: str) -> bool {
+    match next {
+        "," | ";" | ")" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" |
+        "LIMIT" | "FETCH" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "WINDOW" | "INTO" => true,
+        _ => false,
+    }
+}

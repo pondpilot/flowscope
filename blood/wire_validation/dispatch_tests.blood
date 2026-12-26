@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "wire dispatch analyzes positional file records, options and template context" {
+    let alternate = r#"{
+        "sql":"","dialect":{"postgres":{}},"encoding":{"utf8":null},
+        "files":[["orders.sql","SELECT * FROM {{source}}"]],
+        "options":[true,{"column":null},false,[false,[],{"custom":[1,2]}]],
+        "templateConfig":[{"jinja":{}},{"source":"orders"}]
+    }"#
+    let ordinary = r#"{
+        "sql":"","dialect":"postgres","encoding":"utf8",
+        "files":[{"name":"orders.sql","content":"SELECT * FROM {{source}}"}],
+        "options":{"enableColumnLineage":true,"graphDetailLevel":"column","hideCtes":false,
+                   "lint":{"enabled":false,"disabledRules":[],"ruleConfigs":{"custom":[1,2]}}},
+        "templateConfig":{"mode":"jinja","context":{"source":"orders"}}
+    }"#
+    let response = request_json(ANALYZE, 0, alternate)
+    assert response == request_json(ANALYZE, 0, ordinary)
+    let result = std.json.decode<AnalyzeResult>(response)?
+    assert !result.summary.has_errors && result.statements.len() == 1
+    assert result.nodes.any { node => node.label == "orders" && node.node_type == "table" }
+}
+
+test "wire dispatch honors completion positional defaults and tagged encoding" {
+    let short = r#"["SELECT * FROM t","generic",15]"#
+    let normal = r#"{"sql":"SELECT * FROM t","dialect":"generic","cursorOffset":15}"#
+    let tagged = r#"["SELECT '🍇' FR",{"generic":null},14,null,{"utf16":null}]"#
+    let unicode = r#"{"sql":"SELECT '🍇' FR","dialect":"generic","cursorOffset":14,"encoding":"utf16"}"#
+    for operation in [COMPLETION_CONTEXT, COMPLETION_ITEMS] {
+        assert request_json(operation, 0, short) == request_json(operation, 0, normal)
+        assert request_json(operation, 0, tagged) == request_json(operation, 0, unicode)
+    }
+}
+
+test "wire dispatch applies tagged dialect and encoding to split and extraction" {
+    let plain = r#"{"sql":"SELECT '🍇' FROM t; SELECT 2","dialect":"generic","encoding":"utf16"}"#
+    let tagged = r#"{"sql":"SELECT '🍇' FROM t; SELECT 2","dialect":{"generic":null},"encoding":{"utf16":null}}"#
+    for operation in [SPLIT, EXTRACT_TABLES] {
+        assert request_json(operation, 0, tagged) == request_json(operation, 0, plain)
+    }
+}
+
+test "wire dispatch reports errors against original offsets after earlier positional fields" {
+    let input = r#"{"files":[["x","select 1"]],"options":[true,{"column":{}}],"dialect":{"generic":{}},"encoding":{"utf16":null},"sql":false}"#
+    let result = std.json.decode<AnalyzeResult>(request_json(ANALYZE, 0, input))?
+    assert result.issues[0].code == "INVALID_REQUEST"
+    assert result.issues[0].message ==
+        "Invalid request format: invalid type: boolean `false`, expected a string at line 1 column 122"
+    let completion = r#"["SELECT * FROM t",{"generic":null},-1]"#
+    let context = std.json.decode<CompletionContext>(request_json(COMPLETION_CONTEXT, 0, completion))?
+    assert context.error == .Some(
+        "Invalid request format: invalid value: integer `-1`, expected usize at line 1 column 38"
+    )
+}

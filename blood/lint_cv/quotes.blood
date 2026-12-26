@@ -1,0 +1,148 @@
+namespace flowscope
+
+// CV10 scans raw text because both quote styles, BigQuery prefixes and
+// triple quotes are significant even when the dialect lexer treats a
+// double-quoted token as an identifier.
+priv fn cv_typed_literal(sql: str, at: u64) -> bool {
+    let end = at
+    while end > 0 && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
+    let start = end
+    while start > 0 && (std.text.is_ascii_alnum(sql.byte(start - 1)) || sql.byte(start - 1) == '_') {
+        start -= 1
+    }
+    upper(sql[start..end].clone()) is "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" | "INTERVAL"
+}
+
+priv fn cv_literal_end(sql: str, at: u64, width: u64) -> Option<u64> {
+    let q = sql.byte(at)
+    let i = at + width
+    while i + width <= sql.len() {
+        let after = cv_template_end(sql, i)
+        if after != i {
+            i = after
+        } else if sql.byte(i) == '\\' {
+            i += 2
+        } else if sql.byte(i) != q {
+            i += 1
+        } else if width == 3 {
+            if sql.byte(i + 1) == q && sql.byte(i + 2) == q { return .Some(i + 3) }
+            i += 1
+        } else if i + 1 < sql.len() && sql.byte(i + 1) == q {
+            i += 2
+        } else {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn cv_unescaped(body: str, quote: u8) -> bool {
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) == quote { return true }
+        i += if body.byte(i) == '\\' { 2 } else { 1 }
+    }
+    false
+}
+
+// Consume escape pairs together. Only backslashes are inserted or removed,
+// so a length comparison also compares the number of escapes.
+priv fn cv_change_escapes(body: str, remove: u8, add: u8) -> str {
+    let result = std.bytes.Bytes.with_capacity(body.len())
+    let i: u64 = 0
+    while i < body.len() {
+        let ch = body.byte(i)
+        i += 1
+        if ch == '\\' && i < body.len() {
+            if body.byte(i) != remove { result.push_byte(ch) }
+            result.push_byte(body.byte(i))
+            i += 1
+        } else {
+            if add != 0 && ch == add { result.push_byte('\\') }
+            result.push_byte(ch)
+        }
+    }
+    result.to_str() ?? body.clone()
+}
+
+priv fn cv_normalize_literal(prefix: str, value: str, width: u64, preferred: str) -> Option<str> {
+    let body = value[width..value.len() - width].clone()
+    let target = preferred.byte(0)
+    let quote = value.byte(0)
+    if width == 3 {
+        let triple = "$preferred$preferred$preferred"
+        if quote == target || body.ends_with(preferred) || body.contains(triple) { return .None }
+        return .Some("$prefix$triple$body$triple")
+    }
+    if quote == target {
+        let other: u8 = if target == '"' { '\'' } else { '"' }
+        let cleaned = cv_change_escapes(body, other, 0)
+        if cleaned == body { return .None }
+        return .Some("$prefix$preferred$cleaned$preferred")
+    }
+    if prefix == "R" || prefix == "r" {
+        if cv_unescaped(body, target) { return .None }
+        return .Some("$prefix$preferred$body$preferred")
+    }
+    let cleaned = cv_change_escapes(body, target, 0)
+    let changed = cv_change_escapes(cleaned, quote, target)
+    if changed.len() > cleaned.len() {
+        if cleaned == body { return .None }
+        let original = value[..1]
+        return .Some("$prefix$original$cleaned$original")
+    }
+    .Some("$prefix$preferred$changed$preferred")
+}
+
+priv fn cv_quotes(doc: LintInput, stmt: CvStatement, options: std.json.Value, mut issues: Vec<Issue>) {
+    if !(doc.dialect is "bigquery" | "mysql" | "databricks" | "hive") &&
+        !cv_bool(options, "force_enable", false) { return }
+    let preferred = match cv_string(options, "preferred_quoted_literal_style") {
+        "double" | "double_quotes" => "\"",
+        "single" | "single_quotes" => "'",
+        _ => "",
+    }
+    let sql = doc.sql[stmt.span.start..stmt.span.end]
+    let i: u64 = 0
+    while i < sql.len() {
+        let ch = sql.byte(i)
+        let next: u8 = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
+        let template_end = cv_template_end(sql, i)
+        if template_end != i {
+            i = template_end
+            continue
+        }
+        if ch == '-' && next == '-' {
+            i = sql.find_from("\n", i + 2) ?? sql.len()
+            continue
+        }
+        if (ch == '/' && next == '*') || (ch == '$' && next == '$') {
+            let close = if ch == '/' { "*/" } else { r"$$" }
+            i = (sql.find_from(close, i + 2) ?? sql.len()) + 2
+            continue
+        }
+        let prefixed = (ch is 'r' | 'R' | 'b' | 'B') && (next == '\'' || next == '"') &&
+            (i == 0 || !(std.text.is_ascii_alnum(sql.byte(i - 1)) || sql.byte(i - 1) == '_'))
+        if !prefixed && ch != '\'' && ch != '"' {
+            i += 1
+            continue
+        }
+        let start = i
+        let at = if prefixed { i + 1 } else { i }
+        let q = sql.byte(at)
+        let width: u64 = if at + 2 < sql.len() && sql.byte(at + 1) == q && sql.byte(at + 2) == q { 3 } else { 1 }
+        let .Some(end) = cv_literal_end(sql, at, width) else { break }
+        i = end
+        if !prefixed && cv_typed_literal(sql, at) { continue }
+        if preferred.is_empty() { preferred = sql[at..at + 1].clone() }
+        let message = if preferred == "'" { "Use single quotes for quoted literals." }
+            else { "Use double quotes for quoted literals." }
+        let span = Span { start: stmt.span.start + start, end: stmt.span.start + end }
+        let value = sql[at..end]
+        if cv_normalize_literal(sql[start..at], value, width, preferred) is .Some(replacement) {
+            issues.push(cv_replace(stmt.index, "LINT_CV_010", message, span, replacement))
+        } else if q != preferred.byte(0) && (value.contains("{{") || value.contains("{%") || value.contains("{#")) {
+            issues.push(cv_issue(stmt.index, "LINT_CV_010", message, .Some(span), []))
+        }
+    }
+}

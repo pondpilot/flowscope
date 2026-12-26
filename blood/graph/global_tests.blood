@@ -1,0 +1,313 @@
+namespace flowscope
+
+priv fn flatten_lineages(lineages: Vec<StatementLineage>, cross_edges: Vec<Edge>) -> AnalyzeResult {
+    flatten_tracked(lineages, cross_edges, Map.new())
+}
+
+priv fn graph_test_column(id: str, name: str, start: u64) -> Node {
+    Node {
+        id: id.clone(), node_type: "column", label: "id", qualified_name: .Some(name.clone())
+        span: .Some(Span { start, end: start + 2 })
+    }
+}
+
+test "graph flattens shared column locations and retains per-file provenance" {
+    let first = graph_test_lineage(0)
+    first.meta.source_name = .Some("models/a.sql")
+    first.nodes = [graph_test_column("x", "shared.users.id", 5)]
+    let second = graph_test_lineage(1)
+    second.meta.source_name = .Some("models/b.sql")
+    second.nodes = [graph_test_column("y", "shared.users.id", 25)]
+    let result = flatten_lineages([move first, move second], [])
+    assert result.nodes.len() == 1
+    let node = result.nodes[0]
+    assert node.id == node_id("column", "shared.users.id")
+    assert node.statement_ids == [0, 1]
+    assert node.name_spans.is_empty()
+    let metadata = node.metadata ?? .Null
+    assert metadata.get("occurrenceSpans")? == std.json.Value.parse(r#"[{"start":5,"end":7},{"start":25,"end":27}]"#)?
+    assert metadata.get("occurrenceStatementIds")? == std.json.Value.parse("[0,1]")?
+    assert metadata.get("occurrenceSourceNames")? == std.json.Value.parse(r#"["models/a.sql","models/b.sql"]"#)?
+}
+
+test "graph fills missing values without replacing earlier labels or exposing internal flags" {
+    let first = graph_test_lineage(2)
+    let a = graph_test_node("r", "view")
+    a.metadata = .Some(std.json.Value.parse(r#"{"definitionOccurrence":true}"#)?)
+    a.statement_ids = [99]
+    first.nodes = [move a]
+    let second = graph_test_lineage(1)
+    let b = graph_test_node("r", "table")
+    b.label = "renamed"
+    b.qualified_name = .Some("public.renamed")
+    b.expression = .Some("a + b")
+    b.resolution_source = .Some("schema")
+    b.metadata = .Some(std.json.Value.parse(r#"{"dataType":"INT"}"#)?)
+    second.nodes = [move b]
+    let third = graph_test_lineage(3)
+    let c = graph_test_node("r", "table")
+    c.metadata = .Some(std.json.Value.parse(r#"{"dataType":"TEXT"}"#)?)
+    c.expression = .Some("different")
+    c.span = .Some(Span { start: 10, end: 11 })
+    third.nodes = [move c]
+    let result = flatten_lineages([move first, move second, move third], [])
+    assert result.nodes.len() == 1
+    let node = result.nodes[0]
+    assert node.label == "r" && node.node_type == "view"
+    assert node.statement_ids == [1, 2, 3]
+    assert node.qualified_name == .Some("public.renamed")
+    assert node.canonical_name == .Some(CanonicalName { name: "r" })
+    assert node.expression == .Some("a + b")
+    assert node.resolution_source == .Some("schema")
+    assert node.span == .Some(Span { start: 10, end: 11 })
+    let metadata = node.metadata ?? .Null
+    assert metadata.get_view("definitionOccurrence").is_none()
+    assert metadata.get_view("definitionOccurrenceSpans").is_none()
+    assert metadata.get("dataType")? == .Str("INT")
+    assert metadata.get("occurrenceStatementIds")? == std.json.Value.parse("[3]")?
+}
+
+test "graph remembers empty filter and aggregation sets before and after their first use" {
+    let first = graph_test_lineage(0)
+    first.nodes = [graph_test_column("x", "t.id", 2)]
+    let second = graph_test_lineage(1)
+    let filtered = graph_test_column("y", "t.id", 13)
+    filtered.filters = [FilterPredicate { expression: "active = true", clause_type: "WHERE" }]
+    filtered.aggregation = .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("COUNT"), distinct: .Some(true)
+    })
+    second.nodes = [move filtered]
+    let third = graph_test_lineage(2)
+    third.nodes = [graph_test_column("z", "t.id", 2)]
+    let result = flatten_lineages([move first, move second, move third], [])
+    assert result.nodes.len() == 1
+    let node = result.nodes[0]
+    assert node.statement_ids == [0, 1, 2]
+    assert node.filters.len() == 1
+    assert node.aggregation.is_some()
+    let metadata = node.metadata ?? .Null
+    let filters = metadata.get("statementFilters")?
+    assert filters.get("0")? == std.json.Value.parse("[]")?
+    assert filters.get("1")? == std.json.Value.parse(std.json.encode(node.filters))?
+    assert filters.get("2")? == std.json.Value.parse("[]")?
+    let aggs = metadata.get("statementAggregations")?
+    assert aggs.get("0")?.is_null()
+    assert aggs.get("1")? == std.json.Value.parse(std.json.encode(node.aggregation))?
+    assert aggs.get("2")?.is_null()
+}
+
+test "graph name spans are unique while occurrence and definition arrays retain source order" {
+    let first = graph_test_lineage(1)
+    first.meta.source_name = .Some("model.sql")
+    let a = graph_test_node("model", "cte")
+    a.name_spans = [Span { start: 9, end: 14 }, Span { start: 1, end: 6 }]
+    a.body_span = .Some(Span { start: 5, end: 30 })
+    a.metadata = .Some(std.json.Value.parse(r#"{"definitionOccurrence":true,"dbtModelSink":true}"#)?)
+    first.nodes = [move a]
+    let second = graph_test_lineage(2)
+    let b = graph_test_node("model", "cte")
+    b.name_spans = [Span { start: 9, end: 14 }]
+    b.body_span = .Some(Span { start: 6, end: 33 })
+    second.nodes = [move b]
+    let result = flatten_lineages([move first, move second], [])
+    let node = result.nodes[0]
+    assert node.name_spans == [Span { start: 1, end: 6 }, Span { start: 9, end: 14 }]
+    assert node.body_span == .Some(Span { start: 5, end: 30 })
+    let metadata = node.metadata ?? .Null
+    assert metadata.get_view("definitionOccurrence").is_none()
+    assert metadata.get("dbtModelSink")?.as_bool() == .Some(true)
+    assert metadata.get("occurrenceSpans")?.len() == 3
+    assert metadata.get("occurrenceStatementIds")? == std.json.Value.parse("[1,1,2]")?
+    assert metadata.get("occurrenceSourceNames")? == std.json.Value.parse(r#"["model.sql","model.sql",null]"#)?
+    assert metadata.get("definitionOccurrenceStatementIds")? == std.json.Value.parse("[1,1]")?
+    assert metadata.get("definitionOccurrenceSourceNames")? == std.json.Value.parse(r#"["model.sql","model.sql"]"#)?
+    assert metadata.get("bodySpans")?.len() == 2
+    assert metadata.get("bodyStatementIds")? == std.json.Value.parse("[1,2]")?
+    assert metadata.get("bodySourceNames")? == std.json.Value.parse(r#"["model.sql",null]"#)?
+}
+
+test "graph filters ephemeral dbt references per statement before merging the model definition" {
+    let producer = graph_test_lineage(0)
+    producer.meta.source_name = .Some("model.sql")
+    let model = graph_test_node("model", "cte")
+    model.span = .Some(Span { start: 0, end: 25 })
+    model.metadata = .Some(std.json.Value.parse(r#"{"dbtModelSink":true,"definitionOccurrence":true}"#)?)
+    producer.nodes = [graph_test_node("source", "table"), move model]
+    producer.edges = [graph_test_flow("source", "model")]
+
+    let consumer = graph_test_lineage(1)
+    consumer.meta.source_name = .Some("summary.sql")
+    let reference = graph_test_node("model", "cte")
+    reference.name_spans = [Span { start: 15, end: 20 }]
+    consumer.nodes = [move reference, graph_test_node("summary", "table")]
+    consumer.edges = [graph_test_flow("model", "summary")]
+
+    let visible = flatten_lineages([producer.clone(), consumer.clone()], [])
+    assert visible.nodes[1].statement_ids == [0, 1]
+    let metadata = visible.nodes[1].metadata ?? .Null
+    assert metadata.get("occurrenceSourceNames")? == std.json.Value.parse(r#"["model.sql","summary.sql"]"#)?
+    assert metadata.get("definitionOccurrenceSourceNames")? == std.json.Value.parse(r#"["model.sql"]"#)?
+    filter_cte_nodes(mut producer)
+    filter_cte_nodes(mut consumer)
+    let hidden = flatten_lineages([move producer, move consumer], [])
+    assert hidden.nodes[1].statement_ids == [0]
+    assert hidden.nodes[1].name_spans.is_empty()
+    assert hidden.edges == [Edge {
+        id: "edge_source_model", source: "source", target: "model", edge_type: "data_flow", statement_ids: [0]
+    }]
+}
+
+test "graph CTE and self-join columns keep owner-scoped IDs across statements" {
+    let fragments: Vec<StatementLineage> = []
+    for i in 0..2u64 {
+        let l = graph_test_lineage(i)
+        let cte = scoped_id("cte", i, "q")
+        let local = column_id(.Some(cte.clone()), "id")
+        let relation = node_id("table", "users::u::scope_$i")
+        let alias_col = column_id(.Some(relation.clone()), "id")
+        let table = graph_test_node(relation, "table")
+        table.label = "users"
+        table.qualified_name = .Some("users")
+        l.nodes = [
+            graph_test_node(cte, "cte"), graph_test_column(local, "q.id", 0),
+            move table, graph_test_column(alias_col, "users.id", 12)
+        ]
+        l.edges = [
+            Edge { source: cte.clone(), target: local.clone(), edge_type: "ownership" },
+            Edge { source: relation.clone(), target: alias_col.clone(), edge_type: "ownership" },
+            graph_test_flow(alias_col, local)
+        ]
+        fragments.push(move l)
+    }
+    let result = flatten_lineages(fragments, [])
+    assert result.nodes.len() == 8
+    assert result.edges.len() == 6
+    for node in result.nodes { assert node.statement_ids.len() == 1 }
+    for i in 0..result.edges.len() {
+        let edge = result.edges[i]
+        assert result.nodes.any { n => n.id == edge.source && n.statement_ids == edge.statement_ids }
+        assert result.nodes.any { n => n.id == edge.target && n.statement_ids == edge.statement_ids }
+    }
+}
+
+priv fn graph_owned_column(statement: u64, kind: str, name: str, label: str) -> StatementLineage {
+    let lineage = graph_test_lineage(statement)
+    let owner = node_id(kind, name)
+    let local = column_id(.Some(owner.clone()), label)
+    lineage.nodes = [
+        Node { id: owner.clone(), node_type: kind.clone(), label: name.clone() },
+        Node {
+            id: local.clone(), node_type: "column", label: label.clone()
+            qualified_name: .Some("${name}.$label")
+        }
+    ]
+    lineage.edges = [Edge { source: owner, target: local, edge_type: "ownership" }]
+    lineage
+}
+
+test "graph preserves earlier table column IDs when a later view owns the same name" {
+    // SELECT id FROM produced; CREATE VIEW produced AS SELECT 1 AS id; SELECT id FROM produced
+    let kinds: Map<str, str> = Map.new()
+    kinds.insert("produced", "view")
+    let first = graph_owned_column(0, "table", "produced", "id")
+    let later = graph_owned_column(2, "view", "produced", "id")
+    let result = flatten_tracked([move first, move later], [], kinds)
+    assert result.nodes.len() == 4
+    assert result.nodes[1].id == "column_6ac69cd96eb5fdbf"
+    assert result.nodes[1].statement_ids == [0]
+    assert result.nodes[3].id == node_id("column", "produced.id")
+    assert result.nodes[3].statement_ids == [2]
+    assert result.edges[0].target == result.nodes[1].id
+    assert result.edges[1].target == result.nodes[3].id
+}
+
+test "graph retains original DDL ownership even when replacement view columns differ" {
+    // CREATE TABLE a(id INT); CREATE VIEW a AS SELECT 1 AS replacement; SELECT * FROM a
+    let kinds: Map<str, str> = Map.new()
+    kinds.insert("a", "view")
+    let first = graph_owned_column(0, "table", "a", "id")
+    let later = graph_owned_column(2, "view", "a", "replacement")
+    let result = flatten_tracked([move first, move later], [], kinds)
+    assert result.nodes[1].id == "column_d3b0b2d8379149a8"
+    assert result.nodes[3].id == "column_827e8ed0c68dd479"
+    assert result.edges[0].target == result.nodes[1].id
+    assert result.edges[1].target == result.nodes[3].id
+}
+
+test "graph merges shared qualified columns and separates semantic edge variants with reused IDs" {
+    let fragments: Vec<StatementLineage> = []
+    for i in 0..3u64 {
+        let l = graph_test_lineage(i)
+        l.nodes = [
+            graph_test_column("src_$i", "shared.source.id", 0),
+            graph_test_column("dst_$i", "shared.target.id", 3)
+        ]
+        let edge = Edge {
+            id: "local", source: "src_$i", target: "dst_$i", edge_type: "data_flow"
+            join_type: .Some(if i == 1 { "LEFT" } else { "INNER" })
+            join_condition: .Some("a.id = b.id"), statement_ids: [17]
+        }
+        l.edges = [edge.clone(), move edge]
+        fragments.push(move l)
+    }
+    let result = flatten_lineages(fragments, [])
+    assert result.nodes.len() == 2
+    assert result.edges.len() == 2
+    assert result.edges[0].source == node_id("column", "shared.source.id")
+    assert result.edges[0].target == node_id("column", "shared.target.id")
+    assert result.edges[0].join_type == .Some("INNER")
+    assert result.edges[0].statement_ids == [0, 2]
+    assert result.edges[1].join_type == .Some("LEFT")
+    assert result.edges[1].statement_ids == [1]
+    assert result.edges[0].id == "local"
+    assert result.edges[1].id == flat_edge_id(result.edges[1])
+}
+
+test "graph keeps the bypass ID on one variant and hashes other variants after endpoint remapping" {
+    let l = graph_test_lineage(0)
+    l.nodes = [
+        graph_test_column("x", "src.x", 1), graph_test_node("q", "cte"),
+        graph_test_column("y", "dest.y", 2)
+    ]
+    let left = graph_test_flow("x", "q")
+    left.join_type = .Some("LEFT")
+    let inner = graph_test_flow("x", "q")
+    inner.join_type = .Some("INNER")
+    l.edges = [move left, move inner, graph_test_flow("q", "y")]
+    filter_cte_nodes(mut l)
+    let result = flatten_lineages([move l], [])
+    assert result.edges.len() == 2
+    for edge in result.edges {
+        assert edge.source == node_id("column", "src.x")
+        assert edge.target == node_id("column", "dest.y")
+    }
+    assert result.edges[0].join_type == .Some("LEFT")
+    assert result.edges[0].id == "edge_x_y"
+    assert result.edges[1].join_type == .Some("INNER")
+    assert result.edges[1].id == flat_edge_id(result.edges[1])
+}
+
+test "graph never leaks local edge remaps and discards orphaned endpoints" {
+    let first = graph_test_lineage(0)
+    first.nodes = [graph_test_column("local", "tbl.a", 0)]
+    let second = graph_test_lineage(1)
+    second.nodes = [graph_test_node("target", "output")]
+    second.edges = [graph_test_flow("local", "target")]
+    let result = flatten_lineages([move first, move second], [graph_test_flow("target", "missing")])
+    assert result.edges.is_empty()
+}
+
+test "graph preserves cross-statement producer/consumer pairs by ID" {
+    let first = graph_test_lineage(0)
+    first.nodes = [graph_test_node("model", "table")]
+    let a = Edge {
+        id: "cross_a", source: "model", target: "model", edge_type: "cross_statement"
+        statement_ids: [0, 1]
+    }
+    let b = Edge {
+        id: "cross_b", source: "model", target: "model", edge_type: "cross_statement"
+        statement_ids: [0, 2]
+    }
+    let result = flatten_lineages([move first], [a.clone(), b.clone(), a.clone()])
+    assert result.edges == [move a, move b]
+}

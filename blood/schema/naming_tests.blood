@@ -1,0 +1,112 @@
+namespace flowscope
+
+test "schema dialect defaults and explicit case modes apply to unquoted names only" {
+    let issues: Vec<Issue> = []
+    let folding = ["postgres", "generic", "bigquery", "databricks", "duckdb", "hive",
+                   "mssql", "redshift", "sqlite"]
+    for dialect in folding {
+        let reg = schema_new(.None, dialect, mut issues)
+        assert normalize_identifier(reg, "MyTable") == "mytable"
+        assert normalize_table(reg, "CaTáLog.Örders") == "catálog.örders"
+    }
+    let uppercase = ["ansi", "oracle", "snowflake"]
+    for dialect in uppercase {
+        let reg = schema_new(.Some(SchemaMetadata { case_sensitivity: .Some("dialect") }), dialect, mut issues)
+        assert normalize_identifier(reg, "MyTable") == "MYTABLE"
+        assert normalize_table(reg, "caTálog.örders") == "CATÁLOG.ÖRDERS"
+    }
+    let exact = ["mysql", "clickhouse"]
+    for dialect in exact {
+        let reg = schema_new(.None, dialect, mut issues)
+        assert normalize_table(reg, "CaTáLog.Örders") == "CaTáLog.Örders"
+    }
+    let up = schema_new(.Some(SchemaMetadata { case_sensitivity: .Some("upper") }), "postgres", mut issues)
+    let down = schema_new(.Some(SchemaMetadata { case_sensitivity: .Some("lower") }), "mysql", mut issues)
+    let keep = schema_new(.Some(SchemaMetadata { case_sensitivity: .Some("exact") }), "ansi", mut issues)
+    assert normalize_table(up, "CAT.db.MyTable") == "CAT.DB.MYTABLE"
+    assert normalize_table(down, "CAT.db.MyTable") == "cat.db.mytable"
+    assert normalize_table(keep, "CAT.db.MyTable") == "CAT.db.MyTable"
+    assert normalize_identifier(up, " \"Äbc-Déf\" ") == "Äbc-Déf"
+    assert normalize_identifier(down, "[Äbc-Déf]") == "Äbc-Déf"
+    assert normalize_identifier(keep, "'Äbc-Déf'") == "Äbc-Déf"
+    assert issues.is_empty()
+}
+
+test "schema names retain escaped delimiters and count quoted dots before stripping quotes" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        default_catalog: .Some("CAT")
+        default_schema: .Some("[MyNS]")
+        tables: [SchemaTable { catalog: .Some("cat"), schema: .Some("[MyNS]"), name: "\"A.B\"" }]
+    }), "postgres", mut issues)
+    assert normalize_table(reg, r#"[Catalog] . "Sch.ema" . `MyTable`"#) == "Catalog.Sch.ema.MyTable"
+    assert normalize_table(reg, r#""A"".B".'Foo''Bar'"#) == "A\"\".B.Foo''Bar"
+    assert normalize_table(reg, "server.database..TaBle") == "server.database.table"
+    assert normalize_identifier(reg, "  MyName  ") == "  myname  "
+    assert normalize_identifier(reg, "[Unclosed") == "[unclosed"
+    assert normalize_identifier(reg, "'") == "'"
+    assert normalize_identifier(reg, "[]") == ""
+    assert normalize_table(reg, "数据库.スキーマ.表名") == "数据库.スキーマ.表名"
+    assert resolve_table(reg, "\"A.B\"") == TableResolution { canonical: "cat.MyNS.A.B", matched: true }
+    assert resolve_table(reg, "A.B") == TableResolution { canonical: "a.b", matched: false }
+    assert resolve_table(reg, "") == TableResolution { canonical: "", matched: false }
+}
+
+test "schema table resolution prefers bare keys then the ordered search path then qualified defaults" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        default_catalog: .Some("Main")
+        default_schema: .Some("Public")
+        search_path: .Some([
+            SchemaNamespaceHint { schema: "Staging" },
+            SchemaNamespaceHint { catalog: .Some("Sales"), schema: "Analytics" },
+        ])
+        tables: [
+            SchemaTable { name: "Users" },
+            SchemaTable { schema: .Some("Staging"), name: "users" },
+            SchemaTable { name: "staging.events" },
+            SchemaTable { catalog: .Some("Sales"), schema: .Some("Analytics"), name: "events" },
+            SchemaTable { name: "sales.analytics.Reports" },
+            SchemaTable { name: "Main.Public.Orders" },
+            SchemaTable { name: "Main.Staging.invoices" },
+            SchemaTable { name: "Main.Staging.duplicate" },
+            SchemaTable { name: "staging.duplicate" },
+            SchemaTable { name: "server.Main.Public.Objects" },
+        ]
+    }), "postgres", mut issues)
+    assert resolve_table(reg, "users") == TableResolution { canonical: "users", matched: true }
+    assert resolve_table(reg, "EVENTS") == TableResolution { canonical: "staging.events", matched: true }
+    assert resolve_table(reg, "Reports") == TableResolution { canonical: "sales.analytics.reports", matched: true }
+    assert resolve_table(reg, "orders") == TableResolution { canonical: "main.public.orders", matched: true }
+    assert resolve_table(reg, "invoices") == TableResolution { canonical: "main.public.invoices", matched: false }
+    assert resolve_table(reg, "staging.invoices") == TableResolution { canonical: "main.staging.invoices", matched: true }
+    assert resolve_table(reg, "staging.duplicate") == TableResolution { canonical: "staging.duplicate", matched: true }
+    assert resolve_table(reg, "staging.missing") == TableResolution { canonical: "staging.missing", matched: false }
+    assert resolve_table(reg, "Sales.Analytics.Events") == TableResolution { canonical: "sales.analytics.events", matched: true }
+    assert resolve_table(reg, "server.main.public.objects") == TableResolution {
+        canonical: "server.main.public.objects"
+        matched: true
+    }
+    assert resolve_table(reg, "missing") == TableResolution { canonical: "main.public.missing", matched: false }
+}
+
+test "schema search misses only apply a default catalog together with a default schema" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata {
+        default_catalog: .Some("catalog")
+        search_path: .Some([SchemaNamespaceHint { schema: "PUBLIC" }])
+        tables: [SchemaTable { name: "catalog.public.orders" }]
+    }), "postgres", mut issues)
+    assert resolve_table(reg, "orders") == TableResolution { canonical: "orders", matched: false }
+    assert resolve_table(reg, "public.orders") == TableResolution {
+        canonical: "catalog.public.orders"
+        matched: true
+    }
+    let with_default = schema_new(.Some(SchemaMetadata {
+        default_schema: .Some("PUBLIC")
+        search_path: .Some([])
+        tables: [SchemaTable { name: "public.users" }]
+    }), "postgres", mut issues)
+    assert resolve_table(with_default, "users") == TableResolution { canonical: "public.users", matched: true }
+    assert resolve_table(with_default, "missing") == TableResolution { canonical: "public.missing", matched: false }
+}

@@ -1,0 +1,488 @@
+namespace flowscope
+
+// Exercise standalone lists with the same GROUP BY visitor as SELECT.
+priv fn analyze_projection(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                           group_start: u64, group_end: u64, target: Option<str>) -> Vec<OutputColumn> {
+    ctx.grouping_columns.clear()
+    query_expression_list(mut ctx, tokens, group_start, group_end, "GROUP BY")
+    let groups = std.mem.take(mut ctx.grouping_columns)
+    analyze_projection_grouped(mut ctx, tokens, start, end, groups, target)
+}
+
+priv fn projection_test_context(dialect: str, columns: Vec<ColumnSchema>) -> Context {
+    let issues: Vec<Issue> = []
+    let schema: Option<SchemaMetadata> = if columns.is_empty() { .None } else {
+        .Some(SchemaMetadata { tables: [SchemaTable { name: "sales", columns: columns.clone() }] })
+    }
+    let reg = schema_new(schema, dialect, mut issues)
+    let canonical = normalize_table(reg, "sales")
+    let ctx = Context { reg, index: 4, sink: .Some("out") }
+    let _ = add_node(mut ctx, Node { id: "out", node_type: "output", label: "Output" })
+    let _ = add_node(mut ctx, Node { id: "src", node_type: "table", label: canonical.clone() })
+    push_scope(mut ctx)
+    ctx.scopes[0].relations.push(Relation { canonical, id: "src", alias: .Some("s") })
+    ctx
+}
+
+priv fn projection_test_list(mut ctx: Context, sql: str) -> Vec<OutputColumn> {
+    let tokens = lex(sql, ctx.reg.dialect)
+    analyze_projection(mut ctx, tokens, 0, tokens.len(), 0, 0, .Some("out"))
+}
+
+priv fn projection_test_node(ctx: Context, column: OutputColumn) -> Node fails { NotFound } {
+    ctx.nodes.get(ctx.node_index.get(column.node_id)?)?
+}
+
+priv fn projection_test_source(ctx: Context, output: OutputColumn, source: str) -> bool {
+    let id = column_id(.Some("src"), normalize_identifier(ctx.reg, source))
+    ctx.edge_ids.contains(edge_id(id, output.node_id))
+}
+
+test "SELECT grouping keys precede aggregate detection and never match output aliases" {
+    let ctx = projection_test_context("postgres", [])
+    let sql = r#"SELECT s.region AS "Sales Area", (s.region) AS nested_region, LOWER(s.name) grp,
+        count(DISTINCT s.id) AS customers, sum(s.amount) + 1 total, region, sum(fee) net, tax AS tax_alias
+        FROM sales s GROUP BY ((s.region)), lower(s.name), SUM(fee), tax_alias"#
+    let tokens = lex(sql, "postgres")
+    let end: u64 = 0
+    for i in 0..tokens.len() {
+        if tokens[i].word("FROM") { end = i }
+    }
+    let cols = analyze_projection(mut ctx, tokens, 1, end, end + 5, tokens.len(), .Some("out"))
+    assert cols.len() == 8 && cols[0].name == "sales area" && cols[2].name == "grp"
+    assert projection_test_node(ctx, cols[0])?.expression.is_none()
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("(s.region)")
+    let key: Option<AggregationInfo> = .Some(AggregationInfo { is_grouping_key: true })
+    for i in 0..3 { assert projection_test_node(ctx, cols[i])?.aggregation == key }
+    assert projection_test_node(ctx, cols[3])?.aggregation == .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("COUNT"), distinct: .Some(true)
+    })
+    assert projection_test_node(ctx, cols[4])?.aggregation == .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("SUM")
+    })
+    assert projection_test_node(ctx, cols[5])?.aggregation.is_none()
+    assert projection_test_node(ctx, cols[6])?.aggregation == key
+    assert projection_test_node(ctx, cols[7])?.aggregation.is_none()
+    assert ctx.issues.is_empty()
+}
+
+test "complex grouping keys apply full Unicode lowercase to the displayed expression" {
+    let ctx = projection_test_context("postgres", [])
+    let sql = r#"SELECT LOWER("ΑΘΗΝΑΣ") AS city, UPPER("İ") AS initial, LOWER("I") AS other
+        FROM sales s GROUP BY lower("αθηνας"), upper("i̇")"#
+    let tokens = lex(sql, "postgres")
+    let cols = analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+    assert cols.len() == 3
+    let grouped: Option<AggregationInfo> = .Some(AggregationInfo { is_grouping_key: true })
+    assert projection_test_node(ctx, cols[0])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[1])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[2])?.aggregation.is_none()
+}
+
+test "grouping keys decode single-quoted fields the same way as source references" {
+    let ctx = projection_test_context("mysql", [])
+    let sql = r#"SELECT s.'O\'Connor' AS person, s.`abc` AS code, s.'ab\\c' AS other
+        FROM sales s GROUP BY s.`O'Connor`, s.'ab\c'"#
+    let tokens = lex(sql, "mysql")
+    let cols = analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+    assert cols.len() == 3
+    let grouped: Option<AggregationInfo> = .Some(AggregationInfo { is_grouping_key: true })
+    assert projection_test_node(ctx, cols[0])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[1])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[2])?.aggregation.is_none()
+}
+
+test "the query visitor can supply normalized grouping keys directly" {
+    let ctx = projection_test_context("postgres", [])
+    let tokens = lex("(s.Region) AS area, sum(s.amount) total, region, count(*) n", "postgres")
+    let keys: Set<str> = ["s.region", "sum(s.amount)"]
+    let cols = analyze_projection_grouped(mut ctx, tokens, 0, tokens.len(), keys, .Some("out"))
+    assert cols.len() == 4
+    let grouped: Option<AggregationInfo> = .Some(AggregationInfo { is_grouping_key: true })
+    assert projection_test_node(ctx, cols[0])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[1])?.aggregation == grouped
+    assert projection_test_node(ctx, cols[2])?.aggregation.is_none()
+    assert projection_test_node(ctx, cols[3])?.aggregation is .Some(agg) && agg.function == .Some("COUNT")
+}
+
+test "projection types prefer the expression, then one source, and avoid back-propagating transforms" {
+    let ctx = projection_test_context("postgres", [
+        ColumnSchema { name: "id", data_type: .Some("int4") },
+        ColumnSchema { name: "email", data_type: .Some("varchar") },
+        ColumnSchema { name: "amount", data_type: .Some("BIGNUMERIC") },
+    ])
+    let cols = projection_test_list(mut ctx, "TRUE AS ok, NULL AS missing, current_date AS today, 7, s.amount qty, (s.amount) wrapped, CAST(s.id AS VARCHAR) receipt, mystery(s.id) custom, email, s.email mail, s.id + s.email pair")
+    assert cols.len() == 11 && cols[3].name == "col_3"
+    assert cols[0].data_type == .Some("BOOLEAN") && cols[1].data_type.is_none()
+    assert cols[2].data_type == .Some("DATE") && cols[3].data_type == .Some("FLOAT")
+    assert projection_test_node(ctx, cols[0])?.expression == .Some("true")
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("NULL")
+    assert projection_test_node(ctx, cols[2])?.expression == .Some("current_date")
+    assert cols[4].data_type == .Some("BIGNUMERIC") && cols[5].data_type == .Some("BIGNUMERIC")
+    assert cols[6].data_type == .Some("TEXT") && cols[7].data_type == .Some("INTEGER")
+    assert cols[8].data_type == .Some("TEXT") && cols[9].data_type == .Some("TEXT")
+    assert cols[10].data_type.is_none()
+    assert ctx.implied_columns.len() == 7
+    assert ctx.implied_columns[0].table == "sales" && ctx.implied_columns[0].data_type == .Some("BIGNUMERIC")
+    for i in 1..4 { assert ctx.implied_columns[i].data_type.is_none() }
+    assert ctx.implied_columns[4].column == "email" && ctx.implied_columns[4].data_type == .Some("TEXT")
+    assert ctx.issues.is_empty()
+}
+
+test "strict schemas still supply types and source edges without recording implied columns" {
+    let ctx = projection_test_context("postgres", [
+        ColumnSchema { name: "id", data_type: .Some("int4") },
+        ColumnSchema { name: "name", data_type: .Some("varchar") },
+    ])
+    ctx.reg.allow_implied = false
+    let cols = projection_test_list(mut ctx, "s.id, name, cast(s.id as text) ref, s.id + s.name mixed")
+    assert cols.len() == 4 && cols[0].data_type == .Some("INTEGER") && cols[1].data_type == .Some("TEXT")
+    assert cols[2].data_type == .Some("TEXT") && cols[3].data_type.is_none()
+    assert projection_test_source(ctx, cols[2], "id") && projection_test_source(ctx, cols[3], "name")
+    assert ctx.implied_columns.is_empty() && ctx.issues.is_empty()
+}
+
+test "typed projected columns propagate through derived relations in the current scope" {
+    let ctx = projection_test_context("postgres", [])
+    let seed = projection_test_list(mut ctx, "COUNT(*) AS n, SUM(amount) AS total, CONCAT(name, '!') AS message")
+    push_scope(mut ctx)
+    ctx.scopes[1].relations.push(Relation {
+        canonical: "metrics", id: "out", alias: .Some("m"), kind: "cte", columns: seed
+    })
+    let tokens = lex("m.n, total, m.message, amount", "postgres")
+    let cols = analyze_projection(mut ctx, tokens, 0, tokens.len(), 0, 0, .Some("report"))
+    assert cols.len() == 4
+    assert cols[0].data_type == .Some("INTEGER") && cols[1].data_type == .Some("FLOAT")
+    assert cols[2].data_type == .Some("TEXT") && cols[3].data_type.is_none()
+    assert cols[0].node_id == column_id(.Some("report"), "n")
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some("out"), "n"), cols[0].node_id))
+    assert ctx.issues.is_empty()
+}
+
+test "a derived table sharing a CTE name supplies the visible projection types" {
+    for value in ["'text'", "NULL"] {
+        let issues: Vec<Issue> = []
+        let reg = schema_new(.None, "postgres", mut issues)
+        let ctx = Context { reg, sink: .Some("out") }
+        let _ = add_node(mut ctx, Node { id: "out", node_type: "output", label: "Output" })
+        let sql = "WITH q AS (SELECT 1 AS id) SELECT a.id AS first_id, q.id AS second_id, id AS bare_id FROM q a, (SELECT $value AS id) q"
+        let tokens = lex(sql, "postgres")
+        let cols = analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+        assert cols.len() == 3
+        let expected: Option<str> = if value == "NULL" { .None } else { .Some("TEXT") }
+        for col in cols { assert col.data_type == expected }
+    }
+}
+
+test "lateral resolution follows alias chains, special operators and source-less aliases" {
+    for dialect in ["bigquery", "clickhouse", "databricks", "duckdb", "hive", "snowflake"] {
+        let ctx = projection_test_context(dialect, [])
+        let cols = projection_test_list(mut ctx, "s.amount AS subtotal, subtotal + s.fee AS gross, gross + subtotal + subtotal AS repeated, s.gross AS listed, FLOOR(subtotal) AS rounded, 7 AS constant, constant AS passthrough")
+        assert cols.len() == 7 && ctx.issues.is_empty()
+        assert projection_test_source(ctx, cols[2], "amount") && projection_test_source(ctx, cols[2], "fee")
+        assert !projection_test_source(ctx, cols[2], "subtotal") && !projection_test_source(ctx, cols[2], "gross")
+        assert projection_test_source(ctx, cols[3], "gross") && !projection_test_source(ctx, cols[3], "fee")
+        assert projection_test_source(ctx, cols[4], "amount")
+        assert !projection_test_source(ctx, cols[6], "constant") && ctx.edge_ids.contains(edge_id("src", cols[6].node_id))
+    }
+}
+
+test "unsupported lateral references warn once per bare spelling per item without rewriting sources" {
+    let ctx = projection_test_context("postgres", [])
+    let cols = projection_test_list(mut ctx, "s.amount AS MiX, MIX + MIX doubled, s.mix qualified, CEIL(mix) rounded, (select mix from q) nested")
+    assert cols.len() == 5 && ctx.issues.len() == 2
+    assert ctx.issues[0] == Issue {
+        severity: "warning"
+        code: "UNSUPPORTED_SYNTAX"
+        message: "Dialect 'Postgres' does not support lateral column aliases (referencing alias 'MIX' from earlier in the SELECT list). This may fail at runtime."
+        statement_index: .Some(4)
+    }
+    assert ctx.issues[1].message.contains("alias 'mix'")
+    assert projection_test_source(ctx, cols[1], "mix") && !projection_test_source(ctx, cols[1], "amount")
+    let _ = projection_test_list(mut ctx, "mix, mix + 2")
+    assert ctx.issues.len() == 2
+}
+
+test "lateral warnings report the requested dialect after a parser retry" {
+    let ctx = projection_test_context("postgres", [])
+    ctx.requested_dialect = "generic"
+    let cols = projection_test_list(mut ctx, "1 AS n, n + 1 AS z, s.data ? key AS present")
+    assert cols.len() == 3 && cols[2].name == "present"
+    assert projection_test_source(ctx, cols[2], "key")
+    assert ctx.issues.len() == 1 && ctx.issues[0].message.starts_with("Dialect 'Generic'")
+}
+
+test "quoted string aliases decode before normalization and lateral binding" {
+    let bq = projection_test_context("bigquery", [])
+    let cols = projection_test_list(mut bq, r#"s.id AS 'item\_id', item_id + 1 AS next_id, s.name AS "A\tB""#)
+    assert cols.len() == 3 && cols[0].name == "item_id" && cols[2].name == "a\tb"
+    assert projection_test_source(bq, cols[1], "id") && !projection_test_source(bq, cols[1], "item_id")
+    let mysql = projection_test_context("mysql", [])
+    let escaped = projection_test_list(mut mysql, r#"s.id 'item\_id', s.name AS 'O\'Brien', s.city AS 'café\\city'"#)
+    assert escaped.len() == 3 && escaped[0].name == r"item\_id" && escaped[1].name == "O'Brien"
+    assert escaped[2].name == r"café\city"
+    let pg = projection_test_context("postgres", [])
+    let literal = projection_test_list(mut pg, r#"s.id AS 'Item\nID'"#)
+    assert literal.len() == 1 && literal[0].name == r"item\nid"
+}
+
+test "wildcards and dropped ambiguous projections keep SELECT item ordinals" {
+    let ctx = projection_test_context("bigquery", [
+        ColumnSchema { name: "id", data_type: .Some("int") },
+        ColumnSchema { name: "name", data_type: .Some("varchar") },
+    ])
+    let cols = projection_test_list(mut ctx, "s.* EXCEPT (id) REPLACE (s.id + 1 AS id), 1 + 1, COUNT(*)")
+    assert cols.len() == 4 && cols[0].name == "id" && cols[1].name == "name"
+    assert cols[2].name == "col_1" && cols[3].name == "count"
+    assert ctx.issues.is_empty()
+
+    let star = projection_test_context("postgres", [ColumnSchema { name: "region" }])
+    let parenthesized = projection_test_list(mut star, "(*), (s.*), 1")
+    assert parenthesized.len() == 3 && parenthesized[0].name == "region"
+    assert projection_test_source(star, parenthesized[0], "region")
+    assert projection_test_node(star, parenthesized[1])?.expression == .Some("(s.*)")
+    assert parenthesized[2].name == "col_2"
+
+    let ambiguous = projection_test_context("postgres", [])
+    ambiguous.scopes[0].relations.push(Relation { canonical: "sales", id: "other", alias: .Some("o") })
+    let retained = projection_test_list(mut ambiguous, "id AS id, id + 1")
+    assert retained.len() == 1 && retained[0].name == "col_1"
+    assert ambiguous.issues.len() == 3 && ambiguous.issues[0].code == "UNRESOLVED_REFERENCE"
+    assert ambiguous.issues[1].code == "UNSUPPORTED_SYNTAX" && ambiguous.issues[1].message.contains("alias 'id'")
+    assert ambiguous.issues[2].code == "UNRESOLVED_REFERENCE"
+}
+
+test "PostgreSQL row wildcards inside expressions leave one output per SELECT item" {
+    let ctx = projection_test_context("postgres", [
+        ColumnSchema { name: "id" }, ColumnSchema { name: "ready" },
+    ])
+    let cols = projection_test_list(mut ctx, "ARRAY[s.id, s.*] AS fields, s.id + s.*, CASE WHEN s.ready THEN s.* ELSE s.id END AS val, s.*, 1")
+    assert cols.len() == 6 && cols[0].name == "fields" && cols[1].name == "col_1" && cols[2].name == "val"
+    assert projection_test_node(ctx, cols[0])?.expression == .Some("ARRAY[s.id, s.*]")
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("s.id + s.*")
+    assert projection_test_source(ctx, cols[1], "id")
+    assert projection_test_source(ctx, cols[2], "ready") && projection_test_source(ctx, cols[2], "id")
+    assert cols[3].name == "id" && cols[4].name == "ready" && cols[5].name == "col_4"
+    assert ctx.issues.is_empty()
+}
+
+test "unparenthesized lambda parameters share one projection only in supporting dialects" {
+    let duck = projection_test_context("duckdb", [])
+    let cols = projection_test_list(mut duck, "LAMBDA x, y: x + y AS f, 1, s.id")
+    assert cols.len() == 3 && cols[0].name == "f" && cols[1].name == "col_1" && cols[2].name == "id"
+    assert projection_test_node(duck, cols[0])?.expression == .Some("lambda x, y : x + y")
+    assert duck.edge_ids.contains(edge_id("src", cols[0].node_id))
+    let snow = projection_test_context("snowflake", [])
+    let ordinary = projection_test_list(mut snow, "lambda x, y:z")
+    assert ordinary.len() == 2 && ordinary[0].name == "X" && ordinary[1].name == "COL_1"
+}
+
+test "CONNECT_BY_ROOT leaves bare and qualified wildcards visible" {
+    for dialect in ["oracle", "snowflake"] {
+        for star in ["*", "(*)", "s.*"] {
+            let ctx = projection_test_context(dialect, [ColumnSchema { name: "id" }])
+            let cols = projection_test_list(mut ctx, "CONNECT_BY_ROOT $star, 1")
+            assert cols.len() == 2 && cols[0].name == "ID" && cols[1].name == "COL_1"
+            assert projection_test_source(ctx, cols[0], "id") && ctx.issues.is_empty()
+        }
+    }
+}
+
+test "aliases append original sources after direct columns and deduplicate by exact qualification" {
+    let ctx = projection_test_context("bigquery", [])
+    let cols = projection_test_list(mut ctx, "s.a AS x, x + s.b + x + other.a + s.a AS y")
+    assert cols.len() == 2 && ctx.issues.is_empty()
+    let incoming: Vec<str> = []
+    for edge in ctx.edges {
+        if edge.target == cols[1].node_id && edge.edge_type == "derivation" {
+            let i = ctx.node_index.get(edge.source)?
+            incoming.push(ctx.nodes[i].qualified_name.clone() ?? "")
+        }
+    }
+    assert incoming == ["sales.b", "other.a", "sales.a"]
+}
+
+test "quantified comparisons and JSON key tests are expressions, not alias assignments" {
+    let sqlserver = projection_test_context("mssql", [])
+    let cols = projection_test_list(mut sqlserver, "a = ANY (b), a = SOME (c), a = ALL (d), label = s.x")
+    assert cols.len() == 4 && cols[3].name == "label" && projection_test_source(sqlserver, cols[3], "x")
+    for i in 0..3 {
+        assert cols[i].name == "col_$i"
+        assert sqlserver.edge_ids.contains(edge_id("src", cols[i].node_id))
+        assert !projection_test_source(sqlserver, cols[i], "a")
+    }
+    assert projection_test_node(sqlserver, cols[0])?.expression == .Some("a = ANY(b)")
+    let postgres = projection_test_context("postgres", [])
+    let keys = projection_test_list(mut postgres, "s.data ? k, s.data ? 'key', s.data ? 'code' present")
+    assert keys.len() == 3 && keys[0].name == "col_0" && keys[1].name == "col_1" && keys[2].name == "present"
+    assert projection_test_source(postgres, keys[0], "data") && projection_test_source(postgres, keys[0], "k")
+    assert projection_test_node(postgres, keys[0])?.expression == .Some("s.data ? k")
+    let mysql = projection_test_context("mysql", [])
+    let bind = projection_test_list(mut mysql, "? bound")
+    assert bind.len() == 1 && bind[0].name == "bound"
+}
+
+test "Redshift joins strings across newlines while preserving trailing aliases" {
+    for gap in ["\n", "\r\n", "\n\n    ", " /* note */\n"] {
+        let ctx = projection_test_context("redshift", [])
+        let cols = projection_test_list(mut ctx, "'foo'${gap}'bar', 'a'${gap}'b'${gap}'c' joined, s.name AS title")
+        assert cols.len() == 3 && cols[0].name == "col_0" && cols[1].name == "joined" && cols[2].name == "title"
+        assert projection_test_node(ctx, cols[0])?.expression == .Some("'foobar'")
+        assert projection_test_node(ctx, cols[1])?.expression == .Some("'abc'")
+        assert cols[0].data_type == .Some("TEXT") && cols[1].data_type == .Some("TEXT")
+    }
+    for gap in [" ", " -- note\n", " /*\n*/ "] {
+        let ctx = projection_test_context("redshift", [])
+        let cols = projection_test_list(mut ctx, "'foo'${gap}'bar'")
+        assert cols.len() == 1 && cols[0].name == "bar"
+        assert projection_test_node(ctx, cols[0])?.expression == .Some("'foo'")
+    }
+    for dialect in ["redshift", "mysql"] {
+        let ctx = projection_test_context(dialect, [])
+        let cols = projection_test_list(mut ctx, "s.'name'\n'label', _utf8'foo'\n'encoding'")
+        assert cols.len() == 2 && cols[0].name == "label" && cols[1].name == "encoding"
+        assert projection_test_source(ctx, cols[0], "name")
+    }
+}
+
+test "MySQL BINARY consumes its operand and leaves an optional alias" {
+    let ctx = projection_test_context("mysql", [])
+    let cols = projection_test_list(mut ctx, "BINARY name, BINARY 'literal', BINARY name encoded, s.binary field, BINARY(16) name AS bytes_value, BINARY(8) code")
+    assert cols.len() == 6 && cols[0].name == "col_0" && cols[1].name == "col_1"
+    assert projection_test_node(ctx, cols[0])?.expression == .Some("CAST(name AS BINARY)")
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("CAST('literal' AS BINARY)")
+    assert cols[0].data_type == .Some("BINARY") && cols[1].data_type == .Some("BINARY")
+    assert projection_test_source(ctx, cols[0], "name") && ctx.edge_ids.contains(edge_id("src", cols[1].node_id))
+    assert cols[2].name == "encoded" && projection_test_source(ctx, cols[2], "name")
+    assert cols[3].name == "field" && projection_test_source(ctx, cols[3], "binary")
+    assert cols[4].name == "bytes_value" && cols[5].name == "col_5"
+    assert cols[4].data_type == .Some("BINARY") && projection_test_source(ctx, cols[4], "name")
+    assert projection_test_source(ctx, cols[5], "code")
+    assert ctx.issues.is_empty()
+}
+
+test "ordinary calls named CAST keep aliases and argument wildcards inside the projection" {
+    let ctx = projection_test_context("generic", [])
+    let cols = projection_test_list(mut ctx, "CAST(s.id AS TEXT) converted, cast(s.qty, 1 ORDER BY s.id) AS ordered, try_cast(v => s.price) 'quoted', cast(s.*), 1")
+    assert cols.len() == 5 && cols[0].name == "converted" && cols[0].data_type == .Some("TEXT")
+    assert cols[1].name == "ordered" && projection_test_source(ctx, cols[1], "qty")
+    assert !projection_test_source(ctx, cols[1], "id")
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("cast(s.qty, 1 ORDER BY s.id)")
+    assert cols[2].name == "quoted" && projection_test_source(ctx, cols[2], "price")
+    assert projection_test_node(ctx, cols[2])?.expression == .Some("try_cast(v => s.price)")
+    assert cols[3].name == "cast" && ctx.edge_ids.contains(edge_id("src", cols[3].node_id))
+    assert cols[4].name == "col_4" && ctx.issues.is_empty()
+}
+
+test "function calls with type names preserve quoted aliases and their actual sources" {
+    let ctx = projection_test_context("generic", [])
+    let cols = projection_test_list(mut ctx, "DATETIME64(s.ts) 'created', MAP(s.key) 'lookup', MAP(int, text) 'value', s.id")
+    assert cols.len() == 4 && cols[0].name == "created" && cols[1].name == "lookup"
+    assert projection_test_node(ctx, cols[0])?.expression == .Some("DATETIME64(s.ts)")
+    assert projection_test_source(ctx, cols[0], "ts") && projection_test_source(ctx, cols[1], "key")
+    assert cols[2].name == "col_2" && ctx.edge_ids.contains(edge_id("src", cols[2].node_id))
+    assert projection_test_node(ctx, cols[2])?.expression == .Some("Map(INT, TEXT) 'value'")
+    assert cols[3].name == "id"
+}
+
+test "operators and single-quoted fields retain source columns at the alias boundary" {
+    let ctx = projection_test_context("postgres", [])
+    let cols = projection_test_list(mut ctx, "x LIKE ANY y, x OPERATOR(pg_catalog.+) y, DATE ? AS result, s.'a b', s.'c d' AS label, interval '1' day year")
+    assert cols.len() == 6
+    for i in 0..2 {
+        assert cols[i].name == "col_$i"
+        assert projection_test_source(ctx, cols[i], "x") && projection_test_source(ctx, cols[i], "y")
+    }
+    assert cols[2].name == "result" && projection_test_node(ctx, cols[2])?.expression == .Some("DATE ? AS")
+    assert projection_test_source(ctx, cols[2], "AS") && projection_test_source(ctx, cols[2], "DATE")
+    assert cols[3].name == "a b" && projection_test_node(ctx, cols[3])?.expression.is_none()
+    assert cols[4].name == "label" && projection_test_source(ctx, cols[4], "c d")
+    assert cols[5].name == "year" && projection_test_node(ctx, cols[5])?.expression == .Some("INTERVAL '1' DAY")
+    let generic = projection_test_context("generic", [])
+    let bind = projection_test_list(mut generic, "DATE ? AS result")
+    assert bind.len() == 1 && bind[0].name == "result" && bind[0].data_type == .Some("DATE")
+    assert projection_test_node(generic, bind[0])?.expression == .Some("DATE ?")
+    let nested = projection_test_list(mut generic, "s.x + DATE ? named, s.x + INTERVAL ? DAY")
+    assert nested.len() == 2 && nested[0].name == "named" && nested[1].name == "col_1"
+    assert projection_test_node(generic, nested[0])?.expression == .Some("s.x + DATE ?")
+    assert projection_test_node(generic, nested[1])?.expression == .Some("s.x + INTERVAL ? DAY")
+}
+
+test "angle brackets in postfix casts end before the alias only in supporting dialects" {
+    for dialect in ["generic", "bigquery"] {
+        let ctx = projection_test_context(dialect, [])
+        let cols = projection_test_list(mut ctx, "flag::struct<high> AS b, s.obj::array<struct<a int64, b string>> data, s.obj::struct<a array<struct<b int>>> AS nested, s.id")
+        assert cols.len() == 4 && cols[0].name == "b" && cols[1].name == "data"
+        assert cols[2].name == "nested" && cols[3].name == "id"
+        assert projection_test_node(ctx, cols[0])?.expression == .Some("flag::STRUCT<high>")
+        assert projection_test_source(ctx, cols[0], "flag") && !projection_test_source(ctx, cols[0], "high")
+        assert projection_test_node(ctx, cols[1])?.expression == .Some("s.obj::ARRAY<STRUCT<a INT64, b STRING>>")
+        assert cols[1].data_type == .Some("ARRAY") && projection_test_source(ctx, cols[1], "obj")
+        assert projection_test_node(ctx, cols[2])?.expression == .Some("s.obj::STRUCT<a ARRAY<STRUCT<b INT>>>")
+    }
+    let pg = projection_test_context("postgres", [])
+    let cols = projection_test_list(mut pg, "flag::struct<high> AS b, flag::struct<high> other, s.obj::array<int> data")
+    assert cols.len() == 3 && cols[0].name == "b" && cols[1].name == "col_1" && cols[2].name == "data"
+    assert projection_test_node(pg, cols[0])?.expression == .Some("flag::struct < high > AS")
+    assert cols[0].data_type == .Some("BOOLEAN") && projection_test_source(pg, cols[0], "AS")
+    assert projection_test_source(pg, cols[1], "high") && projection_test_source(pg, cols[1], "other")
+    assert cols[2].data_type == .Some("ARRAY") && projection_test_source(pg, cols[2], "obj")
+    let snow = projection_test_context("snowflake", [])
+    let comparison = projection_test_list(mut snow, "s.obj::array < high AS smaller, s.id")
+    assert comparison.len() == 2 && comparison[0].name == "SMALLER"
+    assert projection_test_node(snow, comparison[0])?.expression == .Some("s.obj::ARRAY < high")
+    assert comparison[0].data_type == .Some("BOOLEAN") && projection_test_source(snow, comparison[0], "high")
+}
+
+test "array types with dimensions consume a quoted value while constructors take aliases" {
+    for dialect in ["generic", "postgres", "redshift", "duckdb"] {
+        let ctx = projection_test_context(dialect, [])
+        let cols = projection_test_list(mut ctx, "array<array<int>>[] 'abc', ARRAY<INT>[3] 'value', ARRAY<INT>[] 'abc' named, ARRAY[1] 'result', ARRAY[] 'empty'")
+        assert cols.len() == 5 && cols[0].name == "col_0" && cols[1].name == "col_1"
+        assert cols[2].name == "named" && cols[3].name == "result" && cols[4].name == "empty"
+        for i in 0..3 { assert cols[i].data_type == .Some("ARRAY") }
+        assert projection_test_node(ctx, cols[0])?.expression == .Some("ARRAY<ARRAY<INT>[]> 'abc'")
+        assert projection_test_node(ctx, cols[1])?.expression == .Some("ARRAY<INT>[3] 'value'")
+        assert projection_test_node(ctx, cols[2])?.expression == .Some("ARRAY<INT>[] 'abc'")
+        assert projection_test_node(ctx, cols[3])?.expression == .Some("ARRAY[1]")
+        let custom = projection_test_context(dialect, [])
+        let values = projection_test_list(mut custom, "foo[] 'value', x.arr[2][] 'given'")
+        assert values.len() == 2 && values[0].name == "col_0" && values[1].name == "col_1"
+        assert values[0].data_type == .Some("ARRAY") && values[1].data_type == .Some("ARRAY")
+        assert projection_test_node(custom, values[1])?.expression == .Some("x.arr[2][] 'given'")
+    }
+    let bq = projection_test_context("bigquery", [])
+    let comparison = projection_test_list(mut bq, "ARRAY<INT>[] 'label'")
+    assert comparison.len() == 1 && comparison[0].name == "label" && comparison[0].data_type == .Some("BOOLEAN")
+    let pg = projection_test_context("postgres", [])
+    let angles = projection_test_list(mut pg, "ARRAY<ARRAY<ARRAY<INT>>>[] 'label', ARRAY<ARRAY<ARRAY<INT>> >[] 'abc'")
+    assert angles.len() == 2 && angles[0].name == "label" && angles[0].data_type == .Some("BOOLEAN")
+    assert angles[1].name == "col_1" && angles[1].data_type == .Some("ARRAY")
+}
+
+test "array dimensions after a structured cast keep field commas inside one projection" {
+    let ctx = projection_test_context("generic", [])
+    let cols = projection_test_list(mut ctx, "s.obj::struct<x int,y string>[] AS xs, s.obj::struct<x int,y string>[3] ys, s.id")
+    assert cols.len() == 3 && cols[0].name == "xs" && cols[1].name == "ys" && cols[2].name == "id"
+    assert projection_test_node(ctx, cols[0])?.expression == .Some("s.obj::STRUCT<x INT, y STRING>[]")
+    assert projection_test_node(ctx, cols[1])?.expression == .Some("s.obj::STRUCT<x INT, y STRING>[3]")
+    for i in 0..2 {
+        assert cols[i].data_type == .Some("ARRAY") && projection_test_source(ctx, cols[i], "obj")
+        assert !projection_test_source(ctx, cols[i], "x") && !projection_test_source(ctx, cols[i], "y")
+    }
+}
+
+test "projection recursion warnings are shared by all items in the statement" {
+    let ctx = projection_test_context("postgres", [])
+    let expr = "s.id"
+    for _ in 0..100 { expr.push(" + 1") }
+    let cols = projection_test_list(mut ctx, "$expr AS exact, $expr + 1 AS deep, $expr + 2 AS deeper")
+    assert cols.len() == 3 && projection_test_source(ctx, cols[0], "id")
+    assert !projection_test_source(ctx, cols[1], "id") && !projection_test_source(ctx, cols[2], "id")
+    assert ctx.issues == [Issue {
+        severity: "warning"
+        code: "APPROXIMATE_LINEAGE"
+        message: "Expression recursion depth exceeded (>100). Lineage may be incomplete."
+        statement_index: .Some(4)
+    }]
+}

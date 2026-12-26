@@ -1,0 +1,230 @@
+namespace flowscope
+
+priv fn tmpl_compare(mut env: TmplEnv, a: u64, b: u64, depth: u64, ordered: bool) -> Ordering fails { TmplError } {
+    if depth > 100 { fail tmpl_limit(env.line) }
+    tmpl_spend(mut env, 1)?
+    if a == b && env.values[a].text != "NaN" { return .Equal }
+    if env.values[a].kind == "loop" || env.values[b].kind == "loop" {
+        let x = tmpl_map_object(mut env, a)?
+        let y = tmpl_map_object(mut env, b)?
+        return tmpl_compare(mut env, x, y, depth, ordered)?
+    }
+    if env.values[a].kind == "string" && env.values[b].kind == "string" {
+        tmpl_spend(mut env, std.num.min(env.values[a].text.len(), env.values[b].text.len()) / 64)?
+    }
+    let order = tmpl_key_order(env.values[a], env.values[b], ordered)
+    if !(order is .Equal) { return order }
+    let seq = tmpl_sequence(env.values[a])
+    if !seq && tmpl_rank(env.values[a]) != 6 { return .Equal }
+    let an = if seq { env.values[a].items.len() } else { env.values[a].fields.len() }
+    let bn = if seq { env.values[b].items.len() } else { env.values[b].fields.len() }
+    for i in 0..std.num.min(an, bn) {
+        if seq {
+            let x = env.values[a].items[i]
+            let y = env.values[b].items[i]
+            order = tmpl_compare(mut env, x, y, depth + 1, ordered)?
+        } else {
+            let x = env.values[a].fields[i]
+            let y = env.values[b].fields[i]
+            order = tmpl_compare(mut env, x.key, y.key, depth + 1, true)?
+            if order is .Equal { order = tmpl_compare(mut env, x.value, y.value, depth + 1, ordered)? }
+        }
+        if !(order is .Equal) { return order }
+    }
+    if an < bn { .Less } else if an > bn { .Greater } else { .Equal }
+}
+
+priv fn tmpl_contains(mut env: TmplEnv, id: u64, item: u64, line: u64) -> bool fails { TmplError } {
+    if id == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+    match env.values[id].kind {
+        "undefined" | "function" | "package" => false
+        "string" => {
+            tmpl_spend(mut env, env.values[id].text.len() / 64)?
+            let text = tmpl_display(mut env, item)?
+            tmpl_spend(mut env, text.len() / 64)?
+            env.values[id].text.contains(text)
+        }
+        "sequence" | "iterator" => {
+            for i in 0..env.values[id].items.len() {
+                let other = env.values[id].items[i]
+                if tmpl_compare(mut env, other, item, 0, false)? is .Equal { return true }
+            }
+            false
+        }
+        "map" => {
+            if env.values[item].kind == "string" {
+                return tmpl_field(env, id, env.values[item].text).is_some()
+            }
+            for i in 0..env.values[id].fields.len() {
+                let key = env.values[id].fields[i].key
+                if tmpl_compare(mut env, key, item, 0, true)? is .Equal { return true }
+            }
+            false
+        }
+        "loop" => {
+            for key in TMPL_LOOP_KEYS {
+                if env.values[item].text == key { return true }
+            }
+            false
+        }
+        "relation" => match env.values[item].text {
+            "identifier" | "name" | "table" | "database" | "schema" | "is_table" | "is_view" | "is_cte" => true
+            _ => false
+        }
+        _ => fail tmpl_invalid(line, "cannot perform a containment check on this value")
+    }
+}
+
+// Guard both the size calculation and the subsequent allocation. In
+// particular, repeating an empty list must not loop 'count' times.
+priv fn tmpl_repeat(mut env: TmplEnv, id: u64, times: u64, line: u64) -> u64 fails { TmplError } {
+    let string = env.values[id].kind == "string"
+    let count = tmpl_as_int(env.values[times]) ?? -1
+    if count < 0 {
+        let noun = if string { "strings" } else { "sequences and iterables" }
+        fail tmpl_invalid(line, "$noun can only be multiplied with integers")
+    }
+    let n = count.to_u64()
+    if string {
+        let len = env.values[id].text.len()
+        if len == 0 { return id }
+        if n > TMPL_OUTPUT_LIMIT / len { fail tmpl_limit(line) }
+        let text = env.values[id].text.repeat(n)
+        return tmpl_string(mut env, move text)?
+    }
+    let len = env.values[id].items.len()
+    if len == 0 { return tmpl_iterator(mut env, [])? }
+    if n > TMPL_ITEM_LIMIT / len { fail tmpl_limit(line) }
+    tmpl_spend(mut env, n * len)?
+    let items = Vec.with_capacity<u64>(n * len)
+    for _ in 0..n {
+        for item in env.values[id].items { items.push(item) }
+    }
+    tmpl_iterator(mut env, move items)?
+}
+
+priv const TMPL_I128_MIN: str = "-170141183460469231731687303715884105728"
+priv const TMPL_I128_BOUND: str = "170141183460469231731687303715884105728"
+
+// Rust promotes integer operands to i128. Two u128 literals are converted
+// together by interpreting their sign bits, while mixed types use TryFrom.
+priv fn tmpl_integer(v: TmplValue, other_wide: bool) -> Option<std.bigint.BigInt> {
+    if tmpl_as_int(v) is .Some(n) { return .Some(std.bigint.BigInt.from_i64(n)) }
+    if v.text.len() > 40 { return .None }
+    let .Ok(x) = try std.bigint.BigInt.parse(v.text) else { return .None }
+    if x.bit_len() <= 127 || v.text == TMPL_I128_MIN { return .Some(x) }
+    if !other_wide || !v.unsigned_wide { return .None }
+    .Some(x.sub(std.bigint.BigInt.one().shl(128)))
+}
+
+priv fn tmpl_int_math(op: str, x: std.bigint.BigInt, y: std.bigint.BigInt) -> str fails { std.Overflow, std.DivByZero } {
+    let n = match op {
+        "+" => x.add(y)
+        "-" => x.sub(y)
+        "*" => x.mul(y)
+        "//" | "%" => {
+            let (q, r) = x.div_rem(y)?
+            if q.bit_len() > 127 && !q.is_neg() { fail std.Overflow {} }
+            if op == "%" {
+                if r.is_neg() { r.add(y.abs()) } else { r }
+            } else if !r.is_neg() { q }
+            else if y.is_neg() { q.add(std.bigint.BigInt.one()) }
+            else { q.sub(std.bigint.BigInt.one()) }
+        }
+        _ => {
+            let power = y.to_u64_checked()?
+            // Reject powers that cannot fit before doing the multiplication.
+            if power > 4294967295 || (x.bit_len() > 1 && power > 127 / (x.bit_len() - 1)) { fail std.Overflow {} }
+            x.pow(power.to_u32())
+        }
+    }
+    let text = n.to_str()
+    if n.bit_len() > 127 && text != TMPL_I128_MIN { fail std.Overflow {} }
+    text
+}
+
+priv fn tmpl_is_float(v: TmplValue) -> bool {
+    v.kind == "number" && (v.text.contains(".") || v.text.contains("e") || v.text.ends_with("inf") || v.text == "NaN")
+}
+
+priv fn tmpl_math(op: str, a: TmplValue, b: TmplValue, line: u64) -> str fails { TmplError } {
+    if !tmpl_numeric(a) || !tmpl_numeric(b) {
+        fail tmpl_invalid(line, "tried to use $op operator on unsupported types ${tmpl_kind(a)} and ${tmpl_kind(b)}")
+    }
+    if op != "/" && !tmpl_is_float(a) && !tmpl_is_float(b) {
+        if tmpl_integer(a, b.unsigned_wide) is .Some(x) && tmpl_integer(b, a.unsigned_wide) is .Some(y) {
+            let n = tmpl_int_math(op, x, y) catch {
+                std.Overflow {} | std.DivByZero {} => fail tmpl_invalid(line, "unable to calculate ${a.text} $op ${b.text}")
+            }
+            return n
+        }
+        fail tmpl_invalid(line, "tried to use $op operator on unsupported types ${tmpl_kind(a)} and ${tmpl_kind(b)}")
+    }
+    let x = tmpl_as_float(a)
+    let y = tmpl_as_float(b)
+    let n = match op {
+        "+" => x + y
+        "-" => x - y
+        "*" => x * y
+        "/" => x / y
+        "//" => {
+            let q = (x / y).trunc()
+            if x % y < 0.0 { if y < 0.0 { q + 1.0 } else { q - 1.0 } } else { q }
+        }
+        "%" => x % y
+        _ => x.pow(y)
+    }
+    tmpl_float(n)
+}
+
+priv fn tmpl_negate(mut env: TmplEnv, id: u64, line: u64) -> u64 fails { TmplError } {
+    if env.values[id].kind != "number" { fail tmpl_error(line, "invalid operation") }
+    let text = env.values[id].text
+    if text == TMPL_I128_MIN { fail tmpl_invalid(line, "overflow") }
+    if text == TMPL_I128_BOUND { return id }
+    if env.values[id].unsigned_wide && text.len() == 39 && text > TMPL_I128_BOUND {
+        fail tmpl_error(line, "invalid operation")
+    }
+    let neg = if text.starts_with("-") {
+        text[1..text.len()].clone()
+    } else if text == "0" || text == "NaN" { text.clone() } else { "-$text" }
+    tmpl_number(mut env, move neg)?
+}
+
+priv fn tmpl_binary(mut env: TmplEnv, op: str, a: u64, b: u64, line: u64) -> u64 fails { TmplError } {
+    if op == "in" || op == "not in" {
+        let found = tmpl_contains(mut env, b, a, line)?
+        return tmpl_bool(found == (op == "in"))
+    }
+    if tmpl_precedence(op) == 4 {
+        let order = tmpl_compare(mut env, a, b, 0, op != "==" && op != "!=")?
+        return tmpl_bool(match op {
+            "==" => order is .Equal
+            "!=" => !(order is .Equal)
+            "<" => order is .Less
+            ">" => order is .Greater
+            "<=" => !(order is .Greater)
+            _ => !(order is .Less)
+        })
+    }
+    if op == "~" || (op == "+" && env.values[a].kind == "string" && env.values[b].kind == "string") {
+        let text = tmpl_display(mut env, a)?
+        tmpl_write(mut env, b, mut text, 0)?
+        return tmpl_string(mut env, move text)?
+    }
+    if op == "+" && tmpl_sequence(env.values[a]) && tmpl_sequence(env.values[b]) {
+        let items = env.values[a].items.clone()
+        for item in env.values[b].items { items.push(item) }
+        return tmpl_iterator(mut env, move items)?
+    }
+    if op == "*" {
+        if env.values[a].kind == "string" || tmpl_sequence(env.values[a]) {
+            return tmpl_repeat(mut env, a, b, line)?
+        }
+        if env.values[b].kind == "string" || tmpl_sequence(env.values[b]) {
+            return tmpl_repeat(mut env, b, a, line)?
+        }
+    }
+    let result = tmpl_math(op, env.values[a], env.values[b], line)?
+    tmpl_number(mut env, move result)?
+}

@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "operator names accept punctuation and qualified names in signatures and options" {
+    let valid = [
+        "CREATE OPERATOR >= (LEFTARG = semantic_version, RIGHTARG = semantic_version, PROCEDURE = version_ge, COMMUTATOR = OPERATOR(app.<=))",
+        "CREATE OPERATOR CLASS cmp FOR TYPE int USING btree AS OPERATOR 1 <, FUNCTION 1 compare(int, int)",
+        "ALTER OPERATOR FAMILY cmp USING btree ADD OPERATOR 1 < (int, int), FUNCTION 1 compare(int, int)",
+        "ALTER OPERATOR app.>= (int, int) SET (RESTRICT=NONE, HASHES)",
+        "DROP OPERATOR IF EXISTS app.+ (NONE, int), >= (int, int) CASCADE",
+    ]
+    for sql in valid { assert parse_completion_statement(sql, lex(sql, "postgres"), "postgres") }
+    check_val_error("CREATE OPERATOR === (FUNCTION = cmp)", "postgres", "Expected: (, found: =")
+    check_val_error("CREATE OPERATOR + (FUNCTION = add, PROCEDURE = add)", "postgres", "Duplicate or unexpected keyword PROCEDURE")
+    check_val_error("CREATE OPERATOR >= (LEFTARG = int, RIGHTARG = int)", "postgres", "requires FUNCTION parameter")
+    check_val_error("DROP OPERATOR + (int)", "postgres", "Expected: ,, found: )")
+}
+
+test "user-defined types distinguish composite attributes, labels, ranges and base type options" {
+    check_val_accept("CREATE TYPE t AS (id INT, label TEXT COLLATE app.c)", "postgres")
+    check_val_accept("CREATE TYPE t AS ENUM ('open', 'closed')", "postgres")
+    check_val_accept("CREATE TYPE t AS RANGE (SUBTYPE=INT, CANONICAL=app.c)", "postgres")
+    check_val_accept("CREATE TYPE t (INPUT=f, OUTPUT=app.g, INTERNALLENGTH=VARIABLE, STORAGE=PLAIN)", "postgres")
+    check_val_error("CREATE TYPE t AS (INPUT = foo, OUTPUT = bar)", "postgres", "a data type name, found: =")
+    check_val_error("CREATE TYPE t AS ENUM (1, 2)", "postgres", "identifier, found: 1")
+    check_val_error("CREATE TYPE t AS RANGE (UNKNOWN=INT)", "postgres", "range option keyword, found: UNKNOWN")
+    check_val_error("CREATE TYPE t (ALIGNMENT=BAD)", "postgres", "alignment value (char, int2, int4, or double)")
+    check_val_error("CREATE TYPE t (CATEGORY='')", "postgres", "CATEGORY value must be a single character")
+}
+
+test "policy and domain expressions stop at their own clause boundaries" {
+    let valid = [
+        "CREATE DOMAIN d AS INT DEFAULT 0 CHECK (VALUE >= 0)",
+        "CREATE POLICY p ON public.t AS RESTRICTIVE FOR SELECT TO a,b USING (id > 0) WITH CHECK (id IS NOT NULL)",
+        "ALTER POLICY p ON public.t RENAME TO active",
+        "DROP POLICY IF EXISTS p ON public.t CASCADE",
+    ]
+    for sql in valid { assert parse_completion_statement(sql, lex(sql, "postgres"), "postgres") }
+    check_val_error("CREATE POLICY p ON t FOR TRUNCATE", "postgres", "one of ALL or SELECT or INSERT or UPDATE or DELETE")
+    check_val_error("ALTER POLICY p ON t USING (a,b)", "postgres", "Expected: ), found: ,")
+    check_val_error("CREATE DOMAIN d AS INT NOT NULL", "postgres", "end of statement, found: NOT")
+    check_val_error("DROP POLICY p", "postgres", "Expected: ON, found: EOF")
+    check_val_error("DROP EXTENSION app.ext", "postgres", "end of statement, found: .")
+    check_val_error("DROP DOMAIN a, b", "postgres", "end of statement, found: ,")
+}
+
+test "secret and connector properties use object-specific syntax" {
+    let valid = [
+        ("duckdb", "CREATE SECRET (TYPE S3)"),
+        ("duckdb", "CREATE PERSISTENT SECRET a IN storage (TYPE S3, REGION 'eu-west-1')"),
+        ("duckdb", "DROP PERSISTENT SECRET a FROM storage"),
+        ("hive", "CREATE CONNECTOR src TYPE 'jdbc' URL 'db' WITH DCPROPERTIES (k=1)"),
+        ("hive", "ALTER CONNECTOR src SET OWNER ROLE r"),
+    ]
+    for (dialect, sql) in valid { assert parse_completion_statement(sql, lex(sql, dialect), dialect) }
+    check_val_error("CREATE SECRET s (PROVIDER local)", "duckdb", "TYPE, found: PROVIDER")
+    check_val_error("DROP TEMPORARY PERSISTENT SECRET s", "duckdb", "TEMPORARY or PERSISTENT, found: EOF")
+    check_val_error("DROP SECRET a CASCADE", "generic", "end of statement, found: CASCADE")
+    check_val_error("ALTER CONNECTOR src SET DCPROPERTIES ()", "hive", "identifier, found: )")
+}

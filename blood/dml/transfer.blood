@@ -1,0 +1,108 @@
+namespace flowscope
+
+// Snowflake stage paths are contiguous. A directory named "from" is
+// part of the path and cannot introduce a source clause.
+priv fn dml_stage_end(t: Vec<Token>, first: u64) -> u64 {
+    let i = first + 1
+    while i < t.len() && t[i].start == t[i - 1].end && t[i].text != ")" { i += 1 }
+    i
+}
+
+priv fn dml_copy(mut ctx: Context, t: Vec<Token>) {
+    let start: u64 = 1
+    let into = ctx.reg.dialect == "snowflake" && dml_at(t, start) == "INTO"
+    let produced = true
+    if into {
+        start += 1
+        if start >= t.len() { return }
+        // Only stages and URLs mark an export. A load's parenthesized
+        // stage transformations aren't a query in sqlparser.
+        let stage = t[start].text.starts_with("@")
+        if stage || (t[start].kind == "string" && t[start].text.contains("://")) {
+            let after = if stage { dml_stage_end(t, start) } else { start + 1 }
+            start = dml_find(t, after, t.len(), "FROM") + 1
+            produced = false
+        }
+    }
+    if start >= t.len() { return }
+    if t[start].text == "(" {
+        let end = matching_paren(t, start)
+        if end < t.len() { let _ = analyze_query(mut ctx, t, start + 1, end, .None) }
+        return
+    }
+    let end = if into && t[start].text.starts_with("@") {
+        dml_stage_end(t, start)
+    } else { ddl_name_end(t, start, ctx.reg.dialect) }
+    if start == end { return }
+    if !into {
+        // COPY tbl [(columns)] TO file reads the table, FROM file writes it.
+        let direction = if dml_at(t, end) == "(" { matching_paren(t, end) + 1 } else { end }
+        produced = dml_at(t, direction) != "TO"
+    }
+    let raw = ddl_name(t, start, end, ctx.reg.dialect)
+    let canonical = normalize_table(ctx.reg, raw)
+    let id = dml_table(mut ctx, t, raw, canonical, produced)
+    dml_extended_span(mut ctx, t, start, end, raw, id)
+}
+
+priv fn dml_unload_warning(mut ctx: Context) {
+    ctx.issues.push(Issue {
+        severity: "warning"
+        code: "PARSE_ERROR"
+        message: "Could not parse UNLOAD query string for lineage analysis"
+        statement_index: .Some(ctx.index)
+    })
+}
+
+priv fn dml_unload(mut ctx: Context, t: Vec<Token>) {
+    if dml_at(t, 1) != "(" { return }
+    let end = matching_paren(t, 1)
+    if end <= 2 || end == t.len() { return }
+    if t[2].kind != "string" {
+        let _ = analyze_query(mut ctx, t, 2, end, .None)
+        return
+    }
+
+    // An embedded SQL string is parsed as a whole. A syntax error in the
+    // last statement must not leave lineage from earlier statements behind.
+    let text = unquote(t[2].text)
+    let inner = lex(text, ctx.reg.dialect)
+    let tail = if inner.is_empty() { 0 } else { inner[inner.len() - 1].end }
+    let (_, closed) = val_tail(text, tail, ctx.reg.dialect)
+    // Use the parser's statement ranges, including internal delimiters in
+    // compound statements, without the fallback rewrites for top-level SQL.
+    let ranges: Vec<Span> = []
+    if !closed || (try val_parse_attempt(text, inner, ctx.reg.dialect, mut ranges)).is_err() {
+        dml_unload_warning(mut ctx)
+        return
+    }
+
+    // The AST may expose CTE and alias spans inside a literal. Map those
+    // offsets through doubled quotes, but suppress regular identifier matches
+    // because the statement's relation search skips strings.
+    let first_node = ctx.nodes.len()
+    let first_issue = ctx.issues.len()
+    let pos: u64 = 0
+    let offset = t[2].start + 1
+    for token in mut inner {
+        while pos < token.start {
+            if text.byte(pos) == '\'' { offset += 1 }
+            pos += 1
+        }
+        token.start += offset
+        while pos < token.end {
+            if text.byte(pos) == '\'' { offset += 1 }
+            pos += 1
+        }
+        token.end += offset
+    }
+    for range in ranges {
+        if inner[range.start].upper is "SELECT" | "WITH" | "VALUES" | "FROM" | "(" {
+            let _ = analyze_query(mut ctx, inner, range.start, range.end, .None)
+        }
+    }
+    for i in first_node..ctx.nodes.len() {
+        if ctx.nodes[i].node_type != "cte" { ctx.nodes[i].name_spans.clear() }
+    }
+    for i in first_issue..ctx.issues.len() { ctx.issues[i].span = .None }
+}

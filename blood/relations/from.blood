@@ -1,0 +1,173 @@
+namespace flowscope
+
+// The factor and its constraint occupy disjoint token ranges. The first
+// factor of a comma group has no operator and inherits any enclosing JOIN.
+priv struct RelFromItem {
+    priv start: u64
+    priv end: u64
+    priv kind: str = ""
+    priv natural: bool = false
+    priv clause: u64 = 0
+    priv clause_end: u64 = 0
+}
+
+priv fn rel_operator(tokens: Vec<Token>, start: u64, end: u64) -> Option<RelFromItem> {
+    let i = start
+    if tokens[i].word("GLOBAL") { i += 1 }
+    let natural = i < end && tokens[i].word("NATURAL")
+    if natural { i += 1 }
+    if i >= end { return .None }
+    let kind = match tokens[i].upper {
+        "JOIN" | "STRAIGHT_JOIN" => "INNER",
+        "CROSS" | "OUTER" if i + 1 < end && tokens[i + 1].word("APPLY") => {
+            let name = "${tokens[i].upper}_APPLY"
+            i += 1
+            name
+        },
+        "INNER" | "CROSS" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" | "ASOF" => {
+            let name = match tokens[i].upper {
+                "ANTI" | "SEMI" => "LEFT_${tokens[i].upper}",
+                "ASOF" => "AS_OF",
+                _ => tokens[i].upper.clone(),
+            }
+            i += 1
+            if i < end && tokens[i].word("OUTER") && (name is "LEFT" | "RIGHT" | "FULL") {
+                i += 1
+            } else if i < end && (name is "LEFT" | "RIGHT") && (tokens[i].upper is "SEMI" | "ANTI") {
+                name.push("_")
+                name.push(tokens[i].upper)
+                i += 1
+            }
+            if i >= end || !tokens[i].word("JOIN") { return .None }
+            name
+        },
+        _ => return .None,
+    }
+    .Some(RelFromItem { start: i + 1, end, kind, natural })
+}
+
+priv fn rel_from_items(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<RelFromItem> {
+    let items: Vec<RelFromItem> = [RelFromItem { start, end }]
+    let pending: Vec<u64> = []
+    let active: u64 = 0
+    let i = start
+    while i < end {
+        let last = items.len() - 1
+        if i == items[last].start || tokens[i - 1].text == "." {
+            i = infer_step(tokens, i, end)
+            continue
+        }
+        // Consume an explicit alias together with AS. Either word may
+        // itself be called "as", "join", "on", or "using".
+        if active == 0 && tokens[i].word("AS") && i + 1 < end && rel_name_part(tokens[i + 1]) {
+            i += 2
+            continue
+        }
+        if !pending.is_empty() && (tokens[i].upper is "ON" | "USING") &&
+            (active == 0 || query_after_value(tokens, i, items[active].clause + 1, dialect)) {
+            if active != 0 { items[active].clause_end = i }
+            else { items[last].end = i }
+            active = pending.pop() ?? last
+            items[active].clause = i
+            items[active].clause_end = end
+            i += 1
+            continue
+        }
+        let next = if tokens[i].text == "," {
+            // The rows of an unparenthesized VALUES factor are comma-separated.
+            if tokens[items[last].start].word("VALUES") && i + 1 < end && tokens[i + 1].text == "(" {
+                i += 1
+                continue
+            }
+            RelFromItem { start: i + 1, end }
+        } else {
+            if dialect == "mysql" && i >= 2 && tokens[i - 1].word("FOR") &&
+                (tokens[i - 2].upper is "INDEX" | "KEY") && tokens[i].word("JOIN") {
+                i += 1
+                continue
+            }
+            let .Some(op) = rel_operator(tokens, i, end) else {
+                i = infer_step(tokens, i, end)
+                continue
+            }
+            // In an ON expression, a join keyword may instead supply
+            // the missing operand, e.g. "a.key = left JOIN b ...".
+            if active != 0 && !query_after_value(tokens, i, items[active].clause + 1, dialect) {
+                i += 1
+                continue
+            }
+            op
+        }
+        if active != 0 {
+            items[active].clause_end = i
+            active = 0
+        } else {
+            items[last].end = i
+        }
+        // Snowflake accepts "a JOIN b JOIN c ON ... ON ...". The innermost
+        // pending join receives the next constraint in this form.
+        if dialect != "snowflake" || !(tokens[i].upper is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL") {
+            pending.clear()
+        }
+        if !next.natural && !(next.kind is "" | "CROSS" | "CROSS_APPLY" | "OUTER_APPLY") {
+            pending.push(items.len())
+        }
+        i = next.start
+        items.push(move next)
+    }
+    items
+}
+
+priv fn rel_condition(item: RelFromItem, tokens: Vec<Token>, dialect: str) -> Option<str> {
+    if item.natural { return .Some("NATURAL") }
+    if item.clause == 0 || item.clause + 1 >= item.clause_end { return .None }
+    if tokens[item.clause].word("USING") {
+        let columns = ""
+        for i in item.clause + 1..item.clause_end {
+            columns.push(tokens[i].text)
+            if tokens[i].text == "," { columns.push(" ") }
+        }
+        return .Some("USING $columns")
+    }
+    .Some(format_sql(tokens, item.clause + 1, item.clause_end, dialect))
+}
+
+priv fn rel_visit_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                       target: Option<str>, nesting: u64) {
+    if start >= end || end > tokens.len() { return }
+    let items = rel_from_items(tokens, start, end, ctx.reg.dialect)
+    let pending: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if !item.kind.is_empty() {
+            ctx.current_join = .Some(item.kind.clone())
+            ctx.current_condition = rel_condition(item, tokens, ctx.reg.dialect)
+            ctx.operation = if item.kind is "CROSS_APPLY" | "OUTER_APPLY" {
+                .Some(item.kind.clone())
+            } else {
+                .Some("${item.kind}_JOIN")
+            }
+            pending.push(i)
+        }
+        rel_factor(mut ctx, tokens, item.start, item.end, target, nesting)
+        let next = if i + 1 < items.len() { items[i + 1].start } else { end }
+        while !pending.is_empty() {
+            let joined = items[pending[pending.len() - 1]]
+            if joined.clause_end > next { break }
+            let _ = pending.pop() ?? 0
+            if joined.clause != 0 && tokens[joined.clause].word("ON") {
+                let first = joined.clause + 1
+                analyze_expression(mut ctx, tokens, first, joined.clause_end, "")
+                rel_join_foreign_keys(mut ctx, tokens, first, joined.clause_end)
+            }
+            ctx.current_join = .None
+            ctx.current_condition = .None
+        }
+    }
+}
+
+/// Bind each source in the caller's SELECT scope before its JOIN predicate.
+/// A derived SELECT enters its own scope through analyze_query.
+pub fn analyze_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    rel_visit_from(mut ctx, tokens, start, end, target, 0)
+}

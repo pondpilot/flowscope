@@ -1,0 +1,166 @@
+namespace flowscope
+
+priv struct IndentTemplateState {
+    close: str = ""
+    non_sql_depth: u64 = 0
+    blocks: Vec<u64> = []
+    violation: bool = false
+}
+
+priv fn indent_template_open(text: str) -> str {
+    if text.starts_with("{{") { return "}}" }
+    if text.starts_with("{%") { return "%}" }
+    if text.starts_with("{#") { return "#}" }
+    ""
+}
+
+priv fn indent_template_close(text: str) -> bool {
+    text.starts_with("%}") || text.starts_with("}}") || text.starts_with("#}")
+}
+
+priv fn indent_template_boundary(text: str) -> bool {
+    !indent_template_open(text).is_empty() || indent_template_close(text) ||
+        text.ends_with("%}") || text.ends_with("}}") || text.ends_with("#}")
+}
+
+priv fn indent_template_has_sql(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let close = indent_template_open(text[i..])
+        if close.is_empty() { return true }
+        let end = text.find_from(close, i) ?? text.len()
+        if end == text.len() { return i > 0 }
+        i = indent_skip_space(text, end + 2)
+    }
+    false
+}
+
+priv fn indent_non_sql(keyword: str) -> bool {
+    match keyword {
+        "MACRO" | "SET" | "CALL" | "FILTER" | "RAW" | "TEST" => true,
+        _ => false,
+    }
+}
+
+priv fn indent_control(mut state: IndentTemplateState, keyword: str, width: u64) {
+    let closing = keyword.starts_with("END")
+    let non_sql = if closing { indent_non_sql(keyword[3..]) } else { indent_non_sql(keyword) }
+    if non_sql {
+        if state.close.is_empty() {
+            if !closing { state.non_sql_depth += 1 }
+            else if state.non_sql_depth > 0 { state.non_sql_depth -= 1 }
+        }
+    } else if closing {
+        if state.blocks.try_pop() is .Some(base) && base != width { state.violation = true }
+    } else if keyword == "ELSE" || keyword == "ELIF" {
+        if !state.blocks.is_empty() && state.blocks[state.blocks.len() - 1] != width {
+            state.violation = true
+        }
+    } else {
+        state.blocks.push(width)
+    }
+}
+
+priv fn indent_controls(mut state: IndentTemplateState, text: str, width: u64) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < text.len() {
+        let open = text.find_from("{%", i) ?? text.len()
+        if open == text.len() { break }
+        let close = text.find_from("%}", open + 2) ?? text.len()
+        if close == text.len() { break }
+        let inner = text[open + 2..close].trim_view()
+        let start: u64 = if inner.starts_with("-") { 1 } else { 0 }
+        let end = if inner.len() > start && inner.ends_with("-") { inner.len() - 1 } else { inner.len() }
+        let word = std.text.next_word(inner[..end], start)
+        if word.0 < word.1 {
+            found = true
+            indent_control(mut state, inner[word.0..word.1], width)
+        }
+        i = close + 2
+    }
+    found
+}
+
+// Template-only lines do not participate in width checks. SQL control blocks
+// still constrain their body and require aligned middle and closing tags.
+priv fn indent_mark_templates(mut lines: Vec<IndentLine>, unit: u64) -> bool {
+    let state = IndentTemplateState {}
+    for line in mut lines {
+        if line.text.is_empty() { continue }
+        let controls = line.marker && indent_controls(mut state, line.text, line.width)
+        if !state.close.is_empty() {
+            line.template_only = true
+            if line.text.contains(state.close) { state.close = "" }
+            continue
+        }
+        let close = indent_template_open(line.text)
+        if !close.is_empty() && !line.text.contains(close) {
+            state.close = move close
+            line.template_only = true
+        } else {
+            line.template_only = controls || state.non_sql_depth > 0 || indent_template_close(line.text) ||
+                (!close.is_empty() && !indent_template_has_sql(line.text))
+        }
+        if !line.template_only && !state.blocks.is_empty() {
+            line.in_template = true
+            if line.width < state.blocks[0] + unit { state.violation = true }
+        }
+    }
+    state.violation
+}
+
+// Suppress ambiguous detection-only findings from parser-split fragments.
+priv fn indent_template_confident(lines: Vec<IndentLine>) -> bool {
+    for line in lines {
+        if !indent_significant(line) || line.width != 0 { continue }
+        if line.prev is .Some(p) {
+            if lines[p].text.trim_end_view().ends_with(",") ||
+                (lines[p].words == 1 && indent_content_keyword(lines[p].first)) { return true }
+        }
+    }
+    false
+}
+
+priv struct IndentProjection {
+    active: bool = false
+    starts: Vec<u64> = []
+    cursor: u64 = 0
+}
+
+// The parser reports token coordinates in rendered SQL. Map both endpoints
+// onto the source before accepting a token, since expansion can put the end
+// outside the corresponding source line. The scan is shared by all statements.
+priv fn indent_projection(doc: LintInput) -> IndentProjection {
+    if !doc.is_templated { return IndentProjection {} }
+    let .Some(rendered) = doc.rendered_sql else { return IndentProjection {} }
+    if rendered == doc.sql || rendered.is_empty() { return IndentProjection {} }
+    let projected = IndentProjection { active: true }
+    let pos = LintLocation {}
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < rendered.len() {
+        let (end, kind) = lint_read_token(rendered, i, doc.dialect, prev)
+        prev = lex_previous(rendered.byte(i), kind)
+        let before = pos
+        lint_advance_location(doc.sql, rendered[i..end], mut pos)
+        if kind != "space" && before.valid && pos.valid {
+            projected.starts.push(before.offset)
+        }
+        i = end
+    }
+    move projected
+}
+
+priv fn indent_map_lines(mut projection: IndentProjection, mut lines: Vec<IndentLine>, end: u64) {
+    let cursor = projection.cursor
+    while cursor > 0 && projection.starts[cursor - 1] >= lines[0].start { cursor -= 1 }
+    for i in 0..lines.len() {
+        while cursor < projection.starts.len() && projection.starts[cursor] < lines[i].start { cursor += 1 }
+        let limit = if i + 1 < lines.len() { lines[i + 1].start } else { end }
+        lines[i].tokens = if cursor < projection.starts.len() && projection.starts[cursor] < limit {
+            IndentTokens { present: true, offset: projection.starts[cursor] }
+        } else { IndentTokens {} }
+    }
+    projection.cursor = cursor
+}

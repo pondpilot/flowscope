@@ -1,0 +1,38 @@
+namespace flowscope
+
+priv fn extract_delimited(s: ParsedStatement, i: u64) -> str {
+    let part = format_sql(s.tokens, i, i + 1, s.dialect)
+    if s.dialect == "bigquery" && part.contains(".") {
+        // BigQuery splits dotted paths even within a single quoted name.
+        let delimiter = part[0..1]
+        return part.replace(".", "$delimiter.$delimiter")
+    }
+    move part
+}
+
+priv fn extract_object(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) -> u64 {
+    let t = s.tokens
+    // Follow the grammar through hyphenated names and omitted schemas.
+    let p = extract_cursor(s, start, end)
+    if (try val_table_name(mut p)).is_err() { return start }
+    let next = p.i
+    let name = ""
+    let i = start
+    while i < next {
+        if t[i].text == "(" {
+            // Snowflake IDENTIFIER(...) may be any part of a qualified name.
+            let after = extract_after_group(t, i, next)
+            name.push(format_sql(t, i, after, s.dialect))
+            i = after
+            continue
+        }
+        if t[i].kind is "quoted" | "string" {
+            name.push(extract_delimited(s, i))
+        } else {
+            name.push(t[i].text)
+        }
+        i += 1
+    }
+    tables.push(move name)
+    next
+}

@@ -1,0 +1,32 @@
+namespace flowscope
+
+test "lint rule names round trip and short codes are validated" {
+    for rule in LINT_RULES {
+        assert canonicalize_rule_code(rule.name) == .Some(rule.code.clone())
+        assert sqlfluff_name_for_code(rule.code) == .Some(rule.name.clone())
+    }
+    assert canonicalize_rule_code(" al01 ") == .Some("LINT_AL_001")
+    assert canonicalize_rule_code(" AM02　") == .Some("LINT_AM_002")
+    assert canonicalize_rule_code(" AL_001 ") == .Some("LINT_AL_001")
+    assert canonicalize_rule_code("cv0004") == .Some("LINT_CV_004")
+    assert canonicalize_rule_code("Lint_LT_015") == .Some("LINT_LT_015")
+    assert canonicalize_rule_code("ambiguous.join.condition") == .Some("LINT_AM_008")
+    assert canonicalize_rule_code("convention.star_count") == .Some("LINT_CV_004")
+    assert canonicalize_rule_code("convention.join") == .Some("LINT_CV_012")
+    assert canonicalize_rule_code("JJ.jj01") == .Some("LINT_JJ_001")
+    assert sqlfluff_name_for_code("jj.padding") == .Some("jinja.padding")
+    for unknown in ["", "AL", "CV0", "LT16", "AL_01", "LINT_JJ_002", "字01", "no.such.rule"] {
+        assert canonicalize_rule_code(unknown).is_none()
+    }
+}
+
+test "lint options honor alias ordering and section names" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"aliasing.table":{"aliasing":"implicit"},"AL01":{"aliasing":"explicit"},"am06":{"style":"consistent"},"CoRe":{"ignore_templated_areas":true},"indentation":{"tab_space_size":2},"JJ01":1}}"#)?
+    let doc = LintInput { sql: "", dialect: "generic", spans: [], tokens: [], config }
+    assert lint_options(doc, "LINT_AL_001").get("aliasing")?.as_str() == .Some("explicit")
+    assert lint_options(doc, "ambiguous.column_references").get("style")?.as_str() == .Some("consistent")
+    assert lint_options(doc, "core").get("ignore_templated_areas")?.as_bool() == .Some(true)
+    assert lint_options(doc, "INDENTATION").get("tab_space_size")?.as_u64() == .Some(2)
+    assert lint_options(doc, "JJ01").is_null()
+    assert lint_options(doc, "CP01").is_null()
+}

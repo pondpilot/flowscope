@@ -1,0 +1,198 @@
+namespace flowscope
+
+test "best effort parsing resolves local alias coordinates in the original document" {
+    let sql = "SELECT * FROM; SELECT 1 FROM foo F"
+    let doc = LintInput { sql: sql.clone(), dialect: "generic", tokens: lex(sql, "generic"),
+                          spans: [Span { start: 15, end: 34 }] }
+    let issues: Vec<Issue> = []
+    lint_al(doc, mut issues)
+    assert issues.len() == 1 && issues[0].code == "LINT_AL_005"
+    assert issues[0].autofix == al_safe([al_patch(32, 34, "")])
+    let mysql = "--hi\nSELECT a As a, b FROM mytab;"
+    let retry = LintInput { sql: mysql.clone(), dialect: "mysql", tokens: lex(mysql, "mysql"),
+                            spans: [Span { start: 5, end: 32 }] }
+    issues.clear()
+    lint_al(retry, mut issues)
+    assert issues.len() == 1 && issues[0].code == "LINT_AL_009"
+    assert issues[0].span.is_none() && issues[0].autofix.is_none()
+    let comment = al_test("-- hi\nSELECT a As a, b FROM mytab;", "mysql", "LINT_AL_009")
+    assert comment.len() == 1 && comment[0].span == .Some(Span { start: 18, end: 19 })
+}
+
+test "repeated source ranges restart the alias token cursor" {
+    let sql = "SELECT a a FROM x; SELECT b b FROM y"
+    let spans = statement_spans(sql, "generic")
+    assert spans.len() == 2
+    let doc = LintInput { sql: sql.clone(), dialect: "generic", tokens: lex(sql, "generic"),
+                          spans: [spans[0], spans[1], spans[0], spans[1]] }
+    let issues: Vec<Issue> = []
+    lint_al(doc, mut issues)
+    issues.retain { issue => issue.code == "LINT_AL_009" }
+    assert issues.len() == 4
+    for i in 0..issues.len() {
+        assert issues[i].statement_index == .Some(i)
+        assert issues[i].span == issues[i % 2].span
+    }
+}
+
+test "recovered statements sharing a range visit each projection once per file" {
+    let sql = r#"SELECT E'it\'s;'; SELECT x + 1; SELECT y label FROM tab;"#
+    let span = Span { start: 0, end: sql.len() }
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "postgres", tokens: lex(sql, "postgres"),
+        spans: [span, span, span, span, span, span],
+    }
+    let issues: Vec<Issue> = []
+    lint_al(doc, mut issues)
+    assert issues.len() == 4
+    for file in 0..2 {
+        let expression = issues[file * 2]
+        let alias = issues[file * 2 + 1]
+        assert expression.statement_index == .Some(file * 3 + 1)
+        assert expression.code == "LINT_AL_003" && expression.message.contains("'x + 1'")
+        assert alias.statement_index == .Some(file * 3 + 2)
+        assert alias.code == "LINT_AL_002"
+        assert al_test_fix(sql, alias) == sql.replace("y label", "y AS label")
+    }
+}
+
+test "a trailing separator in a recovered range is outside the final expression" {
+    let sql = "SELECT E'escaped \\' quote', E'first'\n'second';"
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "postgres", tokens: lex(sql, "postgres"),
+        spans: [Span { start: 0, end: sql.len() }],
+    }
+    let issues: Vec<Issue> = []
+    lint_al(doc, mut issues)
+    assert issues.is_empty()
+}
+
+test "AL01 and AL02 edit offsets remain statement relative but findings are absolute" {
+    let sql = "SELECT 1; SELECT b b FROM foo f"
+    let column = al_test(sql, "generic", "LINT_AL_002")
+    let table = al_test(sql, "generic", "LINT_AL_001")
+    assert column.len() == 1 && column[0].statement_index == .Some(1)
+    assert column[0].span == .Some(Span { start: 19, end: 20 })
+    assert column[0].autofix == al_safe([al_patch(9, 9, "AS ")])
+    assert table.len() == 1 && table[0].statement_index == .Some(1)
+    assert table[0].span == .Some(Span { start: 30, end: 31 })
+    assert table[0].autofix == al_safe([al_patch(20, 20, "AS ")])
+    let redundant = al_test(sql, "generic", "LINT_AL_009")
+    assert al_test_fix(sql, redundant[0]) == "SELECT 1; SELECT b FROM foo f"
+}
+
+test "table alias style visits source relations and excludes the UPDATE target" {
+    let code = "LINT_AL_001"
+    let sql = "UPDATE users u SET x = (SELECT v FROM a x) FROM other o WHERE EXISTS (SELECT 1 FROM data d)"
+    let issues = al_test(sql, "postgres", code)
+    assert issues.len() == 2
+    for issue in issues {
+        let .Some(span) = issue.span else { assert false }
+        assert sql[span.start..span.end] == "o" || sql[span.start..span.end] == "d"
+    }
+    let merge = "MERGE dataset.tbl t USING dataset.source s ON t.id = s.id WHEN MATCHED THEN DELETE"
+    assert al_test(merge, "bigquery", code).len() == 2
+    assert al_test("REPLACE INTO dest SELECT x FROM source s", "mysql", code).len() == 1
+}
+
+test "MERGE OUTPUT as a derived table checks its target and source aliases" {
+    let sql = "INSERT INTO dst (id) SELECT d.id FROM (MERGE dbo.tab tgt USING (SELECT id FROM src AS s) incoming ON tgt.id = incoming.id WHEN MATCHED THEN DELETE OUTPUT deleted.id) AS d"
+    let issues = al_test_config(sql, "mssql", .Null)
+    assert issues.len() == 2
+    assert issues[0].code == "LINT_AL_001" && issues[1].code == "LINT_AL_001"
+    assert al_test_fix(sql, issues[0]) == sql.replace("tab tgt", "tab AS tgt")
+    assert al_test_fix(sql, issues[1]) == sql.replace(") incoming", ") AS incoming")
+    let into = sql.replace("MERGE dbo", "MERGE INTO dbo")
+    assert al_test_config(into, "mssql", .Null).len() == 2
+    assert al_test("SELECT * FROM (merge m)", "generic", "LINT_AL_005").len() == 1
+}
+
+test "scalar policy and CTE output lists apply at the correct query boundary" {
+    let code = "LINT_AL_003"
+    let sql = "WITH q(v) AS (SELECT a+b FROM foo) SELECT 1 UNION ALL SELECT 2"
+    let issues = al_test(sql, "generic", code)
+    assert issues.len() == 1
+    assert issues[0].message == "Expression '2' has no explicit alias. Add AS <name>."
+    let explicit = std.json.Value.parse(r#"{"ruleConfigs":{"LINT_AL_003":{"allow_scalar":false}}}"#)?
+    assert al_test_config("SELECT 1, TRUE, 'txt', (2), 3::INT", "generic", explicit).len() == 3
+    assert al_test("SELECT 1 FROM (SELECT a+b FROM t) AS d", "generic", code).is_empty()
+    let ordered = "SELECT LISTAGG(name, ',') WITHIN GROUP (ORDER BY name) AS names FROM t"
+    assert al_test_config(ordered, "snowflake", .Null).is_empty()
+}
+
+test "computed expression messages truncate at Unicode character boundaries" {
+    let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567"
+    let sql = "SELECT \"${long}é\" + 1 FROM t"
+    let issues = al_test(sql, "generic", "LINT_AL_003")
+    assert issues.len() == 1
+    assert issues[0].message == "Expression '\"$long' has no explicit alias. Add AS <name>."
+}
+
+test "alias length measures identifier bytes and emits one issue per violation" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"aliasing.length":{"min_alias_length":3,"max_alias_length":3}}}"#)?
+    let sql = "SELECT * FROM t AS \"é\", u AS \"äö\", w AS abc"
+    let issues = al_test_config(sql, "generic", config)
+    issues.retain { issue => issue.code == "LINT_AL_006" }
+    assert issues.len() == 2
+    for issue in issues {
+        assert issue.message == "Alias length violates configured bounds."
+        assert issue.severity == "info" && issue.span.is_none() && issue.autofix.is_none()
+    }
+    assert al_test(sql, "generic", "LINT_AL_006").is_empty()
+    assert al_test(sql, "generic", "LINT_AL_007").is_empty()
+}
+
+test "unused aliases respect correlated references, independent scopes and self joins" {
+    let code = "LINT_AL_005"
+    assert al_test("SELECT 1 FROM users u WHERE EXISTS (SELECT 1 WHERE u.id = 1)", "generic", code).is_empty()
+    assert al_test("SELECT 1 FROM users u, LATERAL (SELECT u.id) AS x", "generic", code).is_empty()
+    assert al_test("SELECT a.id FROM users a CROSS JOIN users b", "generic", code).is_empty()
+    let sql = "SELECT * FROM foo a, (SELECT x FROM bar b WHERE y = a.y) AS derived"
+    let issues = al_test(sql, "generic", code)
+    assert issues.len() == 2 && issues[0].message.contains("'b'")
+    assert al_test_fix(sql, issues[0]) == "SELECT * FROM foo a, (SELECT x FROM bar WHERE y = a.y) AS derived"
+    let comment = al_test("SELECT * FROM foo a -- a.col", "generic", code)
+    assert comment.len() == 1 && comment[0].autofix.is_none()
+}
+
+test "nested joins expose member names in both scopes even with a derived left side" {
+    let code = "LINT_AL_004"
+    let sql = "SELECT j.* FROM ((SELECT a FROM t1) AS a1 JOIN (SELECT b FROM t2) AS b1 ON a1.a = b1.b) AS j"
+    assert al_test(sql, "generic", code).len() == 1
+    let union = "SELECT j.* FROM ((SELECT * FROM t1) AS a1 NATURAL JOIN (SELECT a FROM t2) AS b1) AS j UNION ALL SELECT x FROM t3"
+    assert al_test(union, "generic", code).len() == 1
+    assert al_test("SELECT * FROM ((SELECT 1) JOIN (SELECT 2) ON TRUE) AS j", "generic", code).is_empty()
+    assert al_test("SELECT * FROM ((SELECT a FROM t1)) AS j", "generic", code).is_empty()
+}
+
+test "table options precede the source query and policy actions have no projection" {
+    let sql = "CREATE TABLE #tmp WITH (DISTRIBUTION = HASH(id)) AS WITH c AS (SELECT * FROM t) SELECT * FROM (SELECT * FROM c) sub"
+    let issues = al_test(sql, "mssql", "LINT_AL_001")
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: sql.len() - 3, end: sql.len() })
+    assert al_test_config("CREATE POLICY p ON t FOR SELECT TO PUBLIC USING (true)", "postgres", .Null).is_empty()
+    assert al_test_config("SELECT B'101'::bit varying FROM t", "postgres", .Null).is_empty()
+}
+
+test "reference collection keeps separate query scopes and expression variants" {
+    let code = "LINT_AL_005"
+    assert al_test("SELECT (SELECT x.* FROM f) FROM tab x", "generic", code).is_empty()
+    assert al_test("SELECT (SELECT v FROM f LIMIT x.n) FROM tab x", "generic", code).len() == 1
+    assert al_test("SELECT id FROM t x WHERE x.a IS TRUE", "generic", code).len() == 1
+    assert al_test("SELECT id FROM t x WHERE x.a IS NULL", "generic", code).is_empty()
+    assert al_test("SELECT ARRAY[x.a], (x.b, 1) FROM tab x", "generic", code).len() == 1
+    assert al_test("SELECT SUM(a) OVER (ORDER BY x.b) FROM tab x", "generic", code).is_empty()
+    assert al_test("SELECT STRING_AGG(a ORDER BY x.b) FROM tab x", "generic", code).len() == 1
+    let asof = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION(t.ts >= q.ts)"
+    assert al_test(asof, "snowflake", code).len() == 2
+}
+
+test "shared expression visitor and table style have distinct subquery paths" {
+    let subquery = "(SELECT b b FROM tab2 x)"
+    let filtered = "SELECT SUM(1) FILTER (WHERE $subquery) AS a FROM tab AS y"
+    assert al_test(filtered, "generic", "LINT_AL_001").is_empty()
+    assert al_test(filtered, "generic", "LINT_AL_002").len() == 1
+    assert al_test("SELECT * FROM tab x WHERE $subquery IS TRUE", "generic", "LINT_AL_004").is_empty()
+    let returning = "INSERT INTO t (id) VALUES (1) RETURNING $subquery"
+    assert al_test(returning, "generic", "LINT_AL_002").len() == 1
+    assert al_test(returning, "generic", "LINT_AL_001").is_empty()
+}

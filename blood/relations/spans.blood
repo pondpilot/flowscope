@@ -1,0 +1,204 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct RelOccurrence {
+    priv full: Span
+    priv tail: Span
+}
+
+priv fn rel_token_at_or_after(tokens: Vec<Token>, cursor: u64) -> u64 {
+    let begin: u64 = 0
+    let stop = tokens.len()
+    while begin < stop {
+        let mid = begin + (stop - begin) / 2
+        if tokens[mid].start < cursor { begin = mid + 1 } else { stop = mid }
+    }
+    begin
+}
+
+priv fn rel_definition_word(sql: str, start: u64, word: str) -> bool {
+    let stop = start + word.len()
+    stop <= sql.len() && std.bytes.eq_ignore_ascii_case(sql, start, stop, word) &&
+        (stop == sql.len() || !column_span_word(std.text.decode_char(sql, stop).c))
+}
+
+priv fn rel_definition_name(sql: str, at: u64, raw: str) -> Option<Span> {
+    if at >= sql.len() { return .None }
+    let stop = at + raw.len()
+    if stop + 1 < sql.len() && (sql.byte(at) is '"' | '`' | '[') &&
+        std.bytes.eq_ignore_ascii_case(sql, at + 1, stop + 1, raw) {
+        let close = if sql.byte(at) == '[' { ']' } else { sql.byte(at) }
+        if sql.byte(stop + 1) == close { return .Some(Span { start: at + 1, end: stop + 1 }) }
+    }
+    if rel_definition_word(sql, at, raw) { return .Some(Span { start: at, end: stop }) }
+    .None
+}
+
+// The visitor searches for ") [AS] alias" before descending into the
+// subquery. A matching expression or a literal can be the first anchor.
+priv fn rel_derived_span(ctx: Context, tokens: Vec<Token>, alias: str) -> Option<Span> {
+    let cursor = ctx.span_search_cursor
+    if !ctx.diagnostic_sql.is_empty() {
+        let text = ctx.diagnostic_sql
+        let base = ctx.diagnostic_offset
+        let i = if cursor > base { cursor - base } else { 0 }
+        while i < text.len() {
+            let close = std.bytes.find_byte(text, i, text.len(), ')')
+            if close == text.len() { break }
+            i = close + 1
+            let name = column_span_skip(text, i, true)
+            let after = name + 2
+            if after < text.len() && std.bytes.eq_ignore_ascii_case(text, name, after, "AS") &&
+                (std.text.is_ascii_space(text.byte(after)) || text[after..].starts_with("/*") ||
+                text[after..].starts_with("--")) { name = column_span_skip(text, after, true) }
+            if rel_definition_name(text, name, alias) is .Some(span) {
+                return .Some(Span { start: base + span.start, end: base + span.end })
+            }
+        }
+        return .None
+    }
+    let key = upper(alias)
+    for i in rel_token_at_or_after(tokens, cursor)..tokens.len() {
+        if tokens[i].text != ")" || i + 1 >= tokens.len() { continue }
+        let name = i + 1
+        if tokens[name].word("AS") && name + 1 < tokens.len() && tokens[name].end < tokens[name + 1].start {
+            name += 1
+        }
+        let token = tokens[name]
+        if token.upper == key { return .Some(token.span()) }
+        if (token.kind is "quoted" | "string") && token.text.len() >= 2 &&
+            !token.text.starts_with("'") && rel_part_upper(token.text) == key {
+            return .Some(Span { start: token.start + 1, end: token.end - 1 })
+        }
+    }
+    .None
+}
+
+// Compare the source spelling inside identifier delimiters. Escaped quotes
+// still occupy two bytes, so unescaping them would change the match and span.
+priv fn rel_part_upper(part: str) -> str {
+    if part.len() >= 2 && (part.byte(0) is '"' | '\'' | '`' | '[') &&
+        (part.byte(part.len() - 1) is '"' | '\'' | '`' | ']') {
+        return upper(part[1..part.len() - 1].clone())
+    }
+    upper(part)
+}
+
+// The textual matcher uses offsets relative to its own slice. Relation
+// cursors and graph locations are always absolute UTF-8 byte offsets.
+priv fn rel_text_occurrence(text: str, base: u64, offset: u64, parts: Vec<str>) -> Option<RelOccurrence> {
+    let start = if offset > base { offset - base } else { 0 }
+    let .Some(found) = column_find_span(text, start, parts) else { return .None }
+    .Some(RelOccurrence {
+        full: Span { start: base + found.0.start, end: base + found.0.end }
+        tail: Span { start: base + found.1.start, end: base + found.1.end }
+    })
+}
+
+// A Snowflake IDENTIFIER(...) can span several tokens. Whitespace inside
+// the expression must agree with its formatted SQL spelling.
+priv fn rel_expression_part_end(tokens: Vec<Token>, start: u64, part: str) -> u64 {
+    let offset = tokens[start].start
+    for i in start..tokens.len() {
+        let a = tokens[i].start - offset
+        let b = tokens[i].end - offset
+        if b > part.len() || !part.is_char_boundary(a) || !part.is_char_boundary(b) ||
+            part[a..b] != tokens[i].upper { return start }
+        if b == part.len() { return i + 1 }
+    }
+    start
+}
+
+priv fn rel_occurrence_at(tokens: Vec<Token>, start: u64, parts: Vec<str>, dialect: str) -> Option<RelOccurrence> {
+    let i = start
+    let tail = tokens[start].span()
+    for p in 0..parts.len() {
+        if p != 0 && !(tokens[i - 1].kind == "number" && tokens[i - 1].text.ends_with(".")) {
+            if i >= tokens.len() || tokens[i].text != "." { return .None }
+            i += 1
+        }
+        if i >= tokens.len() || !rel_name_part(tokens[i]) { return .None }
+        let token = tokens[i]
+        tail = token.span()
+        if (token.kind is "quoted" | "string") && token.text.len() >= 2 {
+            let content = rel_part_upper(token.text)
+            tail.start += 1
+            tail.end -= 1
+            if content != parts[p] {
+                if p != 0 { return .None }
+                return rel_text_occurrence(content, tail.start, 0, parts)
+            }
+        } else if dialect == "snowflake" && token.upper != parts[p] {
+            let stop = rel_expression_part_end(tokens, i, parts[p])
+            if stop == i { return .None }
+            i = stop - 1
+            tail.end = tokens[i].end
+        } else if token.upper != parts[p] {
+            if dialect != "bigquery" || !parts[p].contains("-") { return .None }
+            let candidate = token.upper.clone()
+            while i + 2 < tokens.len() && tokens[i + 1].text == "-" &&
+                    tokens[i].end == tokens[i + 1].start && tokens[i + 1].end == tokens[i + 2].start {
+                i += 2
+                candidate.push("-")
+                candidate.push(tokens[i].upper)
+            }
+            tail.end = tokens[i].end
+            if candidate.ends_with(".") {
+                tail.end -= 1
+                candidate = candidate[0..candidate.len() - 1].clone()
+            }
+            if candidate != parts[p] { return .None }
+        }
+        i += 1
+    }
+    .Some(RelOccurrence {
+        full: Span { start: tokens[start].start, end: tokens[i - 1].end }
+        tail
+    })
+}
+
+priv fn rel_find_occurrence(ctx: Context, tokens: Vec<Token>, raw: str, offset: u64) -> Option<RelOccurrence> {
+    let parts = split_qualified_identifiers(raw).map { part => rel_part_upper(part) }
+    if parts.is_empty() || (parts.any { part => part.is_empty() }) { return .None }
+    // Quoted paths and hash comments can change a match within a token or
+    // across a line boundary. The pipeline retains the SQL in these cases.
+    if !ctx.diagnostic_sql.is_empty() {
+        let cursor = if offset == 0 { ctx.diagnostic_offset + column_text_start(ctx, parts) } else { offset }
+        return rel_text_occurrence(ctx.diagnostic_sql, ctx.diagnostic_offset, cursor, parts)
+    }
+    let dialect = ctx.reg.dialect
+    let composite = (dialect == "bigquery" && parts[0].contains("-")) ||
+        (dialect == "snowflake" && parts[0].starts_with("IDENTIFIER("))
+    // The first plain component is already indexed for column diagnostics.
+    // A dialect that lexes "names" as strings can have an earlier, unindexed
+    // qualifier. Its complete SQL is normally retained by the pipeline.
+    let cursor = offset
+    if offset == 0 && !composite && !(dialect is "bigquery" | "mysql" | "databricks") &&
+        ctx.identifier_spans.lookup(lower(parts[0])) is .Some(span) {
+        cursor = span.start
+    }
+    let first = rel_token_at_or_after(tokens, cursor)
+    for i in first..tokens.len() {
+        // The span finder skips single-quoted literals and treats a leading
+        // hash as a comment, even in dialects with temporary #tables.
+        if tokens[i].kind == "word" && tokens[i].upper != parts[0] && !composite { continue }
+        if !rel_name_part(tokens[i]) || tokens[i].text.starts_with("'") || tokens[i].text.starts_with("#") { continue }
+        if rel_occurrence_at(tokens, i, parts, dialect) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn rel_issue_span(ctx: Context, tokens: Vec<Token>, name: str) -> Option<Span> {
+    if rel_find_occurrence(ctx, tokens, name, 0) is .Some(found) { return .Some(found.full) }
+    .None
+}
+
+// Rust scans from a separate cursor per raw name. A qualifier in a SELECT
+// list can be the first match. A CTE definition advances only its own cursor.
+priv fn rel_source_span(mut ctx: Context, tokens: Vec<Token>, raw: str, id: str) {
+    let offset = ctx.relation_cursors.get(raw) ?? 0
+    if rel_find_occurrence(ctx, tokens, raw, offset) is .Some(found) {
+        ctx.relation_cursors.insert(raw.clone(), found.full.end)
+        add_name_span(mut ctx, id, found.tail)
+    }
+}
