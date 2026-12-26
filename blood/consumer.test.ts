@@ -13,10 +13,12 @@ import {
   resetWasm,
   splitStatements,
 } from '../packages/core/src/index';
-import { analyze_sql_json, get_version } from './wasm.mjs';
+import { analyze_sql_json, get_version } from '../packages/core/wasm/flowscope_wasm.js';
 
 beforeAll(async () => {
-  const bytes = readFileSync(new URL('./flowscope.wasm', import.meta.url));
+  const bytes = readFileSync(
+    new URL('../packages/core/wasm/flowscope_wasm_bg.wasm', import.meta.url)
+  );
   const wasmUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/wasm' }));
   try {
     const [first, second] = await Promise.all([initWasm({ wasmUrl }), initWasm()]);

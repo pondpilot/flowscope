@@ -1,11 +1,7 @@
 // Regenerate with `node blood/hints/generate.mjs` from the repository root.
-// Mirror generate_functions in crates/flowscope-core/build.rs.
 import { readFileSync, writeFileSync } from 'node:fs';
 
-const spec = new URL(
-  '../../crates/flowscope-core/specs/dialect-semantics/functions.json',
-  import.meta.url
-);
+const spec = new URL('../specs/dialect-semantics/functions.json', import.meta.url);
 const output = new URL('signatures.blood', import.meta.url);
 const functions = JSON.parse(readFileSync(spec, 'utf8'));
 const hidden = new Set([

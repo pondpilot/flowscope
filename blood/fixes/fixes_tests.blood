@@ -1,0 +1,109 @@
+namespace flowscope
+
+priv fn fix_config(rules: Vec<str>) -> std.json.Value {
+    let skip: buf<std.json.Value> = std.buf.new()
+    for rule in LINT_RULES {
+        if !rules.contains(rule.code) { skip.push(.Str(rule.code.clone())) }
+    }
+    let config = std.json.object()
+    config.push("enabled", .Bool(true))
+    config.push("disabledRules", .List(move skip))
+    config.finish()
+}
+
+test "alias edits rebase after multibyte text and leading comments" {
+    let sql = "SELECT 'λ';\n-- heading\nSELECT u.id identifier FROM users u"
+    let config = fix_config(["LINT_AL_001", "LINT_AL_002"])
+    let result = fix_sql(sql, "generic", config, FixOptions {})
+    assert result.changed
+    assert result.sql == "SELECT 'λ';\n-- heading\nSELECT u.id AS identifier FROM users AS u"
+    assert !fix_sql(result.sql, "generic", config, FixOptions {}).changed
+    assert !fix_sql(sql, "generic", fix_config([]), FixOptions {}).changed
+}
+
+test "safe edits preserve comments and leave unsafe template changes pending" {
+    let sql = "-- lead\nSELECT COUNT(1) AS n /* mid */ FROM t -- trailing\n"
+    let result = fix_sql(sql, "generic", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert result.sql == "-- lead\nSELECT COUNT(*) AS n /* mid */ FROM t -- trailing\n"
+    let template = "SELECT '{{foo}}' AS v"
+    let config = fix_config(["LINT_JJ_001"])
+    let safe = fix_sql(template, "generic", config, FixOptions {})
+    assert safe.sql == template
+    assert safe.skipped_counts.unsafe_skipped + safe.skipped_counts.protected_range_blocked > 0
+    assert fix_sql(template, "generic", config, FixOptions { include_unsafe: true }).sql == "SELECT '{{ foo }}' AS v"
+}
+
+test "legacy RIGHT JOIN rewrites group an already joined operand" {
+    let sql = "SELECT a.id FROM a JOIN b ON a.id = b.id RIGHT OUTER JOIN c ON b.id = c.id"
+    let config = fix_config(["LINT_CV_008"])
+    assert !fix_sql(sql, "generic", config, FixOptions {}).changed
+    let result = fix_sql(sql, "generic", config, FixOptions { legacy: true })
+    assert result.sql == "SELECT a.id FROM c LEFT OUTER JOIN (a JOIN b ON a.id = b.id) ON b.id = c.id"
+    let annotated = "SELECT a.id FROM a /* important */ RIGHT JOIN c ON a.id = c.id"
+    assert !fix_sql(annotated, "generic", config, FixOptions { legacy: true }).changed
+}
+
+test "overlapping edits never partially apply a move and invalid UTF-8 offsets are rejected" {
+    let sql = "abcδef"
+    let issue = Issue {
+        code: "LINT_LT_001", severity: "info", message: "test",
+        autofix: .Some(IssueAutofix { applicability: "safe", edits: [st_edit(Span { start: 0, end: 2 }, "")] })
+    }
+    let other = issue.clone()
+    other.autofix = .Some(IssueAutofix { applicability: "safe", edits: [
+        st_edit(Span { start: 1, end: 1 }, "ef"), st_edit(Span { start: 5, end: 7 }, "")
+    ] })
+    let invalid = issue.clone()
+    invalid.autofix = .Some(IssueAutofix { applicability: "safe", edits: [st_edit(Span { start: 4, end: 5 }, "")] })
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(sql, "generic", [issue, other, invalid], FixOptions {}, mut skipped)
+    assert groups.len() == 1
+    assert skipped.overlap_conflict_blocked == 1
+    assert fix_apply(sql, groups, .None) == "cδef"
+}
+
+test "fix validation rejects a new parse error and prevents a comment loss" {
+    let config = fix_config(["LINT_CV_004"])
+    let sql = "SELECT COUNT(1) /* keep */"
+    let state = fix_state(sql, "generic", config, false)
+    let report = FixResult { sql: sql.clone() }
+    let seen: Set<str> = []
+    let rules: Set<str> = ["LINT_CV_004"]
+    for replacement in ["SELECT (", "SELECT COUNT(*)"] {
+        let edit = st_edit(Span { start: 0, end: sql.len() }, replacement.clone())
+        let groups: Vec<Replacement> = [Replacement { code: "LINT_CV_004", edits: [edit] }]
+        assert !fix_step(mut report, "generic", config, false, mut state, groups, .None, rules, mut seen)
+        assert report.sql == sql
+    }
+    assert report.skipped_due_to_comments
+}
+
+test "inline nested CASE edits keep the projection and earlier statements" {
+    let sql = "SELECT 'λ'; SELECT id, CASE x WHEN 0 THEN 'zero' ELSE CASE x WHEN 1 THEN 'one' ELSE '?' END END AS label FROM t"
+    let expected = "SELECT 'λ'; SELECT id, CASE x WHEN 0 THEN 'zero' WHEN 1 THEN 'one' ELSE '?' END AS label FROM t"
+    let config = fix_config(["LINT_ST_004"])
+    let issues = st_test_rule(sql, "LINT_ST_004")
+    assert issues.len() == 1
+    assert st_test_fixed(sql, issues[0]) == expected
+    assert !fix_sql(sql, "generic", config, FixOptions {}).changed
+    assert fix_sql(sql, "generic", config, FixOptions { legacy: true }).sql == expected
+    assert fix_sql(sql, "generic", config, FixOptions { include_unsafe: true }).sql == expected
+    let different = "SELECT CASE x WHEN 1 THEN 2 ELSE CASE y WHEN 3 THEN 4 END END"
+    assert !fix_sql(different, "generic", config, FixOptions { legacy: true }).changed
+}
+
+test "structural fixes expand USING and gate CTE extraction on unsafe mode" {
+    let using_sql = "SELECT x.id FROM a AS x JOIN b AS y USING (id, tenant_id)"
+    let using_config = fix_config(["LINT_ST_007"])
+    let expanded = fix_sql(using_sql, "generic", using_config, FixOptions {})
+    assert expanded.sql == "SELECT x.id FROM a AS x JOIN b AS y ON x.id = y.id AND x.tenant_id = y.tenant_id"
+    let sql = "SELECT a.id FROM a JOIN (SELECT id FROM b) AS sub ON a.id = sub.id"
+    let config = fix_config(["LINT_ST_005"])
+    assert !fix_sql(sql, "generic", config, FixOptions { legacy: true }).changed
+    let options = FixOptions { include_unsafe: true }
+    let result = fix_sql(sql, "generic", config, options)
+    assert result.sql == "WITH sub AS (SELECT id FROM b)\nSELECT a.id FROM a JOIN sub ON a.id = sub.id"
+    assert !fix_sql(result.sql, "generic", config, options).changed
+    let correlated = "SELECT a.id FROM a JOIN (SELECT id FROM b WHERE b.id = a.id) AS sub ON true"
+    assert !fix_sql(correlated, "generic", config, options).changed
+}

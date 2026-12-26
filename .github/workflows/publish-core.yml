@@ -2,380 +2,120 @@ name: Publish Packages
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run publish dry-run'
-        required: false
-        default: 'true'
+        description: Build and verify all artifacts without publishing
+        type: boolean
+        default: true
 
 permissions:
   contents: read
-  id-token: write
-
-env:
-  CARGO_TERM_COLOR: always
 
 jobs:
-  publish-packages:
-    name: Publish crates and core npm package
-    # Forks may use this workflow to test CLI release assets, but must never
-    # publish packages to the public registries.
-    if: ${{ github.repository == 'pondpilot/flowscope' }}
-    runs-on: ubuntu-latest
-    environment: prod
-    env:
-      DRY_RUN: ${{ inputs.dry_run || 'false' }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
-          cache: 'yarn'
-
-      - name: Upgrade npm
-        run: npm install -g npm@11.5.1
-
-      - name: Install dependencies
-        run: yarn install
-
-      - name: Build WASM
-        run: wasm-pack build crates/flowscope-wasm --target web --out-dir ../../packages/core/wasm
-
-      - name: Build core package
-        run: yarn workspace @pondpilot/flowscope-core build
-
-      - name: Build react package
-        run: yarn workspace @pondpilot/flowscope-react build
-
-      - name: Resolve crate version
-        id: crate_version
-        run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import pathlib
-          import re
-
-          data = pathlib.Path('Cargo.toml').read_text()
-          match = re.search(r'^version\s*=\s*"([^"]+)"', data, re.MULTILINE)
-          if not match:
-              raise SystemExit('Could not find workspace version in Cargo.toml')
-          print(f"workspace_version={match.group(1)}")
-          PY
-
-      - name: Build embedded app assets for CLI publish
-        run: |
-          set -euo pipefail
-          yarn --cwd app build
-          rm -rf crates/flowscope-cli/embedded-app
-          mkdir -p crates/flowscope-cli/embedded-app
-          cp -R app/dist/. crates/flowscope-cli/embedded-app/
-
-      - name: Verify embedded assets
-        run: |
-          set -euo pipefail
-          test -d crates/flowscope-cli/embedded-app
-          test -f crates/flowscope-cli/embedded-app/index.html
-          test -d crates/flowscope-cli/embedded-app/assets
-          file_count=$(find crates/flowscope-cli/embedded-app -type f | wc -l)
-          if [ "$file_count" -lt 3 ]; then
-            echo "Error: Too few files in embedded-app ($file_count)"
-            exit 1
-          fi
-          echo "Embedded assets verified ($file_count files):"
-          ls -la crates/flowscope-cli/embedded-app/
-
-      - name: Dry-run publish crates
-        if: ${{ env.DRY_RUN == 'true' }}
-        run: |
-          cargo publish -p flowscope-core --dry-run --locked --allow-dirty
-          cargo publish -p flowscope-export --dry-run --locked
-          cargo publish -p flowscope-cli --dry-run --locked --allow-dirty
-
-      - name: Publish crates
-        if: ${{ env.DRY_RUN != 'true' }}
-        run: |
-          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
-            echo "CARGO_REGISTRY_TOKEN is missing."
-            exit 1
-          fi
-          VERSION="${{ steps.crate_version.outputs.workspace_version }}"
-          for CRATE in flowscope-core flowscope-export flowscope-cli; do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-              -H "User-Agent: flowscope-ci" \
-              -H "Accept: application/json" \
-              "https://crates.io/api/v1/crates/${CRATE}/${VERSION}")
-            if [ "$STATUS" = "200" ]; then
-              echo "${CRATE}@${VERSION} already published; skipping."
-            elif [ "$STATUS" = "404" ]; then
-              EXTRA_FLAGS=""
-              if [ "$CRATE" = "flowscope-core" ] || [ "$CRATE" = "flowscope-cli" ]; then
-                EXTRA_FLAGS="--allow-dirty"
-              fi
-              cargo publish -p "${CRATE}" --locked $EXTRA_FLAGS
-            else
-              echo "Unexpected crates.io status ${STATUS} for ${CRATE}@${VERSION}."
-              exit 1
-            fi
-          done
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
-      - name: Dry-run npm pack (core)
-        if: ${{ env.DRY_RUN == 'true' }}
-        working-directory: packages/core
-        run: npm pack --dry-run --workspaces=false
-
-      - name: Publish npm package (core)
-        if: ${{ env.DRY_RUN != 'true' }}
-        working-directory: packages/core
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "@pondpilot/flowscope-core@${VERSION}" version >/dev/null 2>&1; then
-            echo "@pondpilot/flowscope-core@${VERSION} already published; skipping."
-          else
-            npm publish --workspaces=false
-          fi
-        env:
-          NODE_AUTH_TOKEN: ''
-
-  build-cli-linux-binaries:
-    name: Build CLI (${{ matrix.platform.name }})
-    runs-on: ${{ matrix.platform.runs-on }}
-    # Build against an older glibc so the published binaries run on common
-    # long-term-support distributions. The image supports both amd64 and arm64.
-    container:
-      image: rust:1.95-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: Linux x86_64
-            runs-on: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - name: Linux aarch64
-            runs-on: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve CLI version
-        id: cli_version
-        shell: bash
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import pathlib
-          import re
-
-          data = pathlib.Path('Cargo.toml').read_text()
-          match = re.search(r'^version\s*=\s*"([^"]+)"', data, re.MULTILINE)
-          if not match:
-              raise SystemExit('Could not find workspace version in Cargo.toml')
-          print(f"version={match.group(1)}")
-          PY
-
-      - name: Verify release tag
-        if: ${{ github.ref_type == 'tag' }}
-        shell: bash
-        env:
-          CLI_VERSION: ${{ steps.cli_version.outputs.version }}
-        run: |
-          set -euo pipefail
-          expected_tag="v${CLI_VERSION}"
-          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            echo "Release tag '$GITHUB_REF_NAME' does not match CLI version '$CLI_VERSION'."
-            exit 1
-          fi
-
-      - name: Build CLI binary
-        run: |
-          cargo build -p flowscope-cli --release --locked
-          strip target/release/flowscope
-
-      - name: Smoke test CLI on glibc 2.31
-        run: target/release/flowscope --version
-
-      - name: Package CLI archive
-        uses: houseabsolute/actions-rust-release@9e126fd5fc18f4cecf358b3909f3991ad59663dc # v1 branch, 2026-09-24
-        with:
-          executable-name: flowscope
-          archive-name: flowscope-v${{ steps.cli_version.outputs.version }}-${{ matrix.platform.target }}
-          changes-file: ''
-          extra-files: |
-            README.md
-            LICENSE
-
-  build-cli-other-binaries:
-    name: Build CLI (${{ matrix.platform.name }})
-    runs-on: ${{ matrix.platform.runs-on }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: macOS x86_64
-            runs-on: macos-15-intel
-            target: x86_64-apple-darwin
-          - name: macOS aarch64
-            runs-on: macos-15
-            target: aarch64-apple-darwin
-          - name: Windows x86_64
-            runs-on: windows-2022
-            target: x86_64-pc-windows-msvc
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve CLI version
-        id: cli_version
-        shell: bash
-        run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import pathlib
-          import re
-
-          data = pathlib.Path('Cargo.toml').read_text()
-          match = re.search(r'^version\s*=\s*"([^"]+)"', data, re.MULTILINE)
-          if not match:
-              raise SystemExit('Could not find workspace version in Cargo.toml')
-          print(f"version={match.group(1)}")
-          PY
-
-      - name: Verify release tag
-        if: ${{ github.ref_type == 'tag' }}
-        shell: bash
-        env:
-          CLI_VERSION: ${{ steps.cli_version.outputs.version }}
-        run: |
-          set -euo pipefail
-          expected_tag="v${CLI_VERSION}"
-          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            echo "Release tag '$GITHUB_REF_NAME' does not match CLI version '$CLI_VERSION'."
-            exit 1
-          fi
-
-      - name: Build CLI binary
-        uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1 branch, 2026-09-24
-        with:
-          command: build
-          target: ${{ matrix.platform.target }}
-          args: '--package flowscope-cli --locked --release'
-          strip: true
-
-      - name: Smoke test CLI
-        shell: bash
-        env:
-          TARGET: ${{ matrix.platform.target }}
-        run: |
-          set -euo pipefail
-          executable="target/${TARGET}/release/flowscope"
-          if [[ "$RUNNER_OS" == 'Windows' ]]; then
-            executable="${executable}.exe"
-          fi
-          "$executable" --version
-
-      - name: Package CLI archive
-        uses: houseabsolute/actions-rust-release@9e126fd5fc18f4cecf358b3909f3991ad59663dc # v1 branch, 2026-09-24
-        with:
-          executable-name: flowscope
-          target: ${{ matrix.platform.target }}
-          archive-name: flowscope-v${{ steps.cli_version.outputs.version }}-${{ matrix.platform.target }}
-          changes-file: ''
-          extra-files: |
-            README.md
-            LICENSE
-
-  publish-cli-binaries:
-    name: Publish CLI binaries
-    needs:
-      - publish-packages
-      - build-cli-linux-binaries
-      - build-cli-other-binaries
-    if: >-
-      ${{
-        always() &&
-        github.ref_type == 'tag' &&
-        (github.event_name == 'push' || inputs.dry_run != 'true') &&
-        needs['build-cli-linux-binaries'].result == 'success' &&
-        needs['build-cli-other-binaries'].result == 'success' &&
-        (
-          github.repository != 'pondpilot/flowscope' ||
-          needs['publish-packages'].result == 'success'
-        )
-      }}
+  version:
+    name: Check release version
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: version
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./packages/core/package.json').version")
+          test "$(node -p "require('./packages/react/package.json').version")" = "$version"
+          test "$(node -p "require('./packages/react/package.json').peerDependencies['@pondpilot/flowscope-core']")" = "^$version"
+          node blood/export/generate.mjs --check
+          if [[ "$GITHUB_REF_TYPE" == tag || "$PUBLISH" == true ]]; then
+            test "$GITHUB_REF" = "refs/tags/v$version"
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    permissions:
+      contents: read
+      id-token: write
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  checksums:
+    name: Verify and aggregate CLI archives
+    needs: [version, verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-binary-*
+          path: release-assets
+          merge-multiple: true
+      - env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          archives=(flowscope-"$TAG"-*.tar.gz flowscope-"$TAG"-*.zip)
+          test "${#archives[@]}" = 5
+          for file in "${archives[@]}"; do
+            sha256sum -c "$file.sha256"
+          done
+          sha256sum "${archives[@]}" | sort -k2 > "flowscope-$TAG-SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish core npm package and CLI archives
+    needs: [version, checksums]
+    if: >-
+      github.repository == 'pondpilot/flowscope' &&
+      github.ref_type == 'tag' &&
+      (github.event_name == 'push' || !inputs.dry_run)
+    runs-on: ubuntu-24.04
+    environment: prod
     permissions:
       actions: read
       attestations: write
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download packaged CLI assets
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: flowscope-v*
+          name: flowscope-core
+          path: npm
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
           path: release-assets
-          merge-multiple: true
-
-      - name: Generate aggregate SHA-256 checksums
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mapfile -t archives < <(
-            find release-assets -maxdepth 1 -type f \
-              \( -name 'flowscope-*.tar.gz' -o -name 'flowscope-*.zip' \) \
-              -printf '%f\n' | sort
-          )
-          if [[ "${#archives[@]}" -ne 5 ]]; then
-            echo "Expected five CLI archives, found ${#archives[@]}."
-            printf '%s\n' "${archives[@]}"
-            exit 1
-          fi
-          (
-            cd release-assets
-            sha256sum "${archives[@]}" > "flowscope-${RELEASE_TAG}-SHA256SUMS"
-          )
-
-      - name: Upload aggregate checksum artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: flowscope-${{ github.ref_name }}-SHA256SUMS
-          path: release-assets/flowscope-${{ github.ref_name }}-SHA256SUMS
-          if-no-files-found: error
-
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish the tested tarball with npm trusted publishing
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          NODE_AUTH_TOKEN: ''
+        run: |
+          version="${TAG#v}"
+          if npm view "@pondpilot/flowscope-core@$version" version >/dev/null 2>&1; then
+            echo "Already published @pondpilot/flowscope-core@$version"
+          else
+            npm publish "npm/pondpilot-flowscope-core-$version.tgz" --access public --provenance
+          fi
       - name: Attest CLI release assets
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: |
-            release-assets/*.tar.gz
-            release-assets/*.zip
-            release-assets/*.sha256
-            release-assets/*SHA256SUMS
-
+          subject-path: release-assets/*
       - name: Publish CLI release
-        uses: houseabsolute/actions-rust-release/publish@9e126fd5fc18f4cecf358b3909f3991ad59663dc # v1 branch, 2026-09-24
+        uses: softprops/action-gh-release@v2
         with:
-          executable-name: flowscope
-          artifact-regex: '\Aflowscope-v.*(\.tar\.gz|\.zip|-SHA256SUMS)\Z'
-          changes-file: ''
-          generate-release-notes: true
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

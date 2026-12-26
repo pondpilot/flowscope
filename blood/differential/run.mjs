@@ -6,8 +6,8 @@ import { compareCall } from './compare.mjs';
 import { engines, methods } from './engines.mjs';
 
 const help = `node blood/differential/run.mjs [options]
-  --wasm PATH       Blood WASM binary (default blood/flowscope.wasm)
-  --rust-dir PATH   Rust WASM package with matching JS bindings (default packages/core/wasm)
+  --wasm PATH       Blood WASM binary (default packages/core/wasm/flowscope_wasm_bg.wasm)
+  --rust-dir PATH   Rust WASM package with matching JS bindings (default pinned Rust reference)
   --requests PATH   Replay JSONL inputs from blood/parity/run.mjs instead of built-in cases
   --sqlfluff PATH   Analyze and split complete dialect fixtures from a SQLFluff checkout
   --sqlfluff-lint   With --sqlfluff, run lint-enabled analysis only

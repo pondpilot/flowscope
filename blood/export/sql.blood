@@ -1,0 +1,189 @@
+namespace flowscope
+
+pub fn validate_export_schema(name: str) fails { ExportError } {
+    if name.is_empty() { return }
+    if !std.text.is_ascii_alpha(name.byte(0)) && name.byte(0) != '_' {
+        fail ExportError { message: "Invalid schema name: must start with a letter or underscore" }
+    }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' {
+            fail ExportError { message: "Invalid schema name: can only contain letters, numbers, and underscores" }
+        }
+    }
+    if name.len() > 63 { fail ExportError { message: "Invalid schema name: must be 63 characters or fewer" } }
+    if export_reserved(lower(name)) {
+        fail ExportError { message: "Invalid schema name: cannot be a SQL reserved keyword" }
+    }
+}
+
+priv fn db_text(value: str) -> str {
+    // DuckDB accepts chr(0) in strings but a NUL byte would terminate SQL
+    // passed through a C client. Never concatenate raw cell values into DDL.
+    let escaped = value.replace("'", "''").replace("\0", "' || chr(0) || '")
+    "'$escaped'"
+}
+
+priv fn db_opt(value: Option<str>) -> str {
+    if value is .Some(s) { db_text(s) } else { "NULL" }
+}
+
+priv fn db_bool(value: Option<bool>) -> str {
+    match value { .Some(true) => "TRUE", .Some(false) => "FALSE", .None => "NULL" }
+}
+
+priv fn db_span(span: Option<Span>) -> str {
+    if span is .Some(s) { "${s.start}, ${s.end}" } else { "NULL, NULL" }
+}
+
+priv fn db_statement(ids: Map<u64, u64>, id: u64) -> u64 fails { ExportError } {
+    if ids.lookup(id) is .Some(row) { return row }
+    fail ExportError { message: "statement index $id is referenced by the graph but missing from result.statements" }
+}
+
+priv fn db_field(node: Node, name: str, id: u64) -> Option<std.json.Value> {
+    let .Some(meta) = node.metadata else { return .None }
+    let .Some(values) = meta.get_view(name) else { return .None }
+    if values.get_view("$id") is .Some(value) { return .Some(value.to_owned()) }
+    .None
+}
+
+priv fn db_filters(node: Node, id: u64) -> Vec<FilterPredicate> {
+    if db_field(node, "statementFilters", id) is .Some(values) {
+        if (try std.json.decode<Vec<FilterPredicate>>(std.json.encode(values))) is .Ok(filters) { return filters }
+    }
+    node.filters.clone()
+}
+
+priv fn db_aggregation(node: Node, id: u64) -> Option<AggregationInfo> {
+    if db_field(node, "statementAggregations", id) is .Some(value) {
+        if value.is_null() { return .None }
+        return (try std.json.decode<AggregationInfo>(std.json.encode(value))).ok()
+    }
+    node.aggregation.clone()
+}
+
+priv fn db_spans(node: Node) -> Vec<Span> {
+    if node.metadata is .Some(meta) && meta.get_view("occurrenceSpans") is .Some(raw) {
+        if (try std.json.decode<Vec<Span>>(std.json.encode(raw))) is .Ok(spans) && !spans.is_empty() {
+            return spans
+        }
+    }
+    if !node.name_spans.is_empty() { return node.name_spans.clone() }
+    if node.span is .Some(s) { return [s] }
+    []
+}
+
+priv fn db_nodes(mut sql: str, prefix: str, result: AnalyzeResult, ids: Map<u64, u64>) fails { ExportError } {
+    let filter_id: u64 = 0
+    let span_id: u64 = 0
+    for node in result.nodes {
+        let id = db_text(node.id)
+        let canonical = if node.canonical_name is .Some(c) {
+            "${db_opt(c.catalog)}, ${db_opt(c.schema)}, ${db_text(c.name)}, ${db_opt(c.column)}"
+        } else { "NULL, NULL, NULL, NULL" }
+        sql.push("INSERT INTO ${prefix}nodes (id, node_type, label, qualified_name, canonical_catalog, canonical_schema, canonical_name, canonical_column, expression, span_start, span_end, body_span_start, body_span_end, resolution_source) VALUES (")
+        sql.push("$id, ${db_text(node.node_type)}, ${db_text(node.label)}, ${db_opt(node.qualified_name)}, $canonical, ")
+        sql.push("${db_opt(node.expression)}, ${db_span(node.span)}, ${db_span(node.body_span)}, ${db_opt(node.resolution_source)});\n")
+        for sid in node.statement_ids {
+            let row = db_statement(ids, sid)?
+            sql.push("INSERT INTO ${prefix}node_statements (node_id, statement_id) VALUES ($id, $row);\n")
+        }
+        for span in db_spans(node) {
+            sql.push("INSERT INTO ${prefix}node_name_spans (id, node_id, span_start, span_end) VALUES ($span_id, $id, ${span.start}, ${span.end});\n")
+            span_id += 1
+        }
+        for sid in node.statement_ids {
+            let row = db_statement(ids, sid)?
+            for f in db_filters(node, sid) {
+                let clause = db_text(lower(f.clause_type).replace("_", ""))
+                sql.push("INSERT INTO ${prefix}filters (id, node_id, statement_id, predicate, filter_type) VALUES ($filter_id, $id, $row, ${db_text(f.expression)}, $clause);\n")
+                filter_id += 1
+            }
+            if db_aggregation(node, sid) is .Some(agg) {
+                sql.push("INSERT INTO ${prefix}aggregations (node_id, statement_id, is_grouping_key, function, is_distinct) VALUES (")
+                sql.push("$id, $row, ${db_bool(.Some(agg.is_grouping_key))}, ${db_opt(agg.function)}, ${db_bool(agg.distinct)});\n")
+            }
+        }
+    }
+}
+
+// Several column edges can carry the same join. Export one representative
+// per pair of owning relations, join condition, kind and set of statements.
+priv fn db_edges(mut sql: str, prefix: str, result: AnalyzeResult, ids: Map<u64, u64>) fails { ExportError } {
+    let relations: Map<str, str> = Map.new()
+    for n in result.nodes {
+        if n.node_type is "table" | "view" | "output" | "cte" { relations.insert(n.id.clone(), n.id.clone()) }
+    }
+    for e in result.edges {
+        if e.edge_type == "ownership" && relations.contains(e.source) {
+            relations.insert(e.target.clone(), e.source.clone())
+        }
+    }
+    let joins: Set<((str, str), (str, str), str)> = Set.new()
+    for e in result.edges {
+        let id = db_text(e.id)
+        let kind = db_text(e.edge_type.replace("_", ""))
+        let approx = if e.approximate == .Some(true) { "TRUE" } else { "FALSE" }
+        sql.push("INSERT INTO ${prefix}edges (id, edge_type, from_node_id, to_node_id, expression, operation, is_approximate) VALUES (")
+        sql.push("$id, $kind, ${db_text(e.source)}, ${db_text(e.target)}, ${db_opt(e.expression)}, ${db_opt(e.operation)}, $approx);\n")
+        for sid in e.statement_ids {
+            let row = db_statement(ids, sid)?
+            sql.push("INSERT INTO ${prefix}edge_statements (edge_id, statement_id) VALUES ($id, $row);\n")
+        }
+        let .Some(jt) = e.join_type else { continue }
+        let .Some(a) = relations.lookup(e.source) else { continue }
+        let .Some(b) = relations.lookup(e.target) else { continue }
+        if a == b { continue }
+        let join_id = joins.len()
+        if !joins.insert(((a.clone(), b.clone()), (jt.clone(), e.join_condition.clone().unwrap_or("")), std.json.encode(e.statement_ids))) {
+            continue
+        }
+        let join_type = db_text(jt.replace("_", ""))
+        sql.push("INSERT INTO ${prefix}joins (id, edge_id, join_type, join_condition) VALUES ($join_id, $id, $join_type, ${db_opt(e.join_condition)});\n")
+    }
+}
+
+priv fn db_schema(mut sql: str, prefix: str, schema: ResolvedSchemaMetadata) {
+    let column: u64 = 0
+    for id in 0..schema.tables.len() {
+        let t = schema.tables[id]
+        sql.push("INSERT INTO ${prefix}schema_tables (id, catalog, schema_name, name, resolution_source) VALUES (")
+        sql.push("$id, ${db_opt(t.catalog)}, ${db_opt(t.schema)}, ${db_text(t.name)}, ${db_text(t.origin)});\n")
+        for c in t.columns {
+            sql.push("INSERT INTO ${prefix}schema_columns (id, table_id, name, data_type, is_nullable, is_primary_key) VALUES (")
+            sql.push("$column, $id, ${db_text(c.name)}, ${db_opt(c.data_type)}, NULL, ${db_bool(c.is_primary_key)});\n")
+            column += 1
+        }
+    }
+}
+
+pub fn export_sql(result: AnalyzeResult, schema: str, now_ns: i64) -> str fails { ExportError } {
+    validate_export_schema(schema)?
+    let prefix = if schema.is_empty() { "" } else { "$schema." }
+    let sql = "-- FlowScope Export\n-- Generated by flowscope-export\n"
+    if !schema.is_empty() { sql.push("-- Target Schema: $schema\n") }
+    sql.push("\n")
+    if !schema.is_empty() { sql.push("CREATE SCHEMA IF NOT EXISTS $schema;\n\n") }
+    sql.push("-- Tables\n${export_tables_ddl(prefix)}\n-- Views\n${export_views_ddl(prefix)}\n-- Data\n")
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns }).replace("Z", "+00:00")
+    sql.push("INSERT INTO ${prefix}_meta (key, value) VALUES ('schema_version', '2');\n")
+    sql.push("INSERT INTO ${prefix}_meta (key, value) VALUES ('version', '$FLOWSCOPE_VERSION');\n")
+    sql.push("INSERT INTO ${prefix}_meta (key, value) VALUES ('exported_at', '$stamp');\n")
+    let ids: Map<u64, u64> = Map.new()
+    for i in 0..result.statements.len() {
+        let s = result.statements[i]
+        ids.insert(s.statement_index, i)
+        sql.push("INSERT INTO ${prefix}statements (id, statement_index, statement_type, source_name, span_start, span_end, join_count, complexity_score) VALUES (")
+        sql.push("$i, ${s.statement_index}, ${db_text(s.statement_type)}, ${db_opt(s.source_name)}, ${db_span(s.span)}, ${s.join_count}, ${s.complexity_score});\n")
+    }
+    db_nodes(mut sql, prefix, result, ids)?
+    db_edges(mut sql, prefix, result, ids)?
+    for i in 0..result.issues.len() {
+        let issue = result.issues[i]
+        let row = if issue.statement_index is .Some(sid) { std.text.show(db_statement(ids, sid)?) } else { "NULL" }
+        sql.push("INSERT INTO ${prefix}issues (id, statement_id, severity, code, message, span_start, span_end) VALUES (")
+        sql.push("$i, $row, ${db_text(issue.severity)}, ${db_text(issue.code)}, ${db_text(issue.message)}, ${db_span(issue.span)});\n")
+    }
+    if result.resolved_schema is .Some(s) { db_schema(mut sql, prefix, s) }
+    sql
+}

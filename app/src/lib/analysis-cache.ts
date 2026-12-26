@@ -1,7 +1,6 @@
 import type { AnalyzeResult } from '@pondpilot/flowscope-core';
 
-const CACHE_DB_NAME =
-  import.meta.env.MODE === 'blood' ? 'flowscope-blood-analysis-cache' : 'flowscope-analysis-cache';
+const CACHE_DB_NAME = 'flowscope-analysis-cache';
 const CACHE_DB_VERSION = 1;
 const CACHE_STORE_NAME = 'analysis-results';
 

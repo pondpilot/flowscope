@@ -1,3 +1,4 @@
+import { rustWasmUrl } from '../reference.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,12 +23,15 @@ export async function engines(options, repeats) {
   if (self && options.wasm !== undefined) throw new Error('Choose either --self-test or --wasm');
   const url = options['rust-dir']
     ? pathToFileURL(join(options['rust-dir'], 'flowscope_wasm.js'))
-    : new URL('../../packages/core/wasm/flowscope_wasm.js', import.meta.url);
+    : rustWasmUrl();
   const reference = readFileSync(new URL('flowscope_wasm_bg.wasm', url));
   const rust = await import(url);
   const oracle = repeats ? await import(url.href + '?oracle') : undefined;
-  const blood = self ? await import(url.href + '?candidate') : await import('../wasm.mjs');
-  const file = options.wasm ?? new URL('../flowscope.wasm', import.meta.url);
+  const blood = self
+    ? await import(url.href + '?candidate')
+    : await import('../../packages/core/wasm/flowscope_wasm.js');
+  const file =
+    options.wasm ?? new URL('../../packages/core/wasm/flowscope_wasm_bg.wasm', import.meta.url);
   const candidate = self ? reference : readFileSync(file);
   rust.initSync({ module: reference });
   oracle?.initSync({ module: reference });

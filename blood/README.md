@@ -1,22 +1,22 @@
 # FlowScope core in Blood
 
-This is an opt-in implementation of [flowscope-core](../crates/flowscope-core).
-The engine runs entirely in Blood. The same package builds a native JSON
-executable, an embeddable C library and a standalone WebAssembly module.
-The Rust engine remains the default for the published CLI, npm package and app.
-Export formats belong to the separate Rust export crate.
+The engine powers the [standalone CLI](../cli/README.md), the [npm package](../packages/core/README.md)
+and the web app. It handles analysis, completion, linting, fixes and exports.
+The same package builds an embeddable C library, a WebAssembly module and a
+small JSON processor used by the comparison tools.
 
 ## Build and run
 
 Follow [Blood's installation instructions](https://github.com/anomalyco/blood#get-started).
-The [manifest](package.blood) pins Blood 0.0.23, and [package.lock](package.lock)
-pins the upstream Blood regex library. Linux builds need Clang 16 or newer.
+The [workspace](../workspace.blood) pins Blood 0.0.23. The [lockfile](../package.lock)
+records the exact dependencies of both Blood packages. Linux builds need Clang 16 or newer.
 WebAssembly builds also need `wasm-ld` on the path or its absolute path
 in `BLOOD_WASM_LD`. From the repository root, run the following commands.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-(cd blood && blood version)
+blood --version
+blood pkg fetch
 just build-blood
 printf '%s\n' '{"sql":"SELECT id FROM users","dialect":"postgres"}' | ./blood/flowscope
 printf '%s\n' '{"sql":"SELECT * FROM users"}' | ./blood/flowscope extract-tables
@@ -43,15 +43,14 @@ the raw input before decoding JSON as well.
 With the Yarn workspace dependencies installed, run this from the repository root.
 
 ```sh
-just dev-blood --host 127.0.0.1 --port 5173 --strictPort
+just dev --host 127.0.0.1 --port 5173 --strictPort
 ```
 
 Open [localhost:5173](http://localhost:5173/) and click **Lineage** to analyze
-the example project. The **Blood** badge identifies the local engine. The
-editor and analysis worker load Blood for SQL operations and use a separate
-IndexedDB analysis cache. Projects and preferences stay shared with the
-ordinary app on the same origin. The first export loads the existing Rust
-formatters. The default `just dev` and production build still use Rust.
+the example project. The app, editor and analysis worker use the Blood
+module, including its export functions. Saved projects and preferences
+survive the switch. The analysis cache uses a separate version to avoid
+reusing stale graphs.
 
 ## Compare performance
 
@@ -61,16 +60,16 @@ workloads, timings and how to save the individual samples.
 
 ## JavaScript and WebAssembly
 
-Build with `just build-blood-wasm`. Ship [wasm.mjs](wasm.mjs) beside the
-generated `flowscope.wasm`. In a browser or module worker, `await init()`
-loads the sibling file. An explicit URL, response, byte buffer or compiled
-module also works. In Node, read the file directly.
+Build with `just build-wasm`. Ship the [adapter](../packages/core/wasm/flowscope_wasm.js)
+beside the generated `flowscope_wasm_bg.wasm`. In a browser, module worker or
+Node, `await init()` loads the sibling file. An explicit URL, response, byte
+buffer or compiled module also works.
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { initSync, analyze_sql_json } from './blood/wasm.mjs';
+import { initSync, analyze_sql_json } from './packages/core/wasm/flowscope_wasm.js';
 
-const bytes = await readFile('./blood/flowscope.wasm');
+const bytes = await readFile('./packages/core/wasm/flowscope_wasm_bg.wasm');
 initSync({ module: bytes });
 const result = JSON.parse(analyze_sql_json(JSON.stringify({
   sql: 'SELECT id FROM users',
@@ -102,6 +101,23 @@ complete thread and buffer lifecycle.
    it remains untouched. Retry with that many bytes and the same timestamp.
    The caller owns both buffers. No input or output pointer survives the call.
 5. Call `blood_thread_leave()` before the thread exits.
+
+`flowscope_export` uses the same arguments and memory rules. Its signed
+return value is the byte length of the report on success. A negative
+value gives the negated byte length of a UTF-8 error. Retry with the
+absolute length when the output buffer is too small. See the
+[wire definitions](export/wire.blood) for optional fields.
+
+| Operation | Input | Output |
+| --- | --- | --- |
+| 0 | `{ result, schema? }` | DuckDB SQL |
+| 1 | `{ result, compact? }` | JSON |
+| 2 | `{ result, view? }` | Mermaid |
+| 3 | `{ result, projectName? }` | HTML |
+| 4 | `{ result }` | ZIP of CSV files |
+| 5 | `{ result }` | XLSX |
+| 6 | `{ format: { type, view? }, projectName?, exportedAt? }` | Filename |
+| 7 | `AnalyzeRequest` | DuckDB SQL after analysis |
 
 The native recipes use `BLOOD_CPU=generic`. Cross-build from this directory with
 the matching target tools and SDK. Give each target a separate output
@@ -150,6 +166,8 @@ without host services. The typed APIs use UTF-8 byte offsets.
   WASM with WASM when IDs include statement indices or optional fields.
 - [linter](linter/) dispatches the rule families. [completion](completion/) and
   [items](items/) resolve the editor context and rank suggestions.
+- [fixes](fixes/) plans edits and verifies each pass. [export](export/) builds
+  reports for native and WebAssembly callers.
 
 ## Verification
 
@@ -162,26 +180,37 @@ just test-blood --engine native --guard
 just test-blood-hosts
 just test-blood-browser
 just test-blood-ts
-just test-blood-harness
-just parity-blood
-just parity-blood-wasm --repeats 20
+just test-blood-portable
 ```
 
-Use Node 18.3+ for the test tools. The browser check uses Chromium or the
+Use Node 24 for the test tools. The browser check uses Chromium or the
 compatible executable named by `CHROME_BIN`. It loads the explicit WASM URL
 on the page and resolves the default URL inside a module worker.
-The TypeScript check uses the existing package
-with its WASM import redirected to Blood for the test process. It exercises
-the public types, JSON schemas, graph helpers, editor offsets and patch edits.
-The comparison suites also use the repository's Rust toolchain or the
-matching Rust WASM build.
+The TypeScript check exercises the public package, JSON schemas, graph
+helpers, editor offsets and patch edits.
 
 To verify a standalone host, run `just test-blood-portable` with Node and
-[uv](https://docs.astral.sh/uv/) installed. This optional test uses a pinned
+[uv](https://docs.astral.sh/uv/) installed. This test uses a pinned
 Wasmtime package with SIMD, threads and other optional features disabled.
 It compares the five APIs byte for byte against Node using a fixed clock and
 different initial output buffer sizes. The WASM module must have zero imports.
 Supply `--requests PATH` or `--sqlfluff PATH` to append more inputs.
+
+## Frozen Rust reference
+
+Only comparison commands use the 0.9.2 reference. [reference.mjs](reference.mjs)
+extracts the relevant files from a fixed local Git revision into
+`build/reference/<revision>`. A shallow clone may need
+`git fetch origin dd5cbb6442c63bfc0f2a7193678ac3f129445cb3`. The WASM
+comparison uses the archived binary directly. Install the archived revision's
+Rust toolchain for native comparisons and unit capture.
+
+```sh
+just test-blood-harness
+just parity-blood
+just parity-cli
+just parity-blood-wasm --repeats 20
+```
 
 - The [native runner](parity/README.md) executes the original integration test
   assertions through the Blood executable. It reports Rust-only tests separately.
@@ -204,11 +233,11 @@ just parity-blood-wasm --sqlfluff "$SQLFLUFF_CHECKOUT" --sqlfluff-lint --repeats
 
 The adapter targets the FlowScope 0.9.2 API, including the
 [trailing SQL Server GO fix](https://github.com/pondpilot/flowscope/commit/077a79f5).
-The WASM comparison uses the checked-in Rust package by default. To compare
+The WASM comparison uses the archived Rust package by default. To compare
 with another release, pass `--rust-dir` with its bindings and binary. Both
 replay tools print the selected binary hashes.
 
-Full equality remains a migration gate. The differential command returns
+The optional differential command returns
 nonzero for unresolved differences, including the following cases.
 
 - Rust can assign IDs to parallel edges in a different order after hiding

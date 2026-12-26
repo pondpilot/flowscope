@@ -1,0 +1,15 @@
+Package {
+    name: "flowscope_cli"
+    entry: "flowscope_cli.main"
+    ffi: Ffi {
+        symbols: ["fs_sqlite", "fs_postgres", "fs_mysql", "fs_duckdb", "fs_rows_copy", "fs_rows_free", "fs_web_size", "fs_web_copy"]
+        common: Link { c_sources: ["native/database.c", "native/web.c"] }
+        linux: Link { libs: ["dl"] }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "flowscope", allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

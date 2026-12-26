@@ -1,0 +1,126 @@
+namespace flowscope_cli
+
+priv fn color(text: str, code: str, enabled: bool) -> str {
+    if enabled { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn table_text(result: flowscope.AnalyzeResult, quiet: bool, tty: bool) -> str {
+    let colors = tty && !quiet
+    let out = color("FlowScope Analysis", "1", colors)
+    let line = color("══════════════════════════════════════════════════", "2", colors)
+    out.push("\n$line\n")
+    let files: Set<str> = Set.new()
+    for statement in result.statements {
+        if statement.source_name is .Some(name) { files.insert(name.clone()) }
+    }
+    if !files.is_empty() { out.push("Files: ${std.text.join(std.slice.to_vec(files.items_view()), ", ")}\n") }
+    let s = result.summary
+    let stats = "Summary: ${s.statement_count} statements | ${s.table_count} tables | ${s.column_count} columns"
+    out.push("\n${color(stats, "36", colors)}\n\n")
+    let names: Map<str, str> = Map.new()
+    let tables: Vec<str> = []
+    for node in result.nodes {
+        if node.node_type is "table" | "view" { tables.push(node.label.clone()) }
+        if node.node_type is "table" | "view" | "cte" | "output" { names.insert(node.id.clone(), node.label.clone()) }
+    }
+
+    // A SELECT's virtual Output is a relation too, including join-only inputs.
+    let dependencies: Map<str, Vec<str>> = Map.new()
+    let seen: Set<(str, str)> = Set.new()
+    for edge in result.edges {
+        if !(edge.edge_type is "data_flow" | "derivation" | "join_dependency") { continue }
+        let .Some(from) = names.lookup(edge.source) else { continue }
+        let .Some(to) = names.lookup(edge.target) else { continue }
+        if seen.insert((from.clone(), to.clone())) { dependencies.push_entry(to.clone(), from.clone()) }
+    }
+    if !dependencies.is_empty() {
+        out.push("${color("Table Lineage:", "1", colors)}\n")
+        let arrow = color("→", "32", colors)
+        for target in dependencies.keys_view() {
+            if dependencies.lookup(target) is .Some(sources) {
+                out.push("  ${std.text.join(sources, ", ")} $arrow $target\n")
+            }
+        }
+        out.push("\n")
+    } else if !tables.is_empty() {
+        out.push("${color("Tables:", "1", colors)}\n")
+        for table in tables { out.push("  $table\n") }
+        out.push("\n")
+    }
+    if quiet || result.issues.is_empty() { return out }
+    let counts = s.issue_count
+    let parts: Vec<str> = []
+    if counts.errors > 0 { parts.push("${counts.errors} errors") }
+    if counts.warnings > 0 { parts.push("${counts.warnings} warnings") }
+    if counts.infos > 0 { parts.push("${counts.infos} info") }
+    let header = "Issues (${std.text.join(parts, ", ")}):"
+    out.push("${color(header, "1", colors)}\n")
+    for issue in result.issues {
+        let level = match issue.severity {
+            "error" => color("ERROR", "31", colors)
+            "warning" => color("WARN", "33", colors)
+            _ => color("INFO", "34", colors)
+        }
+        let location = if issue.span is .Some(span) { " offset ${span.start}:" } else { "" }
+        out.push("  [$level]$location ${issue.message}\n")
+    }
+    out
+}
+
+priv fn print_issues(result: flowscope.AnalyzeResult) needs { std.sys.Stdio } {
+    for issue in result.issues {
+        let where = if issue.span is .Some(span) { " (offset ${span.start})" } else { "" }
+        std.sys.Stdio.eprintln("flowscope: ${issue.severity}:$where ${issue.message}")
+    }
+}
+
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Problem } {
+    if (try std.sys.Fs.write(path, bytes)) is .Err(error) {
+        fail Problem { message: "Failed to write to $path (${error.kind})" }
+    }
+}
+
+priv fn output(path: Option<str>, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if path is .Some(file) { return save(file, bytes)? }
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(bytes.view_of())?
+        if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { std.sys.Stdio.write_out_no_sigpipe("\n")? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "Failed to write to stdout ($kind)" }
+    }
+}
+
+priv fn destination(args: Args, now: i64) -> str fails { Problem } {
+    if args.output is .Some(path) { return path.clone() }
+    match try flowscope.export_filename(args.project_name, args.format, args.view, now) {
+        .Ok(file) => file
+        .Err(e) => fail Problem { message: e.message }
+    }
+}
+
+priv fn write_result(args: Args, sources: Vec<flowscope.FileSource>, result: flowscope.AnalyzeResult,
+                     now: i64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, Database } fails { Problem } {
+    let bytes = match args.format {
+        "table" => std.bytes.of_str(table_text(result, args.quiet, args.output.is_none() && std.sys.Stdio.is_tty(1)))
+        "duckdb" => database_export(result, now)?
+        "dali" => {
+            let sql: Vec<str> = []
+            for f in sources { sql.push(f.content.clone()) }
+            std.bytes.of_str(flowscope.export_dali(result, std.text.join(sql, "\n"), args.compact))
+        }
+        _ => {
+            let options = flowscope.ExportOptions {
+                format: args.format.clone(), view: args.view.clone(), compact: args.compact, schema: args.export_schema.clone()
+            }
+            match try flowscope.export_report(result, options, args.project_name, now) {
+                .Ok(bytes) => bytes
+                .Err(e) => fail Problem { message: "Failed to export ${args.format}: ${e.message}" }
+            }
+        }
+    }
+    if args.format is "csv" | "xlsx" | "duckdb" {
+        return save(destination(args, now)?, bytes)?
+    }
+    output(args.output, bytes)?
+    if !args.quiet && args.format != "json" { print_issues(result) }
+}

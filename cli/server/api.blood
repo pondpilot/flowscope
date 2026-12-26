@@ -1,0 +1,155 @@
+namespace flowscope_cli
+
+@derive(std.Json)
+priv struct ApiConfig {
+    dialect: str
+    watch_dirs: Vec<str>
+    has_schema: bool
+    template_mode: Option<str>
+}
+
+priv struct ServerState {
+    dialect: str
+    config: ApiConfig
+    template: Option<std.json.Value>
+    schema: Option<flowscope.SchemaMetadata>
+    files: Vec<flowscope.FileSource>
+    assets: Map<str, Vec<u8>>
+}
+
+@derive(std.Json)
+priv struct ApiAnalysis {
+    sql: str
+    files: Option<Vec<flowscope.FileSource>> = .None
+    hide_ctes: Option<bool> = .None
+    enable_column_lineage: Option<bool> = .None
+    enable_linting: Option<bool> = .None
+    template_mode: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ApiCursor {
+    sql: str
+    cursor_offset: Option<u64> = .None
+    position: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ApiFix {
+    sql: str
+    unsafe_fixes: Option<bool> = .None
+    include_unsafe_fixes: Option<bool> = .None
+    legacy_ast_fixes: Option<bool> = .None
+    @std.Json(rename: "legacyAstFixes") legacy_alias: Option<bool> = .None
+    disabled_rules: Option<Vec<str>> = .None
+    exclude_rules: Option<Vec<str>> = .None
+    rule_configs: std.json.Value = empty_rule_config()
+}
+
+priv fn empty_rule_config() -> std.json.Value { std.json.object().finish() }
+
+priv fn api_template(state: ServerState, mode: Option<str>) -> Option<std.json.Value> {
+    if mode == .Some("raw") { return .None }
+    if mode == .Some("jinja") || mode == .Some("dbt") {
+        let config = std.json.object()
+        config.push("mode", .Str((mode ?? "raw").clone()))
+        if state.template is .Some(base) && base.get_view("context") is .Some(context) { config.push("context", context.to_owned()) }
+        return .Some(config.finish())
+    }
+    state.template.clone()
+}
+
+priv fn api_analyze(state: ServerState, input: ApiAnalysis, now: i64) -> flowscope.AnalyzeResult {
+    let options = flowscope.AnalysisOptions {
+        hide_ctes: input.hide_ctes, enable_column_lineage: input.enable_column_lineage
+    }
+    if input.enable_linting is .Some(enabled) {
+        let lint = std.json.object()
+        lint.push("enabled", .Bool(enabled))
+        options.lint = .Some(lint.finish())
+    }
+    flowscope.analyze_at(flowscope.AnalyzeRequest {
+        sql: input.sql.clone(), files: input.files.clone(), dialect: state.dialect.clone(),
+        schema: state.schema.clone(), options: .Some(options), template_config: api_template(state, input.template_mode)
+    }, now)
+}
+
+priv fn bad_payload() -> http.Response {
+    http.Response.text(400, "Invalid request payload")
+}
+
+priv fn api_fix(dialect: str, input: ApiFix) -> http.Response {
+    let disabled = input.disabled_rules ?? input.exclude_rules ?? []
+    let config = match try lint_config(disabled, input.rule_configs) {
+        .Ok(cfg) => cfg
+        .Err(e) => return http.Response.text(400, e.message.replace("--rule-configs", "'rule_configs'"))
+    }
+    let options = flowscope.FixOptions {
+        include_unsafe: input.unsafe_fixes ?? input.include_unsafe_fixes ?? false,
+        legacy: input.legacy_ast_fixes ?? input.legacy_alias ?? false
+    }
+    http.Response.json(200, flowscope.fix_sql(input.sql, dialect, config, options))
+}
+
+priv fn api_export(state: ServerState, payload: ApiAnalysis, format: str, now: i64) -> http.Response {
+    let mime = match format {
+        "json" => "application/json"
+        "mermaid" => "text/plain"
+        "html" => "text/html"
+        "csv" => "application/zip"
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "sql" => "application/sql"
+        _ => return http.Response.text(400, "Unknown export format: $format")
+    }
+    let result = api_analyze(state, payload, now)
+    let opts = flowscope.ExportOptions { format: format.clone() }
+    match try flowscope.export_report(result, opts, "lineage", now) {
+        .Ok(bytes) => http.Response.bytes(200, move bytes).with_content_type(mime)
+        .Err(e) => http.Response.text(500, e.message.clone())
+    }
+}
+
+priv fn api_post(state: ServerState, path: str, body: [u8]) -> http.Response needs { std.sys.Clock } {
+    if path == "/api/completion" {
+        let .Ok(input) = try std.json.decode_bytes<ApiCursor>(body) else { return bad_payload() }
+        let offset: Option<u64> = if input.cursor_offset.is_some() { input.cursor_offset } else { input.position }
+        let .Some(at) = offset else { return bad_payload() }
+        let req = flowscope.CompletionRequest {
+            sql: input.sql.clone(), dialect: state.dialect.clone(), cursor_offset: at, schema: state.schema.clone()
+        }
+        return http.Response.json(200, flowscope.completion_items(req))
+    }
+    if path == "/api/split" {
+        let .Ok(input) = try std.json.decode_bytes<flowscope.StatementSplitRequest>(body) else { return bad_payload() }
+        input.dialect = state.dialect.clone()
+        return http.Response.json(200, flowscope.split_statements(input))
+    }
+    if path == "/api/lint-fix" {
+        let .Ok(input) = try std.json.decode_bytes<ApiFix>(body) else { return bad_payload() }
+        return api_fix(state.dialect, input)
+    }
+    let .Ok(input) = try std.json.decode_bytes<ApiAnalysis>(body) else { return bad_payload() }
+    let now = std.time.wall_ns()
+    if path == "/api/analyze" { return http.Response.json(200, api_analyze(state, input, now)) }
+    if path.starts_with("/api/export/") { return api_export(state, input, path[12..path.len()], now) }
+    http.Response.status(404)
+}
+
+priv fn api_get(state: ServerState, path: str) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    match path {
+        "/api/health" => {
+            let health = std.json.object()
+            health.push("version", .Str(flowscope.FLOWSCOPE_VERSION.clone()))
+            health.push("status", .Str("ok"))
+            http.Response.json(200, health.finish())
+        }
+        "/api/config" => http.Response.json(200, state.config)
+        "/api/schema" => http.Response.json(200, state.schema)
+        "/api/files" => {
+            if state.config.watch_dirs.is_empty() { return http.Response.json(200, state.files) }
+            http.Response.json(200, watch_files(state.config.watch_dirs))
+        }
+        _ if path.starts_with("/api/") => http.Response.status(404)
+        _ => static_response(state.assets, path)
+    }
+}

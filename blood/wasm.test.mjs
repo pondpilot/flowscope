@@ -5,15 +5,26 @@ import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import init, {
   initSync,
+  export_json,
+  export_html,
+  export_mermaid,
+  export_filename,
+  export_to_duckdb_sql,
+  export_csv_bundle,
+  export_xlsx,
+  analyze_and_export_sql,
+  cleanup,
   get_version,
   analyze_sql,
   analyze_sql_json,
   completion_context_json,
   completion_items_json,
   split_statements_json,
-} from './wasm.mjs';
+} from '../packages/core/wasm/flowscope_wasm.js';
 
-const bytes = readFileSync(new URL('./flowscope.wasm', import.meta.url));
+const bytes = readFileSync(
+  new URL('../packages/core/wasm/flowscope_wasm_bg.wasm', import.meta.url)
+);
 const module = new WebAssembly.Module(bytes);
 
 test('the adapter targets the current core API and accepts compiled modules or bytes', async () => {
@@ -95,11 +106,11 @@ test('responses larger than the first buffer survive retries and memory growth',
   const api = initSync({ module });
   const request = JSON.stringify({
     dialect: 'generic',
-    sql: 'SELECT ' + Array.from({ length: 500 }, (_, i) => 'col_' + i).join(', ') + ' FROM t',
+    sql: 'SELECT ' + Array.from({ length: 1000 }, (_, i) => 'col_' + i).join(', ') + ' FROM t',
   });
   const response = analyze_sql_json(request);
-  assert.ok(response.length > 65536);
-  assert.equal(JSON.parse(response).summary.columnCount, 1000);
+  assert.ok(response.length > 512 * 1024);
+  assert.equal(JSON.parse(response).summary.columnCount, 2000);
   const grown = api.memory.buffer.byteLength;
   for (let i = 0; i < 6; ++i) {
     assert.equal(analyze_sql_json(request), response);
@@ -118,7 +129,7 @@ test('a compiled module can be shared across workers without sharing engine stat
     parentPort.postMessage(JSON.parse(engine.analyze_sql(sql)));
   `;
   const url = new URL('data:text/javascript,' + encodeURIComponent(source));
-  const adapter = new URL('./wasm.mjs', import.meta.url).href;
+  const adapter = new URL('../packages/core/wasm/flowscope_wasm.js', import.meta.url).href;
   await Promise.all(
     ['customer', 'orders'].map(async (name) => {
       const worker = new Worker(url, { workerData: { adapter, module, name } });
@@ -151,4 +162,86 @@ test('source byte and recursion limits return diagnostics and leave the instance
   const valid = analyze({ sql: 'SELECT id FROM users' });
   assert.equal(valid.summary.hasErrors, false);
   assert.equal(valid.summary.tableCount, 1);
+});
+
+test('reporting uses the same graph as analysis, including merged statement memberships', () => {
+  initSync(module);
+  const query = JSON.stringify({
+    sql: "SELECT id FROM orders WHERE state='O''Hare'; SELECT amount FROM orders WHERE state='done'",
+    dialect: 'postgres',
+  });
+  const result = JSON.parse(analyze_sql_json(query));
+  const input = JSON.stringify({
+    result,
+    schema: 'audit',
+    projectName: '<R&D>',
+    exportedAt: '2026-09-10T12:13:14+02:00',
+  });
+  assert.deepEqual(JSON.parse(export_json(input)), result);
+  assert.ok(export_json(input).includes('\n'));
+  assert.ok(!export_json(JSON.stringify({ result, compact: true })).includes('\n'));
+  const sql = export_to_duckdb_sql(input);
+  assert.match(sql, /CREATE SCHEMA IF NOT EXISTS audit;/);
+  assert.match(sql, /, 0, 'state = ''O''''Hare'''/);
+  assert.match(sql, /, 1, 'state = ''done'''/);
+  assert.doesNotMatch(sql, /, 0, 'state = ''done'''/);
+  assert.match(analyze_and_export_sql(query), /INSERT INTO statements/);
+  assert.throws(
+    () => analyze_and_export_sql('{"sql":"SELECT * FROM","dialect":"generic"}'),
+    /Analysis failed/
+  );
+  assert.match(export_html(input), /&lt;R&amp;D&gt;/);
+  assert.match(export_mermaid(JSON.stringify({ result, view: 'all' })), /## Column View/);
+  assert.throws(
+    () => export_mermaid(JSON.stringify({ result, view: 'invalid' })),
+    /Unknown export/
+  );
+});
+
+test('both timestamp spellings produce UTC filenames with a safe project name', () => {
+  const exportedAt = '2026-09-10T12:13:14+02:00';
+  const format = { type: 'mermaid', view: 'hybrid' };
+  for (const options of [
+    { projectName: 'Customer Reports', exportedAt },
+    { project_name: 'Customer Reports', exported_at: exportedAt },
+  ]) {
+    assert.equal(
+      export_filename(JSON.stringify({ ...options, format })),
+      'customer-reports-20260910-101314-mermaid-hybrid.md'
+    );
+  }
+  assert.throws(
+    () => export_filename(JSON.stringify({ exportedAt: 'invalid', format })),
+    /Invalid exported_at/
+  );
+  assert.throws(() => export_json('{'), /Invalid request JSON/);
+  assert.throws(() => export_to_duckdb_sql('{"result":{},"schema":"select"}'), /reserved keyword/);
+});
+
+test('ZIP output is copied out of WASM memory before the next call or cleanup', () => {
+  initSync(module);
+  const result = JSON.parse(analyze_sql_json('{"sql":"SELECT id FROM users","dialect":"generic"}'));
+  const input = JSON.stringify({ result });
+  const csv = export_csv_bundle(input);
+  const saved = csv.slice();
+  const sheet = export_xlsx(input);
+  assert.deepEqual([...sheet.slice(0, 4)], [80, 75, 3, 4]);
+  assert.deepEqual([...csv.slice(0, 4)], [80, 75, 3, 4]);
+  for (let i = 0; i < 5; i++) export_xlsx(input);
+  cleanup();
+  assert.deepEqual(csv, saved);
+  assert.throws(() => export_xlsx(input), /Initialize/);
+  initSync(module);
+});
+
+test('late network responses cannot replace a newer WASM instance', async () => {
+  let finish;
+  const deferred = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const previous = init(deferred);
+  initSync(module);
+  finish(bytes);
+  await assert.rejects(previous, /superseded/);
+  assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM fresh')), { tables: ['fresh'] });
 });

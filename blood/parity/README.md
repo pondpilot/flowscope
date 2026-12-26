@@ -1,7 +1,7 @@
 # Run the core integration tests against Blood
 
-Use Node.js 18.3+ and the repository's Rust toolchain. Supply the path to a built
-FlowScope executable. The runner never builds Blood.
+Use Node.js 24 and the [frozen reference](../README.md#frozen-rust-reference) toolchain.
+Run `just build-blood` to build the JSON processor before using the runner directly.
 
 ```sh
 bin=./blood/flowscope
@@ -64,7 +64,7 @@ this runner's scope.
 The default cache is `$XDG_CACHE_HOME/flowscope/blood-parity` or
 `~/.cache/flowscope/blood-parity`. Set `CARGO_TARGET_DIR` to a dedicated
 directory outside the checkout to place the compiled tests and isolated crate
-there. Cargo starts from the repository lockfile, checks the isolated dependency
+there. Cargo starts from the archived lockfile, checks the isolated dependency
 versions and checksums against it, and compiles with `--locked`. The runner uses
 the committed generated Rust sources and enables the default templating feature.
 
@@ -74,3 +74,13 @@ to vary the inputs. New regression seeds stay in a disposable run directory.
 
 Run `node --test blood/parity/run.test.mjs` to check the runner itself. This
 uses the system `false` and `true` executables as negative controls.
+
+## CLI comparison
+
+`just parity-cli` compiles the archived command-line tests as standalone
+process clients and runs them against `cli/flowscope`. They exercise lint,
+templates, T-SQL batches and exports. Include `--with-databases` to run the
+metadata suite against disposable PostgreSQL and MySQL or MariaDB databases
+with `DATABASE_URL` and `MYSQL_URL` set. These are the variable names the
+archived tests expect. The current [integration tests](../../docs/workspace-structure.md#live-database-tests)
+use their own variables.

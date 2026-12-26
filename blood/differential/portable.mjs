@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import * as blood from '../wasm.mjs';
+import * as blood from '../../packages/core/wasm/flowscope_wasm.js';
 import { cases, requestCases, sqlfluffCases } from './cases.mjs';
 import { methods } from './engines.mjs';
 
@@ -41,7 +41,9 @@ if (values.native) {
   await write(clock);
 } else {
   Date.now = () => now;
-  blood.initSync(readFileSync(new URL('../flowscope.wasm', import.meta.url)));
+  blood.initSync(
+    readFileSync(new URL('../../packages/core/wasm/flowscope_wasm_bg.wasm', import.meta.url))
+  );
 }
 for (const suite of suites) {
   let count = 0;

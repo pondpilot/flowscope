@@ -1,29 +1,12 @@
-# Dialect Semantics Reference
+# Dialect semantics reference
 
-This document explains where FlowScope’s dialect behavior is defined and how it flows into the analyzer. It intentionally avoids duplicating the semantic tables to prevent drift.
+The [Blood implementation](dialect_compliance_spec.md) defines runtime behavior.
+The [dialect data directory](../blood/specs/dialect-semantics/README.md) includes
+a function catalog and supporting notes on quoting, scoping, types and functions.
+Some entries describe dialects outside the [public API](dialect-coverage.md).
 
-## Canonical Data
-
-Dialect semantics are maintained in:
-
-- `crates/flowscope-core/specs/dialect-semantics/`
-
-These files are compiled into Rust in `crates/flowscope-core/src/generated/` by `build.rs`.
-
-## What’s Covered
-
-The semantic specs capture:
-
-- Case sensitivity and identifier normalization
-- Alias visibility rules (`GROUP BY`, `HAVING`, `ORDER BY`)
-- Function classification (aggregate, window, table-generating)
-- Dialect-specific function argument handling
-- NULL ordering defaults
-
-## How to Update
-
-- Update the appropriate TOML/JSON file under `dialect-semantics/`.
-- Regenerate the Rust outputs by rebuilding the workspace.
-- Add tests or fixtures in `crates/flowscope-core/tests/` to validate behavior.
-
-For practical usage, see `dialect_compliance_spec.md` and `dialect-coverage.md`.
+[The completion generator](../blood/hints/generate.mjs) reads `functions.json`.
+After changing it, run `just update-schema` and check the generated signatures
+with `just check-generated`. Changes to the other reference files alone have
+no effect on the engine. Implement behavior in the appropriate Blood module
+and add focused tests and [fixtures](../tests/fixtures/).

@@ -26,7 +26,7 @@ function loadSchemas() {
   const raw = readFileSync(schemaPath, 'utf8');
   const parsed = JSON.parse(raw);
   const ajv = new Ajv({ allErrors: true, strict: false, validateFormats: true });
-  // schemars emits "uint" format for unsigned integers; teach Ajv how to handle it
+  // The wire contract uses custom formats for unsigned integers.
   ajv.addFormat('uint', { type: 'number', validate: (n: number) => Number.isInteger(n) && n >= 0 });
   ajv.addFormat('uint8', {
     type: 'number',
@@ -38,7 +38,7 @@ function loadSchemas() {
 }
 
 describe('API schema compatibility', () => {
-  it('has a current generated declaration for every Rust schema type', () => {
+  it('has a current generated declaration for every schema type', () => {
     const result = spawnSync(process.execPath, [fileURLToPath(generatorPath), '--check'], {
       cwd: repoRoot,
       encoding: 'utf8',
@@ -60,7 +60,7 @@ describe('API schema compatibility', () => {
     expect([...generatedNames].sort()).toEqual([...expectedNames].sort());
   });
 
-  it('safely generates Rust descriptions containing a JSDoc terminator', () => {
+  it('safely generates descriptions containing a JSDoc terminator', () => {
     const result = spawnSync(process.execPath, [fileURLToPath(generatorPath), '--self-test'], {
       cwd: repoRoot,
       encoding: 'utf8',
@@ -68,18 +68,18 @@ describe('API schema compatibility', () => {
     expect(result.status, result.stderr || result.stdout).toBe(0);
   });
 
-  it('keeps the runtime dialect list exhaustive with the Rust enum', () => {
-    const rustDialects = loadSnapshot().AnalyzeRequest.definitions.Dialect.enum;
-    expect([...VALID_DIALECTS]).toEqual(rustDialects);
+  it('keeps the runtime dialect list exhaustive with the schema enum', () => {
+    const dialects = loadSnapshot().AnalyzeRequest.definitions.Dialect.enum;
+    expect([...VALID_DIALECTS]).toEqual(dialects);
   });
 
-  it('compiles both complete Rust root schemas with all local definitions', () => {
+  it('compiles both complete root schemas with all local definitions', () => {
     const ajv = loadSchemas();
     expect(ajv.getSchema('AnalyzeRequest')).toBeDefined();
     expect(ajv.getSchema('AnalyzeResult')).toBeDefined();
   });
 
-  it('validates a typed AnalyzeRequest against Rust schema', () => {
+  it('validates a typed AnalyzeRequest against the public schema', () => {
     const ajv = loadSchemas();
     const validate = ajv.getSchema<AnalyzeRequest>('AnalyzeRequest');
     expect(validate).toBeDefined();
@@ -102,7 +102,7 @@ describe('API schema compatibility', () => {
     }
   });
 
-  it('validates a typed AnalyzeResult against Rust schema', () => {
+  it('validates a typed AnalyzeResult against the public schema', () => {
     const ajv = loadSchemas();
     const validate = ajv.getSchema<AnalyzeResult>('AnalyzeResult');
     expect(validate).toBeDefined();
@@ -138,7 +138,7 @@ describe('API schema compatibility', () => {
     }
   });
 
-  it('validates an AnalyzeResult with autofix metadata against Rust schema', () => {
+  it('validates an AnalyzeResult with autofix metadata against the public schema', () => {
     const ajv = loadSchemas();
     const validate = ajv.getSchema<AnalyzeResult>('AnalyzeResult');
     expect(validate).toBeDefined();

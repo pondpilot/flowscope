@@ -200,11 +200,20 @@ priv fn st_flatten_edits(doc: LintInput, outer: StCase, inner: StCase, floor: u6
     if st_comments(doc.sql, doc.tokens, first, outer.end + 1) ||
         (first > outer.start && doc.tokens[first].start >= begin && st_gap_comment(doc.sql, begin, doc.tokens[first].start)) {
         let edits: Vec<IssuePatchEdit> = [st_edit(other, ""), st_edit(inner_case, "")]
-        if inner_case.end < body && !st_comments(doc.sql, doc.tokens, inner.start, body_token + 1) {
+        if st_comments(doc.sql, doc.tokens, inner.start, body_token + 1) {
+            // A commented simple CASE operand cannot be left before WHEN.
+            if body_token != inner.start + 1 { return [] }
+        } else if inner_case.end < body {
             edits.push(st_edit(Span { start: inner_case.end, end: body }, ""))
         }
         edits.push(st_edit(inner_end, ""))
         return move edits
+    }
+    // An inline ELSE shares a line with earlier SQL. Only remove the nested
+    // wrapper, keeping the projection, earlier WHENs and the outer END.
+    if !doc.sql[begin..other.start].trim().is_empty() {
+        return [st_edit(Span { start: other.start, end: body }, ""),
+                st_edit(Span { start: inner_end.start, end }, "")]
     }
     let indent = st_indent(doc.sql, floor, other.start)
     let prefix = st_indent(doc.sql, floor, body)

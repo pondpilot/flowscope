@@ -7,10 +7,9 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const blood = process.argv.includes('--blood');
-const wasmDir = path.join(repoRoot, blood ? 'blood' : 'packages/core/wasm');
-const bindingsPath = path.join(wasmDir, blood ? 'wasm.mjs' : 'flowscope_wasm.js');
-const binaryPath = path.join(wasmDir, blood ? 'flowscope.wasm' : 'flowscope_wasm_bg.wasm');
+const wasmDir = path.join(repoRoot, 'packages/core/wasm');
+const bindingsPath = path.join(wasmDir, 'flowscope_wasm.js');
+const binaryPath = path.join(wasmDir, 'flowscope_wasm_bg.wasm');
 const bindingsUrl = '/' + path.basename(bindingsPath);
 const binaryUrl = '/' + path.basename(binaryPath);
 
@@ -54,7 +53,7 @@ const harness = `<!doctype html>
   <script type="module" async>
     const body = document.body;
     try {
-      const { default: init, analyze_sql_json, get_version } = await import('${bindingsUrl}');
+      const { default: init, analyze_sql_json, export_xlsx, export_to_duckdb_sql, get_version } = await import('${bindingsUrl}');
       await init('${binaryUrl}');
       const request = {
         sql: 'SELECT u.id, o.total FROM users u JOIN orders o ON u.id = o.user_id',
@@ -73,6 +72,12 @@ const harness = `<!doctype html>
         }
       };
       const result = JSON.parse(analyze_sql_json(JSON.stringify(request)));
+      const report = JSON.stringify({ result, schema: 'demo' });
+      const workbook = export_xlsx(report);
+      if (workbook[0] !== 80 || workbook[1] !== 75 ||
+          !export_to_duckdb_sql(report).includes('INSERT INTO demo.nodes')) {
+        throw new Error('Expected workbook and SQL exports from the same module');
+      }
       const tableLabels = result.nodes
         .filter((node) => node.type === 'table')
         .map((node) => node.label);
@@ -193,7 +198,7 @@ async function main() {
   try {
     await Promise.all([access(bindingsPath), access(binaryPath)]);
   } catch {
-    const recipe = blood ? 'build-blood-wasm' : 'build-wasm-dev';
+    const recipe = 'build-wasm';
     throw new Error(`Built WASM assets are missing. Run \`just ${recipe}\` first.`);
   }
 

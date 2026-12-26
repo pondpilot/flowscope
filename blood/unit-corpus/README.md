@@ -1,10 +1,11 @@
 # Replay Rust unit test inputs through both WASM engines
 
-Use Node.js 18.3+ and the repository's Rust toolchain. Run from the repository
+Use Node.js 24 and the [frozen reference](../README.md#frozen-rust-reference) toolchain. Run from the repository
 root. Capture once per revision of the Rust unit tests or the capture hooks.
 Keep the corpus and reports local. They contain SQL, schemas and template values.
 
 ```sh
+just build-wasm
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/flowscope/unit-corpus"
 CARGO_TARGET_DIR="$dir/target" node blood/unit-corpus/capture.mjs "$dir"
 node blood/unit-corpus/run.mjs "$dir"
@@ -25,8 +26,8 @@ The mirror is removed afterwards. The Cargo target defaults to `$dir/target`.
 
 ## Replay
 
-Replay needs the built Rust bindings in `packages/core/wasm/` and defaults to
-`blood/flowscope.wasm`. It prints the SHA-256 of each binary. A new Blood build
+Replay loads the archived Rust package and the Blood module at
+`packages/core/wasm/flowscope_wasm_bg.wasm`. It prints the SHA-256 of each binary. A new Blood build
 can reuse the existing corpus without invoking Cargo. Pass `--rust-dir PATH`
 to replay the same inputs against another trusted local Rust WASM package
 with its matching JavaScript bindings.

@@ -3,7 +3,7 @@
 Run from the repository root with Node 22.18+ for the TypeScript demo data,
 the [Blood toolchain](../README.md#build-and-run) and Rust. On Linux, the
 full benchmark builds the native libraries, links the driver and uses the
-checked-in Rust web package. The WASM-only commands skip the native build.
+[archived Rust web package](../README.md#frozen-rust-reference). The WASM-only commands skip the native build.
 
 ```sh
 just bench-blood --rounds 24 --target-ms 40 --report "$TMPDIR/flowscope-timings.json"
@@ -14,7 +14,7 @@ node blood/benchmark/run.mjs --wasm-only
 ```
 
 The command measures native libraries and Node WASM. Check the report's
-`rustc` field if your shell overrides the repository toolchain. The checked-in
+`rustc` field if your shell overrides the archived toolchain. The frozen
 web package is independent of the compiler used to build the native library.
 
 ## How to read the results
@@ -48,7 +48,39 @@ web package is independent of the compiler used to build the native library.
   [CV03 difference](../lint_cv/README.md). The additional run disables only
   that rule on both sides to check the same workload with matching output.
 
-## Local measurements on 2026-12-26 UTC
+## Production module, 2026-12-26 UTC
+
+The release Blood library and the single production WASM module, including
+exports, were compared with FlowScope 0.9.2 at `dd5cbb64`. The machine was
+an AMD Ryzen AI MAX+ 395 running Linux x86-64, Node 26.15.1, Blood 0.0.23
+and Rust 1.95.0. Each value is the median in milliseconds across 24 paired
+rounds with a 40 ms batch target on a shared machine.
+
+| Workload | Node WASM Blood | Node WASM Rust | Native Blood | Native Rust |
+| --- | ---: | ---: | ---: | ---: |
+| E-commerce, lint off | 4.89 | 6.19 | 2.42 | 3.68 |
+| E-commerce, lint on, CV03 disabled | 10.56 | 822.46 | 6.72 | 623.34 |
+| dbt Jaffle Shop, lint on | 6.87 | 99.95 | 4.01 | 68.45 |
+| 158 fixtures, lint off | 21.27 | 32.13 | 13.05 | 18.64 |
+| Completion | 0.022 | 0.095 | 0.009 | 0.091 |
+| Split 23 statements | 0.202 | 0.123 | 0.035 | 0.078 |
+
+These workloads matched after comparison. The default E-commerce lint
+result differed on CV03. With all lint rules on, 154 of 158 fixture results
+matched in Node and 155 in the native comparison. See [the compatibility
+record](../PARITY.md). The production Blood module was 6,664,638 bytes
+(2,097,145 gzip) and the Rust module was 9,044,893 bytes (2,825,022 gzip).
+
+The [production adapter](../../packages/core/wasm/flowscope_wasm.js) scales
+the initial analysis output buffer with the input size, with a 64 KiB floor
+and up to 512 KiB of speculative space. It always allows at least the input
+size. It retries larger responses at their exact size. The E-commerce queries
+fit on the first pass in this run. Splitting remained slower in Node WASM.
+
+## Earlier browser and native measurements on 2026-12-26 UTC
+
+These timings and sizes describe the initial analysis-only Blood module.
+The production module above also handles exports.
 
 The run used an AMD Ryzen AI MAX+ 395 on Linux x86-64, Blood 0.0.23,
 Rust 1.95.0, Node 26.15.1 and headless Chromium 156. The browser ran
@@ -73,7 +105,7 @@ responses. All 158 fixtures matched with lint off. With lint on, 155 matched
 in Node and 154 in the native run. Two Oracle fixtures differed in CV02 source
 ranges and one Snowflake fixture differed in LT01 and LT03 edits. A fourth
 fixture has two unused aliases. [Rust attaches the combined edits to the first
-warning](../../crates/flowscope-core/src/linter/rules/al_005.rs#L108),
+warning](https://github.com/pondpilot/flowscope/blob/17109519/crates/flowscope-core/src/linter/rules/al_005.rs#L108),
 which varied between the two aliases in 50 repeats on both targets. Blood
 consistently attached the same edits to the warning for `t`.
 
@@ -94,14 +126,12 @@ ratio than the typical file.
 
 - On six warm E-commerce calls with lint enabled, Rust token offset helpers
   accounted for 5,006 of 7,750 CPU samples in a named WASM build. Multiple
-  rules [scan from the start of the SQL](../../crates/flowscope-core/src/linter/rules/am_003.rs#L524)
+  rules [scan from the start of the SQL](https://github.com/pondpilot/flowscope/blob/17109519/crates/flowscope-core/src/linter/rules/am_003.rs#L524)
   to turn line and column positions into byte offsets. Blood
   [stores offsets on tokens](../tokens.blood#L6).
-- The unlinted project returned 200,899 bytes. Blood's [web adapter](../wasm.mjs)
-  starts with at least 64 KiB and repeats analysis if the response does not
-  fit. In a separate Node experiment, starting at 512 KiB cut the median
-  from 14.64 to 7.41 ms with matching results. The app uses the original
-  buffer policy.
-- Blood's analysis module was 1.87 MB gzipped and Rust's was 2.83 MB.
-  Rust also includes the export formatters. The opt-in web mode loads that
-  second module on first export. The default production build ships Rust alone.
+- The unlinted project returned 200,899 bytes. The original adapter started
+  at 64 KiB and repeated analysis on a short buffer. In a separate Node
+  experiment, starting at 512 KiB cut the median from 14.64 to 7.41 ms
+  with matching results. This motivated the bounded allocation above.
+- The initial Blood analysis module was 1.87 MB gzipped. The Rust module,
+  including export formatters, was 2.83 MB gzipped.

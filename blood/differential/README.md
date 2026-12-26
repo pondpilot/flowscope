@@ -1,11 +1,10 @@
 # WASM differential tests
 
-Run from the repository root with Node 18.3+ and both WASM builds available.
-The runner invokes the public functions in `blood/wasm.mjs` and
-`packages/core/wasm/flowscope_wasm.js` on identical input. It reads
-the Rust binary from `packages/core/wasm/flowscope_wasm_bg.wasm` and defaults
-to `blood/flowscope.wasm` for Blood. It neither compiles the binaries nor reads
-a stored baseline.
+Run `just build-wasm` from the repository root with Node.js 24. The runner
+invokes the public [Blood adapter](../../packages/core/wasm/flowscope_wasm.js)
+and the [frozen Rust package](../README.md#frozen-rust-reference) on identical
+input. It loads `packages/core/wasm/flowscope_wasm_bg.wasm` as the candidate
+and extracts the reference on demand. No stored responses are needed.
 
 For a different Rust release, pass `--rust-dir` with a local WASM package
 containing its matching `flowscope_wasm.js` and `flowscope_wasm_bg.wasm`.
@@ -22,7 +21,7 @@ node blood/differential/run.mjs --examples 0 --repeats 12 --report "$TMPDIR/flow
 
 `--filter` matches the case ID (`api/suite/name`) as a case-insensitive regular
 expression. `--limit` applies after filtering. The default run covers every
-SQL file under `crates/flowscope-core/tests/fixtures/` for analysis, statement
+SQL file under `tests/fixtures/` for analysis, statement
 splitting, completion context, ranked items and legacy table extraction.
 The legacy API receives raw SQL and throws strings on parse failures. A
 returned JSON error and a thrown string are distinct. The suite also exercises

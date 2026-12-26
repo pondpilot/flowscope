@@ -1,0 +1,91 @@
+namespace flowscope_cli
+
+@derive(cli.Command)
+@cli.Command(name: "flowscope", about: "Analyze SQL files for data lineage")
+priv struct Args {
+    @cli.Command(positional: true, value_name: "FILES", help: "SQL files, or stdin when omitted. Lint mode also accepts directories.")
+    priv files: Vec<str>
+    @cli.Command(short: "d", default: "generic", help: "SQL dialect (generic, ansi, bigquery, clickhouse, databricks, duckdb, hive, mssql, mysql, oracle, postgres, redshift, snowflake, sqlite)")
+    priv dialect: str
+    @cli.Command(short: "f", default: "table", help: "Output format (table, json, mermaid, html, sql, csv, xlsx, duckdb, dali)")
+    priv format: str
+    @cli.Command(short: "s", value_name: "FILE", help: "Load schema definitions from a DDL file")
+    priv schema: Option<str>
+    @cli.Command(value_name: "URL", help: "Read live metadata from PostgreSQL, MySQL or SQLite")
+    priv metadata_url: Option<str>
+    @cli.Command(value_name: "SCHEMA", help: "Restrict live metadata to one schema")
+    priv metadata_schema: Option<str>
+    @cli.Command(short: "o", value_name: "FILE", help: "Write output to a file")
+    priv output: Option<str>
+    @cli.Command(default: "lineage", help: "Project name for reports and default filenames")
+    priv project_name: str
+    @cli.Command(value_name: "SCHEMA", help: "Schema for DuckDB SQL export")
+    priv export_schema: Option<str>
+    @cli.Command(short: "v", default: "table", help: "Mermaid view (script, table, column, hybrid, all)")
+    priv view: str
+    @cli.Command(help: "Run the SQL linter")
+    priv lint: bool
+    @cli.Command(require: "lint", help: "Apply lint fixes to input files")
+    priv fix: bool
+    @cli.Command(require: "fix", help: "Skip post-fix lint reporting")
+    priv fix_only: bool
+    @cli.Command(require: "fix", help: "Allow unsafe lint fixes")
+    priv unsafe_fixes: bool
+    @cli.Command(require: "fix", help: "Enable additional structural rewrites")
+    priv legacy_ast_fixes: bool
+    @cli.Command(require: "lint", help: "Report blocked and display-only fix candidates")
+    priv show_fixes: bool
+    @cli.Command(require: "lint", delimiter: ",", help: "Comma-separated lint rules to exclude")
+    priv exclude_rules: Vec<str>
+    @cli.Command(require: "lint", value_name: "JSON", help: "JSON object of per-rule options")
+    priv rule_configs: Option<str>
+    @cli.Command(require: "lint", value_name: "N", help: "Worker count for linting and fixing files")
+    priv jobs: Option<u64>
+    @cli.Command(require: "lint", help: "Include files excluded by ignore files")
+    priv no_respect_gitignore: bool
+    @cli.Command(short: "q", help: "Suppress warnings and progress on stderr")
+    priv quiet: bool
+    @cli.Command(short: "c", help: "Write compact JSON")
+    priv compact: bool
+    @cli.Command(help: "Template preprocessing mode (jinja or dbt)")
+    priv template: Option<str>
+    @cli.Command(long: "template-var", value_name: "KEY=VALUE", help: "Template variable, repeatable")
+    priv template_vars: Vec<str>
+    @cli.Command(help: "Serve the web UI and API on the loopback interface")
+    priv serve: bool
+    @cli.Command(default: "3000", help: "HTTP server port")
+    priv port: u64
+    @cli.Command(value_name: "DIR", help: "Directory to watch for SQL files, repeatable")
+    priv watch: Vec<str>
+    @cli.Command(help: "Open the web app in a browser")
+    priv open: bool
+}
+
+priv fn usage_error(args: Args) -> Option<str> {
+    if !(args.dialect is "generic" | "ansi" | "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive"
+        | "mssql" | "mysql" | "oracle" | "postgres" | "redshift" | "snowflake" | "sqlite") {
+        return .Some("Invalid SQL dialect '${args.dialect}'")
+    }
+    if !(args.format is "table" | "json" | "mermaid" | "html" | "sql" | "csv" | "xlsx" | "duckdb" | "dali") {
+        return .Some("Invalid output format '${args.format}'")
+    }
+    if !(args.view is "table" | "script" | "column" | "hybrid" | "all") { return .Some("Invalid Mermaid view") }
+    if args.template is .Some(mode) && !(mode is "jinja" | "dbt") { return .Some("Invalid template mode") }
+    if args.jobs == .Some(0) { return .Some("--jobs must be greater than zero") }
+    if args.port > 65535 { return .Some("--port must fit in 16 bits") }
+    .None
+}
+
+test "argument parsing keeps repeated variables, file positions and comma-separated rules" {
+    let args = cli.parse<Args>(["a.sql", "--template", "dbt", "--template-var", "x=true", "--template-var=y=3",
+        "--lint", "--exclude-rules", "LT01,LT02", "-d", "postgres", "-cfjson", "b.sql"])?
+    assert args.dialect == "postgres"
+    assert args.format == "json"
+    assert args.files == ["a.sql", "b.sql"]
+    assert args.exclude_rules == ["LT01", "LT02"]
+    assert args.template_vars == ["x=true", "y=3"]
+    assert args.compact
+    assert (try cli.parse<Args>(["--fix"])).is_err()
+    assert (try cli.parse<Args>(["--lint", "--unsafe-fixes"])).is_err()
+    assert usage_error(cli.parse<Args>(["--lint", "--jobs", "0"])?).is_some()
+}

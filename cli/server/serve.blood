@@ -1,0 +1,151 @@
+namespace flowscope_cli
+
+priv fn local_authority(value: str, port: u16) -> bool {
+    value == "127.0.0.1:$port" || value == "localhost:$port" ||
+        (port == 80 && (value == "localhost" || value == "127.0.0.1"))
+}
+
+priv fn local_origin(value: str, port: u16) -> bool {
+    value.starts_with("http://") && local_authority(value[7..value.len()], port)
+}
+
+// Bind only to loopback and check the HTTP authority as well. A remote web
+// origin must not be able to read the SQL files selected by the CLI user.
+priv layer LocalHttp(port: u16): http.Exchange needs { http.WorkerHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/*path", 1, .Worker {})?
+        b.add_with_plan(.Post, "/api/*path", 2, .Worker { max_bytes: .Some(MAX_REQUEST_BYTES) })?
+        b.add_with_plan(.Options, "/api/*path", 3, .Discard)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !local_authority(req.header("host") ?? "", port) { return .Reply(http.Response.status(403)) }
+        if req.header("origin") is .Some(origin) && !local_origin(origin, port) {
+            return .Reply(http.Response.status(403))
+        }
+        if req.method() == .Post {
+            let mime = flowscope.lower(req.header("content-type") ?? "")
+            if mime.split(";")[0].trim() != "application/json" { return .Reply(http.Response.status(415)) }
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.method() == .Options {
+            let origin = req.header("origin") ?? "http://localhost:$port"
+            return .Reply(http.Response.no_content()
+                .with_header("Access-Control-Allow-Origin", origin)
+                .with_header("Access-Control-Allow-Headers", "Content-Type")
+                .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"))
+        }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+priv layer ApiWorker(move state: ServerState): http.WorkerHandler needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let .Ok(path) = try std.bytes.to_str(req.path()) else { return .Reply(http.Response.status(400)) }
+        let response = if req.method() == .Post {
+            api_post(state, path, req.body_bytes())
+        } else { api_get(state, path) }
+        if req.header("origin") is .Some(origin) {
+            response = response.with_header("Access-Control-Allow-Origin", origin).with_header("Vary", "Origin")
+        }
+        if path.starts_with("/api/") { response = response.with_header("Cache-Control", "no-store") }
+        .Reply(move response)
+    }
+}
+
+priv fn open_web(port: u16) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(match std.os.target() {
+        .MacOs => "open"
+        .Windows => "rundll32.exe"
+        _ => "xdg-open"
+    })
+    if std.os.target() == .Windows { cmd.args.push("url.dll,FileProtocolHandler") }
+    cmd.args.push("http://localhost:$port")
+    cmd.timeout_ns = 10000000000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_none() { std.sys.Stdio.eprintln("flowscope: warning: failed to open browser") }
+}
+
+priv fn serve_http(move server: http.BoundServer, signals: std.sys.SignalWatcher) -> bool
+    needs { http.Exchange, http.WorkerHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Signals, std.sys.Poll, std.sys.Stdio } {
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        let config = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32 }, max_response_bytes: 256 * 1024 * 1024
+        }
+        let .Ok(pool) = try http.WorkerPool.new(config) else {
+            server.close()
+            return false
+        }
+        defer pool.release()
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ok = try {
+                provide { http.WorkerLane.FromPool(pool) } {
+                    server.run_on_signals(signals)?
+                    true
+                }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("flowscope: server I/O failed ($kind)")
+                    false
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("flowscope: conflicting HTTP routes")
+                    false
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok<()>(move workers)
+            ok
+        }
+    }
+}
+
+priv fn dialect_label(name: str) -> str from {} {
+    let label = std.text.ascii_upper_str(name[0..1].clone())
+    label.push(name[1..name.len()])
+    label
+}
+
+priv fn serve(args: Args) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net,
+    std.sys.Signals, std.sys.Poll, std.tasks.Tasks, EmbeddedApp, Database
+} fails { Problem, std.sys.IoError } {
+    let files: Vec<flowscope.FileSource> = if !args.watch.is_empty() {
+        if !args.files.is_empty() { std.sys.Stdio.eprintln("flowscope: warning: ignoring positional files when --watch is provided") }
+        []
+    } else { read_inputs(args)? }
+    let schema = load_schema(args)?
+    let config = ApiConfig {
+        dialect: dialect_label(args.dialect),
+        watch_dirs: args.watch.clone(), has_schema: schema.is_some(), template_mode: args.template.clone()
+    }
+    let state = ServerState {
+        dialect: args.dialect.clone(), config, template: template_config(args), schema, files, assets: web_assets()?
+    }
+    let signals = match try std.sys.Signals.open([.Int, .Term]) {
+        .Ok(watcher) => move watcher
+        .Err(e) => fail Problem { message: "Failed to install shutdown handler (${e.kind})" }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let settings = http.ServerConfig {
+        addr: http.LOOPBACK, port: args.port.to_u16(), config: http.Config { max_body: MAX_REQUEST_BYTES }
+    }
+    let (server, handle) = http.BoundServer.bind(move settings)?
+    defer handle.release()
+    let port = server.port()
+    if (try std.sys.Stdio.write_out_no_sigpipe("flowscope: server listening on http://127.0.0.1:$port\n")) is .Err(e) {
+        std.sys.Stdio.eprintln("flowscope: cannot write server status (${e.kind})")
+    }
+    if args.open { open_web(port) }
+    let ok = provide { ApiWorker(move state), LocalHttp(port) } { serve_http(move server, signals) }
+    if !ok { fail Problem { message: "Failed to serve HTTP requests" } }
+    if (try std.sys.Stdio.write_out_no_sigpipe("flowscope: server stopped\n")) is .Err(e) {
+        std.sys.Stdio.eprintln("flowscope: cannot write server status (${e.kind})")
+    }
+    0
+}

@@ -17,7 +17,7 @@ import type {
   Span,
   TemplateConfig as GeneratedTemplateConfig,
   TemplateMode,
-} from './generated/api-types';
+} from './generated/api-types.js';
 
 export type {
   AggregationInfo,
@@ -56,7 +56,7 @@ export type {
   Summary,
   TableConstraintInfo,
   TemplateMode,
-} from './generated/api-types';
+} from './generated/api-types.js';
 
 // Request Types
 
@@ -126,7 +126,7 @@ export interface AnalysisOptions extends Omit<GeneratedAnalysisOptions, 'lint'> 
  * const text = sql.slice(result.token.span.start, result.token.span.end);
  * ```
  */
-export type Encoding = 'utf8' | 'utf16';
+export type Encoding = NonNullable<GeneratedAnalyzeRequest['encoding']>;
 
 /**
  * A request to analyze SQL for data lineage.
@@ -140,12 +140,6 @@ export interface AnalyzeRequest extends Omit<
 > {
   /** Optional analysis options with object-valued lint rule settings. */
   options?: AnalysisOptions;
-  /**
-   * Text encoding for span offsets in the response.
-   * When `'utf16'`, all Span offsets are converted to UTF-16 code units.
-   * @default 'utf8'
-   */
-  encoding?: Encoding;
   /** Optional template configuration with an explicit preprocessing mode. */
   templateConfig?: TemplateConfig;
 }

@@ -1,3 +1,4 @@
+import { rustReference } from '../reference.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,12 @@ function build(output) {
       'flowscope-core',
       '--message-format=json-render-diagnostics',
     ],
-    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }
+    {
+      cwd: rustReference(),
+      env: { ...process.env, CARGO_PUBLISH: '1' },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }
   );
   const artifacts = logs
     .trim()
@@ -39,9 +45,9 @@ function build(output) {
     [
       '--edition=2021',
       '-O',
-      'blood/benchmark/native.rs',
+      join(root, 'blood/benchmark/native.rs'),
       ...args,
-      '-Lnative=blood',
+      '-Lnative=' + join(root, 'blood'),
       '-lstatic=flowscope',
       '-lm',
       '-ldl',
@@ -49,7 +55,7 @@ function build(output) {
       '-o',
       output,
     ],
-    { cwd: root, stdio: 'inherit' }
+    { cwd: rustReference(), stdio: 'inherit' }
   );
 }
 

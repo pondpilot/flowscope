@@ -1,0 +1,159 @@
+namespace flowscope
+
+priv struct FixState {
+    issues: Vec<Issue> = []
+    counts: Map<str, u64> = Map.new()
+    total: u64 = 0
+    errors: u64 = 0
+}
+
+priv fn fix_errors(issues: Vec<Issue>, code: str) -> bool {
+    for issue in issues { if issue.code == code { return true } }
+    false
+}
+
+priv fn fix_has_templates(sql: str) -> bool {
+    sql.contains("{{") || sql.contains("{%") || sql.contains("{#")
+}
+
+priv fn fix_template_mode(mode: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("mode", .Str(mode.clone()))
+    obj.finish()
+}
+
+/// Lint reporting can retry templated SQL. The fixer normally needs raw
+/// positions, even when the report is based on a rendered template.
+pub fn lint_source(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
+                   retry: bool = true) -> Vec<Issue> {
+    let request = AnalyzeRequest {
+        sql: sql.clone(), dialect: dialect.clone(), template_config: template.clone(),
+        options: .Some(AnalysisOptions { lint: .Some(config.clone()) })
+    }
+    let result = analyze_at(request, 0)
+    if retry && template.is_none() && fix_has_templates(sql) && fix_errors(result.issues, "PARSE_ERROR") {
+        request.template_config = .Some(fix_template_mode("jinja"))
+        result = analyze_at(request, 0)
+        if fix_errors(result.issues, "TEMPLATE_ERROR") {
+            request.template_config = .Some(fix_template_mode("dbt"))
+            result = analyze_at(request, 0)
+        }
+    }
+    result.issues
+}
+
+priv fn fix_state(sql: str, dialect: str, config: std.json.Value, retry: bool) -> FixState {
+    let state = FixState { issues: lint_source(sql, dialect, config, .None, retry) }
+    for issue in state.issues {
+        if issue.severity == "error" { state.errors += 1 }
+        if !issue.code.starts_with("LINT_") && issue.code != "PARSE_ERROR" { continue }
+        state.total += 1
+        let count = state.counts.get(issue.code) ?? 0
+        state.counts.insert(issue.code.clone(), count + 1)
+    }
+    state
+}
+
+priv fn fix_comments(sql: str, dialect: str) -> Vec<str> {
+    let comments: Vec<str> = []
+    for token in lex_with_comments(sql, dialect) {
+        if token.kind == "comment" { comments.push(token.text.clone()) }
+    }
+    comments
+}
+
+priv fn fix_decrease(before: FixState, after: FixState, code: str) -> u64 {
+    let a = before.counts.get(code) ?? 0
+    let b = after.counts.get(code) ?? 0
+    if a > b { a - b } else { 0 }
+}
+
+// A pass must improve at least one of its targeted rules. An unrelated
+// decrease never compensates for a new parse error or a lost comment.
+priv fn fix_progress(before: FixState, after: FixState, rules: Set<str>) -> u64 {
+    if after.errors > before.errors || after.total > before.total ||
+        (after.counts.get("PARSE_ERROR") ?? 0) > (before.counts.get("PARSE_ERROR") ?? 0) { return 0 }
+    let improved: u64 = 0
+    for code in rules.items_view() {
+        let delta = fix_decrease(before, after, code)
+        if delta == 0 && after.total == before.total &&
+            !(code == "LINT_LT_005" && fix_decrease(before, after, "LINT_LT_003") > 0) { return 0 }
+        improved += delta
+    }
+    improved
+}
+
+priv fn fix_retry(sql: str, dialect: str, config: std.json.Value) -> bool {
+    if !fix_has_templates(sql) { return false }
+    let rules = lint_schedule(config, dialect, true).rules
+    rules.len() == 1 && (rules.contains("LINT_LT_004") || rules.contains("LINT_LT_007") || rules.contains("LINT_CP_003"))
+}
+
+priv fn fix_step(mut report: FixResult, dialect: str, config: std.json.Value, retry: bool,
+                 mut before: FixState, groups: Vec<Replacement>, selected: Option<str>,
+                 rules: Set<str>, mut visited: Set<str>) -> bool {
+    let next = fix_apply(report.sql, groups, selected)
+    if visited.contains(next) { return false }
+    let after = fix_state(next, dialect, config, retry)
+    let applied = fix_progress(before, after, rules)
+    if applied == 0 { return false }
+    if report.sql.contains("--") || report.sql.contains("/*") || report.sql.contains("#") {
+        if fix_comments(report.sql, dialect) != fix_comments(next, dialect) {
+            report.skipped_due_to_comments = true
+            return false
+        }
+    }
+    visited.insert(next.clone())
+    report.sql = move next
+    report.changed = true
+    report.fix_counts.total += applied
+    before = move after
+    true
+}
+
+/// Plan against original byte ranges, reparse the result, then discard all
+/// ranges before the next pass. Stopping on repeated SQL also bounds cycles
+/// between individually valid layout rules.
+pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptions) -> FixResult {
+    let report = FixResult { sql: sql.clone() }
+    let start = std.perf.now_ns()
+    let visited: Set<str> = Set.new()
+    visited.insert(sql.clone())
+    let retry = fix_retry(sql, dialect, config)
+    let state = fix_state(sql, dialect, config, retry)
+    let limit: u64 = 3
+    let pass: u64 = 0
+    let layout = false
+    while pass < limit && std.perf.now_ns() - start < 30000000000 {
+        let groups = fix_plan(report.sql, dialect, state.issues, options, mut report.skipped_counts)
+        if groups.is_empty() { break }
+        let rules: Set<str> = Set.new()
+        for group in groups { rules.insert(group.code.clone()) }
+        let changed = fix_step(mut report, dialect, config, retry, mut state, groups, .None, rules, mut visited)
+        // On a regression, retry related edits together one rule at a time.
+        // Bound the number of reanalyses on large or already invalid sources.
+        if !changed && rules.len() > 1 {
+            let budget: u64 = if report.sql.len() >= 4000 { 4 } else { 24 }
+            for code in rules.items_view() {
+                if budget == 0 || std.perf.now_ns() - start >= 30000000000 { break }
+                budget -= 1
+                let only: Set<str> = Set.new()
+                only.insert(code.clone())
+                if fix_step(mut report, dialect, config, retry, mut state, groups, .Some(code.clone()), only, mut visited) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        if !changed {
+            report.skipped_due_to_regression = !report.changed && !report.skipped_due_to_comments
+            break
+        }
+        pass += 1
+        layout = layout || rules.contains("LINT_LT_002") || rules.contains("LINT_LT_003")
+        if layout && pass == 3 { limit = 4 }
+        if pass == 4 && report.sql.len() >= 10000 && state.counts.contains("LINT_LT_002") { limit = 5 }
+    }
+    if report.changed { report.skipped_due_to_comments = false }
+    report
+}

@@ -9,10 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Added an opt-in [Blood implementation of the core engine](blood/README.md) with native and WebAssembly builds, a C interface, a local web app mode and benchmarks against Rust.
+- Added a [C interface](blood/README.md) for embedding FlowScope and [benchmarks](blood/benchmark/README.md) against the frozen Rust reference.
+
+### Changed
+
+- Switched the engine, CLI, web app and npm package to Blood. Analysis, linting, completion and exports share one implementation. See the [compatibility notes](blood/PARITY.md).
+- Included the local web app in the CLI by default. Watched directories refresh on each file request. Live metadata and DuckDB file exports load [optional client libraries](cli/README.md#live-database-schema-introspection).
+- Made [the JSON schema](docs/api_schema.json) the source for TypeScript analysis declarations. Browser and Node consumers load the same WebAssembly module.
+
+### Fixed
+
+- Preserved surrounding SQL when flattening an inline nested `CASE` and protected comments and templates from overlapping fixes.
 
 ### Removed
 
+- Removed the Rust workspace, Cargo builds and crates.io publishing from the project. Earlier releases remain available.
 - Retired the VS Code extension and its webview. The web app and CLI remain available for SQL analysis.
 
 ## [0.9.2] - 2026-09-24

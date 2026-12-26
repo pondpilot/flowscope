@@ -1,6 +1,6 @@
 # Dialect Coverage
 
-FlowScope relies on `sqlparser-rs` for parsing and applies its own semantic rules for lineage. Coverage depends on the dialect parser and the analyzer’s supported statements.
+The [lexer](../blood/lexer/) and [validator](../blood/validation/) implement dialect-specific syntax. Statement recognition is broader than lineage extraction.
 
 ## Supported Dialects (API)
 
@@ -38,8 +38,6 @@ Unsupported constructs emit `UNSUPPORTED_SYNTAX` issues and return partial linea
 
 ## Dialect Semantics
 
-Dialect-specific normalization, scoping, and function rules are sourced from the semantic specs under:
-
-- `crates/flowscope-core/specs/dialect-semantics/`
-
-See `dialect_compliance_spec.md` and `comprehensive_dialect_rules.md` for details on how that data is used.
+See the [semantic rules](dialect_compliance_spec.md), [reference data](comprehensive_dialect_rules.md)
+and [dialect gaps](dialect-gaps.md). The [shared fixtures](../tests/fixtures/)
+cover a subset of dialects. The test suite also generates workloads for every public dialect.

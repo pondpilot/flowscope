@@ -1,0 +1,93 @@
+namespace flowscope_cli
+
+priv const MAX_SQL_BYTES: u64 = 10 * 1024 * 1024
+priv const MAX_FILES: u64 = 10000
+priv const MAX_REQUEST_BYTES: u64 = 100 * 1024 * 1024
+
+// The app polls /api/files. Scan on that boundary, so changes, removals and
+// directory replacements are visible even on filesystems without notifications.
+priv fn watch_files(dirs: Vec<str>) -> Vec<flowscope.FileSource> needs { std.sys.Fs, std.sys.Stdio } {
+    let files: Vec<flowscope.FileSource> = []
+    let used: Set<str> = []
+    let bytes: u64 = 0
+    for root in dirs {
+        let base = std.path.file_name(root) ?? root.clone()
+        let label = base.clone()
+        let suffix: u64 = 1
+        while !used.insert(label.clone()) {
+            suffix += 1
+            label = "$base#$suffix"
+        }
+        let prefix = if dirs.len() > 1 { "$label/" } else { "" }
+        let .Ok(info) = try std.sys.Fs.lstat(root) else { continue }
+        if info.kind != .Dir { continue }
+        let opts = walk.Options.new([root.clone()])
+        opts.hidden = true
+        opts.no_ignore = true
+        let walker = walk.Walk.new(opts)
+        while walker.next() is .Some(entry) {
+            if entry.kind != .File || !entry.name.ends_with(".sql") { continue }
+            let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(entry.path, MAX_SQL_BYTES) else {
+                std.sys.Stdio.eprintln("flowscope: skipping large or unreadable file ${entry.path}")
+                continue
+            }
+            let .Ok(sql) = try data.into_str() else { continue }
+            bytes += sql.len()
+            if bytes > MAX_REQUEST_BYTES || files.len() >= MAX_FILES {
+                std.sys.Stdio.eprintln("flowscope: watch limit reached, skipping remaining files")
+                break
+            }
+            let name = "$prefix${entry.rel.replace("\\", "/")}"
+            files.push(flowscope.FileSource { name, content: move sql })
+        }
+        if bytes > MAX_REQUEST_BYTES || files.len() >= MAX_FILES { break }
+    }
+    files.sort_by { a, b => a.name.cmp(b.name) }
+    files
+}
+
+priv extern service EmbeddedApp {
+    fn size() -> u64 = "fs_web_size";
+    fn copy(mut output: [u8]) = "fs_web_copy";
+}
+
+priv fn web_assets() -> Map<str, Vec<u8>> needs { EmbeddedApp } fails { Problem } {
+    let size = EmbeddedApp.size()
+    if size == 0 { fail Problem { message: "No embedded app. Rebuild with 'just build-cli' to use --serve." } }
+    let data = Vec.zeroed_u8(size)
+    let out = data.view_of_mut()
+    EmbeddedApp.copy(mut out)
+    let .Ok(archive) = try zip.Archive.from_bytes(data.view_of()) else {
+        fail Problem { message: "Invalid embedded app archive" }
+    }
+    let files: Map<str, Vec<u8>> = []
+    for entry in archive.entries() {
+        let .Ok(bytes) = try archive.bytes(entry.path, zip.Options {}) else {
+            fail Problem { message: "Failed to unpack ${entry.path}" }
+        }
+        files.insert("/${entry.path}", move bytes)
+    }
+    if !files.contains("/index.html") { fail Problem { message: "Missing embedded index.html" } }
+    files
+}
+
+priv fn content_type(path: str) -> str {
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".css") { return "text/css" }
+    if path.ends_with(".html") { return "text/html" }
+    if path.ends_with(".txt") { return "text/plain" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".woff") { return "font/woff" }
+    "application/octet-stream"
+}
+
+priv fn static_response(assets: Map<str, Vec<u8>>, path: str) -> http.Response {
+    let key = if path.contains(".") { path } else { "/index.html" }
+    let .Some(bytes) = assets.lookup(key) else { return http.Response.status(404) }
+    http.Response.bytes(200, bytes.clone()).with_content_type(content_type(key))
+}

@@ -8,7 +8,8 @@ import type { TemplateMode } from '@/types';
 //     (dbtModelSink metadata, definition occurrences, ephemeral model sinks).
 //     Required: pre-flatten entries stored with v4 keys would rehydrate without
 //     top-level `result.nodes`, crashing consumers like useSearchSuggestions.
-const HASH_VERSION = 'v5';
+// v6 invalidates pre-Blood graphs while retaining the same bounded store.
+const HASH_VERSION = 'v6';
 const FNV_OFFSET_BASIS = 0xcbf29ce484222325n;
 const FNV_PRIME = 0x100000001b3n;
 const FNV_MASK = 0xffffffffffffffffn;

@@ -39,6 +39,22 @@ static void check_response(uint32_t operation, const char *json, const char *exp
     free(out);
 }
 
+static void check_export(uint32_t operation, const char *json, int error, const char *expected) {
+    uint8_t small[] = { 1, 2, 3 };
+    int64_t n = flowscope_export(operation, 0, (const uint8_t *)json, strlen(json), small, sizeof small);
+    CHECK(blood_last_trap_code() == 0 && n != 0 && n != INT64_MIN);
+    CHECK((n < 0) == error);
+    size_t size = (size_t)(error ? -n : n);
+    CHECK(size > sizeof small && small[0] == 1 && small[1] == 2 && small[2] == 3);
+    uint8_t *out = malloc(size + 1);
+    CHECK(out);
+    CHECK(flowscope_export(operation, 0, (const uint8_t *)json, strlen(json), out, size) == n);
+    CHECK(blood_last_trap_code() == 0);
+    out[size] = 0;
+    CHECK(strstr((const char *)out, expected));
+    free(out);
+}
+
 #ifdef _WIN32
 static DWORD WINAPI worker(void *arg) {
 #else
@@ -56,6 +72,9 @@ static void *worker(void *arg) {
     check_response(2, query, "\"items\":[{");
     check_response(3, query, "\"statements\":[{\"start\":0,\"end\":20}]");
     check_response(4, query, "\"tables\":[\"users\"]");
+    check_export(7, query, 0, "INSERT INTO nodes");
+    check_export(7, "{", 1, "Invalid request JSON");
+    check_export(99, "{}", 1, "Unknown export operation");
     blood_thread_leave();
     return 0;
 }

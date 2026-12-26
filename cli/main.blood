@@ -1,0 +1,38 @@
+namespace flowscope_cli
+
+priv struct Problem {
+    message: str
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Poll } {
+    let args = match try cli.try_parse_env_as<Args>("flowscope", "flowscope ${flowscope.FLOWSCOPE_VERSION}") {
+        .Ok(parsed) => parsed
+        .Err(usage) => return cli.report(usage)
+    }
+    if usage_error(args) is .Some(message) {
+        std.sys.Stdio.eprintln("flowscope: error: $message")
+        return 2
+    }
+    try { provide { std.tasks.PoolTasks, Database, EmbeddedApp } { run(args)? } } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("flowscope: error: failed to bind to 127.0.0.1:${args.port} ($kind)")
+            66
+        }
+        Problem { message } => {
+            std.sys.Stdio.eprintln("flowscope: error: $message")
+            66
+        }
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Database, EmbeddedApp, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Poll } fails { Problem, std.sys.IoError } {
+    if args.serve { return serve(args)? }
+    if args.lint { return run_lint(args)? }
+    let sources = read_inputs(args)?
+    let schema = load_schema(args)?
+    let request = make_request(args.dialect, sources, schema, template_config(args))
+    let now = std.time.wall_ns()
+    let result = flowscope.analyze_at(request, now)
+    write_result(args, sources, result, now)?
+    if result.summary.has_errors { 1 } else { 0 }
+}

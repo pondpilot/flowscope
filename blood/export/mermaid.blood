@@ -1,0 +1,143 @@
+namespace flowscope
+
+// Mermaid node names must be unique even when punctuation is removed.
+priv struct Diagram {
+    text: str = "flowchart LR"
+    ids: Map<str, str> = Map.new()
+    used: Set<str> = Set.new()
+    edges: Set<(str, str)> = Set.new()
+}
+
+priv fn diagram_label(value: str) -> str {
+    value.replace("&", "#38;").replace("\"", "#quot;").replace("<", "#60;").replace(">", "#62;")
+        .replace("\n", " ").replace("\r", " ").replace("|", "#124;").replace("`", "#96;")
+}
+
+priv fn diagram_node(mut d: Diagram, key: str, name: str, kind: str) -> str {
+    if d.ids.lookup(key) is .Some(id) { return id.clone() }
+    let base = ""
+    for c in key.chars() {
+        if std.text.is_alphanumeric(c) { base.push_char(c) } else { base.push("_") }
+    }
+    if base.is_empty() || base == "end" { base.push("_") }
+    let id = base.clone()
+    let n: u64 = 1
+    while !d.used.insert(id.clone()) {
+        n += 1
+        id = "${base}_$n"
+    }
+    d.ids.insert(key.clone(), id.clone())
+    let label = diagram_label(name)
+    let shape = match kind {
+        "cte" => "([\"$label\"])"
+        "view" => "[/\"$label\"/]"
+        "script" => "{\"$label\"}"
+        _ => "[\"$label\"]"
+    }
+    d.text.push("\n    $id$shape")
+    id
+}
+
+priv fn diagram_edge(mut d: Diagram, from: str, to: str, label: str) {
+    if !d.edges.insert((from.clone(), to.clone())) { return }
+    d.text.push("\n    $from -->")
+    if !label.is_empty() { d.text.push("|$label|") }
+    d.text.push(" $to")
+}
+
+priv fn script_diagram(data: ReportData) -> str {
+    let d = Diagram {}
+    let readers: Map<str, Vec<u64>> = Map.new()
+    let ids: Vec<str> = []
+    for i in 0..data.scripts.len() {
+        let script = data.scripts[i]
+        ids.push(diagram_node(mut d, script.name, script.name, ""))
+        for name in script.reads.items_view() { readers.push_entry(name.clone(), i) }
+    }
+    for i in 0..data.scripts.len() {
+        let shared: Map<u64, Vec<str>> = Map.new()
+        for name in report_sorted(data.scripts[i].writes) {
+            let .Some(scripts) = readers.get_view(name) else { continue }
+            for j in scripts.view_of() {
+                if i != j { shared.push_entry(j, name.clone()) }
+            }
+        }
+        for j in shared.keys_view() {
+            let .Some(names) = shared.get_view(j) else { continue }
+            let text = if names.len() <= 3 { std.text.join(names, ", ") }
+                else { "${std.text.join(names.slice(0, 3), ", ")}..." }
+            diagram_edge(mut d, ids[i], ids[j], "\"${diagram_label(text)}\"")
+        }
+    }
+    d.text
+}
+
+priv fn table_diagram(result: AnalyzeResult, data: ReportData, hybrid: bool) -> str {
+    let d = Diagram {}
+    if hybrid {
+        for script in data.scripts {
+            let _ = diagram_node(mut d, "script_${script.name}", script.name, "script")
+        }
+    }
+    let nodes: Map<str, str> = Map.new()
+    for node in result.nodes {
+        if !(node.node_type is "table" | "view" | "cte") { continue }
+        let key = report_name(node)
+        let id = if hybrid { diagram_node(mut d, "table_$key", node.label, "") }
+            else { diagram_node(mut d, key, node.label, node.node_type) }
+        nodes.insert(node.id.clone(), move id)
+    }
+    if hybrid {
+        for script in data.scripts {
+            let .Some(id) = d.ids.lookup("script_${script.name}") else { continue }
+            for name in report_sorted(script.reads) {
+                if d.ids.lookup("table_$name") is .Some(table) { diagram_edge(mut d, id, table, "") }
+            }
+            for name in report_sorted(script.writes) {
+                if d.ids.lookup("table_$name") is .Some(table) { diagram_edge(mut d, table, id, "") }
+            }
+        }
+    } else {
+        for edge in result.edges {
+            if !(edge.edge_type is "data_flow" | "derivation") { continue }
+            let .Some(a) = nodes.lookup(edge.source) else { continue }
+            let .Some(b) = nodes.lookup(edge.target) else { continue }
+            if a != b { diagram_edge(mut d, a, b, "") }
+        }
+    }
+    d.text
+}
+
+priv fn column_diagram(data: ReportData) -> str {
+    let d = Diagram {}
+    for m in data.mappings {
+        let a = "${m.from_table}.${m.from_column}"
+        let b = "${m.to_table}.${m.to_column}"
+        let from = diagram_node(mut d, a, a, "")
+        let to = diagram_node(mut d, b, b, "")
+        diagram_edge(mut d, from, to, if m.kind == "derivation" { "derived" } else { "flows" })
+    }
+    d.text
+}
+
+pub fn export_mermaid(result: AnalyzeResult, mode: str) -> str {
+    let data = report_data(result)
+    match mode {
+        "script" => script_diagram(data)
+        "hybrid" => table_diagram(result, data, true)
+        "column" => column_diagram(data)
+        "all" => {
+            let doc = "# Lineage Diagrams"
+            for (title, graph) in [
+                ("Script View", script_diagram(data)),
+                ("Hybrid View (Scripts + Tables)", table_diagram(result, data, true)),
+                ("Table View", table_diagram(result, data, false)),
+                ("Column View", column_diagram(data))
+            ] {
+                doc.push("\n\n## $title\n```mermaid\n$graph\n```")
+            }
+            doc
+        }
+        _ => table_diagram(result, data, false)
+    }
+}

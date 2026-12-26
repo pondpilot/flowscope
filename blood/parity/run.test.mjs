@@ -1,3 +1,4 @@
+import { rustReference } from '../reference.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
@@ -23,7 +24,7 @@ function run(status, ...args) {
 test('a rejecting executable fails every case using the CLI', () => {
   const report = run(1, '/usr/bin/false');
   assert.deepEqual(report.errors, []);
-  const originals = readdirSync(new URL('../../crates/flowscope-core/tests/', import.meta.url))
+  const originals = readdirSync(rustReference() + '/crates/flowscope-core/tests')
     .filter((name) => name.endsWith('.rs'))
     .map((name) => name.slice(0, -3));
   const excluded = Object.keys(report.excludedSuites);

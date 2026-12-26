@@ -1,0 +1,51 @@
+namespace flowscope
+
+// CV08 is the one structural rewrite with no public patch on the issue.
+// ST04, ST05 and ST07 already provide localized CASE, CTE and USING edits.
+// Keep the original spelling and grouping, including a joined left operand.
+priv fn fix_right_joins(sql: str, dialect: str, issues: Vec<Issue>, tags: Vec<Span>, mut groups: Vec<Replacement>) {
+    let enabled: Set<u64> = Set.new()
+    for issue in issues {
+        if issue.code == "LINT_CV_008" { enabled.insert(issue.statement_index ?? 0) }
+    }
+    let tokens = lex(sql, dialect)
+    let spans = statement_spans(sql, dialect)
+    let cursor: u64 = 0
+    for index in 0..spans.len() {
+        if !enabled.contains(index) { continue }
+        let .Some(stmt) = cv_statement(tokens, spans[index], index, mut cursor) else { continue }
+        for q in cv_selects(tokens, stmt) {
+            if q.from_at >= q.where_at || !cv_table_query(tokens, stmt, q) { continue }
+            let first = q.from_at + 1
+            let nested = false
+            for i in first..q.where_at {
+                if tokens[i].depth != tokens[q.start].depth { continue }
+                if tokens[i].text == "," {
+                    first = i + 1
+                    nested = false
+                    continue
+                }
+                if tokens[i].word("JOIN") { nested = true }
+                if i <= first || !tokens[i].word("RIGHT") || i + 2 >= q.where_at { continue }
+                let natural = tokens[i - 1].word("NATURAL")
+                let start = if natural { i - 1 } else { i }
+                if start == first { continue }
+                let op = if tokens[i + 1].upper is "OUTER" | "SEMI" | "ANTI" { i + 2 } else { i + 1 }
+                if !tokens[op].word("JOIN") || op + 1 >= q.where_at || tokens[op + 1].word("LATERAL") { continue }
+                let .Some(rhs) = cv_relation(tokens, op + 1, q.where_at, true) else { continue }
+                let span = st_span(tokens, first, rhs.next)
+                if fix_blocked(tags, span) || st_comments(sql, tokens, first, rhs.next) { continue }
+                let left = sql[span.start..tokens[start - 1].end]
+                let right = sql[tokens[op + 1].start..span.end]
+                let before = sql[tokens[start].start..tokens[i].start]
+                let after = sql[tokens[i].end..tokens[op].end]
+                let lhs = if nested { "($left)" } else { left.clone() }
+                let text = "$right ${before}LEFT$after $lhs"
+                groups.push(Replacement { code: "LINT_CV_008", edits: [st_edit(span, move text)] })
+                // A later RIGHT JOIN includes the current one in its left
+                // operand. Recompute that range in the next pass.
+                break
+            }
+        }
+    }
+}

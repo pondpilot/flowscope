@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { workloadCases } from './workload.mjs';
 
-const root = new URL('../../crates/flowscope-core/tests/fixtures/', import.meta.url);
+const root = new URL('../../tests/fixtures/', import.meta.url);
 const api = JSON.parse(readFileSync(new URL('../../docs/api_schema.json', import.meta.url)));
 const dialects = api.AnalyzeRequest.definitions.Dialect.enum;
 

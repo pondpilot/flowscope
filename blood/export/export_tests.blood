@@ -1,0 +1,75 @@
+namespace flowscope
+
+test "Dali follows column lineage through CTEs and ignores standalone selects" {
+    let sql = "INSERT INTO target_table (col1, col2) SELECT a, b FROM source_table; SELECT 1"
+    let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+    let compact = export_dali(result, sql, true)
+    assert !compact.contains("\n")
+    let report = std.json.decode<DaliOutput>(compact)?
+    assert report.sql == sql
+    assert report.transforms.len() == 1
+    assert report.table_lineage.len() == 1
+    let t = report.transforms[0]
+    assert t.targets[0] == "TARGET_TABLE"
+    assert t.source_tables[0] == "SOURCE_TABLE"
+    assert t.refs.len() == 2
+    assert t.refs[0].source_columns[0].columns[0] == "SOURCE_TABLE.a"
+    assert report.table_lineage[0].relation == "INSERT_SELECT"
+
+    let view = "CREATE VIEW my_view AS WITH c AS (SELECT id FROM base_table) SELECT id FROM c"
+    let data = analyze_at(AnalyzeRequest { sql: view.clone(), dialect: "oracle" }, 0)
+    let output = std.json.decode<DaliOutput>(export_dali(data, view, false))?
+    assert output.table_lineage[0].relation == "VIEW_SELECT"
+    assert output.transforms[0].refs[0].source_columns[0].columns[0] == "BASE_TABLE.id"
+}
+
+test "Dali identifies DML targets without table data flow" {
+    for (kind, sql) in [
+        ("UPDATE", "UPDATE users SET active = 1 WHERE id = 5"),
+        ("DELETE", "DELETE FROM users WHERE id = 5"),
+        ("MERGE", "MERGE INTO users t USING src s ON (t.id=s.id) WHEN MATCHED THEN UPDATE SET t.active = s.active")
+    ] {
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+        let output = std.json.decode<DaliOutput>(export_dali(result, sql, true))?
+        assert output.table_lineage.len() == 1
+        assert output.table_lineage[0].relation == kind
+        assert output.table_lineage[0].target_tables[0] == "USERS"
+    }
+}
+
+test "SQL isolates predicates by statement and rejects invalid identifiers" {
+    let result = analyze_at(AnalyzeRequest {
+        sql: "SELECT id FROM orders WHERE state='O''Hare'; SELECT amount FROM orders WHERE state='done'"
+        dialect: "postgres"
+    }, 0)
+    let sql = export_sql(result, "audit_1", 0)?
+    assert sql.contains("CREATE SCHEMA IF NOT EXISTS audit_1;")
+    assert sql.contains(", 0, 'state = ''O''''Hare'''")
+    assert sql.contains(", 1, 'state = ''done'''")
+    assert !sql.contains(", 0, 'state = ''done'''")
+    for name in ["CreAte", "1bad", "a b", "a;DROP", "é"] {
+        assert (try validate_export_schema(name)).is_err()
+    }
+    let broken = result.clone()
+    broken.statements = []
+    assert (try export_sql(broken, "", 0)).is_err()
+}
+
+test "report names use UTC and reject unsupported formats" {
+    assert export_filename(" A  B_c !!", "csv", "table", 0)? == "a-b-c-19700101-000000-csv.zip"
+    assert export_filename("!!!", "mermaid", "all", 0)? == "lineage-19700101-000000-mermaid.md"
+    assert (try export_filename("p", "unknown", "all", 0)).is_err()
+    assert xlsx_column(25) == "Z"
+    assert xlsx_column(26) == "AA"
+    assert xlsx_column(16383) == "XFD"
+    assert xlsx_text("_x000A_&<\n") == "_x005F_x000A_&amp;&lt;\n"
+}
+
+test "Mermaid IDs cannot silently merge distinct qualified names" {
+    let diagram = Diagram {}
+    let a = diagram_node(mut diagram, "a.b", "a.b", "table")
+    let b = diagram_node(mut diagram, "a_b", "a_b", "table")
+    assert a != b
+    assert diagram_node(mut diagram, "a.b", "same", "table") == a
+    assert diagram_label("<tag>\"") == "#60;tag#62;#quot;"
+}

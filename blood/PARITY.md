@@ -1,23 +1,54 @@
-# Core engine verification
+# Engine compatibility
 
-This snapshot was measured on 2026-12-26 UTC with Blood 0.0.23. The checkout
-was [17109519](https://github.com/pondpilot/flowscope/commit/17109519)
-(FlowScope 0.9.0). The second reference was the Rust WASM package from
-[dd5cbb64](https://github.com/pondpilot/flowscope/commit/dd5cbb64) (0.9.2).
-The only change to the core crate between those revisions was the trailing
-SQL Server `GO` fix. Blood includes that fix.
+The production builds use Blood 0.0.23. Optional comparisons use the
+[FlowScope 0.9.2 Rust revision](https://github.com/pondpilot/flowscope/commit/dd5cbb6442c63bfc0f2a7193678ac3f129445cb3).
+[The comparison helper](reference.mjs) extracts the archived sources and WASM
+only on demand. A mismatch remains a test failure in the comparison tools.
 
-## Results
+## Production migration checks on 2026-12-26 UTC
 
-All 1,176 Blood tests passed on Linux x86-64 in an uncached default run,
-with native guards and in separate release builds with AddressSanitizer and
-UndefinedBehaviorSanitizer. The repository's `just check` passed on Rust
-1.95.0. On Rust 1.100.1, Clippy flags an existing `needless_bool` in
-[cp_002.rs](../crates/flowscope-core/src/linter/rules/cp_002.rs#L449).
+- The Blood workspace passed all 1,193 tests in the default build, with
+  native memory guards, and in separate AddressSanitizer and
+  UndefinedBehaviorSanitizer release builds. The [CI recipe](../justfile)
+  also exercises the native C interface, import-free WASM in Node, Chromium
+  and Wasmtime, the UI, the CLI and a locally installed npm tarball.
+- The [integration runner](parity/README.md) passed all 884 applicable
+  tests covering 2,285 requests. Three tests exercise Rust types only.
+  The frozen CLI suites passed 84 tests with PostgreSQL, MariaDB and SQLite.
+- Against 0.9.2, 3,786 of 3,795 built-in WASM responses matched after
+  normalization and up to 20 retries. Five differed only in parallel edge IDs
+  and four in lint issues. All 158 unlinted fixture analyses matched.
+- All 1,656 archived Rust unit tests passed during [input capture](unit-corpus/README.md).
+  Of these, 1,507 supplied 1,672 public requests. With up to 64 Rust retries,
+  1,631 matched exactly, 31 matched after reordering, and three matched a
+  repeated Rust response. Seven differed in lint output. Four involve CV03,
+  CV11 or CV12. Three involve ST04, where narrower edits preserve the outer
+  `CASE` and the rest of the projection. Neither replay had runtime errors.
+- A spot check of 171 distinct SQL strings extracted from the archived CLI
+  fix tests found 169 byte-identical outputs in default mode and two layout
+  differences. With both structural and unsafe fixes enabled, 147 matched
+  byte-for-byte, 17 differed in spacing or case and seven had other differences.
+  The probe used the default configuration for each string. It does not
+  reproduce the per-test rule configuration or replace the process tests.
+- Source-preserving rewrites can retain `OUTER`, a final semicolon or `!=`
+  where reformatting previously normalized them. The [fix tests](fixes/fixes_tests.blood)
+  check that flattening an inline nested `CASE` preserves preceding columns
+  and earlier statements. Comments, joins and correlated subqueries can
+  constrain whether an edit is offered.
+- The published interfaces are JSON, TypeScript, the native CLI and the C
+  ABI. Native callers relying on the old parser's AST need to migrate to
+  typed Blood inputs or one of those interfaces.
 
-The [integration runner](parity/README.md) passed all 884 tests that call
-the engine, covering 2,285 requests. It excluded three tests that exercise
-Rust types only and two Rust-specific suites. The [graph](graph/naming_tests.blood)
+## Earlier engine comparison
+
+The following broader measurements predate the production packaging change.
+They used FlowScope [0.9.0](https://github.com/pondpilot/flowscope/commit/17109519)
+and 0.9.2 on 2026-12-26. The only intervening change to the Rust core was a
+trailing SQL Server `GO` fix, also present in Blood. All 1,176 tests at that
+point passed on Linux x86-64 with native guards and in separate release
+builds with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The integration runner excludes two Rust-specific suites. The [graph](graph/naming_tests.blood)
 and [schema](schema/identifiers_tests.blood) tests cover identifier behavior
 without the Rust AST. The 13 property tests also passed with seeds 101, 202,
 303, 404 and 505.
@@ -90,16 +121,11 @@ workload, rejected one extra byte and analyzed the next query successfully.
 ## Reproduction
 
 Start with the [build and verification recipes](README.md#verification).
-The WASM comparison defaults to the package in the checkout. Given the
-0.9.2 commit locally, these commands select its bindings without changing
-the checkout. Use a disk-backed temporary directory.
+The comparison defaults to the archived 0.9.2 package. To run it with
+a disk-backed output directory, use
 
 ```sh
-ref="$(mktemp -d "$TMPDIR/flowscope-reference.XXXXXXXX")"
-for file in package.json flowscope_wasm.js flowscope_wasm_bg.wasm; do
-  git show "dd5cbb64:packages/core/wasm/$file" > "$ref/$file"
-done
-just parity-blood-wasm --rust-dir "$ref" --repeats 20 --report "$ref/fixtures.jsonl"
+just parity-blood-wasm --repeats 20 --report "$TMPDIR/flowscope-fixtures.jsonl"
 ```
 
 The [differential runner](differential/README.md) documents external inputs,

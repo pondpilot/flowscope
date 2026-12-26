@@ -5,334 +5,205 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_JOBS: 4
 
 jobs:
-  rust-test:
-    name: Rust Tests
-    runs-on: ubuntu-latest
+  verify:
+    name: Blood, web, CLI and databases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: flowscope
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: flowscope
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U flowscope"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_USER: flowscope
+          MYSQL_PASSWORD: test
+          MYSQL_DATABASE: flowscope
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd "mysql -h 127.0.0.1 -uflowscope -ptest -e 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v4
         with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Run Rust tests
-        run: cargo test --workspace --locked
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --locked -- -D warnings
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Verify API schema snapshot
-        run: cargo test -p flowscope-core --test schema_guard --locked
-
-  cli-fix-perf:
-    name: CLI Fix Perf Gate
-    runs-on: ubuntu-latest
-    env:
-      CLI_FIX_PERF_BUDGET_MS: 5000
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-cli-fix-perf-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build CLI release binary
-        run: cargo build -p flowscope-cli --release --locked
-
-      - name: Benchmark CLI fix batch performance
+          node-version: 24
+          cache: yarn
+      - uses: taiki-e/install-action@just
+      - uses: astral-sh/setup-uv@v6
+      - name: Install compiler and database clients
         run: |
-          python3 scripts/sql-corpus-fix-benchmark.py \
-            --sql-dir crates/flowscope-core/tests/fixtures/postgres \
-            --dialect postgres \
-            --mode batch \
-            --json-output /tmp/fs_cli_fix_perf.json
-
-      - name: Enforce perf budget
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld sqlite3 libpq5 libmariadb3
+          node scripts/install-blood.mjs
+          cd "$RUNNER_TEMP"
+          for file in duckdb_cli-linux-amd64.zip libduckdb-linux-amd64.zip; do
+            curl -fsSL --retry 3 -O "https://github.com/duckdb/duckdb/releases/download/v1.4.4/$file"
+          done
+          sha256sum -c <<'EOF'
+          ea79eae4233f1aba9a020c8a61877de38a789bc62cdd37485d3589cd77dc0d3e  duckdb_cli-linux-amd64.zip
+          09cc288295964d897b47665d1898e16e8ef176cae9ea615797fc136eae15bd5d  libduckdb-linux-amd64.zip
+          EOF
+          unzip -q duckdb_cli-linux-amd64.zip duckdb
+          unzip -q libduckdb-linux-amd64.zip libduckdb.so
+          sudo install duckdb /usr/local/bin/
+          sudo install libduckdb.so /usr/local/lib/
+          sudo ldconfig
+      - name: Install locked dependencies
         run: |
-          python3 - <<'PY'
-          import json
-          import pathlib
-          import os
-
-          report = pathlib.Path('/tmp/fs_cli_fix_perf.json')
-          payload = json.loads(report.read_text())
-          elapsed_ms = float(payload['result']['elapsed_ms'])
-          budget_ms = float(os.environ['CLI_FIX_PERF_BUDGET_MS'])
-          print(f'CLI fix batch elapsed={elapsed_ms:.3f}ms (budget={budget_ms:.1f}ms)')
-          summary = pathlib.Path('/tmp/fs_cli_fix_perf_summary.txt')
-          summary.write_text(
-              f'elapsed_ms={elapsed_ms:.3f}\n'
-              f'budget_ms={budget_ms:.1f}\n'
-              f'sql_dir={payload["sql_dir"]}\n'
-          )
-          if elapsed_ms > budget_ms:
-              raise SystemExit(
-                  f'CLI fix performance regression: elapsed {elapsed_ms:.3f}ms exceeds budget {budget_ms:.1f}ms'
-              )
-          PY
-
-      - name: Upload perf telemetry
+          just install
+          git diff --exit-code -- package.lock yarn.lock
+      - name: Seed disposable catalogs
+        run: |
+          sql='CREATE TABLE users (id INT PRIMARY KEY, note TEXT)'
+          docker exec "${{ job.services.postgres.id }}" psql -U flowscope -d flowscope -c "$sql"
+          docker exec "${{ job.services.mysql.id }}" mysql -uflowscope -ptest flowscope -e "$sql"
+      - name: Check the workspace and exercise packaged consumers
+        env:
+          FLOWSCOPE_TEST_DATABASES: '1'
+          FLOWSCOPE_TEST_POSTGRES_URL: postgres://flowscope:test@127.0.0.1:5432/flowscope
+          FLOWSCOPE_TEST_MYSQL_URL: mysql://flowscope:test@127.0.0.1:3306/flowscope
+        run: |
+          just ci
+          git diff --exit-code -- package.lock yarn.lock
+      - name: Benchmark the release CLI with the PostgreSQL fix corpus
+        run: |
+          uv run --no-project python scripts/sql-corpus-fix-benchmark.py \
+            --sql-dir tests/fixtures/postgres --dialect postgres --mode batch \
+            --json-output build/cli-fix-perf.json
+          node --input-type=commonjs -e '
+            const { elapsed_ms } = require("./build/cli-fix-perf.json").result;
+            if (!(elapsed_ms <= 5000)) throw new Error("CLI fix exceeded 5000 ms");
+          '
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: cli-fix-perf
-          path: |
-            /tmp/fs_cli_fix_perf.json
-            /tmp/fs_cli_fix_perf_summary.txt
-
-  wasm-build:
-    name: WASM Build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
+          path: build/cli-fix-perf.json
+      - uses: actions/upload-artifact@v4
         with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
+          name: flowscope-core
+          path: build/npm/*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build browser WASM
-        run: wasm-pack build crates/flowscope-wasm --target web --out-dir ../../packages/core/wasm
-
-      - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
+          name: embedded-app
+          path: cli/native/web.inc
+          if-no-files-found: error
+      - name: Generate app coverage
+        if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+        run: yarn workspace @pondpilot/flowscope-app test:coverage
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
         with:
-          name: wasm-module
-          path: packages/core/wasm/
-
-  typescript:
-    name: TypeScript
-    runs-on: ubuntu-latest
-    needs: wasm-build
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'yarn'
-
-      - name: Install dependencies
-        run: yarn install --frozen-lockfile
-
-      - name: Check formatting
-        run: yarn prettier
-
-      - name: Download WASM artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm-module
-          path: packages/core/wasm/
-
-      - name: Build core package (skip WASM rebuild)
-        run: yarn workspace @pondpilot/flowscope-core build:no-wasm
-
-      - name: Build React package
-        run: yarn workspace @pondpilot/flowscope-react build
-
-      - name: Run ESLint
-        run: yarn workspaces run lint
-
-      - name: Run typechecks
-        run: yarn workspaces run typecheck
-
-      - name: Run tests
-        run: yarn test:ts
-
-      - name: Build demo app and enforce bundle budgets
-        run: yarn workspace @pondpilot/flowscope-app build
-
-  schema-compat:
-    name: Schema Compatibility (Rust ↔ TS)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'yarn'
-
-      - name: Install JS deps
-        run: cd packages/core && yarn install --frozen-lockfile
-
-      - name: Verify schema snapshots
-        run: |
-          cargo test -p flowscope-core --test schema_guard --locked
-          cd packages/core && yarn test schema-compat.test.ts --silent
-
-  cli-serve:
-    name: CLI Serve Mode
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'yarn'
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-serve-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Install JS dependencies
-        run: yarn install
-
-      - name: Build app for embedding
-        run: cd app && yarn build
-
-      - name: Sync app dist into CLI embed directory
-        run: |
-          rm -rf crates/flowscope-cli/embedded-app
-          mkdir -p crates/flowscope-cli/embedded-app
-          cp -R app/dist/. crates/flowscope-cli/embedded-app/
-
-      - name: Build CLI with serve feature
-        run: cargo build -p flowscope-cli --features serve --release
-
-      - name: Run CLI serve tests
-        run: cargo test -p flowscope-cli --features serve
-
-  database-integration:
-    name: Database Integration (SQLite, PostgreSQL, MySQL)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Install just
-        uses: taiki-e/install-action@just
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-database-integration-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Run database integration tests
-        run: just test-integration
+          name: app-coverage
+          path: app/coverage/lcov.info
+          if-no-files-found: error
 
   coverage:
     name: Code Coverage
-    runs-on: ubuntu-latest
+    needs: verify
+    if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-coverage
+          path: app/coverage
       - name: Validate Codecov configuration
         run: >-
           curl --fail --show-error --silent --retry 3 --retry-all-errors --max-time 30
           --data-binary @codecov.yml https://codecov.io/validate
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          components: llvm-tools-preview
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'yarn'
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
-
-      - name: Install JS dependencies
-        run: yarn install --frozen-lockfile
-
-      - name: Generate app coverage
-        run: yarn workspace @pondpilot/flowscope-app test:coverage
-
-      - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v5
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: ./lcov.info,./app/coverage/lcov.info
+          files: ./app/coverage/lcov.info
           use_oidc: true
+
+  cli:
+    name: CLI (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    env:
+      TARGET: ${{ matrix.target }}
+      BLOOD_CPU: generic
+    steps:
+      - name: Preserve locked sources on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.16.0
+      - name: Install pinned Blood compiler
+        run: node scripts/install-blood.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded-app
+          path: cli/native
+      - name: Build the standalone CLI and verify its archive
+        shell: bash
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export BLOOD_CC="$PWD/scripts/linux-release-cc" BLOOD_NO_RELR=1
+          fi
+          binary=cli/flowscope
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          blood build flowscope_cli.main --release --target "$TARGET" -o "$binary"
+          node scripts/pack-cli.mjs "$TARGET"
+      - name: Execute on glibc 2.31
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/cli/flowscope:/opt/flowscope:ro" \
+            debian:bullseye-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd \
+            sh -ec 'echo "SELECT 1" | /opt/flowscope -q -f json'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-binary-${{ matrix.target }}
+          path: build/release/*
+          if-no-files-found: error

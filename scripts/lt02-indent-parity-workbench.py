@@ -31,7 +31,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_FLOWSCOPE_BIN = REPO_ROOT / "target" / "release" / "flowscope"
+DEFAULT_FLOWSCOPE_BIN = REPO_ROOT / "cli" / "flowscope"
 TARGET_RULE = "LT02"
 ALL_RULE_CODES: set[str] = {
     "AM01",

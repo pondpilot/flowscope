@@ -1,0 +1,109 @@
+namespace flowscope_cli
+
+priv fn apply_fixes(args: Args, config: std.json.Value, mut sources: Vec<flowscope.FileSource>,
+                    jobs: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let opts = flowscope.FixOptions { include_unsafe: args.unsafe_fixes, legacy: args.legacy_ast_fixes }
+    let applied: u64 = 0
+    let modified: u64 = 0
+    let comments: u64 = 0
+    let regressions: u64 = 0
+    let skipped = flowscope.SkippedFixes {}
+    let base: u64 = 0
+    while base < sources.len() {
+        let count = if sources.len() - base < jobs { sources.len() - base } else { jobs }
+        let fixes = std.tasks.run_workers<flowscope.FixResult>(count, |i: u64| -> flowscope.FixResult {
+            flowscope.fix_sql(sources[base + i].content, args.dialect, config, opts)
+        })
+        for i in 0..count {
+            let fix = fixes[i]
+            skipped.unsafe_skipped += fix.skipped_counts.unsafe_skipped
+            skipped.protected_range_blocked += fix.skipped_counts.protected_range_blocked
+            skipped.overlap_conflict_blocked += fix.skipped_counts.overlap_conflict_blocked
+            skipped.display_only += fix.skipped_counts.display_only
+            skipped.blocked_total += fix.skipped_counts.blocked_total
+            if fix.skipped_due_to_comments { comments += 1 }
+            if fix.skipped_due_to_regression { regressions += 1 }
+            if !fix.changed { continue }
+            let at = base + i
+            if !args.files.is_empty() {
+                let path = sources[at].name
+                let target = match try std.sys.Fs.resolve(path) {
+                    .Ok(resolved) => resolved
+                    .Err(e) => fail Problem { message: "Failed to resolve $path (${e.kind})" }
+                }
+                if read_file(target)? != sources[at].content {
+                    fail Problem { message: "File changed while applying fixes: $path" }
+                }
+                save(target, std.bytes.of_str(fix.sql))?
+            }
+            sources[at].content = fix.sql.clone()
+            modified += 1
+            applied += fix.fix_counts.total
+        }
+        base += count
+    }
+    if args.quiet { return }
+    std.sys.Stdio.eprintln("flowscope: applied $applied auto-fix(es) across $modified input(s)")
+    if comments > 0 {
+        std.sys.Stdio.eprintln("flowscope: skipped auto-fix for $comments input(s) because comments are present")
+    }
+    if regressions > 0 {
+        std.sys.Stdio.eprintln("flowscope: skipped auto-fix for $regressions input(s) because fixes did not improve diagnostics")
+    }
+    if args.files.is_empty() && modified > 0 && !args.fix_only {
+        std.sys.Stdio.eprintln("flowscope: auto-fixes were applied to stdin input for linting output only (no file was written)")
+    }
+    let total = skipped.blocked_total + comments + regressions
+    if args.show_fixes {
+        std.sys.Stdio.eprintln("flowscope: skipped/blocked fix candidates: $total (unsafe blocked: ${skipped.unsafe_skipped}, display-only blocked: ${skipped.display_only}, protected-range blocked: ${skipped.protected_range_blocked}, overlap-conflict blocked: ${skipped.overlap_conflict_blocked})")
+    } else if total > 0 {
+        std.sys.Stdio.eprintln("flowscope: skipped/blocked fix candidates: $total (use --show-fixes for details)")
+    }
+}
+
+priv fn run_lint(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Problem } {
+    if !args.fix_only && !(args.format is "table" | "json") {
+        fail Problem { message: "--lint only supports table and json output formats" }
+    }
+    let start = std.perf.now_ns()
+    let config = args_config(args)?
+    let sources = read_inputs(args)?
+    let jobs = args.jobs ?? std.tasks.Tasks.width()
+    let timing = "flowscope: phase timing: "
+    if args.fix {
+        if !args.quiet { std.sys.Stdio.eprintln("flowscope: phase 1/2 applying fixes") }
+        let fixing = std.perf.now_ns()
+        apply_fixes(args, config, mut sources, jobs)?
+        timing.push("fix=${elapsed(fixing)}")
+        if args.fix_only {
+            if !args.quiet { std.sys.Stdio.eprintln(timing) }
+            if args.files.is_empty() { output(args.output, std.bytes.of_str(sources[0].content))? }
+            return 0
+        }
+        timing.push(" ")
+        if !args.quiet { std.sys.Stdio.eprintln("flowscope: phase 2/2 linting post-fix inputs") }
+    } else if !args.quiet { std.sys.Stdio.eprintln("flowscope: phase 1/1 linting inputs") }
+    let linting = std.perf.now_ns()
+    let template = template_config(args)
+    let results: Vec<FileReport> = []
+    let violations = false
+    let base: u64 = 0
+    while base < sources.len() {
+        let count = if sources.len() - base < jobs { sources.len() - base } else { jobs }
+        let batch = std.tasks.run_workers<FileReport>(count, |i: u64| -> FileReport {
+            let source = sources[base + i]
+            let issues = flowscope.lint_source(source.content, args.dialect, config, template)
+            lint_report(source, issues, args.format == "table")
+        })
+        for report in batch {
+            if !report.violations.is_empty() { violations = true }
+            results.push(report.clone())
+        }
+        base += count
+    }
+    if !args.quiet { std.sys.Stdio.eprintln("${timing}lint=${elapsed(linting)}") }
+    let text = if args.format == "table" { lint_text(results, args.output.is_none() && std.sys.Stdio.is_tty(1), elapsed(start)) }
+        else if args.compact { std.json.encode(results) } else { std.json.encode_pretty(results) }
+    output(args.output, std.bytes.of_str(text))?
+    if violations { 1 } else { 0 }
+}

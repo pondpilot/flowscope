@@ -1,37 +1,58 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { strFromU8, unzipSync } from 'fflate';
+import {
+  analyzeSql,
+  exportCsvArchive,
+  exportHtml,
+  exportJson,
+  exportXlsx,
+  initWasm,
+} from '../../../../packages/core/src/index';
+import { cleanupWasm } from '../../../../packages/core/src/wasm-loader';
 
-const initExport = vi.hoisted(() => vi.fn());
-vi.mock('../../../../packages/core/wasm/flowscope_wasm.js', () => ({
-  default: initExport,
-  export_json: (input: string) => 'json ' + input,
-  export_xlsx: () => new Uint8Array([1, 2]),
-}));
+const binary = readFileSync(
+  resolve(__dirname, '../../../../packages/core/wasm/flowscope_wasm_bg.wasm')
+);
+const request = {
+  sql: 'CREATE VIEW totals AS SELECT id FROM orders',
+  dialect: 'postgres',
+} as const;
 
-describe('Blood web adapter', () => {
-  beforeEach(() => {
-    vi.resetModules();
-    initExport.mockReset();
+describe('Blood web app', () => {
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await cleanupWasm();
   });
 
-  it('keeps analysis and completion on Blood and shares a lazy exporter', async () => {
-    const adapter = await import('../blood-wasm');
-    const blood = await import('../../../../blood/wasm.mjs');
-    expect(adapter.default).toBe(blood.default);
-    expect(adapter.analyze_sql_json).toBe(blood.analyze_sql_json);
-    expect(adapter.completion_items_json).toBe(blood.completion_items_json);
-    expect(adapter.split_statements_json).toBe(blood.split_statements_json);
-    expect(initExport).not.toHaveBeenCalled();
-
-    const results = await Promise.all([adapter.export_json('a'), adapter.export_xlsx('b')]);
-    expect(results).toEqual(['json a', new Uint8Array([1, 2])]);
-    expect(initExport).toHaveBeenCalledTimes(1);
+  it('uses one module for analysis and simultaneous exports', async () => {
+    const load = vi.fn(async () => new Response(binary));
+    vi.stubGlobal('fetch', load);
+    await initWasm({ wasmUrl: '/engine.wasm' });
+    const result = await analyzeSql(request);
+    const [text, archive, sheet, html] = await Promise.all([
+      exportJson(result),
+      exportCsvArchive(result),
+      exportXlsx(result),
+      exportHtml(result, { projectName: 'R&D' }),
+    ]);
+    expect(JSON.parse(text)).toEqual(result);
+    expect(strFromU8(unzipSync(archive)['tables.csv'])).toContain('orders');
+    expect(strFromU8(unzipSync(sheet)['xl/workbook.xml'])).toContain('Column Mappings');
+    expect(html).toContain('R&amp;D');
+    expect(load).toHaveBeenCalledTimes(1);
   });
 
-  it('retries export initialization after a failed load', async () => {
-    const adapter = await import('../blood-wasm');
-    initExport.mockRejectedValueOnce(new Error('unavailable'));
-    await expect(adapter.export_json('a')).rejects.toThrow('unavailable');
-    await expect(adapter.export_json('b')).resolves.toBe('json b');
-    expect(initExport).toHaveBeenCalledTimes(2);
+  it('retries a failed download and can immediately export', async () => {
+    const load = vi
+      .fn(async () => new Response(binary))
+      .mockRejectedValueOnce(new Error('offline'));
+    vi.stubGlobal('fetch', load);
+    await expect(initWasm({ wasmUrl: '/engine.wasm' })).rejects.toThrow('offline');
+    await initWasm({ wasmUrl: '/engine.wasm' });
+    const result = await analyzeSql(request);
+    expect(JSON.parse(await exportJson(result))).toEqual(result);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });

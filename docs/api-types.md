@@ -4,34 +4,17 @@ This document summarizes the public TypeScript API for `@pondpilot/flowscope-cor
 
 ## Sources and generation
 
-The Rust API structs are authoritative. `docs/api_schema.json` is their committed
-JSON Schema snapshot, and `packages/core/src/generated/api-types.ts` is generated
-from that snapshot. Do not edit either generated artifact by hand.
+[The JSON Schema](api_schema.json) is the analysis wire contract. Edit it
+alongside the [Blood models](../blood/model.blood) and implementation.
+Run `just update-schema` to refresh generated artifacts, or
+`just generate-ts-types` for the [TypeScript declarations](../packages/core/src/generated/api-types.ts)
+alone.
 
-`packages/core/src/types.ts` is the manual ergonomic layer. It adds browser/WASM
-encoding, completion and statement-splitting contracts, export options, runtime
-constants, and helpers without repeating the generated analysis models.
-
-Regenerate the Rust snapshot and TypeScript declarations together:
-
-```bash
-just update-schema
-```
-
-If the snapshot is already current, regenerate only TypeScript declarations with
-`just generate-ts-types`. Check committed artifacts and schema compatibility with:
-
-```bash
-just check-schema
-```
-
-The generated declaration check also runs as part of the core package typecheck.
-To build the actual browser WASM and exercise initialization plus analysis in
-headless Chromium, run:
-
-```bash
-just test-wasm-browser
-```
+[The public TypeScript layer](../packages/core/src/types.ts) adds editor,
+statement splitting and export contracts, runtime constants and helpers.
+`just check-schema` checks the generated declarations, TypeScript compatibility
+and actual WASM requests and responses. `just test-wasm-browser` exercises the
+module on the main thread and in a Chromium worker.
 
 ## Encoding
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { rustReference, rustWasmUrl } from '../reference.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -33,10 +34,13 @@ const inputs = workloads(modules.rust).filter(({ name }) => filter.test(name));
 if (!inputs.length) throw new Error('No workloads matched --filter');
 const binaries = {
   rust: {
+    js: rustWasmUrl(),
+    wasm: new URL('flowscope_wasm_bg.wasm', rustWasmUrl()),
+  },
+  blood: {
     js: '../../packages/core/wasm/flowscope_wasm.js',
     wasm: '../../packages/core/wasm/flowscope_wasm_bg.wasm',
   },
-  blood: { js: '../wasm.mjs', wasm: '../flowscope.wasm' },
 };
 const report = {
   cpu: cpus()[0].model,
@@ -88,7 +92,9 @@ function check(work, rust, blood) {
         throw new Error('Invalid result for ' + work.name + ' #' + i);
       }
     }
-    const capacity = Math.max(65536, Buffer.byteLength(JSON.stringify(request)));
+    // Estimate the adapter's first allocation outside the timed section.
+    const size = Buffer.byteLength(JSON.stringify(request));
+    const capacity = Math.max(65536, size, work.op === 0 ? Math.min(512 * 1024, size * 32) : 0);
     if (Buffer.byteLength(blood[i]) > capacity) shortBuffers++;
     const { fields, status } = compare(a, b);
     if (status === 'different') {
@@ -155,7 +161,7 @@ print(report.wasm);
 
 if (!values['wasm-only']) {
   console.log('Warmed native libraries, median milliseconds per workload');
-  report.rustc = execFileSync('rustc', ['-V'], { encoding: 'utf8' }).trim();
+  report.rustc = execFileSync('rustc', ['-V'], { cwd: rustReference(), encoding: 'utf8' }).trim();
   report.native = native(inputs, rounds, targetMs, check);
   print(report.native);
 }

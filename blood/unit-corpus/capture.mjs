@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { rustReference } from '../reference.mjs';
 import { spawnSync } from 'node:child_process';
 import {
   closeSync,
@@ -34,7 +35,7 @@ function outsideRepo(path) {
 function capture(dir, mirror) {
   const target = outsideRepo(resolve(process.env.CARGO_TARGET_DIR || join(dir, 'target')));
   for (const name of ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates']) {
-    cpSync(join(repo, name), join(mirror, name), {
+    cpSync(join(rustReference(), name), join(mirror, name), {
       recursive: true,
       filter(path) {
         if (['target', 'embedded-app', 'node_modules'].includes(basename(path))) return false;

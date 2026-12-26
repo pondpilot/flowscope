@@ -1,0 +1,143 @@
+namespace flowscope
+
+// The same model drives reports, spreadsheets, archives and diagrams. Resolve
+// ownership by node ID first, then merge columns by qualified table name.
+priv struct ReportScript {
+    name: str
+    count: u64 = 0
+    reads: Set<str> = Set.new()
+    writes: Set<str> = Set.new()
+}
+
+priv struct ReportTable {
+    name: str
+    qualified: str
+    kind: str
+    source: str
+    columns: Set<str> = Set.new()
+}
+
+priv struct ColumnMapping {
+    from_table: str
+    from_column: str
+    to_table: str
+    to_column: str
+    expression: str
+    kind: str
+}
+
+priv struct ReportData {
+    scripts: Vec<ReportScript> = []
+    tables: Vec<ReportTable> = []
+    mappings: Vec<ColumnMapping> = []
+    dependencies: Set<(str, str)> = Set.new()
+}
+
+priv fn report_name(node: Node) -> str {
+    if node.qualified_name is .Some(q) { q.clone() } else { node.label.clone() }
+}
+
+priv fn report_sorted(names: Set<str>) -> Vec<str> {
+    let values = std.slice.to_vec(names.items_view())
+    values.sort()
+    values
+}
+
+priv fn report_list(names: Set<str>) -> str {
+    std.text.join(report_sorted(names), ", ")
+}
+
+priv fn report_scripts(result: AnalyzeResult) -> Vec<ReportScript> {
+    let scripts: Vec<ReportScript> = []
+    let by_name: Map<str, u64> = Map.new()
+    let by_stmt: Map<u64, u64> = Map.new()
+    for statement in result.statements {
+        let name = statement.source_name.clone().unwrap_or("default")
+        let i = by_name.get(name) ?? scripts.len()
+        if i == scripts.len() {
+            by_name.insert(name.clone(), i)
+            scripts.push(ReportScript { name: move name })
+        }
+        scripts[i].count += 1
+        by_stmt.insert(statement.statement_index, i)
+    }
+
+    // A merged table may be written by one statement and read by another.
+    let reads: Set<(u64, str)> = Set.new()
+    let writes: Set<(u64, str)> = Set.new()
+    for edge in result.edges {
+        if edge.edge_type != "data_flow" { continue }
+        for id in edge.statement_ids {
+            reads.insert((id, edge.source.clone()))
+            writes.insert((id, edge.target.clone()))
+        }
+    }
+    for node in result.nodes {
+        if !(node.node_type is "table" | "view") { continue }
+        for id in node.statement_ids {
+            let .Some(i) = by_stmt.lookup(id) else { continue }
+            let key = (id, node.id.clone())
+            let written = writes.contains(key)
+            if written { scripts[i].writes.insert(report_name(node)) }
+            if !written || reads.contains(key) { scripts[i].reads.insert(report_name(node)) }
+        }
+    }
+    scripts.sort_by { a, b => a.name.cmp(b.name) }
+    scripts
+}
+
+priv fn report_data(result: AnalyzeResult) -> ReportData {
+    let data = ReportData { scripts: report_scripts(result) }
+    let source: Map<u64, str> = Map.new()
+    for st in result.statements {
+        source.insert(st.statement_index, st.source_name.clone().unwrap_or(""))
+    }
+    let indices: Map<str, u64> = Map.new()
+    let by_table: Map<str, u64> = Map.new()
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..result.nodes.len() {
+        let n = result.nodes[i]
+        indices.insert(n.id.clone(), i)
+        if !(n.node_type is "table" | "view" | "cte") { continue }
+        let q = report_name(n)
+        let idx = by_table.get(q) ?? data.tables.len()
+        if idx == data.tables.len() {
+            let script = if n.statement_ids.is_empty() { "" } else { source.get(n.statement_ids[0]) ?? "" }
+            by_table.insert(q.clone(), idx)
+            data.tables.push(ReportTable {
+                name: n.label.clone(), qualified: move q, kind: n.node_type.clone(), source: move script
+            })
+        }
+        by_id.insert(n.id.clone(), idx)
+    }
+    let owners: Map<str, str> = Map.new()
+    for e in result.edges {
+        if e.edge_type != "ownership" { continue }
+        let .Some(table) = by_id.lookup(e.source) else { continue }
+        let .Some(column) = indices.lookup(e.target) else { continue }
+        if result.nodes[column].node_type != "column" { continue }
+        owners.insert(e.target.clone(), data.tables[table].qualified.clone())
+        data.tables[table].columns.insert(result.nodes[column].label.clone())
+    }
+    for e in result.edges {
+        let .Some(i) = indices.lookup(e.source) else { continue }
+        let .Some(j) = indices.lookup(e.target) else { continue }
+        let a = result.nodes[i]
+        let b = result.nodes[j]
+        if (e.edge_type is "data_flow" | "derivation") && a.node_type == "column" && b.node_type == "column" {
+            let expr = if e.expression is .Some(ex) { ex.clone() } else { b.expression.clone().unwrap_or("") }
+            data.mappings.push(ColumnMapping {
+                from_table: owners.get(a.id) ?? "Output", from_column: a.label.clone(),
+                to_table: owners.get(b.id) ?? "Output", to_column: b.label.clone(),
+                expression: move expr, kind: e.edge_type.clone()
+            })
+        }
+        if (e.edge_type is "data_flow" | "join_dependency") && a.node_type != "column" && b.node_type != "column" {
+            let from = report_name(a)
+            let to = report_name(b)
+            if from != to { data.dependencies.insert((move from, move to)) }
+        }
+    }
+    data.tables.sort_by { a, b => a.qualified.cmp(b.qualified) }
+    data
+}

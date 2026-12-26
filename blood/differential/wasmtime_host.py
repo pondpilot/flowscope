@@ -28,7 +28,7 @@ def instantiate():
     config.parallel_compilation = False
     engine = wasmtime.Engine(config)
     store = wasmtime.Store(engine)
-    path = Path(__file__).resolve().parents[1] / "flowscope.wasm"
+    path = Path(__file__).resolve().parents[2] / "packages/core/wasm/flowscope_wasm_bg.wasm"
     module = wasmtime.Module.from_file(engine, str(path))
     if module.imports:
         raise RuntimeError("FlowScope WASM requires host imports")

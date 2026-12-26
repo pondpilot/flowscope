@@ -1,0 +1,108 @@
+namespace flowscope
+
+priv fn report_script_rows(data: ReportData) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [["Script Name", "Statement Count", "Tables Read", "Tables Written"]]
+    for s in data.scripts {
+        rows.push([s.name.clone(), "${s.count}", report_list(s.reads), report_list(s.writes)])
+    }
+    rows
+}
+
+priv fn report_table_rows(data: ReportData) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [["Table Name", "Qualified Name", "Type", "Columns", "Source"]]
+    for t in data.tables {
+        rows.push([t.name.clone(), t.qualified.clone(), t.kind.clone(), report_list(t.columns), t.source.clone()])
+    }
+    rows
+}
+
+priv fn report_mapping_rows(data: ReportData) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [[
+        "Source Table", "Source Column", "Target Table", "Target Column", "Expression", "Edge Type"
+    ]]
+    for m in data.mappings {
+        rows.push([m.from_table.clone(), m.from_column.clone(), m.to_table.clone(), m.to_column.clone(),
+            m.expression.clone(), m.kind.clone()])
+    }
+    rows
+}
+
+priv fn report_dependency_rows(data: ReportData) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [["Source Table", "Target Table"]]
+    for (a, b) in data.dependencies.items_view() { rows.push([a.clone(), b.clone()]) }
+    rows
+}
+
+priv fn report_summary_rows(s: Summary) -> Vec<Vec<str>> {
+    [
+        ["Metric", "Value"],
+        ["Total Statements", "${s.statement_count}"],
+        ["Total Tables", "${s.table_count}"],
+        ["Total Columns", "${s.column_count}"],
+        ["Total Joins", "${s.join_count}"],
+        ["Complexity Score", "${s.complexity_score}"],
+        ["Errors", "${s.issue_count.errors}"],
+        ["Warnings", "${s.issue_count.warnings}"],
+        ["Info", "${s.issue_count.infos}"]
+    ]
+}
+
+priv fn report_issue_rows(result: AnalyzeResult) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [["Severity", "Code", "Message", "Statement", "Span Start", "Span End"]]
+    for i in result.issues {
+        let index = if i.statement_index is .Some(n) { "$n" } else { "" }
+        let (start, end) = if i.span is .Some(s) { ("${s.start}", "${s.end}") } else { ("", "") }
+        rows.push([i.severity.clone(), i.code.clone(), i.message.clone(), move index, move start, move end])
+    }
+    rows
+}
+
+priv fn report_schema_rows(result: AnalyzeResult) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = [[
+        "Catalog", "Schema", "Table", "Column", "Data Type", "Origin", "Primary Key", "Foreign Key"
+    ]]
+    if result.resolved_schema is .Some(schema) {
+        for t in schema.tables {
+            let seen: Set<str> = Set.new()
+            for c in t.columns {
+                if !seen.insert(c.name.clone()) { continue }
+                let fk = if c.foreign_key is .Some(key) { "${key.table}.${key.column}" } else { "" }
+                let pk = if c.is_primary_key is .Some(key) { "$key" } else { "" }
+                rows.push([t.catalog.clone().unwrap_or(""), t.schema.clone().unwrap_or(""), t.name.clone(), c.name.clone(), c.data_type.clone().unwrap_or(""),
+                    t.origin.clone(), move pk, move fk])
+            }
+        }
+    }
+    rows
+}
+
+priv fn csv_sheet(mut archive: zip.Archive, name: str, rows: Vec<Vec<str>>) fails { zip.Error } {
+    let text = ""
+    for row in rows {
+        for i in 0..row.len() {
+            if i != 0 { text.push(",") }
+            let field = row[i]
+            if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+                text.push("\"")
+                text.push(field.replace("\"", "\"\""))
+                text.push("\"")
+            } else { text.push(field) }
+        }
+        text.push("\n")
+    }
+    archive.put(name, text, .Deflated)?
+}
+
+/// Seven UTF-8 CSV files with stable ordering and RFC 4180 field quoting.
+pub fn export_csv_bundle(result: AnalyzeResult) -> Vec<u8> fails { zip.Error } {
+    let data = report_data(result)
+    let archive = zip.Archive.new()
+    csv_sheet(mut archive, "scripts.csv", report_script_rows(data))?
+    csv_sheet(mut archive, "tables.csv", report_table_rows(data))?
+    csv_sheet(mut archive, "column_mappings.csv", report_mapping_rows(data))?
+    csv_sheet(mut archive, "table_dependencies.csv", report_dependency_rows(data))?
+    csv_sheet(mut archive, "summary.csv", report_summary_rows(result.summary))?
+    csv_sheet(mut archive, "issues.csv", report_issue_rows(result))?
+    csv_sheet(mut archive, "resolved_schema.csv", report_schema_rows(result))?
+    archive.to_bytes()
+}

@@ -1,44 +1,20 @@
-# SQL Dialect Compliance Specification
+# SQL dialect behavior
 
-This document describes how FlowScope applies dialect-specific semantics during analysis. The canonical data lives in `crates/flowscope-core/specs/dialect-semantics/` and is compiled into Rust via `build.rs`.
+[Supported dialects](dialect-coverage.md) select lexical rules, grammar,
+identifier resolution and expression semantics. The requested dialect stays
+available for diagnostics when the parser retries a statement.
 
-## Supported Dialects
+- [Lexing](../blood/lexer/) handles quoting, operators, strings, comments,
+  delimiters and batch boundaries. [Validation](../blood/validation/) selects
+  grammar and statement ranges, including dialect fallback.
+- [Schema naming](../blood/schema/naming.blood) and [case conversion](../blood/schema/case.blood)
+  determine how quoted and unquoted names match catalog entries.
+- [Relation resolution](../blood/relations/), [column resolution](../blood/columns/)
+  and [projections](../blood/projections/) track scopes, aliases, table
+  functions and wildcards.
+- [Expression inference](../blood/inference/) and [completion](../blood/hints/)
+  handle function semantics and editor suggestions.
 
-FlowScope currently exposes these dialects through its public API:
-
-- `generic`
-- `ansi`
-- `bigquery`
-- `clickhouse`
-- `databricks`
-- `duckdb`
-- `hive`
-- `mssql`
-- `mysql`
-- `oracle`
-- `postgres`
-- `redshift`
-- `snowflake`
-- `sqlite`
-
-## Semantic Rules Applied
-
-The analyzer applies dialect-aware rules for:
-
-- Identifier normalization and case sensitivity
-- Alias visibility in `GROUP BY`, `HAVING`, and `ORDER BY`
-- UNNEST/table-generating function behavior
-- Function argument handling (date/time and structural functions)
-- NULL ordering defaults
-
-## Source of Truth
-
-See the dialect semantic specs for precise behavior:
-
-- `crates/flowscope-core/specs/dialect-semantics/dialects.json`
-- `crates/flowscope-core/specs/dialect-semantics/scoping_rules.toml`
-- `crates/flowscope-core/specs/dialect-semantics/dialect_behavior.toml`
-- `crates/flowscope-core/specs/dialect-semantics/functions.json`
-- `crates/flowscope-core/specs/dialect-semantics/normalization_overrides.toml`
-
-If the public API does not expose a dialect listed in the specs, it is considered internal reference data.
+Consult the [reference data](comprehensive_dialect_rules.md) when updating
+these rules. Test differences with a small query in both the target dialect
+and a dialect that should keep its existing behavior.

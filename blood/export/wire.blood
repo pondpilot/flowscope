@@ -1,0 +1,107 @@
+namespace flowscope
+
+@derive(std.Json)
+pub struct ExportOptions {
+    @std.Json(rename: "type") pub format: str
+    pub schema: Option<str> = .None
+    pub compact: bool = false
+    pub view: str = "table"
+}
+
+@derive(std.Json)
+priv struct ExportRequest {
+    priv result: AnalyzeResult
+    priv schema: Option<str> = .None
+    priv compact: bool = false
+    priv view: str = "table"
+    @std.Json(rename: "projectName") priv project: Option<str> = .None
+    @std.Json(rename: "exportedAt") priv date: Option<str> = .None
+    // Older direct WASM callers use snake_case.
+    priv project_name: str = "lineage"
+    priv exported_at: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct FilenameRequest {
+    priv format: ExportOptions
+    @std.Json(rename: "projectName") priv project: Option<str> = .None
+    @std.Json(rename: "exportedAt") priv date: Option<str> = .None
+    priv project_name: str = "lineage"
+    priv exported_at: Option<str> = .None
+}
+
+priv fn report_time(date: Option<str>, fallback: Option<str>, now_ns: i64) -> i64 fails { ExportError } {
+    let .Some(raw) = if date.is_some() { date } else { fallback } else { return now_ns }
+    match try std.time.parse_rfc3339(raw) {
+        .Ok(t) => t.ns
+        .Err(_) => fail ExportError { message: "Invalid exported_at: expected RFC 3339 timestamp" }
+    }
+}
+
+pub fn export_report(result: AnalyzeResult, options: ExportOptions, project: str, now_ns: i64) -> Vec<u8> fails { ExportError } {
+    try {
+        let text = match options.format {
+            "csv" => return export_csv_bundle(result)?
+            "xlsx" => return export_xlsx(result)?
+            "sql" => export_sql(result, options.schema.clone().unwrap_or(""), now_ns)?
+            "json" if options.compact => std.json.encode(result)
+            "json" => std.json.encode_pretty(result)
+            "mermaid" if options.view is "table" | "hybrid" | "column" | "script" | "all" => export_mermaid(result, options.view)
+            "html" => export_html(result, project, now_ns)
+            _ => fail ExportError { message: "Unknown export format or view" }
+        }
+        std.bytes.of_str(text)
+    } catch {
+        ExportError { message } => fail ExportError { message }
+        _ => fail ExportError { message: "Cannot create ZIP archive" }
+    }
+}
+
+priv fn export_dispatch(operation: u32, now_ns: i64, input: [u8]) -> Vec<u8> fails { ExportError, std.json.Bad } {
+    if operation == 6 {
+        let req = std.json.decode_bytes<FilenameRequest>(input)?
+        let time = report_time(req.date, req.exported_at, now_ns)?
+        let name = req.project.unwrap_or(req.project_name)
+        return std.bytes.of_str(export_filename(name, req.format.format, req.format.view, time)?)
+    }
+    if operation == 7 {
+        let request = std.json.decode_bytes<AnalyzeRequest>(input)?
+        let result = analyze_at(request, now_ns)
+        if result.summary.has_errors {
+            let errors: Vec<str> = []
+            for issue in result.issues {
+                if issue.severity == "error" { errors.push(issue.message.clone()) }
+            }
+            fail ExportError { message: "Analysis failed: ${std.text.join(errors, "; ")}" }
+        }
+        return std.bytes.of_str(export_sql(result, "", now_ns)?)
+    }
+    let formats = ["sql", "json", "mermaid", "html", "csv", "xlsx"]
+    if operation >= formats.len() { fail ExportError { message: "Unknown export operation" } }
+    let req = std.json.decode_bytes<ExportRequest>(input)?
+    let time = report_time(req.date, req.exported_at, now_ns)?
+    let name = req.project.unwrap_or(req.project_name)
+    let options = ExportOptions { format: formats[operation].clone(), schema: req.schema, compact: req.compact, view: req.view }
+    export_report(req.result, options, name, time)?
+}
+
+// Like flowscope_request, a short output buffer is untouched. A negative
+// length denotes a UTF-8 error message, a positive length denotes file bytes.
+@export("flowscope_export")
+pub fn flowscope_export(operation: u32, now_ns: i64, input: [u8], mut output: [u8]) -> i64 {
+    let error = false
+    let bytes = try { export_dispatch(operation, now_ns, input)? } catch {
+        ExportError { message } => {
+            error = true
+            std.bytes.of_str(message)
+        }
+        std.json.Bad { .. } => {
+            error = true
+            std.bytes.of_str("Invalid request JSON")
+        }
+    }
+    if bytes.len() <= output.len() {
+        let _ = std.slice.copy_from(mut output[0..bytes.len()], bytes.view_of())
+    }
+    if error { -bytes.len().to_i64() } else { bytes.len().to_i64() }
+}

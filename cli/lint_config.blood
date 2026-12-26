@@ -1,0 +1,52 @@
+namespace flowscope_cli
+
+// Keep the older flat SQLFluff indentation settings alongside per-rule options.
+// A flat value overrides the matching nested key, independent of input order.
+priv fn normalize_rules(raw: std.json.Value) -> std.json.Value fails { Problem } {
+    let .Object { keys, values } = raw else { fail Problem { message: "--rule-configs must be a JSON object" } }
+    let rules: Map<str, std.json.Value> = Map.new()
+    let indentation: Map<str, std.json.Value> = Map.new()
+    if raw.get_view("indentation") is .Some(.Object { keys: nested, values: options }) {
+        for i in 0..nested.len() { indentation.insert(nested[i].clone(), options[i].clone()) }
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if values[i].is_object() { rules.insert(key.clone(), values[i].clone()) }
+        else if flowscope.lower(key) is "indent_unit" | "tab_space_size" | "indented_joins" | "indented_using_on" {
+            indentation.insert(key.clone(), values[i].clone())
+        } else { fail Problem { message: "--rule-configs entry for '$key' must be a JSON object" } }
+    }
+    if !indentation.is_empty() { rules.insert("indentation", object(indentation)) }
+    object(rules)
+}
+
+priv fn lint_config(exclude: Vec<str>, raw: std.json.Value) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    let disabled: buf<std.json.Value> = std.buf.new()
+    for rule in exclude { disabled.push(.Str { value: rule.clone() }) }
+    obj.push("enabled", .Bool { value: true })
+    obj.push("disabledRules", .List(move disabled))
+    obj.push("ruleConfigs", normalize_rules(raw)?)
+    obj.finish()
+}
+
+priv fn args_config(args: Args) -> std.json.Value fails { Problem } {
+    let config = if args.rule_configs is .Some(text) {
+        match try std.json.Value.parse(text) {
+            .Ok(v) => v
+            .Err(e) => fail Problem { message: "Failed to parse --rule-configs JSON: ${e.format()}" }
+        }
+    } else { std.json.object().finish() }
+    lint_config(args.exclude_rules, config)?
+}
+
+test "lint config validates nested options and merges flat indentation keys" {
+    let args = cli.parse<Args>(["--lint", "--rule-configs", r#"{"tab_space_size":2,"indentation":{"tab_space_size":4,"indent_unit":"space"}}"#])?
+    let cfg = args_config(args)?
+    let indent = cfg.get("ruleConfigs")?.get("indentation")?
+    assert indent.get("tab_space_size")?.encode() == "2"
+    assert indent.get("indent_unit")?.as_str() == .Some("space")
+    assert (try normalize_rules(.Null)).is_err()
+    let invalid = std.json.Value.parse(r#"{"AL01":false}"#)?
+    assert (try normalize_rules(invalid)).is_err()
+}

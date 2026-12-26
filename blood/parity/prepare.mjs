@@ -1,3 +1,4 @@
+import { rustReference } from '../reference.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -15,13 +16,14 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, '../..');
+const repo = rustReference();
 const core = join(repo, 'crates/flowscope-core');
 const tests = join(core, 'tests');
 const cache = process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
 const defaultTarget = resolve(cache, 'flowscope/blood-parity');
 const target = resolve(process.env.CARGO_TARGET_DIR || defaultTarget);
-const inCheckout = target === repo || target.startsWith(repo + sep);
+const checkout = resolve(here, '../..');
+const inCheckout = target === checkout || target.startsWith(checkout + sep);
 const sources = join(inCheckout ? defaultTarget : target, 'parity-sources');
 
 export const excluded = {
@@ -64,7 +66,7 @@ function lockEntries(lock) {
     .map((entry) => entry.split('\ndependencies = ')[0].trim());
 }
 
-function checkLock(dir, locked) {
+export function checkLock(dir, locked) {
   const pinned = new Set(lockEntries(locked));
   const entries = lockEntries(readFileSync(join(dir, 'Cargo.lock'), 'utf8'));
   for (const entry of entries) {
