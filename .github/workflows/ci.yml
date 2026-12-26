@@ -191,6 +191,10 @@ jobs:
           git diff --exit-code -- package.lock
           if [[ "$RUNNER_OS" == Linux ]]; then
             export BLOOD_CC="$PWD/scripts/linux-release-cc" BLOOD_NO_RELR=1
+          elif [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            # Intel Mach-O needs Blood's trap records and their strings in
+            # one object to resolve the relative offsets.
+            export BLOOD_LTO=full
           fi
           binary=cli/flowscope
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
