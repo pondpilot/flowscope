@@ -7,20 +7,55 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const wasmDir = path.join(repoRoot, 'packages', 'core', 'wasm');
-const bindingsPath = path.join(wasmDir, 'flowscope_wasm.js');
-const binaryPath = path.join(wasmDir, 'flowscope_wasm_bg.wasm');
+const blood = process.argv.includes('--blood');
+const wasmDir = path.join(repoRoot, blood ? 'blood' : 'packages/core/wasm');
+const bindingsPath = path.join(wasmDir, blood ? 'wasm.mjs' : 'flowscope_wasm.js');
+const binaryPath = path.join(wasmDir, blood ? 'flowscope.wasm' : 'flowscope_wasm_bg.wasm');
+const bindingsUrl = '/' + path.basename(bindingsPath);
+const binaryUrl = '/' + path.basename(binaryPath);
+
+// Exercise the default sibling WASM URL in a module worker as well as the
+// explicit URL used by the page.
+const editorWorker = `
+  import init, {
+    analyze_sql, completion_context_json, completion_items_json, split_statements_json
+  } from '${bindingsUrl}';
+  try {
+    await init();
+    const sql = "SELECT '🚀'; SELECT u.na FROM users u";
+    const cursorOffset = sql.indexOf(' FROM');
+    const input = JSON.stringify({
+      sql, cursorOffset, dialect: 'postgres', encoding: 'utf16',
+      schema: { tables: [{ name: 'users', columns: [{ name: 'name' }] }] }
+    });
+    const { statements } = JSON.parse(split_statements_json(input));
+    const context = JSON.parse(completion_context_json(input));
+    const { items } = JSON.parse(completion_items_json(input));
+    const { tables } = JSON.parse(analyze_sql('SELECT id FROM users'));
+    if (statements.length !== 2 ||
+        sql.slice(statements[1].start, statements[1].end) !== 'SELECT u.na FROM users u') {
+      throw new Error('Expected two statements with UTF-16 ranges');
+    }
+    if (context.statementIndex !== 1 || context.token.span.end !== cursorOffset) {
+      throw new Error('Unexpected completion position');
+    }
+    if (!items.some(item => item.label === 'name')) throw new Error('Missing name suggestion');
+    if (tables.length !== 1 || tables[0] !== 'users') throw new Error('Unexpected table extraction');
+    postMessage({ ok: true });
+  } catch (error) {
+    postMessage({ error: String(error) });
+  }
+`;
 
 const harness = `<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8"><title>FlowScope real WASM integration</title></head>
-  <body data-status="running">Running FlowScope real WASM integration…</body>
-  <script type="module">
-    import init, { analyze_sql_json, get_version } from '/flowscope_wasm.js';
-
+  <body data-status="running">Running FlowScope real WASM integration…
+  <script type="module" async>
     const body = document.body;
     try {
-      await init('/flowscope_wasm_bg.wasm');
+      const { default: init, analyze_sql_json, get_version } = await import('${bindingsUrl}');
+      await init('${binaryUrl}');
       const request = {
         sql: 'SELECT u.id, o.total FROM users u JOIN orders o ON u.id = o.user_id',
         dialect: 'postgres',
@@ -67,9 +102,20 @@ const harness = `<!doctype html>
         );
       }
 
+      const worker = new Worker('/editor-worker.mjs', { type: 'module' });
+      try {
+        await new Promise((resolve, reject) => {
+          worker.onmessage = ({ data }) => data.ok ? resolve() : reject(new Error(data.error));
+          worker.onerror = (event) => reject(new Error(event.message));
+        });
+      } finally {
+        worker.terminate();
+      }
+
       body.dataset.status = 'passed';
       body.textContent = JSON.stringify({
         version: get_version(),
+        editorWorker: true,
         statementCount: result.summary.statementCount,
         tableLabels,
         mssqlStatementCount: mssqlResult.summary.statementCount,
@@ -77,9 +123,11 @@ const harness = `<!doctype html>
     } catch (error) {
       body.dataset.status = 'failed';
       body.textContent = error instanceof Error ? error.stack ?? error.message : String(error);
+    } finally {
+      await fetch('/finished', { method: 'POST' });
     }
   </script>
-</html>`;
+  </body>`;
 
 const candidates = [
   process.env.CHROME_BIN,
@@ -112,14 +160,7 @@ function runBrowser(executable, url) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       executable,
-      [
-        '--headless=new',
-        '--disable-gpu',
-        '--no-sandbox',
-        '--dump-dom',
-        '--virtual-time-budget=15000',
-        url,
-      ],
+      ['--headless=new', '--disable-gpu', '--no-sandbox', '--dump-dom', url],
       { stdio: ['ignore', 'pipe', 'pipe'] }
     );
     let stdout = '';
@@ -152,7 +193,8 @@ async function main() {
   try {
     await Promise.all([access(bindingsPath), access(binaryPath)]);
   } catch {
-    throw new Error('Built WASM assets are missing. Run `just build-wasm-dev` first.');
+    const recipe = blood ? 'build-blood-wasm' : 'build-wasm-dev';
+    throw new Error(`Built WASM assets are missing. Run \`just ${recipe}\` first.`);
   }
 
   const [bindings, binary, browser] = await Promise.all([
@@ -160,17 +202,32 @@ async function main() {
     readFile(binaryPath),
     findBrowser(),
   ]);
+  let finish;
+  const finished = new Promise((resolve) => {
+    finish = resolve;
+  });
   const server = createServer((request, response) => {
     switch (request.url) {
       case '/':
         response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        response.end(harness);
+        // --dump-dom waits for the load event. Run the async module now and
+        // finish the document when the worker reports, using real wall time.
+        response.write(harness);
+        finished.then(() => response.end('</html>'));
         break;
-      case '/flowscope_wasm.js':
+      case '/editor-worker.mjs':
+        response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+        response.end(editorWorker);
+        break;
+      case '/finished':
+        if (request.method === 'POST') finish();
+        response.writeHead(204).end();
+        break;
+      case bindingsUrl:
         response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
         response.end(bindings);
         break;
-      case '/flowscope_wasm_bg.wasm':
+      case binaryUrl:
         response.writeHead(200, { 'content-type': 'application/wasm' });
         response.end(binary);
         break;
@@ -190,6 +247,7 @@ async function main() {
     const result = dom.match(/<body[^>]*>([\s\S]*?)<\/body>/)?.[1] ?? 'passed';
     console.log(`Real WASM browser integration passed: ${result}`);
   } finally {
+    finish();
     await new Promise((resolve) => server.close(resolve));
   }
 }

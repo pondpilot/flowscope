@@ -28,6 +28,44 @@ check-blood:
     cd blood && blood check && blood lint
     node blood/hints/generate.mjs --check
 
+# Verify the JSON boundary from independent WebAssembly and native hosts.
+test-blood-hosts: build-blood-wasm build-blood-lib
+    #!/usr/bin/env bash
+    set -euo pipefail
+    node --test blood/wasm.test.mjs
+    work="$(mktemp -d "${TMPDIR:-$PWD}/flowscope-embed.XXXXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -pthread blood/embedding.test.c blood/libflowscope.a -lm -ldl -o "$work/embedding"
+    "$work/embedding"
+    "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -pthread -Iblood blood/differential/native_host.c blood/libflowscope.a -lm -ldl -o "$work/replay"
+    node blood/differential/portable.mjs --native | "$work/replay" > /dev/null
+
+test-blood-browser: build-blood-wasm
+    node scripts/test_wasm_browser.mjs --blood
+
+# Replay the JavaScript adapter's requests on a standalone scalar WASM host.
+[positional-arguments]
+test-blood-portable *ARGS: build-blood-wasm
+    set -o pipefail; node blood/differential/portable.mjs "$@" | uv run --script blood/differential/wasmtime_host.py
+
+test-blood-ts: build-blood-wasm
+    yarn tsc --noEmit --strict --skipLibCheck --moduleResolution bundler --module esnext --target es2020 --resolveJsonModule blood/consumer.test.ts blood/vitest.config.mts
+    node --test blood/schema.test.mjs
+    yarn vitest run --config blood/vitest.config.mts --pool=threads --poolOptions.threads.singleThread=true
+
+test-blood-harness:
+    node --test blood/{parity,differential,unit-corpus}/*.test.mjs
+
+# Run the original integration tests with the Blood CLI as the engine.
+[positional-arguments]
+parity-blood *ARGS: build-blood
+    node blood/parity/run.mjs blood/flowscope "$@"
+
+# Compare both WASM engines over the same requests and SQL fixtures.
+[positional-arguments]
+parity-blood-wasm *ARGS: build-blood-wasm
+    node blood/differential/run.mjs "$@"
+
 # Build Rust workspace
 build-rust:
     cargo build --workspace

@@ -131,6 +131,7 @@ See [CLI documentation](crates/flowscope-cli/README.md) for all options.
 
 - `app/` — the hosted web application at [flowscope.pondpilot.io](https://flowscope.pondpilot.io)
 - `crates/` — Rust engine, WASM bindings, and CLI
+- [`blood/`](blood/README.md) — opt-in Blood port of the core engine with a JSON CLI, C ABI, WebAssembly adapter, and Rust comparison suites
 - `packages/` — published TypeScript API and private React visualization workspace
 
 ## TypeScript API
