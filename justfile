@@ -126,6 +126,7 @@ pack-core: build-ts
     node scripts/pack-core.mjs
 
 ci: check test-blood-hosts test-blood-browser test-blood-portable pack-core
+    node --test scripts/pages-preview.test.mjs
 
 alias check-all := ci
 alias pre-release := ci

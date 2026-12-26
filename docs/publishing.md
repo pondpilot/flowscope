@@ -5,6 +5,28 @@ package and the standalone CLI archives. The React workspace stays private.
 The web app has a separate deployment lifecycle. Its bundled copy travels
 with the CLI under the [app license](../app/LICENSE).
 
+## Pull request previews
+
+Open **Cloudflare Pages preview** in the PR checks to try the web app. Each
+same-repository PR targeting `master` has a public URL at
+`https://pr-<number>.flowscope-app.pages.dev/`. The URL updates after a
+successful web build, independently of the CLI jobs. Closing a PR stops
+updates. Existing Pages deployments remain public.
+
+[Build PR preview](../.github/workflows/preview-build.yml) runs the PR head
+without Cloudflare credentials. [Deploy PR preview](../.github/workflows/preview-deploy.yml)
+runs from `master` when the build completes. It checks that the PR is still
+open at that commit, validates the static files, then uploads them to the
+`flowscope-app` Direct Upload project. The deploy workflow must first land on
+`master` for GitHub to deliver the `workflow_run` event.
+
+Keep the GitHub environment `pages-preview` restricted to the exact branch
+`master`. It holds the `CLOUDFLARE_ACCOUNT_ID` variable and the
+`CLOUDFLARE_API_TOKEN` secret. For rotation, grant only Cloudflare Pages
+Edit on the owning account. That permission covers production too. Keep
+the token confined to the upload step and never execute PR code in that job.
+Production deployments and tagged releases are separate.
+
 ## Prepare a version
 
 1. Set the same version in [core](../packages/core/package.json) and

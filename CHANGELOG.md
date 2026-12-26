@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added [Cloudflare Pages previews](docs/publishing.md#pull-request-previews) for same-repository pull requests targeting `master`.
 - Added a [C interface](blood/README.md) for embedding FlowScope and [benchmarks](blood/benchmark/README.md) against the frozen Rust reference.
 
 ### Changed
