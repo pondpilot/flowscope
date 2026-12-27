@@ -1,0 +1,105 @@
+namespace flowscope
+
+// CLEAR and DROP have the same cache vocabulary. Each cache has a
+// specific option grammar, including the position of an ON CLUSTER.
+priv fn val_click_clear_cache(mut p: ValParser, drop: bool) fails { ValError } {
+    let start = p.i
+    let cache = ""
+    while p.i < start + 3 && val_kind(p, "word") && !(val_key(p) is "CACHE" | "CACHES") {
+        if p.i != start { cache.push(" ") }
+        cache.push(val_key(p))
+        p.i += 1
+    }
+    let plural = cache is "TIME SERIES" | "TEXT INDEX"
+    if !plural && !(cache is "DNS" | "CONNECTIONS" | "MARK" | "PRIMARY INDEX" | "STATISTICS" |
+        "UNCOMPRESSED" | "INDEX MARK" | "INDEX UNCOMPRESSED" | "VECTOR SIMILARITY INDEX" |
+        "TEXT INDEX TOKENS" | "TEXT INDEX HEADER" | "TEXT INDEX POSTINGS" | "COLUMNS" | "MMAP" |
+        "QUERY CONDITION" | "AI CALL RESULT" | "ENCRYPTION HEADERS" | "QUERY" | "COMPILED EXPRESSION" |
+        "ICEBERG METADATA" | "PAIMON METADATA" | "PARQUET METADATA" | "POINT IN POLYGON" |
+        "FILESYSTEM" | "DISTRIBUTED" | "DISK METADATA" | "PAGE" | "SCHEMA" | "FORMAT SCHEMA" |
+        "AVRO SCHEMA" | "S3 CLIENT") {
+        p.i = start
+        fail val_expected(p, if drop { "SYSTEM DROP target" } else { "SYSTEM CLEAR target" })
+    }
+    val_need(mut p, val_choice(plural, "CACHES", "CACHE"))?
+    match cache {
+        "SCHEMA" | "FORMAT SCHEMA" => {
+            if val_take(mut p, "FOR") {
+                if cache == "SCHEMA" {
+                    if !(val_key(p) is "FILE" | "S3" | "HDFS" | "URL" | "AZURE" | "GCS") {
+                        fail val_expected(p, "a schema cache storage")
+                    }
+                } else if !(val_key(p) is "PROTOBUF" | "FILES") { fail val_expected(p, "PROTOBUF or FILES") }
+                p.i += 1
+            }
+            return
+        },
+        "VECTOR SIMILARITY INDEX" => {
+            val_click_cluster(mut p)?
+            if val_take(mut p, "FOR") { val_need(mut p, "TABLE")?; val_click_table(mut p)? }
+            return
+        },
+        "TIME SERIES" => { val_click_cluster(mut p, true)?; val_click_table(mut p)?; return },
+        "DISK METADATA" => { val_click_system_target(mut p, .Name)?; return },
+        "QUERY" => { if val_take(mut p, "TAG") { val_query_string(mut p)? } },
+        "DISTRIBUTED" => { if !val_take(mut p, "CONNECTIONS") && val_kind(p, "string") { p.i += 1 } },
+        "FILESYSTEM" if val_kind(p, "string") => {
+            let empty = val_matches(p, "''")
+            p.i += 1
+            if val_take(mut p, "KEY") {
+                if empty { fail val_expected(p, "a named filesystem cache before KEY") }
+                val_clickhouse_ident(mut p)?
+                if val_take(mut p, "OFFSET") { val_uint(mut p)? }
+            }
+        },
+        _ => (),
+    }
+    val_click_cluster(mut p)?
+}
+
+// A ZooKeeper path can have a named connection prefix. Removing trailing
+// slashes must still leave a non-root path under that connection.
+priv fn val_click_replica_path(path: str) -> bool {
+    let start: u64 = 0
+    let colon = path.find(":/") ?? path.len()
+    if colon < path.len() && !path[..colon].contains("/") {
+        if colon == 0 { return false }
+        start = colon + 1
+    }
+    for i in start..path.len() { if path.byte(i) != '/' { return true } }
+    false
+}
+
+priv fn val_click_drop_replica(mut p: ValParser, database: bool) fails { ValError } {
+    val_click_cluster(mut p)?
+    val_query_string(mut p)?
+    if val_pair(mut p, "FROM", "SHARD") { val_query_string(mut p)? }
+    if !val_take(mut p, "FROM") { return }
+    if val_take(mut p, "DATABASE") { val_clickhouse_ident(mut p)? }
+    else if !database && val_take(mut p, "TABLE") { val_click_table(mut p)? }
+    else {
+        val_need(mut p, "ZKPATH")?
+        if !val_kind(p, "string") || !val_click_replica_path(unquote(p.t[p.i].text)) {
+            fail val_expected(p, "a non-root ZooKeeper path")
+        }
+        p.i += 1
+    }
+    if database { let _ = val_pair(mut p, "WITH", "TABLES") }
+}
+
+priv fn val_click_system_drop(mut p: ValParser) fails { ValError } {
+    let drop = val_take(mut p, "DROP")
+    if !drop { val_need(mut p, "CLEAR")? }
+    if drop && val_take(mut p, "REPLICA") { val_click_drop_replica(mut p, false)? }
+    else if drop && val_pair(mut p, "DATABASE", "REPLICA") { val_click_drop_replica(mut p, true)? }
+    else if drop && val_pair(mut p, "CATALOG", "REPLICA") { val_query_string(mut p)? }
+    else if drop && val_pair(mut p, "AMBER", "NODE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_query_string(mut p)?
+    } else if drop && val_pair(mut p, "AMBER", "VOLUME") {
+        val_uint(mut p)?
+        val_need(mut p, "FROM")?
+        val_need(mut p, "CLUSTER")?
+        val_uint(mut p)?
+    } else { val_click_clear_cache(mut p, drop)? }
+}

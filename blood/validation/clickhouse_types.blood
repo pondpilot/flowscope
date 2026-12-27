@@ -1,0 +1,110 @@
+namespace flowscope
+
+priv fn val_click_type_reserved(key: str) -> bool {
+    key is "NOT" | "NULL" | "DEFAULT" | "MATERIALIZED" | "EPHEMERAL" |
+        "ALIAS" | "AUTO" | "PRIMARY" | "TTL" | "COMMENT" | "CODEC" | "SETTINGS" | "STATISTICS" |
+        "TRUE" | "FALSE" | "INF" | "INFINITY" | "NAN"
+}
+
+// ClickHouse displays type names without delimiters, so even a quoted
+// type must survive reparsing as a bare name. Field names are separate.
+priv fn val_click_type_ident(t: Token) -> bool {
+    if t.kind == "word" {
+        if t.text.is_empty() || std.text.is_ascii_digit(t.text.byte(0)) || val_click_type_reserved(t.upper) { return false }
+        for j in 0..t.text.len() { if t.text.byte(j) >= 128 { return false } }
+        return true
+    }
+    let name = unquote(t.text)
+    let decoded = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == '\\' && i + 3 < name.len() && name.byte(i + 1) == 'x' &&
+            std.text.is_ascii_hexdigit(name.byte(i + 2)) && std.text.is_ascii_hexdigit(name.byte(i + 3)) {
+            b = (std.num.parse_u64_radix(name[i + 2..i + 4], 16) ?? 0).to_u8()
+            i += 3
+        }
+        if !(b is '_' | '$') && !std.text.is_ascii_alpha(b) &&
+            (decoded.is_empty() || !std.text.is_ascii_digit(b)) { return false }
+        decoded.push_scalar(std.text.ascii_upper(b).to_u32())
+        i += 1
+    }
+    !decoded.is_empty() && !val_click_type_reserved(decoded)
+}
+
+// In type arguments, bare literals have precedence over type names.
+// Quoting a literal makes it an identifier, subject to the check above.
+priv fn val_click_type_argument(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "TRUE" | "FALSE" | "NULL" | "INF" | "INFINITY" | "NAN" { p.i += 1 }
+    else { val_type(mut p)? }
+}
+
+// These integer names accept the MySQL display width and sign modifiers.
+// Match whole names so a user type such as Point keeps its own arguments.
+priv fn val_click_integer_type(key: str) -> bool {
+    key is "INT8" | "INT16" | "INT32" | "INT64" | "INT128" | "INT256" | "INT512" |
+        "UINT8" | "UINT16" | "UINT32" | "UINT64" | "UINT128" | "UINT256" | "UINT512" |
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT1"
+}
+
+// A tuple field or JSON path can have the same name as a type. Use the
+// same lookahead in both grammars and when finding the end of a cast.
+priv fn val_click_type_words(t: [Token], start: u64) -> u64 {
+    let key = val_at(t, start)
+    let i = start + 1
+    let next = val_at(t, i)
+    if (key == "DOUBLE" && next == "PRECISION") ||
+        ((next is "SIGNED" | "UNSIGNED") && val_click_integer_type(key)) { return i + 1 }
+    if key == "NATIONAL" {
+        if !(next is "CHAR" | "CHARACTER") { return i }
+        i += 1
+        if next == "CHAR" && val_at(t, i) != "VARYING" { return i }
+    } else if !(key is "CHAR" | "CHARACTER" | "NCHAR" | "BINARY") { return i }
+    if val_at(t, i) == "VARYING" { return i + 1 }
+    if val_at(t, i) == "LARGE" && val_at(t, i + 1) == "OBJECT" { return i + 2 }
+    i
+}
+
+priv fn val_click_time_precision(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "+" | "-" { p.i += 1 }
+    val_uint(mut p)?
+}
+
+priv fn val_click_datetime(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") || val_take(mut p, ")") { return }
+    if val_kind(p, "number") || (val_key(p) is "+" | "-") {
+        val_click_time_precision(mut p)?
+        if val_take(mut p, ",") && !val_matches(p, ")") { val_time_zone_literal(mut p)? }
+    } else {
+        val_time_zone_literal(mut p)?
+        if val_take(mut p, ",") && !val_matches(p, ")") { val_click_time_precision(mut p)? }
+    }
+    val_click_type_close(mut p)?
+}
+
+priv fn val_click_type_close(mut p: ValParser) fails { ValError } {
+    if val_has_pair(p, ",", ")") { p.i += 1 }
+    val_need(mut p, ")")?
+}
+
+priv fn val_click_aggregate_type(mut p: ValParser, aggregate: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    // AggregateFunction optionally prefixes the function with a numeric
+    // serialization version. SimpleAggregateFunction starts with its name.
+    if aggregate && val_kind(p, "number") {
+        val_uint(mut p)?
+        val_need(mut p, ",")?
+    }
+    let count = aggregate && val_matches(p, "COUNT")
+    val_ident(mut p)?
+    if val_matches(p, "(") { val_arguments(mut p)? }
+    if !count || !(val_matches(p, ")") || (val_has_pair(p, ",", ")"))) {
+        val_need(mut p, ",")?
+        val_type(mut p)?
+        while val_matches(p, ",") && !val_next_is(p, ")") {
+            p.i += 1
+            val_type(mut p)?
+        }
+    }
+    val_click_type_close(mut p)?
+}

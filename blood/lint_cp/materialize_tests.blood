@@ -1,0 +1,95 @@
+namespace flowscope
+
+test "Materialize list literals distinguish array elements, subscripts and function arguments" {
+    let sql = "select list[list[x], list[1,2], null], list[f(x,y)], f(list[1,2]), array[lo: hi] from src"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select LIST[list[x], LIST[1,2], null], list[f(x,y)], f(list[1,2]), array[lo: hi] from src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select list[LIST[X], list[1,2], null], LIST[f(X,Y)], f(LIST[1,2]), ARRAY[LO: HI] from SRC"
+    assert cp_test_alias_scope(sql, "materialize", "aliases")? == sql
+}
+
+test "Materialize allows a single LIST modifier on a complete PostgreSQL type" {
+    let sql = "select cast(x as int list list list), y::uuid list list, z::text[] list from src"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select cast(x as INT LIST list list), y::UUID LIST list, z::TEXT[] LIST from src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select cast(X as int list LIST LIST), Y::uuid list LIST, Z::text[] list from SRC"
+    assert cp_test_alias_scope(sql, "materialize", "column_aliases")? ==
+        "select cast(x as int list list list), y::uuid list LIST, z::text[] list from src"
+}
+
+test "Materialize distinguishes bare relation functions from qualified names and SHOW predicates" {
+    let sql = "select * from app.user t join user u on t.id=u.id"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "materialize")?, "LINT_CP_003") ==
+        "select * from app.user t join USER u on t.id=u.id"
+    let show = "show secrets from foo where like 'abc%'; show secrets from foo where name like 'abc%'"
+    assert cp_test_fixed(show, cp_object_issues(show, "materialize")?, "LINT_CP_005") ==
+        "show secrets from foo where LIKE 'abc%'; show secrets from foo where name like 'abc%'"
+}
+
+test "Materialize connections and secrets protect opaque case-sensitive values" {
+    let sql = "create connection name to postgres (host 'DbHost', password secret ApiKey); alter secret if exists name as TokenValue"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE CONNECTION name TO POSTGRES (host 'DbHost', password secret ApiKey); ALTER SECRET IF EXISTS name AS TokenValue"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create connection NAME to postgres (host 'DbHost', password secret ApiKey); alter secret if exists NAME as TokenValue"
+    assert cp_test_upper("create secret key as concat(FirstPart, SecondPart)", "materialize")? ==
+        "create secret KEY as concat(FirstPart, SecondPart)"
+    assert cp_test_upper("drop cluster replica if exists name cascade", "materialize")? ==
+        "drop cluster replica if exists NAME cascade"
+}
+
+test "Materialize sources and sinks classify object references only through the payload boundary" {
+    let source = "create source news in cluster other from kafka connection broker (topic 'News') format json with (size 'xsmall')"
+    let issues = cp_object_issues(source, "materialize")?
+    assert cp_test_fixed(source, issues, "LINT_CP_001") ==
+        "CREATE SOURCE news IN CLUSTER other FROM KAFKA CONNECTION broker (topic 'News') FORMAT json with (size 'xsmall')"
+    assert cp_test_fixed(source, issues, "LINT_CP_002") ==
+        "create source NEWS in cluster OTHER from kafka connection BROKER (topic 'News') format json with (size 'xsmall')"
+    assert cp_test_fixed(source, issues, "LINT_CP_003") == source
+    let sink = "create sink news_sink from quotes into kafka connection broker (topic 'News') format json envelope debezium"
+    assert cp_test_upper(sink, "materialize")? ==
+        "create sink NEWS_SINK from QUOTES into kafka connection broker (topic 'News') format json envelope debezium"
+    assert cp_test_upper("show indexes in cluster other where name not like 'MZ%'", "materialize")? ==
+        "show indexes in cluster OTHER where NAME not like 'MZ%'"
+}
+
+test "Materialize limits quoted keyword casing to validated instance size slots" {
+    let sql = "alter source if exists src set (size '3xsmall'); select '3xsmall' as size from src"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER SOURCE IF EXISTS src SET (SIZE '3XSMALL'); SELECT '3xsmall' AS size FROM src"
+    let start = sql.find("'3xsmall'")?
+    assert issues.any { issue => issue.code == "LINT_CP_001" && issue.span == .Some(Span { start, end: start + 9 }) }
+    assert cp_test_upper("alter source if exists src set (size medium)", "materialize")? ==
+        "alter source if exists SRC set (size medium)"
+}
+
+test "Materialize composite attributes are references with independently styled types" {
+    let sql = "create type rec as (name text, amount numeric(8,2), created timestamp with time zone)"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create type REC as (NAME text, AMOUNT numeric(8,2), CREATED timestamp with time zone)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create type rec as (name TEXT, amount NUMERIC(8,2), created TIMESTAMP WITH TIME ZONE)"
+    assert cp_test_upper_aliases(sql, "materialize")?.is_empty()
+    assert cp_test_upper("create type mapping as map (key_type = text, value_type = int)", "materialize")? ==
+        "create type MAPPING as map (KEY_TYPE = text, VALUE_TYPE = int)"
+}
+
+test "Materialize COPY and cursor commands respect opaque options and embedded queries" {
+    let sql = "copy (select id from src) to stdout with (format binary); copy (subscribe name) to stdout"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "COPY (SELECT id FROM src) TO STDOUT WITH (format binary); COPY (SUBSCRIBE name) TO STDOUT"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "copy (select ID from SRC) to stdout with (format binary); copy (subscribe NAME) to stdout"
+    assert cp_test_upper("declare c cursor for subscribe some_view; fetch all c with (timeout='1s')", "materialize")? ==
+        "declare C cursor for subscribe some_view; fetch all C with (timeout='1s')"
+    assert cp_test_upper("create index ix in cluster other on tbl(upper(name))", "materialize")? ==
+        "create index IX in cluster OTHER on TBL(upper(name))"
+}

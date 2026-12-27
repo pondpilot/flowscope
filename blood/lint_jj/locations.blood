@@ -34,19 +34,28 @@ priv fn jj_scan(sql: str, input: str, dialect: str, project: bool) -> (bool, Opt
             continue
         }
         let b = input.byte(i)
-        let (end, kind) = lint_read_token(input[..limit], i, dialect, prev)
+        // In unrendered ANSI input a hash starts a line comment, unless
+        // it belongs to a Jinja comment delimiter. Keep the two braces
+        // visible so the fallback reports the correct edge of the tag.
+        let (end, kind) = if !project && dialect == "ansi" && b == '#' &&
+            (left == '{' || (i + 1 < limit && input.byte(i + 1) == '}')) {
+            (i + 1, "symbol")
+        } else {
+            lint_read_token(input[..limit], i, dialect, prev)
+        }
         if end == limit && lex_unterminated(input[i..end], kind, dialect) { return (false, .None) }
         // sqlparser tokenizes executable comments at the column of the
         // opening slash. The version prefix consumes no projected columns.
-        if resume == 0 && kind == "comment" && (dialect == "mysql" || dialect == "generic") &&
-            input[i..end].starts_with("/*!") && input[i..end].ends_with("*/") && end >= i + 5 {
-            after_hint = pos
-            lint_advance_location(sql, input[i..end], mut after_hint)
-            resume = end
-            limit = end - 2
-            i += 3
-            while i < limit && std.text.is_ascii_digit(input.byte(i)) { i += 1 }
-            continue
+        if resume == 0 && kind == "comment" && b == '/' && end >= i + 5 {
+            let body = lex_executable_body(input, i, dialect)
+            if body != i {
+                after_hint = pos
+                lint_advance_location(sql, input[i..end], mut after_hint)
+                resume = end
+                limit = end - 2
+                i = body
+                continue
+            }
         }
         prev = lex_previous(b, kind)
         let before = pos
@@ -59,8 +68,12 @@ priv fn jj_scan(sql: str, input: str, dialect: str, project: bool) -> (bool, Opt
         i = end
         if !before.valid || !pos.valid || before.offset >= pos.offset { continue }
         mapped = true
-        if within.is_none() {
-            within = jj_token_span(sql, sql[before.offset..pos.offset], before.offset)
+        let text = sql[before.offset..pos.offset]
+        // A nested JSON object has adjacent closing braces but no opening
+        // tag. Mapped tokens may legitimately cover only the closing edge.
+        if within.is_none() && (project || kind != "string" ||
+            text.contains("{{") || text.contains("{%") || text.contains("{#")) {
+            within = jj_token_span(sql, text, before.offset)
         }
         if pair.is_none() && left == '{' && (right == '{' || right == '%' || right == '#') &&
             jj_bad_after(sql, pos.offset) {

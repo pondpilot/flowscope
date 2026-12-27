@@ -1,0 +1,163 @@
+namespace flowscope
+
+test "LT01 keeps the same equal length alternatives across fix passes" {
+    let first = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":1}}"#)?
+    let two = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":2}}"#)?
+    let defaults = lint_test_selection("LINT_LT_001")?
+    let input = "SELECT  a, {% if true %}x{% elif false %}z  +  1{% else %}m  +  2{% endif %} FROM t;\r\n"
+    let primary = input.replace("SELECT  a", "SELECT a")
+    let both = primary.replace("z  +  1", "z + 1")
+    let all = both.replace("m  +  2", "m + 2")
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let reports = lint_source(input, "ansi", two, template)
+        let pos = input.find("z  +")? + 1
+        assert reports.len() == 3 && reports[1].span == .Some(Span { start: pos, end: pos + 2 })
+        assert reports[2].span == .Some(Span { start: pos + 3, end: pos + 5 })
+        for (cfg, fixed, count) in [
+            (first.clone(), primary.clone(), 1u64), (two.clone(), both.clone(), 3u64),
+            (defaults.clone(), all.clone(), 5u64),
+        ] {
+            assert lint_source(input, "ansi", cfg, template).len() == count
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(input, "ansi", cfg, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", cfg, options, template).changed
+            }
+            assert lint_source(fixed, "ansi", cfg, template).is_empty()
+        }
+    }
+}
+
+test "LT01 excludes empty arms and never visits beyond the requested render budget" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let two = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":2}}"#)?
+    let empty = "SELECT a, {% if true %}x{% elif false %}{% elif false %}     {% else %}b  +  1{% endif %} FROM t;\r\n"
+    let fixed = empty.replace("b  +  1", "b + 1")
+    assert lint_source(empty, "ansi", two, template).len() == 2
+    assert fix_sql(empty, "ansi", two, FixOptions {}, template).sql == fixed
+    assert !fix_sql(fixed, "ansi", two, FixOptions {}, template).changed
+    let arm = "{% if false %}, b  +  1{% endif %}"
+    let styled = arm.replace("b  +  1", "b + 1")
+    let sql = "SELECT a"
+    for _ in 0..12 { sql.push(arm) }
+    sql.push(" FROM t;\n")
+    for (raw, covered) in [
+        ("{}", 4u64), (r#"{"core":{"render_variant_limit":0}}"#, 0u64),
+        (r#"{"core":{"render_variant_limit":2}}"#, 1u64), (r#"{"core":{"render_variant_limit":30}}"#, 9u64),
+    ] {
+        let config = lint_test_selection("LINT_LT_001", raw)?
+        let expected = "SELECT a"
+        for i in 0..12 { expected.push(if i < covered { styled } else { arm }) }
+        expected.push(" FROM t;\n")
+        assert lint_source(sql, "ansi", config, template).len() == covered * 2
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == expected
+        assert !fix_sql(expected, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "LT01 protects unrendered source and alternate string and comment content" {
+    let config = lint_test_selection("LINT_LT_001")?
+    let first = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":1}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for branch in [
+            r#"{% if true %}x{% else %}{{ "'" }}q  +  1{{ "'" }}{% endif %}"#,
+            r#"{% if true %}x{% else %}{{ '"' }}q+1{{ '"' }}{% endif %}"#,
+            r#"{% if false %}{{ "/*" }}q  +  1 */ y{% else %}x{% endif %}"#,
+            "{% if true %}x{% else %}{{ '--' }}q+1\r\ny{% endif %}",
+            "{% if true %}x{% else %}1  +  {{ missing }}{% endif %}",
+            "{% for item in [] %}b+1, {% endfor %}x",
+        ] {
+            let input = "SELECT  a, $branch FROM t;\r\n"
+            let fixed = "SELECT a, $branch FROM t;\r\n"
+            for cfg in [config.clone(), first.clone()] {
+                let issues = lint_source(input, "ansi", cfg, template)
+                assert issues.len() == 1 && issues[0].span == .Some(Span { start: 6, end: 8 })
+                for unsafe in [false, true] {
+                    let options = FixOptions { include_unsafe: unsafe }
+                    assert fix_sql(input, "ansi", cfg, options, template).sql == fixed
+                    assert !fix_sql(fixed, "ansi", cfg, options, template).changed
+                }
+            }
+        }
+    }
+    let input = "SELECT  'q  +  1', a+1 FROM t;\r\n"
+    let fixed = "SELECT 'q  +  1', a + 1 FROM t;\r\n"
+    for cfg in [config, first] {
+        assert fix_sql(input, "ansi", cfg, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "ansi", cfg, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "LT01 uses each visited branch's call and alias roles for bracket spacing" {
+    let config = lint_test_selection("LINT_LT_001")?
+    let first = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":1}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (input, before, after, count) in [
+            ("SELECT a, {% if true %}x{% else %}COUNT  ( x ){% endif %} FROM t;\n", "COUNT  ( x )", "COUNT(x)", 3u64),
+            ("SELECT a FROM {% if false %}f( x ){% else %}y{% endif %} AS o;\n", "f( x )", "f(x)", 2u64),
+            ("SELECT a FROM t {% if false %}alias( x ){% else %}y{% endif %};\n", "alias( x )", "alias (x)", 3u64),
+            ("CREATE VIEW {% if false %}foo( x ){% else %}mytbl{% endif %} AS SELECT x FROM t;\n", "foo( x )", "foo (x)", 3u64),
+        ] {
+            let fixed = input.replace(before, after)
+            let issues = lint_source(input, "ansi", config, template)
+            assert issues.len() == count
+            if after.contains(" (") {
+                let at = input.find("( x )")?
+                assert issues[0].span == .Some(Span { start: at, end: at + 1 })
+                assert issues[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+            }
+            assert lint_source(input, "ansi", first, template).is_empty()
+            assert lint_source(fixed, "ansi", config, template).is_empty()
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert !fix_sql(input, "ansi", first, options, template).changed
+                assert fix_sql(input, "ansi", config, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", config, options, template).changed
+            }
+        }
+    }
+}
+
+test "LT01 withholds a bracket edit when valid alternative prefixes disagree" {
+    let config = lint_test_selection("LINT_LT_001")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (yes, no) in [("t ", "schema."), ("schema.", "t ")] {
+        let prefix = "{% if true %}$yes{% else %}$no{% endif %}"
+        let input = "SELECT a FROM {% if true %}y{% else %}${prefix}f ( x ){% endif %};\n"
+        let fixed = input.replace("f ( x )", "f (x)")
+        let found = lint_source(fixed, "ansi", config, template)
+        let at = fixed.find("f (x)")? + 1
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+        assert found[0].autofix.is_none()
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, "ansi", config, options, template).sql == fixed
+            assert !fix_sql(fixed, "ansi", config, options, template).changed
+        }
+    }
+}
+
+test "LT01 protects reversed literal ranges in a repeated branch" {
+    let config = lint_test_selection("LINT_LT_001")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for branch in [
+            r#"{% if i == 2 %}q  +  1{{ "'" }}{% else %}{{ "'" }}{% endif %}{% endfor %} AS z"#,
+            r#"{% if i == 2 %}q+1{{ "*/" }}{% else %}{{ "/*" }}{% endif %}{% endfor %} z"#,
+            "{% if i == 2 %}q  +  1\r\n{% else %}{{ '--' }}{% endif %}{% endfor %} z",
+        ] {
+            let input = "SELECT  a, {% if true %}x{% else %} {% for i in [1,2] %}$branch{% endif %} FROM t;\r\n"
+            let fixed = input.replace("SELECT  a", "SELECT a")
+            let reports = lint_source(input, "ansi", config, template)
+            assert reports.len() == 1 && reports[0].span == .Some(Span { start: 6, end: 8 })
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(input, "ansi", config, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", config, options, template).changed
+            }
+        }
+    }
+}

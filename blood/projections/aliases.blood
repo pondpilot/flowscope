@@ -1,15 +1,17 @@
 namespace flowscope
 
 priv fn projection_supports_lateral(dialect: str) -> bool {
-    dialect is "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive" | "snowflake"
+    dialect is "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive" | "snowflake" | "sparksql"
 }
 
 // SQLParser decodes single-quoted aliases and fields after a dot. Use the
 // formatter's raw mode so quotes and backslashes are decoded exactly once.
-priv fn projection_alias_name(token: Token, dialect: str) -> str {
-    if !fmt_plain_string(token) { return unquote(token.text) }
+priv fn projection_alias_name(token: Token, dialect: view str) -> str {
+    let national = dialect_family(dialect) == "mssql" && token.kind == "string" &&
+        token.text.len() >= 3 && token.upper.starts_with("N'") && token.text.ends_with("'")
+    if !national && !fmt_plain_string(token) { return unquote(token.text) }
     let name = ""
-    fmt_string_body(mut name, token, 0, false, dialect, .None, true)
+    fmt_string_body(mut name, token, if national { 1 } else { 0 }, false, dialect, .None, true)
     move name
 }
 
@@ -24,6 +26,13 @@ priv fn projection_aliases(mut ctx: Context, tokens: Vec<Token>, item: Projectio
         let key = normalize_identifier(ctx.reg, ident)
         if !aliases.contains(key) { continue }
         if lateral {
+            // Spark resolves a matching input field before the lateral
+            // alias. Only a declared schema or projection establishes it.
+            if ctx.reg.dialect == "sparksql" && !ctx.scopes.is_empty() &&
+                (ctx.scopes[ctx.scopes.len() - 1].relations.any { r =>
+                    (r.exposed.is_some() || r.kind == "cte" || schema_is_imported(ctx.reg, r.canonical) ||
+                        schema_is_ddl_seeded(ctx.reg, r.canonical)) && column_candidate(ctx, r, key, false)
+                }) { continue }
             let _ = used.insert(key)
         } else {
             let dialect = if ctx.requested_dialect.is_empty() { ctx.reg.dialect } else { ctx.requested_dialect }

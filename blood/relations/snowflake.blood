@@ -1,0 +1,79 @@
+namespace flowscope
+
+// A directed join's FIRST/LAST argument is a scan order hint. Reuse the
+// complete predicate grammar so FIRST(x) in a comparison stays an operand.
+priv fn rel_snow_predicate_end(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start == 0 || end < start + 6 || !(t[end - 4].upper is "FIRST" | "LAST") { return end }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "snowflake" }
+    if !(val_join_constraint(mut p) ?? false) || p.i != end - 4 { return end }
+    if (try val_snow_join_order(mut p)).is_ok() && p.i == end { end - 4 } else { end }
+}
+
+priv struct RelSnowResample {
+    priv start: u64
+    priv columns: Vec<Span> = []
+    priv metadata: Vec<(u64, u64)> = []
+}
+
+// RESAMPLE follows the complete input, including its alias. A column
+// list on an alias named resample does not introduce a transformation.
+priv fn rel_snow_resample(t: Vec<Token>, start: u64, end: u64) -> Option<RelSnowResample> {
+    if start + 4 >= end || t[end - 1].text != ")" { return .None }
+    let i = start
+    while i + 3 < end {
+        if i > start && t[i].word("RESAMPLE") && t[i + 1].text == "(" && t[i + 2].word("USING") &&
+            !(t[i - 1].upper is "." | "AS") {
+            let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect: "snowflake" }
+            let columns: Vec<Span> = []
+            let metadata: Vec<(u64, u64)> = []
+            let parsed = try val_snow_resample(mut p, { field => columns.push(field) },
+                { function, label => metadata.push((function, label)) })
+            if parsed.is_ok() && p.i == end && !columns.is_empty() {
+                return .Some(RelSnowResample { start: i, columns, metadata })
+            }
+        }
+        i = infer_step(t, i, end)
+    }
+    .None
+}
+
+// Only the immediately preceding source is resampled, even when another
+// member of the same join exposes the same time or partition column.
+priv fn rel_snow_metadata(mut ctx: Context, t: Vec<Token>, spec: RelSnowResample, before: u64) {
+    if ctx.scopes.is_empty() || !ctx.column_lineage { return }
+    let depth = ctx.scopes.len() - 1
+    let fields: Vec<ColumnRef> = []
+    let owner: Option<str> = .None
+    let time_type: Option<str> = .None
+    if ctx.scopes[depth].relations.len() == before + 1 {
+        let relation = ctx.scopes[depth].relations[before]
+        let qualifier = relation.alias.clone() ?? simple_name(relation.canonical)
+        owner = .Some(relation.alias.clone() ?? relation.canonical.clone())
+        for span in spec.columns {
+            let name = expr_identifier_name(t, span.end - 1, "snowflake")
+            if span.start + 1 < span.end {
+                let q = rel_table_name(t, span.start, span.end - 2, "snowflake")
+                if normalize_table(ctx.reg, q) != normalize_table(ctx.reg, qualifier) &&
+                    (relation.alias.is_some() || normalize_table(ctx.reg, q) != normalize_table(ctx.reg, relation.canonical)) {
+                    return
+                }
+            }
+            if span == spec.columns[0] { time_type = projection_relation_type(ctx, relation, name) }
+            fields.push(rel_column_ref(relation, name))
+        }
+    }
+    for field in fields {
+        let .Some(table) = resolve_column(ctx, field) else { continue }
+        if table.kind != "cte" { record_source_column(mut ctx, table.canonical, field.column, .None) }
+    }
+    for (function, label) in spec.metadata {
+        let name = projection_alias_name(t[label], "snowflake")
+        let generated = t[function].word("IS_GENERATED")
+        let data_type: Option<str> = if generated { .Some("BOOLEAN") } else { time_type.clone() }
+        let sources: Vec<ColumnRef> = if generated { fields.clone() }
+            else if !fields.is_empty() { [fields[0].clone()] } else { [] }
+        if owner.is_some() { column_bind_alias(mut ctx, owner, name, sources.clone()) }
+        column_bind_alias(mut ctx, .None, name, move sources)
+        rel_generated_field(mut ctx, name, data_type, owner)
+    }
+}

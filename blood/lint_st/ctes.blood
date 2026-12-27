@@ -4,46 +4,102 @@ priv fn st_key(token: Token) -> str {
     upper(unquote(token.text))
 }
 
-// Non-delimiter tokens outside all parsed statements indicate individual
-// statement parsing, e.g. recovery after a syntax error or a T-SQL GO batch.
-priv fn st_separate_statements(doc: LintInput) -> bool {
-    let index: u64 = 0
-    for t in doc.tokens {
-        if t.text == ";" { continue }
-        while index < doc.spans.len() && t.start >= doc.spans[index].end { index += 1 }
-        if index == doc.spans.len() || t.start < doc.spans[index].start { return true }
+// A TABLE operand in a function argument can be parsed as two
+// identifiers. Only a table reference counts as a use for ST03.
+priv fn st_table_operand_ref(doc: LintInput, scope: u64, at: u64) -> bool {
+    let t = doc.tokens
+    if doc.dialect == "generic" || scope + 2 != at || t[scope].text != "(" || !t[at - 1].word("TABLE") {
+        return true
     }
-    false
+    if doc.dialect == "flink" { return true }
+    if dialect_family(doc.dialect) is "postgres" | "duckdb" | "redshift" {
+        if scope == 0 || t[scope - 1].word("IN") { return true }
+        if doc.dialect == "redshift" && (t[scope - 1].word("EXISTS") ||
+            scope > 1 && st_comparison_op(t[scope - 2])) { return true }
+        return !am_argument_list(doc, scope)
+    }
+    // A destination column list can precede an INSERT's source query.
+    scope > 0 && (t[scope - 1].upper is "AS" | "FROM" | "JOIN" | ")")
+}
+
+// Unqualified relation names can bind to an existing or newly extracted
+// CTE. Keep positions to distinguish references inside its own definition.
+// A fix must preserve all possible bindings, including references that
+// the diagnostic grammar treats as function arguments.
+priv fn st_table_refs(
+    t: Vec<Token>, scopes: StScopes, dialect: str, arguments: Set<u64> = [], capture_end: u64 = 0
+) -> Map<str, Vec<u64>> {
+    let refs: Map<str, Vec<u64>> = Map.new()
+    for (_, at) in scopes.table_operands {
+        if !arguments.contains(at) { refs.push_entry(st_key(t[at]), at) }
+    }
+    for query in scopes.selects {
+        st_source_refs(t, query.sources, dialect, mut refs)
+        // EXISTS(SELECT x, y FROM a) may split at the comma in the
+        // lint grammar. Hoisting a new CTE called a would still capture
+        // the native query's table. Follow both scopes for edits.
+        if query.end < capture_end && t[query.end].text == "," && t[query.at].word("SELECT") &&
+            st_argument_call(t.view_of(), query.scope, dialect) {
+            let full = st_select(t, query.at, query.scope, capture_end, dialect)
+            st_source_refs(t, full.sources, dialect, mut refs)
+        }
+    }
+    // Pipe joins belong to the stream rather than its input SELECT.
+    for stage in scopes.pipe_stages {
+        let .Some(item) = query_pipe_join(t, stage, dialect) else { continue }
+        let sources: Vec<StSource> = []
+        st_sources(t, item.start, item.end, 0, dialect, mut sources)
+        st_source_refs(t, sources, dialect, mut refs)
+    }
+    for (start, end) in scopes.dml { st_dml_refs(t, start, end, dialect, mut refs) }
+    move refs
+}
+
+priv fn st_source_refs(t: Vec<Token>, sources: Vec<StSource>, dialect: str, mut refs: Map<str, Vec<u64>>) {
+    for source in sources {
+        if st_mssql_rowset_table(t, source.start, source.close, source.constraint, dialect) is .Some(path) {
+            if path.end == path.start + 1 { refs.push_entry(st_key(t[path.start]), path.start) }
+            continue
+        }
+        // A schema-qualified relation or a table function with the same
+        // final name does not resolve to this CTE.
+        if source.table.is_empty() || source.close < source.constraint { continue }
+        if dialect == "sqlite" {
+            // SQLite also permits single-quoted table and schema names.
+            if source.start + 1 < source.constraint && t[source.start + 1].text == "." { continue }
+        } else if st_qualified_end(t, source.start, source.constraint, dialect) != source.start + 1 { continue }
+        refs.push_entry(upper(source.table), source.start)
+    }
 }
 
 // Each WITH clause sees references from its body and all its CTE definitions,
-// including recursive and nested subqueries. Match only relation names.
+// including recursive and nested subqueries.
 priv fn st_unused_ctes(
-    t: Vec<Token>, start: u64, end: u64, scopes: StScopes, index: u64, reparsed: bool, mut issues: Vec<Issue>
+    doc: LintInput, scopes: StScopes, index: u64, mut issues: Vec<Issue>
 ) {
-    if !(t[start].upper is "WITH" | "SELECT" | "FROM" | "INSERT" | "CREATE" | "DELETE" | "(") { return }
-    let refs: Map<str, Vec<u64>> = Map.new()
-    for query in scopes.selects {
-        for source in query.sources {
-            if source.end < source.constraint && (t[source.end].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") {
-                continue
-            }
-            if !source.table.is_empty() { refs.push_entry(upper(source.table), source.start) }
-        }
+    let t = doc.tokens
+    for range in scopes.scalar_queries {
+        let span = st_span(t, range.start, range.end)
+        let issue = st_issue(doc, index, "LINT_ST_003", doc.sql[span.start..span.end])
+        issue.span = .Some(span)
+        issues.push(move issue)
     }
-    // WITH may prefix an UPDATE or DELETE, whose FROM/USING relations
-    // belong to the DML statement itself rather than a SELECT.
-    let dml = false
-    for i in start..end {
-        if t[i].depth != t[start].depth { continue }
-        if t[i].upper is "UPDATE" | "DELETE" { dml = true }
-        if !dml || !(t[i].upper is "UPDATE" | "FROM" | "JOIN" | "USING") { continue }
-        let last = qualified_end(t, i + 1)
-        if last > i + 1 && last <= end { refs.push_entry(st_key(t[last - 1]), i + 1) }
+    if scopes.ctes.is_empty() { return }
+    let arguments: Set<u64> = []
+    for (scope, at) in scopes.table_operands {
+        if (scopes.insert_sources.any { source => source.start == scope }) { continue }
+        if !st_table_operand_ref(doc, scope, at) { let _ = arguments.insert(at) }
     }
+    let refs = st_table_refs(t, scopes, doc.dialect, arguments)
     for cte in scopes.ctes {
-        if cte.context is .JoinCondition | .Other { continue }
-        if t[start].word("DELETE") && cte.context != .Relation { continue }
+        // Data-modifying CTEs run for their side effects even when no
+        // relation refers to their output (e.g. a PostgreSQL DELETE).
+        let modifies = for i in cte.open + 1..cte.close {
+            if t[i].depth != t[cte.open].depth + 1 { continue }
+            if t[i].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE" { break true }
+            if t[i].upper is "SELECT" | "VALUES" | "TABLE" { break false }
+        } else { false }
+        if modifies { continue }
         let name = unquote(t[cte.name].text)
         let used = false
         if refs.get_view(upper(name)) is .Some(positions) {
@@ -55,14 +111,70 @@ priv fn st_unused_ctes(
             }
         }
         if used { continue }
-        let issue = st_issue(index, "LINT_ST_003", "CTE '$name' is defined but never referenced.")
-        // In recovery mode the parser's local identifier offsets can fail
-        // Rust's statement-range guard. Such findings have no source span.
-        let offset = t[start].start
-        if !reparsed || t[cte.name].start - offset >= offset {
-            issue.span = .Some(t[cte.name].span())
-        }
+        let issue = st_issue(doc, index, "LINT_ST_003", t[cte.name].text)
+        issue.span = .Some(t[cte.name].span())
         issues.push(move issue)
+    }
+}
+
+// DML targets and FROM/USING lists are outside the SELECT visitor. A
+// comma starts another table only while reading the relation list.
+priv fn st_dml_refs(t: Vec<Token>, start: u64, end: u64, dialect: str, mut refs: Map<str, Vec<u64>>) {
+    if t[start].word("INSERT") && (dialect_family(dialect) is "databricks" | "hive") {
+        let at = lint_insert_target(t, start, end, dialect)
+        if at < end && qualified_end(t, at) == at + 1 { refs.push_entry(st_key(t[at]), at) }
+        return
+    }
+    let first = start
+    let mssql = dialect_family(dialect) == "mssql"
+    if mssql {
+        first = st_mssql_dml_target(t, start, end, dialect)
+        if first >= end { return }
+        let target = ValParser { t: t.view_of()[..end], i: first, sql: "", dialect, lint_extensions: true }
+        if (try val_mssql_provider(mut target)) is .Ok(provider) && provider.0 {
+            if provider.1 is .Some(name) && name.end == name.start + 1 { refs.push_entry(st_key(t[name.start]), name.start) }
+        } else if st_qualified_end(t, first, end, dialect) == first + 1 {
+            refs.push_entry(st_key(t[first]), first)
+        }
+    }
+    let tables = false
+    let skip = first
+    for i in first..end {
+        if i < skip || t[i].depth != t[start].depth { continue }
+        let target = (i == start && t[i].word("UPDATE")) || t[i].word("INTO")
+        if mssql && t[start].word("MERGE") && t[i].word("WHEN") {
+            let p = ValParser { t: t.view_of()[..end], sql: "", i, dialect, lint_extensions: true }
+            if (try val_merge_clauses(mut p)).is_ok() &&
+                (try val_mssql_output_ranges(mut p)) is .Ok((.Some(path), _)) && path.end == path.start + 1 {
+                refs.push_entry(st_key(t[path.start]), path.start)
+            }
+            break
+        }
+        if t[i].upper is "SELECT" | "VALUES" | "WHERE" | "WHEN" | "RETURNING" { break }
+        if t[i].word("SET") { tables = false }
+        if t[i].upper is "FROM" | "USING" { tables = true }
+        if !target && !(tables && (t[i].upper is "FROM" | "USING" | "," | "JOIN")) { continue }
+        let at = i + 1
+        if at < end && (t[at].upper is "ONLY" | "LATERAL") { at += 1 }
+        if lint_odbc_source(t, at, end, dialect) is .Some(escape) {
+            let grouped: Vec<StSource> = []
+            st_sources(t, escape.start, escape.end, 0, dialect, mut grouped)
+            st_source_refs(t, grouped, dialect, mut refs)
+            skip = escape.end + 1
+            continue
+        }
+        if (!target || t[i].word("UPDATE")) && at < end && t[at].text == "(" {
+            let grouped: Vec<StSource> = []
+            st_sources(t, at, std.num.min(matching_paren(t, at) + 1, end), 0, dialect, mut grouped)
+            // USING (columns) is also parenthesized, but has no JOINs.
+            if (grouped.any { source => source.join }) { st_source_refs(t, grouped, dialect, mut refs) }
+            continue
+        }
+        if at >= end || st_qualified_end(t, at, end, dialect) != at + 1 { continue }
+        let factor = !target || t[i].word("UPDATE") && dialect_family(dialect) == "mysql"
+        if factor && at + 1 < end && t[at + 1].text == "(" &&
+            al_rf_mssql_hint_end(t, at + 1, end, dialect) == at + 1 { continue }
+        refs.push_entry(st_key(t[at]), at)
     }
 }
 
@@ -74,39 +186,79 @@ priv fn st_enclosing_cte(ctes: Vec<StCte>, pos: u64) -> Option<StCte> {
     found
 }
 
-// Order flows backwards from a wildcard set operation through the CTE graph.
-// Key by the declaration token so nested WITH scopes can shadow a name.
-priv fn st_sensitive_ctes(t: Vec<Token>, scopes: StScopes) -> Set<u64> {
-    let wildcard_sets: Set<u64> = []
-    for query in scopes.selects {
-        if !query.in_set { continue }
-        for item in query.items {
-            if item.band == 0 { let _ = wildcard_sets.insert(query.scope) }
-        }
-    }
-    if wildcard_sets.is_empty() || scopes.ctes.is_empty() { return [] }
+// Keep the declaration token so nested WITH scopes can shadow a name.
+priv fn st_cte_declarations(t: Vec<Token>, ctes: Vec<StCte>) -> Map<str, Vec<StCte>> {
     let declarations: Map<str, Vec<StCte>> = Map.new()
-    for cte in scopes.ctes {
-        declarations.push_entry(st_key(t[cte.name]), cte)
+    for cte in ctes { declarations.push_entry(st_key(t[cte.name]), cte) }
+    move declarations
+}
+
+priv fn st_cte_reference(
+    t: Vec<Token>, at: u64, declarations: Map<str, Vec<StCte>>, string_name: bool = false
+) -> Option<StCte> {
+    if declarations.is_empty() || at >= t.len() || (!t[at].ident() && !string_name) ||
+        (at + 1 < t.len() && t[at + 1].text == ".") { return .None }
+    let .Some(candidates) = declarations.get_view(st_key(t[at])) else { return .None }
+    let target: Option<StCte> = .None
+    for cte in candidates.view_of() {
+        if cte.with_at < at && at < cte.scope_end { target = .Some(cte) }
     }
+    target
+}
+
+// Order flows backwards from a wildcard set operation through the CTE graph.
+priv fn st_sensitive_ctes(
+    t: Vec<Token>, scopes: StScopes, declarations: Map<str, Vec<StCte>>, tables: Vec<StSelect>, mut direct: Set<u64>
+) -> Set<u64> {
+    let wildcards: Set<u64> = []
+    if scopes.ctes.is_empty() { return [] }
+    // A wildcard inside a derived table also belongs to the containing
+    // set operand. Its siblings in other set operands are independent.
+    let next = t.len()
+    let i = scopes.selects.len()
+    while i > 0 {
+        i -= 1
+        let query = scopes.selects[i]
+        if (query.items.any { item => item.band == 0 }) { next = query.at }
+        if next < query.end { let _ = wildcards.insert(query.at) }
+    }
+    if wildcards.is_empty() { return [] }
     let dependencies: Map<u64, Vec<u64>> = Map.new()
     let pending: Vec<u64> = []
+    // A set expression and a SELECT with a wildcard must both contain
+    // the reference. Either can be the outer node, e.g. SELECT * FROM
+    // (SELECT a,b FROM q UNION ALL SELECT x,y FROM u).
     let set_end: u64 = 0
+    let wildcard_end: u64 = 0
     for query in scopes.selects {
-        if query.in_set && wildcard_sets.contains(query.scope) { set_end = std.num.max(query.end, set_end) }
+        if query.in_set { set_end = std.num.max(query.end, set_end) }
+        if wildcards.contains(query.at) { wildcard_end = std.num.max(query.end, wildcard_end) }
         let owner = st_enclosing_cte(scopes.ctes, query.at)
         for source in query.sources {
             if source.table.is_empty() { continue }
-            let .Some(candidates) = declarations.get_view(upper(source.table)) else { continue }
-            let target: Option<u64> = .None
-            for cte in candidates.view_of() {
-                if cte.with_at < query.at && query.at < cte.scope_end { target = .Some(cte.name) }
+            let .Some(target) = st_cte_reference(t, source.start, declarations) else { continue }
+            let name = target.name
+            if query.at < set_end && query.at < wildcard_end {
+                pending.push(name)
+                if t[name].upper == t[source.start].upper { let _ = direct.insert(name) }
             }
-            let .Some(name) = target else { continue }
-            if query.at < set_end { pending.push(name) }
-            if owner is .Some(cte) { dependencies.push_entry(cte.name, name) }
+            if owner is .Some(cte) && wildcards.contains(query.at) { dependencies.push_entry(cte.name, name) }
         }
     }
+    for table in tables {
+        if !table.in_set || !(scopes.selects.any { parent =>
+            parent.at < table.at && table.at < parent.end && wildcards.contains(parent.at)
+        }) { continue }
+        let ref = table.tail - 1
+        let .Some(cte) = st_cte_reference(t, ref, declarations) else { continue }
+        pending.push(cte.name)
+        if t[cte.name].upper == t[ref].upper { let _ = direct.insert(cte.name) }
+    }
+    st_dependency_closure(move pending, dependencies)
+}
+
+// Resolve transitive dependencies once, including recursive CTEs.
+priv fn st_dependency_closure(move pending: Vec<u64>, dependencies: Map<u64, Vec<u64>>) -> Set<u64> {
     let sensitive: Set<u64> = []
     while pending.try_pop() is .Some(name) {
         if !sensitive.insert(name) { continue }

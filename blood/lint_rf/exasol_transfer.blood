@@ -1,0 +1,43 @@
+namespace flowscope
+
+// An IMPORT can be a complete statement or a derived relation. Its
+// INTO list declares columns, whereas TABLE and AT introduce object
+// names. String connections, scripts' parameter keys and file options
+// do not name columns of the surrounding query.
+priv fn rf_exasol_transfer(t: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let export = t[first].word("EXPORT")
+    let i = first + 1
+    if i >= end { return }
+    if export && t[i].text == "(" {
+        // The source query is visited separately in its own scope.
+        i = rf_close(t, i, end) + 1
+    } else if export || t[i].word("INTO") {
+        if !export { i += 1 }
+        if i >= end { return }
+        if !export && t[i].text == "(" {
+            let close = rf_close(t, i, end)
+            for (item, stop) in ddl_items(t, i, rules.dialect) {
+                if item >= stop || stop > close { continue }
+                if t[item].word("LIKE") { let _ = rf_relation_path(t, item + 1, stop, rules, mut out) }
+                else if t[item].ident() { rf_candidate(t[item], .Other, rules, mut out) }
+            }
+            i = close + 1
+        } else {
+            i = rf_relation_path(t, i, end, rules, mut out)
+            i = rf_name_list(t, i, end, rules, mut out)
+        }
+    }
+    if i >= end || !(t[i].upper is "FROM" | "INTO") { return }
+    i += 1
+    while i + 1 < end {
+        if t[i].depth != t[first].depth { i += 1; continue }
+        if t[i].word("WITH") { break }
+        if (t[i].upper is "AT" | "TABLE" | "SCRIPT") && t[i + 1].ident() {
+            let table = t[i].word("TABLE")
+            i = rf_relation_path(t, i + 1, end, rules, mut out)
+            if table { i = rf_name_list(t, i, end, rules, mut out) }
+        } else if am_pair(t, i, end, "ERRORS", "INTO") && i + 2 < end && !(t[i + 2].upper is "CSV" | "LOCAL") {
+            i = rf_relation_path(t, i + 2, end, rules, mut out)
+        } else { i += 1 }
+    }
+}

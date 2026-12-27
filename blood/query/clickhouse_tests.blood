@@ -1,0 +1,242 @@
+namespace flowscope
+
+test "ClickHouse unnamed WITH items retain scalar inputs without creating column names" {
+    let sql = "WITH 1, x + ghost, (SELECT max(n) FROM aux), a AS {label:Identifier}, b AS bound SELECT ghost,bound FROM src"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+    let ctx = query_test_context("clickhouse")
+    let cols = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["aux", "src"]
+    assert cols.map { c => c.name.clone() } == ["ghost", "bound"]
+    assert query_source_flow(ctx, "src", "ghost", "ghost") && query_source_flow(ctx, "src", "b", "bound")
+    assert !query_source_flow(ctx, "src", "x", "ghost")
+    let names = items_scoped_names("clickhouse", "WITH 1, x + ghost, b AS bound SELECT gh|")
+    assert !names.contains("ghost")
+    assert items_test_top(items_scoped("clickhouse", "WITH 1, x + ghost, b AS bound SELECT bou|"), "bound")
+}
+
+test "ClickHouse commas before keyword columns keep the SELECT and source separate" {
+    for (sql, field) in [
+        ("SELECT x, from + y AS k FROM src", "from"),
+        ("SELECT 1, except, x FROM src", "except"),
+        ("SELECT 1, explain FROM src", "explain"),
+        ("SELECT 1, from[1] AS k FROM src", "from"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+        let ctx = query_test_context("clickhouse")
+        let _ = query_test_sql(mut ctx, sql)
+        let output = if field == "from" { "k" } else { field }
+        assert query_source_flow(ctx, "src", field, output)
+    }
+    let explain = "SELECT 1, explain FROM (EXPLAIN SELECT x FROM src)"
+    assert extract_tables(parse_sql_with_dialect(explain, "clickhouse")?) == ["src"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: explain }, 0)
+    assert !result.summary.has_errors && result.nodes.any { node => node.qualified_name == .Some("src") }
+}
+
+test "ClickHouse FROM in operand position names a column even after an aliased item" {
+    let cases: Vec<(str, u64)> = [("SELECT FROM", 1), ("SELECT FROM WHERE x=1", 1),
+        ("SELECT 1 AS a, from WHERE x=1", 2), ("SELECT 1 a, from WHERE x=1", 2)]
+    for (sql, count) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?).is_empty()
+        let ctx = query_test_context("clickhouse")
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty() && cols.len() == count
+        assert upper(cols[cols.len() - 1].name) == "FROM"
+    }
+    let sql = "SELECT from FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["t"]
+    let named = query_test_context("clickhouse")
+    let _ = query_test_sql(mut named, sql)
+    assert query_source_flow(named, "t", "from", "from")
+    assert extract_tables(parse_sql_with_dialect("SELECT 1, FROM t", "clickhouse")?) == ["t"]
+    assert (try parse_sql_with_dialect("SELECT FROM t", "clickhouse")).is_err()
+    let recovered = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: "SELECT 1 AS a, FROM t" }, 0)
+    assert recovered.nodes.any { n => n.qualified_name == .Some("t") }
+}
+
+test "ClickHouse explicit clause aliases bind before SELECT and retain the original predicate" {
+    for clause in ["PREWHERE a>0 AS k", "WHERE a>0 AS k", "GROUP BY a AS k", "HAVING a>0 AS k",
+        "QUALIFY row_number() OVER (ORDER BY b) = a AS k", "ORDER BY a AS k DESC NULLS LAST",
+        "GROUP BY CUBE(a AS k)", "GROUP BY GROUPING SETS ((a AS k),())",
+        "LIMIT 1 BY a AS k", "ORDER BY b, a AS k LIMIT 5",
+        "GROUP BY GROUPING SETS ((b AS z),(a AS k))",
+        "WHERE j>0 AS k ORDER BY a AS j", "WHERE a>0 AS j ORDER BY j AS k"] {
+        let sql = "SELECT k FROM src $clause"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+        let ctx = query_test_context("clickhouse")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && query_source_flow(ctx, "src", "a", "k")
+        assert !query_source_flow(ctx, "src", "k", "k")
+    }
+    for clause in ["WHERE", "HAVING"] {
+        let ctx = query_test_context("clickhouse")
+        let _ = query_test_sql(mut ctx, "SELECT k FROM src $clause a>0 AS k")
+        finish_filters(mut ctx)
+        let idx = ctx.node_index.get(node_id("table", "src"))?
+        assert ctx.nodes[idx].filters == [FilterPredicate { expression: "a > 0", clause_type: clause.clone() }]
+    }
+}
+
+test "ClickHouse aliases isolate set operands, constants, dynamic names and subqueries" {
+    let sql = "SELECT k FROM src ORDER BY a AS k UNION ALL SELECT k FROM alt ORDER BY b AS k"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src", "alt"]
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "src", "a", "k") && query_source_flow(ctx, "alt", "b", "k")
+    assert !query_source_flow(ctx, "alt", "a", "k")
+    for clause in ["WHERE", "ORDER BY", "GROUP BY", "LIMIT"] {
+        let nested = query_test_context("clickhouse")
+        let cols = query_test_sql(mut nested, "SELECT k FROM src $clause (SELECT n FROM aux) AS k")
+        assert cols.len() == 1 && !query_source_flow(nested, "src", "k", "k")
+        assert nested.tracker.consumed.map { read => read.canonical.clone() } == ["src", "aux"]
+        assert nested.nodes.filter { node => node.qualified_name == .Some("aux") }.len() == 1
+    }
+    // A window's sort column controls row order. Only the predicate's
+    // operands contribute column values under the expression contract.
+    for clause in ["LIMIT 1 AS k", "QUALIFY row_number() OVER (ORDER BY a) = 1 AS k",
+        "ORDER BY a WITH FILL FROM 1 AS k TO 5"] {
+        let literal = query_test_context("clickhouse")
+        let _ = query_test_sql(mut literal, "SELECT k FROM src $clause")
+        assert !query_source_flow(literal, "src", "k", "k")
+        assert literal.edge_ids.contains(edge_id(node_id("table", "src"), column_id(literal.sink, "k")))
+    }
+    let control = query_test_context("clickhouse")
+    let _ = query_test_sql(mut control, "SELECT k FROM src WHERE CAST(a AS UInt8) AS {k:Identifier}")
+    assert query_source_flow(control, "src", "k", "k") && !query_source_flow(control, "src", "a", "k")
+}
+
+test "ClickHouse nested columns shadow outer clause labels" {
+    let ctx = query_test_context("clickhouse")
+    let sql = "SELECT k,(SELECT k FROM (SELECT v AS k FROM inner_src)) AS nested FROM src GROUP BY a AS k"
+    let _ = parse_sql_with_dialect(sql, "clickhouse")?
+    let cols = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "src", "a", "k")
+    assert cols.len() == 2 && ctx.issues.is_empty()
+    assert !(ctx.nodes.any { n => n.qualified_name == .Some("inner_src.a") })
+    assert ctx.edges.any { e => e.source == column_id(.Some(node_id("table", "inner_src")), "v") }
+}
+
+test "ClickHouse FINAL SAMPLE and STREAM belong to the relation and preserve aliases" {
+    for suffix in ["STREAM BOUNDED", "FINAL SAMPLE 1/2 OFFSET 1/4 STREAM UNORDERED",
+        "STREAM WATERMARK FOR ts AS ts - INTERVAL 5 SECOND IDLE TIMEOUT INTERVAL 1 MINUTE TUMBLE INTERVAL 2 SECOND"] {
+        let sql = "SELECT events.id, d.name FROM events $suffix JOIN dim AS d ON events.id=d.id"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["events", "dim"]
+        let ctx = query_test_context("clickhouse")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "events", "id", "id") && query_source_flow(ctx, "dim", "name", "name")
+        let input = rel_from("events $suffix", "clickhouse", .None)
+        assert input.scopes[0].relations.len() == 1 && input.scopes[0].relations[0].alias.is_none()
+    }
+    let explicit = query_test_context("clickhouse")
+    let _ = query_test_sql(mut explicit, "SELECT stream.id FROM events AS stream")
+    assert query_source_flow(explicit, "events", "id", "id")
+    let sql = "SELECT c0 FROM (SELECT a FROM src)(c0) FINAL SAMPLE 1 STREAM BOUNDED"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+    let ctx = rel_alias_context("clickhouse")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 1 && cols[0].name == "c0" && cols[0].data_type == .Some("INTEGER")
+    assert ctx.issues.is_empty()
+}
+
+test "ClickHouse typographic name spans exclude both multibyte delimiters and ignore strings" {
+    for prefix in ["", "SELECT ‘λ’; /* β */ "] {
+        let sql = "${prefix}SELECT ‘café.表’, t.x FROM “db”.“café.表” AS t"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["“db”.“café.表”"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "clickhouse" }, 0)
+        assert !result.summary.has_errors
+        let sources = result.nodes.filter { n => n.node_type == "table" }
+        assert sources.len() == 1 && sources[0].name_spans.len() == 1
+        let span = sources[0].name_spans[0]
+        assert span.start == sql.find("“café.表”")? + 3
+        assert sql[span.start..span.end] == "café.表"
+    }
+    let sql = "SELECT ‘β’; WITH “q” AS (SELECT “值” FROM “输入”) SELECT “值” FROM “q”"
+    let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "clickhouse" }, 0)
+    assert !result.summary.has_errors
+    let ctes = result.nodes.filter { n => n.node_type == "cte" }
+    assert ctes.len() == 1
+    let span = ctes[0].body_span.get()?
+    assert sql[span.start..span.end] == "(SELECT “值” FROM “输入”)"
+    let sources = result.nodes.filter { n => n.node_type == "table" }
+    assert sources.len() == 1 && sources[0].name_spans.len() == 1
+    let origin = sources[0].name_spans[0]
+    assert sql[origin.start..origin.end] == "输入"
+}
+
+test "ClickHouse projection aliases preserve source positions and require complete lists" {
+    for sql in ["SELECT p.* FROM (SELECT a,b FROM src) AS p(x,y)",
+        "WITH c(x,y) AS (SELECT a,b FROM src) SELECT * FROM c"] {
+        let ctx = rel_alias_context("clickhouse")
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && cols.map { c => c.name.clone() } == ["x", "y"]
+        assert cols[0].data_type == .Some("INTEGER") && cols[1].data_type == .Some("TEXT")
+    }
+    let partial = rel_alias_context("clickhouse")
+    let _ = query_test_sql(mut partial, "SELECT p.* FROM (SELECT a,b FROM src) AS p(x)")
+    assert partial.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+    for sql in ["SELECT p.* FROM (SELECT a,b FROM src) p(x,`x`)",
+        "WITH p(x,x) AS (SELECT a,b FROM src) SELECT * FROM p"] {
+        let duplicate = rel_alias_context("clickhouse")
+        let columns = query_test_sql(mut duplicate, sql)
+        assert duplicate.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+        assert columns.is_empty()
+    }
+    let distinct = rel_alias_context("clickhouse")
+    let both = query_test_sql(mut distinct, "SELECT p.* FROM (SELECT a,b FROM src) p(x,X)")
+    assert distinct.issues.is_empty() && both.map { c => c.name.clone() } == ["x", "X"]
+    for sql in ["SELECT p.* FROM src AS p(x,y)", "SELECT p.* FROM view(SELECT a,b FROM src) AS p(x,y)",
+        "WITH c(a,b) AS (SELECT a,b FROM src) SELECT p.* FROM c AS p(x,y)"] {
+        let physical = rel_alias_context("clickhouse")
+        let columns = query_test_sql(mut physical, sql)
+        assert columns.map { c => c.name.clone() } == ["a", "b"]
+    }
+}
+
+test "ClickHouse query table functions and nested wrappers expose physical inputs" {
+    for call in ["view(SELECT x FROM src)", "ObFuScAtE(SELECT x FROM src)", "eval(SELECT x FROM src)",
+        "\"view\"(SELECT x FROM src)", "remote('host', view(SELECT x FROM src))",
+        "viewIfPermitted(SELECT x FROM src ELSE null('x Int32'))"] {
+        let sql = "SELECT v.x FROM $call AS v"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+        let ctx = query_test_context("clickhouse")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["src"]
+        let field = column_id(.Some(scoped_id("derived", 3, "v")), "x")
+        assert ctx.edges.any { e => e.source == field && e.target == column_id(ctx.sink, "x") }
+    }
+    let sql = "SELECT v.x FROM viewIfPermitted(SELECT x FROM src ELSE viewIfPermitted(SELECT x FROM alt ELSE view(SELECT x FROM last_src))) v"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src", "alt", "last_src"]
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    let field = column_id(.Some(scoped_id("derived", 3, "v")), "x")
+    for table in ["src", "alt", "last_src"] {
+        let source = column_id(.Some(node_id("table", table)), "x")
+        assert ctx.edges.any { e => e.source == source && e.target == field }
+    }
+    assert ctx.edges.any { e => e.source == field && e.target == column_id(ctx.sink, "x") }
+    let opaque = "SELECT * FROM eval('SELECT x FROM hidden')"
+    assert extract_tables(parse_sql_with_dialect(opaque, "clickhouse")?).is_empty()
+    assert analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: opaque }, 0).summary.table_count == 0
+    assert (try parse_sql_with_dialect("SELECT * FROM db.view(SELECT 1)", "clickhouse")).is_err()
+    assert (try parse_sql_with_dialect("SELECT * FROM obfuscate(SELECT 1)", "postgres")).is_err()
+}
+
+test "ClickHouse DESCRIBE and EXPLAIN retain query inputs and skip non-table metadata" {
+    for sql in ["DESC db.src AS t FORMAT JSON", "DESC TEMPORARY TABLE db.src", "DESC db.src FINAL SAMPLE 1/2",
+        "DESC TABLE SELECT x FROM db.src", "DESC (SELECT x FROM db.src) AS t",
+        "DESCRIBE view(SELECT x FROM db.src)", "EXPLAIN AST SELECT x FROM db.src"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["db.src"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "clickhouse" }, 0)
+        assert !result.summary.has_errors && result.nodes.any { n => n.qualified_name == .Some("db.src") }
+    }
+    for sql in ["DESC FILESYSTEM CACHE", "DESC {database:Identifier}.t", "DESC db.{table:Identifier}",
+        "DESC TABLE file('src.parquet')", "DESC TABLE remote('host', db, t)", "EXPLAIN CURRENT TRANSACTION"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "clickhouse" }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+    let sql = "DESC db.src AS t PARALLEL WITH EXPLAIN AST SELECT x FROM db.other"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["db.src", "db.other"]
+    let combined = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql }, 0)
+    assert !combined.summary.has_errors && combined.statements.len() == 1 && combined.summary.table_count == 2
+}

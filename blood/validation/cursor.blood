@@ -1,5 +1,12 @@
 namespace flowscope
 
+// Some expression slots forbid subqueries throughout nested calls.
+// Oracle MODEL rules also have their own cell reference syntax.
+// DuckDB generated columns also reject qualified column references.
+// Track whether a simplified PIVOT key contains a nonconstant operand.
+@derive(Copy, Eq, std.Hash)
+priv enum ValExpressionContext { Ordinary, NoSubquery, OracleModel, DuckGenerated, DuckPivotKey, DuckPivotNonconstant }
+
 // The cursor borrows the input and advances only across significant tokens.
 // Alternative parses keep the original offsets, including after a fallback.
 priv struct ValParser {
@@ -9,7 +16,58 @@ priv struct ValParser {
     priv i: u64 = 0
     priv level: u64 = 0
     priv connect_by: bool = false
+    // Nested calls inside a ClickHouse table function can include
+    // SETTINGS and table-valued arguments until a new SELECT begins.
+    priv click_table: bool = false
+    // SELECT INTO may occur once, only within the current MySQL or
+    // MariaDB query. Nested SELECTs establish their own scope.
+    priv mysql_output: ValMysqlOutput = .Statement
+    // A derived T-SQL mutation must provide its own OUTPUT clause.
+    priv mssql_output: ValMssqlOutput = .Available
+    // FOR UPDATE cannot lock a flashback snapshot in this query.
+    priv oracle_as_of: bool = false
+    // SQLFluff distinguishes names in a predicate from a clause
+    // following an incomplete projection. A query starts a fresh scope.
+    priv lint_predicate: bool = false
+    priv expression_context: ValExpressionContext = .Ordinary
+    // A colon at the depth of a DuckDB MAP key ends the expression.
+    // Parenthesized calls and subqueries retain their own placeholders.
+    priv duck_map_key_depth: u64 = std.u64.MAX
+    // Spark allows an alias list at the depth of a named expression.
+    // A first row field still needs a comma to establish the constructor.
+    priv spark_named: Option<(u64, bool)> = .None
+    // Spark variable and column defaults, including their subqueries,
+    // are stored expressions and cannot bind statement parameters.
+    priv spark_no_parameters: bool = false
+    // Spark AUTO CDC requires a streaming relation in its source plan.
+    // Streams in expressions, CTE definitions and TVF arguments are local.
+    priv spark_streaming: bool = false
+    // BigQuery disallows locks even in subqueries of a stored definition.
+    priv bigquery_definition: bool = false
+    // VALUES(column) is the legacy spelling of VALUE(column) only
+    // in certain contexts, such as ON DUPLICATE KEY UPDATE and LIST keys.
+    priv mariadb_values_call: bool = false
+    // Only a script visitor requests ranges. Validation needs no list.
+    priv bigquery_parts: Option<Vec<(Span, ValBigQueryPart)>> = .None
+    priv oracle_open_ranges: Option<Vec<(Span, bool)>> = .None
+    priv oracle_conditional: bool = false
+    priv oracle_cursor_scopes: Vec<Map<str, Option<Span>>> = []
+    // Only active Spark blocks, labels and FOR variables are retained.
+    priv spark_scopes: Vec<ValSparkScope> = []
+    priv snow_pipe: u64 = 0
+    priv recover_filters: bool = false
+    // Only a standalone lint retry accepts SQLFluff's non-native syntax.
+    priv lint_extensions: bool = false
+    // Completion keeps the source following an unfinished projection.
+    // Its operand boundaries are never used to validate submitted SQL.
+    priv editing: bool = false
     priv partial_filters: Vec<u64> = []
+    // Record the token after OVER, WINDOW name AS or a frame introducer.
+    // Resolve names in the owning SELECT after parsing its WINDOW clause.
+    priv duck_windows: Vec<u64> = []
+    // In DuckDB, stored views and macros need fixed PIVOT columns
+    // and retain their required join predicates on a lint retry.
+    priv duck_stored_query: bool = false
     priv failed_queries: Map<ValQueryProbe, ValError> = Map.new()
 }
 
@@ -18,6 +76,11 @@ priv struct ValQueryProbe {
     priv start: u64
     priv level: u64
     priv connect_by: bool
+    priv spark_no_parameters: bool
+    priv bigquery_definition: bool
+    priv mssql_source: bool
+    priv expression_context: ValExpressionContext
+    priv duck_stored_query: bool
     priv close: bool
 }
 
@@ -28,27 +91,47 @@ priv struct ValError {
 
 priv fn val_key(p: ValParser) -> view str { val_at(p.t, p.i) }
 priv fn val_next(p: ValParser) -> view str { val_at(p.t, p.i + 1) }
-priv fn val_kind(p: ValParser, kind: str) -> bool {
+
+// Look ahead without advancing. Borrow literal spellings so callers can
+// compare a token or a pair without allocating an owned string.
+priv fn val_matches(p: ValParser, key: view str) -> bool { val_key(p) == key }
+priv fn val_next_is(p: ValParser, key: view str) -> bool { val_next(p) == key }
+
+priv fn val_has_pair(p: ValParser, a: view str, b: view str) -> bool {
+    val_matches(p, a) && val_next_is(p, b)
+}
+
+priv fn val_in_family(p: ValParser, family: view str) -> bool {
+    dialect_family(p.dialect) == family
+}
+
+priv fn val_kind(p: ValParser, kind: view str) -> bool {
     p.i < p.t.len() && p.t[p.i].kind == kind
 }
 
-priv fn val_take(mut p: ValParser, word: str) -> bool {
-    if val_key(p) != word { return false }
+// Select between two borrowed keyword spellings without constructing a
+// temporary owned string on each pass through the grammar.
+priv fn val_choice(condition: bool, yes: view str, no: view str) -> view str {
+    if condition { yes } else { no }
+}
+
+priv fn val_take(mut p: ValParser, word: view str) -> bool {
+    if !val_matches(p, word) { return false }
     p.i += 1
     true
 }
 
-priv fn val_pair(mut p: ValParser, a: str, b: str) -> bool {
-    if val_key(p) != a || val_next(p) != b { return false }
+priv fn val_pair(mut p: ValParser, a: view str, b: view str) -> bool {
+    if !val_has_pair(p, a, b) { return false }
     p.i += 2
     true
 }
 
-priv fn val_triple(mut p: ValParser, a: str, b: str, c: str) -> bool {
+priv fn val_triple(mut p: ValParser, a: view str, b: view str, c: view str) -> bool {
     val_at(p.t, p.i + 2) == c && val_pair(mut p, a, b) && val_take(mut p, c)
 }
 
-priv fn val_need(mut p: ValParser, word: str) fails { ValError } {
+priv fn val_need(mut p: ValParser, word: view str) fails { ValError } {
     if !val_take(mut p, word) { fail val_expected(p, word) }
 }
 
@@ -64,8 +147,9 @@ priv fn val_backtick_unsupported(t: Token, dialect: str) -> bool {
 
 priv fn val_found(p: ValParser) -> str {
     if p.i >= p.t.len() { return "EOF" }
+    if val_kind(p, "copy_data") { return ";" }
     if val_backtick_unsupported(p.t[p.i], p.dialect) { return "`" }
-    if (val_key(p) == "?|" || val_key(p) == "?&") &&
+    if (val_matches(p, "?|") || val_matches(p, "?&")) &&
         p.dialect != "postgres" && p.dialect != "redshift" { return "?" }
     let token = p.t[p.i]
     if token.kind == "number" && token.text.starts_with("0x") {
@@ -85,13 +169,13 @@ priv fn val_found(p: ValParser) -> str {
     p.t[p.i].text.clone()
 }
 
-priv fn val_expected(p: ValParser, what: str) -> ValError {
+priv fn val_expected(p: ValParser, what: view str) -> ValError {
     val_error(p, "Expected: $what, found: ${val_found(p)}")
 }
 
 // Some grammar rules read a token before checking its kind. Keep the
 // error at that token but leave the next one for an enclosing rule.
-priv fn val_read_expected(mut p: ValParser, what: str) -> ValError {
+priv fn val_read_expected(mut p: ValParser, what: view str) -> ValError {
     let error = val_expected(p, what)
     if p.i < p.t.len() { p.i += 1 }
     move error
@@ -114,15 +198,16 @@ priv fn val_plain_literal(p: ValParser) -> bool {
     if !val_kind(p, "string") { return false }
     let s = p.t[p.i].text
     if p.dialect == "bigquery" && (s.starts_with("'''") || s.starts_with("\"\"\"")) { return false }
-    s.starts_with("'") || s.starts_with("\"")
+    s.starts_with("'") || s.starts_with("\"") || p.dialect == "clickhouse" && s.starts_with("‘")
 }
 
 priv fn val_ident(mut p: ValParser) fails { ValError } {
     if !val_ident_at(p) { fail val_expected(p, "identifier") }
     p.i += 1
+    if val_matches(p, "UESCAPE") { val_uescape(mut p)? }
 }
 
-priv fn val_number_digits(p: ValParser, expected: str) -> view str fails { ValError } {
+priv fn val_number_digits(p: ValParser, expected: view str) -> view str fails { ValError } {
     if !val_kind(p, "number") || p.t[p.i].text.starts_with("0x") {
         fail val_expected(p, expected)
     }
@@ -155,6 +240,9 @@ priv fn val_name(mut p: ValParser) fails { ValError } {
             val_table_arguments(mut p, false)?
             generated = true
         }
+        // Oracle's lexer can leave @ on the end of the object name.
+        // A dot here cannot skip the first component of the link.
+        if p.dialect == "oracle" && p.t[p.i - 1].kind == "word" && p.t[p.i - 1].text.ends_with("@") { break }
         if !val_take(mut p, ".") { break }
         if first && (p.dialect == "mssql" || p.dialect == "snowflake") { let _ = val_take(mut p, ".") }
         first = false
@@ -185,7 +273,7 @@ priv fn val_group(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_options(mut p: ValParser) fails { ValError } {
-    while p.i < p.t.len() && val_key(p) != ")" && val_key(p) != ";" {
-        if val_key(p) == "(" { val_group(mut p)? } else { p.i += 1 }
+    while p.i < p.t.len() && !val_matches(p, ")") && !val_matches(p, ";") {
+        if val_matches(p, "(") { val_group(mut p)? } else { p.i += 1 }
     }
 }

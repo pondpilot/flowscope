@@ -1,0 +1,64 @@
+namespace flowscope
+
+// Validate each chunk independently before concatenation. The escaped-name
+// retry can normalize a quoted identifier, so inspect its original bytes.
+priv fn val_bigquery_quoted(sql: str, t: Token) fails { ValError } {
+    let name = t.kind == "quoted"
+    let s = if name && t.end <= sql.len() && t.start < t.end { sql[t.start..t.end] } else { t.text }
+    if name && s.len() == 2 { fail ValError { text: "Expected: identifier, found: $s", offset: .Some(t.start) } }
+    let raw = !name && (t.upper.starts_with("R") || t.upper.starts_with("BR"))
+    let bytes = !name && val_bigquery_bytes(t)
+    let prefix: u64 = if raw && bytes { 2 } else if raw || bytes { 1 } else { 0 }
+    if s.len() < prefix + 2 { return }
+    let triple = !name && s.len() >= prefix + 6 && s.byte(prefix) == s.byte(prefix + 1) &&
+        s.byte(prefix) == s.byte(prefix + 2)
+    let width: u64 = if triple { 3 } else { 1 }
+    let end = s.len() - width
+    let i = prefix + width
+    while i < end {
+        let ch = s.byte(i)
+        if !triple && (ch is '\r' | '\n') {
+            fail ValError { text: "Newline in single-line literal", offset: .Some(t.start + i) }
+        }
+        i += 1
+        if ch != '\\' { continue }
+        if i == end {
+            // At EOF an escaped quote cannot close a raw string. With
+            // more input the raw-string retry can still find its end.
+            if raw && (t.end >= sql.len() || sql[t.end..].trim().is_empty()) {
+                fail ValError { text: "Unclosed raw string literal", offset: .Some(t.start) }
+            }
+            continue
+        }
+        let marker = s.byte(i)
+        if raw {
+            i += 1
+            if marker == '\r' && i < end && s.byte(i) == '\n' { i += 1 }
+            continue
+        }
+        if marker is 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '\\' | '?' | '\'' | '"' | '`' {
+            i += 1
+            continue
+        }
+        let offset = t.start + i - 1
+        let octal = marker >= '0' && marker <= '3'
+        let digits: u64 = match marker {
+            'X' | 'x' => 2,
+            'u' if !bytes => 4,
+            'U' if !bytes => 8,
+            _ if octal => 3,
+            _ => fail ValError { text: "Invalid escape sequence", offset: .Some(offset) },
+        }
+        if !octal { i += 1 }
+        let radix: u8 = if octal { 8 } else { 16 }
+        let stop = i + digits
+        while i < stop && i < end && std.num.digit_value(s.byte(i)) < radix { i += 1 }
+        if i < stop { fail ValError { text: "Invalid digits in escape sequence", offset: .Some(offset) } }
+        if digits >= 4 {
+            let code = std.num.parse_u64_radix(s[i - digits..i], 16) ?? 0
+            if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+                fail ValError { text: "Invalid Unicode scalar in escape sequence", offset: .Some(offset) }
+            }
+        }
+    }
+}

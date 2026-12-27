@@ -1,0 +1,220 @@
+namespace flowscope
+
+test "Snowflake DECLARE records each variable type, cursor and exception before BEGIN" {
+    let sql = "declare n number(38,2) default 0; val number(10,1) := abs(x); cur cursor for select y from app; bad exception (-20000, 'Case'); begin return val; end;"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "declare n number(38,2) default 0; val number(10,1) := abs(X); cur cursor for select Y from APP; bad exception (-20000, 'Case'); begin return VAL; end;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("abs", "ABS")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("number", "NUMBER")
+    let bare = "declare err exception; begin raise err; end;"
+    assert cp_test_fixed(bare, cp_object_issues(bare, "snowflake")?, "LINT_CP_005") == bare.replace("exception", "EXCEPTION")
+}
+
+test "Snowflake RESULTSET keywords and typed initializers have different ASYNC roles" {
+    for tail in ["", " default", " := async", " default (select 1)"] {
+        let sql = "declare r resultset$tail;"
+        let issues = cp_object_issues(sql, "snowflake")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "DECLARE r RESULTSET${upper(tail)};"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+    }
+    for operator in [":=", "default"] {
+        let sql = "declare r resultset $operator async (select x from t); begin return table(r); end;"
+        let issues = cp_object_issues(sql, "snowflake")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("async", "ASYNC").replace("table(", "TABLE(")
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("resultset", "RESULTSET")
+    }
+}
+
+test "Snowflake RESULTSET projection boundaries distinguish field names and predicates from clauses" {
+    for projection in ["a is distinct from b", "a is not distinct from b", "x.y", "x.from", "x:from",
+        "top 1 x", "(select x from t)"] {
+        let sql = "declare r resultset := async (select $projection);"
+        let issues = cp_object_issues(sql, "snowflake")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+        assert cp_test_fixed(sql, issues, "LINT_CP_001").starts_with("DECLARE r RESULTSET := ASYNC (SELECT ")
+    }
+    for tail in ["into :v", "fetch first 1 row only", "where x > 0", "order by x", "limit 2"] {
+        let sql = "declare r resultset := async (select x $tail);"
+        let issues = cp_object_issues(sql, "snowflake")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("resultset", "RESULTSET")
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("async", "ASYNC")
+    }
+    assert cp_test_upper("select x.from, x:from, x.y from t", "snowflake")? ==
+        "select X.from, X:from, X.Y from T"
+}
+
+test "Snowflake file operations, ordinary columns and EXISTS calls have distinct roles" {
+    let files = "alter external table app.events add files ('Case/A.csv', 'Case/B.csv')"
+    let ddl = cp_object_issues(files, "snowflake")?
+    assert cp_test_fixed(files, ddl, "LINT_CP_001") == "ALTER EXTERNAL TABLE app.events ADD FILES ('Case/A.csv', 'Case/B.csv')"
+    assert cp_test_fixed(files, ddl, "LINT_CP_002") == "alter external table APP.EVENTS add files ('Case/A.csv', 'Case/B.csv')"
+    assert cp_test_upper("alter table t add files varchar", "snowflake")? == "alter table T add FILES varchar"
+    let call = "alter row access policy my_policy set body -> exists(my_value)"
+    let roles = cp_object_issues(call, "snowflake")?
+    assert cp_test_fixed(call, roles, "LINT_CP_001") == "ALTER ROW ACCESS POLICY my_policy SET BODY -> exists(my_value)"
+    assert cp_test_fixed(call, roles, "LINT_CP_003") == call.replace("exists", "EXISTS")
+    let query = "select exists(select 1 from t) as found where exists(select 1 from u)"
+    let calls = cp_object_issues(query, "snowflake")?
+    assert cp_test_fixed(query, calls, "LINT_CP_003") == "select EXISTS(select 1 from t) as found where exists(select 1 from u)"
+    let alert = "create alert a schedule = '1 minute' if (exists (show tables)) then call check_tables()"
+    assert cp_test_fixed(alert, cp_object_issues(alert, "snowflake")?, "LINT_CP_003") == alert.replace("check_tables", "CHECK_TABLES")
+}
+
+test "Snowflake case rules distinguish dynamic and system calls from ordinary functions and table targets" {
+    let sql = r"select identifier($proc)(), system$stream_has_data('Case'), f(col) from identifier($table)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r"SELECT identifier($proc)(), system$stream_has_data('Case'), f(col) FROM IDENTIFIER($table)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("f(col)", "F(col)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("col", "COL")
+    let data = "select ipaddress '::1' as ip, ipaddress(addr) from src"
+    let types = cp_object_issues(data, "snowflake")?
+    assert cp_test_fixed(data, types, "LINT_CP_005") == data.replace("ipaddress '", "IPADDRESS '")
+    assert cp_test_fixed(data, types, "LINT_CP_003") == data.replace("ipaddress(", "IPADDRESS(")
+}
+
+test "Snowflake variable bindings are opaque but expression names and named script arguments participate" {
+    let sql = r"set (one, two) = (current_timestamp, null); execute immediate $query using (one, two); unset (one, two)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r"SET (one, two) = (current_timestamp, null); EXECUTE IMMEDIATE $query USING (one, two); UNSET (one, two)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("current_timestamp", "CURRENT_TIMESTAMP")
+    let script = "execute immediate from '/Case/File.sql' using (env => 'Prod')"
+    assert cp_test_upper(script, "snowflake")? == script.replace("env", "ENV")
+    let notebook = "execute notebook db.sch.task_name('Param')"
+    assert cp_test_upper(notebook, "snowflake")? == "execute notebook DB.SCH.TASK_NAME('Param')"
+}
+
+test "Snowflake hierarchy and ASOF modifiers do not claim operands or later function calls" {
+    let sql = "select connect_by_root title as root_name from org start with id=1 connect by prior id=parent_id"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT CONNECT_BY_ROOT title AS root_name FROM org START WITH id=1 CONNECT BY PRIOR id=parent_id"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select connect_by_root TITLE as ROOT_NAME from ORG start with ID=1 connect by prior ID=PARENT_ID"
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "snowflake")?, "LINT_CP_002") == sql.replace("root_name", "ROOT_NAME")
+    let join = "select * from t asof join q match_condition(t.ts>=q.ts) where match_condition(q.id)"
+    let roles = cp_object_issues(join, "snowflake")?
+    assert cp_test_fixed(join, roles, "LINT_CP_003") == join.replace("match_condition(q", "MATCH_CONDITION(q")
+    assert cp_test_fixed(join, roles, "LINT_CP_001") ==
+        "SELECT * FROM t ASOF JOIN q MATCH_CONDITION(t.ts>=q.ts) WHERE match_condition(q.id)"
+}
+
+test "Snowflake wildcard renames and pivot FOR names are references even with keyword spellings" {
+    let sql = "select * exclude name rename (id as key, x as alias) from t"
+    assert cp_test_upper(sql, "snowflake")? == "select * exclude NAME rename (ID as KEY, X as ALIAS) from T"
+    assert cp_test_upper_aliases(sql, "snowflake")?.is_empty()
+    let pivot = "select * from t pivot(sum(amount) for quarter in ('Q1','Q2') default on null (0))"
+    let issues = cp_object_issues(pivot, "snowflake")?
+    assert cp_test_fixed(pivot, issues, "LINT_CP_002") == pivot.replace("t pivot", "T pivot").replace("amount", "AMOUNT").replace("quarter", "QUARTER")
+    assert cp_test_fixed(pivot, issues, "LINT_CP_004") == pivot
+    assert cp_test_fixed(pivot, issues, "LINT_CP_001") ==
+        "SELECT * FROM t PIVOT(sum(amount) FOR quarter IN ('Q1','Q2') DEFAULT ON NULL (0))"
+}
+
+test "Snowflake reserved NULL items have a separate grammar from nested literals" {
+    let sql = "insert overwrite into dst(a,b) values (null,coalesce(null,0)), (null::int,null)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "INSERT OVERWRITE INTO dst(a,b) VALUES (NULL,coalesce(null,0)), (null::int,NULL)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "insert overwrite into dst(a,b) values (null,coalesce(NULL,0)), (NULL::int,null)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("dst(a,b)", "DST(A,B)")
+    let query = "select null from t where name ilike any ('Ab%', 'cd%') limit null offset null"
+    let marks = cp_object_issues(query, "snowflake")?
+    assert cp_test_fixed(query, marks, "LINT_CP_001") ==
+        "SELECT null FROM t WHERE name ILIKE ANY ('Ab%', 'cd%') LIMIT NULL OFFSET NULL"
+    assert cp_test_fixed(query, marks, "LINT_CP_004") == query.replace("select null", "select NULL")
+}
+
+test "Snowflake task properties, parameters and nested statements have independent roles" {
+    let sql = "define task db.job warehouse = 'WH' schedule = '5 MINUTES' as insert into data(ts) values(current_timestamp)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "DEFINE TASK db.job warehouse = 'WH' SCHEDULE = '5 MINUTES' AS INSERT INTO data(ts) VALUES(current_timestamp)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        sql.replace("db.job", "DB.JOB").replace("data(ts)", "DATA(TS)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("current_timestamp", "CURRENT_TIMESTAMP")
+    let task = r"create task t warehouse=$wh comment='Case' when system$stream_has_data('s') as call run_job()"
+    let roles = cp_object_issues(task, "snowflake")?
+    assert cp_test_fixed(task, roles, "LINT_CP_001") ==
+        r"CREATE TASK t WAREHOUSE=$wh comment='Case' WHEN system$stream_has_data('s') AS CALL run_job()"
+    assert cp_test_fixed(task, roles, "LINT_CP_003") == task.replace("run_job", "RUN_JOB")
+    let settings = "alter task job set a='Case', b=true; alter session unset query_tag, time_output_format"
+    assert cp_test_upper(settings, "snowflake")? == settings.replace("job", "JOB")
+}
+
+test "Snowflake search methods and data metrics distinguish nested keywords and object paths" {
+    let sql = "alter table t add search optimization on equality(id), full_text(name, analyzer => 'Case')"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER TABLE t ADD SEARCH OPTIMIZATION ON EQUALITY(id), FULL_TEXT(name, ANALYZER => 'Case')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table T add search optimization on equality(ID), full_text(NAME, analyzer => 'Case')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let metric = "alter table t add data metric function missing_count on (cust, table lib.users(id))"
+    let found = cp_object_issues(metric, "snowflake")?
+    assert cp_test_fixed(metric, found, "LINT_CP_002") ==
+        "alter table T add data metric function missing_count on (CUST, table LIB.USERS(ID))"
+    assert cp_test_fixed(metric, found, "LINT_CP_003") == metric.replace("missing_count", "MISSING_COUNT")
+    let role = "alter role r unset comment; alter database role db.r unset comment"
+    assert cp_test_upper(role, "snowflake")? == "alter role R unset COMMENT; alter database role DB.R unset comment"
+}
+
+test "Snowflake REFRESH USING resolves both MERGE aliases and changes clauses" {
+    let sql = "create dynamic table dt (id number) refresh_mode=custom_incremental refresh using (merge into self as target using (select id from t changes()) as origin on target.id=origin.id when not matched then insert(id) values(origin.id))"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create dynamic table DT (ID number) refresh_mode=custom_incremental refresh using (merge into SELF as TARGET using (select ID from T changes()) as ORIGIN on TARGET.ID=ORIGIN.ID when not matched then insert(ID) values(ORIGIN.ID))"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "snowflake")?, "LINT_CP_002") ==
+        sql.replace("(id number)", "(ID number)").replace("as target", "as TARGET").replace("as origin", "as ORIGIN")
+}
+
+test "Snowflake routine calls, anonymous declarations and nested metric parameters follow their signatures" {
+    let sql = "with demo as procedure(x int) returns int language sql execute as caller as 'return x' call demo(1)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "WITH demo AS PROCEDURE(x int) RETURNS int LANGUAGE SQL EXECUTE AS CALLER AS 'return x' CALL demo(1)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("demo", "DEMO")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int", "INT")
+    let metric = "create data metric function metric_fn(src table (amount decimal(8,2), ts date)) returns number as 'select 1'"
+    let marks = cp_object_issues(metric, "snowflake")?
+    assert cp_test_fixed(metric, marks, "LINT_CP_002") == metric
+    assert cp_test_fixed(metric, marks, "LINT_CP_005") ==
+        metric.replace("decimal", "DECIMAL").replace("date", "DATE").replace("number", "NUMBER")
+    let describe = "desc function schema_name.func(number(10,2), varchar)"
+    let types = cp_object_issues(describe, "snowflake")?
+    assert cp_test_fixed(describe, types, "LINT_CP_003") == describe
+    assert cp_test_fixed(describe, types, "LINT_CP_005") == "desc function schema_name.func(NUMBER(10,2), VARCHAR)"
+}
+
+test "Snowflake exception names and cursor references have distinct binding roles" {
+    let sql = "begin for r in cur do return r.id; end for; exception when other then return object_construct('state', sqlstate); end;"
+    assert cp_test_upper(sql, "snowflake")? ==
+        "begin for r in cur do return R.ID; end for; exception when OTHER then return object_construct('state', SQLSTATE); end;"
+    let cursor = "begin let c cursor for my_resultset; return c; end;"
+    assert cp_test_upper(cursor, "snowflake")? == cursor.replace("return c", "return C")
+}
+
+test "Snowflake transfer options preserve user payloads while checking compression and metadata" {
+    let sql = "create file format fmt type=csv compression='gzip' field_delimiter='gzip'"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE FILE FORMAT fmt TYPE=csv COMPRESSION='GZIP' FIELD_DELIMITER='gzip'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("fmt", "FMT")
+    let copy = r"copy into tbl from @MyStage/Case.csv include_metadata=(name=metadata$filename)"
+    assert cp_test_upper(copy, "snowflake")? == copy.replace("tbl", "TBL").replace("(name", "(NAME")
+    let unload = "copy into @Stage/Folder from (select distinct id, col as alias from src)"
+    assert cp_test_upper(unload, "snowflake")? ==
+        "copy into @Stage/Folder from (select distinct ID, COL as ALIAS from SRC)"
+    let ext = "create external table ext (id int as value:CaseKey::int not null) partition by (id) location=@Stage file_format=(type=csv)"
+    let found = cp_object_issues(ext, "snowflake")?
+    assert cp_test_fixed(ext, found, "LINT_CP_002") ==
+        "create external table EXT (ID int as VALUE:CaseKey::int not null) partition by (ID) location=@Stage file_format=(type=csv)"
+    assert cp_test_fixed(ext, found, "LINT_CP_004") == ext
+    assert cp_test_upper_aliases(ext, "snowflake")?.is_empty()
+}

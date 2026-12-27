@@ -20,12 +20,19 @@ priv fn normalize_rules(raw: std.json.Value) -> std.json.Value fails { Problem }
     object(rules)
 }
 
-priv fn lint_config(exclude: Vec<str>, raw: std.json.Value) -> std.json.Value fails { Problem } {
+priv fn lint_rule_list(names: Vec<str>) -> std.json.Value {
+    let values: buf<std.json.Value> = std.buf.new()
+    for name in names { values.push(.Str(name.clone())) }
+    .List(move values)
+}
+
+priv fn lint_config(
+    only: Option<Vec<str>>, exclude: Vec<str>, raw: std.json.Value, enabled: bool = true,
+) -> std.json.Value fails { Problem } {
     let obj = std.json.object()
-    let disabled: buf<std.json.Value> = std.buf.new()
-    for rule in exclude { disabled.push(.Str { value: rule.clone() }) }
-    obj.push("enabled", .Bool { value: true })
-    obj.push("disabledRules", .List(move disabled))
+    obj.push("enabled", .Bool(enabled))
+    if only is .Some(names) { obj.push("enabledRules", lint_rule_list(names)) }
+    obj.push("disabledRules", lint_rule_list(exclude))
     obj.push("ruleConfigs", normalize_rules(raw)?)
     obj.finish()
 }
@@ -37,16 +44,28 @@ priv fn args_config(args: Args) -> std.json.Value fails { Problem } {
             .Err(e) => fail Problem { message: "Failed to parse --rule-configs JSON: ${e.format()}" }
         }
     } else { std.json.object().finish() }
-    lint_config(args.exclude_rules, config)?
+    let only: Option<Vec<str>> = if args.rules.is_empty() { .None } else { .Some(args.rules.clone()) }
+    lint_config(only, args.exclude_rules, config)?
 }
 
 test "lint config validates nested options and merges flat indentation keys" {
     let args = cli.parse<Args>(["--lint", "--rule-configs", r#"{"tab_space_size":2,"indentation":{"tab_space_size":4,"indent_unit":"space"}}"#])?
     let cfg = args_config(args)?
+    assert cfg.get_view("enabledRules").is_none()
     let indent = cfg.get("ruleConfigs")?.get("indentation")?
     assert indent.get("tab_space_size")?.encode() == "2"
     assert indent.get("indent_unit")?.as_str() == .Some("space")
     assert (try normalize_rules(.Null)).is_err()
     let invalid = std.json.Value.parse(r#"{"AL01":false}"#)?
     assert (try normalize_rules(invalid)).is_err()
+}
+
+
+test "lint config distinguishes omitted rule lists from an explicit empty allowlist" {
+    let selected = cli.parse<Args>(["--lint", "--rules", "layout,CP01", "--exclude-rules", "L001"])?
+    let config = args_config(selected)?
+    assert config.get("enabledRules")?.encode() == r#"["layout","CP01"]"#
+    assert config.get("disabledRules")?.encode() == r#"["L001"]"#
+    let empty = lint_config(.Some([]), [], std.json.object().finish())?
+    assert empty.get("enabledRules")?.encode() == "[]"
 }

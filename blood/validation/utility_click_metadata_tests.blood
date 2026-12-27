@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "ClickHouse PARALLEL WITH joins complete statements without additional nesting" {
+    check_utility("ATTACH DATABASE db ENGINE=Atomic PARALLEL WITH DROP TABLE IF EXISTS t", "clickhouse")?
+    check_utility("CREATE TABLE a (k Int32) ENGINE=Memory PARALLEL WITH CREATE TABLE b (x UInt32) ENGINE=Memory", "clickhouse")?
+    check_utility("SET x=1 PARALLEL WITH SET y=2 PARALLEL WITH SET z=3", "clickhouse")?
+    check_utility("INSERT INTO t SELECT 1 PARALLEL WITH INSERT INTO u SELECT 2", "clickhouse")?
+    check_utility("SELECT 1 PARALLEL WITH SELECT * FROM t PARALLEL WITH DROP TABLE t", "clickhouse")?
+    check_val_error("DROP TABLE a PARALLEL WITH", "clickhouse", "an SQL statement, found: EOF")
+    check_val_error("DROP TABLE a PARALLEL WITH DROP TABLE", "clickhouse", "identifier, found: EOF")
+    check_val_error("DROP TABLE a PARALLEL WITH DROP TABLE b", "postgres", "end of statement, found: PARALLEL")
+}
+
+test "ClickHouse DESCRIBE separates table expressions and set queries" {
+    for sql in [
+        "DESC db.t AS source FORMAT JSON",
+        "DESCRIBE temporary", "DESC TEMPORARY TABLE db.events AS e", "DESC {database:Identifier}.t",
+        "DESC t FINAL SAMPLE 1/2 OFFSET 1/4", "DESC TABLE file('data.parquet')",
+        "DESC format(JSONEachRow, '{\"x\":1}') SETTINGS schema_inference_make_columns_nullable=0 FORMAT TSV",
+        "DESC TABLE remote('host', db, t) FINAL", "DESC t FORMAT TSV SETTINGS x=1",
+        "DESCRIBE TABLE SELECT id FROM s", "DESC FROM t SELECT x", "DESC WITH q AS (SELECT 1) SELECT * FROM q",
+        "DESC (SELECT id FROM s) AS q", "DESC ((SELECT 1)) AS s",
+        "DESCRIBE (SELECT 1 UNION ALL SELECT 2) AS src", "DESC (SELECT 1) UNION ALL (SELECT 2)",
+        "DESCRIBE FILESYSTEM CACHE",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("DESC TABLE", "clickhouse", "identifier, found: EOF")
+    check_val_error("DESC TEMPORARY TABLE (SELECT 1)", "clickhouse", "identifier, found: (")
+    check_val_error("DESC TEMPORARY TABLE numbers(1)", "clickhouse", "end of statement, found: (")
+    check_val_error("DESC t FORMAT", "clickhouse", "identifier, found: EOF")
+    check_val_error("DESC t SETTINGS x=1 FORMAT TSV SETTINGS y=2", "clickhouse", "end of statement, found: SETTINGS")
+    check_val_error("DESC t WHERE id=1", "clickhouse", "end of statement, found: WHERE")
+    check_val_error("DESCRIBE FILESYSTEM CACHE foo", "clickhouse", "end of statement, found: foo")
+}
+
+test "ClickHouse EXISTS and CHECK constrain object types and partitions" {
+    for sql in [
+        "EXISTS TABLE db.t", "EXISTS TEMPORARY TABLE t", "EXISTS v", "EXISTS VIEW db.v", "EXISTS DATABASE db",
+        "EXISTS DICTIONARY d.dict FORMAT JSON", "CHECK ALL TABLES", "CHECK DATABASE {db:Identifier}",
+        "CHECK TABLE db.t PARTITION ID '202510'", "CHECK TABLE t PARTITION ALL",
+        "CHECK TABLE t PARTITION tuple(1,2)", "CHECK TABLE t PART 'one' SETTINGS x=1 FORMAT Null",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("EXISTS TABLE", "clickhouse", "identifier, found: EOF")
+    check_val_error("EXISTS FUNCTION f", "clickhouse", "end of statement, found: f")
+    check_val_error("EXISTS TABLE tbl ON CLUSTER c", "clickhouse", "end of statement, found: ON")
+    check_val_error("CHECK TABLES", "clickhouse", "TABLE, found: TABLES")
+    check_val_error("CHECK TABLE t PART ''", "clickhouse", "a non-empty part name")
+    check_val_error("CHECK TABLE t PARTITION", "clickhouse", "an expression, found: EOF")
+    check_val_error("CHECK TABLE t PARTITION ALL PART 'p'", "clickhouse", "end of statement, found: PART")
+    check_val_error("CHECK ALL TABLES", "postgres", "an SQL statement")
+}

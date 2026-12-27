@@ -1,0 +1,113 @@
+namespace flowscope
+
+test "T-SQL cursor and variable SELECTs keep their own column and alias scopes" {
+    let cursor = "SET @c = CURSOR SCROLL DYNAMIC FOR SELECT x, y n FROM t u WHERE z > 1"
+    rf_write_names(cursor, "mssql", "x y n t u z")?
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    let refs = lint_test_findings(cursor, "mssql", rule, cfg)?
+    assert refs.len() == 3
+    assert rf_test_fix(cursor, refs, rule) == "SET @c = CURSOR SCROLL DYNAMIC FOR SELECT u.x, u.y n FROM t u WHERE u.z > 1"
+    let decl = "DECLARE @n int = (SELECT x FROM t)"
+    rf_write_names(decl, "mssql", "x t")?
+    let init = lint_test_findings(decl, "mssql", rule, cfg)?
+    assert init.len() == 1 && rf_test_fix(decl, init, rule) == decl.replace("SELECT x", "SELECT t.x")
+    let aliased = "SET @x=(SELECT x FROM t y)"
+    let issues = lint_test_findings(aliased, "mssql", "LINT_AL_001")?
+    assert issues.len() == 1 && al_test_fix(aliased, issues[0]) == "SET @x=(SELECT x FROM t AS y)"
+}
+
+test "T-SQL trigger events and execution principals stay separate from body references" {
+    let sql = "CREATE TRIGGER t ON a AFTER UPDATE AS BEGIN IF EXISTS (SELECT x FROM inserted i WHERE i.id=deleted.id) SELECT x FROM a; END;"
+    let refs = lint_test_findings(sql, "mssql", "LINT_RF_001")?
+    let start = sql.find("deleted")?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start, end: start + 7 })
+    let ddl = "CREATE TRIGGER trig ON ALL SERVER WITH EXECUTE AS 'admin principal' FOR LOGON AS BEGIN SELECT id FROM tab; END;"
+    rf_write_names(ddl, "mssql", "trig LOGON id tab")?
+    let principal = lint_test_findings(ddl, "mssql", "LINT_RF_005")?
+    assert principal.len() == 1 && principal[0].span == .Some(Span { start: 50, end: 67 })
+    let dml = "CREATE TRIGGER trig ON dbo.tab WITH EXECUTE AS 'Alice' AFTER DELETE AS BEGIN SELECT id FROM deleted; END;"
+    rf_write_names(dml, "mssql", "trig dbo tab id deleted")?
+    for d in ["mssql", "fabric"] {
+        let sql = "ALTER TRIGGER log_change ON dbo.tab WITH EXEC AS OWNER INSTEAD OF UPDATE, DELETE AS SELECT z.id FROM deleted d"
+        rf_write_names(sql, d, "log_change dbo tab z id deleted d")?
+        let body = lint_test_findings(sql, d, "LINT_RF_001")?
+        let at = sql.find("z.id")?
+        assert body.len() == 1 && body[0].span == .Some(Span { start: at, end: at + 1 })
+        let alias = lint_test_findings(sql, d, "LINT_AL_001")?
+        assert alias.len() == 1 && al_test_fix(sql, alias[0]) == sql.replace("deleted d", "deleted AS d")
+        let event = "CREATE TRIGGER log_schema ON DATABASE WITH EXEC AS SELF AFTER CREATE_TABLE AS SELECT r.id FROM audit r"
+        rf_write_names(event, d, "log_schema CREATE_TABLE r id audit r")?
+        assert lint_test_findings(event, d, "LINT_RF_001")?.is_empty()
+    }
+}
+
+test "T-SQL AL07 fallback leaves DML FROM bindings intact throughout batches" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    for sql in [
+        "DELETE b FROM sales s WHERE b.id=s.id",
+        "UPDATE b SET x = ins.id FROM inserted ins WHERE b.id=ins.id",
+        "CREATE TRIGGER tg ON a AFTER INSERT AS BEGIN SELECT 1; UPDATE b SET x=1 FROM inserted ins; END;",
+    ] {
+        assert lint_test_findings(sql, "mssql", "LINT_AL_007", cfg)?.is_empty()
+    }
+    let body = "CREATE PROCEDURE p AS BEGIN SELECT u.x FROM tab u; DELETE b FROM sales s WHERE b.id=s.id; END;"
+    let issues = lint_test_findings(body, "mssql", "LINT_AL_007", cfg)?
+    assert issues.len() == 1 && al_test_fix(body, issues[0]) == body.replace("u.x FROM tab u", "tab.x FROM tab")
+}
+
+test "T-SQL ORDER BY binds inside a final bare operand and outside a parenthesized operand" {
+    let bare = "SELECT a FROM t UNION ALL SELECT b FROM u ORDER BY bad.y"
+    let grouped = "SELECT a FROM t UNION ALL (SELECT b FROM u) ORDER BY bad.y"
+    assert lint_test_findings(bare, "mssql", "LINT_RF_001")?.len() == 1
+    assert lint_test_findings(grouped, "mssql", "LINT_RF_001")?.is_empty()
+    for sql in [bare, grouped] { rf_write_names(sql, "mssql", "a t b u bad y")? }
+}
+
+test "Snowflake declaration values and returns expose expressions without double visiting queries" {
+    rf_write_names("DECLARE x NUMBER DEFAULT y; BEGIN x := y; RETURN x; END;", "snowflake", "y y x")?
+    let declaration = "DECLARE res RESULTSET DEFAULT (SELECT price FROM invoices); c1 CURSOR FOR res; BEGIN RETURN c1; END;"
+    rf_write_names(declaration, "snowflake", "price invoices c1")?
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let refs = lint_test_findings(declaration, "snowflake", "LINT_RF_003", cfg)?
+    assert refs.len() == 1 && rf_test_fix(declaration, refs, "LINT_RF_003") == declaration.replace("price", "invoices.price")
+    let task = "CREATE TASK t WAREHOUSE = w AS DECLARE x NUMBER; BEGIN LET n:=y; RETURN TABLE(c); END;"
+    rf_write_names(task, "snowflake", "t w y c")?
+}
+
+test "MySQL partition expressions and storage options retain identifier roles" {
+    for dialect in ["mysql", "mariadb"] {
+        rf_write_names("CREATE TABLE t (id int) UNION=(db.t1, db.t2) ENGINE=MERGE", dialect, "t id db t1 db t2")?
+        rf_write_names("ALTER TABLE t UNION=(t1,t2) ENGINE=InnoDB", dialect, "t t1 t2 InnoDB")?
+        rf_write_names("ALTER TABLE t EXCHANGE PARTITION p WITH TABLE db.tab", dialect, "t p db tab")?
+        rf_write_names("ALTER TABLE t CHARSET=latin1 COLLATE=latin1_swedish_ci", dialect, "t latin1_swedish_ci")?
+        let ddl = "CREATE TABLE t (id int) PARTITION BY RANGE (dt) SUBPARTITION BY KEY (k) SUBPARTITIONS 3 (PARTITION p0 VALUES LESS THAN (threshold), PARTITION p1 VALUES LESS THAN MAXVALUE)"
+        rf_write_names(ddl, dialect, "t id dt k p0 threshold p1")?
+        let hash = "CREATE TABLE t (id int) PARTITION BY LINEAR HASH (TO_DAYS(date_col)) PARTITIONS 3"
+        rf_write_names(hash, dialect, "t id date_col")?
+    }
+}
+
+test "BigQuery LOAD DATA names and adjacent connection paths get a single diagnostic per occurrence" {
+    rf_write_names("LOAD DATA INTO table FROM FILES(format='CSV')", "bigquery", "table")?
+    let first = "LOAD DATA INTO d.t (Name STRING, Time DATE) PARTITION BY Time FROM FILES(format='CSV') WITH CONNECTION `a.b`"
+    let second = first.replace("d.t", "d.u").replace("a.b", "x.y")
+    let sql = "$first\n$second"
+    let refs = lint_test_findings(sql, "bigquery", "LINT_RF_005")?
+    assert refs.len() == 2
+    let names: Vec<str> = ["`a.b`", "`x.y`"]
+    for i in 0..names.len() {
+        let name = names[i]
+        let offset = sql.find(name)?
+        assert refs[i].span == .Some(Span { start: offset, end: offset + name.len() })
+    }
+    assert lint_test_findings(sql, "bigquery", "LINT_RF_004")?.len() == 4
+}
+
+test "A grouped UPDATE source with an explicit alias is visited inside a procedure" {
+    let sql = "CREATE PROC p AS UPDATE a SET k=b.k FROM (a JOIN b ON b.k=a.k) AS z"
+    for d in ["mssql", "fabric"] {
+        rf_write_names(sql, d, "p a k b k a b b k a k z")?
+        rf_write_names("$sql; SELECT c FROM u", d, "p a k b k a b b k a k z c u")?
+    }
+}

@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "Oracle row triggers distinguish DML events, correlation names and body statements" {
+    let valid = [
+        "CREATE OR REPLACE TRIGGER audit BEFORE INSERT OR UPDATE OF salary, dept OR DELETE ON app.employees BEGIN NULL; END",
+        "CREATE TRIGGER t AFTER UPDATE ON employees REFERENCING NEW AS n OLD AS o FOR EACH ROW WHEN (n.id <> o.id) BEGIN :n.val := :o.val; END t",
+        "CREATE TRIGGER t INSTEAD OF INSERT ON NESTED TABLE people OF employee_view REFERENCING NEW AS emp PARENT dept FOR EACH ROW BEGIN INSERT INTO log VALUES (:emp.id, :dept.id); END",
+        "CREATE TRIGGER t BEFORE UPDATE ON dept FOLLOWS tr1, app.tr2 ENABLE DECLARE n NUMBER; BEGIN n := 1; END",
+        "CREATE TRIGGER t AFTER DELETE ON items CALL app.audit_changes()",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE TRIGGER t INSERT ON a BEGIN NULL; END", "oracle", "trigger timing")
+    check_val_error("CREATE TRIGGER t AFTER INSERT OR ON a BEGIN NULL; END", "oracle", "UPDATE or DELETE")
+    check_val_error("CREATE TRIGGER t AFTER UPDATE ON a REFERENCING FOR EACH ROW BEGIN NULL; END", "oracle", "trigger correlation name")
+    check_val_error("CREATE TRIGGER t BEFORE DELETE ON a FOR EACH ROW WHEN () BEGIN NULL; END", "oracle", "found: )")
+    check_val_error("CREATE TRIGGER t AFTER INSERT ON a BEGIN END", "oracle", "executable statement in PL/SQL block")
+    check_val_error("CREATE TRIGGER t AFTER INSERT ON a", "oracle", "trigger body")
+    assert (try parse_sql_with_dialect("CREATE TRIGGER t FOR UPDATE ON x COMPOUND TRIGGER END", "ansi")).is_err()
+}
+
+test "Oracle compound trigger timing points own their internal terminators" {
+    let trigger = "CREATE TRIGGER trg FOR UPDATE OF price ON products COMPOUND TRIGGER\n"
+    trigger.push("  n PLS_INTEGER := 0;\n")
+    trigger.push("  BEFORE STATEMENT IS BEGIN n := 0; END BEFORE STATEMENT;\n")
+    trigger.push("  AFTER EACH ROW IS BEGIN n := n + 1; END AFTER EACH ROW;\n")
+    trigger.push("END trg")
+    let next = "SELECT * FROM products"
+    let sql = "${trigger};\n/\n${next};"
+    let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+    assert parsed.len() == 2
+    assert parsed[0].span == Span { start: 0, end: trigger.len() }
+    assert parsed[1].span == Span { start: trigger.len() + 4, end: sql.len() - 1 }
+    check_val_error("CREATE TRIGGER t FOR INSERT ON a COMPOUND TRIGGER END t", "oracle", "trigger timing section")
+    check_val_error("CREATE TRIGGER t FOR INSERT ON a COMPOUND TRIGGER BEFORE STATEMENT IS BEGIN NULL; END AFTER STATEMENT; END", "oracle", "BEFORE, found: AFTER")
+    check_val_error("CREATE TRIGGER t FOR INSERT ON a COMPOUND TRIGGER AFTER EACH ROW IS BEGIN NULL; END AFTER STATEMENT; END", "oracle", "matching timing point")
+    check_val_error("CREATE TRIGGER t FOR INSERT ON a COMPOUND TRIGGER AFTER EACH ROW IS BEGIN NULL; END AFTER EACH ROW\n/\nEND", "oracle", ";, found: /")
+    assert (try parse_sql_with_dialect("${trigger};\n/\nSELECT * FROM", "oracle")).is_err()
+}

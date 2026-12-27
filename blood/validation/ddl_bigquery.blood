@@ -1,0 +1,343 @@
+namespace flowscope
+
+// BigQuery's lexical grammar reserves keywords only in the first part
+// of a path. Backticks quote identifiers and both string delimiters
+// denote values. Named parameters are word tokens in the lexer.
+priv fn bigquery_reserved_word(key: str) -> bool {
+    key is
+        "ALL" | "AND" | "ANY" | "ARRAY" | "AS" | "ASC" | "ASSERT_ROWS_MODIFIED" | "AT" |
+        "BETWEEN" | "BY" | "CASE" | "CAST" | "COLLATE" | "CONTAINS" | "CREATE" | "CROSS" |
+        "CUBE" | "CURRENT" | "DEFAULT" | "DEFINE" | "DESC" | "DISTINCT" | "ELSE" | "END" |
+        "ENUM" | "ESCAPE" | "EXCEPT" | "EXCLUDE" | "EXISTS" | "EXTRACT" | "FALSE" | "FETCH" |
+        "FOLLOWING" | "FOR" | "FROM" | "FULL" | "GRAPH_TABLE" | "GROUP" | "GROUPING" |
+        "GROUPS" | "HASH" | "HAVING" | "IF" | "IGNORE" | "IN" | "INNER" | "INTERSECT" |
+        "INTERVAL" | "INTO" | "IS" | "JOIN" | "LATERAL" | "LEFT" | "LIKE" | "LIMIT" |
+        "LOOKUP" | "MERGE" | "NATURAL" | "NEW" | "NO" | "NOT" | "NULL" | "NULLS" | "OF" |
+        "ON" | "OR" | "ORDER" | "OUTER" | "OVER" | "PARTITION" | "PRECEDING" | "PROTO" |
+        "QUALIFY" | "RANGE" | "RECURSIVE" | "RESPECT" | "RIGHT" | "ROLLUP" | "ROWS" |
+        "SELECT" | "SET" | "SOME" | "STRUCT" | "TABLESAMPLE" | "THEN" | "TO" | "TREAT" |
+        "TRUE" | "UNBOUNDED" | "UNION" | "UNNEST" | "USING" | "WHEN" | "WHERE" | "WINDOW" |
+        "WITH" | "WITHIN"
+}
+
+priv fn val_bigquery_identifier_at(p: ValParser, after_dot: bool = false) -> bool {
+    if val_kind(p, "word") {
+        return !val_key(p).starts_with("@") && (after_dot || !bigquery_reserved_word(val_key(p)))
+    }
+    val_kind(p, "quoted") && p.t[p.i].text.starts_with("`") && p.t[p.i].text.len() > 2
+}
+
+priv fn val_bigquery_identifier(mut p: ValParser, after_dot: bool = false) fails { ValError } {
+    if !val_bigquery_identifier_at(p, after_dot) { fail val_expected(p, "identifier") }
+    p.i += 1
+}
+
+priv fn val_bigquery_connection(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "DEFAULT") { return }
+    if !val_take(mut p, "(") { val_bigquery_path(mut p)?; return }
+    // Inline connection properties require plain assignment, even
+    // where the surrounding OPTIONS clause also accepts += and -=.
+    loop {
+        val_bigquery_identifier(mut p)?
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_option(mut p: ValParser) fails { ValError } {
+    // SQLFluff permits keywords such as DESC as unquoted option keys.
+    val_bigquery_identifier(mut p, p.lint_extensions)?
+    // The lexer emits two operators. Whitespace or a comment between
+    // them cannot turn an arithmetic expression into += or -=.
+    if (val_key(p) is "+" | "-") && val_next_is(p, "=") && p.t[p.i].end == p.t[p.i + 1].start {
+        p.i += 1
+    }
+    val_need(mut p, "=")?
+    val_expr(mut p)?
+}
+
+// Some object paths use the table grammar only in SQLFluff. Strict
+// GoogleSQL requires quoted dashes in these positions.
+priv fn val_bigquery_object_path(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { val_table_name(mut p)? }
+    else { val_bigquery_path(mut p)? }
+}
+
+priv fn val_bigquery_create(mut p: ValParser, temporary: bool, replace: bool) fails { ValError } {
+    if temporary && !(val_key(p) is "TABLE" | "FUNCTION" | "PROCEDURE" | "MODEL" | "VIEW") &&
+        !(val_has_pair(p, "RECURSIVE", "VIEW")) &&
+        !(val_has_pair(p, "AGGREGATE", "FUNCTION")) &&
+        !(val_matches(p, "EXTERNAL") && (val_next(p) is "TABLE" | "SCHEMA")) {
+        fail val_expected(p, "a temporary table, view, routine or model")
+    }
+    if val_pair(mut p, "SNAPSHOT", "TABLE") {
+        val_if_not_exists(mut p)
+        val_table_name(mut p)?
+        val_need(mut p, "CLONE")?
+        val_bigquery_source(mut p, true)?
+    } else if val_pair(mut p, "EXTERNAL", "TABLE") {
+        val_bigquery_external_target(p)?
+        val_bigquery_external(mut p)?
+    } else if val_key(p) is "VIEW" | "RECURSIVE" | "MATERIALIZED" {
+        val_bigquery_view(mut p)?
+    } else if val_matches(p, "SCHEMA") || (val_has_pair(p, "EXTERNAL", "SCHEMA")) {
+        let external = val_take(mut p, "EXTERNAL")
+        p.i += 1
+        val_if_not_exists(mut p)
+        if external {
+            val_bigquery_path(mut p)?
+            if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+        } else {
+            val_bigquery_object_path(mut p)?
+            if val_pair(mut p, "DEFAULT", "COLLATE") { val_bigquery_text_or_parameter(mut p)? }
+        }
+        // Cloud permits a bare external schema. The GoogleSQL temporary
+        // form requires the OPTIONS clause.
+        if temporary { val_need(mut p, "OPTIONS")?; val_sql_options(mut p)? }
+        else if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    } else if val_take(mut p, "FUNCTION") {
+        val_bigquery_routine(mut p, .Scalar)?
+    } else if val_take(mut p, "PROCEDURE") {
+        val_bigquery_routine(mut p, .Procedure)?
+    } else if val_pair(mut p, "TABLE", "FUNCTION") {
+        val_bigquery_routine(mut p, .Table)?
+    } else if val_take(mut p, "TABLE") {
+        val_create_table(mut p)?
+    } else if val_take(mut p, "MODEL") {
+        val_if_not_exists(mut p)
+        val_bigquery_model(mut p)?
+    } else if val_matches(p, "SEQUENCE") || !replace && val_matches(p, "DATABASE") {
+        let sequence = val_matches(p, "SEQUENCE")
+        p.i += 1
+        if sequence || p.lint_extensions { val_if_not_exists(mut p) }
+        val_bigquery_path(mut p)?
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    } else if val_pair(mut p, "AGGREGATE", "FUNCTION") {
+        val_bigquery_routine(mut p, .Aggregate)?
+    } else if val_key(p) is "CAPACITY" | "RESERVATION" | "ASSIGNMENT" | "CONNECTION" | "DATA_POLICY" {
+        let resource = val_key(p) is "CAPACITY" | "RESERVATION" | "ASSIGNMENT"
+        p.i += 1
+        val_if_not_exists(mut p)
+        if resource { val_table_name(mut p)? }
+        else { val_bigquery_path(mut p)? }
+        val_need(mut p, "OPTIONS")?
+        val_sql_options(mut p, false)?
+    } else if val_matches(p, "INDEX") || (val_key(p) is "UNIQUE" | "VECTOR" | "SEARCH" | "AI") && val_next_is(p, "INDEX") {
+        val_bigquery_create_index(mut p)?
+    } else if val_triple(mut p, "ROW", "ACCESS", "POLICY") {
+        val_if_not_exists(mut p)
+        val_bigquery_identifier(mut p)?
+        val_need(mut p, "ON")?
+        val_bigquery_object_path(mut p)?
+        if val_pair(mut p, "GRANT", "TO") {
+            val_need(mut p, "(")?
+            val_bigquery_text_or_parameter(mut p)?
+            while val_take(mut p, ",") { val_bigquery_text_or_parameter(mut p)? }
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "FILTER")?
+        val_need(mut p, "USING")?
+        val_check_expr(mut p)?
+    } else if p.lint_extensions && !replace && (val_key(p) is "ROLE" | "USER") {
+        let role = val_matches(p, "ROLE")
+        p.i += 1
+        if role { val_if_not_exists(mut p) }
+        val_bigquery_identifier(mut p)?
+    } else { fail val_expected(p, "a BigQuery object type") }
+}
+
+priv fn val_bigquery_drop(mut p: ValParser) fails { ValError } {
+    if val_triple(mut p, "ROW", "ACCESS", "POLICY") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_bigquery_identifier(mut p)?
+        val_need(mut p, "ON")?
+    } else if (val_key(p) is "VECTOR" | "SEARCH" | "AI") && val_next_is(p, "INDEX") {
+        val_bigquery_index_target(mut p, false)?
+        return
+    } else if val_triple(mut p, "ALL", "ROW", "ACCESS") {
+        val_need(mut p, "POLICIES")?
+        val_need(mut p, "ON")?
+    } else if val_take(mut p, "SCHEMA") || val_pair(mut p, "EXTERNAL", "SCHEMA") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_bigquery_path(mut p)?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    } else if (val_key(p) is "FUNCTION" | "PROCEDURE" | "SEQUENCE" | "DATABASE" | "INDEX" | "MODEL" |
+        "CONNECTION" | "DATA_POLICY") || p.lint_extensions && (val_key(p) is "TYPE" | "ROLE" | "USER") {
+        let kind = p.i
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if p.t[kind].upper is "ROLE" | "USER" { val_bigquery_identifier(mut p)?; return }
+        val_bigquery_path(mut p)?
+        if p.t[kind].word("FUNCTION") && val_matches(p, "(") { val_bigquery_parameters(mut p, .Signature)? }
+        else if p.t[kind].word("INDEX") && val_take(mut p, "ON") { val_bigquery_path(mut p)? }
+        else if p.lint_extensions && (p.t[kind].upper is "DATABASE" | "INDEX" | "TYPE") {
+            if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        }
+        return
+    } else if val_matches(p, "VIEW") || val_has_pair(p, "MATERIALIZED", "VIEW") {
+        let materialized = val_take(mut p, "MATERIALIZED")
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_bigquery_object_path(mut p)?
+        if !materialized && p.lint_extensions && !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    } else if val_key(p) is "CAPACITY" | "RESERVATION" | "ASSIGNMENT" {
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_table_name(mut p)?
+        return
+    } else {
+        let external = val_take(mut p, "EXTERNAL")
+        let snapshot = !external && val_take(mut p, "SNAPSHOT")
+        val_need(mut p, "TABLE")?
+        if external { val_bigquery_external_target(p)? }
+        else if !snapshot { let _ = val_take(mut p, "FUNCTION") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if external { val_bigquery_object_path(mut p)? }
+        else { val_table_name(mut p)? }
+        while p.lint_extensions && val_take(mut p, ",") { val_table_name(mut p)? }
+        return
+    }
+    val_bigquery_object_path(mut p)?
+}
+
+priv fn val_bigquery_alter(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TABLE") {
+        val_bigquery_alter_table(mut p)?
+        return
+    }
+    if (val_key(p) is "SEARCH" | "VECTOR") && val_next_is(p, "INDEX") {
+        val_bigquery_alter_index(mut p)?
+        return
+    }
+    if (val_key(p) is "SCHEMA" | "SEQUENCE" | "DATABASE") || val_has_pair(p, "EXTERNAL", "SCHEMA") {
+        val_bigquery_alter_settings(mut p)?
+        return
+    } else if val_key(p) is "CONNECTION" | "DATA_POLICY" | "MODEL" {
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_bigquery_path(mut p)?
+    } else if val_key(p) is "PROJECT" | "BI_CAPACITY" | "RESERVATION" | "CAPACITY" | "ASSIGNMENT" {
+        p.i += 1
+        val_table_name(mut p)?
+    } else if !val_take(mut p, "ORGANIZATION") {
+        let materialized = val_pair(mut p, "MATERIALIZED", "VIEW")
+        if !materialized && !val_take(mut p, "VIEW") { fail val_expected(p, "a BigQuery object type") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_bigquery_object_path(mut p)?
+        if !materialized && val_take(mut p, "ALTER") {
+            val_need(mut p, "COLUMN")?
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_bigquery_identifier(mut p)?
+        }
+    }
+    val_need(mut p, "SET")?
+    val_need(mut p, "OPTIONS")?
+    val_sql_options(mut p, false)?
+}
+
+priv fn val_bigquery_text(mut p: ValParser) fails { ValError } {
+    if p.i >= p.t.len() || !val_bigquery_chunk(p.t[p.i]) || val_bigquery_bytes(p.t[p.i]) {
+        fail val_expected(p, "string literal")
+    }
+    p.i += 1
+    val_concat_literals(mut p)
+}
+
+priv fn val_bigquery_text_or_parameter(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "?") { return }
+    if val_key(p).starts_with("@") { val_bigquery_parameter(mut p)? }
+    else { val_bigquery_text(mut p)? }
+}
+
+priv fn val_bigquery_layout(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "PARTITION", "BY") { val_expr(mut p)? }
+    if val_pair(mut p, "CLUSTER", "BY") {
+        if p.lint_extensions { val_expr_list(mut p)?; return }
+        val_bigquery_identifier(mut p)?
+        for _ in 0..3 {
+            if !val_take(mut p, ",") { break }
+            val_bigquery_identifier(mut p)?
+        }
+    }
+}
+
+// COPY and CLONE terminate the definition without a query. LIKE can instead
+// declare the schema of a subsequent AS SELECT.
+priv fn val_bigquery_source(mut p: ValParser, clone: bool) fails { ValError } {
+    val_table_name(mut p)?
+    if clone { val_table_version(mut p)? }
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+}
+
+priv fn val_bigquery_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_key(p) is "COPY" | "CLONE" {
+        let clone = val_matches(p, "CLONE")
+        p.i += 1
+        val_bigquery_source(mut p, clone)?
+        return false
+    }
+    if val_take(mut p, "LIKE") { val_table_name(mut p)? }
+    else if val_matches(p, "(") { val_columns(mut p)? }
+    if val_pair(mut p, "DEFAULT", "COLLATE") { val_bigquery_text_or_parameter(mut p)? }
+    val_bigquery_layout(mut p)?
+    if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    val_take(mut p, "AS")
+}
+
+// TABLE FUNCTION is a single object kind at this position. Quoting
+// FUNCTION or placing IF [NOT] EXISTS before it names an external table.
+priv fn val_bigquery_external_target(p: ValParser) fails { ValError } {
+    if !p.lint_extensions && val_matches(p, "FUNCTION") { fail val_expected(p, "an external table name") }
+}
+
+priv fn val_bigquery_external(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_table_name(mut p)?
+    if val_matches(p, "(") { val_columns(mut p)? }
+    let options = false
+    let connection = false
+    let partition = false
+    loop {
+        if !options && val_take(mut p, "OPTIONS") {
+            options = true
+            val_sql_options(mut p)?
+            // The product grammar ends with OPTIONS. SQLFluff also
+            // accepts partition and connection clauses after OPTIONS.
+            if !p.lint_extensions { return }
+        } else if !connection && val_pair(mut p, "WITH", "CONNECTION") {
+            connection = true
+            val_bigquery_connection(mut p)?
+        } else if !partition && val_triple(mut p, "WITH", "PARTITION", "COLUMNS") {
+            partition = true
+            if val_matches(p, "(") { val_columns(mut p)? }
+        } else { break }
+    }
+    if !options { fail val_expected(p, "OPTIONS") }
+}
+
+priv fn val_bigquery_view(mut p: ValParser) fails { ValError } {
+    let materialized = val_take(mut p, "MATERIALIZED")
+    let _ = val_take(mut p, "RECURSIVE")
+    val_need(mut p, "VIEW")?
+    val_if_not_exists(mut p)
+    val_table_name(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            val_bigquery_identifier(mut p)?
+            if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_bigquery_security(mut p, "SQL")?
+    if materialized { val_bigquery_layout(mut p)? }
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    val_need(mut p, "AS")?
+    if materialized && val_pair(mut p, "REPLICA", "OF") { val_table_name(mut p)? }
+    else { val_bigquery_definition(mut p)? }
+}

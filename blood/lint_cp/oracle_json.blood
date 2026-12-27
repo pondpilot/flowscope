@@ -1,0 +1,84 @@
+namespace flowscope
+
+// Oracle's JSON arguments can contain an ORDER BY clause. The sort
+// expressions use ordinary SQL grammar until a constructor option or
+// a new expression starts. A nested ORDER BY belongs to its own call.
+priv fn cp_oracle_json_order(t: [Token], at: u64, open: u64) -> bool {
+    let i = at
+    while i > open + 1 {
+        i -= 1
+        if t[i].depth != t[at].depth { continue }
+        if t[i].word("NULL") && t[i - 1].word("ON") { return false }
+        if t[i].word("BY") && t[i - 1].word("ORDER") { return true }
+    }
+    false
+}
+
+// When a value is followed by NULL ON NULL, the expression grammar can
+// consume the first NULL as a typed value. In that case ON NULL is a
+// second typed expression, not a three-keyword null policy.
+priv fn cp_oracle_json_type(t: [Token], at: u64, open: u64, mut words: Map<u64, CpWord>) -> bool {
+    let name = at - 1
+    if t[name].text == ")" {
+        while name > open + 1 && t[name - 1].depth > t[at].depth {
+            name -= 1
+            if !(t[name].kind is "number" | "string") && !(t[name].upper is "," | "NULL" | "TRUE" | "FALSE") {
+                return false
+            }
+        }
+        if name < open + 3 || t[name - 1].text != "(" { return false }
+        name -= 2
+    }
+    if name <= open || t[name].kind != "word" || words.lookup(t[name].start) == .Some(CpWord.Keyword) ||
+        (t[name].upper is "ASC" | "DESC" | "LAST" | "FIRST" | "END") { return false }
+    if t[name - 1].text == "." && name >= open + 3 {
+        words.insert(t[name - 2].start, .Protected)
+    }
+    words.insert(t[name].start, .Type)
+    true
+}
+
+priv fn cp_oracle_json(t: [Token], at: u64, open: u64, mut words: Map<u64, CpWord>) {
+    let key = t[at].upper
+    let prev = t[at - 1].upper
+    let next = val_at(t, at + 1)
+    if (key == "KEY" && at + 1 < t.len() && t[at + 1].kind == "string") ||
+        (key == "VALUE" && t[at - 1].kind == "string") || (key == "FORMAT" && next == "JSON") ||
+        (key == "JSON" && prev == "FORMAT") {
+        words.insert(t[at].start, .Keyword)
+    } else if (key is "NULL" | "ABSENT") && next == "ON" && val_at(t, at + 2) == "NULL" {
+        if (key == "NULL" && cp_oracle_json_type(t, at, open, mut words)) || cp_oracle_json_order(t, at, open) {
+            words.insert(t[at].start, if key == "NULL" { .Literal } else { .Identifier })
+            words.insert(t[at + 1].start, .Type)
+            words.insert(t[at + 2].start, .Literal)
+        } else { cp_mark_words(t[at..at + 3], .Keyword, mut words) }
+    } else if key == "RETURNING" && !(prev is "(" | ",") {
+        // Only VARCHAR, CLOB, BLOB and JSON belong to SQLFluff's
+        // RETURNING clause. VARCHAR2(n) is parsed as a nested call.
+        if !(next is "VARCHAR" | "CLOB" | "BLOB" | "JSON") || cp_oracle_json_order(t, at, open) {
+            words.insert(t[at].start, .Identifier)
+            if at + 1 < t.len() && t[at + 1].kind == "word" && val_at(t, at + 2) != "(" {
+                words.insert(t[at + 1].start, .Identifier)
+            }
+            return
+        }
+        cp_mark_words(t[at..at + 2], .Keyword, mut words)
+        let end = at + 2
+        if next == "VARCHAR" && val_at(t, end) == "(" {
+            end = cp_group_end(t, end)
+            cp_mark_words(t[at + 2..end], .Keyword, mut words)
+        }
+        if val_at(t, end) == "WITH" && val_at(t, end + 1) == "TYPENAME" {
+            cp_mark_words(t[end..end + 2], .Keyword, mut words)
+        } else if (next is "CLOB" | "BLOB") && val_at(t, end) == "STRICT" {
+            // A LOB's optional identifier can consume STRICT.
+            words.insert(t[end].start, .Identifier)
+        }
+    } else if key == "WITH" && next == "UNIQUE" && val_at(t, at + 2) == "KEYS" {
+        cp_mark_words(t[at..at + 3], .Keyword, mut words)
+    } else if key == "STRICT" && !(prev is "," | "(" | ":") && (next is ")" | "WITH") {
+        words.insert(t[at].start, if cp_oracle_json_order(t, at, open) && !(prev is "CLOB" | "BLOB" | "JSON") {
+            .Identifier
+        } else { .Keyword })
+    }
+}

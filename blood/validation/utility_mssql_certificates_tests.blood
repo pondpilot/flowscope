@@ -1,0 +1,40 @@
+namespace flowscope
+
+test "T-SQL certificate backups and master key restores validate each required clause" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "BACKUP CERTIFICATE [c] TO FILE=N'cert.cer'",
+            "BACKUP CERTIFICATE c TO FILE='cert' WITH PRIVATE KEY (DECRYPTION BY PASSWORD='d', FILE='f', ENCRYPTION BY PASSWORD='e')",
+            "BACKUP SERVICE MASTER KEY TO FILE='f' ENCRYPTION BY PASSWORD='p'",
+            "RESTORE SERVICE MASTER KEY FROM FILE='f' DECRYPTION BY PASSWORD='d' FORCE",
+            "RESTORE MASTER KEY FROM FILE='f' DECRYPTION BY PASSWORD='d' ENCRYPTION BY PASSWORD='e'"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "BACKUP CERTIFICATE @c TO FILE='f'", "BACKUP CERTIFICATE c TO FILE=@path",
+            "BACKUP CERTIFICATE c TO FILE='f' WITH PRIVATE KEY ()",
+            "BACKUP CERTIFICATE c TO FILE='f' WITH PRIVATE KEY (FILE='x', FILE='y')",
+            "BACKUP MASTER KEY TO FILE='f'", "BACKUP MASTER KEY TO FILE='f' ENCRYPTION BY PASSWORD=@x",
+            "RESTORE MASTER KEY FROM FILE='f' DECRYPTION BY PASSWORD='d'",
+            "RESTORE SERVICE MASTER KEY FROM FILE='f' ENCRYPTION BY PASSWORD='p'"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL signatures distinguish named objects, certificates, keys and literal signatures" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "ADD SIGNATURE TO dbo.p BY CERTIFICATE cert",
+            "ADD COUNTER SIGNATURE TO ASSEMBLY::a BY ASYMMETRIC KEY k WITH PASSWORD=N'pw'",
+            "ADD SIGNATURE TO DATABASE::db BY PASSWORD='p', CERTIFICATE c WITH SIGNATURE=0x01, ASYMMETRIC KEY k",
+            "DROP SIGNATURE FROM OBJECT::db..p BY CERTIFICATE c",
+            "DROP COUNTER SIGNATURE FROM p BY ASYMMETRIC KEY k"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "ADD SIGNATURE FROM p BY CERTIFICATE c", "DROP SIGNATURE TO p BY CERTIFICATE c",
+            "ADD SIGNATURE TO VIEW::v BY CERTIFICATE c", "ADD SIGNATURE TO srv.db.dbo.p BY CERTIFICATE c",
+            "ADD SIGNATURE TO p BY CERTIFICATE", "ADD SIGNATURE TO p BY PASSWORD=@pw",
+            "ADD SIGNATURE TO p BY CERTIFICATE c WITH SIGNATURE=@s",
+            "ADD SIGNATURE TO p BY CERTIFICATE c WITH SIGNATURE='s'", "DROP SIGNATURE FROM p BY CERTIFICATE c,"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}

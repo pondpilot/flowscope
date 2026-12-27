@@ -1,0 +1,87 @@
+namespace flowscope
+
+test "DuckDB split bind names neither start a clause nor hide the following table" {
+    for name in ["FROM", "SELECT", "WHERE", "AS", "DISTINCT", "UNION", "LIMIT", "ON", "JOIN", "/*c*/ \"välue\""] {
+        let marker = "$$ $name"
+        for sql in ["SELECT $marker AS value, t.x AS result FROM tbl t", "SELECT t.x AS result, $marker FROM tbl t"] {
+            assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["tbl"]
+            for enabled in [true, false] {
+                let ctx = query_test_context("duckdb")
+                ctx.column_lineage = enabled
+                let _ = query_test_sql(mut ctx, sql)
+                assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["tbl"]
+                if enabled {
+                    assert query_source_flow(ctx, "tbl", "x", "result")
+                    assert ctx.nodes.filter { n => n.node_type == "column" && n.qualified_name.is_some() }.len() == 1
+                }
+            }
+        }
+    }
+    let sql = r"SELECT a.x FROM tbl a JOIN u ON a.i=u.i AND u.y=$ JOIN JOIN w ON w.i=a.i"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["tbl", "u", "w"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["tbl", "u", "w"]
+}
+
+test "DuckDB nested expressions treat split parameter names as single values" {
+    for expression in [
+        r"CASE WHEN $ AND THEN x ELSE y END", r"CASE $ WHEN WHEN x THEN y ELSE $ END END",
+        r"CASE WHEN x THEN $ CASE ELSE $ THEN END + y", r"coalesce($ LIMIT,x,y)",
+        r"CAST($ AS + x AS INT) + y", r"x BETWEEN $ AND AND y", r"[$ FOR,x,y]", r"x = ANY [$ FOR,y]",
+    ] {
+        let _ = parse_sql_with_dialect("SELECT $expression AS result FROM t", "duckdb")?
+        assert expr_test_refs(expression, "duckdb") == ["x", "y"]
+    }
+    assert expr_test_refs(r"DATE @? 2", "duckdb") == ["DATE"]
+    assert expr_test_refs(r"coalesce($ 2, ? 3, x)", "duckdb") == ["x"]
+}
+
+test "DuckDB named parameters preserve the source expressions of writes" {
+    for sql in [
+        r"DELETE FROM tbl WHERE x=$ RETURNING AND y IN (SELECT i FROM u)",
+        r"UPDATE tbl SET x=y WHERE x=$ LIMIT AND y IN (SELECT i FROM u)",
+        r"MERGE INTO tbl t USING src s ON s.k=$ LIMIT WHEN MATCHED THEN UPDATE SET v=(SELECT v FROM u)",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "duckdb")?
+        let ctx = dml_test_context("duckdb", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("tbl")
+        assert ctx.tracker.consumed.filter { r => r.canonical == "u" }.len() == 1
+    }
+    let copy = r"COPY (SELECT $ FROM AS col, x FROM tbl) TO $ out (FORMAT CSV)"
+    assert extract_tables(parse_sql_with_dialect(copy, "duckdb")?) == ["tbl"]
+    let result = analyze_at(AnalyzeRequest { sql: copy, dialect: "duckdb" }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 1
+    assert result.nodes.any { n => n.qualified_name == .Some("tbl.x") }
+    let prepared = r"PREPARE q AS SELECT $ FROM AS col, x FROM tbl"
+    assert extract_tables(parse_sql_with_dialect(prepared, "duckdb")?).is_empty()
+    let unsupported = analyze_at(AnalyzeRequest { sql: prepared, dialect: "duckdb" }, 0)
+    assert unsupported.summary.table_count == 0 && unsupported.issues.any { i => i.code == "UNSUPPORTED_SYNTAX" }
+}
+
+test "DuckDB bind name completion preserves the original token, scope and UTF-16 replacement span" {
+    for sql in [
+        r"SELECT $ FROM AS col, t.| FROM users t", r"SELECT t.|, $ UNION FROM users t",
+        r"SELECT $ SELECT AS p, t.| FROM users t", r"SELECT t.|, $ DISTINCT FROM users t",
+        r#"SELECT $ /*c*/ "value" AS p, t.| FROM users t"#,
+    ] {
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        request.schema = .Some(completion_test_schema())
+        let context = completion_context(request)
+        assert context.clause == "select" && context.tables_in_scope.len() == 1
+        assert context.tables_in_scope[0].name == "users" && context.tables_in_scope[0].alias == .Some("t")
+        assert completion_items(request).items.map { i => i.label.clone() } == ["id", "name"]
+    }
+    let request = CompletionRequest {
+        sql: r"SELECT $ /*🥝*/ FROM, t.name FROM users t", dialect: "duckdb",
+        cursor_offset: 18, encoding: .Some("utf16"), schema: .Some(completion_test_schema()),
+    }
+    let bind = std.json.decode<CompletionItemsResult>(request_json(COMPLETION_ITEMS, 0, std.json.encode(request)))?
+    assert !bind.should_show && bind.token is .Some(t) && t.value == "FROM" && t.span == Span { start: 16, end: 20 }
+    request.cursor_offset = 26
+    let field = std.json.decode<CompletionItemsResult>(request_json(COMPLETION_ITEMS, 0, std.json.encode(request)))?
+    assert field.items.any { item => item.kind == "column" && item.label == "name" }
+    assert field.token is .Some(t) && t.value == "name" && t.span == Span { start: 24, end: 28 }
+}

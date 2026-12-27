@@ -1,0 +1,52 @@
+namespace flowscope
+
+test "DuckDB VALUES rows expose default and renamed fields without fabricating a table" {
+    for sql in [
+        "FROM 'v': VALUES (1,2), (3,4) SELECT v.col0, v.col1",
+        "SELECT v.col0, v.col1 FROM VALUES (1,2), v",
+        "SELECT * FROM (VALUES (1,2), (3,4)) AS v",
+        "SELECT * FROM VALUES (1,2), (3,4)",
+        "WITH v AS (VALUES (1,2), (3,4)) SELECT * FROM v",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "duckdb")?
+        if sql.starts_with("WITH") { assert extract_tables(parsed) == ["v"] }
+        else { assert extract_tables(parsed).is_empty() }
+        let ctx = query_test_context("duckdb")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["col0", "col1"]
+        assert ctx.tracker.consumed.is_empty() && ctx.issues.is_empty()
+    }
+    let ctx = query_test_context("duckdb")
+    let columns = query_test_sql(mut ctx, "SELECT * FROM VALUES (1,2), (3,4) AS v(a)")
+    assert columns.map { c => c.name.clone() } == ["a", "col1"]
+}
+
+test "DuckDB FROM VALUES preserves positional inputs and the next relation" {
+    for sql in [
+        "SELECT a.id FROM 'a': actual, VALUES (1), (2) t",
+        "SELECT a.id FROM VALUES(1) t, VALUES (2) x, actual a",
+        "SELECT a.id FROM VALUES(1), v, actual a",
+        "SELECT a.id FROM (VALUES(1),(2)) v, actual a",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["actual"]
+        let ctx = query_test_context("duckdb")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && query_source_flow(ctx, "actual", "id", "id")
+        assert ctx.tracker.consumed.map { ref => ref.canonical.clone() } == ["actual"]
+    }
+    let sql = "SELECT v.a, v.b FROM t, VALUES(t.x, 2), (t.y, 4) v(a,b)"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+    let ctx = query_test_context("duckdb")
+    let cols = query_test_sql(mut ctx, sql)
+    let source = node_id("table", "t")
+    let values = scoped_id("derived", 3, "v")
+    let first = column_id(.Some(values.clone()), "col0")
+    let second = column_id(.Some(values.clone()), "col1")
+    assert cols.len() == 2 && ctx.scopes.is_empty()
+    for key in ["x", "y"] {
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), key), first))
+    }
+    assert !(ctx.edges.any { e => e.target == second && e.edge_type != "ownership" })
+    assert ctx.edge_ids.contains(edge_id(first, cols[0].node_id))
+    assert ctx.edge_ids.contains(edge_id(second, cols[1].node_id))
+}

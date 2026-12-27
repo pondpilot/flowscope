@@ -1,0 +1,167 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum StCorrelation { Independent, Correlated, Unresolved }
+
+// ST05 compares reference spellings exactly. A fix must also consider
+// case folding, quoted aliases and struct qualifiers before hoisting SQL.
+priv struct StSourceNames {
+    priv exact: Set<str> = []
+    priv folded: Set<str> = []
+}
+
+priv fn st_source_names(sql: str, t: Vec<Token>, sources: Vec<StSource>, dialect: str, mut names: StSourceNames) {
+    for source in sources {
+        if !source.name.is_empty() { let _ = names.folded.insert(upper(source.name)) }
+        if !source.table.is_empty() { let _ = names.folded.insert(upper(source.table)) }
+        if dialect == "generic" || source.values_alias || lint_value_table_function(t, source, dialect) { continue }
+        if source.aliased { let _ = names.exact.insert(source.name.clone()) }
+        if source.table.is_empty() { continue }
+        let (stop, _) = st_table_name(t, source.start, source.constraint, dialect)
+        if stop <= source.start { continue }
+        let _ = names.exact.insert(sql[t[source.start].start..t[stop - 1].end].clone())
+        if source.aliased { continue }
+        if dialect == "bigquery" {
+            let parts = source.table.split(".")
+            let name = parts[parts.len() - 1]
+            let _ = names.exact.insert(name.clone())
+            let _ = names.folded.insert(upper(name))
+        } else {
+            let _ = names.exact.insert(st_reference_part(t[stop - 1], dialect))
+        }
+    }
+}
+
+priv fn st_query_references(
+    t: Vec<Token>, query: StSelect, dialect: str, exact: bool, locals: StWithNames
+) -> Set<str> {
+    let refs: Set<str> = []
+    st_reference_ranges(t, query, dialect, exact) { start, end =>
+        if dialect == "bigquery" {
+            let _ = st_unqualified(t, start, end, dialect, locals.declarations) { at =>
+                if locals.references.contains(at) { return false }
+                let name = unquote(t[at].text)
+                let _ = refs.insert(if exact { name.clone() } else { upper(name) })
+                false
+            }
+        }
+        if !exact {
+            st_prefixes(t, start, end, "", mut refs, dialect, .Bindings, locals.references)
+        } else {
+            st_reference_paths(t, start, end, dialect, .Direct) { input, first, path, wildcard =>
+                if locals.references.contains(first) { return }
+                if wildcard {
+                    let _ = refs.insert(st_reference_part(input[path - 1], dialect))
+                } else if dialect == "bigquery" {
+                    // A column can be a field on a struct, so any of
+                    // the first three components can name a relation.
+                    let parts = rf_parts(input, first, path, dialect, true)
+                    for i in 0..std.num.min(3, parts.len()) { let _ = refs.insert(parts[i].clone()) }
+                } else if dialect_family(dialect) == "mssql" {
+                    let table = st_mssql_column(input, first, path, end, dialect).table
+                    if table < end { let _ = refs.insert(st_reference_part(input[table], dialect)) }
+                } else if path >= first + 3 {
+                    let _ = refs.insert(st_reference_part(input[path - 3], dialect))
+                }
+            }
+        }
+    }
+    move refs
+}
+
+priv fn st_reference_ranges(t: Vec<Token>, query: StSelect, dialect: str, exact: bool, collect: (u64, u64) -> ()) {
+    for (a, b) in st_modifier_exprs(t, query, dialect) { collect(a, b) }
+    for item in query.items { collect(item.expr_start, item.expr_end) }
+    if query.projection_end < query.from_at && t[query.projection_end].word("EXCLUDE") {
+        collect(query.projection_end + 1, query.from_at)
+    }
+    for relation in query.sources {
+        if !exact && st_match_condition(t, relation) is .Some(range) { collect(range.start, range.end) }
+        if relation.join && relation.constraint < relation.limit && t[relation.constraint].word("ON") {
+            collect(relation.constraint + 1, relation.limit)
+        }
+        if st_table_arguments(t, relation) is .Some((a, b)) { collect(a, b) }
+    }
+    if !exact {
+        collect(query.tail, query.end)
+        return
+    }
+    for range in st_reference_clauses(t, query, dialect) { collect(range.start, range.end) }
+}
+
+// Reference analysis needs at least one table or standalone alias. The
+// input of an unaliased value table function can still be correlated, so
+// an unresolved outer reference must prevent an otherwise invalid lift.
+priv fn st_correlation_binding(sql: str, t: Vec<Token>, source: StSource, dialect: str) -> bool {
+    if dialect == "generic" { return true }
+    if source.nested { return false }
+    if source.aliased { return true }
+    if t[source.start].text == "(" {
+        return source.join || st_selectable_source(sql, t, source, dialect)
+    }
+    if !lint_value_table_function(t, source, dialect) { return true }
+    // BigQuery may name just the offset, leaving the value unnamed.
+    let i = source.end
+    if dialect != "bigquery" || i + 2 >= source.constraint || !t[i].word("WITH") ||
+        !t[i + 1].word("OFFSET") { return false }
+    let name = if t[i + 2].word("AS") { i + 3 } else { i + 2 }
+    name < source.constraint && t[name].ident()
+}
+
+priv fn st_correlation(
+    sql: str, t: Vec<Token>, source: StSource, scopes: StScopes, outer: StSourceNames, dialect: str, root: u64
+) -> StCorrelation {
+    if outer.folded.is_empty() { return .Independent }
+    let result: StCorrelation = .Independent
+    let locals = st_with_names(t, source.start + 1, source.close, dialect)
+    // A WITH query owns the top-level SELECTs in its body, including
+    // those inside pipe operations. CTE definitions remain private.
+    let next = source.close
+    if dialect == "bigquery" && t[source.start + 1].word("WITH") {
+        next = query_with_ranges(t, source.start + 1, source.close, dialect, true).0
+    }
+    for query in scopes.selects {
+        if query.at <= source.start { continue }
+        if query.at >= source.close { break }
+        let statement = !(dialect == "bigquery" && st_stream_clause(t, query))
+        let member = statement && (query.scope == root || query.at >= next)
+        if query.at >= next && statement { next = query.end }
+        let bound = member && (query.sources.any { relation =>
+            st_correlation_binding(sql, t, relation, dialect)
+        })
+        if dialect != "generic" && (bound || dialect == "bigquery") {
+            let exact = st_query_references(t, query, dialect, true, locals)
+            for name in exact.items_view() {
+                if bound && outer.exact.contains(name) { return .Correlated }
+                if outer.folded.contains(upper(unquote(name))) { result = .Unresolved }
+            }
+        }
+        let folded = st_query_references(t, query, dialect, false, locals)
+        for name in folded.items_view() {
+            if !outer.folded.contains(name) { continue }
+            if bound && dialect == "generic" { return .Correlated }
+            result = .Unresolved
+            break
+        }
+    }
+    // VALUES can be a set operand alongside SELECT. Its expressions do
+    // not appear in the SELECT scopes but can still read parent columns.
+    for i in source.start + 1..source.close {
+        if !lint_values_keyword(t, i, source.close, dialect) ||
+            !(t[i - 1].text == "(" || st_follows_set(t, source.start, i)) { continue }
+        let at = i + 1
+        let refs: Set<str> = []
+        while at < source.close {
+            if t[at].word("ROW") { at += 1 }
+            if at >= source.close || t[at].text != "(" { break }
+            let end = std.num.min(matching_paren(t, at), source.close)
+            st_prefixes(t, at + 1, end, "", mut refs, dialect, .Bindings)
+            if end + 1 >= source.close || t[end + 1].text != "," { break }
+            at = end + 2
+        }
+        for name in refs.items_view() {
+            if outer.folded.contains(name) { return .Unresolved }
+        }
+    }
+    result
+}

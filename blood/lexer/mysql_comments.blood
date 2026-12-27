@@ -1,0 +1,90 @@
+namespace flowscope
+
+// The parser has no database connection. Use the reference servers for
+// executable comment guards only. Ordinary SQL is not version-gated.
+priv const MYSQL_COMMENT_VERSION: u64 = 80046
+priv const MARIADB_COMMENT_VERSION: u64 = 110414
+
+priv fn lex_has_executable(sql: str, dialect: str) -> bool {
+    (dialect_family(dialect) is "mysql" | "generic") &&
+        (sql.contains("/*!") || dialect == "mariadb" && sql.contains("/*M!"))
+}
+
+priv fn lex_mysql_marker(sql: str, start: u64, dialect: str) -> bool {
+    sql[start..].starts_with("/*!") || dialect == "mariadb" && sql[start..].starts_with("/*M!")
+}
+
+// Return the opening slash for ordinary and disabled comments. A short
+// digit run is a value in the SQL, not a partial version number.
+priv fn lex_executable_body(sql: str, start: u64, dialect: str) -> u64 {
+    if !(dialect_family(dialect) is "mysql" | "generic") || !lex_mysql_marker(sql, start, dialect) {
+        return start
+    }
+    let maria = dialect == "mariadb"
+    let specific = sql.byte(start + 2) == 'M'
+    let body = start + if specific { 4 } else { 3 }
+    let i = body
+    if !maria && dialect != "mysql" {
+        while i < sql.len() && std.text.is_ascii_digit(sql.byte(i)) { i += 1 }
+        return i
+    }
+    let digits: u64 = if maria { 6 } else { 5 }
+    let version: u64 = 0
+    while i < sql.len() && i < body + digits && std.text.is_ascii_digit(sql.byte(i)) {
+        version = version * 10 + (sql.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if i < body + 5 { return body }
+    // MariaDB ignores the MySQL 5.7+ range except after its own marker.
+    if maria {
+        if version > MARIADB_COMMENT_VERSION || !specific && version >= 50700 && version <= 99999 {
+            return start
+        }
+    } else if version > MYSQL_COMMENT_VERSION { return start }
+    i
+}
+
+// Lint and editor input can end in an otherwise empty version comment
+// whose line comment masks its closing delimiter. Recover that delimiter
+// only when it cannot expose any SQL. The server requires a newline.
+priv fn lex_trailing_mysql_trivia(sql: str, start: u64, body: u64) -> Option<u64> {
+    let block = lex_block(sql, start, false)
+    if !block.closed || block.end < body + 2 { return .None }
+    let text = sql[body..block.end - 2].trim_start_view()
+    if !(text.starts_with("#") || text.starts_with("-- ") || text.starts_with("--\t")) ||
+        text.contains("\n") || text.contains("\r") { return .None }
+    let tail = sql[block.end..].trim_view()
+    if tail.is_empty() || tail == ";" { .Some(block.end) } else { .None }
+}
+
+// One ordinary block may occur inside executable SQL. Skip quotes and
+// line comments only in active bodies. A disabled body is comment text.
+// Keep the scan iterative even for malformed or deeply nested input.
+priv fn lex_sql_block(sql: str, start: u64, dialect: str, recover: bool = false) -> LexExtent {
+    if !(dialect is "mysql" | "mariadb") || !lex_mysql_marker(sql, start, dialect) {
+        return lex_block(sql, start, lex_nested_comments(dialect))
+    }
+    let body = lex_executable_body(sql, start, dialect)
+    let active = body != start
+    let i = if active { body } else { start + 3 }
+    while i + 1 < sql.len() {
+        let b = sql.byte(i)
+        let next = sql.byte(i + 1)
+        if b == '*' && next == '/' { return LexExtent { end: i + 2 } }
+        if b == '/' && next == '*' {
+            // A second executable marker has no expansion context. Its
+            // terminator closes this body, leaving the inner block open.
+            if active && lex_mysql_marker(sql, i, dialect) { return lex_block(sql, i, false) }
+            i = lex_block(sql, i, false).end
+        } else if active && (b == '\'' || b == '"' || b == '`') {
+            i = lex_quoted(sql, i, b != '`').end
+        } else if active && (b == '#' || b == '-' && next == '-' &&
+            (i + 2 == sql.len() || std.text.is_whitespace(std.text.decode_char(sql, i + 2).c))) {
+            i = lex_comment_end(sql, i + 1, dialect)
+        } else { i += 1 }
+    }
+    if active && recover && lex_trailing_mysql_trivia(sql, start, body) is .Some(close) {
+        return LexExtent { end: close }
+    }
+    LexExtent { end: sql.len(), closed: false }
+}

@@ -1,0 +1,141 @@
+namespace flowscope
+
+// Only a schema routine can qualify its name and use a single-quoted
+// AS body. Trino external languages use AS $$...$$ in either context.
+priv fn val_trino_function(mut p: ValParser, schema_routine: bool = false) fails { ValError } {
+    val_need(mut p, "FUNCTION")?
+    if schema_routine { val_name(mut p)? } else { val_ident(mut p)? }
+    val_function_params(mut p, true)?
+    val_need(mut p, "RETURNS")?
+    val_type(mut p)?
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        match val_key(p) {
+            "LANGUAGE" => {
+                p.i += 1
+                val_trino_ident(mut p)?
+            },
+            "COMMENT" => {
+                p.i += 1
+                if !val_kind(p, "string") { fail val_expected(p, "a function comment") }
+                p.i += 1
+            },
+            "DETERMINISTIC" | "NOT" => {
+                let _ = val_take(mut p, "NOT")
+                key = p.i
+                val_need(mut p, "DETERMINISTIC")?
+            },
+            "CALLED" | "RETURNS" => {
+                if !val_function_on_null(mut p) { fail val_expected(p, "a null input clause") }
+                key = p.i - 1
+            },
+            "SECURITY" => {
+                p.i += 1
+                if !val_take(mut p, "DEFINER") { val_need(mut p, "INVOKER")? }
+            },
+            "WITH" => {
+                p.i += 1
+                val_need(mut p, "(")?
+                val_assignments(mut p)?
+                val_need(mut p, ")")?
+            },
+            _ => break,
+        }
+        if !seen.insert(p.t[key].upper.clone()) { fail val_error(p, "Repeated function characteristic") }
+    }
+    if p.dialect == "trino" && val_matches(p, "AS") && p.i + 1 < p.t.len() &&
+        p.t[p.i + 1].kind == "string" && p.t[p.i + 1].text.starts_with(r"$$") {
+        p.i += 1
+        if p.t[p.i].text.len() <= 2 || !(p.t[p.i].text.byte(2) is 10 | 13) {
+            fail val_expected(p, "a newline after the opening dollar quotes")
+        }
+        p.i += 1
+    } else if schema_routine && val_take(mut p, "AS") {
+        val_query_string(mut p)?
+        if val_take(mut p, "LANGUAGE") {
+            if seen.contains("LANGUAGE") { fail val_error(p, "Repeated function characteristic") }
+            val_need(mut p, "SQL")?
+        }
+    } else if val_take(mut p, "RETURN") { val_expr(mut p)? }
+    else { val_trino_block(mut p)? }
+}
+
+priv fn val_trino_block(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "BEGIN")?
+    while val_take(mut p, "DECLARE") {
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        val_type(mut p)?
+        if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        val_need(mut p, ";")?
+    }
+    val_trino_body(mut p)?
+    val_need(mut p, "END")?
+}
+
+// Each compound statement owns its END and its caller owns the semicolon.
+// Nested branches share the parser's normal recursion budget.
+priv fn val_trino_body(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    loop {
+        if val_ident_at(p) && val_next_is(p, ":") {
+            p.i += 2
+            if !(val_key(p) is "WHILE" | "LOOP" | "REPEAT") { fail val_expected(p, "a labelled loop") }
+        }
+        match val_key(p) {
+            "RETURN" => {
+                p.i += 1
+                val_expr(mut p)?
+            },
+            "SET" => {
+                p.i += 1
+                val_ident(mut p)?
+                val_need(mut p, "=")?
+                val_expr(mut p)?
+            },
+            "LEAVE" | "ITERATE" => {
+                p.i += 1
+                val_ident(mut p)?
+            },
+            "BEGIN" => val_trino_block(mut p)?,
+            "IF" | "CASE" => {
+                let conditional = val_take(mut p, "IF")
+                if !conditional {
+                    p.i += 1
+                    if !val_matches(p, "WHEN") { val_expr(mut p)? }
+                    val_need(mut p, "WHEN")?
+                }
+                loop {
+                    val_expr(mut p)?
+                    val_need(mut p, "THEN")?
+                    val_trino_body(mut p)?
+                    if !val_take(mut p, val_choice(conditional, "ELSEIF", "WHEN")) { break }
+                }
+                if val_take(mut p, "ELSE") { val_trino_body(mut p)? }
+                val_need(mut p, "END")?
+                val_need(mut p, val_choice(conditional, "IF", "CASE"))?
+            },
+            "WHILE" | "LOOP" | "REPEAT" => {
+                let keyword = p.i
+                p.i += 1
+                if p.t[keyword].word("WHILE") {
+                    val_expr(mut p)?
+                    val_need(mut p, "DO")?
+                }
+                val_trino_body(mut p)?
+                if p.t[keyword].word("REPEAT") {
+                    val_need(mut p, "UNTIL")?
+                    val_expr(mut p)?
+                }
+                val_need(mut p, "END")?
+                if val_key(p) != p.t[keyword].upper { fail val_expected(p, p.t[keyword].upper) }
+                p.i += 1
+            },
+            _ => fail val_expected(p, "a routine statement"),
+        }
+        val_need(mut p, ";")?
+        if val_key(p) is "END" | "ELSE" | "ELSEIF" | "WHEN" | "UNTIL" { break }
+    }
+    p.level -= 1
+}

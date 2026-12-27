@@ -1,0 +1,45 @@
+namespace flowscope
+
+// Pipe expressions refer to the preceding stream. Their names and
+// aliases are lintable, but the input SELECT's tables cannot be used
+// to qualify them. Only nested queries introduce new table scopes.
+priv fn rf_pipe_queries(doc: LintInput, rules: RfOptions, start: u64, end: u64, mut out: RfFindings) {
+    let t = doc.tokens
+    for stage in query_pipe_stages(t, start, end, rules.dialect) {
+        if stage.start >= stage.end { continue }
+        let key = t[stage.start].upper
+        let first = stage.start + 1
+        if key is "WITH" | "SELECT" {
+            out.pending.push(RfTask { start: stage.start, end: stage.end, scope: RfScope { standalone: true } })
+            continue
+        }
+        if query_pipe_set(t, stage, rules.dialect) is .Some(op) {
+            for operand in query_pipe_operands(t, op.end, stage.end) {
+                out.pending.push(RfTask { start: operand.start, end: operand.end, scope: RfScope {} })
+            }
+            continue
+        }
+        let block = RfBlock { scope: RfScope { standalone: true } }
+        if query_pipe_join(t, stage, rules.dialect) is .Some(item) {
+            rf_tables(doc, item.start, stage.end, false, false, rules, mut block, mut out)
+        } else if key == "AS" && first < stage.end {
+            rf_candidate(t[first], .TableAlias, rules, mut out)
+        } else if key == "AGGREGATE" {
+            let group = rf_next_keyword(t, first, stage.end, t[stage.start].depth, "GROUP")
+            let fields: Vec<Span> = []
+            query_pipe_fields(t, first, group, rules.dialect, false, mut fields)
+            if group < stage.end {
+                let by = rf_next_keyword(t, group + 1, stage.end, t[stage.start].depth, "BY")
+                query_pipe_fields(t, by + 1, stage.end, rules.dialect, true, mut fields)
+            }
+            for field in fields { rf_projection_item(doc, field.start, field.end, rules, mut block, mut out) }
+        } else if key is "EXTEND" | "RENAME" {
+            let window = rf_next_keyword(t, first, stage.end, t[stage.start].depth, "WINDOW")
+            rf_projection(doc, first, window, rules, mut block, mut out)
+            rf_add(mut block, window + 1, stage.end, .Condition)
+        } else {
+            rf_add(mut block, first, stage.end, .Condition)
+        }
+        rf_visit_block(doc, rules, stage.start, stage.end, block, mut out)
+    }
+}

@@ -1,0 +1,76 @@
+namespace flowscope
+
+// The outer SELECT owns one ORDER BY and OPTION for the whole set.
+// Inside a subquery each SELECT owns its own ordering and row limit.
+// A parenthesized term keeps the enclosing grammar and only the first
+// branch of a statement, at any depth, may introduce a destination.
+priv fn val_mssql_query_set(mut p: ValParser, context: ValQueryContext, into: bool,
+                            grouped: bool = false) fails { ValError } {
+    let outer = context is .Statement | .MssqlInsert | .MssqlCursor | .MssqlCtas
+    let first = true
+    let top = false
+    loop {
+        if val_take(mut p, "(") {
+            val_enter(mut p)?
+            val_mssql_query_set(mut p, context, first && into, true)?
+            p.level -= 1
+            val_need(mut p, ")")?
+        } else {
+            val_need(mut p, "SELECT")?
+            top = val_matches(p, "TOP") || (val_key(p) is "DISTINCT" | "ALL") && val_next_is(p, "TOP")
+            val_select(mut p, false, !(first && into), !outer)?
+            if !outer { val_query_tail(mut p, context, top)? }
+        }
+        if (val_set_operator(mut p)?).is_none() { break }
+        first = false
+    }
+    if outer && !grouped { val_query_tail(mut p, context, first && top)? }
+}
+
+// Enter just after any ORDER BY. Query hints on INSERT belong to the
+// statement, while a cursor and a standalone query can own their hints.
+priv fn val_mssql_query_tail(mut p: ValParser, context: ValQueryContext, order: bool, top: bool) fails { ValError } {
+    if top && order && val_matches(p, "ORDER") { fail val_expected(p, "a single ORDER BY") }
+    if order && val_mssql_clause_start(p, true) { fail val_expected(p, "OFFSET") }
+    let offset = val_matches(p, "OFFSET")
+    let approximate = p.dialect == "mssql" && val_matches(p, "FETCH") && (val_next(p) is "APPROX" | "APPROXIMATE")
+    if offset || approximate {
+        if !order || top { fail val_expected(p, "ORDER BY without TOP before OFFSET or FETCH") }
+        p.i += if offset { 1 } else { 2 }
+        val_mssql_paging(mut p, approximate)?
+    } else if order && p.lint_extensions && val_take(mut p, "LIMIT") { val_query_limit(mut p, false)? }
+    if context == .MssqlInsert { return }
+    if !(context is .Statement | .MssqlCursor | .MssqlCtas) {
+        if val_matches(p, "FOR") && (val_next(p) is "XML" | "JSON" | "BROWSE") { let _ = val_query_for(mut p)? }
+        else if order && !top && !offset && !approximate { fail val_expected(p, "TOP, OFFSET or FOR with a subquery ORDER BY") }
+        return
+    }
+    let _ = val_query_for(mut p, context == .MssqlCursor)?
+    val_mssql_query_options(mut p)?
+}
+
+// In T-SQL a VALUES table belongs directly inside FROM (...). It
+// cannot be a set operand and cannot use INSERT's DEFAULT fields.
+priv fn val_mssql_derived_values(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "VALUES")?
+    loop {
+        val_need(mut p, "(")?
+        val_mssql_scalar(mut p)?
+        while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+        val_need(mut p, ")")?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// A mutation may supply rows directly to a SELECT or an INSERT source.
+// CTEs, scalar subqueries and nested mutations cannot supply OUTPUT
+// for their enclosing statement. val_query restores the enclosing mode.
+@derive(Copy, Eq)
+priv enum ValMssqlOutput { Available, Forbidden, Required, Present }
+
+priv fn val_mssql_derived_dml(mut p: ValParser) fails { ValError } {
+    if p.mssql_output != .Available { fail val_expected(p, "a read-only query source") }
+    p.mssql_output = .Required
+    val_dml(mut p)?
+    if p.mssql_output != .Present { fail val_expected(p, "OUTPUT in a derived mutation") }
+}

@@ -1,0 +1,178 @@
+namespace flowscope
+
+// Type and function keywords can start a call but not an ordinary
+// column or relation name. Qualification permits them after a dot.
+priv fn val_duck_colid_reserved(p: ValParser) -> bool {
+    val_duck_reserved(p) || (val_key(p) is
+        "ANTI" | "ASOF" | "AT" | "AUTHORIZATION" | "BINARY" | "BY" | "COLLATION" |
+        "CONCURRENTLY" | "CROSS" | "FREEZE" | "FULL" | "GLOB" | "ILIKE" | "INNER" |
+        "IS" | "ISNULL" | "JOIN" | "LEFT" | "LIKE" | "NATURAL" | "NOTNULL" | "OUTER" |
+        "OVERLAPS" | "POSITIONAL" | "RIGHT" | "SEMI" | "SIMILAR" | "TABLESAMPLE" | "UNPACK" | "VERBOSE")
+}
+
+// Function and type suffixes and interval units are valid column names
+// but cannot label a target without AS. Keep them out of val_list_end so
+// SELECT id, year can still read the next column normally.
+priv fn val_duck_label_reserved(p: ValParser) -> bool {
+    val_duck_colid_reserved(p) || (val_key(p) is "EXPORT_STATE" | "FILTER" | "OVER" | "WITHIN" | "IGNORE" | "RESPECT" |
+        "ESCAPE" | "WITHOUT" | "PRECISION" | "VARYING" | "RENAME" | "REPLACE" | "EXCLUDE") ||
+        val_duck_interval_unit(val_key(p))
+}
+
+priv fn val_duck_interval_unit(key: view str) -> bool {
+    key is "YEAR" | "YEARS" | "QUARTER" | "QUARTERS" | "MONTH" | "MONTHS" | "WEEK" | "WEEKS" |
+        "DAY" | "DAYS" | "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS" |
+        "MILLISECOND" | "MILLISECONDS" | "MICROSECOND" | "MICROSECONDS" | "DECADE" |
+        "DECADES" | "CENTURY" | "CENTURIES" | "MILLENNIUM" | "MILLENNIA"
+}
+
+// EXCLUDE and REPLACE must have disjoint input columns. A partial name
+// overlaps a fully qualified name ending in the same components. Keep
+// both sets so "a" collides with "t.a" in either order, while "t.a" and
+// "u.a" can coexist. RENAME checks against these sets but adds no entries.
+priv struct ValStarColumns {
+    priv names: Set<str> = []
+    priv suffixes: Set<str> = []
+}
+
+priv fn val_duck_star_column(mut p: ValParser, mut columns: ValStarColumns, clause: str) fails { ValError } {
+    let parts: Vec<str> = []
+    loop {
+        if parts.len() == 4 { fail val_expected(p, "at most four column name components") }
+        if parts.is_empty() && val_duck_colid_reserved(p) ||
+            val_kind(p, "string") && (clause == "REPLACE" || !parts.is_empty() || val_next_is(p, ".")) {
+            fail val_expected(p, "a wildcard column")
+        }
+        let start = p.i
+        val_ident(mut p)?
+        parts.push(upper(unquote(p.t[start].text)))
+        if clause == "REPLACE" || !val_take(mut p, ".") { break }
+    }
+    let key = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        // Length prefixes keep a quoted name containing dots distinct.
+        key.push("${parts[i].len()}:${parts[i]}")
+        if columns.names.contains(key) || i == 0 && columns.suffixes.contains(key) {
+            fail val_error(p, "Duplicate or conflicting column in $clause list")
+        }
+        if clause != "RENAME" { let _ = columns.suffixes.insert(key.clone()) }
+    }
+    if clause != "RENAME" { let _ = columns.names.insert(move key) }
+}
+
+// REPLACE (x + 1) AS x and REPLACE (x)::INT AS x each replace a
+// single column. An AS inside the group names the final replacement
+// even when a second AS follows for the whole projection or a cast.
+priv fn val_duck_replace_list(t: [Token], open: u64, after: u64) -> bool {
+    let tail = ValParser { t, sql: "", dialect: "duckdb", i: after }
+    if val_key(tail) != "AS" && !val_access_continues(tail) && val_precedence(tail) == 0 { return true }
+    if (val_at(t, open + 1) is "SELECT" | "WITH") || val_scalar_relation(t, open + 1, "duckdb") { return false }
+    let stop = after - 1
+    if stop > open && t[stop - 1].text == "," { stop -= 1 }
+    stop >= open + 4 && t[stop - 2].word("AS") && t[stop - 2].depth == t[open].depth + 1
+}
+
+priv fn val_duck_star_list(mut p: ValParser, mut columns: ValStarColumns, clause: str,
+                           visit: (str, Span, Span) -> ()) fails { ValError } {
+    let grouped = val_matches(p, "(") && (clause != "REPLACE" ||
+        val_duck_replace_list(p.t, p.i, val_group_end(p.t, p.i)))
+    if grouped { p.i += 1 }
+    loop {
+        let start = p.i
+        if clause == "REPLACE" {
+            val_expr(mut p)?
+            val_need(mut p, "AS")?
+        }
+        let first = p.i
+        val_duck_star_column(mut p, mut columns, clause)?
+        let column = Span { start: first, end: p.i }
+        if clause == "RENAME" {
+            val_need(mut p, "AS")?
+            if val_duck_colid_reserved(p) || val_kind(p, "string") { fail val_expected(p, "a column name after AS") }
+            val_ident(mut p)?
+        }
+        let value = if clause == "REPLACE" { Span { start, end: first - 1 } }
+            else if clause == "RENAME" { Span { start: p.i - 1, end: p.i } }
+            else { Span { start, end: start } }
+        visit(clause, column, value)
+        if !grouped || !val_take(mut p, ",") || val_list_end(p) { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+priv fn val_duck_star(mut p: ValParser) fails { ValError } {
+    let _ = val_duck_star_options(mut p, { _, _, _ => () })?
+}
+
+@derive(Copy)
+priv struct ValDuckStarPattern {
+    priv operator: u64
+    priv negate: bool
+    priv value: Span
+    priv escape: Option<Span> = .None
+}
+
+// A wildcard is a primary. Match predicates bind at the same level
+// as for ordinary columns, so the expression parser owns the operator.
+priv fn val_duck_star_primary(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { val_duck_star(mut p)? }
+    else { val_duck_star_fields(mut p, { _, _, _ => () })? }
+}
+
+priv fn val_duck_star_fields(mut p: ValParser, visit: (str, Span, Span) -> ()) fails { ValError } {
+    let columns = ValStarColumns {}
+    if val_take(mut p, "EXCLUDE") ||
+        val_matches(p, "EXCEPT") && !val_except_query(p) && val_take(mut p, "EXCEPT") {
+        val_duck_star_list(mut p, mut columns, "EXCLUDE", visit)?
+    }
+    if val_take(mut p, "REPLACE") { val_duck_star_list(mut p, mut columns, "REPLACE", visit)? }
+    if val_take(mut p, "RENAME") { val_duck_star_list(mut p, mut columns, "RENAME", visit)? }
+}
+
+// Visit each target column with its replacement expression, new label
+// or an empty range for an exclusion. A grouped expression can itself
+// contain a comma list or AS, so retain the grammar's exact boundaries.
+priv fn val_duck_star_options(mut p: ValParser, visit: (str, Span, Span) -> ()) -> Option<ValDuckStarPattern> fails { ValError } {
+    val_duck_star_fields(mut p, visit)?
+    if !val_duck_pattern_operator(if val_matches(p, "NOT") { val_next(p) } else { val_key(p) }) { return .None }
+    let negate = val_take(mut p, "NOT")
+    .Some(val_duck_pattern(mut p, negate, true)?)
+}
+
+priv fn val_duck_pattern_operator(key: view str) -> bool {
+    key is "LIKE" | "ILIKE" | "GLOB" | "SIMILAR" | "~" | "~*" | "!~" | "!~*" |
+        "~~" | "~~*" | "!~~" | "!~~*" | "~~~"
+}
+
+// Use one operand boundary for validation and the projection visitor.
+// ESCAPE belongs to LIKE, ILIKE and GLOB, including symbolic spellings.
+priv fn val_duck_pattern(mut p: ValParser, negate: bool, wildcard: bool) -> ValDuckStarPattern fails { ValError } {
+    let operator = p.i
+    let regex = val_key(p) is "~" | "~*" | "!~" | "!~*"
+    let similar = val_matches(p, "SIMILAR")
+    if similar { p.i += 1; val_need(mut p, "TO")? }
+    else if val_take(mut p, "~~") {
+        // The SQLFluff token stream can split GLOB's ~~~ spelling.
+        if val_matches(p, "~") && p.t[p.i - 1].end == p.t[p.i].start { p.i += 1 }
+    } else { p.i += 1 }
+    if wildcard && (val_matches(p, "FROM") || p.lint_extensions && val_reserved(p, false)) {
+        fail val_expected(p, "a wildcard pattern")
+    }
+    let first = p.i
+    let quantified = regex && !negate && (val_key(p) is "ANY" | "ALL" | "SOME")
+    if quantified && !p.lint_extensions { val_duck_quantified(mut p, true)? }
+    else { val_subexpr(mut p, if p.lint_extensions { 0 } else { 20 })? }
+    let pattern = ValDuckStarPattern { operator, negate, value: Span { start: first, end: p.i } }
+    if val_take(mut p, "ESCAPE") {
+        if !p.lint_extensions {
+            if similar { fail val_error(p, "SIMILAR TO does not accept ESCAPE") }
+            if regex { fail val_error(p, "Regular expressions do not accept ESCAPE") }
+        }
+        let marker = p.i
+        val_subexpr(mut p, if p.lint_extensions { 0 } else { 20 })?
+        pattern.escape = .Some(Span { start: marker, end: p.i })
+    }
+    pattern
+}

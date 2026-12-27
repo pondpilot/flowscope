@@ -1,0 +1,218 @@
+namespace flowscope
+
+test "CAST definitions distinguish standard routine references and PostgreSQL conversions" {
+    for dialect in ["ansi", "postgres", "greenplum", "risingwave", "materialize"] {
+        check_utility("CREATE CAST (s.x AS s.y) WITH FUNCTION s.convert(s.x, s.y) AS ASSIGNMENT", dialect)?
+        check_utility("DROP CAST (integer AS boolean) RESTRICT", dialect)?
+    }
+    check_utility("CREATE CAST (INT AS FLOAT) WITH SPECIFIC STATIC METHOD s.f() FOR s.t", "ansi")?
+    check_utility("CREATE CAST (varchar(30) AS text) WITHOUT FUNCTION AS IMPLICIT", "postgres")?
+    check_utility("CREATE CAST (public.code[] AS text[]) WITH INOUT AS ASSIGNMENT", "postgres")?
+    check_utility("DROP CAST IF EXISTS (numeric(9, 2) AS double precision) CASCADE", "postgres")?
+    check_val_error("CREATE CAST (int bool) WITH FUNCTION f", "postgres", "AS, found: bool")
+    check_val_error("CREATE CAST (int AS text) WITHOUT INOUT", "postgres", "FUNCTION, found: INOUT")
+    check_val_error("CREATE CAST (int AS text) WITH FUNCTION f AS DEFAULT", "postgres", "ASSIGNMENT, found: DEFAULT")
+    check_val_error("CREATE CAST (int AS text) WITH STATIC FUNCTION f", "ansi", "METHOD, found: FUNCTION")
+    check_val_error("DROP CAST IF EXISTS (int AS text)", "ansi", "Expected: (, found: IF")
+    check_val_error("CREATE CAST (int AS text) WITH INOUT", "ansi", "METHOD, found: INOUT")
+}
+
+test "PostgreSQL publication lists keep table, column, row filter and schema boundaries" {
+    let items = "TABLE ONLY (sales.a) (id, active) WHERE (active AND id > 1), sales.b*, TABLES IN SCHEMA s, CURRENT_SCHEMA, TABLE c"
+    check_utility("CREATE PUBLICATION changes FOR $items WITH (publish = 'insert,update', publish_via_partition_root = true)", "postgres")?
+    check_utility("CREATE PUBLICATION everything FOR ALL TABLES", "postgres")?
+    check_utility("CREATE PUBLICATION pending", "postgres")?
+    for action in ["ADD", "DROP", "SET"] {
+        check_utility("ALTER PUBLICATION changes $action $items", "postgres")?
+    }
+    check_utility("ALTER PUBLICATION changes SET (publish = 'truncate')", "postgres")?
+    check_utility("ALTER PUBLICATION changes OWNER TO CURRENT_ROLE", "postgres")?
+    check_utility("DROP PUBLICATION IF EXISTS old_changes, \"Other\" CASCADE", "postgres")?
+    check_val_error("CREATE PUBLICATION p FOR t", "postgres", "TABLE or TABLES IN SCHEMA, found: t")
+    check_val_error("ALTER PUBLICATION p ADD TABLE t WHERE id=1", "postgres", "Expected: (, found: id")
+    check_val_error("CREATE PUBLICATION p FOR TABLES IN s", "postgres", "SCHEMA, found: s")
+    check_val_error("CREATE PUBLICATION p FOR TABLE t (id,)", "postgres", "identifier, found: )")
+    check_val_error("CREATE PUBLICATION p FOR TABLE ONLY t*", "postgres", "end of statement, found: *")
+    check_val_error("ALTER PUBLICATION p SET SCHEMA s", "postgres", "TABLE or TABLES IN SCHEMA, found: SCHEMA")
+    check_val_error("DROP PUBLICATION p,", "postgres", "identifier, found: EOF")
+}
+
+test "PostgreSQL rule actions consume their internal delimiters and preserve statement spans" {
+    let rule = "CREATE OR REPLACE RULE log AS ON UPDATE TO s.t WHERE OLD.id > 0 DO ALSO (;NOTIFY log, 'é';;INSERT INTO events VALUES (NEW.id);)"
+    let next = "SELECT * FROM visible"
+    let sql = "$rule;\n$next;"
+    let parsed = parse_sql_with_dialect(sql, "postgres")?
+    assert parsed.len() == 2 && parsed[1].kind == "SELECT"
+    assert sql[parsed[0].span.start..parsed[0].span.end] == rule
+    assert sql[parsed[1].span.start..parsed[1].span.end] == next
+    check_utility("CREATE RULE quiet AS ON DELETE TO t DO INSTEAD NOTHING", "postgres")?
+    check_utility("CREATE RULE q AS ON INSERT TO t DO ALSO ()", "postgres")?
+    check_utility("CREATE RULE q AS ON SELECT TO v DO INSTEAD ((SELECT 1))", "postgres")?
+    check_utility("CREATE RULE q AS ON UPDATE TO t DO WITH n AS (SELECT 1) INSERT INTO log SELECT * FROM n", "postgres")?
+    check_utility("ALTER RULE log ON s.t RENAME TO log_changes; DROP RULE IF EXISTS log_changes ON s.t RESTRICT", "postgres")?
+    check_val_error("CREATE RULE q AS ON TRUNCATE TO t DO NOTHING", "postgres", "SELECT, INSERT, UPDATE or DELETE")
+    check_val_error("CREATE RULE q AS ON INSERT TO t DO (NOTIFY a NOTIFY b)", "postgres", "Expected: ;, found: NOTIFY")
+    check_val_error("CREATE RULE q AS ON DELETE TO t DO (DROP TABLE x)", "postgres", "INSERT, UPDATE, DELETE or NOTIFY")
+    check_val_error("CREATE RULE q AS ON DELETE TO t DO (DELETE FROM)", "postgres", "found: )")
+    check_val_error("DROP RULE q", "postgres", "ON, found: EOF")
+}
+
+test "PostgreSQL text search configuration and dictionary definitions retain object-specific actions" {
+    for sql in [
+        "CREATE TEXT SEARCH CONFIGURATION s.c (PARSER = pg_catalog.\"default\")",
+        "CREATE TEXT SEARCH CONFIGURATION c2 (COPY=s.c)",
+        "CREATE TEXT SEARCH DICTIONARY s.d (TEMPLATE = pg_catalog.snowball, LANGUAGE = english, STOPWORDS='stop')",
+        "CREATE TEXT SEARCH TEMPLATE s.t (INIT=s.begin, LEXIZE=s.lex)",
+        "CREATE TEXT SEARCH PARSER p (START=s.start, GETTOKEN=next_token, END=s.finish, LEXTYPES=types)",
+        "ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR asciiword, word WITH s.d, pg_catalog.simple",
+        "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word WITH s.d",
+        "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word REPLACE en WITH fr",
+        "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING REPLACE s.a WITH s.b",
+        "ALTER TEXT SEARCH CONFIGURATION c DROP MAPPING IF EXISTS FOR email, url",
+        "ALTER TEXT SEARCH DICTIONARY s.d (accept, stopwords = 'french')",
+        "ALTER TEXT SEARCH DICTIONARY s.d OWNER TO SESSION_USER",
+        "ALTER TEXT SEARCH PARSER p SET SCHEMA s",
+        "ALTER TEXT SEARCH TEMPLATE s.t RENAME TO names",
+        "DROP TEXT SEARCH DICTIONARY IF EXISTS d, s.d RESTRICT",
+    ] { check_utility(sql, "postgres")? }
+    check_val_error("CREATE TEXT SEARCH CONFIGURATION c (PARSER=p, COPY=c1)", "postgres", "Expected: ), found: ,")
+    check_val_error("CREATE TEXT SEARCH CONFIGURATION c (TYPE=t)", "postgres", "COPY, found: TYPE")
+    check_val_error("ALTER TEXT SEARCH PARSER p OWNER TO u", "postgres", "RENAME TO or SET SCHEMA")
+    check_val_error("ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING REPLACE x WITH y", "postgres", "FOR, found: REPLACE")
+    check_val_error("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word REPLACE d", "postgres", "WITH, found: EOF")
+    check_val_error("DROP TEXT SEARCH INDEX idx", "postgres", "DICTIONARY, PARSER or TEMPLATE")
+}
+
+test "PostgreSQL transforms and procedural languages require complete function references" {
+    let from_sql = "FROM SQL WITH FUNCTION s.from_sql(internal)"
+    let to_sql = "TO SQL WITH FUNCTION s.to_sql(internal)"
+    check_utility("CREATE OR REPLACE TRANSFORM FOR s.t[] LANGUAGE plpython3u ($from_sql, $to_sql)", "postgres")?
+    check_utility("CREATE TRANSFORM FOR int LANGUAGE lang (TO SQL WITH FUNCTION f)", "postgres")?
+    check_utility("DROP TRANSFORM IF EXISTS FOR s.t[] LANGUAGE lang CASCADE", "postgres")?
+    check_utility("CREATE TRUSTED PROCEDURAL LANGUAGE lang HANDLER s.handler INLINE s.inline NO VALIDATOR", "postgres")?
+    check_utility("CREATE OR REPLACE LANGUAGE lang HANDLER h VALIDATOR v", "postgres")?
+    check_utility("ALTER LANGUAGE lang OWNER TO CURRENT_USER; DROP PROCEDURAL LANGUAGE IF EXISTS lang, other", "postgres")?
+    check_val_error("CREATE TRANSFORM FOR int LANGUAGE l ($from_sql, $from_sql)", "postgres", "FROM SQL or TO SQL direction")
+    check_val_error("CREATE TRANSFORM FOR int LANGUAGE l (TO SQL WITH f)", "postgres", "FUNCTION, found: f")
+    check_val_error("DROP TRANSFORM FOR int", "postgres", "LANGUAGE, found: EOF")
+    check_val_error("CREATE LANGUAGE lang HANDLER h NO INLINE", "postgres", "VALIDATOR, found: INLINE")
+    check_val_error("ALTER LANGUAGE lang SET SCHEMA s", "postgres", "RENAME TO or OWNER TO")
+}
+
+test "PostgreSQL role options, group membership and scoped settings have distinct value grammars" {
+    for sql in [
+        "CREATE USER u WITH ENCRYPTED PASSWORD 'pass' LOGIN IN GROUP team, readers",
+        "CREATE ROLE r WITH LOGIN CONNECTION LIMIT -1 SYSID 123",
+        "CREATE GROUP team WITH USER alice, bob",
+        "ALTER GROUP team ADD USER carol, dave",
+        "ALTER GROUP team DROP USER bob",
+        "ALTER USER u WITH PASSWORD NULL VALID UNTIL 'infinity'",
+        "ALTER USER CURRENT_USER NOLOGIN",
+        "ALTER ROLE ALL IN DATABASE app RESET search_path",
+        "ALTER USER ALL RESET ALL",
+        "ALTER USER u IN DATABASE app SET search_path TO public, \"Other Schema\"",
+        "ALTER ROLE r SET custom.setting FROM CURRENT",
+        "ALTER DATABASE app",
+        "ALTER DATABASE app SET search_path TO public, s",
+        "ALTER SYSTEM SET custom.setting TO -2",
+        "ALTER SYSTEM RESET ALL",
+        "DROP OWNED BY alice, CURRENT_ROLE CASCADE",
+        "DROP GROUP IF EXISTS team, readers",
+    ] { check_utility(sql, "postgres")? }
+    check_val_error("CREATE USER u ENCRYPTED 'pass'", "postgres", "PASSWORD, found: 'pass'")
+    check_val_error("CREATE USER u PASSWORD 100", "postgres", "string literal, found: 100")
+    check_val_error("CREATE GROUP g IN ROLE r,", "postgres", "identifier, found: EOF")
+    check_val_error("ALTER GROUP g ADD alice", "postgres", "USER, found: alice")
+    check_val_error("ALTER USER ALL LOGIN", "postgres", "SET or RESET, found: LOGIN")
+    check_val_error("ALTER USER u IN DATABASE db RENAME TO v", "postgres", "SET or RESET, found: RENAME")
+    check_val_error("ALTER ROLE r SET x = 1+2", "postgres", "end of statement, found: +")
+    check_val_error("ALTER SYSTEM SET work_mem FROM CURRENT", "postgres", "= or TO, found: FROM")
+    check_val_error("ALTER DATABASE app WITH WRONG", "postgres", "database option, found: WRONG")
+    check_val_error("DROP USER u CASCADE", "postgres", "end of statement, found: CASCADE")
+}
+
+test "PostgreSQL domain changes validate check expressions and constraint actions" {
+    for action in [
+        "SET DEFAULT 1 + 2", "DROP DEFAULT", "SET NOT NULL", "DROP NOT NULL",
+        "ADD CONSTRAINT valid CHECK (VALUE IS NULL OR length(VALUE) <= 8) NOT VALID",
+        "VALIDATE CONSTRAINT valid", "RENAME CONSTRAINT valid TO valid_length",
+        "DROP CONSTRAINT IF EXISTS valid_length CASCADE", "SET SCHEMA s", "OWNER TO CURRENT_ROLE",
+    ] { check_utility("ALTER DOMAIN app.code $action", "postgres")? }
+    check_val_error("ALTER DOMAIN d SET DEFAULT", "postgres", "found: EOF")
+    check_val_error("ALTER DOMAIN d ADD CHECK (VALUE > )", "postgres", "found: )")
+    check_val_error("ALTER DOMAIN d DROP CONSTRAINT IF c", "postgres", "EXISTS, found: c")
+    check_val_error("ALTER DOMAIN d RENAME CONSTRAINT c TO", "postgres", "identifier, found: EOF")
+}
+
+test "PostgreSQL storage, collations, encodings and access methods validate each clause" {
+    for sql in [
+        "CREATE ACCESS METHOD custom TYPE INDEX HANDLER pg_catalog.bthandler",
+        "DROP ACCESS METHOD IF EXISTS custom, older CASCADE",
+        "CREATE COLLATION s.locale (provider = icu, locale = 'en', deterministic = false)",
+        "CREATE COLLATION IF NOT EXISTS custom FROM s.locale",
+        "ALTER COLLATION custom REFRESH VERSION",
+        "ALTER COLLATION custom SET SCHEMA s",
+        "CREATE DEFAULT CONVERSION s.encoding FOR 'UTF8' TO 'LATIN1' FROM s.convert",
+        "ALTER CONVERSION s.encoding OWNER TO CURRENT_USER",
+        "DROP CONVERSION IF EXISTS s.encoding, other RESTRICT",
+        "CREATE TABLESPACE fast OWNER admin LOCATION '/data/dbs' WITH (random_page_cost=1.25)",
+        "ALTER TABLESPACE fast SET (random_page_cost=1)",
+        "ALTER TABLESPACE fast RESET (random_page_cost)",
+        "DROP TABLESPACE IF EXISTS fast",
+        "ALTER LARGE OBJECT 123 OWNER TO CURRENT_ROLE",
+    ] { check_utility(sql, "postgres")? }
+    check_val_error("CREATE ACCESS METHOD custom TYPE INDEX", "postgres", "HANDLER, found: EOF")
+    check_val_error("CREATE COLLATION c (provider=)", "postgres", "identifier, found: )")
+    check_val_error("ALTER CONVERSION c REFRESH VERSION", "postgres", "RENAME TO, OWNER TO or SET SCHEMA")
+    check_val_error("CREATE CONVERSION c FOR UTF8 TO 'LATIN1' FROM f", "postgres", "string literal, found: UTF8")
+    check_val_error("CREATE TABLESPACE fast LOCATION dir", "postgres", "string literal, found: dir")
+    check_val_error("ALTER LARGE OBJECT obj OWNER TO u", "postgres", "literal int, found: obj")
+    check_val_error("DROP TABLESPACE IF EXISTS fast CASCADE", "postgres", "end of statement, found: CASCADE")
+}
+
+test "standalone DDL stays in its declared dialect and consumes only complete statements" {
+    // A derived dialect can supply its own DROP modifiers.
+    check_utility("DROP USER IF EXISTS archived CASCADE", "materialize")?
+    for (dialect, sql) in [
+        ("ansi", "CREATE PUBLICATION pub FOR ALL TABLES"),
+        ("generic", "CREATE CAST (integer AS text) WITH INOUT"),
+        ("mysql", "DROP CAST (integer AS text)"),
+        ("duckdb", "CREATE TEXT SEARCH CONFIGURATION c (PARSER = p)"),
+        ("ansi", "CREATE RULE r AS ON DELETE TO t DO NOTHING"),
+        ("postgres", "CREATE OR REPLACE USER r"),
+        ("postgres", "DROP RULE IF EXISTS r ON t CASCADE RESTRICT"),
+        ("postgres", "CREATE TRANSFORM FOR int LANGUAGE l ()"),
+        ("postgres", "CREATE PUBLICATION p FOR TABLE t WHERE (id > 0) junk"),
+        ("postgres", "ALTER PUBLICATION p SET (a = 1 + 2)"),
+        ("postgres", "CREATE ROLE r; ALTER ROLE r SET work_mem ="),
+    ] { assert (try val_parse_once(sql, lex(sql, dialect), dialect)).is_err() }
+}
+
+test "PostgreSQL object identifiers distinguish quotes, reserved words and role specifications" {
+    for sql in [
+        "CREATE ROLE \"user\" LOGIN",
+        "ALTER ROLE \"current_user\" RENAME TO \"select\"",
+        "CREATE PUBLICATION \"select\" FOR TABLE s.select (id, \"from\")",
+        "CREATE DOMAIN \"check\" AS text CHECK (VALUE IS NOT NULL)",
+        "CREATE TABLESPACE \"table\" LOCATION E'/data/alt'",
+        "ALTER DATABASE \"with\" OWNER TO CURRENT_USER",
+        "ALTER SYSTEM SET extension.option TO 'value', ON, off",
+        "DROP CONVERSION IF EXISTS s.select",
+    ] { check_utility(sql, "postgres")? }
+    for sql in [
+        "CREATE USER WITH LOGIN", "CREATE ROLE CURRENT_USER", "CREATE GROUP 'staff'",
+        "ALTER USER WITH PASSWORD 'secret'", "ALTER USER CURRENT_ROLE RENAME TO foo",
+        "ALTER ROLE r IN DATABASE 'db' RESET ALL", "ALTER SYSTEM RESET 'search_path'",
+        "ALTER DATABASE WITH IS_TEMPLATE true", "ALTER DATABASE db SET SCHEMA s",
+        "CREATE PUBLICATION 'events'", "CREATE PUBLICATION events FOR TABLE ONLY ('orders')",
+        "ALTER PUBLICATION p OWNER TO 'admin'", "ALTER PUBLICATION p RENAME TO SELECT",
+        "CREATE DOMAIN AS text", "CREATE DOMAIN value AS NOT NULL", "CREATE DOMAIN d AS text COLLATE 'C'",
+        "CREATE DOMAIN d AS text CONSTRAINT 'bad' NOT NULL", "ALTER TABLESPACE s SET ('x' = 1)",
+        "DROP CAST (s.'name' AS text)", "CREATE CAST (a AS b) WITH FUNCTION f(s.'name')",
+        "CREATE CAST (a AS b) WITH FUNCTION f(a DEFAULT 1)",
+        "CREATE TRANSFORM FOR s.t LANGUAGE py (FROM SQL WITH FUNCTION s.f(a int = 2))",
+        "DROP RULE q ON 'orders'", "DROP ACCESS METHOD IF", "DROP DOMAIN d, 'bad'",
+    ] {
+        assert (try val_parse_once(sql, lex(sql, "postgres"), "postgres")).is_err()
+    }
+}

@@ -1,0 +1,94 @@
+namespace flowscope
+
+test "ClickHouse lint UPDATE and DELETE spans separate aliases, FROM and optional predicates" {
+    let sql = "UPDATE t AS x SET x.k=s.k FROM src s WHERE x.id=s.id"
+    assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    let t = lex(sql, "clickhouse")
+    let ranges = dml_update_ranges(t, 1, t.len(), "clickhouse", true)?
+    assert ranges.target == Span { start: 1, end: 4 }
+    assert ranges.values == Span { start: 5, end: 12 }
+    assert ranges.source == Span { start: 13, end: 15 }
+    assert ranges.selection == Span { start: 16, end: t.len() }
+    for statement in ["UPDATE t x SET k=s.k FROM src s", "DELETE FROM t x"] {
+        assert (try parse_sql_with_dialect(statement, "clickhouse")).is_err()
+        let tokens = lex(statement, "clickhouse")
+        let update = tokens[0].word("UPDATE")
+        let parsed = if update { dml_update_ranges(tokens, 1, tokens.len(), "clickhouse", true)? }
+            else { dml_delete_ranges(tokens, 1, tokens.len(), "clickhouse", true)? }
+        assert parsed.target.end - parsed.target.start == 2
+        assert parsed.selection == Span { start: tokens.len(), end: tokens.len() }
+        if update { assert parsed.source == Span { start: tokens.len() - 2, end: tokens.len() } }
+    }
+}
+
+test "ClickHouse INSERT visits the input after RETURNING, table matchers and settings" {
+    for sql in [
+        "INSERT INTO db.dst (dst.* EXCEPT c) SELECT x FROM src",
+        "INSERT INTO db.dst (COLUMNS('x')) SELECT x FROM src",
+        "INSERT INTO db.dst RETURNING (SELECT count() FROM db.dst) SELECT x FROM src",
+        "INSERT INTO db.dst FROM INFILE 'data.csv' COMPRESSION 'gzip' SETTINGS a=1 SELECT x FROM src FORMAT CSV",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["db.dst", "src"]
+        let ctx = dml_test_context("clickhouse", .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.lookup("db.dst") == .Some(3)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "db.dst")))
+    }
+    let with_query = "WITH c AS (SELECT x FROM src) INSERT INTO dst SELECT x FROM c"
+    assert extract_tables(parse_sql_with_dialect(with_query, "clickhouse")?) == ["dst", "c"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: with_query }, 0)
+    assert !result.summary.has_errors && result.edges.any { e => e.source == scoped_id("cte", 0, "c") &&
+        e.target == node_id("table", "dst") }
+    assert !(result.nodes.any { n => n.node_type == "output" })
+    let regular = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: "WITH 1 AS insert SELECT insert" }, 0)
+    assert !regular.summary.has_errors && regular.nodes.any { n => n.node_type == "output" }
+    for suffix in ["(SELECT x FROM src)", "PARTITION BY x SELECT x FROM src"] {
+        let sql = "INSERT INTO FUNCTION file('out', CSV) $suffix"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["FUNCTION file('out', CSV)", "src"]
+    }
+    for name in ["directory", "local"] {
+        let query = "INSERT INTO $name SELECT x FROM src"
+        assert extract_tables(parse_sql_with_dialect(query, "clickhouse")?) == [name.clone(), "src"]
+    }
+}
+
+test "ClickHouse write targets skip Identifier parameters while retaining real inputs" {
+    for name in ["{db:Identifier}.dst", "db.{tbl:Identifier}", "{db:Identifier}.{tbl:Identifier}", "{dst:Identifier}"] {
+        let sql = "INSERT INTO $name (* EXCEPT c) SELECT x FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+        let ctx = dml_test_context("clickhouse", .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+        for command in ["DELETE FROM $name", "UPDATE $name SET v=1"] {
+            let mutation = "$command IN PARTITION 1 WHERE id IN (SELECT id FROM src) SETTINGS mutations_sync=1"
+            assert extract_tables(parse_sql_with_dialect(mutation, "clickhouse")?).is_empty()
+            let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: mutation }, 0)
+            let sources = result.nodes.filter { n => n.node_type == "table" }
+            assert !result.summary.has_errors && sources.len() == 1 && sources[0].qualified_name == .Some("src")
+        }
+    }
+}
+
+test "ClickHouse mutation predicates exclude cluster, partition and settings options" {
+    let keyword = parse_sql_with_dialect("UPDATE replace SET v=1 WHERE id=1", "clickhouse")?
+    assert extract_tables(keyword) == ["replace"]
+    let write = dml_test_context("clickhouse", .None)
+    analyze_dml(mut write, keyword[0].tokens, keyword[0].kind)
+    assert write.tracker.produced.contains("replace")
+    for (kind, command) in [("UPDATE", "UPDATE db.t ON CLUSTER 'prod' SET x=1"),
+        ("DELETE", "DELETE FROM db.t ON CLUSTER 'prod'")] {
+        let sql = "$command IN PARTITION 1, ID 'p' WHERE id IN (SELECT id FROM src) SETTINGS mutations_sync=1"
+        let parsed = parse_sql_with_dialect(sql, "clickhouse")?
+        assert extract_tables(parsed) == ["db.t"]
+        let t = parsed[0].tokens
+        let ranges = if kind == "UPDATE" { dml_update_ranges(t, 1, t.len(), "clickhouse")? }
+            else { dml_delete_ranges(t, 1, t.len(), "clickhouse")? }
+        let selection = ranges.selection
+        assert sql[t[selection.start].start..t[selection.end - 1].end] == "id IN (SELECT id FROM src)"
+        let ctx = dml_test_context("clickhouse", .None)
+        dml_test_sql(mut ctx, sql, kind)
+        assert ctx.tracker.produced.lookup("db.t") == .Some(3) && ctx.node_index.contains(node_id("table", "src"))
+        assert !(ctx.nodes.any { n => n.label is "prod" | "mutations_sync" | "p" })
+    }
+}

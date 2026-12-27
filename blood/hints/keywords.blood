@@ -1,23 +1,102 @@
 namespace flowscope
 
-/// FlowScope shares the completion vocabulary across dialects. Keep the order
-/// stable for callers that display the unranked context directly.
-pub fn keyword_hints(_dialect: str, clause: str) -> CompletionKeywordHints {
-    CompletionKeywordHints {
-        global: hints_keyword_set([
-            "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS",
-            "OUTER", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "OFFSET",
-            "QUALIFY", "WINDOW", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
-            "VALUES", "WITH", "DISTINCT", "UNION", "INTERSECT", "EXCEPT", "ATTACH", "DETACH",
-            "COPY", "EXPORT", "IMPORT", "PIVOT", "UNPIVOT", "EXPLAIN", "SUMMARIZE", "DESCRIBE",
-            "SHOW",
-        ]),
-        clause: hints_keyword_set(hints_clause_keywords(clause)),
-    }
+/// Keep the generic vocabulary stable. Named dialects use their own
+/// statement starters, SELECT modifiers, join forms and predicate operators.
+/// These are insertion hints, independent of the lexical keyword set.
+pub fn keyword_hints(dialect: str, clause: str) -> CompletionKeywordHints {
+    let global = hints_keyword_set(dialect)
+    global.keywords = hints_global_keywords(dialect)
+    let specific = global.clone()
+    specific.keywords = hints_clause_keywords(dialect, clause)
+    CompletionKeywordHints { global, clause: specific }
 }
 
-priv fn hints_clause_keywords(clause: str) -> Vec<str> {
-    match clause {
+priv fn hints_qualify(dialect: str) -> bool {
+    dialect is "generic" | "bigquery" | "clickhouse" | "databricks" | "duckdb" | "redshift" |
+        "snowflake" | "sparksql" | "teradata" | "doris" | "starrocks" | "exasol"
+}
+
+priv fn hints_from_first(dialect: str) -> bool {
+    dialect_family(dialect) is "duckdb" | "generic" | "clickhouse" | "bigquery" | "databricks" | "hive"
+}
+
+priv fn hints_ilike(dialect: str) -> bool {
+    dialect_family(dialect) is "generic" | "clickhouse" | "databricks" | "duckdb" | "postgres" |
+        "redshift" | "snowflake" | "vertica"
+}
+
+priv fn hints_filter(dialect: str) -> bool {
+    val_filter_dialect(dialect_family(dialect)) || dialect_family(dialect) is "ansi" | "trino" | "flink"
+}
+
+priv fn hints_global_keywords(dialect: str) -> Vec<str> {
+    if dialect == "solr" {
+        return ["SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT"]
+    }
+    if dialect == "soql" {
+        return ["SELECT", "FROM", "WHERE", "WITH", "GROUP", "BY", "HAVING", "ORDER", "LIMIT",
+            "OFFSET", "FOR", "USING", "TYPEOF"]
+    }
+    let words: Vec<str> = [
+        "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS",
+        "OUTER", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "OFFSET",
+        "QUALIFY", "WINDOW", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+        "VALUES", "WITH", "DISTINCT", "UNION", "INTERSECT", "EXCEPT", "ATTACH", "DETACH",
+        "COPY", "EXPORT", "IMPORT", "PIVOT", "UNPIVOT", "EXPLAIN", "SUMMARIZE", "DESCRIBE",
+        "SHOW",
+    ]
+    if dialect == "generic" { return words }
+    let family = dialect_family(dialect)
+    words.retain { word => match word {
+        "FULL" => !(dialect is "mysql" | "mariadb" | "singlestore"),
+        "USING" => family != "mssql",
+        "LIMIT" => !(family is "ansi" | "mssql" | "oracle" | "teradata"),
+        "OFFSET" => !(dialect is "hive" | "teradata"),
+        "QUALIFY" => hints_qualify(dialect),
+        "WINDOW" => !(dialect is "snowflake" | "redshift" | "teradata"),
+        "ATTACH" | "DETACH" => dialect is "duckdb" | "sqlite" | "clickhouse",
+        "COPY" => family is "postgres" | "redshift" | "snowflake" | "duckdb" | "vertica" | "databricks",
+        "EXPORT" => dialect is "duckdb" | "hive" | "bigquery" | "exasol" | "vertica" | "doris" | "starrocks",
+        "IMPORT" => dialect is "duckdb" | "hive" | "exasol",
+        "PIVOT" | "UNPIVOT" => family is "bigquery" | "databricks" | "duckdb" | "mssql" | "oracle" | "snowflake" | "redshift",
+        "EXPLAIN" => !(family is "ansi" | "mssql"),
+        "SUMMARIZE" => dialect == "duckdb",
+        "DESCRIBE" => !(family is "ansi" | "sqlite" | "postgres" | "mssql"),
+        "SHOW" => !(family is "ansi" | "sqlite" | "mssql" | "oracle" | "db2"),
+        _ => true,
+    } }
+    if family is "postgres" | "sqlite" | "duckdb" | "oracle" || dialect == "mariadb" { words.push("RETURNING") }
+    if family is "ansi" | "postgres" | "mssql" | "oracle" | "db2" | "trino" | "snowflake" |
+        "duckdb" | "clickhouse" || dialect == "mariadb" {
+        words.push("FETCH")
+    }
+    if !(family is "mysql" | "sqlite" | "clickhouse") { words.push("MERGE") }
+    if dialect is "oracle" | "redshift" | "snowflake" | "teradata" | "sparksql" | "databricks" | "hive" {
+        words.push("MINUS")
+    }
+    match dialect {
+        "bigquery" => words.push("DECLARE"),
+        "clickhouse" => words.append_move(["PREWHERE", "SETTINGS", "FORMAT"]),
+        "mssql" | "fabric" => words.append_move(["OUTPUT", "DECLARE", "EXEC"]),
+        "oracle" | "exasol" => words.append_move(["CONNECT", "START"]),
+        "redshift" => words.push("UNLOAD"),
+        "sqlite" => words.append_move(["PRAGMA", "VACUUM"]),
+        "duckdb" => words.append_move(["INSTALL", "LOAD"]),
+        "snowflake" => words.append_move(["USE", "PUT", "GET", "CONNECT", "START"]),
+        "hive" | "impala" | "sparksql" | "databricks" => {
+            words.append_move(["DISTRIBUTE", "CLUSTER", "SORT"])
+        },
+        "teradata" => words.append_move(["SEL", "LOCKING"]),
+        "materialize" => words.push("SUBSCRIBE"),
+        "vertica" => words.push("TIMESERIES"),
+        _ => (),
+    }
+    words
+}
+
+priv fn hints_clause_keywords(dialect: str, clause: str) -> Vec<str> {
+    let family = dialect_family(dialect)
+    let words: Vec<str> = match clause {
         "select" => [
             "DISTINCT", "ALL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "NULLIF",
             "COALESCE", "CAST", "FILTER", "OVER",
@@ -42,11 +121,84 @@ priv fn hints_clause_keywords(clause: str) -> Vec<str> {
         "with" => ["AS", "SELECT"],
         _ => [],
     }
+    if dialect == "generic" {
+        if clause is "select" | "from" | "join" | "on" | "where" | "groupBy" | "having" |
+            "qualify" | "orderBy" | "window" { words.append_move(["FETCH", "SORT"]) }
+        if clause is "from" | "join" | "on" | "where" { words.append_move(["CONNECT", "START"]) }
+        if clause == "with" { words.push("FROM") }
+        return move words
+    }
+    if dialect == "solr" {
+        return match clause {
+            "select" => ["DISTINCT", "AS"],
+            "where" | "having" => ["AND", "OR", "NOT", "IN", "LIKE", "IS", "NULL", "BETWEEN"],
+            "groupBy" => ["HAVING"],
+            "orderBy" => ["ASC", "DESC"],
+            _ => [],
+        }
+    }
+    if dialect == "soql" {
+        return match clause {
+            "select" => ["TYPEOF", "WHEN", "THEN", "ELSE", "END", "FIELDS"],
+            "where" | "having" => ["AND", "OR", "NOT", "IN", "LIKE", "INCLUDES", "EXCLUDES", "NULL", "TRUE", "FALSE"],
+            "from" => ["USING", "SCOPE", "WITH", "FOR"],
+            "groupBy" | "orderBy" | "limit" => words,
+            _ => [],
+        }
+    }
+    words.retain { word => match word {
+        "FILTER" => hints_filter(dialect),
+        "ILIKE" => hints_ilike(dialect),
+        "FULL" => !(dialect is "mysql" | "mariadb" | "singlestore"),
+        "LATERAL" => family is "postgres" | "mysql" | "oracle" | "duckdb" | "snowflake" | "trino" |
+            "hive" | "databricks" | "flink" | "db2",
+        "UNNEST" => family is "bigquery" | "postgres" | "trino" | "duckdb" | "flink" | "redshift",
+        "USING" => family != "mssql",
+        "AS" => dialect != "oracle" || clause != "from",
+        "NULLS" | "FIRST" | "LAST" => !(family is "mysql" | "mssql"),
+        "ROLLUP" => dialect != "sqlite",
+        "CUBE" | "GROUPING" | "SETS" => !(dialect is "mysql" | "mariadb" | "singlestore" | "sqlite"),
+        "WINDOW" => !(dialect is "oracle" | "snowflake" | "redshift" | "teradata"),
+        "TRUE" | "FALSE" => family != "mssql",
+        _ => true,
+    } }
+    if clause == "with" && hints_from_first(dialect) { words.push("FROM") }
+    match clause {
+        "select" => {
+            if family is "mssql" | "redshift" | "snowflake" | "teradata" { words.push("TOP") }
+            if family == "mysql" { words.push("DISTINCTROW") }
+            if dialect == "bigquery" { words.append_move(["STRUCT", "VALUE", "REPLACE"]) }
+            if dialect is "duckdb" | "snowflake" { words.append_move(["EXCLUDE", "REPLACE", "RENAME"]) }
+        },
+        "from" | "join" => {
+            if family is "mssql" | "oracle" { words.push("APPLY") }
+            if family == "mysql" { words.push("STRAIGHT_JOIN") }
+            if family is "clickhouse" | "duckdb" | "snowflake" { words.push("ASOF") }
+            if (family is "clickhouse" | "duckdb" | "databricks" | "hive") || dialect is "doris" | "starrocks" {
+                words.append_move(["SEMI", "ANTI"])
+            }
+            if dialect == "clickhouse" { words.append_move(["FINAL", "SAMPLE", "ARRAY"]) }
+            if dialect == "duckdb" { words.push("POSITIONAL") }
+            if dialect == "sqlite" { words.push("INDEXED") }
+            if family is "postgres" | "trino" | "databricks" | "snowflake" | "bigquery" | "duckdb" | "mssql" {
+                words.push("TABLESAMPLE")
+            }
+            if items_pattern_dialect(dialect) { words.push("MATCH_RECOGNIZE") }
+        },
+        "where" | "on" | "having" => {
+            if family is "mysql" | "hive" | "databricks" | "snowflake" { words.append_move(["REGEXP", "RLIKE"]) }
+            if dialect == "sqlite" { words.append_move(["GLOB", "MATCH"]) }
+        },
+        "groupBy" if dialect is "duckdb" | "snowflake" | "databricks" | "sparksql" => words.push("ALL"),
+        "insert" if family is "hive" | "databricks" => words.push("OVERWRITE"),
+        "with" if !(family is "mssql" | "oracle" | "hive" | "db2") => words.push("RECURSIVE"),
+        _ => (),
+    }
+    words
 }
 
-priv fn hints_keyword_set(move keywords: Vec<str>) -> CompletionKeywordSet {
-    CompletionKeywordSet {
-        keywords,
+priv fn hints_keyword_set(dialect: str) -> CompletionKeywordSet {
+    let result = CompletionKeywordSet {
         operators: [
             "=", "!=", "<>", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "||", "AND", "OR",
             "NOT", "IN", "LIKE", "ILIKE", "IS", "IS NOT", "BETWEEN",
@@ -64,4 +216,40 @@ priv fn hints_keyword_set(move keywords: Vec<str>) -> CompletionKeywordSet {
             "OVER (PARTITION BY ...)",
         ],
     }
+    if dialect == "generic" { return result }
+    if dialect == "solr" {
+        return CompletionKeywordSet {
+            operators: ["=", "!=", "<", "<=", ">", ">=", "AND", "OR", "||", "NOT", "IN", "LIKE"],
+            aggregates: ["COUNT", "SUM", "AVG", "MIN", "MAX"],
+        }
+    }
+    if dialect == "soql" {
+        return CompletionKeywordSet {
+            operators: ["=", "!=", "<", "<=", ">", ">=", "AND", "OR", "NOT", "IN", "LIKE", "INCLUDES", "EXCLUDES"],
+            aggregates: ["COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX"],
+        }
+    }
+    let family = dialect_family(dialect)
+    result.operators.retain { op => match op {
+        "ILIKE" => hints_ilike(dialect),
+        "||" => !(family is "mysql" | "mssql"),
+        "%" => dialect != "oracle",
+        _ => true,
+    } }
+    if family is "mysql" | "databricks" | "hive" { result.operators.push("<=>") }
+    if family is "postgres" | "mysql" | "sqlite" | "duckdb" {
+        result.operators.append_move(["->", "->>"])
+    }
+    if family == "postgres" {
+        result.operators.append_move(["@>", "<@", "~"])
+    }
+    if !hints_filter(dialect) { result.snippets.retain { s => !s.starts_with("FILTER") } }
+    // Hints for popular aggregates cannot reintroduce functions excluded from
+    // the dialect catalog when the user has typed a different prefix.
+    result.aggregates = ["COUNT", "SUM", "AVG", "MIN", "MAX"]
+    let mask = hints_dialect_mask(dialect)
+    for (label, available) in HINT_AGGREGATES {
+        if (mask & available) != 0 { result.aggregates.push(label.clone()) }
+    }
+    result
 }

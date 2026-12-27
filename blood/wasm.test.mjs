@@ -159,6 +159,30 @@ test('source byte and recursion limits return diagnostics and leave the instance
   const deep = analyze({ sql: 'SELECT ' + '('.repeat(2000) + 'x' + ')'.repeat(2000) + ' FROM t' });
   assert.equal(deep.issues[0].code, 'PARSE_ERROR');
   assert.match(deep.issues[0].message, /recursion limit exceeded/);
+  const nestedCalls = (depth) =>
+    analyze({ sql: 'SELECT ' + 'abs('.repeat(depth) + '1' + ')'.repeat(depth), dialect: 'duckdb' });
+  assert.equal(nestedCalls(40).summary.hasErrors, false);
+  const calls = nestedCalls(1100);
+  assert.equal(calls.issues[0].code, 'PARSE_ERROR');
+  assert.match(calls.issues[0].message, /recursion limit exceeded/);
+  // Statement dispatch and expression parsing have different stack costs.
+  // Exercise both paths in the same instance used by the editor.
+  for (const [dialect, outer, open, inner, close] of [
+    ['trino', 'SELECT ', 'CASE 1 WHEN > ', '1', ' THEN 1 END'],
+    ['postgres', 'SELECT ', 'CASE WHEN true THEN ', '1', ' ELSE 0 END'],
+    ['sqlite', 'SELECT ', 'max(x) OVER (ORDER BY ', '1', ')'],
+    ['mssql', '', 'BEGIN ', 'SELECT 1', '; END'],
+  ]) {
+    const nested = (depth) => outer + open.repeat(depth) + inner + close.repeat(depth);
+    assert.equal(analyze({ dialect, sql: nested(45) }).summary.hasErrors, false, dialect);
+    const limit = analyze({ dialect, sql: nested(150) });
+    assert.equal(limit.issues[0].code, 'PARSE_ERROR', dialect);
+    assert.match(limit.issues[0].message, /recursion limit exceeded/, dialect);
+    const request = JSON.stringify({ dialect, sql: 'SELECT * FR', cursorOffset: 11 });
+    assert.ok(
+      JSON.parse(completion_items_json(request)).items.some((item) => item.label === 'FROM')
+    );
+  }
   const valid = analyze({ sql: 'SELECT id FROM users' });
   assert.equal(valid.summary.hasErrors, false);
   assert.equal(valid.summary.tableCount, 1);
@@ -244,4 +268,24 @@ test('late network responses cannot replace a newer WASM instance', async () => 
   finish(bytes);
   await assert.rejects(previous, /superseded/);
   assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM fresh')), { tables: ['fresh'] });
+});
+
+test('async initialization accepts a compiled module and streams a WASM response', async () => {
+  const initial = await init(module);
+  const response = new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } });
+  const streamed = await init(response);
+  assert.ok(streamed.memory instanceof WebAssembly.Memory);
+  assert.notEqual(streamed.memory, initial.memory);
+  assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM streamed')), { tables: ['streamed'] });
+});
+
+test('cleanup during asynchronous instantiation prevents stale activation', async () => {
+  const pending = init(bytes);
+  // Let init resolve its input and enter WebAssembly.instantiate().
+  await Promise.resolve();
+  cleanup();
+  await assert.rejects(pending, /superseded/);
+  assert.throws(() => analyze_sql('SELECT 1'), /Initialize/);
+  await init(module);
+  assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM retry')), { tables: ['retry'] });
 });

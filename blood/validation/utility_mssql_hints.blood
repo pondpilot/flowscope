@@ -1,0 +1,149 @@
+namespace flowscope
+
+// SELECT and data modification statements put query hints after their
+// final clause. TABLE HINT names the source before its optional hints.
+priv fn val_mssql_query_options(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "OPTION") { return }
+    val_need(mut p, "(")?
+    loop {
+        val_mssql_query_hint(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_query_hint(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "RECOMPILE" | "NO_PERFORMANCE_SPOOL" | "IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX" |
+        "DISABLE_OPTIMIZED_PLAN_FORCING" => p.i += 1,
+        "FAST" | "MAXDOP" | "MAXRECURSION" | "QUERYTRACEON" | "CARDINALITY_TUNER_LIMIT" | "USEPLAN" => {
+            p.i += 1
+            val_mssql_integer(mut p)?
+        },
+        "HASH" | "MERGE" | "LOOP" | "CONCAT" | "ORDER" => {
+            let start = p.i
+            p.i += 1
+            if ((val_at(p.t, start) is "HASH" | "MERGE" | "LOOP") && val_take(mut p, "JOIN")) ||
+                ((val_at(p.t, start) is "HASH" | "MERGE" | "CONCAT") && val_take(mut p, "UNION")) ||
+                ((val_at(p.t, start) is "HASH" | "ORDER") && val_take(mut p, "GROUP")) { return }
+            fail val_expected(p, "query hint for JOIN, UNION or GROUP")
+        },
+        "FORCE" | "DISABLE" => {
+            let force = val_matches(p, "FORCE")
+            p.i += 1
+            if force && val_take(mut p, "ORDER") { return }
+            if force && (val_take(mut p, "DISTRIBUTED") || val_pair(mut p, "SINGLE", "NODE")) {
+                val_need(mut p, "PLAN")?
+                return
+            }
+            if !val_take(mut p, "EXTERNALPUSHDOWN") { val_need(mut p, "SCALEOUTEXECUTION")? }
+        },
+        "BYPASS" => { p.i += 1; val_need(mut p, "OPTIMIZER_QUEUE")? },
+        "EXPAND" => { p.i += 1; val_need(mut p, "VIEWS")? },
+        "KEEP" => {
+            p.i += 1
+            if !val_take(mut p, "UNION") { val_need(mut p, "PLAN")? }
+        },
+        "ROBUST" | "KEEPFIXED" | "CHECKCONSTRAINTS" | "ALTERCOLUMN" | "SHRINKDB" => {
+            p.i += 1
+            val_need(mut p, "PLAN")?
+        },
+        "TABLE" => val_mssql_option_table(mut p)?,
+        "FOR" => {
+            p.i += 1
+            val_need(mut p, "TIMESTAMP")?
+            val_need(mut p, "AS")?
+            val_need(mut p, "OF")?
+            val_mssql_literal_string(mut p, "timestamp string")?
+        },
+        "MAX_GRANT_PERCENT" | "MIN_GRANT_PERCENT" => {
+            p.i += 1
+            val_need(mut p, "=")?
+            if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).ends_with("L") ||
+                lex_currency(std.text.decode_char(p.t[p.i].text, 0).c) {
+                fail val_expected(p, "literal number")
+            }
+            p.i += 1
+        },
+        "LABEL" => {
+            p.i += 1
+            val_need(mut p, "=")?
+            val_mssql_literal_string(mut p, "label string")?
+        },
+        "PARAMETERIZATION" => {
+            p.i += 1
+            if !val_take(mut p, "SIMPLE") { val_need(mut p, "FORCED")? }
+        },
+        "OPTIMIZE" => {
+            p.i += 1
+            if val_take(mut p, "CORRELATED") {
+                val_need(mut p, "UNION")?
+                val_need(mut p, "ALL")?
+                return
+            }
+            val_need(mut p, "FOR")?
+            if val_take(mut p, "UNKNOWN") { return }
+            val_need(mut p, "(")?
+            loop {
+                if !val_key(p).starts_with("@") { fail val_expected(p, "local variable") }
+                p.i += 1
+                if !val_take(mut p, "UNKNOWN") {
+                    val_need(mut p, "=")?
+                    val_mssql_constant(mut p)?
+                }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        },
+        "USE" => {
+            p.i += 1
+            if val_take(mut p, "PLAN") {
+                val_mssql_literal_string(mut p, "plan string")?
+                return
+            }
+            val_need(mut p, "HINT")?
+            val_need(mut p, "(")?
+            loop {
+                val_mssql_literal_string(mut p, "query hint string")?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        },
+        _ => fail val_expected(p, "SQL Server query hint"),
+    }
+}
+
+priv fn val_mssql_option_table(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "HINT")?
+    val_need(mut p, "(")?
+    val_mssql_object_name(mut p, 4)?
+    if val_take(mut p, ",") {
+        // The first comma is required, subsequent commas are optional.
+        loop {
+            val_mssql_table_hint(mut p)?
+            if val_matches(p, ")") { break }
+            let _ = val_take(mut p, ",")
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_literal_string(mut p: ValParser, what: view str) fails { ValError } {
+    if !val_kind(p, "string") || !(val_key(p).starts_with("'") || val_key(p).starts_with("N'")) {
+        fail val_expected(p, what)
+    }
+    p.i += 1
+}
+
+// OPTIMIZE FOR and EXEC accept a literal or variable. Numeric and money
+// literals can take a leading minus, and binary literals are unsigned.
+priv fn val_mssql_constant(mut p: ValParser) fails { ValError } {
+    let negative = val_take(mut p, "-")
+    if val_kind(p, "number") && !val_key(p).ends_with("L") &&
+        !(negative && val_key(p).starts_with("0X")) { p.i += 1; return }
+    if negative { fail val_expected(p, "literal number") }
+    if val_matches(p, "NULL") || val_key(p).starts_with("@") { p.i += 1; return }
+    if val_take(mut p, "{") { val_mssql_odbc_literal(mut p)?; return }
+    val_mssql_literal_string(mut p, "literal or variable")?
+}

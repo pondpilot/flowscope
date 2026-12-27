@@ -1,0 +1,133 @@
+namespace flowscope
+
+test "SQLite accepts a block comment through EOF after its first body byte" {
+    for comment in ["/* data; SELECT '", "/* ", "/**", "/*/", "/*雪"] {
+        let sql = "SELECT 1 $comment"
+        assert !lex_failed(lex_primary(sql, "sqlite"), "sqlite")
+        assert parse_sql_with_dialect(sql, "sqlite")?.len() == 1
+        assert parse_sql_with_dialect(comment, "sqlite")?.is_empty()
+        assert (try parse_sql_with_dialect("SELECT $comment", "sqlite")).is_err()
+        assert (try parse_sql_with_dialect(sql, "postgres")).is_err()
+        lex_assert_split(sql, "sqlite", [sql.clone()])
+    }
+    assert (try parse_sql_with_dialect("SELECT 1 /*", "sqlite")).is_err()
+    lex_assert_split("SELECT 1 /*  \t", "sqlite", ["SELECT 1 /* "])
+    lex_assert_split("/* \t", "sqlite", [])
+    assert (try parse_sql_with_dialect("SELECT 1 /* ok */ +", "sqlite")).is_err()
+    assert parse_sql_with_dialect("SELECT 1 /* ok */; SELECT 2", "sqlite")?.len() == 2
+}
+
+test "ANSI Obevo migration directives protect their arguments only" {
+    let sql = "//// CHANGE name='one;two'\r\n////METADATA test\nSELECT 1;\n////\tBODY ';\nSELECT 2"
+    assert parse_sql_with_dialect(sql, "ansi")?.len() == 2
+    lex_assert_split(sql, "ansi", ["SELECT 1", "SELECT 2"])
+    let t = lex_with_comments(sql, "ansi")
+    assert t[0].text == "//// CHANGE name='one;two'" && t[0].kind == "comment"
+    assert t[1].text == "////METADATA test" && t[1].kind == "comment"
+    assert t[2].start == sql.find("SELECT")?
+    assert lex_with_comments(sql, "postgres")[0].kind != "comment"
+    for s in ["/// CHANGE", "//// CHANGES", "////\nCHANGE", "//// value", "////"] {
+        assert lex_with_comments(s, "ansi")[0].kind != "comment"
+    }
+}
+
+test "Oracle commented slash can precede SQLPlus commands" {
+    for cmd in ["prompt hi", "REM message", "REMARK message", "accept x CHAR", "ACC x CHAR",
+        "WHENEVER SQLERROR EXIT", "SHO ERRORS"] {
+        let sql = "SET ECHO OFF\n/ -- run\n$cmd\n/\n"
+        assert lex(sql, "oracle").filter { t => t.kind == "batch" }.len() == 2
+        assert parse_sql_with_dialect(sql, "oracle")?.len() == 2
+    }
+    let sql = "SELECT value\n/ -- divide\nremainder FROM t"
+    assert !lex(sql, "oracle").any { t => t.kind == "batch" }
+    assert parse_sql_with_dialect(sql, "oracle")?.len() == 1
+}
+
+test "Oracle START accepts script arguments without consuming hierarchical queries" {
+    let sql = "  start reports/o'hare.sql arg1\n/\nSELECT 1 FROM dual;\nSTART script2.sql\nSELECT 2 FROM dual"
+    let statements = parse_sql_with_dialect(sql, "oracle")?
+    assert statements.len() == 2
+    lex_assert_split(sql, "oracle", ["SELECT 1 FROM dual", "SELECT 2 FROM dual"])
+    for s in ["START TRANSACTION", "START WITH x=1", "START", "START -- missing", "STARTING foo", "START ;"] {
+        assert lex(s, "oracle")[0].kind != "batch"
+    }
+    let text = "SET ECHO ON\n/ -- keep\n/ /* next */\n"
+    assert lex(text, "oracle").filter { t => t.kind == "batch" }.len() == 2
+    assert lex("SELECT x FROM t\nSTART WITH x=1 CONNECT BY PRIOR x=y", "oracle")[4].word("START")
+}
+
+test "Oracle line commands can precede script includes without a slash" {
+    for command in ["SET ECHO ON", "set serveroutput on size unlimited", "PROMPT ready", "SHOW ERRORS",
+        "WHENEVER SQLERROR EXIT", "SET TIME OFF", "REM ready"] {
+        for include in ["@after.sql", "@@local/path.sql arg", "START scripts/load.sql"] {
+            let sql = "$command\r\n   $include\r\nSELECT 1 FROM dual;"
+            lex_assert_split(sql, "oracle", [command.clone(), "SELECT 1 FROM dual"])
+            assert parse_sql_with_dialect(sql, "oracle")?.len() == 2
+        }
+    }
+    let sql = "SET ECHO ON\nSET VERIFY OFF\nPROMPT ready\nSELECT 2 FROM dual"
+    lex_assert_split(sql, "oracle", ["SET ECHO ON", "SET VERIFY OFF", "PROMPT ready", "SELECT 2 FROM dual"])
+    let same = "SET ECHO ON; SELECT x\nFROM t\n@remote;"
+    lex_assert_split(same, "oracle", ["SET ECHO ON", "SELECT x\nFROM t\n@remote"])
+    assert !lex(same, "oracle").any { t => t.kind == "batch" }
+    for prefix in ["SELECT x FROM t", "SET TIME ZONE 'UTC'", "UPDATE t SET echo = 1"] {
+        let text = "$prefix\n@remote"
+        assert !lex(text, "oracle").any { t => t.kind == "batch" }
+        lex_assert_split(text, "oracle", [text.clone()])
+    }
+}
+
+test "client batch delimiters keep trailing multiline comments independent" {
+    for (dialect, separator) in [("oracle", "/"), ("mssql", "GO 2")] {
+        let comment = "/* note\n two */"
+        let sql = "SELECT 1\n$separator $comment /* more */ -- keep\nSELECT 2;"
+        lex_assert_split(sql, dialect, ["SELECT 1", "SELECT 2"])
+        let statements = parse_sql_with_dialect(sql, dialect)?
+        assert statements.len() == 2
+        let t = lex_with_comments(sql, dialect)
+        assert t[2].kind == "batch" && t[2].text == separator
+        assert t[3].kind == "comment" && t[3].text == comment
+        assert t[4].kind == "comment" && t[4].text == "/* more */"
+        assert t[5].kind == "comment" && t[5].text == "-- keep"
+        assert !lex("$separator /* missing", dialect).any { token => token.kind == "batch" }
+        assert !lex("$separator /* trailing */ more", dialect).any { token => token.kind == "batch" }
+    }
+    let division = "SELECT 4\n/ /* explanation\n continued */\n2 FROM dual"
+    lex_assert_split(division, "oracle", [division.clone()])
+    assert parse_sql_with_dialect(division, "oracle")?.len() == 1
+}
+
+test "Hive double quoted regex literals protect embedded quotes and semicolons" {
+    let sql = r#"CREATE TABLE logs (msg STRING) ROW FORMAT SERDE 'RegexSerDe' WITH SERDEPROPERTIES ("input.regex" = "([^ \"]*|\"[^\"]*;\" )") STORED AS TEXTFILE"#
+    lex_assert_split(sql, "hive", [sql.clone()])
+    assert !lex_failed(lex_primary(sql, "hive"), "hive")
+    assert parse_sql_with_dialect(sql, "hive")?.len() == 1
+    let t = lex("SELECT \"a\" FROM t", "hive")
+    assert t[1].kind == "string"
+    assert lex("SELECT \"a\" FROM t", "postgres")[1].kind == "quoted"
+}
+
+test "client batch boundaries recognize CR without swallowing the following line" {
+    for eol in ["\r", "\r\n", "\n"] {
+        for (dialect, separator) in [("oracle", "/"), ("mssql", "GO 2")] {
+            let sql = "SELECT 1$eol  $separator /* one */ -- keep${eol}SELECT 2;"
+            let tokens = lex_with_comments(sql, dialect)
+            assert tokens[2].kind == "batch" && tokens[2].text == separator
+            assert tokens[3].kind == "comment" && tokens[3].text == "/* one */"
+            assert tokens[4].kind == "comment" && tokens[4].text == "-- keep"
+            assert tokens[5].start == sql.find("SELECT 2")?
+            lex_assert_split(sql, dialect, ["SELECT 1", "SELECT 2"])
+            assert parse_sql_with_dialect(sql, dialect)?.len() == 2
+        }
+        let counted = "SELECT 1${eol}GO${eol}2"
+        let line = lex_batch_lines(counted)
+        assert line.len() == 1 && counted[line[0].start..line[0].end] == "GO$eol"
+        let client = ":r file.sql${eol}GO${eol}SELECT 2;"
+        assert lex(client, "mssql")[0].text == ":r file.sql"
+        assert parse_sql_with_dialect(client, "mssql")?.len() == 1
+        let include = "@script.sql$eol/$eol"
+        assert lex(include, "oracle").filter { token => token.kind == "batch" }.len() == 2
+    }
+    let cells = "%python\rprint('GO')\r-- COMMAND ----------\r%sql SELECT 1;"
+    lex_assert_split(cells, "databricks", ["SELECT 1"])
+}

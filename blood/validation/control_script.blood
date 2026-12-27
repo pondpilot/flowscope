@@ -1,0 +1,194 @@
+namespace flowscope
+
+priv fn val_script_dialect(dialect: str) -> bool {
+    dialect_family(dialect) is "oracle" | "bigquery" | "snowflake" | "mysql" | "databricks"
+}
+
+// Inside Spark SQL scripts SET assigns variables directly. EXPLAIN and
+// standalone commands instead use the ordinary configuration grammar.
+priv fn val_script_statement(mut p: ValParser) fails { ValError } {
+    if (p.dialect is "mysql" | "mariadb") && val_matches(p, "DECLARE") {
+        fail val_expected(p, "declarations at the start of a block")
+    }
+    if p.bigquery_parts.is_some() && !val_bigquery_script_start(p.t[p.i..]) {
+        // A nested routine definition is one statement. Its stored body
+        // does not execute as part of the enclosing script.
+        let start = p.i
+        let parts = std.mem.take(mut p.bigquery_parts)
+        val_statement(mut p)?
+        p.bigquery_parts = move parts
+        match val_at(p.t, start) {
+            "EXECUTE" | "RETURN" | "LEAVE" | "ITERATE" | "BREAK" | "CONTINUE" |
+            "BEGIN" | "START" | "COMMIT" | "ROLLBACK" => (),
+            _ => val_bigquery_part(mut p, start, .Statement),
+        }
+        return
+    }
+    if p.dialect == "sparksql" && (val_key(p) is "SET" | "RESET") && !val_spark_script_label(p) {
+        if val_matches(p, "RESET") { fail val_expected(p, "a script statement") }
+        if val_take(mut p, "SET") {
+            if !val_spark_set_catalog(mut p)? { val_spark_variables(mut p)? }
+            return
+        }
+    }
+    val_statement(mut p)?
+}
+
+@derive(Copy, Eq)
+priv enum ValScriptList { Ordinary, Branch, StandaloneHandler, SparkBlock }
+
+// An END, handler or branch marker belongs to the enclosing construct.
+// Batch separators must never complete a statement inside a compound body.
+priv fn val_script_list(mut p: ValParser, stop: str, context: ValScriptList = .Ordinary) fails { ValError } {
+    let otherwise = context == .Branch
+    let phase: ValSparkPhase = if context == .SparkBlock { .Definitions } else { .Cursors }
+    while p.i < p.t.len() {
+        if (val_matches(p, "END") || val_key(p) == stop || otherwise && val_matches(p, "ELSE")) &&
+            !((p.dialect is "sparksql" | "bigquery") && val_next_is(p, ":")) { break }
+        if p.dialect == "sparksql" { phase = val_spark_script_phase(p, phase)? }
+        if p.oracle_open_ranges.is_some() {
+            // In PL/SQL only the main list of a BEGIN block ends at
+            // EXCEPTION. Branches, loops and handlers are conditional.
+            val_oracle_open_statement(mut p, stop != "EXCEPTION")?
+        } else { val_script_statement(mut p)? }
+        // A standalone Snowflake EXCEPTION section has no closing END.
+        // Keep the final separator for the outer statement parser.
+        if context == .StandaloneHandler && (p.i == p.t.len() || (val_matches(p, ";") &&
+            (val_next(p) is "" | ";" | "EXCEPTION"))) { break }
+        if val_kind(p, "batch") { fail val_expected(p, ";") }
+        val_need(mut p, ";")?
+    }
+}
+
+priv fn val_exception_handlers(mut p: ValParser, standalone: bool) fails { ValError } {
+    loop {
+        val_need(mut p, "WHEN")?
+        val_name(mut p)?
+        while val_take(mut p, "OR") { val_name(mut p)? }
+        if p.dialect == "snowflake" && !val_take(mut p, "CONTINUE") { let _ = val_take(mut p, "EXIT") }
+        val_need(mut p, "THEN")?
+        if val_key(p) is "" | ";" | "WHEN" | "END" | "EXCEPTION" {
+            fail val_expected(p, "a statement in exception handler")
+        }
+        val_script_list(mut p, "WHEN", if standalone { .StandaloneHandler } else { .Ordinary })?
+        if !val_matches(p, "WHEN") { break }
+    }
+}
+
+priv fn val_script_sqlstate(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "SQLSTATE")?
+    let _ = val_take(mut p, "VALUE")
+    if !val_plain_literal(p) { fail val_expected(p, "SQLSTATE string") }
+    p.i += 1
+}
+
+priv fn val_script_handler(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "HANDLER")?
+    val_need(mut p, "FOR")?
+    loop {
+        if val_in_family(p, "mysql") && val_kind(p, "number") { val_uint(mut p)? }
+        else if val_matches(p, "SQLSTATE") { val_script_sqlstate(mut p)? }
+        else if val_take(mut p, "NOT") { val_need(mut p, "FOUND")? }
+        else { val_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_script_statement(mut p)?
+}
+
+priv fn val_script_label(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    let bigquery = p.dialect == "bigquery"
+    let mysql = p.dialect is "mysql" | "mariadb"
+    if bigquery { val_bigquery_identifier(mut p)? }
+    else if mysql { val_mysql_loop_label(mut p)? }
+    else { val_ident(mut p)? }
+    val_need(mut p, ":")?
+    if !(val_key(p) is "BEGIN" | "WHILE" | "LOOP" | "REPEAT" | "FOR") ||
+        mysql && val_matches(p, "BEGIN") && (val_next(p) is "WORK" | ";" | "") ||
+        bigquery && (val_next_is(p, ":") || val_matches(p, "BEGIN") && !val_bigquery_block(p.t, p.i)) {
+        fail val_expected(p, "labeled block or loop")
+    }
+    val_statement(mut p)?
+    if val_ident_at(p) {
+        if mysql {
+            if !std.text.eq_ignore_ascii_case(unquote(p.t[start].text), unquote(p.t[p.i].text)) {
+                fail val_expected(p, "matching label")
+            }
+            val_mysql_loop_label(mut p)?
+            return
+        }
+        let matches = if bigquery { val_bigquery_identifier_at(p) &&
+            std.text.eq_ignore_ascii_case(unquote(p.t[start].text), unquote(p.t[p.i].text)) }
+            else { val_key(p) == val_at(p.t, start) }
+        if !matches { fail val_expected(p, "matching label") }
+        p.i += 1
+    }
+}
+
+priv fn val_script_loop(mut p: ValParser) fails { ValError } {
+    let scopes = p.spark_scopes.len()
+    defer { p.spark_scopes.truncate(scopes) }
+    let start = p.i
+    p.i += 1
+    let closes_loop = p.t[start].word("LOOP")
+    let repeat = p.t[start].word("REPEAT")
+    if !closes_loop && !repeat {
+        if p.t[start].word("FOR") && p.dialect == "mariadb" {
+            val_mariadb_for(mut p)?
+        } else if p.t[start].word("FOR") && p.dialect == "sparksql" {
+            val_spark_for_query(mut p)?
+        } else if p.t[start].word("FOR") && p.dialect == "databricks" {
+            if val_next_is(p, "AS") { val_ident(mut p)?; p.i += 1 }
+            if !val_query_statement(val_key(p), p.dialect) { fail val_expected(p, "query") }
+            val_query(mut p)?
+        } else if p.t[start].word("FOR") {
+            if p.dialect == "bigquery" { val_bigquery_identifier(mut p)? } else { val_ident(mut p)? }
+            val_need(mut p, "IN")?
+            if p.dialect == "bigquery" {
+                val_need(mut p, "(")?
+                if val_matches(p, "TABLE") { fail val_expected(p, "a query") }
+                let query = p.i
+                val_query(mut p)?
+                val_bigquery_part(mut p, query, .Query)
+                val_need(mut p, ")")?
+            } else {
+                let reverse = val_take(mut p, "REVERSE")
+                val_expr(mut p)?
+                let range: view str = if p.dialect == "oracle" { ".." } else { "TO" }
+                if reverse || val_key(p) == range {
+                    val_need(mut p, range)?
+                    val_expr(mut p)?
+                } else if p.dialect == "oracle" && val_take(mut p, ",") {
+                    val_need(mut p, "REPEAT")?
+                    val_expr(mut p)?
+                    val_need(mut p, "WHILE")?
+                    val_expr(mut p)?
+                    if val_take(mut p, "WHEN") { val_expr(mut p)? }
+                }
+            }
+        } else {
+            val_script_expr(mut p)?
+        }
+        if p.dialect == "oracle" || (p.dialect == "snowflake" && val_matches(p, "LOOP")) {
+            val_need(mut p, "LOOP")?
+            closes_loop = true
+        } else { val_need(mut p, "DO")? }
+    }
+    let body = p.i
+    val_script_list(mut p, if repeat { "UNTIL" } else { "" })?
+    if p.i == body && (val_in_family(p, "databricks") || (p.dialect is "mysql" | "mariadb")) {
+        fail val_expected(p, "a statement in loop")
+    }
+    if repeat {
+        val_need(mut p, "UNTIL")?
+        val_script_expr(mut p)?
+    }
+    val_need(mut p, "END")?
+    if closes_loop { val_need(mut p, "LOOP")? }
+    else if repeat { val_need(mut p, "REPEAT")? }
+    else if p.t[start].word("WHILE") { val_need(mut p, "WHILE")? }
+    else { val_need(mut p, "FOR")? }
+    if (p.dialect is "oracle" | "snowflake") && val_ident_at(p) &&
+        (val_next(p) is "" | ";") { val_ident(mut p)? }
+}

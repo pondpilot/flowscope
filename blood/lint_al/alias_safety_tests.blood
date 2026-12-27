@@ -1,0 +1,101 @@
+namespace flowscope
+
+test "Materialize postfix LIST belongs to the cast type through repeated alias and cast fixes" {
+    let alias = fix_config(["LINT_AL_002"])
+    for term in ["x::int list", "x::numeric(12, 4) list list", "t.x::uuid /* keep */ list", "x::int::text list"] {
+        let sql = "SELECT $term FROM t"
+        assert lint_source(sql, "materialize", alias, .None).is_empty()
+        let labelled = "SELECT $term label FROM t"
+        assert fix_sql(labelled, "materialize", alias, FixOptions {}).sql == "SELECT $term AS label FROM t"
+    }
+    for (dialect, expr) in [("postgres", "x::int"), ("materialize", "x::int + y"), ("materialize", "x")] {
+        let sql = "SELECT $expr list FROM t"
+        assert fix_sql(sql, dialect, alias, FixOptions {}).sql == "SELECT $expr AS list FROM t"
+    }
+    let rules = fix_config(["LINT_AL_002", "LINT_CV_011"])
+    let sql = "SELECT x::int list AS xs FROM t; SELECT CAST(y AS int list) FROM t;"
+    let options = FixOptions { include_unsafe: true }
+    let fixed = fix_sql(sql, "materialize", rules, options)
+    assert fixed.sql == "SELECT x::int list AS xs FROM t; SELECT y::int list FROM t;"
+    assert !fix_sql(fixed.sql, "materialize", rules, options).changed
+}
+
+test "DuckDB AL05 and AL07 preserve ambiguous bare whole-row references" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for sql in [
+        "SELECT a FROM inventory AS a",
+        "SELECT count(A) FROM inventory AS a",
+        "SELECT to_json(a) FROM inventory AS a",
+        "SELECT 1 FROM inventory AS a ORDER BY a",
+        "SELECT 1 FROM inventory AS a WHERE EXISTS (SELECT 1 FROM events WHERE a IS NOT NULL)",
+    ] {
+        let issues = al_test_config(sql, "duckdb", config)
+        assert rf_test_count(issues, "LINT_AL_005") == 1
+        assert rf_test_count(issues, "LINT_AL_007") == 1
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+    for sql in ["SELECT id a FROM inventory AS a", "SELECT id AS a FROM inventory AS a",
+                "SELECT (SELECT a FROM events AS a) FROM inventory AS a"] {
+        let issues = al_test_config(sql, "duckdb", config)
+        for code in ["LINT_AL_005", "LINT_AL_007"] {
+            let removed = sql.replace("inventory AS a", "inventory")
+            assert issues.any { issue => issue.code == code && al_test_fix(sql, issue) == removed }
+        }
+    }
+}
+
+test "AL07 can expand the base of a self join but avoids conflicting replacements" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let code = "LINT_AL_007"
+    for (sql, fixed) in [
+        ("SELECT x.id FROM foo AS x JOIN foo AS y ON x.id=y.parent",
+         "SELECT foo.id FROM foo JOIN foo AS y ON foo.id=y.parent"),
+        ("SELECT x.id FROM foo AS x, foo AS y WHERE x.id=y.parent",
+         "SELECT foo.id FROM foo, foo AS y WHERE foo.id=y.parent"),
+        ("SELECT x.id FROM foo AS x JOIN foo AS y ON x.id=y.parent JOIN foo AS z ON x.next=z.id",
+         "SELECT foo.id FROM foo JOIN foo AS y ON foo.id=y.parent JOIN foo AS z ON foo.next=z.id"),
+    ] {
+        let findings = al_test_config(sql, "postgres", config)
+        assert rf_test_count(findings, code) == 1
+        assert findings.any { issue => issue.code == code && al_test_fix(sql, issue) == fixed }
+        assert rf_test_count(al_test_config(fixed, "postgres", config), code) == 0
+    }
+    for (sql, count) in [
+        ("SELECT x.id FROM foo AS x JOIN foo ON x.id=foo.parent", 1u64),
+        ("SELECT x.id FROM foo AS x JOIN foo AS x ON x.id=x.parent", 1u64),
+        ("SELECT x.id FROM foo AS x JOIN FOO AS y ON x.id=y.parent", 2u64),
+        ("SELECT foo.id FROM foo JOIN bar AS b ON foo.id=b.parent JOIN bar AS b ON foo.id=b.id", 2u64),
+        ("SELECT foo.id FROM foo JOIN bar AS b ON foo.id=b.parent JOIN bar AS c ON foo.id=c.id", 0u64),
+    ] {
+        let findings = al_test_config(sql, "postgres", config)
+        assert rf_test_count(findings, code) == count
+        for issue in findings {
+            if issue.code == code { assert issue.autofix.is_none() }
+        }
+    }
+}
+
+test "AL05 and AL07 cannot expose a name that captures a correlated qualifier" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let outer = "SELECT foo.id FROM foo WHERE EXISTS (SELECT 1 FROM foo AS b WHERE foo.x=1)"
+    let unused = al_test_config(outer, "postgres", config)
+    assert rf_test_count(unused, "LINT_AL_005") == 1
+    assert rf_test_count(unused, "LINT_AL_007") == 1
+    for issue in unused { assert issue.autofix.is_none() }
+    let both = "SELECT a.x FROM foo AS a WHERE EXISTS (SELECT 1 FROM foo AS b WHERE a.x=b.x)"
+    let inner = "SELECT a.x FROM foo AS a WHERE EXISTS (SELECT 1 FROM foo WHERE a.x=foo.x)"
+    let issues = al_test_config(both, "postgres", config)
+    assert rf_test_count(issues, "LINT_AL_007") == 2
+    assert issues[0].autofix.is_none() && al_test_fix(both, issues[1]) == inner
+    let next = al_test_config(inner, "postgres", config)
+    assert next.len() == 1 && next[0].code == "LINT_AL_007" && next[0].autofix.is_none()
+}
+
+test "AL07 respects temporal FROM bounds and cannot copy variable table names" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let period = "SELECT * FROM Employee FOR SYSTEM_TIME FROM @StartTime TO @EndTime"
+    assert al_test_config(period, "mssql", config).is_empty()
+    let sql = r"SELECT a.id FROM ${source_catalog}.schema1.table1 AS a"
+    let findings = al_test_config(sql, "databricks", config)
+    assert findings.len() == 1 && findings[0].code == "LINT_AL_007" && findings[0].autofix.is_none()
+}

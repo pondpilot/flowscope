@@ -1,0 +1,174 @@
+namespace flowscope
+
+// Queues are schema objects. The other Service Broker names are single
+// identifiers, including names such as [//example.org/SubmitOrder].
+priv fn val_mssql_broker_ddl(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    let drop = verb == "DROP"
+    let alter = verb == "ALTER"
+    if val_take(mut p, "QUEUE") {
+        val_mssql_object_name(mut p)?
+        if !drop { val_mssql_queue_options(mut p, alter)? }
+        return true
+    }
+    if val_pair(mut p, "BROKER", "PRIORITY") {
+        val_mssql_source_ident(mut p)?
+        if !drop { val_mssql_broker_priority(mut p)? }
+        return true
+    }
+    let start = p.i
+    if !val_pair(mut p, "MESSAGE", "TYPE") && !val_triple(mut p, "REMOTE", "SERVICE", "BINDING") &&
+        !val_take(mut p, "CONTRACT") && !val_take(mut p, "SERVICE") && !val_take(mut p, "ROUTE") { return false }
+    val_mssql_source_ident(mut p)?
+    if drop { return true }
+    if !alter && val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    match p.t[start].upper {
+        "MESSAGE" => {
+            if alter || val_matches(p, "VALIDATION") { val_mssql_message_type(mut p)? }
+        },
+        "CONTRACT" => {
+            if alter { fail val_expected(p, "CREATE or DROP CONTRACT") }
+            val_mssql_contract(mut p)?
+        },
+        "SERVICE" => val_mssql_service(mut p, alter)?,
+        "REMOTE" => {
+            if !alter {
+                val_need(mut p, "TO")?
+                val_need(mut p, "SERVICE")?
+                val_mssql_text(mut p)?
+            }
+            val_mssql_broker_route(mut p, true)?
+        },
+        _ => val_mssql_broker_route(mut p, false)?,
+    }
+    true
+}
+
+priv fn val_mssql_message_type(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "VALIDATION")?
+    val_need(mut p, "=")?
+    if val_key(p) is "NONE" | "EMPTY" | "WELL_FORMED_XML" { p.i += 1; return }
+    val_need(mut p, "VALID_XML")?
+    val_need(mut p, "WITH")?
+    val_need(mut p, "SCHEMA")?
+    val_need(mut p, "COLLECTION")?
+    val_mssql_local_name(mut p)?
+}
+
+priv fn val_mssql_contract(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "SENT")?
+        val_need(mut p, "BY")?
+        if !(val_key(p) is "INITIATOR" | "TARGET" | "ANY") { fail val_expected(p, "INITIATOR, TARGET or ANY") }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_service(mut p: ValParser, alter: bool) fails { ValError } {
+    if !alter || !val_matches(p, "(") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "QUEUE")?
+        val_mssql_module_name(mut p)?
+    }
+    if !val_take(mut p, "(") { return }
+    loop {
+        if alter {
+            if !val_take(mut p, "ADD") { val_need(mut p, "DROP")? }
+            val_need(mut p, "CONTRACT")?
+        }
+        val_mssql_source_ident(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_broker_route(mut p: ValParser, binding: bool) fails { ValError } {
+    val_need(mut p, "WITH")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "USER" if binding => val_mssql_source_ident(mut p)?,
+            "ANONYMOUS" if binding => val_mssql_ddl_switch(mut p)?,
+            "LIFETIME" if !binding => val_mssql_integer(mut p)?,
+            "SERVICE_NAME" | "BROKER_INSTANCE" | "ADDRESS" | "MIRROR_ADDRESS" if !binding => val_mssql_text(mut p)?,
+            _ => { p.i = key; fail val_expected(p, val_choice(binding, "a binding option", "a route option")) },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_broker_priority(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FOR")?
+    val_need(mut p, "CONVERSATION")?
+    if !val_take(mut p, "SET") { return }
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "CONTRACT_NAME" | "LOCAL_SERVICE_NAME" => {
+                if !val_take(mut p, "ANY") { val_mssql_source_ident(mut p)? }
+            },
+            "REMOTE_SERVICE_NAME" => {
+                if !val_take(mut p, "ANY") { val_mssql_text(mut p)? }
+            },
+            "PRIORITY_LEVEL" => {
+                if !val_take(mut p, "DEFAULT") { val_mssql_integer(mut p)? }
+            },
+            _ => { p.i = key; fail val_expected(p, "a conversation priority option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_queue_options(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter || val_matches(p, "WITH") {
+        val_need(mut p, "WITH")?
+        loop {
+            if val_take(mut p, "ACTIVATION") { val_mssql_queue_activation(mut p, alter)? }
+            else {
+                let poison = val_take(mut p, "POISON_MESSAGE_HANDLING")
+                if poison { val_need(mut p, "(")? }
+                if poison || !val_take(mut p, "RETENTION") { val_need(mut p, "STATUS")? }
+                val_need(mut p, "=")?
+                val_mssql_ddl_switch(mut p)?
+                if poison { val_need(mut p, ")")? }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if !alter && val_take(mut p, "ON") { val_mssql_storage_name(mut p)? }
+}
+
+// CREATE can specify the activation status alone. Once it configures a
+// reader it needs all three fields, while ALTER can update each separately.
+priv fn val_mssql_queue_activation(mut p: ValParser, alter: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let procedure = false
+    let readers = false
+    let execution = false
+    loop {
+        if val_take(mut p, "EXEC") || val_take(mut p, "EXECUTE") {
+            val_mssql_execute_as(mut p, true, false)?
+            execution = true
+        } else if !alter || !val_take(mut p, "DROP") {
+            let key = val_mssql_option_key(mut p)?
+            match p.t[key].upper {
+                "STATUS" => val_mssql_ddl_switch(mut p)?,
+                "PROCEDURE_NAME" => { val_mssql_object_name(mut p)?; procedure = true },
+                "MAX_QUEUE_READERS" => { val_mssql_integer(mut p)?; readers = true },
+                _ => { p.i = key; fail val_expected(p, "a queue activation option") },
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if !alter && (procedure != readers || readers != execution) {
+        fail val_expected(p, "PROCEDURE_NAME, MAX_QUEUE_READERS and EXECUTE AS")
+    }
+    val_need(mut p, ")")?
+}

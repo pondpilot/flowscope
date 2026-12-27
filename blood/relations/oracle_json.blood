@@ -1,0 +1,107 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct RelOracleNested {
+    priv start: u64
+    priv path: Span
+    priv columns: Span
+}
+
+// NESTED is a left join to JSON_TABLE. Its alias belongs to the
+// generated fields. Only the column before the JSON path is relational.
+priv fn rel_oracle_nested(mut ctx: Context, t: Vec<Token>, clause: RelOracleNested, end: u64,
+                          before: u64, target: Option<str>) {
+    if ctx.scopes.is_empty() { return }
+    let depth = ctx.scopes.len() - 1
+    let column = clause.path.start
+    let sources: Vec<ColumnRef> = []
+    if before < ctx.scopes[depth].relations.len() {
+        if column + 2 < clause.path.end && t[column + 1].text == "." &&
+            rel_range_instance(ctx, ctx.scopes[depth], t[column].text) == .Some(before) { column += 2 }
+        let name = expr_identifier_name(t, column, "oracle")
+        sources.push(rel_column_ref(ctx.scopes[depth].relations[before], name))
+        ctx.scopes[depth].relations[before].oracle_document = .Some(normalize_identifier(ctx.reg, name))
+    }
+    let alias = rel_alias_at(t, clause.columns.end, end, "oracle")
+    rel_oracle_json_columns(mut ctx, t, clause.columns, alias, sources, target)
+}
+
+// Reuse the table grammar up to COLUMNS. PASSING expressions may
+// themselves use COLUMNS as an identifier, including as a variable name.
+priv fn rel_oracle_json_args(t: Vec<Token>, start: u64, end: u64) -> (Span, Span) fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "oracle" }
+    val_expr(mut p)?
+    let document = Span { start, end: p.i }
+    val_json_format(mut p)?
+    if val_take(mut p, ",") { val_json_row_path(mut p, true)? }
+    val_json_passing(mut p)?
+    val_oracle_json_behaviors(mut p, false)?
+    (document, Span { start: p.i, end })
+}
+
+priv fn rel_oracle_json_table(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                              alias: Option<u64>, target: Option<str>) {
+    let .Ok((document, columns)) = try rel_oracle_json_args(t, start, end) else { return }
+    let sources: Vec<ColumnRef> = []
+    if ctx.column_lineage { sources = rel_expansion_sources(mut ctx, t, start, document.end, false) }
+    else { rel_oracle_queries(mut ctx, t, document, target) }
+    rel_oracle_queries(mut ctx, t, Span { start: document.end, end: columns.start }, target)
+    rel_oracle_json_columns(mut ctx, t, columns, alias, sources, target)
+}
+
+priv fn rel_oracle_json_columns(mut ctx: Context, t: Vec<Token>, columns: Span, alias: Option<u64>,
+                                document: Vec<ColumnRef>, target: Option<str>) {
+    rel_subquery_alias(mut ctx, t, alias)
+    let qualifier = rel_alias_name(t, alias, "oracle")
+    // A DEFAULT expression sees the input row, not names from earlier
+    // JSON fields. Defer every binding until all defaults have been read.
+    let pending: Vec<(str, str, Vec<ColumnRef>)> = []
+    for field in rel_oracle_json_fields(t, columns) {
+        let ty = ValParser { t: t.view_of()[..field.options.end], i: field.options.start, sql: "", dialect: "oracle" }
+        let refs = document.clone()
+        while ty.i < field.options.end {
+            if !val_take(mut ty, "DEFAULT") { ty.i = infer_step(t, ty.i, field.options.end); continue }
+            let value = ty.i
+            if (try val_expr(mut ty)).is_err() { break }
+            if ctx.column_lineage {
+                let inputs = rel_expansion_sources(mut ctx, t, value, ty.i, false)
+                refs.append_move(move inputs)
+            } else { rel_oracle_queries(mut ctx, t, Span { start: value, end: ty.i }, target) }
+        }
+        if ctx.column_lineage { pending.push((field.name.clone(), normalize_schema_type(field.kind), move refs)) }
+    }
+    for (name, kind, refs) in move pending {
+        if qualifier.is_some() {
+            column_bind_alias(mut ctx, qualifier, name, refs.clone())
+            rel_generated_field(mut ctx, name, .Some(kind), qualifier)
+        } else { rel_generated_field(mut ctx, name, .Some(kind), qualifier, false, .Some(refs.clone())) }
+        column_bind_alias(mut ctx, .None, name, move refs)
+    }
+}
+
+priv struct RelOracleJsonField {
+    priv name: str
+    priv kind: str
+    priv options: Span
+}
+
+// Keep the declared type for completion. The lineage visitor applies its
+// usual schema normalization when publishing a projected column.
+priv fn rel_oracle_json_fields(t: Vec<Token>, columns: Span) -> Vec<RelOracleJsonField> {
+    let leaves: Vec<Span> = []
+    let p = ValParser { t: t.view_of()[..columns.end], i: columns.start, sql: "", dialect: "oracle" }
+    if (try val_json_columns(mut p, true, { column => leaves.push(column) })).is_err() { return [] }
+    let fields: Vec<RelOracleJsonField> = []
+    for field in leaves {
+        let start = field.start + 1
+        let ty = ValParser { t: t.view_of()[..field.end], i: start, sql: "", dialect: "oracle" }
+        let kind = if val_key(ty) == "FOR" { "NUMBER" }
+            else if start < field.end && !(t[start].upper is "PATH" | "EXISTS" | "FORMAT") &&
+                (try val_type(mut ty)).is_ok() { format_sql(t, start, ty.i, "oracle") }
+            else { "VARCHAR2(4000)" }
+        fields.push(RelOracleJsonField {
+            name: expr_identifier_name(t, field.start, "oracle"), kind, options: Span { start: ty.i, end: field.end }
+        })
+    }
+    move fields
+}

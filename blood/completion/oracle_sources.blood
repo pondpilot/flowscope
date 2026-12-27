@@ -1,0 +1,65 @@
+namespace flowscope
+
+// Keep JSON row metadata private to the scope walk. A generated row can
+// occupy its own FROM position without introducing a catalog table.
+priv struct CompletionOracleFields {
+    priv generated: Map<u64, Vec<CompletionColumn>> = []
+    priv documents: Map<u64, str> = []
+}
+
+// A NESTED suffix exposes both the original and generated bindings.
+// SELECT * omits the document, but the source's qualified star keeps it.
+// Only expose the generated row after the cursor has left the definition.
+priv fn completion_oracle_json_source(t: Vec<Token>, start: u64, end: u64, reg: Registry,
+                                      cursor: Option<u64>, mut tables: Vec<CompletionTable>,
+                                      mut rows: CompletionOracleFields) -> u64 fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "oracle" }
+    let index = tables.len()
+    let columns = if val_key(p) == "NESTED" {
+        let (path, leaves) = val_oracle_nested(mut p)?
+        if index > 0 {
+            let doc = path.start
+            if doc + 2 < path.end && t[doc + 1].text == "." &&
+                completion_binding(tables[index - 1], reg) == normalize_identifier(reg, unquote(t[doc].text)) {
+                doc += 2
+            }
+            rows.documents.insert(index - 1, normalize_identifier(reg, unquote(t[doc].text)))
+        }
+        leaves
+    } else {
+        p.i += 2
+        val_json_table(mut p)?
+        let (_, leaves) = rel_oracle_json_args(t, start + 2, p.i - 1)?
+        leaves
+    }
+    let label = p.i
+    val_alias(mut p, true)?
+    if cursor is .Some(at) && t[start].start <= at && at < t[p.i - 1].end { return end }
+    let alias: Option<str> = if p.i == label { .None }
+        else { completion_alias_at(t, rel_alias_start(t, label, p.i, "oracle"), "oracle") }
+    let fields: Vec<CompletionColumn> = []
+    for field in rel_oracle_json_fields(t, columns) {
+        fields.push(CompletionColumn { name: field.name.clone(), data_type: .Some(field.kind.clone()), table: alias.clone() })
+    }
+    tables.push(CompletionTable { name: "", canonical: "", alias })
+    rows.generated.insert(index, move fields)
+    p.i
+}
+
+// The first named factor may have an explicit join type. Once past
+// that prefix, the ordinary completion walker can retain inputs even
+// while an ON condition is incomplete.
+priv fn completion_oracle_join_start(t: Vec<Token>, at: u64, end: u64) -> u64 {
+    let i = at
+    if i < end && t[i].word("LEFT") { i += 1 }
+    if i < end && (t[i].upper is "INNER" | "OUTER") { i += 1 }
+    if i < end && t[i].word("JOIN") { i + 1 } else { at }
+}
+
+// Correlated queries place inner bindings first and hide shadowed outer
+// aliases. Carry fields across only for the bindings that remain visible.
+priv fn completion_oracle_transfer(mut dest: CompletionOracleFields, mut source: CompletionOracleFields,
+                                   index: u64, position: u64) {
+    if source.generated.remove(index) is .Some(fields) { dest.generated.insert(position, move fields) }
+    if source.documents.remove(index) is .Some(doc) { dest.documents.insert(position, move doc) }
+}

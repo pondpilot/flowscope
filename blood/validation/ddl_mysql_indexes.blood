@@ -1,0 +1,152 @@
+namespace flowscope
+
+priv fn val_mysql_index_method(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "BTREE") || val_take(mut p, "HASH") { return }
+    if p.dialect == "singlestore" { fail val_expected(p, "BTREE or HASH") }
+    if !val_take(mut p, "RTREE") { fail val_expected(p, "RTREE, BTREE or HASH") }
+}
+
+priv fn val_mysql_method_allowed(p: ValParser, kind: str) -> bool {
+    p.lint_extensions || !(kind is "FULLTEXT" | "SPATIAL")
+}
+
+// Both standalone and table keys have a list of ordered key parts.
+// MySQL also permits parenthesized functional terms except on foreign
+// keys. MariaDB can append an application-time period to a unique key.
+priv fn val_mysql_key_parts(mut p: ValParser, kind: str) fails { ValError } {
+    if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
+    let first = true
+    loop {
+        if val_matches(p, "(") && kind != "FOREIGN" && (p.dialect != "mariadb" || p.lint_extensions) {
+            val_check_expr(mut p)?
+        } else {
+            if p.dialect == "singlestore" { val_ident(mut p)? }
+            else {
+                if val_mysql_builtin_call(p) { fail val_expected(p, "column name") }
+                val_mysql_identifier(mut p)?
+            }
+            if !first && p.dialect == "mariadb" && (kind is "UNIQUE" | "PRIMARY") &&
+                val_pair(mut p, "WITHOUT", "OVERLAPS") { break }
+            if val_take(mut p, "(") {
+                if p.dialect == "singlestore" { val_uint(mut p)? }
+                else { val_mysql_num(mut p, true)? }
+                val_need(mut p, ")")?
+            }
+        }
+        if p.dialect != "mysql" || !(kind is "FULLTEXT" | "SPATIAL") {
+            if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        }
+        if !val_take(mut p, ",") { break }
+        first = false
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_index_options(mut p: ValParser, kind: str, standalone: bool, used_method: bool) fails { ValError } {
+    let single = p.dialect == "singlestore"
+    let method = used_method
+    let visibility = ""
+    loop {
+        if (!single || !method) && val_mysql_method_allowed(p, kind) &&
+            (val_take(mut p, "USING") || (!single && val_take(mut p, "TYPE"))) {
+            val_mysql_index_method(mut p)?
+            method = true
+        } else if val_take(mut p, "KEY_BLOCK_SIZE") {
+            val_mysql_equal(mut p)
+            if single { val_uint(mut p)? }
+            else { let _ = val_mysql_ulong(mut p, "literal int")? }
+        } else if val_pair(mut p, "WITH", "PARSER") {
+            if single { val_ident(mut p)? }
+            else {
+                if !val_mysql_plain_name(p) { fail val_expected(p, "identifier") }
+                if kind != "FULLTEXT" && !p.lint_extensions { fail val_expected(p, "WITH PARSER only on a FULLTEXT index") }
+                p.i += 1
+            }
+        } else if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        else if p.dialect != "mariadb" &&
+            (val_take(mut p, "ENGINE_ATTRIBUTE") || val_take(mut p, "SECONDARY_ENGINE_ATTRIBUTE")) {
+            if single { val_mysql_equal(mut p); val_ddl_quoted(mut p)? }
+            else { val_mysql_engine_attribute(mut p, p.lint_extensions)? }
+        } else if (!single || visibility.is_empty()) && (val_take(mut p, "VISIBLE") ||
+            ((p.dialect != "mariadb" || (p.lint_extensions && !standalone)) && val_take(mut p, "INVISIBLE"))) {
+            visibility = p.t[p.i - 1].upper.clone()
+        } else if p.dialect == "mariadb" && (val_take(mut p, "IGNORED") || val_pair(mut p, "NOT", "IGNORED")) {
+            continue
+        } else if !val_mariadb_engine_option(mut p)? { break }
+    }
+    if kind == "PRIMARY" && visibility == "INVISIBLE" { fail val_error(p, "A primary key cannot be invisible") }
+}
+
+priv fn val_mysql_index(mut p: ValParser, kind: str = "INDEX") fails { ValError } {
+    if p.dialect != "mysql" { val_if_not_exists(mut p) }
+    if val_matches(p, "ON") { fail val_expected(p, "index name") }
+    let single = p.dialect == "singlestore"
+    if single { val_ident(mut p)? }
+    else { val_mysql_identifier(mut p)? }
+    let method = val_mysql_method_allowed(p, kind) &&
+        (val_take(mut p, "USING") || (!single && val_take(mut p, "TYPE")))
+    if method { val_mysql_index_method(mut p)? }
+    val_need(mut p, "ON")?
+    if single { val_name(mut p)? }
+    else { val_mysql_table_name(mut p)? }
+    val_mysql_key_parts(mut p, kind)?
+    val_mariadb_lock_wait(mut p)?
+    val_mysql_index_options(mut p, kind, true, method)?
+    if !single { val_mysql_index_tail(mut p, false)?; return }
+    while val_key(p) is "ALGORITHM" | "LOCK" { val_alter_index_option(mut p)? }
+}
+
+priv fn val_mysql_check(mut p: ValParser) fails { ValError } {
+    val_check_expr(mut p)?
+    if p.dialect == "mysql" || p.lint_extensions {
+        if !val_pair(mut p, "NOT", "ENFORCED") { let _ = val_take(mut p, "ENFORCED") }
+    }
+}
+
+priv fn val_mysql_table_constraint(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if maria && val_matches(p, "PERIOD") && (val_next(p) is "FOR" | "IF") {
+        p.i += 1
+        val_maria_period(mut p, false)?
+        return true
+    }
+    let constraint = val_take(mut p, "CONSTRAINT")
+    if constraint {
+        if maria && alter && val_triple(mut p, "IF", "NOT", "EXISTS") {
+            val_mysql_field_name(mut p)?
+            val_need(mut p, "CHECK")?
+            val_mysql_check(mut p)?
+            return true
+        }
+        if !(val_key(p) is "CHECK" | "UNIQUE" | "PRIMARY" | "FOREIGN") { val_mysql_identifier(mut p)? }
+    }
+    let kind = val_key(p).to_owned()
+    if val_take(mut p, "CHECK") { val_mysql_check(mut p)?; return true }
+    if val_take(mut p, "PRIMARY") || val_take(mut p, "FOREIGN") {
+        val_need(mut p, "KEY")?
+    } else if kind is "UNIQUE" | "FULLTEXT" | "SPATIAL" {
+        if constraint && kind != "UNIQUE" {
+            fail val_error(p, "Expected: FULLTEXT or SPATIAL option without constraint name, found: ${p.t[p.i - 1].text}")
+        }
+        p.i += 1
+        if !val_take(mut p, "KEY") { let _ = val_take(mut p, "INDEX") }
+    } else if constraint { fail val_expected(p, "PRIMARY, UNIQUE, FOREIGN, or CHECK") }
+    else if !val_take(mut p, "INDEX") && !val_take(mut p, "KEY") { return false }
+    if maria && alter { val_if_not_exists(mut p) }
+    let named = val_mysql_identifier_at(p)
+    if named {
+        if val_mysql_builtin_call(p) { fail val_expected(p, "index name") }
+        p.i += 1
+    }
+    // TYPE is itself a legal index name. It introduces a method here
+    // only after a name, while USING can also follow an unnamed key.
+    let method = kind != "FOREIGN" && val_mysql_method_allowed(p, kind) &&
+        (val_take(mut p, "USING") || (named && val_take(mut p, "TYPE")))
+    if method { val_mysql_index_method(mut p)? }
+    val_mysql_key_parts(mut p, kind)?
+    if kind == "FOREIGN" {
+        val_need(mut p, "REFERENCES")?
+        val_references(mut p)?
+    } else { val_mysql_index_options(mut p, kind, false, method)? }
+    true
+}

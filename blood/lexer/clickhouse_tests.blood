@@ -1,0 +1,48 @@
+namespace flowscope
+
+test "ClickHouse completion respects multibyte delimiters at the caret" {
+    for (marked, expected) in [("SELECT ‘a|;b’ FROM t", "literal"), ("SELECT “a|;b” FROM t", "quotedIdentifier")] {
+        let request = completion_test_request(marked)
+        request.dialect = "clickhouse"
+        let context = completion_context(request)
+        assert context.token is .Some(t) && t.kind == expected && request.sql[t.span.start..t.span.end] == t.value
+        assert completion_items(request).items.is_empty()
+    }
+    assert items_identifier("“quoted.name”", "clickhouse") == "“quoted.name”"
+    assert items_identifier("名", "clickhouse") == "\"名\""
+}
+
+test "ClickHouse typographic quotes preserve original spans, embedded delimiters and qualified names" {
+    let sql = "SELECT “a;b”, ‘α;β’ FROM “db”.“café.表”; SELECT −2"
+    let t = lex(sql, "clickhouse")
+    assert !lex_failed(t, "clickhouse")
+    assert t[1].kind == "quoted" && unquote(t[1].text) == "a;b"
+    assert t[3].kind == "string" && unquote(t[3].text) == "α;β"
+    assert t[10].kind == "operator" && t[10].upper == "-"
+    for token in t { assert sql[token.start..token.end] == token.text }
+    let spans = statement_spans(sql, "clickhouse")
+    assert spans.len() == 2 && sql[spans[1].start..spans[1].end] == "SELECT −2"
+    assert split_qualified_identifiers("“db”.“café.表”") == ["“db”", "“café.表”"]
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, "clickhouse", mut issues)
+    assert normalize_identifier(reg, "“café.表”") == "café.表"
+    assert desc_string(r"‘a\nb’", "clickhouse") == .Some(r"a\nb")
+    assert lex("“foo”", "postgres")[0].kind != "quoted"
+    assert lex("‘a’", "postgres")[0].kind != "string"
+    check_val_accept(sql, "clickhouse")
+    check_val_accept("CREATE TABLE test (x UInt8, “struct.x” DEFAULT [0], “struct.y” ALIAS [1],)", "clickhouse")
+    check_val_accept("SELECT ‘’, “x”, ‘a\\x4’ FROM “текст”", "clickhouse")
+}
+
+test "ClickHouse requires matching typographic quotes for strings and nonempty identifiers" {
+    for sql in ["SELECT “unfinished", "SELECT “x“", "SELECT ‘x”", "SELECT “", "SELECT ‘"] {
+        assert lex_failed(lex(sql, "clickhouse"), "clickhouse")
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    for sql in ["SELECT “a””b”", "SELECT ”x”", "SELECT 1 AS 名", "SELECT café FROM x",
+        "SELECT “”", "SELECT \"\"", "SELECT ``", "SELECT “x” + \\"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    check_val_error("SELECT “unfinished", "clickhouse", "Expected close delimiter '”'")
+    check_val_error("SELECT ‘unfinished", "clickhouse", "Unterminated string literal")
+}

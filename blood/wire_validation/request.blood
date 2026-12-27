@@ -80,6 +80,7 @@ priv fn wire_read(
             ("enabled", .Boolean, .Default),
             ("disabledRules", .Strings, .Default),
             ("ruleConfigs", .Map, .Default),
+            ("enabledRules", .Strings, .Default),
         ])?
         .Schema => wire_record(mut p, mode, "SchemaMetadata", [
             ("defaultCatalog", .Text, .Optional),
@@ -133,10 +134,7 @@ priv fn wire_read(
         }
         .Cursor => wire_cursor(mut p)?
         .Encoding => wire_enum(mut p, mode, ["utf8", "utf16"])?
-        .Dialect => wire_enum(mut p, mode, [
-            "generic", "ansi", "bigquery", "clickhouse", "databricks", "duckdb", "hive",
-            "mssql", "mysql", "oracle", "postgres", "redshift", "snowflake", "sqlite",
-        ])?
+        .Dialect => wire_enum(mut p, mode, SQL_DIALECTS)?
         .Graph => wire_enum(mut p, mode, ["script", "table", "column"])?
         .Case => wire_enum(mut p, mode, ["dialect", "lower", "upper", "exact"])?
         .Mode => wire_enum(mut p, mode, ["raw", "jinja", "dbt"])?

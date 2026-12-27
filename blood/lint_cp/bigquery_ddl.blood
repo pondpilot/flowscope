@@ -1,0 +1,97 @@
+namespace flowscope
+
+// Table-valued functions declare a table reference and column definitions.
+// The parameter names of scalar and aggregate functions are not identifiers.
+priv fn cp_bigquery_function(t: [Token], start: u64, open: u64, table: bool, mut words: Map<u64, CpWord>) {
+    if open == start { return }
+    if t[start].kind == "quoted" {
+        words.insert(t[start].start, if table || open != start + 1 { .Protected } else { .Function })
+    }
+    if val_at(t, open) != "(" { return }
+    if table { cp_columns(t, open, "bigquery", false, mut words) }
+    else { let _ = cp_signature(t, open, "bigquery", mut words, true) }
+    for i in cp_group_end(t, open)..t.len() {
+        if !t[i].word("AS") || t[i].depth != t[open].depth { continue }
+        if table { cp_query_names(t[i + 1..], "bigquery", mut words) }
+        else if val_at(t, i + 1) == "(" {
+            let end = cp_group_end(t, i + 1)
+            cp_ddl_expression(t, i + 2, end, "bigquery", mut words)
+        }
+        return
+    }
+}
+
+// An option key has a dedicated grammar role. A bare option value
+// such as an external file format is parsed as an unquoted identifier.
+priv fn cp_bigquery_option_values(t: [Token], open: u64, mut words: Map<u64, CpWord>) {
+    let end = cp_group_end(t, open)
+    for i in open + 1..end {
+        if t[i].depth != t[open].depth + 1 || t[i - 1].text != "=" { continue }
+        if t[i].kind == "word" && (val_at(t, i + 1) is "," | ")") && !(t[i].upper is "TRUE" | "FALSE" | "NULL") {
+            words.insert(t[i].start, .ReadOnlyName)
+        } else {
+            let p = ValParser { t, i, dialect: "bigquery", sql: "", lint_extensions: true }
+            if (try val_expr(mut p)).is_ok() { cp_ddl_expression(t, i, p.i, "bigquery", mut words) }
+        }
+    }
+}
+
+priv fn cp_bigquery_index(t: [Token], index: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", i: index + 1, dialect: "bigquery" }
+    if t[0].word("CREATE") { val_if_not_exists(mut p) }
+    else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    let on = cp_object_name(t, p.i, .Identifier, mut words)
+    if val_at(t, on) != "ON" { return }
+    words.insert(t[on].start, .Keyword)
+    let open = cp_bigquery_name(t, on + 1, mut words)
+    if val_at(t, open) != "(" { return }
+    if val_at(t, open + 1) == "ALL" && val_at(t, open + 2) == "COLUMNS" {
+        cp_mark_words(t[open + 1..open + 3], .Keyword, mut words)
+        if val_at(t, open + 3) == "EXCEPT" { cp_columns(t, open + 4, "bigquery", true, mut words) }
+    } else { cp_columns(t, open, "bigquery", true, mut words) }
+    let after = cp_group_end(t, open)
+    if val_at(t, after) == "STORING" {
+        words.insert(t[after].start, .Keyword)
+        cp_columns(t, after + 1, "bigquery", true, mut words)
+    }
+}
+
+priv fn cp_bigquery_ddl(t: [Token], mut words: Map<u64, CpWord>) {
+    let load = t[0].word("LOAD")
+    for i in 1..t.len() {
+        if t[i].depth != 0 || t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key is "BEGIN" | "SELECT" { return }
+        if (key is "SEARCH" | "VECTOR") && next == "INDEX" {
+            cp_bigquery_index(t, i + 1, mut words)
+            return
+        }
+        // LOAD DATA shares table column definitions, layout expressions
+        // and Hive partition columns with CREATE TABLE. PARTITIONS and
+        // FROM FILES assignments have parameter names rather than columns.
+        if load && key == "DATA" && t[i - 1].word("LOAD") && (next is "INTO" | "OVERWRITE") {
+            let target = i + 2
+            if (val_at(t, target) is "TEMP" | "TEMPORARY") && val_at(t, target + 1) == "TABLE" { target += 2 }
+            cp_mark_words(t[i - 1..target], .Keyword, mut words)
+            let open = cp_bigquery_name(t, target, mut words)
+            cp_columns(t, open, "bigquery", false, mut words)
+        } else if load && next == "(" && (key == "PARTITIONS" || (key == "FILES" && t[i - 1].word("FROM"))) {
+            words.insert(t[i].start, .Keyword)
+            cp_option_keys(t, i + 1, .Protected, mut words)
+        } else if key == "WITH" && next == "PARTITION" && val_at(t, i + 2) == "COLUMNS" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            // LOAD's Hive fields are references. CREATE EXTERNAL TABLE
+            // puts the same spellings directly in column definitions.
+            cp_columns(t, i + 3, "bigquery", false, mut words, load)
+        } else if (key is "PARTITION" | "CLUSTER") && next == "BY" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let p = ValParser { t, sql: "", dialect: "bigquery", i: i + 2 }
+            if (try val_expr_list(mut p)).is_ok() { cp_ddl_expression(t, i + 2, p.i, "bigquery", mut words) }
+        } else if key == "OF" && t[i - 1].word("AS") && i >= 2 && t[i - 2].word("SYSTEM_TIME") {
+            let p = ValParser { t, sql: "", dialect: "bigquery", i: i + 1 }
+            if (try val_expr(mut p)).is_ok() { cp_ddl_expression(t, i + 1, p.i, "bigquery", mut words) }
+        }
+    }
+}

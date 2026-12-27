@@ -1,0 +1,198 @@
+namespace flowscope
+
+test "ST11 treats T-SQL LIMIT after a bare ordered SELECT as an argument" {
+    let code = "LINT_ST_011"
+    let join = "FROM t LEFT JOIN u ON u.k=t.k"
+    let body = "SELECT COUNT(*) ORDER BY t.k, 2"
+    for arg in ["LIMIT 1", "LIMIT @n"] {
+        let sql = "SELECT F($body $arg) $join"
+        assert lint_source(sql, "mssql", fix_config([code.clone()]), .None).is_empty()
+    }
+    for arg in ["OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY", "LIMIT (2)"] {
+        let sql = "SELECT F($body $arg) $join"
+        assert lint_test_findings(sql, "mssql", code)?.len() == 1
+    }
+    assert lint_test_findings("SELECT F(SELECT 1, $body LIMIT 1) $join", "mssql", code)?.len() == 1
+    assert lint_test_findings("SELECT F(0, SELECT 1, $body LIMIT 1) $join", "mssql", code)?.len() == 1
+}
+
+test "ST06 keeps a parenthesized query in place when a set word can be a separate argument" {
+    let body = "SELECT SUM(x),x FROM w"
+    let sql = "SELECT EXISTS(SELECT COUNT(*) MINUS ($body))"
+    let hits = lint_test_findings(sql, "mysql", "LINT_ST_006")?
+    let at = sql.find(body)?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 15 })
+    assert hits[0].autofix.is_none()
+    let config = fix_config(["LINT_ST_006"])
+    assert !fix_sql(sql, "mysql", config, FixOptions { include_unsafe: true }).changed
+    assert lint_source(sql.replace("MINUS", "UNION"), "mysql", config, .None).is_empty()
+}
+
+test "DuckDB leading sources reach windowed calls, joins and the outer SELECT" {
+    let prefix = "-- λ😄\r\nWITH c AS (SELECT x,y FROM t)"
+    for body in ["FROM c, f(SELECT x FROM t) SELECT *", "FROM c JOIN TABLE c", "FROM (c) SELECT *"] {
+        assert lint_source("$prefix $body", "duckdb", fix_config(["LINT_ST_003"]), .None).is_empty()
+    }
+    let sql = "FROM f(SELECT 1) AS q CROSS JOIN (SELECT 1) AS q2 SELECT x"
+    let expected = "WITH q2 AS (SELECT 1)\nFROM f(SELECT 1) AS q CROSS JOIN q2 SELECT x"
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    assert fix_sql(sql, "duckdb", config, opts).sql == expected
+    assert !fix_sql(expected, "duckdb", config, opts).changed
+    let code = "LINT_ST_007"
+    let bare = "FROM TABLE c JOIN y USING(k)"
+    let hits = lint_test_findings(bare, "duckdb", code)?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 20, end: 25 })
+    assert hits[0].autofix.is_none()
+    let sample = "$prefix SELECT * FROM c CROSS JOIN c USING SAMPLE 5 MINUS SELECT *"
+    assert lint_source(sample, "duckdb", fix_config([code]), .None).is_empty()
+    for source in ["sum(c.y) OVER w", "VALUES (1) MINUS", "VALUES (1) x AS minus"] {
+        let suffix = if source.starts_with("sum") { " WINDOW w AS (ORDER BY y)" } else { "" }
+        let query = "FROM $source SELECT SUM(x), k$suffix"
+        let t = lex(query, "duckdb")
+        let after = st_leading_end(t, 0, t.len(), "duckdb", query) ?? t.len()
+        assert after < t.len() && t[after].word("SELECT")
+        let fixed = fix_sql(query, "duckdb", fix_config(["LINT_ST_006"]), FixOptions {})
+        assert fixed.sql == query.replace("SUM(x), k", "k, SUM(x)")
+    }
+}
+
+test "DuckDB bare queries preserve ordinals and correlated join keys" {
+    let config = fix_config(["LINT_ST_006"])
+    for clause in ["LIMIT", "OFFSET", "WHERE", "HAVING", "QUALIFY"] {
+        for body in ["SELECT 1 ORDER BY 1", "FROM t SELECT x GROUP BY 1"] {
+            let sql = "SELECT 1,* $clause $body"
+            let hits = lint_test_findings(sql, "duckdb", "LINT_ST_006")?
+            assert hits.len() == 1 && hits[0].autofix.is_none()
+            assert !fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: true }).changed
+        }
+    }
+    let named = "SELECT 1,* LIMIT FROM t ORDER BY k"
+    assert fix_sql(named, "duckdb", config, FixOptions {}).sql == named.replace("1,*", "*,1")
+    let key = "SELECT x.k FROM x JOIN y USING(k) WHERE SELECT k"
+    let issues = lint_test_findings(key, "duckdb", "LINT_ST_007")?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let select = "SELECT t.k FROM t LEFT JOIN u ON u.k=t.k"
+    for clause in ["WHERE SELECT u.k", "HAVING FROM a SELECT k", "QUALIFY FROM a SELECT k LIMIT 2"] {
+        assert lint_source("$select $clause", "duckdb", fix_config(["LINT_ST_011"]), .None).is_empty()
+    }
+    assert lint_test_findings("$select LIMIT SELECT u.k", "duckdb", "LINT_ST_011")?.len() == 1
+}
+
+test "ST11 distinguishes unqualified expression names from cast types and bound values" {
+    let code = "LINT_ST_011"
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for (dialect, item) in [
+        ("sqlite", "[x]::int"), ("sqlite", "x::int"),
+        ("databricks", "CAST(t.k AS char)"), ("databricks", "F(t.k AS x)"),
+        ("databricks", "F(SELECT SUM(t.k), t.x FROM (SELECT 1) AS x)"),
+    ] {
+        assert lint_test_findings("SELECT $item, t.y $tail", dialect, code)?.is_empty()
+    }
+    for (dialect, item) in [
+        ("sqlite", "t.x::int"), ("databricks", "CAST(t.k AS char(3))"),
+        ("databricks", "F(t.k AS int)"), ("vertica", "ARRAY(SELECT SUM(t.k), t.x UNION SELECT 1,2)"),
+    ] {
+        assert lint_test_findings("SELECT $item, t.y $tail", dialect, code)?.len() == 1
+    }
+}
+
+test "ST06 protects a set operand when DuckDB QUALIFY takes a bare query" {
+    let config = fix_config(["LINT_ST_006"])
+    for arg in ["FROM a", "FROM a SELECT 1", "SELECT 1"] {
+        let sql = "SELECT 1,* QUALIFY $arg UNION ALL SELECT 1"
+        let t = lex(sql, "duckdb")
+        assert st_select(t, 0, 0, t.len(), "duckdb").in_set
+        assert lint_test_findings(sql, "duckdb", "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST06 never reorders the arguments that follow a bare SELECT" {
+    let config = fix_config(["LINT_ST_006"])
+    for sql in [
+        "SELECT F(SELECT COUNT(*), a)",
+        "SELECT F(0, SELECT COUNT(*), a)",
+        "SELECT foo.f(0, SELECT COUNT(*), a, b)",
+        "SELECT F(SELECT COUNT(*), a FROM t)",
+        "SELECT EXISTS(SELECT COUNT(*), a FROM t)",
+    ] {
+        assert lint_test_findings(sql, "ansi", "LINT_ST_006")?.is_empty()
+        for unsafe in [false, true] {
+            assert fix_sql(sql, "ansi", config, FixOptions { include_unsafe: unsafe }).sql == sql
+        }
+    }
+    let body = "SELECT COUNT(*), a"
+    for (dialect, sql) in [
+        ("ansi", "SELECT F(0, ($body FROM t), u.x)"),
+        ("ansi", "SELECT 1 WHERE EXISTS ($body FROM t)"),
+        ("ansi", "SELECT 1 WHERE b IN ($body FROM t)"),
+        ("mssql", "SELECT F($body)"),
+    ] {
+        let at = sql.find(body)?
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + body.len() })
+    }
+}
+
+test "ST06 treats a nested T-SQL SELECT argument as one projection target" {
+    let original = "SELECT F(SELECT 1, SELECT 2, t.k)"
+    assert lint_test_findings(original, "mssql", "LINT_ST_006")?.is_empty()
+    let sql = "SELECT F(SELECT COUNT(*), SELECT t.k+1, t.k FROM t)"
+    let hits = lint_test_findings(sql, "mssql", "LINT_ST_006")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 26, end: 43 })
+    let config = fix_config(["LINT_ST_006"])
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "SELECT F(SELECT COUNT(*), SELECT t.k, t.k+1 FROM t)"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "ST11 keeps later function arguments in their enclosing SELECT" {
+    let sql = "SELECT F(0, SELECT COUNT(*), t.k) FROM t LEFT JOIN u ON u.k=t.k"
+    let hits = lint_test_findings(sql, "ansi", "LINT_ST_011")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 51, end: 52 })
+    let used = sql.replace(", t.k)", ", u.k)")
+    assert lint_test_findings(used, "ansi", "LINT_ST_011")?.is_empty()
+    let nested = "SELECT F(SELECT t.k FROM a LEFT JOIN b ON a.k=b.k, b.k) FROM t LEFT JOIN u ON u.k=t.k"
+    assert lint_test_findings(nested, "ansi", "LINT_ST_011")?.len() == 2
+    let tail = "ORDER BY t.k DESC,2 ASC LIMIT 1) FROM t LEFT JOIN u ON u.k=t.k"
+    let split = "SELECT EXISTS(SELECT t.k FROM z $tail"
+    assert lint_source(split, "ansi", fix_config(["LINT_ST_011"]), .None).is_empty()
+    let aggregate = "SELECT F(SELECT t.k FROM z GROUP BY 1,2 $tail"
+    assert lint_test_findings(aggregate, "ansi", "LINT_ST_011")?.len() == 1
+}
+
+test "ST03 distinguishes a CTE from a WITH expression among function arguments" {
+    let prefix = "WITH c AS (SELECT 1) SELECT F(0, SELECT 1"
+    assert lint_test_findings("$prefix FROM c)", "ansi", "LINT_ST_003")?.is_empty()
+    assert lint_test_findings("$prefix, 2 FROM c)", "ansi", "LINT_ST_003")?.len() == 1
+    let body = "WITH c AS (SELECT 1) SELECT 2"
+    assert lint_test_findings("SELECT F($body)", "ansi", "LINT_ST_003")?.is_empty()
+    assert lint_test_findings("SELECT F(($body))", "ansi", "LINT_ST_003")?.len() == 1
+}
+
+test "ST05 retains native relation bindings across a diagnostic argument boundary" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let join = "FROM base JOIN (SELECT 1 AS id) AS x ON TRUE"
+    for (dialect, sql) in [
+        ("ansi", "SELECT EXISTS(SELECT 1,2 FROM x) $join"),
+        ("ansi", "SELECT 1 $join WHERE 1 = ANY (SELECT 1 FROM b, x)"),
+        ("bigquery", "SELECT 1 $join WHERE 1 IN (SELECT 1 FROM b, x)"),
+    ] {
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, opts).changed
+    }
+    let qualified = "SELECT EXISTS(SELECT 1,2 FROM data.x) $join"
+    assert fix_sql(qualified, "ansi", config, opts).changed
+}
+
+test "ST06 BigQuery byte and raw labels preserve the qualified reference band" {
+    let config = fix_config(["LINT_ST_006"])
+    for label in ["B'01'", "R'word'", "BR'word'", "RB'word'"] {
+        let sql = "SELECT t.k $label,t.y FROM t"
+        assert lint_test_findings(sql, "bigquery", "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, "bigquery", config, FixOptions { include_unsafe: true }).changed
+    }
+}

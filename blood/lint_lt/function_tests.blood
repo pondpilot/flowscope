@@ -1,0 +1,200 @@
+namespace flowscope
+
+test "LT01 distinguishes type parameters from calls before a signed constant" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for (dialect, sql, wanted) in [
+        ("bigquery", "SELECT ARRAY (3) + 2 FROM t", "SELECT ARRAY(3) +2 FROM t"),
+        ("mssql", "SELECT id, CAST (x) - 2 FROM t", "SELECT id, CAST(x) -2 FROM t"),
+        ("mssql", "SELECT price = CAST (x) + 2 FROM t", "SELECT price = CAST(x) +2 FROM t"),
+        ("bigquery", "SELECT ARRAY ((SELECT 1)) - 2", "SELECT ARRAY((SELECT 1)) - 2"),
+    ] {
+        assert lt_test_rule(sql, dialect, config, "LINT_LT_006").is_empty()
+        assert lt_fixed(sql, lt_test_rule(sql, dialect, config, "LINT_LT_001")) == wanted
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == wanted
+    }
+    for (dialect, call) in [("mssql", "CAST (x AS INT)"), ("mssql", "f (x)"),
+        ("bigquery", "COALESCE (x, 0)"), ("bigquery", "SAFE_CAST (x AS INT64)")] {
+        let sql = "SELECT $call - 2 FROM t"
+        assert lt_test_rule(sql, dialect, config, "LINT_LT_006").len() == 1
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace(" (", "(")
+    }
+    let nested = "SELECT f(k, CAST(x) - 2), f(CAST (y AS INT)), SUM(dbo.CAST (x)) FROM t"
+    let columns = lt_test_rule(nested, "mssql", config, "LINT_LT_001")
+    assert columns[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+    assert fix_sql(nested, "mssql", config, FixOptions {}).sql ==
+        "SELECT f(k, CAST (x) - 2), f(CAST(y AS INT)), SUM(dbo.CAST(x)) FROM t"
+}
+
+test "LT06 checks every call in windows, predicates and nested expressions" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT06"]}"#)?
+    for (dialect, sql, expected, count) in [
+        ("postgres", "SELECT SUM (x) OVER (PARTITION BY LOWER (name) ORDER BY ABS (id)) FROM t",
+            "SELECT SUM(x) OVER (PARTITION BY LOWER(name) ORDER BY ABS(id)) FROM t", 3u64),
+        ("mysql", "SELECT a FROM t WHERE LOWER (x) NOT LIKE LOWER (pat) ESCAPE CHR (92)",
+            "SELECT a FROM t WHERE LOWER(x) NOT LIKE LOWER(pat) ESCAPE CHR(92)", 3u64),
+        ("postgres", "SELECT app.fn (x) FROM t WHERE a SIMILAR TO upper (y)",
+            "SELECT app.fn(x) FROM t WHERE a SIMILAR TO upper(y)", 2u64),
+        ("mysql", "SELECT x DIV f (y), x MOD g (z) FROM t WHERE k RLIKE lower (pattern)",
+            "SELECT x DIV f(y), x MOD g(z) FROM t WHERE k RLIKE lower(pattern)", 3u64),
+        ("bigquery", "SELECT ARRAY (SELECT f (x) FROM t), WITH (k AS g (1), k)",
+            "SELECT ARRAY (SELECT f(x) FROM t), WITH (k AS g(1), k)", 2u64),
+        ("ansi", "SELECT TRIM (LOWER (name)), CAST (SUM (amount) AS DECIMAL (8, 2)) FROM t",
+            "SELECT TRIM(LOWER(name)), CAST(SUM(amount) AS DECIMAL (8, 2)) FROM t", 4u64),
+        ("mysql", "CALL proc (f (1))", "CALL proc(f(1))", 2u64),
+        ("bigquery", "CALL proc (f (1))", "CALL proc (f(1))", 1u64),
+    ] {
+        let issues = lint_source(sql, dialect, cfg, .None)
+        assert issues.len() == count
+        for issue in issues { assert issue.code == "LINT_LT_006" && issue.autofix.is_some() }
+        assert lt_fixed(sql, issues) == expected
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, dialect, cfg, options).sql == expected
+            assert !fix_sql(expected, dialect, cfg, options).changed
+        }
+    }
+}
+
+test "LT06 separates syntax wrappers and signatures from nested calls" {
+    let code = "LINT_LT_006"
+    lt_check_reflow("SELECT x FROM t WHERE x LIKE lower (pat) ESCAPE CHR (92)",
+        "SELECT x FROM t WHERE x LIKE lower(pat) ESCAPE CHR(92)", "ansi", .Null, code)
+    for (dialect, sql) in [
+        ("postgres", "DROP FUNCTION IF EXISTS s.f (integer), g (text), s.h (bigint)"),
+        ("postgres", "GRANT EXECUTE ON FUNCTION f (int), g (int) TO u"),
+        ("postgres", "DROP PROCEDURE x (int), y (int)"),
+        ("duckdb", "FROM sales UNPIVOT (amount FOR month IN (COLUMNS (* EXCLUDE (id))))"),
+        ("trino", "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY a PATTERN ((A (B+))) DEFINE A AS true)"),
+        ("exasol", "CREATE FUNCTION f (a VARCHAR(10)) RETURN VARCHAR (20) IS BEGIN RETURN a; END f;\n/"),
+        ("flink", "CREATE TABLE d LIKE source_t (INCLUDING ALL)"),
+        ("mssql", "SELECT DISTINCT EXISTS (SELECT 1 FROM t)"),
+        ("ansi", "SELECT CAST(x AS price (8, 2)), y::currency (4) FROM t"),
+    ] { assert lt_test_rule(sql, dialect, .Null, code).is_empty() }
+    for (dialect, sql, expected) in [
+        ("duckdb", "SELECT COLUMNS (* EXCLUDE (id)) FROM t", "SELECT COLUMNS(* EXCLUDE (id)) FROM t"),
+        ("trino", "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY a PATTERN (A ()) DEFINE A AS UPPER (x) = y)",
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY a PATTERN (A ()) DEFINE A AS UPPER(x) = y)"),
+        ("ansi", "SELECT * FROM TABLE (f (1))", "SELECT * FROM TABLE(f(1))"),
+        ("exasol", "SELECT * FROM TABLE (f (1))", "SELECT * FROM TABLE (f(1))"),
+        ("sparksql", "SELECT * FROM f (TABLE (SELECT a, b FROM t))", "SELECT * FROM f(TABLE (SELECT a, b FROM t))"),
+        ("sparksql", "SELECT \"func\" (x), 'literal' FROM t", "SELECT \"func\"(x), 'literal' FROM t"),
+        ("mssql", "SELECT EXISTS (SELECT 1 FROM t WHERE f (x) = 1)", "SELECT EXISTS (SELECT 1 FROM t WHERE f(x) = 1)"),
+        ("ansi", "SELECT DISTINCT EXISTS (SELECT 1)", "SELECT DISTINCT EXISTS(SELECT 1)"),
+    ] { lt_check_reflow(sql, expected, dialect, .Null, code) }
+}
+
+test "LT01 and LT06 restore VALUES row roles across nested expressions" {
+    for dialect in ["mysql", "mariadb"] {
+        let query = "WITH t AS (VALUES ROW (1), ROW (2)) SELECT ROW (x), ROW (a) FROM t"
+        let expected = "WITH t AS (VALUES ROW (1), ROW (2)) SELECT ROW(x), ROW(a) FROM t"
+        for code in ["LINT_LT_001", "LINT_LT_006"] {
+            lt_check_reflow(query, expected, dialect, .Null, code)
+            lt_check_reflow("INSERT INTO dst SELECT ROW (x), ROW (y) FROM src",
+                "INSERT INTO dst SELECT ROW(x), ROW(y) FROM src", dialect, .Null, code)
+            assert lt_test_rule("SELECT x IN (VALUES ROW (1), ROW (2))", dialect, .Null, code).is_empty()
+        }
+    }
+}
+
+test "LT06 partitions a shared recovery slice before assigning statement indices" {
+    let sql = "SELECT SUM (x); SELECT SUM (y)"
+    let span = Span { start: 0, end: sql.len() }
+    let doc = LintInput {
+        sql: sql.clone(), dialect: "ansi", tokens: lint_source_tokens(sql, "ansi"), spans: [span, span]
+    }
+    let issues: Vec<Issue> = []
+    lint_lt(doc, mut issues)
+    issues.retain { issue => issue.code == "LINT_LT_006" }
+    assert issues.len() == 2
+    assert issues[0].statement_index == .Some(0) && issues[1].statement_index == .Some(1)
+    assert lt_fixed(sql, issues) == "SELECT SUM(x); SELECT SUM(y)"
+}
+
+test "LT01 and LT06 distinguish calls in modifiers and the first projection" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for (dialect, sql, expected, count) in [
+        ("mssql", "SELECT TOP CAST (@n AS int) 1 + (t.k) FROM t",
+            "SELECT TOP CAST(@n AS int) 1 + (t.k) FROM t", 1u64),
+        ("mssql", "SELECT TOP (f (x)) f (x) FROM t", "SELECT TOP (f(x)) f(x) FROM t", 2u64),
+        ("mssql", "SELECT TOP f (x) (t.k) FROM t", "SELECT TOP f(x) (t.k) FROM t", 1u64),
+        ("snowflake", "SELECT TOP 2 f (x) FROM t", "SELECT TOP 2 f(x) FROM t", 1u64),
+        ("mysql", "SELECT HIGH_PRIORITY f (x) FROM t", "SELECT HIGH_PRIORITY f(x) FROM t", 1u64),
+        ("bigquery", "SELECT AS STRUCT f (x) FROM t", "SELECT AS STRUCT f(x) FROM t", 1u64),
+        ("postgres", "SELECT DISTINCT ON (k) f (x) FROM t", "SELECT DISTINCT ON (k) f(x) FROM t", 1u64),
+    ] {
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == count * 2
+        for i in 0..count {
+            assert issues[2 * i].code == "LINT_LT_001" && issues[2 * i + 1].code == "LINT_LT_006"
+            assert issues[2 * i].span == issues[2 * i + 1].span
+        }
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert lint_source(expected, dialect, config, .None).is_empty()
+    }
+    assert lint_source("SELECT TOP @n (t.k) FROM t", "mssql", config, .None).is_empty()
+    // ST08 spaces the modifier as a standalone slice.
+    let part = "TOP CAST (@n AS int)"
+    let gaps: Vec<LtGap> = []
+    let doc = LintInput { sql: part.clone(), dialect: "mssql", tokens: lex(part, "mssql"), spans: [] }
+    lt_space_pairs(part, doc.tokens, "mssql", [], lt_spacing_config(doc), mut gaps)
+    assert gaps.len() == 1 && gaps[0].span == Span { start: 8, end: 9 } && gaps[0].replacement == .Some("")
+}
+
+test "LT01 signed TOP counts and targets preserve ordinary arithmetic" {
+    for (dialect, sql, fixed) in [
+        ("mssql", "SELECT TOP - 2 (t.x) + 1, t.k FROM t", "SELECT TOP -2 (t.x) + 1, t.k FROM t"),
+        ("mssql", "SELECT TOP 2 PERCENT - x FROM t", "SELECT TOP 2 PERCENT -x FROM t"),
+        ("teradata", "SELECT TOP 2 WITH TIES + (x) FROM t", "SELECT TOP 2 WITH TIES +(x) FROM t"),
+        ("snowflake", "SELECT DISTINCT TOP 1 + (x) FROM t", "SELECT DISTINCT TOP 1 +(x) FROM t"),
+        ("redshift", "SELECT TOP 1 - x FROM t", "SELECT TOP 1 -x FROM t"),
+    ] { lt_check_reflow(sql, fixed, dialect, .Null, "LINT_LT_001") }
+    for sql in ["SELECT top - 2 FROM t", "SELECT percent + 2 FROM t", "SELECT t.top - x FROM t"] {
+        assert lt_test_rule(sql, "ansi", .Null, "LINT_LT_001").is_empty()
+    }
+    assert lt_test_rule("SELECT t.percent + x FROM t", "mssql", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT06 clips multiline comments at the first physical segment" {
+    let params = std.json.Value.parse(r#"{"enabledRules":["LT06"]}"#)?
+    for dialect in ["ansi", "postgres", "mysql", "sqlite", "mssql"] {
+        let sql = "SELECT f/* α  \r\n  β */(x) FROM t"
+        let issues = lint_source(sql, dialect, params, .None)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 8, end: 13 })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, params, FixOptions { include_unsafe: true }).changed
+    }
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let raw = "SELECT COUNT/* plain\n   {{ 'comment' }}*/(x) FROM t"
+    let issues = lint_source(raw, "ansi", params, template)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 12, end: 20 })
+    assert issues[0].autofix.is_none()
+    assert lint_source("SELECT COUNT/* {{ 'comment' }}\n   plain*/(x) FROM t", "ansi", params, template).is_empty()
+}
+
+test "Teradata character attributes do not consume nested predicate calls" {
+    for code in ["LINT_LT_001", "LINT_LT_006"] {
+        for attr in ["UC", "UPPERCASE", "CS", "NOT CS", "CASESPECIFIC", "NOT CASESPECIFIC", "CHARACTER SET LATIN"] {
+            assert lt_test_rule("SELECT t.col ($attr) FROM t", "teradata", .Null, code).is_empty()
+        }
+        lt_check_reflow("SELECT f (NOT x) FROM t", "SELECT f(NOT x) FROM t", "teradata", .Null, code)
+    }
+}
+
+test "LT06 distinguishes typed literals from calls with aliases" {
+    let code = "LINT_LT_006"
+    for (dialect, sql) in [
+        ("ansi", "SELECT DECIMAL (8, 2) '1.23'"),
+        ("postgres", "SELECT app.price (6) '123'"),
+        ("mssql", "SELECT other (COUNT(x)) 'name' FROM t"),
+        ("teradata", "SELECT a (b) TRUE FROM t"),
+        ("sparksql", "SELECT VARCHAR (12) 'text'"),
+        ("bigquery", "SELECT NUMERIC (10, 3) 123"),
+    ] { assert lt_test_rule(sql, dialect, .Null, code).is_empty() }
+    for (dialect, sql, fixed) in [
+        ("ansi", "SELECT DECIMAL (8, 2) AS amount", "SELECT DECIMAL(8, 2) AS amount"),
+        ("mssql", "SELECT CAST (x AS varchar) 'label' FROM t", "SELECT CAST(x AS varchar) 'label' FROM t"),
+        ("mysql", "SELECT f (3) 'label' FROM t", "SELECT f(3) 'label' FROM t"),
+        ("sqlite", "SELECT app.f (3) 'label' FROM t", "SELECT app.f(3) 'label' FROM t"),
+        ("sparksql", "SELECT TIMESTAMP (3) 'label'", "SELECT TIMESTAMP(3) 'label'"),
+    ] { lt_check_reflow(sql, fixed, dialect, .Null, code) }
+}

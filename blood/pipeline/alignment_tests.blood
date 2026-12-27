@@ -1,19 +1,76 @@
 namespace flowscope
 
+test "BigQuery lint preserves distinct adjacent statement spans in files and recovery" {
+    let a = "LOAD DATA INTO ds.a FROM FILES(format='CSV')"
+    let b = "LOAD DATA INTO ds.b FROM FILES(format='AVRO')"
+    let gap = "-- input deuxième"
+    let batch = "$a\n$gap\n$b; SELECT 1;"
+    for prefix in ["", "SELECT (1 + ); "] {
+        let sql = "$prefix$batch"
+        let issues: Vec<Issue> = []
+        let (statements, recovered) = parse_document(sql, "bigquery", .None, mut issues, true)
+        assert recovered == !prefix.is_empty()
+        assert issues.len() == (if prefix.is_empty() { 0 } else { 1 })
+        assert statements.len() == 3
+        let spans = statements.map { stmt => stmt.span }
+        assert spans[0].start == prefix.len() && spans[0].end < spans[1].start
+        assert sql[spans[0].start..spans[0].end] == "$a\n$gap"
+        assert sql[spans[1].start..spans[1].end] == b
+        assert statements[1].tokens[0].start == spans[1].start
+        assert sql[spans[2].start..spans[2].end] == "SELECT 1"
+    }
+}
+
 priv fn alignment_parser_spans(sql: str, dialect: str) -> Vec<Span> fails { ParseError } {
     let rows = parse_sql_with_dialect(sql, dialect)?
     rows.map { row => row.span }
 }
 
-test "reporting preserves repeated source ranges and named alignment warnings" {
+test "Postgres escaped quotes keep editor and parser statement ranges aligned" {
     let sql = r#"SELECT E'it\'s me'; SELECT 2;"#
     let spans = alignment_parser_spans(sql, "postgres")?
     assert spans.len() == 2
     assert sql[spans[0].start..spans[0].end] == r#"SELECT E'it\'s me'"#
     assert sql[spans[1].start..spans[1].end] == "SELECT 2"
-    assert statement_spans(sql, "postgres") == [Span { start: 0, end: sql.len() }]
+    assert statement_spans(sql, "postgres") == spans
     let issues: Vec<Issue> = []
     let (statements, recovered) = parse_document(sql, "postgres", .Some("f.sql"), mut issues)
+    assert !recovered && issues.is_empty() && statements.len() == 2
+    assert statements[0].span == spans[0] && statements[1].span == spans[1]
+}
+
+test "ClickHouse recovery keeps the delimiter visible to numeric tokenization" {
+    for word in ["1e", "0x1p"] {
+        let input = "SELECT $word"
+        let strict = parse_sql_with_dialect(input, "clickhouse")?
+        assert strict.len() == 1 && strict[0].tokens[1].kind == "word"
+        let valid: Vec<Issue> = []
+        let (parsed, failed) = parse_document(input, "clickhouse", .None, mut valid)
+        assert !failed && valid.is_empty() && parsed == strict
+        for suffix in [";", " ", "\t", "\n", " ;"] {
+            let sql = "$input$suffix"
+            assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+            let issues: Vec<Issue> = []
+            let (rows, recovered) = parse_document(sql, "clickhouse", .None, mut issues)
+            assert recovered && rows.is_empty() && issues.len() == 1
+            assert issues[0].code == "PARSE_ERROR" && issues[0].span == .Some(Span { start: 0, end: input.len() })
+        }
+    }
+    let sql = "SELECT 'é'; SELECT 1e ; SELECT 2; SELECT 0x1p; SELECT 1e"
+    let spans = statement_spans(sql, "clickhouse")
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "clickhouse", .None, mut issues)
+    assert recovered && rows.len() == 3 && issues.len() == 2
+    assert rows[0].span == spans[0] && rows[1].span == spans[2] && rows[2].span == spans[4]
+    assert rows[1].tokens[0].start == spans[2].start && rows[2].tokens[1].end == sql.len()
+    assert issues[0].span == .Some(spans[1]) && issues[1].span == .Some(spans[3])
+}
+
+test "reporting preserves repeated source ranges and named alignment warnings" {
+    let sql = "SELECT 1 /*! ; SELECT 2 */"
+    assert statement_spans(sql, "generic") == [Span { start: 0, end: sql.len() }]
+    let issues: Vec<Issue> = []
+    let (statements, recovered) = parse_document(sql, "generic", .Some("f.sql"), mut issues)
     assert recovered && statements.len() == 2 && statements[0].span == statements[1].span
     assert statements[0].span == Span { start: 0, end: sql.len() }
     assert issues.len() == 1 && issues[0].severity == "warning" && issues[0].code == "PARSE_ERROR"
@@ -22,10 +79,10 @@ test "reporting preserves repeated source ranges and named alignment warnings" {
 }
 
 test "compound ranges are merged until the parser accepts one complete statement" {
-    let sql = "CREATE PROCEDURE demo() LANGUAGE SQL AS BEGIN SELECT 'a'; SELECT 'b'; RETURN 'done'; END; SELECT 1;"
+    let sql = "CREATE PROCEDURE demo() RETURNS VARCHAR LANGUAGE SQL AS BEGIN SELECT 'a'; SELECT 'b'; RETURN 'done'; END; SELECT 1;"
     let spans = input_aligned_spans(sql, "snowflake", 2)?
     assert alignment_parser_spans(sql, "snowflake")? == spans
-    assert spans == [Span { start: 0, end: 88 }, Span { start: 90, end: 98 }]
+    assert spans == [Span { start: 0, end: 104 }, Span { start: 106, end: 114 }]
     let input = "COPY t FROM STDIN;\n1\tfirst\n2\tsecond\n\\.; SELECT * FROM visible;"
     let issues: Vec<Issue> = []
     let (statements, recovered) = parse_document(input, "postgres", .None, mut issues)
@@ -34,15 +91,28 @@ test "compound ranges are merged until the parser accepts one complete statement
     assert statements[1].span == Span { start: 40, end: 61 }
 }
 
-test "greedy COPY alignment leaves excess data to best-effort recovery" {
+test "COPY data semicolons stay inside the stream without triggering recovery" {
     let sql = "COPY t FROM STDIN;\n1; 2;\n\\.; SELECT 3;"
     let issues: Vec<Issue> = []
     let (statements, recovered) = parse_document(sql, "postgres", .None, mut issues)
-    assert recovered && statements.len() == 1 && statements[0].span == Span { start: 29, end: 37 }
-    assert issues.len() == 5 && issues[0].severity == "warning"
-    assert issues[0].message == "Full SQL parsing failed, using best-effort mode: failed to merge ranges to match statement count"
-    assert issues[1].message.ends_with("Expected: ;, found: EOF")
-    assert issues[1].span == .Some(Span { start: 0, end: 17 })
+    assert !recovered && issues.is_empty() && statements.len() == 2
+    assert statements[0].kind == "COPY" && statements[0].span == Span { start: 0, end: 27 }
+    assert statements[1].span == Span { start: 29, end: 37 }
+    let commands = "COPY a FROM STDIN; COPY b FROM STDIN WITH CSV; SELECT 1;"
+    let (batch, failed) = parse_document(commands, "postgres", .None, mut issues)
+    assert !failed && issues.is_empty() && batch.len() == 3
+    assert batch[0].kind == "COPY" && batch[1].kind == "COPY" && batch[2].kind == "SELECT"
+}
+
+test "Snowflake handler sections preserve the enclosing statement range" {
+    let first = "EXCEPTION WHEN e1 OR e2 CONTINUE THEN RETURN 1; WHEN OTHER THEN ROLLBACK; RAISE"
+    let second = "EXCEPTION WHEN OTHER THEN BEGIN SELECT 1; END"
+    let sql = "$first;\n$second;\n"
+    let issues: Vec<Issue> = []
+    let (rows, failed) = parse_document(sql, "snowflake", .None, mut issues)
+    assert !failed && issues.is_empty() && rows.len() == 2
+    assert sql[rows[0].span.start..rows[0].span.end] == first
+    assert sql[rows[1].span.start..rows[1].span.end] == second
 }
 
 test "line comments with a bare CR retain a later statement and emit one range warning" {
@@ -57,13 +127,12 @@ test "line comments with a bare CR retain a later statement and emit one range w
     assert issues[0].message == "Full SQL parsing failed, using best-effort mode: failed to merge ranges to match statement count"
 }
 
-test "unterminated range candidates force fallback for unbracketed procedure sequences" {
+test "SQL Server procedures retain their entire unbracketed body" {
     let sql = "CREATE PROCEDURE p AS SELECT 1; SELECT 2;"
     let issues: Vec<Issue> = []
     let (statements, recovered) = parse_document(sql, "mssql", .None, mut issues)
-    assert recovered && statements.len() == 1 && statements[0].span == Span { start: 32, end: 40 }
-    assert issues.len() == 2 && issues[0].code == "PARSE_ERROR" && issues[0].severity == "warning"
-    assert issues[0].message == "Full SQL parsing failed, using best-effort mode: failed to merge ranges to match statement count"
+    assert !recovered && statements.len() == 1 && statements[0].span == Span { start: 0, end: 40 }
+    assert issues.is_empty() && statements[0].kind == "CREATE_PROCEDURE"
     let no_warning = [
         "CREATE PROCEDURE p AS SELECT 1;",
         "CREATE PROCEDURE p AS SELECT 1; SELECT 2",
@@ -78,7 +147,7 @@ test "unterminated range candidates force fallback for unbracketed procedure seq
     }
 }
 
-test "an IF range ending before ELSE can succeed too soon" {
+test "SQL Server IF includes every ELSE arm despite internal semicolons" {
     let sql = "IF (1 > 1)\n    PRINT 'A';\nELSE IF (2 > 2)\n    PRINT 'B';\nELSE\n    PRINT 'D';\nSELECT 3;"
     let spans = statement_spans(sql, "mssql")
     let strict = alignment_parser_spans(sql, "mssql")?
@@ -86,11 +155,10 @@ test "an IF range ending before ELSE can succeed too soon" {
     assert strict.len() == 2 && strict[0].start == 0 && strict[0].end == spans[2].end
     let issues: Vec<Issue> = []
     let (statements, recovered) = parse_document(sql, "mssql", .None, mut issues)
-    assert recovered && statements.len() == 2
-    assert statements[0].span == Span { start: 0, end: 24 }
+    assert !recovered && statements.len() == 2 && issues.is_empty()
+    assert statements[0].span == strict[0]
     assert statements[1].span == Span { start: 77, end: 85 }
-    assert issues.len() == 3 && issues[0].code == "PARSE_ERROR" && issues[0].severity == "warning"
-    assert issues[0].message == "Full SQL parsing failed, using best-effort mode: failed to merge ranges to match statement count"
+    assert statements[1].kind == "SELECT"
 }
 
 test "executable comments match the editor splitter's reporting and recovery" {
@@ -129,19 +197,25 @@ test "nested blocks and transaction delimiters have distinct parser boundaries" 
     let temporary = "SELECT 1 INTO #stage; SELECT * FROM #stage;"
     assert parse_sql_with_dialect(temporary, "mssql")?.len() == 2
     let handlers = "BEGIN TRY; SELECT 1; END TRY; BEGIN CATCH; SELECT 2; END CATCH;"
-    assert parse_sql_with_dialect(handlers, "mssql")?.len() == 6
+    let blocks = parse_sql_with_dialect(handlers, "mssql")?
+    assert blocks.len() == 1 && blocks[0].span.end == handlers.len() - 1
 }
 
-test "strict parsing keeps leading hash operators and GO but groups open-ended bodies" {
+test "strict parsing distinguishes leading hash operators, GO boundaries and open-ended bodies" {
     let hash = "# not a generic comment\nSELECT 1;"
     let .Err(e) = try parse_sql(hash) else { assert false; return }
     assert e.message == "sql parser error: Expected: an SQL statement, found: # at Line: 1, Column: 1"
     assert parse_sql_with_dialect(hash, "mysql")?[0].span.start == 24
-    assert statement_spans(hash, "generic")[0].start == 24
+    assert statement_spans(hash, "generic")[0].start == 0
+    assert statement_spans(hash, "mysql")[0].start == 24
     let sql = "SELECT 1\nGO\nSELECT 2;"
     assert statement_spans(sql, "mssql").len() == 2
-    let .Err(go) = try parse_sql_with_dialect(sql, "mssql") else { assert false; return }
-    assert go.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 3, Column: 1"
+    assert alignment_parser_spans(sql, "mssql")? == statement_spans(sql, "mssql")
+    let batches = "CREATE PROCEDURE p AS SELECT 1; SELECT 2;\nGO\nSELECT 3"
+    let parsed = alignment_parser_spans(batches, "mssql")?
+    assert parsed.len() == 2 && batches[parsed[1].start..parsed[1].end] == "SELECT 3"
+    assert (try parse_sql_with_dialect("IF x SELECT 1\nGO\nELSE SELECT 2", "mssql")).is_err()
+    assert (try parse_sql_with_dialect("BEGIN TRY SELECT 1 END TRY\nGO\nBEGIN CATCH THROW; END CATCH", "mssql")).is_err()
     let proc = "SELECT 0; CREATE PROCEDURE p AS SELECT 1; SELECT 2;"
     let spans = alignment_parser_spans(proc, "mssql")?
     assert spans.len() == 2 && spans[1].end == proc.len() - 1
@@ -159,26 +233,31 @@ test "the strict parser includes COPY FROM STDIN data through its terminator" {
     let spans = alignment_parser_spans(sql, "postgres")?
     assert spans.len() == 3 && sql[spans[2].start..spans[2].end] == "SELECT 3"
     assert sql[spans[1].start..spans[1].end].ends_with("1;2;\n\\.")
-    let missing = "COPY t FROM STDIN;\n1\t2\n\\.\nSELECT 2;"
+    let block = "COPY t FROM STDIN;\n1\t2\n\\.\nSELECT 2;"
+    let rows = parse_sql_with_dialect(block, "postgres")?
+    assert rows.len() == 2 && block[rows[1].span.start..rows[1].span.end] == "SELECT 2"
+    let issues: Vec<Issue> = []
+    let (parsed, recovered) = parse_document(block, "postgres", .None, mut issues)
+    assert !recovered && issues.is_empty() && parsed.len() == 2 && parsed[1].span == rows[1].span
+    let missing = "COPY t FROM STDIN;\n1\t2\n\\. SELECT 2;"
     let .Err(e) = try parse_sql_with_dialect(missing, "postgres") else { assert false; return }
-    assert e.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 4, Column: 1"
+    assert e.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 3, Column: 4"
     let escaped = "COPY t FROM STDIN; '\\.'; \\\\.; \\.; SELECT 2;"
     assert parse_sql_with_dialect(escaped, "postgres")?.len() == 2
     assert parse_sql_with_dialect("COPY t TO STDOUT; SELECT 2;", "postgres")?.len() == 2
 }
 
-test "Snowflake COPY INTO consumes the option and adjoining stage terminators" {
+test "Snowflake COPY INTO leaves stage and option terminators to the document parser" {
     let sql = "COPY INTO @stage FROM t; SELECT 1;"
-    let .Err(e) = try parse_sql_with_dialect(sql, "snowflake") else { assert false; return }
-    assert e.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 1, Column: 26"
+    assert alignment_parser_spans(sql, "snowflake")? == statement_spans(sql, "snowflake")
     assert statement_spans(sql, "snowflake").len() == 2
     let separate = "COPY INTO @stage FROM t;; SELECT 1;"
     let spans = alignment_parser_spans(separate, "snowflake")?
-    assert spans.len() == 2 && separate[..spans[0].end] == "COPY INTO @stage FROM t;"
-    let .Err(stage) = try parse_sql_with_dialect("COPY INTO t FROM @stage; SELECT 1;", "snowflake") else { assert false; return }
-    assert stage.message == "sql parser error: Expected: =, found: 1 at Line: 1, Column: 33"
-    let .Err(options) = try parse_sql_with_dialect("COPY INTO t FROM @stage;; SELECT 1;", "snowflake") else { assert false; return }
-    assert options.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 1, Column: 27"
+    assert spans.len() == 2 && separate[..spans[0].end] == "COPY INTO @stage FROM t"
+    let stage = "COPY INTO t FROM @stage; SELECT 1;"
+    assert alignment_parser_spans(stage, "snowflake")? == statement_spans(stage, "snowflake")
+    assert parse_sql_with_dialect("COPY INTO t FROM @stage;; SELECT 1;", "snowflake")?.len() == 2
+    assert (try parse_sql_with_dialect("COPY INTO t FROM @stage PATTERN = ; SELECT 1;", "snowflake")).is_err()
     assert parse_sql_with_dialect("COPY INTO t FROM @stage;;; SELECT 1;", "snowflake")?.len() == 2
     assert parse_sql_with_dialect("COPY INTO t FROM @stage ;; SELECT 1;", "snowflake")?.len() == 2
     assert parse_sql_with_dialect("COPY INTO t FROM @stage FILE_FORMAT = (TYPE = CSV);; SELECT 1;", "snowflake")?.len() == 2
@@ -197,6 +276,62 @@ test "SQL Server batch separators leave only the invalid batch as a parse error"
     assert issues.len() == 1 && issues[0].severity == "error" && issues[0].code == "PARSE_ERROR"
     assert issues[0].span == .Some(Span { start: 13, end: 24 })
     assert sql[rows[1].span.start..rows[1].span.end] == "SELECT 2"
+}
+
+test "failed SQL Server batches do not split neighboring procedures or conditional bodies" {
+    let proc = "CREATE PROCEDURE p AS BEGIN SELECT '🌱'; SELECT 2; END"
+    let branch = "IF 1 = 1 PRINT 'GO'; ELSE PRINT 'é'"
+    let sql = "$proc;\nGO 2 -- repeat\nSELECT FROM; SELECT 3;\nGO\nGO\n$branch;\nSELECT 4;"
+    let expected = [proc, "SELECT 3", branch, "SELECT 4"]
+    for dialect in ["mssql", "fabric"] {
+        let issues: Vec<Issue> = []
+        let (rows, recovered) = parse_document(sql, dialect, .Some("batch.sql"), mut issues)
+        assert recovered && rows.len() == 4 && issues.len() == 1
+        assert issues[0].source_name == .Some("batch.sql") && issues[0].code == "PARSE_ERROR"
+        let .Some(span) = issues[0].span else { assert false }
+        assert sql[span.start..span.end] == "SELECT FROM"
+        assert rows[0].kind == "CREATE_PROCEDURE"
+        for i in 0..rows.len() {
+            assert sql[rows[i].span.start..rows[i].span.end] == expected[i]
+            for token in rows[i].tokens { assert sql[token.start..token.end] == token.text }
+        }
+    }
+}
+
+test "SQL*Plus recovery preserves valid PL/SQL units and reports one error per malformed body" {
+    let first = "DECLARE acc NUMBER; BEGIN acc := 4 / 2; NULL; END"
+    let bad = "DECLARE acc := 1; BEGIN INSERT INTO hidden VALUES (1); NULL; END"
+    let named = "CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; SELECT FROM; END p"
+    let last = "BEGIN dbms_output.put_line('🌱/'); /* / */ NULL; END"
+    let sql = "PROMPT café\n$first;\n/\n$bad;\n/ -- end\n$named; /\n$last;\n/\nSELECT 3 FROM dual;"
+    assert (try parse_sql_with_dialect(sql, "oracle")).is_err()
+    let issues: Vec<Issue> = []
+    let (rows, failed) = parse_document(sql, "oracle", .Some("script.sql"), mut issues)
+    assert failed && rows.len() == 4 && issues.len() == 2
+    let expected = ["PROMPT café", first, last, "SELECT 3 FROM dual"]
+    for i in 0..rows.len() {
+        assert sql[rows[i].span.start..rows[i].span.end] == expected[i]
+        for token in rows[i].tokens { assert sql[token.start..token.end] == token.text }
+    }
+    let invalid = [bad, named]
+    for i in 0..issues.len() {
+        assert issues[i].source_name == .Some("script.sql") && issues[i].code == "PARSE_ERROR"
+        let .Some(span) = issues[i].span else { assert false }
+        assert sql[span.start..span.end] == invalid[i]
+    }
+    assert issues[0].message.contains("data type name, found: :=")
+}
+
+test "Oracle scalar division and regular SQL remain recoverable inside a failed batch" {
+    let sql = "SELECT 'a/b', 6 / 3 FROM dual;\nSELECT FROM;\nSELECT 2 FROM dual;\n/\nBEGIN NULL; END;\n/"
+    let issues: Vec<Issue> = []
+    let (rows, failed) = parse_document(sql, "oracle", .None, mut issues)
+    assert failed && rows.len() == 3 && issues.len() == 1
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT 'a/b', 6 / 3 FROM dual"
+    assert sql[rows[1].span.start..rows[1].span.end] == "SELECT 2 FROM dual"
+    assert sql[rows[2].span.start..rows[2].span.end] == "BEGIN NULL; END"
+    let .Some(span) = issues[0].span else { assert false }
+    assert sql[span.start..span.end] == "SELECT FROM"
 }
 
 test "template ranges preserve the original SQL only when alignment succeeds" {
@@ -227,4 +362,41 @@ test "template ranges preserve the original SQL only when alignment succeeds" {
     assert grouped.issues.is_empty() && grouped.statements.len() == 2
     let .Some(body) = grouped.statements[0].original_span else { assert false }
     assert request.sql[body.start..body.end] == "CREATE PROCEDURE p AS BEGIN SELECT '{{ 1 }}'; END"
+}
+
+test "unchanged templates reuse grammar ranges for client commands and compound statements" {
+    let request = AnalyzeRequest {
+        dialect: "postgres", source_name: .Some("client.sql"),
+        sql: "SELECT '🌱' AS v \\gset prefix_\nSELECT :'prefix_v';"
+        template_config: .Some(std.json.Value.parse(r#"{"mode":"jinja"}"#)?)
+    }
+    let work = prepare_workload(request, AnalysisOptions {})
+    assert work.issues.is_empty() && work.statements.len() == 2
+    let .Some(first) = work.statements[0].original_span else { assert false }
+    assert request.sql[first.start..first.end] == "SELECT '🌱' AS v"
+    for row in work.statements {
+        assert row.meta.source_name == request.source_name && row.original_span == row.meta.span
+    }
+    request.dialect = "mssql"
+    request.sql = "IF @x = 1 BEGIN SELECT 1; END ELSE PRINT 2\nSELECT 3"
+    let batch = prepare_workload(request, AnalysisOptions {})
+    assert batch.issues.is_empty() && batch.statements.len() == 2
+    let .Some(range) = batch.statements[0].original_span else { assert false }
+    assert request.sql[range.start..range.end] == "IF @x = 1 BEGIN SELECT 1; END ELSE PRINT 2"
+    assert batch.statements[1].original_span == batch.statements[1].meta.span
+}
+
+test "long stored procedures keep source ranges across template substitutions" {
+    let body = "SELECT 1;\n".repeat(10_001)
+    let procedure = "CREATE PROCEDURE demo AS BEGIN SELECT '{{ 1 }}';\n${body}END"
+    let request = AnalyzeRequest {
+        dialect: "generic", sql: "$procedure;\nSELECT 2;"
+        template_config: .Some(std.json.Value.parse(r#"{"mode":"jinja"}"#)?)
+    }
+    let work = prepare_workload(request, AnalysisOptions {})
+    assert work.issues.is_empty() && work.statements.len() == 2
+    let .Some(span) = work.statements[0].original_span else { assert false }
+    assert request.sql[span.start..span.end] == procedure
+    let .Some(next) = work.statements[1].original_span else { assert false }
+    assert request.sql[next.start..next.end] == "SELECT 2"
 }

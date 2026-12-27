@@ -1,0 +1,122 @@
+namespace flowscope
+
+// ALTER COLUMN permits an omitted type only when USING supplies the
+// expression from which DuckDB can infer it.
+priv fn val_duck_alter_column(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "COLUMN")
+    val_duck_qualified(mut p, .Path)?
+    let set = val_take(mut p, "SET")
+    if set || val_take(mut p, "DROP") {
+        if val_take(mut p, "DEFAULT") {
+            if set { val_expr(mut p)? }
+            return
+        }
+        if !set || val_matches(p, "NOT") {
+            val_need(mut p, "NOT")?
+            val_need(mut p, "NULL")?
+            return
+        }
+        let _ = val_take(mut p, "DATA")
+    }
+    val_need(mut p, "TYPE")?
+    if !val_matches(p, "USING") {
+        let start = p.i
+        val_type(mut p)?
+        if val_matches(p, "COLLATE") {
+            if !val_duck_collatable(p.t, start, p.i) { fail val_expected(p, "a VARCHAR column") }
+            p.i += 1
+            val_duck_qualified(mut p, .Identifier)?
+        }
+    }
+    if val_take(mut p, "USING") { val_expr(mut p)? }
+}
+
+priv fn val_duck_alter_properties(mut p: ValParser, reset: bool) fails { ValError } {
+    if val_key(p) is "SORTED" | "PARTITIONED" {
+        let sorted = val_matches(p, "SORTED")
+        p.i += 1
+        val_need(mut p, "BY")?
+        if reset { return }
+        if sorted {
+            val_need(mut p, "(")?
+            val_order_list(mut p)?
+            val_need(mut p, ")")?
+        } else { val_ddl_exprs(mut p)? }
+        return
+    }
+    if !reset && val_take(mut p, "TBLPROPERTIES") {
+        val_sql_options(mut p, false)?
+        fail val_alter_expected(p)
+    }
+    if val_take_empty_list(mut p) { fail val_alter_expected(p) }
+    val_duck_options(mut p, if reset { .Reset } else { .Set })?
+}
+
+// DuckDB takes one new name. SQLFluff's RENAME production also
+// accepts a complete identifier path in the destination slot.
+priv fn val_duck_rename_target(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TO")?
+    if p.lint_extensions && val_next_is(p, ".") {
+        val_duck_qualified(mut p, .Path)?
+        if val_matches(p, ",") { fail val_expected(p, "end of RENAME") }
+    } else { val_duck_command_name(mut p, true)? }
+}
+
+priv fn val_duck_alter_table(mut p: ValParser) fails { ValError } {
+    val_duck_qualified(mut p, .Relation)?
+    if val_take(mut p, "ADD") {
+        if !val_duck_table_constraint(mut p)? {
+            let _ = val_take(mut p, "COLUMN")
+            val_if_not_exists(mut p)
+            val_duck_column(mut p, true)?
+        }
+    } else if val_take(mut p, "DROP") {
+        // DROP CONSTRAINT has a grammar even when execution reports
+        // Not implemented. Constraint names have no field path.
+        let constraint = val_take(mut p, "CONSTRAINT")
+        if !constraint { let _ = val_take(mut p, "COLUMN") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if constraint { val_duck_command_name(mut p, true)? }
+        else { val_duck_qualified(mut p, .Path)? }
+        if !val_take(mut p, "RESTRICT") { let _ = val_take(mut p, "CASCADE") }
+    } else if val_take(mut p, "RENAME") {
+        if !val_matches(p, "TO") {
+            let _ = val_take(mut p, "COLUMN")
+            val_duck_qualified(mut p, .Path)?
+        }
+        val_duck_rename_target(mut p)?
+    } else if val_take(mut p, "ALTER") { val_duck_alter_column(mut p)? }
+    else if val_take(mut p, "SET") { val_duck_alter_properties(mut p, false)? }
+    else if val_take(mut p, "RESET") { val_duck_alter_properties(mut p, true)? }
+    else { fail val_alter_expected(p) }
+    // There is just one command, but its list permits a trailing comma.
+    let _ = val_take(mut p, ",")
+}
+
+priv fn val_duck_alter_object(mut p: ValParser) -> bool fails { ValError } {
+    if !(val_key(p) is "TABLE" | "DATABASE" | "SCHEMA" | "VIEW" | "SEQUENCE") { return false }
+    let kind = p.i
+    p.i += 1
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if p.t[kind].word("TABLE") { val_duck_alter_table(mut p)? }
+    else if p.t[kind].word("DATABASE") {
+        val_duck_command_name(mut p)?
+        val_need(mut p, "SET")?
+        val_need(mut p, "ALIAS")?
+        val_need(mut p, "TO")?
+        val_duck_command_name(mut p)?
+    } else if p.t[kind].word("SEQUENCE") {
+        val_duck_qualified(mut p, .Path)?
+        val_duck_sequence(mut p, true)?
+    } else {
+        let schema = p.t[kind].word("SCHEMA")
+        val_duck_qualified(mut p, if schema { .Object } else { .Relation })?
+        if schema && val_take(mut p, "SET") { val_duck_options(mut p)? }
+        else if schema && val_take(mut p, "RESET") { val_duck_options(mut p, .Reset)? }
+        else {
+            val_need(mut p, "RENAME")?
+            val_duck_rename_target(mut p)?
+        }
+    }
+    true
+}

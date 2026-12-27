@@ -1,0 +1,102 @@
+namespace flowscope
+
+priv fn val_spark_repair(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "MSCK") && !val_next_is(p, "REPAIR") { val_msck(mut p)?; return }
+    let msck = val_take(mut p, "MSCK")
+    val_need(mut p, "REPAIR")?
+    let databricks = p.dialect == "databricks"
+    if msck && databricks && !val_matches(p, "TABLE") {
+        if !val_pair(mut p, "ANONYMOUS", "FUNCTION") && !val_pair(mut p, "ANY", "FILE") {
+            if val_key(p) is "FUNCTION" | "VIEW" | "SCHEMA" | "DATABASE" { p.i += 1 }
+            val_spark_identifier(mut p)?
+        }
+        val_need(mut p, "PRIVILEGES")?
+        return
+    }
+    val_need(mut p, "TABLE")?
+    val_spark_identifier(mut p)?
+    if databricks && (msck && val_take(mut p, "PRIVILEGES") || val_pair(mut p, "SYNC", "METADATA")) { return }
+    if val_key(p) is "ADD" | "DROP" | "SYNC" { p.i += 1; val_need(mut p, "PARTITIONS")? }
+}
+
+priv fn val_databricks_fsck(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "REPAIR")?
+    val_need(mut p, "TABLE")?
+    val_spark_identifier(mut p)?
+    if val_take(mut p, "METADATA") { val_need(mut p, "ONLY")? }
+    else if val_take(mut p, "VERIFY") {
+        if val_take(mut p, "ALL") { val_need(mut p, "FILES")? }
+        else {
+            val_need(mut p, "FILES")?
+            val_need(mut p, "MODIFIED")?
+            val_need(mut p, "BETWEEN")?
+            // End the first timestamp expression before BETWEEN's AND.
+            val_subexpr(mut p, 10)?
+            val_need(mut p, "AND")?
+            val_subexpr(mut p, 10)?
+        }
+    }
+    if val_take(mut p, "DRY") { val_need(mut p, "RUN")? }
+}
+
+priv fn val_databricks_reorg(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "TABLE")
+    val_spark_identifier(mut p)?
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    val_need(mut p, "APPLY")?
+    val_need(mut p, "(")?
+    if val_pair(mut p, "UPGRADE", "UNIFORM") {
+        val_need(mut p, "(")?
+        val_need(mut p, "ICEBERG_COMPAT_VERSION")?
+        val_need(mut p, "=")?
+        val_uint(mut p)?
+        val_need(mut p, ")")?
+    } else if val_pair(mut p, "SET", "PARQUET") {
+        val_need(mut p, "(")?
+        val_need(mut p, "FORMAT_VERSION")?
+        val_need(mut p, "=")?
+        val_ddl_quoted(mut p)?
+        val_need(mut p, ")")?
+    } else if !val_take(mut p, "PURGE") && !val_take(mut p, "CHECKPOINT") {
+        fail val_expected(p, "PURGE, CHECKPOINT, UPGRADE UNIFORM or SET PARQUET")
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_databricks_sync(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !val_take(mut p, "TABLE") { val_need(mut p, "SCHEMA")? }
+    val_spark_identifier(mut p)?
+    if val_take(mut p, "AS") { val_need(mut p, "EXTERNAL")? }
+    val_need(mut p, "FROM")?
+    val_spark_identifier(mut p)?
+    if val_take(mut p, "SET") { val_need(mut p, "OWNER")?; val_databricks_principal(mut p)? }
+    if val_take(mut p, "DRY") { val_need(mut p, "RUN")? }
+}
+
+priv fn val_databricks_undrop(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !val_pair(mut p, "MATERIALIZED", "VIEW") { val_need(mut p, "TABLE")? }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "ID")?
+        val_ddl_quoted(mut p)?
+    } else { val_spark_identifier(mut p)? }
+}
+
+priv fn val_spark_utility(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "DESCRIBE" | "DESC" => val_spark_describe(mut p)?,
+        "SHOW" => val_spark_show(mut p)?,
+        // A Lakeflow expectation can also stand alone in a pipeline.
+        // Never lift PRIMARY KEY or another general table constraint here.
+        "CONSTRAINT" if val_at(p.t, p.i + 2) == "EXPECT" => { let _ = val_table_constraint(mut p)? },
+        "MSCK" | "REPAIR" => val_spark_repair(mut p)?,
+        "FSCK" if p.dialect == "databricks" => val_databricks_fsck(mut p)?,
+        "REORG" if p.dialect == "databricks" => val_databricks_reorg(mut p)?,
+        "SYNC" if p.dialect == "databricks" => val_databricks_sync(mut p)?,
+        "UNDROP" if p.dialect == "databricks" => val_databricks_undrop(mut p)?,
+        _ => fail val_expected(p, "an SQL statement"),
+    }
+}

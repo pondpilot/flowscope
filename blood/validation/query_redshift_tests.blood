@@ -1,0 +1,48 @@
+namespace flowscope
+
+test "Redshift TOP, LIMIT and OFFSET accept bounded constants and connector parameters" {
+    for count in ["0", "2147483647", "%s", "%(n)s", r"$1", r"$32767", ":n"] {
+        check_val_accept("SELECT TOP $count DISTINCT id FROM src", "redshift")
+        check_val_accept("SELECT id FROM src ORDER BY id LIMIT $count OFFSET $count", "redshift")
+        check_val_accept("SELECT id FROM src LIMIT ALL OFFSET $count", "redshift")
+    }
+    for count in ["2147483648", "-1", "1.5", "1e3", "x", "1+2", "NULL", "(SELECT 1)", r"$0", r"$32768", "?", "%(n) s"] {
+        for suffix in ["LIMIT $count", "OFFSET $count"] {
+            assert (try parse_sql_with_dialect("SELECT id FROM src $suffix", "redshift")).is_err()
+        }
+    }
+    check_val_accept("SELECT * FROM t FETCH FIRST 1 ROWS ONLY", "redshift")
+    check_val_accept("SELECT * FROM t FETCH FIRST ROWS ONLY", "redshift")
+    check_val_accept("SELECT TOP 1 i FROM t UNION ALL SELECT TOP 2 i FROM u LIMIT 3", "redshift")
+    check_val_accept("SELECT * FROM (SELECT TOP 1 i FROM t) x LIMIT 2", "redshift")
+    for sql in ["SELECT TOP 1 i FROM t LIMIT 1", "WITH q AS (SELECT 1) SELECT TOP 1 i FROM q ORDER BY i LIMIT 2",
+        "SELECT TOP 1 WITH TIES i FROM t", "SELECT id FROM t OFFSET 2 LIMIT 1", "SELECT id FROM t LIMIT 1,2",
+        "SELECT id FROM t LIMIT 1 OFFSET 2 FETCH FIRST 3 ROWS ONLY", "SELECT id FROM t FOR JSON PATH"] {
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+    }
+}
+
+test "Redshift QUALIFY directly after a relation needs a range variable" {
+    let tail = "QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC) <= 2"
+    for body in ["s r", "(SELECT * FROM s) AS r", "s WHERE v>0", "s JOIN t ON t.k=s.k", "s, t x"] {
+        check_val_accept("SELECT * FROM $body $tail", "redshift")
+    }
+    for body in ["s", "(SELECT * FROM s)", "s, t"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $body $tail", "redshift")).is_err()
+    }
+    check_val_accept("WITH qualify AS (SELECT 1 AS k) SELECT qualify.k FROM qualify", "redshift")
+    check_val_accept("SELECT qualify FROM t", "redshift")
+    check_val_accept("SELECT * FROM s $tail", "snowflake")
+}
+
+test "Redshift lint permits an additional numeric LIMIT argument" {
+    let config = fix_config(["LINT_LT_001"])
+    for count in ["5, 1", "5, 1.2", "n + 1, 2", "ALL, 4"] {
+        let sql = "SELECT k FROM src ORDER BY k LIMIT $count"
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+        assert !fix_errors(lint_source(sql, "redshift", config, .None), "PARSE_ERROR")
+    }
+    for count in ["5,", "5, x", "5, -1", "5, (1)", "5, 1 + 2", "5, 1, 2"] {
+        assert fix_errors(lint_source("SELECT k FROM src LIMIT $count", "redshift", config, .None), "PARSE_ERROR")
+    }
+}

@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "BigQuery EXPORT distinguishes model, metadata and required data options" {
+    for sql in [
+        "EXPORT MODEL ds.m", "EXPORT MODEL `my-project`.ds.m OPTIONS(uri='gs://bucket/model', trial_id=2)",
+        "EXPORT MODEL ds.m WITH CONNECTION DEFAULT OPTIONS(uri='gs://bucket/path')",
+        "EXPORT TABLE METADATA FROM my-project.ds.t WITH CONNECTION project.region.c OPTIONS(format='JSON')",
+        "EXPORT DATA WITH CONNECTION (k='arg', x=@p) OPTIONS(uri=@uri) AS SELECT * FROM src",
+        "EXPORT DATA WITH CONNECTION DEFAULT OPTIONS(format='CSV') AS (TABLE src)"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "EXPORT MODEL", "EXPORT MODEL @x", "EXPORT MODEL my-project.ds.m", "EXPORT MODEL m AS SELECT 1",
+        "EXPORT TABLE METADATA ds.t", "EXPORT TABLE METADATA FROM 't'", "EXPORT TABLE METADATA FROM t WITH CONNECTION ()",
+        "EXPORT DATA AS SELECT 1", "EXPORT DATA OPTIONS() AS SELECT 1", "EXPORT DATA WITH CONNECTION `` OPTIONS(uri='x') AS SELECT 1",
+        "EXPORT DATA WITH CONNECTION (k=) OPTIONS(uri=@uri) AS SELECT 1", "EXPORT DATA OPTIONS(uri='x') AS SELECT 1 FOR UPDATE"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery export ranges exclude connections, options and trailing statements" {
+    for (sql, source, query) in [
+        ("EXPORT TABLE METADATA FROM my-project.ds.t WITH CONNECTION c OPTIONS(x=1); SELECT 1", "my-project.ds.t", false),
+        ("EXPORT DATA WITH CONNECTION (k=1) OPTIONS(uri='x') AS (SELECT 1 FROM t); SELECT 2", "(SELECT 1 FROM t)", true),
+        ("EXPORT MODEL ds.m OPTIONS(uri='out'); SELECT 3", "", false)
+    ] {
+        let tokens = lex(sql, "bigquery")
+        let p = ValParser { t: tokens.view_of(), i: 1, sql, dialect: "bigquery" }
+        let input = val_bigquery_export(mut p)?
+        assert val_key(p) == ";"
+        if input is .Some((span, is_query)) {
+            assert is_query == query && sql[tokens[span.start].start..tokens[span.end - 1].end] == source
+        } else { assert source.is_empty() }
+    }
+}
+
+test "BigQuery time travel accepts versions and timestamps before schema options" {
+    for anchor in ["VERSION", "TIMESTAMP", "SYSTEM TIME", "SYSTEM_TIME"] {
+        check_utility("SELECT * FROM t AS v FOR $anchor AS OF @moment", "bigquery")?
+        check_utility("CREATE TABLE dst CLONE src FOR $anchor AS OF 1", "bigquery")?
+        check_utility("UNDROP SCHEMA IF NOT EXISTS `my-project`.s FOR $anchor AS OF (SELECT MAX(ts) FROM history) OPTIONS(location='US')", "bigquery")?
+        check_val_error("UNDROP SCHEMA s FOR $anchor AS OF", "bigquery", "found: EOF")
+    }
+    check_utility("UNDROP SCHEMA s OPTIONS(location=@loc)", "bigquery")?
+    for sql in [
+        "UNDROP TABLE t", "UNDROP SCHEMA IF EXISTS s", "UNDROP SCHEMA s OPTIONS(location=)",
+        "UNDROP SCHEMA @s", "UNDROP SCHEMA my-project.ds", "UNDROP SCHEMA s OPTIONS(x=1) FOR TIMESTAMP AS OF 2",
+        "SELECT * FROM t FOR VERSION OF 1", "SELECT * FROM t FOR TIMESTAMP AS OF 1 FOR VERSION AS OF 2"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+    check_utility("SELECT * FROM t FOR VERSION AS OF 1", "trino")?
+    assert (try parse_sql_with_dialect("SELECT * FROM t FOR VERSION AS OF 1", "mssql")).is_err()
+}

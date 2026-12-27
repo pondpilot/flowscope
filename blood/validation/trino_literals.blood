@@ -1,0 +1,34 @@
+namespace flowscope
+
+// Trino accepts only anonymous parameters. A colon inside JSON_OBJECT
+// and a dollar anchor in a row pattern are consumed by their own grammars.
+priv fn val_trino_literal(mut p: ValParser) -> bool fails { ValError } {
+    let key = val_key(p)
+    if (key is ":" | "@" | "$") || key.starts_with("?") && key != "?" {
+        fail val_expected(p, "an expression or anonymous parameter")
+    }
+    // Check the sign in prefix position so subtraction cannot turn an
+    // out-of-range positive integer into the smallest signed integer.
+    let negative = key == "-"
+    let at = if negative { p.i + 1 } else { p.i }
+    if at >= p.t.len() || p.t[at].kind != "number" { return false }
+    let raw = p.t[at].text
+    if raw.len() >= 16 && lex_trino_integer(raw) {
+        let radix = lex_trino_radix(raw)
+        let start: u64 = if radix == 10 { 0 } else { 2 }
+        let digits = p.t[at].text.replace("_", "")
+        let max: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+        if (std.num.parse_u64_radix(digits[start..], radix) ?? std.u64.MAX) > max {
+            fail val_error(p, "Invalid numeric literal")
+        }
+    }
+    p.i = at + 1
+    true
+}
+
+// Row counts and pattern bounds require an unsigned integer token, with
+// the same radix, separators and signed 64-bit limit as a positive literal.
+priv fn val_trino_integer(mut p: ValParser, expected: str) fails { ValError } {
+    if !val_kind(p, "number") || !lex_trino_integer(p.t[p.i].text) { fail val_expected(p, expected) }
+    let _ = val_trino_literal(mut p)?
+}

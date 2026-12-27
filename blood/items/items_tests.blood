@@ -142,7 +142,7 @@ test "window functions and FROM keyword respond to cursor position" {
     let prefix = items_fixture("SELECT f|")?
     assert prefix.items[0].label == "FROM" && prefix.items[0].score == 1600
     assert items_find(prefix, "FLOOR")?.score == 850
-    assert items_find(prefix, "FROM_BASE")?.score == 800
+    assert items_find(prefix, "FROM_BASE64")?.score == 800
     assert items_find(prefix, "SUM")?.detail.is_none()
     for item in prefix.items {
         if item.kind == "function" && item.detail.is_some() { assert item.label.starts_with("F") }

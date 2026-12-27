@@ -1,0 +1,47 @@
+namespace flowscope
+
+test "Oracle extended row limits keep partition keys and nested counts outside the FROM list" {
+    for modifier in ["EXACT", "APPROX", "APPROXIMATE"] {
+        let sql = "SELECT sal FROM emp WHERE sal > 0 FETCH $modifier NEXT 20 PARTITIONS BY dept, EACH WITH (SELECT max(k) FROM limits) ROWS ONLY"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["emp"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => lower(r.canonical) } == ["emp", "limits"]
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            if !enabled { assert fields.is_empty(); continue }
+            assert fields.map { c => lower(c.name) } == ["sal"]
+            assert query_source_flow(ctx, "EMP", "SAL", "SAL")
+            finish_filters(mut ctx)
+            let table = ctx.node_index.get(node_id("table", "EMP"))?
+            assert ctx.nodes[table].filters == [FilterPredicate { expression: "sal > 0", clause_type: "WHERE" }]
+        }
+    }
+}
+
+test "Oracle ordering, offset, accuracy and lock subqueries read tables without projecting their expressions" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("ORDER BY (SELECT max(w) FROM sorting) FETCH APPROX FIRST 10 ROWS ONLY WITH TARGET ACCURACY (SELECT min(score) FROM accuracy_src)",
+            ["emp", "sorting", "accuracy_src"]),
+        ("ORDER SIBLINGS BY (SELECT max(v) FROM sorting) FETCH EXACT FIRST 2 ROWS ONLY", ["emp", "sorting"]),
+        ("FOR UPDATE OF sal WAIT 2 SECONDS ORDER BY (SELECT min(v) FROM sorting)", ["emp", "sorting"]),
+        ("OFFSET (SELECT min(i) FROM start_pos) ROWS FETCH NEXT (SELECT max(n) FROM counts) ROWS ONLY", ["emp", "start_pos", "counts"]),
+        ("FETCH APPROXIMATE FIRST 10 ROWS ONLY WITH ACCURACY PARAMETERS (EFSEARCH (SELECT min(v) FROM ef), NEIGHBOR PARTITION PROBES (SELECT max(n) FROM probes))",
+            ["emp", "ef", "probes"]),
+    ]
+    for (tail, expected) in cases {
+        let sql = "SELECT sal FROM emp $tail"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["emp"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => lower(r.canonical) } == expected
+            assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            if enabled { assert fields.map { c => lower(c.name) } == ["sal"] }
+            else { assert fields.is_empty() }
+        }
+    }
+}

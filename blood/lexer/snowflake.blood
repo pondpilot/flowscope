@@ -1,0 +1,70 @@
+namespace flowscope
+
+// Look ahead only through the stage name. Quoted components can contain
+// slashes. Whitespace before a slash ends the stage reference.
+priv fn lex_stage_slash(sql: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < sql.len() {
+        if sql.byte(i) == '~' { i += 1; break }
+        if sql.byte(i) == '%' { i += 1 }
+        if i == sql.len() { return 0 }
+        if sql.byte(i) == '"' {
+            i = lex_quoted(sql, i, false).end
+        } else if lex_word_start(sql, i, "snowflake") {
+            i = lex_word_end(sql, i, "snowflake")
+        } else { return 0 }
+        if i == sql.len() || sql.byte(i) != '.' { break }
+        i += 1
+    }
+    if i < sql.len() && sql.byte(i) == '/' { i } else { 0 }
+}
+
+// File and stage paths can contain --, //, /* and #. A stage path also
+// ends at a closing subquery, another FROM item, or a list of options.
+priv fn lex_snow_path(sql: str, at: u64, stage: bool) -> u64 {
+    let i = at
+    while i < sql.len() {
+        if sql.byte(i) == ';' || (stage && (sql.byte(i) is '(' | ')' | ',')) { break }
+        let ch = std.text.decode_char(sql, i)
+        if std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn lex_snowflake(sql: str, at: u64, prev: u8, primary: bool, mut state: LexClient) -> (u64, str) {
+    if state.stage_slash > 0 {
+        if at == state.stage_slash { return (at + 1, "operator") }
+        if at == state.stage_slash + 1 {
+            state.stage_slash = 0
+            let tail = lex_snow_path(sql, at, true)
+            if tail > at { return (tail, "stage_path") }
+        }
+    }
+    if sql.byte(at) == '@' { state.stage_slash = lex_stage_slash(sql, at) }
+    if state.transfer && at + 7 < sql.len() && sql.is_char_boundary(at + 7) &&
+        std.text.eq_ignore_ascii_case(sql[at..at + 7], "file://") {
+        let end = lex_snow_path(sql, at + 7, false)
+        if end > at + 7 { return (end, "string") }
+    }
+    // GET_DDL emits this placeholder when the policy name is hidden.
+    // All ordinary # comments still consume the rest of the line.
+    if state.policy && sql.byte(at) == '#' {
+        let stop = lex_word_tail(sql, at + 1, "snowflake")
+        if std.text.eq_ignore_ascii_case(sql[at..stop], "#unknown_policy") {
+            state.policy = false
+            return (stop, "word")
+        }
+    }
+    let (end, kind) = lex_scan(sql, at, "snowflake", prev, primary)
+    if kind != "space" && kind != "comment" {
+        if state.ready {
+            state.transfer = std.text.eq_ignore_ascii_case(sql[at..end], "PUT") ||
+                std.text.eq_ignore_ascii_case(sql[at..end], "GET")
+        }
+        state.policy = kind == "word" && std.text.eq_ignore_ascii_case(sql[at..end], "POLICY")
+        state.ready = sql.byte(at) == ';'
+        if state.ready { state.transfer = false }
+    }
+    (end, move kind)
+}

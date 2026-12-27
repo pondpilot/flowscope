@@ -1,0 +1,70 @@
+namespace flowscope
+
+// Keep the table, view and permission elements in separate statement
+// ranges so schema collection and lineage can still visit each object.
+priv fn val_mssql_create_schema(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    if val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    if val_mssql_statement_start(p) && !(val_key(p) is "GRANT" | "DENY" | "REVOKE") &&
+        !(val_matches(p, "CREATE") && (val_next(p) is "TABLE" | "VIEW")) {
+        fail val_expected(p, "a schema element")
+    }
+}
+
+priv fn val_mssql_transfer(mut p: ValParser) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "TRANSFER")?
+    if (val_key(p) is "OBJECT" | "TYPE") && val_next_is(p, "::") { p.i += 2 }
+    else if val_triple(mut p, "XML", "SCHEMA", "COLLECTION") { val_need(mut p, "::")? }
+    val_mssql_object_name(mut p, 2)?
+}
+
+priv fn val_mssql_security_policy(mut p: ValParser, alter: bool) fails { ValError } {
+    val_mssql_module_name(mut p)?
+    if alter && (val_key(p) is "ADD" | "DROP") && val_next_is(p, "NOT") {
+        p.i += 1
+        val_need(mut p, "NOT")?
+        val_need(mut p, "FOR")?
+        val_need(mut p, "REPLICATION")?
+        return
+    }
+    if val_matches(p, "ADD") || alter && !val_matches(p, "WITH") {
+        loop {
+            let drop = alter && val_take(mut p, "DROP")
+            if !drop && !(alter && val_take(mut p, "ALTER")) { val_need(mut p, "ADD")? }
+            let block = val_take(mut p, "BLOCK")
+            if !block { val_need(mut p, "FILTER")? }
+            val_need(mut p, "PREDICATE")?
+            if !drop {
+                val_mssql_object_name(mut p)?
+                val_need(mut p, "(")?
+                let distinct = val_matches(p, "DISTINCT")
+                let _ = val_mssql_arguments(mut p, true)?
+                if !distinct && val_take(mut p, "OVER") { val_window(mut p, .PartitionOnly)? }
+            }
+            val_need(mut p, "ON")?
+            val_mssql_object_name(mut p, if p.lint_extensions { 4 } else { 2 })?
+            if block && (val_take(mut p, "AFTER") || val_take(mut p, "BEFORE")) {
+                let after = p.t[p.i - 1].word("AFTER")
+                if !val_take(mut p, "UPDATE") { val_need(mut p, val_choice(after, "INSERT", "DELETE"))? }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        if alter && !p.lint_extensions { return }
+    }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        let seen = Set.new<str>()
+        loop {
+            let key = val_mssql_setting(mut p, mut seen)?
+            if !p.t[key].word("STATE") && !((!alter || p.lint_extensions) && p.t[key].word("SCHEMABINDING")) {
+                p.i = key
+                fail val_expected(p, "a security policy setting")
+            }
+            val_mssql_ddl_switch(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if !alter { val_mssql_no_replication(mut p)? }
+}

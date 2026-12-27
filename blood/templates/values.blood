@@ -19,6 +19,17 @@ priv struct TmplPair {
     value: u64
 }
 
+@derive(Copy)
+priv struct TmplMacroBinding {
+    index: u64
+    scope: u64
+}
+
+priv struct TmplScope {
+    parent: u64 = 0
+    bindings: Map<str, u64> = []
+}
+
 priv struct TmplValue {
     kind: str
     text: str = ""
@@ -27,6 +38,7 @@ priv struct TmplValue {
     items: Vec<u64> = []
     fields: Vec<TmplPair> = []
     loop_id: u64 = 0
+    definition: Option<TmplMacroBinding> = .None
 }
 
 priv struct TmplLoop {
@@ -38,10 +50,13 @@ priv struct TmplLoop {
 
 priv struct TmplEnv {
     dbt: bool
+    lint_only: bool = false
+    choices: Map<u64, bool> = []
+    mapping: TemplateSourceMap = TemplateSourceMap {}
     debug: RustDebug = RustDebug {}
     values: Vec<TmplValue> = []
     globals: Map<str, u64> = []
-    scopes: Vec<Map<str, u64>> = []
+    scopes: Vec<TmplScope> = []
     loops: Vec<TmplLoop> = []
     stubs: Vec<str> = []
     vars: u64 = TMPL_NONE
@@ -285,7 +300,8 @@ priv fn tmpl_json(mut env: TmplEnv, json: std.json.Value, depth: u64) -> u64 fai
     }
 }
 
-priv fn tmpl_env(config: std.json.Value, dbt: bool) -> TmplEnv fails { TmplError } {
+priv fn tmpl_env(config: std.json.Value, dbt: bool,
+                 lint: Option<std.json.Value> = .None) -> TmplEnv fails { TmplError } {
     let env = TmplEnv { dbt }
     env.values.push(TmplValue { kind: "undefined" })
     env.values.push(TmplValue { kind: "none", text: "none" })
@@ -295,20 +311,34 @@ priv fn tmpl_env(config: std.json.Value, dbt: bool) -> TmplEnv fails { TmplError
     let context = if config.get_view("context") is .Some(ctx) {
         tmpl_json(mut env, ctx, 0)?
     } else { TMPL_NONE }
+    // Template variables supplied by the host override individual lint
+    // defaults. A false or null value is a binding, never a missing key.
+    if lint is .Some(options) && tmpl_lint_jinja(options) is .Some(jinja) &&
+        jinja.get_view("context") is .Some(defaults) {
+        if !defaults.is_object() { fail tmpl_invalid(1, "expected a Jinja context map") }
+        let base = tmpl_json(mut env, defaults, 0)?
+        let fields = env.values[context].fields.clone()
+        for field in env.values[base].fields {
+            if tmpl_field(env, context, env.values[field.key].text).is_none() { fields.push(field) }
+        }
+        context = tmpl_map(mut env, move fields)?
+    }
+    tmpl_global(mut env, "function", "range")?
     if dbt { tmpl_register_dbt(mut env, context)? }
     // The user context shadows environment globals, even in dbt mode.
     for field in env.values[context].fields {
         env.globals.insert(env.values[field.key].text.clone(), field.value)
     }
-    env.scopes.push([])
+    env.scopes.push(TmplScope {})
     env
 }
 
 priv fn tmpl_lookup(env: TmplEnv, name: str) -> Option<u64> {
     let i = env.scopes.len()
     while i > 0 {
-        i -= 1
-        if env.scopes[i].lookup(name) is .Some(id) { return .Some(id) }
+        let scope = env.scopes[i - 1]
+        if scope.bindings.lookup(name) is .Some(id) { return .Some(id) }
+        i = scope.parent
     }
     env.globals.lookup(name)
 }

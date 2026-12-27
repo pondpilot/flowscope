@@ -1,5 +1,149 @@
 namespace flowscope
 
+test "ordered CTEs see physical tables before their declarations and projected fields afterwards" {
+    for dialect in ["postgres", "duckdb", "bigquery", "mysql", "mariadb"] {
+        let sql = "WITH events AS (SELECT id AS k FROM events) SELECT k FROM events"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["events"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        let physical = node_id("table", "events")
+        let derived = scoped_id("cte", 3, "events")
+        assert ctx.issues.is_empty() && cols.len() == 1
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["events"]
+        assert ctx.edge_ids.contains(edge_id(physical, derived)) && !ctx.edge_ids.contains(edge_id(derived, derived))
+        let key = column_id(.Some(derived), "k")
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(physical), "id"), key))
+        assert ctx.edge_ids.contains(edge_id(key, cols[0].node_id))
+        let next = query_test_context(dialect)
+        let _ = query_test_sql(mut next, "WITH a AS (SELECT id FROM b), b AS (SELECT id FROM c) SELECT id FROM a")
+        assert next.tracker.consumed.map { c => c.canonical.clone() } == ["b", "c"]
+    }
+}
+
+test "a nested WITH cannot replace a physical table outside its query" {
+    let source = "(WITH foo AS (SELECT id FROM a) SELECT id FROM foo)"
+    for dialect in ["postgres", "duckdb", "bigquery"] {
+        for sql in [
+            "SELECT d.id, f.id AS x FROM $source d CROSS JOIN foo f",
+            "SELECT d.id FROM $source d UNION ALL SELECT id FROM foo",
+            "WITH other AS $source SELECT id FROM foo",
+            "SELECT f.id FROM foo f CROSS JOIN $source d",
+        ] {
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            // Extraction lists the actual FROM operands, leaving definitions opaque.
+            let names: Vec<str> = if sql.starts_with("WITH") { ["foo"] } else { ["foo", "foo"] }
+            assert extract_tables(parsed) == names
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            let physical = node_id("table", "foo")
+            let local = scoped_id("cte", 3, "foo")
+            assert ctx.issues.is_empty() && ctx.node_index.contains(physical)
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "a"), local))
+            assert ctx.table_node_ids.lookup("foo") == .Some(physical.clone())
+            assert !ctx.ctes.contains("foo") && ctx.completed_ctes.is_empty()
+            let field = fields[fields.len() - 1].node_id
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(physical), "id"), field))
+            assert !ctx.edge_ids.contains(edge_id(column_id(.Some(local), "id"), field))
+        }
+    }
+}
+
+test "an inner CTE can shadow another definition and still read it in its seed" {
+    for dialect in ["postgres", "duckdb", "bigquery"] {
+        for name in ["foo", "Foo"] {
+            for input in ["b", "foo"] {
+                let source = "(WITH $name AS (SELECT id FROM $input) SELECT id FROM foo)"
+                let sql = "WITH foo AS (SELECT id FROM a) SELECT d.id, f.id AS x FROM $source d CROSS JOIN foo f"
+                let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql }, 0)
+                let outer = scoped_id("cte", 0, "foo")
+                let derived = scoped_id("derived", 0, "d")
+                let definitions = result.nodes.filter { n => n.node_type == "cte" && n.label == name && n.id != outer }
+                assert result.issues.is_empty() && definitions.len() == 1
+                let inner = definitions[0]
+                let source = if input == "b" { node_id("table", "b") } else { outer.clone() }
+                assert result.edges.any { e => e.source == source && e.target == inner.id }
+                assert result.edges.any { e => e.source == inner.id && e.target == derived }
+                assert !(result.edges.any { e => e.source == outer && e.target == derived })
+                let key = column_id(.Some(outer), "id")
+                let x = column_id(.Some(output_id(0)), "x")
+                assert result.edges.any { e => e.source == key && e.target == x }
+                assert !(result.nodes.any { n => n.node_type == "table" && n.label == "foo" })
+            }
+        }
+    }
+}
+
+test "nested CTE wildcards propagate each projected column only to its own input" {
+    for dialect in ["postgres", "duckdb", "bigquery"] {
+        let inner = "(WITH foo AS (SELECT * FROM b) SELECT id FROM foo)"
+        for input in ["a", "foo"] {
+            let prefix = if input == "a" { "WITH foo AS (SELECT * FROM a) " } else { "" }
+            let sql = "${prefix}SELECT d.id, f.other FROM $inner d CROSS JOIN foo f"
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            propagate_wildcards(mut ctx)
+            assert fields.len() == 2
+            let outer = node_id("table", input)
+            let nested = node_id("table", "b")
+            assert ctx.node_index.contains(column_id(.Some(outer.clone()), "other"))
+            assert ctx.node_index.contains(column_id(.Some(nested.clone()), "id"))
+            assert !ctx.node_index.contains(column_id(.Some(outer), "id"))
+            assert !ctx.node_index.contains(column_id(.Some(nested), "other"))
+        }
+    }
+}
+
+test "a scoped projection shadows an imported table without hiding its input schema" {
+    let schema = SchemaMetadata { tables: [
+        SchemaTable { name: "events", columns: [
+            ColumnSchema { name: "id", data_type: .Some("INT") }, ColumnSchema { name: "body", data_type: .Some("TEXT") }
+        ] },
+        SchemaTable { name: "docs", columns: [ColumnSchema { name: "body", data_type: .Some("INT") }] },
+    ] }
+    let integer = std.json.Value.parse(r#"{"data_type":"INTEGER"}"#)?
+    for dialect in ["postgres", "duckdb", "bigquery"] {
+        let prefix = "WITH events AS (SELECT id AS k FROM events)"
+        for item in ["*", "e.*", "k", "e.k"] {
+            let sql = "$prefix SELECT $item FROM events e"
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql, schema: .Some(schema.clone()) }, 0)
+            let cte = scoped_id("cte", 0, "events")
+            let physical = node_id("column", "events.id")
+            let inner = column_id(.Some(cte), "k")
+            let output = column_id(.Some(output_id(0)), "k")
+            assert result.issues.is_empty()
+            assert result.edges.any { e => e.source == physical && e.target == inner }
+            assert result.edges.any { e => e.source == inner && e.target == output }
+            assert result.nodes.any { n => n.id == output && n.metadata == .Some(integer.clone()) }
+            assert !(result.nodes.any { n => n.id == column_id(.Some(output_id(0)), "id") || n.label == "body" })
+        }
+        let sql = "$prefix SELECT body FROM events CROSS JOIN docs"
+        let joined = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql, schema: .Some(schema.clone()) }, 0)
+        let output = column_id(.Some(output_id(0)), "body")
+        assert joined.issues.is_empty()
+        assert joined.nodes.any { n => n.id == output && n.metadata == .Some(integer.clone()) }
+        assert joined.edges.any { e => e.source == node_id("column", "docs.body") && e.target == output }
+        assert !(joined.nodes.any { n => n.qualified_name == .Some("events.body") })
+        let invalid = analyze_at(AnalyzeRequest {
+            dialect: dialect.clone(), sql: "SELECT missing FROM events", schema: .Some(schema.clone())
+        }, 0)
+        assert invalid.issues.len() == 1 && invalid.issues[0].code == "UNKNOWN_COLUMN"
+    }
+}
+
+test "DuckDB binds recursive names after their seed and before their recursive term" {
+    let sql = "WITH RECURSIVE events AS (SELECT id FROM events UNION ALL SELECT id+1 FROM events WHERE id<3) SELECT id FROM events"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["events"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["events"]
+    let derived = scoped_id("cte", 3, "events")
+    assert ctx.edge_ids.contains(edge_id(node_id("table", "events"), derived))
+    assert ctx.edge_ids.contains(edge_id(derived, derived))
+    let next = query_test_context("duckdb")
+    let _ = query_test_sql(mut next, "WITH RECURSIVE a AS (SELECT id FROM b), b AS (SELECT id FROM c) SELECT id FROM a")
+    assert next.tracker.consumed.map { c => c.canonical.clone() } == ["b", "c"]
+}
+
 test "query capped CTE alias reuse keeps the first owner and the latest materialized column" {
     let sql = "WITH c AS (SELECT id FROM t) SELECT a.id FROM "
     for i in 0..499 { sql.push("src$i, ") }
@@ -44,6 +188,29 @@ priv fn query_test_source(mut ctx: Context, sql: str) -> Vec<OutputColumn> {
     ctx.diagnostic_offset = tokens[0].start
     ctx.diagnostic_sql = sql[tokens[0].start..tokens[tokens.len() - 1].end].clone()
     analyze_query(mut ctx, tokens, 0, tokens.len(), .None)
+}
+
+test "PostgreSQL RECURSIVE can name an ordinary CTE with its own source and span" {
+    for columns in ["", "(n)"] {
+        for prefix in ["WITH ", "  WITH /* note */ "] {
+            let sql = "${prefix}recursive$columns AS (SELECT id AS n FROM recursive) SELECT n FROM recursive"
+            assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["recursive"]
+            let ctx = query_test_context("postgres")
+            let fields = if prefix == "WITH " { query_test_sql(mut ctx, sql) } else { query_test_source(mut ctx, sql) }
+            let id = scoped_id("cte", 3, "recursive")
+            let index = ctx.node_index.get(id)?
+            assert ctx.nodes[index].span == .Some(Span { start: prefix.len(), end: prefix.len() + 9 })
+            assert ctx.nodes[index].body_span is .Some(span) && sql[span.start..span.end] == "(SELECT id AS n FROM recursive)"
+            assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["recursive"]
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "recursive"), id))
+            assert fields.len() == 1 && ctx.edge_ids.contains(edge_id(column_id(.Some(id), "n"), fields[0].node_id))
+        }
+    }
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, "WITH RECURSIVE recursive(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM recursive) SELECT n FROM recursive")
+    assert ctx.tracker.consumed.is_empty()
+    let id = scoped_id("cte", 3, "recursive")
+    assert ctx.edge_ids.contains(edge_id(id, id))
 }
 
 test "query nested WITH searches after the containing derived alias" {

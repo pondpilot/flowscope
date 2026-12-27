@@ -1,0 +1,116 @@
+namespace flowscope
+
+priv fn val_snow_account(mut p: ValParser) fails { ValError } {
+    let setting = val_take(mut p, "SET")
+    if !setting { val_need(mut p, "UNSET")? }
+    if val_take(mut p, "TAG") {
+        val_snow_tag_changes(mut p, setting)?
+        return
+    }
+    if val_pair(mut p, "PASSWORD", "POLICY") || val_pair(mut p, "SESSION", "POLICY") ||
+        val_pair(mut p, "AUTHENTICATION", "POLICY") {
+        if setting { val_name(mut p)? }
+        return
+    }
+    // Account, session and object parameters share the same assignment
+    // syntax. String values, booleans, numbers and object references differ
+    // from the preceding policy and tag clauses.
+    loop {
+        if !val_kind(p, "word") { fail val_expected(p, "account parameter") }
+        p.i += 1
+        if setting {
+            val_need(mut p, "=")?
+            if val_kind(p, "number") || (val_key(p) is "TRUE" | "FALSE") { val_value(mut p)? }
+            else if val_kind(p, "string") { val_snow_string_parameter(mut p)? }
+            else { val_name(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_snow_monitor(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter { val_need(mut p, "SET")? }
+    else if !val_take(mut p, "WITH") { return }
+    let seen = Set.new<str>()
+    let start = p.i
+    while val_key(p) is "CREDIT_QUOTA" | "FREQUENCY" | "START_TIMESTAMP" | "END_TIMESTAMP" | "NOTIFY_USERS" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct resource monitor option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        match key {
+            "CREDIT_QUOTA" => val_uint(mut p)?,
+            "FREQUENCY" => {
+                if !(val_key(p) is "MONTHLY" | "DAILY" | "WEEKLY" | "YEARLY" | "NEVER") {
+                    fail val_expected(p, "monitor frequency")
+                }
+                p.i += 1
+            },
+            "NOTIFY_USERS" => val_names(mut p)?,
+            "START_TIMESTAMP" if val_matches(p, "IMMEDIATELY") => p.i += 1,
+            _ => val_comment_value(mut p)?,
+        }
+    }
+    if val_take(mut p, "TRIGGERS") {
+        loop {
+            val_need(mut p, "ON")?
+            val_uint(mut p)?
+            val_need(mut p, "PERCENT")?
+            val_need(mut p, "DO")?
+            if !(val_key(p) is "SUSPEND" | "SUSPEND_IMMEDIATE" | "NOTIFY") {
+                fail val_expected(p, "monitor trigger action")
+            }
+            p.i += 1
+            if !val_matches(p, "ON") { break }
+        }
+    }
+    if p.i == start { fail val_expected(p, "resource monitor option") }
+}
+
+priv fn val_snow_dbt(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter && val_take(mut p, "SET") {
+        val_need(mut p, "DBT_VERSION")?
+        val_snow_object_value(mut p, "DBT PROJECT", "DBT_VERSION")?
+        return
+    }
+    if alter {
+        val_need(mut p, "ADD")?
+        val_need(mut p, "VERSION")?
+    }
+    if alter || val_matches(p, "FROM") {
+        val_need(mut p, "FROM")?
+        if val_matches(p, "@") { val_stage(mut p)? }
+        else { val_comment_value(mut p)? }
+    }
+    if !alter { val_snow_object_options(mut p, "DBT PROJECT", false)?; return }
+    let seen = Set.new<str>()
+    while val_key(p) is "GIT_COMMIT" | "GIT_BRANCH" | "GIT_URL" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct version option") }
+        p.i += 1
+        val_snow_object_value(mut p, "DBT PROJECT", key)?
+    }
+}
+
+priv fn val_snow_cortex(mut p: ValParser, alter: bool) fails { ValError } {
+    if !alter {
+        val_need(mut p, "ON")?
+        val_name(mut p)?
+        if val_take(mut p, "ATTRIBUTES") { val_ddl_name_list(mut p)? }
+        val_snow_object_options(mut p, "CORTEX SEARCH SERVICE", false)?
+        val_need(mut p, "AS")?
+        val_query(mut p)?
+    } else if val_take(mut p, "REFRESH") { return }
+    else if val_take(mut p, "SUSPEND") || val_take(mut p, "RESUME") {
+        if !val_take(mut p, "SERVING") { val_need(mut p, "INDEXING")? }
+    } else if val_key(p) is "ADD" | "DROP" {
+        let add = val_matches(p, "ADD")
+        p.i += 1
+        val_need(mut p, "SCORING")?
+        val_need(mut p, "PROFILE")?
+        if add { val_if_not_exists(mut p) }
+        else { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_ident(mut p)?
+        if add { val_comment_value(mut p)? }
+    } else { val_snow_object_options(mut p, "CORTEX SEARCH SERVICE", true)? }
+}

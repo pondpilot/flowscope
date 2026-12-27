@@ -1,0 +1,176 @@
+namespace flowscope
+
+// Exasol uses a literal row count. Keep prepared-statement markers
+// separate from the digit-leading identifiers allowed by standalone lint.
+priv fn val_exasol_count(mut p: ValParser) fails { ValError } {
+    if !p.lint_extensions && (val_question_param(p) || val_matches(p, ":")) && val_take_value(mut p) { return }
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).ends_with("L") ||
+        !p.lint_extensions && !val_number_suffix(p.t[p.i].text, "") {
+        fail val_expected(p, "a numeric row count")
+    }
+    p.i += 1
+}
+
+priv fn val_exasol_paging(mut p: ValParser, order: bool) fails { ValError } {
+    if !val_take(mut p, "LIMIT") { return }
+    val_exasol_count(mut p)?
+    if val_take(mut p, ",") || val_take(mut p, "OFFSET") {
+        if !order && !p.lint_extensions { fail val_expected(p, "ORDER BY before an offset") }
+        val_exasol_count(mut p)?
+    }
+}
+
+// Native Trino accepts digit separators in integers, and MySQL can
+// read 4_2.0 as a qualified column. SQLFluff's row count expression
+// accepts ordinary decimals and digit-leading names containing letters,
+// but cannot turn a separated decimal into a count on retry.
+priv fn val_lint_count_start(p: ValParser) fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb" | "trino") { return }
+    let at = p.i
+    while val_at(p.t, at) is "(" | "+" | "-" { at += 1 }
+    if at >= p.t.len() { return }
+    let token = p.t[at]
+    let raw = token.text
+    if !(token.kind is "number" | "word") || !raw.contains("_") ||
+        !(std.text.is_ascii_digit(raw.byte(0)) || raw.starts_with(".")) { return }
+    if p.dialect == "trino" {
+        if token.kind != "number" || lex_trino_integer(raw) { return }
+    } else {
+        for i in 0..raw.len() {
+            if std.text.is_ascii_alpha(raw.byte(i)) { return }
+        }
+    }
+    fail val_expected(p, "a row count without digit separators")
+}
+
+// SQLFluff's ANSI limit accepts an expression or ALL as the first
+// argument. OFFSET takes an expression, but a comma takes a number.
+// Keep these extensions local to SELECT, outside mutation and SHOW limits.
+priv fn val_lint_row_count(mut p: ValParser) fails { ValError } {
+    if (p.dialect is "mysql" | "mariadb" | "trino") && val_matches(p, ":") ||
+        p.dialect == "trino" && val_question_param(p) && p.i > 0 && p.t[p.i - 1].word("OFFSET") {
+        fail val_expected(p, "a row count")
+    }
+    if val_key(p) is "OFFSET" | "LIMIT" | "FETCH" | "ROW" | "ROWS" | "ONLY" | "FIRST" | "NEXT" |
+        "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "UNION" | "SELECT" | "FOR" | "WITH" | "ALL" {
+        fail val_expected(p, "a row count")
+    }
+    val_lint_count_start(p)?
+    val_expr(mut p)?
+}
+
+priv fn val_lint_group_all(mut p: ValParser) -> bool {
+    p.lint_extensions && val_triple(mut p, "(", "ALL", ")")
+}
+
+priv fn val_lint_comma_count(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" && val_take(mut p, "?") { return }
+    val_lint_count_start(p)?
+    if !val_kind(p, "number") { fail val_expected(p, "a numeric offset") }
+    p.i += 1
+}
+
+priv fn val_lint_query_limit(mut p: ValParser, prior: bool = false) fails { ValError } {
+    if !val_take(mut p, "ALL") && !val_lint_group_all(mut p) { val_lint_row_count(mut p)? }
+    if prior { return }
+    if val_take(mut p, ",") { val_lint_comma_count(mut p)? }
+    else if val_take(mut p, "OFFSET") { val_lint_row_count(mut p)? }
+}
+
+// After FETCH both delimiters matter. An expression without ROW(S)
+// and ONLY or WITH TIES cannot be rescued by the lint retry.
+priv fn val_lint_fetch(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+    if p.dialect == "sparksql" || !(val_key(p) is "ROW" | "ROWS") { val_lint_row_count(mut p)? }
+    if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+    if p.dialect == "snowflake" || !val_pair(mut p, "WITH", "TIES") { val_need(mut p, "ONLY")? }
+}
+
+priv fn val_lint_offset_rows(mut p: ValParser) fails { ValError } {
+    val_lint_row_count(mut p)?
+    if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+}
+
+// DuckDB's SQLFluff grammar permits an unparenthesized read-only
+// query as a paging or filter operand. A SELECT and a FROM-first
+// query have the same boundaries, including after a trailing comma.
+priv fn val_lint_duck_query(p: ValParser, at: u64) -> bool {
+    p.lint_extensions && p.dialect == "duckdb" && at > 0 && (val_at(p.t, at) is "FROM" | "SELECT") &&
+        (p.t[at - 1].upper is "LIMIT" | "OFFSET" | "QUALIFY" | "WHERE" | "HAVING")
+}
+
+// A query used as a filter in an unordered set operand must leave
+// ORDER BY and LIMIT for the surrounding set expression.
+priv fn val_lint_duck_set_filter(p: ValParser, first: u64) -> bool {
+    if !val_lint_duck_query(p, first) || !(p.t[first - 1].upper is "QUALIFY" | "WHERE" | "HAVING") { return false }
+    let depth = p.t[first].depth
+    let pos = first - 1
+    while pos > 0 {
+        pos -= 1
+        if p.t[pos].depth < depth || p.t[pos].text == ";" { break }
+        if p.t[pos].depth == depth && (p.t[pos].upper is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS") {
+            return val_at(p.t, pos + 1) is "ALL" | "DISTINCT" | "BY" | "SELECT" | "FROM"
+        }
+    }
+    false
+}
+
+priv fn val_lint_duck_argument(mut p: ValParser) -> bool fails { ValError } {
+    if !val_lint_duck_query(p, p.i) { return false }
+    let start = p.i
+    val_query(mut p, .ReadOnly)?
+    // The argument has already consumed its query tail. A second
+    // clause cannot be attributed to the outer query on this retry.
+    if (val_key(p) is "OFFSET" | "FETCH" | "QUALIFY") ||
+        (val_matches(p, "LIMIT") || (val_key(p) is "ORDER" | "GROUP") && val_next_is(p, "BY")) &&
+        !val_lint_duck_set_filter(p, start) {
+        fail val_expected(p, "a single query tail")
+    }
+    // Keep the expression boundary used for query arguments in
+    // calls. Only LIMIT accepts a numeric comma offset beyond it.
+    let end = val_lint_call_query_end(p.t, start, p.i, p.dialect)
+    if end != p.i && (!p.t[start - 1].word("LIMIT") || end + 2 != p.i || p.t[end + 1].kind != "number") {
+        fail val_expected(p, "a single query expression")
+    }
+    true
+}
+
+// A grouped set operand, derived relation or EXISTS input has a
+// complete query grammar. A scalar subquery or CTE still inherits
+// SQLFluff's terminators for an unaliased source.
+priv fn val_lint_duck_grouped_source(p: ValParser) -> bool {
+    let depth = p.t[p.i].depth
+    if depth == 0 { return false }
+    let start = p.i
+    while start > 0 && p.t[start - 1].depth >= depth { start -= 1 }
+    if start < 2 { return true }
+    let before = start - 2
+    if p.t[before].text == "," {
+        while before > 0 {
+            before -= 1
+            if p.t[before].depth + 1 != depth { continue }
+            if p.t[before].word("FROM") { return true }
+            if p.t[before].upper is "SELECT" | "WHERE" | ";" { break }
+        }
+        return false
+    }
+    p.t[before].upper is "FROM" | "JOIN" | "LATERAL" | "EXISTS" | "ALL" | "ANY" | "SOME" |
+        "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | "DISTINCT" | ";" | "("
+}
+
+// On an unaliased source, SQLFluff ends a LIMIT expression at a
+// same-level GROUP BY or ORDER BY. A subquery in parentheses keeps
+// its own clauses, as does a LIMIT following an alias or predicate.
+priv fn val_lint_duck_source_limit(p: ValParser) fails { ValError } {
+    if !val_matches(p, "LIMIT") || !val_lint_duck_query(p, p.i + 1) { return }
+    let depth = p.t[p.i].depth
+    for i in p.i + 2..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth > depth { continue }
+        if (p.t[i].upper is ";" | "UNION" | "EXCEPT" | "INTERSECT") || val_lint_duck_query(p, i) { break }
+        if (p.t[i].upper is "GROUP" | "ORDER") && val_at(p.t, i + 1) == "BY" {
+            if val_lint_duck_grouped_source(p) { return }
+            fail val_expected(p, "an alias before LIMIT with an ordered or grouped query argument")
+        }
+    }
+}

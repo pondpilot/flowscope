@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "T-SQL provider targets stop before aliases, inserted columns and OUTPUT" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "INSERT INTO OPENQUERY(OracleSvr,'SELECT x FROM t')(k) VALUES(1)",
+            "INSERT OPENQUERY([s], N'SELECT x FROM t') d(k) OUTPUT inserted.k SELECT k FROM src",
+            "INSERT OPENQUERY(s,'SELECT x FROM t') AS d DEFAULT VALUES",
+            "INSERT OPENROWSET('MSOLEDBSQL','server','select x from t') (x) SELECT x FROM src",
+            "INSERT OPENROWSET(BULK 'rows.csv', SINGLE_CLOB) SELECT 1",
+            "INSERT OPENROWSET(BULK 'rows.csv', SINGLE_CLOB) AS v(source_name)(k) SELECT 1",
+            "INSERT OPENDATASOURCE('P','server')..dbo.t (k) VALUES(1)",
+            "INSERT OPENDATASOURCE('P','server').db.dbo.t AS d(k) OUTPUT inserted.k INTO @ids SELECT 1",
+            "INSERT ..dbo.t(x) SELECT 1", "INSERT @items (k) SELECT 1", "INSERT dbo.fn(1, @x)(k) SELECT 1",
+            "INSERT dbo.t (NOLOCK) VALUES(1)", "INSERT dbo.t (NOLOCK) (SELECT 1)",
+            "INSERT dbo.t WITH (TABLOCK ROWLOCK, NOWAIT) (k) SELECT 1"
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "INSERT OPENQUERY(s) SELECT 1", "INSERT OPENQUERY(s,@sql) SELECT 1", "INSERT dbo.OPENQUERY SELECT 1",
+            "INSERT OPENQUERY('s','select 1') SELECT 1", "INSERT OPENQUERY(s,'x',y) SELECT 1",
+            "INSERT OPENROWSET('provider','server') SELECT 1", "INSERT OPENROWSET(BULK 'file') SELECT 1",
+            "INSERT OPENDATASOURCE('P','server') SELECT 1", "INSERT OPENDATASOURCE('P','server').a.b.c.d SELECT 1",
+            "DELETE FROM OPENDATASOURCE('P','server').a.b.c.d WHERE k=1", "DELETE FROM a.b.c.d.e WHERE k=1",
+            "DELETE FROM OPENQUERY(s,'q').x WHERE k=1", "INSERT OPENROWSET(BULK 'x', SINGLE_CLOB)(i)(j)(k) SELECT 1",
+            "INSERT OPENQUERY(s,'x') AS SELECT 1", "INSERT OPENQUERY(s,'x') (id, ) SELECT 1",
+            "INSERT OPENQUERY(s,'x') (id)", "INSERT dbo.t (x)(y) VALUES(1)", "INSERT dbo.t WITH (ROWLOCK,) VALUES(1)",
+            "INSERT dbo.t (x, @p) SELECT 1", "INSERT dbo.t WITH (BOGUS) (k) SELECT 1",
+            "INSERT @t WITH (ROWLOCK) SELECT 1", "INSERT dbo.fn(1,) SELECT 1"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "SQLFluff INSERT hints only consume a separate complete hint list" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["INSERT dbo.t (NOLOCK)(k) VALUES(1)", "INSERT dbo.t (ROWLOCK,TABLOCK)(k) VALUES(1)",
+        "INSERT dbo.t (INDEX(ix))(k) VALUES(1)", "INSERT dbo.t WITH (INDEX(ix)) (k) SELECT 1",
+        "INSERT OPENQUERY(s,'select k from r') WITH (TABLOCK) (k) SELECT 1",
+        "INSERT OPENQUERY(s,'select k from r') OUTPUT inserted.k VALUES(1)"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["INSERT dbo.t (NOLOCK,bad)(k) VALUES(1)", "INSERT dbo.t (bad)(k) VALUES(1)",
+        "INSERT dbo.t (NOLOCK)(k, ) VALUES(1)", "INSERT OPENQUERY(s)(k) VALUES(1)"] {
+        assert fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+}

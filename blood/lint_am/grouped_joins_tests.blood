@@ -1,0 +1,145 @@
+namespace flowscope
+
+test "AM04 and AM07 count exposed wildcard names of deeply grouped joins" {
+    let prefix = "WITH a AS (SELECT 1 k), b AS (SELECT 1 k, 2 v), c AS (SELECT 1 k), d AS (SELECT 1 k) "
+    let body = "SELECT * FROM a LEFT JOIN (((b JOIN c ON c.k=b.k) JOIN d ON d.k=c.k)) ON b.k=a.k"
+    let sql = "$prefix$body UNION ALL SELECT 1,2"
+    for dialect in ["ansi", "postgres", "mssql", "fabric"] {
+        let unknown = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        let start = sql.find("*")?
+        assert unknown.len() == 1 && unknown[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+    }
+    for dialect in ["snowflake", "sparksql"] {
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: prefix.len(), end: sql.len() })
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        assert lint_source("$sql,3,4,5", dialect, fix_config(["LINT_AM_004", "LINT_AM_007"]), .None).is_empty()
+        let bracketed = "SELECT * FROM a LEFT JOIN ((b) JOIN c ON c.k=b.k) ON b.k=a.k"
+        let unknown = "$prefix$bracketed UNION ALL SELECT 1"
+        assert lint_test_findings(unknown, dialect, "LINT_AM_004")?.len() == 1
+        assert lint_test_findings(unknown, dialect, "LINT_AM_007")?.is_empty()
+    }
+}
+
+test "AM05 qualifies parenthesized mutation joins without revisiting SELECTs or USING keys" {
+    let config = fix_config(["LINT_AM_005"])
+    for (dialect, sql) in [
+        ("mysql", "UPDATE (a JOIN b USING(k)) SET a.k=1"),
+        ("mysql", "DELETE FROM t USING (a JOIN b ON b.k=a.k) WHERE t.k=a.k"),
+        ("oracle", "UPDATE a SET k=1 FROM (a JOIN b ON b.k=a.k)"),
+        ("postgres", "UPDATE a SET k=1 FROM (a JOIN b ON b.k=a.k)"),
+        ("mssql", "DELETE t FROM (a JOIN b ON b.k=a.k)"),
+        ("fabric", "UPDATE a SET k=1 FROM (a JOIN b ON b.k=a.k)"),
+    ] {
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("JOIN", "INNER JOIN")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+    }
+    for dialect in ["mssql", "fabric", "postgres"] {
+        let sql = "UPDATE a SET k=1 FROM (a JOIN (SELECT k FROM c JOIN d ON d.k=c.k) b ON b.k=a.k)"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        assert hits.len() == 2
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace("JOIN", "INNER JOIN")
+        assert lint_source(sql.replace("JOIN", "LEFT JOIN"), dialect, config, .None).is_empty()
+    }
+}
+
+test "AM04 and AM07 distinguish an entire FROM group from a table element and a named group" {
+    let head = "WITH a AS (SELECT 1 k, 2 v) "
+    let from = "SELECT * FROM (a JOIN b ON b.k=a.k)"
+    let tail = " UNION ALL SELECT 1"
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["$head$from$tail", "$head$from z$tail",
+            "WITH b AS (SELECT 1 k, 2 v) SELECT * FROM (t JOIN (b JOIN c ON c.k=b.k) ON b.k=t.k)$tail"] {
+            assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+            let issues = lint_test_findings(sql, dialect, "LINT_AM_007")?
+            let start = sql.find("SELECT *")?
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: sql.len() })
+            assert issues[0].autofix.is_none()
+        }
+        for sql in ["$head$from PIVOT (SUM(v) FOR k IN (x,y)) p$tail",
+            "${head}SELECT * FROM (a) PIVOT (SUM(v) FOR k IN (x,y)) p$tail",
+            "${head}SELECT * FROM a LEFT JOIN (a) ON 1=1$tail",
+            "WITH b AS (SELECT 1 k, 2 v) $from z$tail"] {
+            let issues = lint_test_findings(sql, dialect, "LINT_AM_004")?
+            let start = sql.find("*")?
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+            assert issues[0].autofix.is_none()
+            assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+        }
+    }
+}
+
+test "AM04 and AM07 do not resolve a match output alias to the input CTE" {
+    let head = "WITH a AS (SELECT 1 id, 2 k) SELECT p.* FROM a "
+    let pattern = "MATCH_RECOGNIZE (PARTITION BY id ORDER BY k PATTERN (A+) DEFINE A AS k > 0)"
+    let tail = " p UNION ALL SELECT 1"
+    for dialect in ["snowflake", "trino"] {
+        let sql = "$head$pattern$tail"
+        let start = sql.find("*")?
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+        let plain = "${head}AS$tail"
+        assert lint_test_findings(plain, dialect, "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(plain, dialect, "LINT_AM_007")?.len() == 1
+    }
+}
+
+test "AM04 and AM07 see the derived aliases of bracketed JOIN targets" {
+    let group = "((SELECT 1 k) l JOIN (SELECT 1 k,2 v) r ON r.k=l.k)"
+    for dialect in ["mssql", "fabric", "postgres", "snowflake"] {
+        for (name, columns) in [("l", "1"), ("r", "1,2")] {
+            let sql = "SELECT $name.* FROM u LEFT JOIN $group ON r.k=u.k UNION ALL SELECT $columns"
+            let config = fix_config(["LINT_AM_004", "LINT_AM_007"])
+            assert lint_source(sql, dialect, config, .None).is_empty()
+            let mismatch = "$sql,3"
+            let found = lint_test_findings(mismatch, dialect, "LINT_AM_007")?
+            assert found.len() == 1 && found[0].span == .Some(Span { start: 0, end: mismatch.len() })
+            assert !fix_sql(mismatch, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        let nested = "SELECT a.k FROM u LEFT JOIN (((SELECT k FROM vv) a JOIN b ON b.k=a.k)) ON a.k=u.k"
+        let fixed = fix_sql(nested, dialect, fix_config(["LINT_AM_005"]), FixOptions {})
+        assert fixed.sql == nested.replace("a JOIN b", "a INNER JOIN b")
+    }
+}
+
+test "AM04 AM05 AM07 and AM08 visit both inputs of a native ODBC escape" {
+    let config = fix_config(["LINT_AM_005"])
+    for dialect in ["mssql", "fabric", "mysql", "mariadb"] {
+        let head = "WITH a AS (SELECT 1 id), b AS (SELECT 1 id) SELECT * FROM "
+        let joined = "{OJ a JOIN b ON b.id=a.id}"
+        let sql = "$head$joined UNION ALL SELECT 1"
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_007")?
+        let start = sql.find("SELECT *")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: sql.len() })
+        assert lint_test_findings("$sql, 2", dialect, "LINT_AM_007")?.is_empty()
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("JOIN b", "INNER JOIN b")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    let nested = "SELECT a.id FROM z LEFT JOIN {OJ a JOIN b ON b.id=a.id} ON a.id=z.id"
+    assert lint_test_findings(nested, "mysql", "LINT_AM_008")?.is_empty()
+    assert fix_sql(nested, "mysql", config, FixOptions {}).sql == nested.replace("JOIN b", "INNER JOIN b")
+}
+
+test "AM05 never inserts INNER after a native SQL Server or Fabric strategy hint" {
+    let config = lint_test_selection("LINT_AM_005", r#"{"AM05":{"fully_qualify_join_types":"both"}}"#)?
+    for (dialect, hint) in [
+        ("mssql", "LOCAL HASH"), ("mssql", "LOCAL MERGE"), ("mssql", "LOCAL LOOP"),
+        ("fabric", "REPLICATE"), ("fabric", "REDISTRIBUTE"), ("fabric", "REDISTRIBUTE(2)"),
+    ] {
+        for side in ["LEFT", "LEFT OUTER", "INNER"] {
+            let sql = "SELECT a.k FROM a $side $hint JOIN b ON b.k=a.k"
+            check_utility(sql, dialect)?
+            assert lint_source(sql, dialect, config, .None).is_empty()
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+    }
+}

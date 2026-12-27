@@ -1,0 +1,292 @@
+namespace flowscope
+
+// CREATE [OR REPLACE] [TEMPORARY] object. This distinguishes a function
+// body after AS from a relation alias or the start of a table definition.
+priv fn lt_create_subject(t: [Token]) -> view str {
+    val_at(t, lt_create_kind(t))
+}
+
+priv fn lt_create_kind(t: [Token]) -> u64 {
+    if t.is_empty() || !t[0].word("CREATE") { return t.len() }
+    let i: u64 = if val_at(t, 1) == "OR" && val_at(t, 2) == "REPLACE" { 3 } else { 1 }
+    if (val_at(t, i) is "LOCAL" | "GLOBAL") && (val_at(t, i + 1) is "TEMP" | "TEMPORARY") { i += 1 }
+    if val_at(t, i) is "TEMP" | "TEMPORARY" | "PERSISTENT" | "UNLOGGED" { i += 1 }
+    i
+}
+
+priv fn lt_aggregate_signature(t: [Token], open: u64) -> bool {
+    if open < 2 || open >= t.len() || t[open].depth != 0 || !t[open - 1].ident() { return false }
+    let first = lt_name_prefix(t, open - 1)
+    first > 0 && t[first - 1].word("AGGREGATE") && t[0].word("CREATE")
+}
+
+// In BigQuery a dotted path may continue after an expression. Plain
+// qualified names (e.g. schema.fn) are still ordinary calls.
+priv fn lt_chained_access(t: [Token], first: u64) -> bool {
+    first >= 2 && t[first - 1].text == "." && ((t[first - 2].text is ")" | "]") ||
+        (t[first - 2].kind is "string" | "number"))
+}
+
+// These Materialize statements use untyped option lists. In particular
+// the body of an ordinary view is a query, unlike a materialized view.
+priv fn lt_materialize_raw(t: [Token], i: u64) -> bool {
+    match lt_create_subject(t) {
+        "MATERIALIZED" => true,
+        "INDEX" | "CLUSTER" | "CONNECTION" | "SOURCE" => t[i].depth > 0,
+        _ => false,
+    }
+}
+
+priv fn lt_interval_unit(word: str) -> bool {
+    word is "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND"
+}
+
+// SECOND(p) may finish a typed interval or qualify an INTERVAL literal.
+// The optional precision belongs to the initial unit, e.g. DAY(2).
+priv fn lt_interval_literal(t: [Token], i: u64) -> bool {
+    if i == 0 { return false }
+    if !t[i - 1].word("TO") { return t[i - 1].kind == "string" }
+    if i < 3 { return false }
+    let unit = i - 2
+    if t[unit].text == ")" {
+        let open = lt_group_start(t, unit)
+        if open == 0 || open >= t.len() { return false }
+        unit = open - 1
+    }
+    unit > 0 && lt_interval_unit(t[unit].upper) && t[unit - 1].kind == "string"
+}
+
+// The support routine in an operator class follows its support number
+// and optionally the two operand types.
+priv fn lt_operator_function(t: [Token], first: u64) -> bool {
+    if first < 2 || val_at(t, 1) != "OPERATOR" || !(val_at(t, 2) is "CLASS" | "FAMILY") { return false }
+    let end = if t[first - 1].text == ")" { lt_group_start(t, first - 1) } else { first }
+    end >= 2 && end <= first && t[end - 1].kind == "number" && t[end - 2].word("FUNCTION")
+}
+
+// Index columns can be followed by a qualified operator class and its
+// properties. An ordinary expression call starts the index item instead.
+priv fn lt_opclass(t: [Token], first: u64) -> bool {
+    // An exclusion constraint can include operator classes too. Keep
+    // column lists belonging to a key or REFERENCES out of this role.
+    if first > 0 && (t[first - 1].word("REFERENCES") ||
+        (t[first].word("KEY") && (t[first - 1].upper is "PRIMARY" | "FOREIGN"))) { return false }
+    first > 0 && t[first].depth > 0 && (t[0].upper is "CREATE" | "ALTER") &&
+        (t[first - 1].text == ")" || (t[first - 1].ident() && !lt_operand_position(t, first)))
+}
+
+priv fn lt_pg_bracket(t: [Token], i: u64, first: u64, before: str, prev: str) -> Option<LtBracketRole> {
+    let head = t[0].upper
+    let word = t[i].upper
+    if lt_operator_function(t, first) { return .Some(.Routine) }
+    if (lt_create_subject(t) is "INDEX" | "UNIQUE") && lt_opclass(t, first) { return .Some(.Columns) }
+    // Plain DROP signatures are parsed as parameter lists. Ordered-set
+    // and zero-argument aggregates have a separate argument grammar.
+    if t[i].depth == 0 && before == "," &&
+        ((head == "DROP" && (val_at(t, 1) is "FUNCTION" | "PROCEDURE" | "ROUTINE")) ||
+        (head is "GRANT" | "REVOKE")) { return .Some(.Parameters) }
+    if head == "DROP" && val_at(t, 1) == "AGGREGATE" && t[i].depth == 0 {
+        for j in i + 2..lt_close(t, i + 1) {
+            if t[j].depth == 1 && (t[j].text == "*" || (t[j].word("ORDER") && val_at(t, j + 1) == "BY")) {
+                return if t[i].kind == "quoted" { .Some(.Columns) } else { .Some(.Routine) }
+            }
+        }
+        return .Some(.Parameters)
+    }
+    if (before == "AGGREGATE" && (head is "CREATE" | "ALTER" | "COMMENT")) ||
+        (head == "COMMENT" && (before is "PROCEDURE" | "ROUTINE")) ||
+        (head == "SECURITY" && (before is "FUNCTION" | "PROCEDURE" | "AGGREGATE" | "ROUTINE")) {
+        return if t[i].kind == "quoted" { .Some(.Columns) } else { .Some(.Routine) }
+    }
+    if (head is "VACUUM" | "ANALYZE" | "ANALYSE") && t[i].depth == 0 {
+        return if i == 0 { .Some(.Keyword) } else { .Some(.Columns) }
+    }
+    if before == "COLLATION" || (before == "OF" && lt_create_subject(t) == "TABLE") ||
+        (before == "EXECUTE" && head == "EXECUTE") { return .Some(.Columns) }
+    if first < i { return .None }
+    if before == "::" && (word == "GEOGRAPHY" || val_postgis_subtype(word, false)) {
+        return .Some(.Keyword)
+    }
+    if (before == "AS" && (word == "ENUM" || (word == "RANGE" && lt_create_subject(t) == "TYPE"))) ||
+        (word == "TO" && before == "LIMIT") ||
+        ((word is "ALSO" | "INSTEAD") && before == "DO") ||
+        (word == "ONLY" && val_at(t, 1) == "PUBLICATION") { return .Some(.Keyword) }
+    if word == "BPCHAR" && !lt_operand_position(t, i) { return .Some(.Type) }
+    if before == "EXECUTE" && prev == "AS" { return .Some(.Call) }
+    .None
+}
+
+priv fn lt_dialect_bracket(t: [Token], i: u64, dialect: str, open: u64, first: u64,
+                           before: str, prev: str) -> Option<LtBracketRole> {
+    let head = t[0].upper
+    let word = t[i].upper
+    if dialect == "postgres" { return lt_pg_bracket(t, i, first, before, prev) }
+    if dialect == "oracle" && lt_operand_position(t, first) {
+        // A subscript followed by an attribute belongs to an object
+        // reference, even when the name is schema-qualified.
+        let close = lt_close(t, i + 1)
+        if val_at(t, close + 1) == "." { return .Some(.Columns) }
+    }
+    if dialect == "snowflake" && before == "NOTEBOOK" && head == "EXECUTE" { return .Some(.Columns) }
+    if dialect == "exasol" && head == "CREATE" && (before is "FUNCTION" | "SCRIPT") { return .Some(.Columns) }
+    if dialect == "db2" && head == "COMMENT" && (before is "FUNCTION" | "PROCEDURE") { return .Some(.Routine) }
+    if dialect == "redshift" && before == "FUNCTION" && lt_create_subject(t) == "MODEL" { return .Some(.Routine) }
+    if dialect == "redshift" && before == "COMPRESSION" && (head is "ANALYZE" | "ANALYSE") {
+        return .Some(.Columns)
+    }
+    if dialect == "trino" && head == "ALTER" && before == "EXECUTE" { return .Some(.Routine) }
+    // A Teradata character attribute binds to the entire expression
+    // like COLLATE. NOT followed by a predicate is an argument.
+    if dialect == "teradata" {
+        let attr = val_at(t, i + 2)
+        if ((attr is "UPPERCASE" | "UC" | "CASESPECIFIC" | "CS") && val_at(t, i + 3) == ")") ||
+            (attr == "NOT" && (val_at(t, i + 3) is "CASESPECIFIC" | "CS") && val_at(t, i + 4) == ")") ||
+            (attr == "CHARACTER" && val_at(t, i + 3) == "SET" && val_at(t, i + 5) == ")") {
+            return .Some(.Columns)
+        }
+    }
+    if first < i { return .None }
+    let owner = if open > 0 { t[open - 1].upper } else { "" }
+    // SQL Server's CAST has its own function grammar. Without an AS at
+    // this depth, a function argument can instead be a column named CAST
+    // followed by a bracketed expression. A qualified call is unambiguous.
+    if word == "CAST" && (before is "(" | ",") && open > 0 && t[open - 1].ident() &&
+        !lt_paren_keyword(owner) && dialect_family(dialect) == "mssql" {
+        for pos in i + 2..t.len() {
+            if t[pos].depth <= t[i].depth { return .Some(.Columns) }
+            if t[pos].depth == t[i].depth + 1 && t[pos].word("AS") { break }
+        }
+    }
+    match dialect {
+        "bigquery" => {
+            if word == "ARRAY" {
+                let inner = i + 2
+                while val_at(t, inner) == "(" { inner += 1 }
+                if val_at(t, inner) is "SELECT" | "WITH" { return .Some(.Constructor) }
+            }
+            if word == "TABLE" && lt_operand_position(t, i) { return .Some(.Call) }
+            if word == "STORING" && head == "CREATE" { return .Some(.Keyword) }
+            if word == "ASSERT" && (i == 0 || (before is ";" | "DO" | "BEGIN" | "THEN" | "ELSE")) { return .Some(.Keyword) }
+            if before == "AS" && owner == "WITH" { return .Some(.Call) }
+        },
+        "duckdb" => {
+            if word == "STRUCT" && !lt_operand_position(t, i) { return .Some(.Type) }
+            if (head == "COPY" && word == "PARTITION_BY") ||
+                (head == "INSERT" && word == "NAME" && before == "BY") { return .Some(.Keyword) }
+            if before == "IN" && lt_create_subject(t) == "SECRET" { return .Some(.Columns) }
+            if (head == "ATTACH" && (before is "ATTACH" | "DATABASE")) ||
+                (before == "AS" && prev == ")" && (lt_create_subject(t) is "MACRO" | "FUNCTION")) ||
+                (before == "TO" && head == "SET" && val_at(t, 1) == "VARIABLE") { return .Some(.Call) }
+        },
+        "athena" | "trino" => {
+            if owner == "MATCH_RECOGNIZE" && before == "AS" { return .Some(.Call) }
+            let type_position = !lt_operand_position(t, i) || (before is "AS" | "<" | "::") ||
+                ((before is "(" | ",") && (owner is "ARRAY" | "MAP"))
+            if type_position {
+                if word == "MAP" { return .Some(.Keyword) }
+                if word == "ARRAY" || (word == "ROW" && dialect == "trino") { return .Some(.Type) }
+            }
+        },
+        "clickhouse" => {
+            if before == "AS" && owner == "CAST" && (word is "CHAR" | "VARCHAR") { return .Some(.SpacedType) }
+            if word is "NULLABLE" | "LOWCARDINALITY" | "ENUM8" | "ENUM16" | "FIXEDSTRING" |
+                "DATETIME64" | "TIME64" | "DECIMAL32" | "DECIMAL64" | "DECIMAL128" | "DECIMAL256" {
+                return .Some(.Type)
+            }
+            if word == "APPLY" && (before == "*" || lt_after_wildcard(t, i)) { return .Some(.Keyword) }
+            if (word is "ARRAY" | "MAP" | "NESTED" | "TUPLE") && before != "BY" &&
+                !lt_operand_position(t, i) { return .Some(.Type) }
+            if word == "SETTINGS" && before == "WITH" { return .Some(.Keyword) }
+            if word == "RANGE" && lt_create_subject(t) == "DICTIONARY" { return .Some(.Keyword) }
+            if (before is "EXPRESSION" | "INDEX") || (before == "WITH" && lt_cte_header_open(t, i) == t.len()) {
+                return .Some(.Call)
+            }
+        },
+        "snowflake" => {
+            if word == "ASYNC" && i >= 4 && lt_snow_resultset(t, i - 2) { return .Some(.Keyword) }
+            if word == "RETURN" && (i == 0 || (before is ";" | "BEGIN" | "THEN" | "ELSE")) { return .Some(.Keyword) }
+            if word == "TABLE" && before == "RETURN" { return .Some(.Call) }
+            if word == "EXCEPTION" && prev == "LET" { return .Some(.Type) }
+            if word == "PROCEDURE" && before == "AS" { return .Some(.Constructor) }
+            if owner == "MAP" && (word is "ARRAY" | "OBJECT" | "MAP") { return .Some(.Word) }
+            if word == "ARRAY" && (before == "::" || !lt_operand_position(t, i)) { return .Some(.Type) }
+            if word == "OBJECT" && before == "::" { return .Some(.Keyword) }
+            if (word is "EQUALITY" | "FULL_TEXT" | "SUBSTRING" | "GEO") && head == "ALTER" &&
+                t[i].depth == 0 && (before is "ON" | ",") { return .Some(.Keyword) }
+            if before == "EXPECTATION" || (head == "ALTER" && before == "," && val_at(t, i + 2) == "VALUE") {
+                return .Some(.Columns)
+            }
+            if (word == "NULL" && before == "ON" && prev == "DEFAULT") ||
+                (word == "UNTIL" && (before is ";" | "BEGIN")) { return .Some(.Keyword) }
+            if word == "CONTAINS" && lt_operand_position(t, i) { return .Some(.Call) }
+        },
+        "sparksql" | "databricks" => {
+            if before == "STREAM" && prev == "FROM" && dialect == "sparksql" { return .Some(.Columns) }
+            if word == "FOR" && (owner is "PIVOT" | "UNPIVOT") { return .Some(.Keyword) }
+            if open >= 2 && owner == "BY" && t[open - 2].word("PARTITIONED") &&
+                (word is "BUCKET" | "TRUNCATE" | "YEARS" | "MONTHS" | "DAYS" | "HOURS") {
+                return .Some(.Keyword)
+            }
+            if head == "COPY" && owner == "WITH" && (word is "CREDENTIAL" | "ENCRYPTION") { return .Some(.Keyword) }
+            if head == "REORG" && owner == "APPLY" && (word is "UNIFORM" | "PARQUET") { return .Some(.Keyword) }
+            if word == "SECRET" && owner == "OPTIONS" { return .Some(.Call) }
+        },
+        "mysql" | "mariadb" => {
+            if (head == "SHOW" && word == "COUNT") ||
+                ((head is "CREATE" | "ALTER") && ((before is "UNIQUE" | "KEY" && !(word is "KEY" | "INDEX")) ||
+                (dialect == "mariadb" && before == "FOR" && word != "SYSTEM_TIME" && (prev is "PERIOD" | "EXISTS")))) {
+                return .Some(.Columns)
+            }
+            if word == "RETURN" || (word == "SYSTEM_TIME" && before == "BY" && prev == "PARTITION") ||
+                (word == "CURRENT_ROLE" && prev == "DEFINER" && before == "=") { return .Some(.Keyword) }
+            if word == "CURRENT_USER" || (head == "KILL" && word == "CONNECTION_ID") { return .Some(.Call) }
+        },
+        "doris" | "starrocks" => {
+            if (head is "ALTER" | "CREATE") && before == "KEY" && prev == "UNIQUE" { return .Some(.Columns) }
+            if (word == "KEY" && before == "AGGREGATE") || (word == "INFILE" && before == "DATA") ||
+                (before == "USING" && (word is "GIN" | "NGRAMBF" | "VECTOR")) { return .Some(.Keyword) }
+        },
+        "redshift" if word == "EXCLUDE" && before == "SELECT" => return .Some(.Call),
+        "hive" if (word is "CHAR" | "VARCHAR") && !lt_operand_position(t, i) => return .Some(.SpacedType),
+        "oracle" => {
+            if before == ".." { return .Some(.Call) }
+            if (lt_interval_unit(word) && (before is "INTERVAL" | "TO")) ||
+                (word == "VARRAY" && (before is "AS" | "IS") && lt_create_subject(t) == "TYPE") ||
+                (word == "ARRAY" && before == "VARYING") { return .Some(.Keyword) }
+            if (word is "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2") &&
+                (val_at(t, i + 3) is "BYTE" | "CHAR") { return .Some(.SpacedType) }
+        },
+        "exasol" => {
+            if before == "RETURN" && prev == ")" && lt_parameter_type(word) { return .Some(.Type) }
+            if lt_interval_unit(word) {
+                if lt_interval_literal(t, i) { return .Some(.Keyword) }
+                if before is "INTERVAL" | "TO" { return .Some(.Type) }
+            }
+            if (word == "GEOMETRY" && !lt_operand_position(t, i)) ||
+                (word == "OBJECT" && before == "LARGE") { return .Some(.Type) }
+        },
+        "flink" => {
+            if before == "AS" && owner == "MATCH_RECOGNIZE" { return .Some(.Call) }
+            if before == "=" && prev == "START_MODE" &&
+                (word is "FROM_NOW" | "FROM_TIMESTAMP" | "RESUME_OR_FROM_NOW" | "RESUME_OR_FROM_TIMESTAMP") {
+                return .Some(.Keyword)
+            }
+        },
+        "teradata" => {
+            if (word is "RANGE_N" | "CASE_N") && before == "BY" && prev == "PARTITION" { return .Some(.Routine) }
+            if head == "CREATE" && t[i].depth == 0 {
+                if before == "=" && prev == "MAP" { return .Some(.Columns) }
+                if before == "DEFAULT" && word == "MERGEBLOCKRATIO" { return .Some(.Keyword) }
+            }
+        },
+        "db2" => {
+            if (word == "QUERY" && before == "MATERIALIZED") ||
+                (head == "CREATE" && (word is "STARTING" | "ENDING" | "EVERY")) { return .Some(.Keyword) }
+            if owner == "USING" && open > 1 && t[open - 2].word("EXTEND") { return .Some(.Columns) }
+        },
+        "greenplum" if (head is "CREATE" | "ALTER") && (word is "START" | "END" | "EVERY") => return .Some(.Word),
+        "materialize" if lt_materialize_raw(t, i) => return .Some(.Word),
+        _ => (),
+    }
+    .None
+}

@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "RF03 visits SQL JSON member keys and values independently of separators" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let obj = "SELECT JSON_OBJECT('id': id, 'sum': price + tax) FROM t"
+    for d in ["postgres", "mssql", "oracle", "trino"] {
+        assert rf_test_fix(obj, rf_test(obj, d, q)?, code) ==
+            "SELECT JSON_OBJECT('id': t.id, 'sum': t.price + t.tax) FROM t"
+        let aggregate = "SELECT JSON_OBJECTAGG(UPPER(code): lower(val)) FROM t"
+        if d != "trino" {
+            assert rf_test_fix(aggregate, rf_test(aggregate, d, q)?, code) ==
+                "SELECT JSON_OBJECTAGG(UPPER(t.code): lower(t.val)) FROM t"
+        }
+    }
+    let qty = "SELECT JSON_OBJECTAGG(product_name: quantity * price ABSENT ON NULL) FROM t"
+    assert rf_test_fix(qty, rf_test(qty, "mssql", q)?, code) ==
+        "SELECT JSON_OBJECTAGG(t.product_name: t.quantity * t.price ABSENT ON NULL) FROM t"
+    let label = "SELECT JSON_OBJECT(KEY 'sku' VALUE sku, sku VALUE item_id) FROM t"
+    assert rf_test_fix(label, rf_test(label, "postgres", q)?, code) ==
+        "SELECT JSON_OBJECT(KEY 'sku' VALUE t.sku, t.sku VALUE t.item_id) FROM t"
+    let routine = "SELECT lib.json_object(key_name, data) FROM t"
+    assert rf_test_fix(routine, rf_test(routine, "postgres", q)?, code) ==
+        "SELECT lib.json_object(t.key_name, t.data) FROM t"
+    let mysql = "SELECT JSON_OBJECT('sku', sku, 'id', item_id) FROM t"
+    assert rf_test_fix(mysql, rf_test(mysql, "mysql", q)?, code) ==
+        "SELECT JSON_OBJECT('sku', t.sku, 'id', t.item_id) FROM t"
+}
+
+test "RF03 checks SQL JSON document, path, bindings and defaults, and RF06 also checks binding names" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let code = "LINT_RF_003"
+    let value = "SELECT JSON_VALUE(doc, path_col PASSING n AS idx RETURNING int DEFAULT fallback ON EMPTY DEFAULT backup ON ERROR) FROM t"
+    let issues = rf_test(value, "postgres", q)?
+    assert rf_test_count(issues, code) == 5
+    assert rf_test_count(issues, "LINT_RF_006") == 7
+    assert rf_test_fix(value, issues, code) ==
+        "SELECT JSON_VALUE(t.doc, t.path_col PASSING t.n AS idx RETURNING int DEFAULT t.fallback ON EMPTY DEFAULT t.backup ON ERROR) FROM t"
+    let multi = "SELECT JSON_EXISTS(doc, '$.v' PASSING x AS key_name FALSE ON ERROR) FROM t, s"
+    assert rf_test_count(rf_test(multi, "postgres", "{}")?, "LINT_RF_002") == 2
+    let wrapper = "SELECT JSON_QUERY(payload FORMAT JSON ENCODING UTF8, '$.vals' WITH CONDITIONAL ARRAY WRAPPER) FROM t"
+    for d in ["postgres", "trino"] {
+        let found = rf_test(wrapper, d, q)?
+        let names = if d == "postgres" { "payload UTF8 t" } else { "payload t" }
+        rf_write_names(wrapper, d, names)?
+        assert rf_test_fix(wrapper, found, code) == wrapper.replace("payload", "t.payload")
+    }
+    let agg = "SELECT JSON_ARRAYAGG(val ORDER BY amount DESC NULL ON NULL RETURNING JSON) FROM t"
+    assert rf_test_fix(agg, rf_test(agg, "postgres", q)?, code) ==
+        "SELECT JSON_ARRAYAGG(t.val ORDER BY t.amount DESC NULL ON NULL RETURNING JSON) FROM t"
+}
+
+test "AL02 and RF03 keep the Unicode normalization form attached to its predicate" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for condition in ["IS NORMALIZED", "IS NOT NFKC NORMALIZED", "IS NFD NORMALIZED", "IS DOCUMENT"] {
+        let sql = "SELECT name $condition FROM t"
+        assert rf_test_fix(sql, rf_test(sql, "postgres", q)?, code) == sql.replace("name", "t.name")
+        assert al_test(sql, "postgres", "LINT_AL_002").is_empty()
+        let alias = sql.replace(" FROM", " valid FROM")
+        let issues = al_test(alias, "postgres", "LINT_AL_002")
+        assert issues.len() == 1 && al_test_fix(alias, issues[0]) == sql.replace(" FROM", " AS valid FROM")
+    }
+    let normal = "SELECT NORMALIZE(name, NFC), normalized FROM t"
+    for d in ["postgres", "trino"] {
+        let findings = rf_test(normal, d, q)?
+        assert rf_test_count(findings, code) == 3
+        assert rf_test_fix(normal, findings, code) == "SELECT NORMALIZE(t.name, NFC), t.normalized FROM t"
+    }
+}
+
+test "RF03 and RF06 distinguish full text modes and parameter labels from inputs" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let code = "LINT_RF_003"
+    for d in ["mysql", "mariadb"] {
+        for mode in ["IN BOOLEAN MODE", "IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION", "WITH QUERY EXPANSION"] {
+            let sql = "SELECT id FROM t WHERE MATCH(title, body) AGAINST ('q' $mode)"
+            let refs = rf_test(sql, d, cfg)?
+            assert rf_test_count(refs, "LINT_RF_006") == 4
+            assert rf_test_fix(sql, refs, code) ==
+                "SELECT t.id FROM t WHERE MATCH(t.title, t.body) AGAINST ('q' $mode)"
+        }
+    }
+    let sql = "SELECT PREDICT_ARIMA(temp USING PARAMETERS model_name='rm', start=100, npredictions=10) OVER(ORDER BY stamp) FROM t"
+    let refs = rf_test(sql, "vertica", cfg)?
+    assert rf_test_count(refs, "LINT_RF_006") == 3
+    assert rf_test_fix(sql, refs, code) == sql.replace("(temp", "(t.temp").replace("BY stamp", "BY t.stamp")
+    let args = "SELECT f(x USING PARAMETERS k=amount, y=2) FROM t"
+    assert rf_test_fix(args, rf_test(args, "vertica", cfg)?, code) == "SELECT f(t.x USING PARAMETERS k=t.amount, y=2) FROM t"
+}

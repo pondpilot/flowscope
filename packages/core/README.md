@@ -49,18 +49,50 @@ Bundlers such as Vite resolve the package-owned WASM URL automatically. Pass
 `wasmUrl` only when a host deliberately serves the binary from a custom
 location. Bundling a second copy in the public asset directory is unnecessary.
 
+### Dialects and editor completion
+
+Use the same dialect for analysis, splitting and completion. For a JavaScript
+editor, request UTF-16 offsets so the response spans can index the string directly.
+
+```typescript
+import { completionItems, splitStatements, VALID_DIALECTS } from '@pondpilot/flowscope-core';
+
+const sql = 'WITH recent AS (SELECT order_id FROM orders) SELECT r.or FROM recent AS r';
+const dialect = 'trino';
+const statements = await splitStatements({ sql, dialect, encoding: 'utf16' });
+const suggestions = await completionItems({
+  sql,
+  dialect,
+  cursorOffset: sql.indexOf('r.or') + 'r.or'.length,
+  encoding: 'utf16',
+});
+console.log(VALID_DIALECTS, statements, suggestions.token?.span, suggestions.items);
+```
+
 ### Lint Diagnostics
 
 Enable linting via the `options.lint` field. Lint issues appear in `result.issues` with codes prefixed by `LINT_`:
 
 ```typescript
 const result = await analyzeSql({
-  sql: 'SELECT * FROM users',
+  sql: 'SELECT u.id FROM users u',
   dialect: 'postgres',
-  options: { lint: { enabled: true } },
+  options: {
+    lint: {
+      enabled: true,
+      enabledRules: ['AL01', 'layout.*'],
+      disabledRules: ['LT12'],
+      ruleConfigs: { AL01: { aliasing: 'explicit' } },
+    },
+  },
 });
 
 const lintIssues = result.issues.filter((i) => i.code.startsWith('LINT_'));
 ```
+
+Omit `enabledRules` to run all applicable rules. An empty array selects none.
+Exclusions win over inclusions. Selectors accept short codes, `LINT_*` codes,
+SQLFluff names, groups and glob patterns. For example, `AL01` and
+`aliasing.table` both select `LINT_AL_001`.
 
 See the [FlowScope documentation](https://github.com/pondpilot/flowscope/tree/master/docs) for more details.

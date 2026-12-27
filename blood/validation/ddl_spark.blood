@@ -1,0 +1,298 @@
+namespace flowscope
+
+// Hive-compatible storage is shared by Spark SQL and Athena's external
+// tables. Spark's OPTIONS syntax is distinct from Hive's TBLPROPERTIES.
+priv fn val_hive_storage(dialect: str) -> bool {
+    (dialect_family(dialect) is "hive" | "databricks") || dialect == "athena"
+}
+
+priv fn val_spark_properties(mut p: ValParser, options: bool = false, unset: bool = false) fails { ValError } {
+    if p.dialect == "sparksql" { val_spark_property_list(mut p, unset)?; return }
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if !unset {
+            if options && !val_take(mut p, "=") {
+                if val_kind(p, "number") || (val_key(p) is "TRUE" | "FALSE") { p.i += 1 }
+                else { val_ddl_quoted(mut p)? }
+            } else {
+                if !options { val_need(mut p, "=")? }
+                val_expr(mut p)?
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_spark_object(mut p: ValParser) fails { ValError } {
+    if !val_in_family(p, "databricks") { val_name(mut p)?; return }
+    if p.dialect != "databricks" { val_spark_relation_name(mut p)?; return }
+    loop {
+        // An ordinary table named identifier can precede a schema or
+        // a parenthesized query, even after a dynamic catalog name.
+        if val_has_pair(p, "IDENTIFIER", "(") &&
+            ((val_at(p.t, p.i + 2) is "SELECT" | "WITH") ||
+            p.i + 3 < p.t.len() && p.t[p.i + 2].ident() && val_builtin_type(p.t, p.i + 3, p.dialect)) {
+            p.i += 1
+            return
+        }
+        val_spark_name_part(mut p)?
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+priv fn val_spark_cluster(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "AUTO") && !val_take(mut p, "NONE") { val_ddl_exprs(mut p)? }
+}
+
+priv fn val_spark_schema_binding(mut p: ValParser) fails { ValError } {
+    let parens = val_take(mut p, "(")
+    val_need(mut p, "SCHEMA")?
+    if !val_take(mut p, "BINDING") && !val_take(mut p, "COMPENSATION") {
+        let _ = val_take(mut p, "TYPE")
+        val_need(mut p, "EVOLUTION")?
+    }
+    if parens { val_need(mut p, ")")? }
+}
+
+priv fn val_spark_schedule(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TRIGGER") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "UPDATE")?
+        if !val_pair(mut p, "AT", "MOST") { return }
+    } else {
+        val_need(mut p, "SCHEDULE")?
+        let _ = val_take(mut p, "REFRESH")
+        if val_take(mut p, "CRON") {
+            val_ddl_quoted(mut p)?
+            if val_triple(mut p, "AT", "TIME", "ZONE") { val_ddl_quoted(mut p)? }
+            return
+        }
+    }
+    val_need(mut p, "EVERY")?
+    let _ = val_take(mut p, "INTERVAL")
+    val_uint(mut p)?
+    match val_key(p) {
+        "MINUTE" | "MINUTES" | "HOUR" | "HOURS" | "DAY" | "DAYS" | "WEEK" | "WEEKS" => p.i += 1,
+        _ => fail val_expected(p, "schedule interval unit"),
+    }
+}
+
+priv fn val_spark_row_filter(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    val_need(mut p, "ON")?
+    if !val_pair(mut p, "(", ")") { val_ddl_exprs(mut p)? }
+}
+
+@derive(Copy, Eq)
+priv enum ValSparkLayout { Table, Streaming, View }
+
+// A Spark view USING a data source needs no AS query. Streaming tables
+// can specify a provider and a logical layout, without Hive storage clauses.
+priv fn val_spark_layout(mut p: ValParser, kind: ValSparkLayout, temporary: bool = false) -> bool fails { ValError } {
+    let spark = val_in_family(p, "databricks")
+    let view = kind == .View
+    let streaming = kind == .Streaming
+    let start = p.i
+    let source = false
+    let options = false
+    let properties = false
+    let comment = false
+    let partitioned = false
+    let clustered = false
+    let cluster_by = false
+    let collation = false
+    let strict_view = p.dialect == "sparksql" && view && !p.lint_extensions
+    let projected_partitions = false
+    loop {
+        if strict_view && ((val_key(p) is "PARTITIONED" | "CLUSTER" | "CLUSTERED") ||
+            val_matches(p, "WITH") && (temporary || val_next_is(p, "(")) || temporary && val_matches(p, "TBLPROPERTIES")) {
+            break
+        }
+        if spark && !source && (p.dialect != "sparksql" || start == p.i) && val_take(mut p, "USING") {
+            source = true
+            if p.dialect == "sparksql" { val_spark_static_name(mut p)? }
+            else { val_name(mut p)? }
+            if p.dialect == "sparksql" && view {
+                if val_take(mut p, "OPTIONS") { val_spark_property_list(mut p)? }
+                return true
+            }
+        } else if spark && !streaming && !options && (p.dialect != "sparksql" || kind == .Table) && val_take(mut p, "OPTIONS") {
+            options = true
+            val_spark_properties(mut p, true)?
+        } else if !properties && val_take(mut p, "TBLPROPERTIES") {
+            properties = true
+            val_spark_properties(mut p)?
+        } else if !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            if p.dialect == "hive" { val_table_comment(mut p)? }
+            else { val_ddl_quoted(mut p)? }
+        } else if !partitioned && !cluster_by && val_has_pair(p, "PARTITIONED", "BY") {
+            partitioned = true
+            if p.dialect == "impala" && !view && (val_at(p.t, p.i + 4) is "," | ")") {
+                // Impala CTAS derives the partition types from the SELECT.
+                p.i += 2
+                val_names(mut p)?
+                projected_partitions = true
+            } else { val_partition_columns(mut p)? }
+        } else if p.dialect == "impala" && !view && !clustered && val_pair(mut p, "SORT", "BY") {
+            clustered = true
+            val_names(mut p)?
+        } else if !streaming && !clustered && val_pair(mut p, "CLUSTERED", "BY") {
+            clustered = true
+            val_hive_buckets(mut p)?
+        } else if spark && !clustered && (!partitioned || p.dialect != "sparksql") && val_pair(mut p, "CLUSTER", "BY") {
+            clustered = true
+            cluster_by = p.dialect == "sparksql"
+            val_spark_cluster(mut p)?
+        } else if spark && !collation && val_pair(mut p, "DEFAULT", "COLLATION") {
+            collation = true
+            val_name(mut p)?
+        } else if spark && !streaming && val_triple(mut p, "WITH", "ROW", "FILTER") {
+            val_spark_row_filter(mut p)?
+        } else if spark && !streaming && (val_key(p) is "TRIGGER" | "SCHEDULE") {
+            val_spark_schedule(mut p)?
+        } else if view && spark && val_pair(mut p, "WITH", "METRICS") {
+            continue
+        } else if view && spark && val_take(mut p, "WITH") {
+            val_spark_schema_binding(mut p)?
+        } else if !view && p.dialect != "sparksql" && val_pair(mut p, "SKEWED", "BY") {
+            val_names(mut p)?
+            val_need(mut p, "ON")?
+            val_ddl_exprs(mut p)?
+            let _ = val_triple(mut p, "STORED", "AS", "DIRECTORIES")
+        } else if !view && p.dialect == "athena" && val_take(mut p, "WITH") {
+            val_sql_options(mut p, false)?
+        } else if !view && !streaming {
+            let before = p.i
+            val_hive_formats(mut p)?
+            if before == p.i { break }
+        } else { break }
+    }
+    if projected_partitions && !val_matches(p, "AS") { fail val_expected(p, "AS") }
+    source
+}
+
+priv fn val_spark_table(mut p: ValParser, prefix: str = "") -> bool fails { ValError } {
+    let spark = val_in_family(p, "databricks")
+    if prefix == "STREAMING" {
+        if val_matches(p, "(") { val_spark_streaming_columns(mut p)? }
+        let _ = val_spark_layout(mut p, .Streaming)?
+        if val_take(mut p, "FLOW") { return val_spark_flow(mut p, true)? }
+        return val_take(mut p, "AS")
+    }
+    if spark && val_matches(p, "(") && (val_next(p) is "SELECT" | "WITH") { return true }
+    let like = val_take(mut p, "LIKE")
+    if like { val_spark_object(mut p)? }
+    else if spark && (val_key(p) is "SHALLOW" | "DEEP" | "CLONE") {
+        if !val_take(mut p, "SHALLOW") { let _ = val_take(mut p, "DEEP") }
+        val_need(mut p, "CLONE")?
+        val_spark_object(mut p)?
+        if val_triple(mut p, "VERSION", "AS", "OF") { val_uint(mut p)? }
+        else if val_triple(mut p, "TIMESTAMP", "AS", "OF") { val_expr(mut p)? }
+    } else if val_matches(p, "(") {
+        if p.dialect == "sparksql" && val_next_is(p, ")") { fail val_expected(p, "a non-empty table schema") }
+        val_columns(mut p)?
+    }
+    let _ = val_spark_layout(mut p, .Table)?
+    if p.dialect == "databricks" && val_take(mut p, "FLOW") { return val_spark_flow(mut p, true)? }
+    val_take(mut p, "AS") || (spark && val_matches(p, "SELECT"))
+}
+
+priv fn val_spark_database(mut p: ValParser) fails { ValError } {
+    let comment = false
+    let location = false
+    let managed = false
+    let collated = false
+    let properties = false
+    loop {
+        if !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            val_ddl_quoted(mut p)?
+        } else if !location && val_take(mut p, "LOCATION") {
+            location = true
+            val_ddl_quoted(mut p)?
+        } else if p.dialect == "sparksql" && !collated && val_pair(mut p, "DEFAULT", "COLLATION") {
+            collated = true
+            val_spark_static_identifier(mut p)?
+        } else if p.dialect != "sparksql" && !managed &&
+            (val_take(mut p, "MANAGEDLOCATION") || val_pair(mut p, "MANAGED", "LOCATION")) {
+            managed = true
+            val_ddl_quoted(mut p)?
+        } else if !properties && val_take(mut p, "WITH") {
+            properties = true
+            if !val_take(mut p, "DBPROPERTIES") { val_need(mut p, "PROPERTIES")? }
+            val_spark_properties(mut p)?
+        } else { break }
+    }
+}
+
+priv fn val_spark_routine(mut p: ValParser, procedure: bool) fails { ValError } {
+    let temporary = p.i >= 2 && (p.t[p.i - 2].upper is "TEMPORARY" | "TEMP")
+    let replace = p.i >= 2 && p.t[p.i - 2].word("REPLACE")
+    let start = p.i
+    val_if_not_exists(mut p)
+    let conditional = p.i != start
+    val_spark_target(mut p, temporary)?
+    if !procedure && val_take(mut p, "AS") {
+        if p.dialect == "databricks" && (val_kind(p, "word") || val_kind(p, "quoted")) {
+            val_name(mut p)?
+        } else { val_ddl_quoted(mut p)? }
+        if val_take(mut p, "USING") {
+            loop {
+                if !(val_key(p) is "JAR" | "FILE" | "ARCHIVE") { fail val_expected(p, "JAR, FILE or ARCHIVE") }
+                p.i += 1
+                val_ddl_quoted(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        return
+    }
+    if conditional && p.dialect == "sparksql" && (temporary || replace) {
+        fail val_expected(p, "a SQL function without IF NOT EXISTS")
+    }
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            if procedure && (val_key(p) is "IN" | "OUT" | "INOUT") { p.i += 1 }
+            val_spark_name_part(mut p)?
+            val_type(mut p)?
+            if procedure { val_spark_descriptors(mut p, .Procedure)? }
+            else { val_spark_descriptors(mut p, .Parameter)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if !procedure && val_take(mut p, "RETURNS") {
+        if val_take(mut p, "TABLE") {
+            if val_matches(p, "(") { val_spark_return_columns(mut p)? }
+        } else { val_type(mut p)? }
+    }
+    let python = false
+    let external = false
+    loop {
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        else if val_take(mut p, "LANGUAGE") {
+            python = !procedure && val_take(mut p, "PYTHON")
+            if !python { val_need(mut p, "SQL")? }
+        } else if !procedure && p.dialect == "databricks" && val_databricks_udf_property(mut p)? {
+            external = true
+        } else if procedure && val_pair(mut p, "SQL", "SECURITY") {
+            val_need(mut p, "INVOKER")?
+        } else if procedure || (!val_take(mut p, "DETERMINISTIC") && !val_pair(mut p, "NOT", "DETERMINISTIC") &&
+            !val_pair(mut p, "CONTAINS", "SQL") && !val_triple(mut p, "READS", "SQL", "DATA")) { break }
+    }
+    if procedure {
+        val_need(mut p, "AS")?
+        if !val_matches(p, "BEGIN") { fail val_expected(p, "BEGIN") }
+        val_body(mut p)?
+    } else if python || (external && val_matches(p, "AS")) {
+        val_need(mut p, "AS")?
+        val_ddl_quoted(mut p)?
+    } else if !external || val_matches(p, "RETURN") {
+        val_need(mut p, "RETURN")?
+        if val_key(p) is "SELECT" | "WITH" | "VALUES" { val_query(mut p)? }
+        else { val_expr(mut p)? }
+    }
+}

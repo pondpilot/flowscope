@@ -1,0 +1,86 @@
+namespace flowscope
+
+// A source and sink share the broker and format grammar. Sources can
+// expose metadata columns, while sinks can declare a key column list.
+priv fn val_materialize_kafka(mut p: ValParser, sink: bool) fails { ValError } {
+    val_need(mut p, "CONNECTION")?
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    let topic = false
+    loop {
+        if !topic && val_take(mut p, "TOPIC") {
+            topic = true
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else if !sink && val_pair(mut p, "START", "OFFSET") {
+            let _ = val_take(mut p, "=")
+            let array = val_take(mut p, "[")
+            val_uint(mut p)?
+            if array {
+                while val_take(mut p, ",") { val_uint(mut p)? }
+                val_need(mut p, "]")?
+            }
+        } else if !sink && val_triple(mut p, "GROUP", "ID", "PREFIX") ||
+            sink && val_pair(mut p, "PROGRESS", "TOPIC") {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else if sink && (val_pair(mut p, "PARTITION", "COUNT") || val_pair(mut p, "REPLICATION", "FACTOR")) {
+            let _ = val_take(mut p, "=")
+            val_uint(mut p)?
+        } else { fail val_expected(p, "Kafka option") }
+        if !val_take(mut p, ",") { break }
+    }
+    if !topic { fail val_expected(p, "TOPIC") }
+    val_need(mut p, ")")?
+    if sink && val_has_pair(p, "KEY", "(") {
+        p.i += 1
+        val_names(mut p)?
+        let _ = val_pair(mut p, "NOT", "ENFORCED")
+    }
+    if val_take(mut p, "KEY") {
+        val_need(mut p, "FORMAT")?
+        val_materialize_format(mut p)?
+        val_need(mut p, "VALUE")?
+        val_need(mut p, "FORMAT")?
+        val_materialize_format(mut p)?
+    } else if val_take(mut p, "FORMAT") { val_materialize_format(mut p)? }
+    if !sink && val_take(mut p, "INCLUDE") {
+        loop {
+            if val_take(mut p, "HEADER") { val_comment_value(mut p)? }
+            else if val_key(p) is "KEY" | "OFFSET" | "TIMESTAMP" | "PARTITION" | "HEADERS" { p.i += 1 }
+            else { fail val_expected(p, "Kafka metadata column") }
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "ENVELOPE") && !val_take(mut p, "UPSERT") && !val_take(mut p, "DEBEZIUM") &&
+        (sink || !val_take(mut p, "NONE")) { fail val_expected(p, "Kafka envelope") }
+}
+
+priv fn val_materialize_format(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "JSON" | "TEXT" | "BYTES" { p.i += 1 }
+    else if val_take(mut p, "REGEX") { val_comment_value(mut p)? }
+    else if val_take(mut p, "CSV") {
+        val_need(mut p, "WITH")?
+        if val_take(mut p, "HEADER") {
+            if val_matches(p, "(") { val_names(mut p)? }
+        } else {
+            val_uint(mut p)?
+            val_need(mut p, "COLUMNS")?
+        }
+        if val_pair(mut p, "DELIMITED", "BY") { val_comment_value(mut p)? }
+    } else if val_key(p) is "AVRO" | "PROTOBUF" {
+        let proto = val_take(mut p, "PROTOBUF")
+        if !proto { val_need(mut p, "AVRO")? }
+        if proto && val_take(mut p, "MESSAGE") { val_comment_value(mut p)? }
+        val_need(mut p, "USING")?
+        if val_take(mut p, "SCHEMA") { val_comment_value(mut p)? }
+        else {
+            val_need(mut p, "CONFLUENT")?
+            val_need(mut p, "SCHEMA")?
+            val_need(mut p, "REGISTRY")?
+            val_need(mut p, "CONNECTION")?
+            val_name(mut p)?
+        }
+    } else { fail val_expected(p, "Kafka format") }
+}

@@ -1,0 +1,167 @@
+namespace flowscope
+
+test "T-SQL view options distinguish materialized and ordinary definitions" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE MATERIALIZED VIEW dbo.mv WITH (DISTRIBUTION=HASH(k, x), FOR_APPEND) AS SELECT k, x FROM src",
+            "CREATE MATERIALIZED VIEW mv WITH (FOR_APPEND, DISTRIBUTION=ROUND_ROBIN) AS SELECT 1 AS k",
+            "ALTER MATERIALIZED VIEW dbo.mv REBUILD",
+            "ALTER MATERIALIZED VIEW [dbo].[a.b] DISABLE",
+            "ALTER VIEW dbo.v(k) WITH VIEW_METADATA AS SELECT x FROM src WITH CHECK OPTION",
+            "CREATE OR ALTER VIEW dbo.[k.v] (k) AS SELECT 1",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS k",
+            "CREATE MATERIALIZED VIEW mv WITH (DISTRIBUTION=REPLICATE) AS SELECT k FROM src",
+            "CREATE MATERIALIZED VIEW mv WITH (DISTRIBUTION=HASH(k+1)) AS SELECT k FROM src",
+            "CREATE MATERIALIZED VIEW mv WITH (FOR_APPEND, FOR_APPEND) AS SELECT 1",
+            "ALTER MATERIALIZED VIEW mv REFRESH",
+            "CREATE VIEW v (k INT) AS SELECT 1",
+            "CREATE VIEW v WITH (DISTRIBUTION=HASH(k)) AS SELECT k FROM src",
+            "CREATE VIEW v AS SELECT k FROM src WITH LOCAL CHECK OPTION",
+            "DROP MATERIALIZED VIEW mv",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL modules distinguish local names, trigger targets and synonym references" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SYNONYM dbo.[orders.by.day] FOR [warehouse].db.dbo.[daily.orders]",
+            "CREATE SYNONYM ..s FOR remote_server...t",
+            "DROP SYNONYM IF EXISTS dbo.s, [dbo.s]",
+            "CREATE TRIGGER [log.tr] ON reporting.dbo.[change.log] AFTER INSERT AS SELECT 1",
+            "CREATE PROC remote_server..dbo.p AS SELECT 1",
+            "CREATE FUNCTION .dbo.f() RETURNS INT AS BEGIN RETURN 1 END",
+            "DROP PROCEDURE ..p, .dbo.q",
+            "DROP TRIGGER tr, [tr.2] ON ALL SERVER",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE SYNONYM db.dbo.item FOR t",
+            "CREATE SYNONYM s FOR a.b.c.d.e",
+            "CREATE TRIGGER db.dbo.tr ON t FOR INSERT AS SELECT 1",
+            "CREATE TRIGGER tr ON server1.db.dbo.t FOR INSERT AS SELECT 1",
+            "CREATE FUNCTION db.dbo.f() RETURNS INT AS BEGIN RETURN 1 END",
+            "DROP TRIGGER tr ON dbo.t",
+            "DROP FUNCTION dbo.f(int)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Routine parameters and CLR functions own their return grammar" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE PROC p @x INT = -1, @u INT = user_value OUTPUT AS SELECT @u",
+            "CREATE PROCEDURE p @a INT = 0x01 WITH EXEC AS SELF AS EXTERNAL NAME [asm].[class].m",
+            "CREATE FUNCTION f() RETURNS TABLE (k INT, x VARCHAR(40)) ORDER (k ASC, x DESC) AS EXTERNAL NAME a.c.m",
+            "CREATE FUNCTION dbo.f() RETURNS TABLE WITH SCHEMABINDING AS RETURN SELECT 1 AS k",
+            "ALTER FUNCTION f(@x INT=DEFAULT) RETURNS INT WITH EXEC AS CALLER AS BEGIN RETURN @x END",
+            "CREATE FUNCTION f() RETURNS @t TABLE (k INT) AS BEGIN RETURN END",
+            "CREATE PROC p AS BEGIN ATOMIC WITH (LANGUAGE=N'us_english', TRANSACTION ISOLATION LEVEL=READ COMMITTED) SELECT 1 END",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE PROC p @x INT=1+1 AS SELECT 1",
+            "CREATE PROC p @x INT OUT READONLY AS SELECT 1",
+            "CREATE PROC p WITH ENCRYPTION, ENCRYPTION AS SELECT 1",
+            "CREATE PROCEDURE p WITH EXECUTE AS 1 AS SELECT 1",
+            "CREATE PROC p AS BEGIN ATOMIC WITH (LANGUAGE=English) SELECT 1 END",
+            "CREATE PROCEDURE p AS BEGIN ATOMIC WITH (DATEFIRST=1, DATEFIRST=2) SELECT 1 END",
+            "CREATE FUNCTION f(x INT) RETURNS INT AS BEGIN RETURN x END",
+            "CREATE FUNCTION f(@x INT OUTPUT) RETURNS INT AS BEGIN RETURN @x END",
+            "CREATE FUNCTION f() RETURNS TABLE WITH EXECUTE AS OWNER AS RETURN SELECT 1 AS k",
+            "CREATE FUNCTION f() RETURNS TABLE (k INT) AS RETURN SELECT 1 AS k",
+            "CREATE FUNCTION f() RETURNS TABLE (k INT) ORDER (k+1) AS EXTERNAL NAME a.b.c",
+            "CREATE FUNCTION f() RETURNS TABLE (k INT) AS EXTERNAL NAME a..c",
+            "CREATE FUNCTION f() RETURNS TABLE AS BEGIN RETURN END",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Trigger actions and notification events use separate vocabularies" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "ALTER TRIGGER tr ON dbo.t WITH EXEC AS OWNER INSTEAD OF INSERT, DELETE AS SELECT 1",
+            "CREATE TRIGGER tr ON ALL SERVER FOR LOGON AS SELECT 1",
+            "CREATE OR ALTER TRIGGER tr ON DATABASE AFTER CREATE_TABLE, DROP_VIEW AS EXTERNAL NAME a.b.c",
+            "CREATE TRIGGER tr ON dbo.t AFTER UPDATE NOT FOR REPLICATION AS BEGIN ATOMIC WITH (TRANSACTION ISOLATION LEVEL=READ UNCOMMITTED) SELECT 1 END",
+            "CREATE EVENT NOTIFICATION e ON SERVER WITH FAN_IN FOR OBJECT_CREATED, DDL_TABLE_EVENTS TO SERVICE 's',N'i'",
+            "CREATE EVENT NOTIFICATION e ON QUEUE db..q FOR ALTER_TABLE TO SERVICE 's','i'",
+            "DROP EVENT NOTIFICATION e1, e2 ON DATABASE",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER TRIGGER tr ON dbo.t BEFORE UPDATE AS SELECT 1",
+            "CREATE TRIGGER tr ON dbo.t AFTER UPDATE OF k AS SELECT 1",
+            "CREATE TRIGGER tr ON t AFTER DELETE, DELETE AS SELECT 1",
+            "CREATE TRIGGER tr ON DATABASE FOR LOGON AS SELECT 1",
+            "CREATE TRIGGER tr ON ALL SERVER AFTER CREATE_BAD AS SELECT 1",
+            "CREATE TRIGGER tr ON ALL SERVER WITH EXECUTE AS OWNER FOR CREATE_TABLE AS SELECT 1",
+            "CREATE TRIGGER tr ON DATABASE FOR OBJECT_CREATED AS SELECT 1",
+            "CREATE EVENT NOTIFICATION e ON DATABASE FOR CREATE_BAD TO SERVICE 's','i'",
+            "CREATE EVENT NOTIFICATION e ON SERVER FOR ALTER_TABLE TO SERVICE 's'",
+            "DROP EVENT NOTIFICATION e ON ALL SERVER",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Partition functions distinguish optional boundaries from empty RANGE lists" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE PARTITION FUNCTION pf(INT) AS RANGE FOR VALUES ()",
+            "CREATE PARTITION FUNCTION pf(INT) AS RANGE LEFT FOR VALUES (1,2,4+1)",
+            "ALTER PARTITION FUNCTION pf() SPLIT",
+            "ALTER PARTITION FUNCTION pf() MERGE RANGE (5)",
+            "DROP PARTITION FUNCTION [pf]",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER PARTITION FUNCTION pf() SPLIT RANGE ()",
+            "ALTER PARTITION FUNCTION pf() SPLIT RANGE (1,2)",
+            "ALTER PARTITION FUNCTION pf() MERGE RANGE (1=1)",
+            "CREATE PARTITION FUNCTION pf(INT) AS RANGE FOR VALUES (1=1)",
+            "DROP PARTITION FUNCTION pf,other",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQL Server and Fabric external function targets have distinct shapes" {
+    for sql in [
+        "CREATE FUNCTION f AS EXTERNAL FUNCTION [svc].[fn]",
+        "ALTER FUNCTION dbo.f(@x INT) AS EXTERNAL FUNCTION svc.fn",
+        "CREATE OR ALTER FUNCTION dbo.f() RETURNS INT AS EXTERNAL FUNCTION fn",
+    ] {
+        check_utility(sql, "fabric")?
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    }
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT AS EXTERNAL NAME a.c.m",
+        "CREATE FUNCTION f(@x INT NULL) RETURNS INT WITH INLINE=ON AS BEGIN RETURN @x END",
+        "ALTER FUNCTION f() RETURNS INT WITH ENCRYPTION AS BEGIN RETURN 1 END",
+    ] {
+        check_utility(sql, "mssql")?
+        assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+    }
+    for sql in [
+        "CREATE FUNCTION .f AS EXTERNAL FUNCTION svc.fn",
+        "CREATE FUNCTION f AS EXTERNAL FUNCTION db.s.fn",
+        "CREATE FUNCTION f RETURNS TABLE AS EXTERNAL FUNCTION svc.fn",
+    ] { assert (try parse_sql_with_dialect(sql, "fabric")).is_err() }
+}
+
+test "SQLFluff module and view extensions are confined to lint recovery" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE VIEW db.dbo.v AS SELECT 1",
+            "CREATE PROCEDURE db.dbo.p AS SELECT 1",
+            "DROP VIEW db.dbo.v",
+            "DROP VIEW IF EXISTS v CASCADE",
+            "DROP VIEW [v] RESTRICT",
+            "CREATE PROC p () AS SELECT 1",
+            "CREATE PROC p (@x INT=NEWID(), @y BIT OUT READONLY) AS SELECT @x",
+            "CREATE PROC p AS BEGIN ATOMIC WITH (DATEFORMAT=dym) SELECT 1 END",
+            "CREATE FUNCTION f(@x INT) RETURNS @t TABLE(k INT) AS RETURN SELECT @x",
+            "CREATE FUNCTION f(@x INT) RETURNS @t TABLE(k INT) AS RETURN (SELECT @x)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}

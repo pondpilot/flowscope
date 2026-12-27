@@ -1,0 +1,281 @@
+namespace flowscope
+
+// A single bracketed FROM element can expose its own table alias.
+// A bracketed query, an entire join and a row label do not do so.
+priv fn st_element_alias(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if start + 3 >= end || t[start].text != "(" || matching_paren(t, start) + 1 != end ||
+        !al_bracketed_member(t, start + 1, end - 1, t.len(), dialect) { return .None }
+    let .Some(element) = al_factor(t, start + 1, end - 1, dialect) else { return .None }
+    if element.next != end - 1 || element.alias is .Some(name) && t[name].depth != t[start + 1].depth ||
+        (element.kind == .Values && am_values_standalone(dialect) &&
+        !element.row_label) { return .None }
+    element.alias
+}
+
+// In T-SQL a table expression can absorb USING(k) as a name and
+// column list. Wrapping a complete FROM element closes that slot.
+priv fn st_mssql_closed_element(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mssql" || start + 2 >= end || t[start].text != "(" ||
+        matching_paren(t, start) + 1 != end { return false }
+    let close = end - 1
+    !st_table_query(t, start + 1, close, dialect) && !st_bracketed_table(t, start, close, dialect) &&
+        !st_mssql_join_expression(t, start, close, dialect)
+}
+
+priv fn st_using_clause(doc: LintInput, source: StSource) -> bool {
+    // st_source already consumes USING if it serves as a T-SQL alias.
+    source.join && source.constraint < source.limit && doc.tokens[source.constraint].word("USING") &&
+        doc.dialect != "clickhouse" &&
+        !(doc.dialect == "duckdb" && am_pair(doc.tokens, source.constraint, source.limit, "USING", "SAMPLE"))
+}
+
+// A USING join merges the two copies of each key. Replacing it with ON is
+// valid only for the first join of this FROM expression, when no consumer
+// depends on the merged columns. A comma starts a new FROM expression.
+priv fn st_using(doc: LintInput, query: StSelect, index: u64, mut issues: Vec<Issue>) {
+    let bases: Map<u64, u64> = []
+    for i in 0..query.sources.len() {
+        let source = query.sources[i]
+        if !source.join {
+            bases.insert(source.root, i)
+            continue
+        }
+        let base = bases.remove(source.root)
+        let at = source.constraint
+        if !st_using_clause(doc, source) { continue }
+        let issue = st_using_issue(doc, at, index)
+        if base is .Some(left) {
+            let edits = st_using_edits(doc, query, left, i)
+            st_fix(mut issue, doc.tokens[at].span(), "safe", move edits)
+        }
+        issues.push(move issue)
+    }
+}
+
+priv fn st_using_issue(doc: LintInput, at: u64, index: u64) -> Issue {
+    let issue = st_issue(doc, index, "LINT_ST_007")
+    issue.span = .Some(doc.tokens[at].span())
+    move issue
+}
+
+priv fn st_using_name(doc: LintInput, source: StSource, target: Span) -> str {
+    if source.name.is_empty() && !source.derived &&
+        st_element_alias(doc.tokens, source.start, source.constraint, doc.dialect) is .Some(alias) {
+        let name = doc.tokens[alias]
+        if name.ident() && lint_matches_literal_token(doc, name) && al_rf_binding_visible(doc, name.span(), target) &&
+            !lint_value_table_function(doc.tokens, source, doc.dialect) { return name.text.clone() }
+        return ""
+    }
+    if source.name.is_empty() || source.end <= source.start || source.offset_alias || source.values_alias { return "" }
+    // A transformation creates a new relation. Its input's qualifier
+    // need not be visible at the join.
+    if st_before_transform(doc.tokens, source.start, source.constraint, doc.dialect) < source.constraint { return "" }
+    // A value table function supplies a column alias, which cannot be
+    // used as a table qualifier in a synthesized ON condition.
+    if lint_value_table_function(doc.tokens, source, doc.dialect) { return "" }
+    // A literal USING clause can join a generated table. Its qualifier is
+    // copied into the replacement, so check its origin separately from the
+    // edit range. A literal alias is sufficient even on a templated source.
+    let name = doc.tokens[source.end - 1]
+    let binding = if source.aliased { name.span() } else { st_span(doc.tokens, source.start, source.end) }
+    if !al_rf_binding_visible(doc, binding, target) { return "" }
+    if name.kind == "string" {
+        if !source.aliased || !lint_matches_literal_token(doc, name) || !st_bare_qualifier(source.name, doc.dialect) {
+            return ""
+        }
+        return source.name.clone()
+    }
+    if name.ident() && unquote(name.text) == source.name {
+        // The row list can take SELECT as its second label and AS can
+        // itself be a label. Neither can introduce a bare column path.
+        if doc.dialect == "databricks" && (name.word("AS") || name.word("SELECT")) { return "" }
+        if !lint_matches_literal_token(doc, name) { return "" }
+        if !source.aliased && name.kind == "quoted" && doc.dialect != "generic" {
+            // A quoted BigQuery path has an implicit alias consisting of
+            // its last component. Only emit it if it's a legal bare name.
+            let label = if doc.dialect == "bigquery" {
+                al_table_label(doc, AlTableName { index: source.end - 1, inferred: true })
+            } else { st_reference_part(name, doc.dialect) }
+            if !st_bare_qualifier(label, doc.dialect) { return "" }
+            return move label
+        }
+        return name.text.clone()
+    }
+    if !lint_is_literal(doc, st_span(doc.tokens, source.start, source.end)) || !st_bare_qualifier(source.name, doc.dialect) {
+        return ""
+    }
+    source.name.clone()
+}
+
+priv fn st_bare_qualifier(name: str, dialect: str) -> bool {
+    rf_naked_name(name, dialect) && (rf_keyword_mask(RF_KEYWORDS, upper(name)) & (rf_dialect_bit(dialect) << 32)) == 0
+}
+
+priv fn st_using_qualifier_key(qualifier: str, dialect: str) -> str {
+    let name = unquote(qualifier)
+    al_rf_identifier_key(name, name != qualifier, dialect)
+}
+
+// MySQL and MariaDB can distinguish table aliases by case. Their column
+// names are case-insensitive, including names delimited with backticks.
+priv fn st_using_column_key(token: Token, dialect: str) -> str {
+    if dialect_family(dialect) == "mysql" { return unicode_lower(unquote(token.text)) }
+    // Fabric warehouses can use a case-insensitive collation. A
+    // potential match is enough to veto an edit, even for [names].
+    if dialect == "fabric" { return al_prefix(token, "dialect", "mssql") }
+    al_prefix(token, "dialect", dialect)
+}
+
+priv fn st_using_edits(doc: LintInput, query: StSelect, base: u64, joined: u64) -> Vec<IssuePatchEdit> {
+    let source = query.sources[joined]
+    // A parenthesized FROM list can hide both participating table
+    // names from the SELECT. A bracketed JOIN target can expose them
+    // as separate elements, even through redundant parentheses.
+    if source.nested && doc.dialect != "generic" {
+        let exposed = query.sources.any { parent =>
+            parent.join && parent.start < source.start && source.constraint < parent.close &&
+                st_wrapped_target(doc.tokens, parent, doc.dialect) &&
+                !st_anonymous_group(doc.tokens, parent, query.tail, doc.dialect)
+        }
+        if !exposed { return [] }
+    }
+    // In DuckDB the last ASOF key is an inequality. A conjunction
+    // of equalities would change which rows can match.
+    let operator = query.sources[base].limit
+    if doc.dialect == "duckdb" && operator < source.start && doc.tokens[operator].word("ASOF") { return [] }
+    let at = source.constraint
+    let left = st_using_name(doc, query.sources[base], doc.tokens[at].span())
+    let right = st_using_name(doc, source, doc.tokens[at].span())
+    if left.is_empty() || right.is_empty() || at + 1 >= source.limit || doc.tokens[at + 1].text != "(" { return [] }
+    // Qualifying a self-join with two identical names would produce a
+    // tautology instead of identifying each side of the join.
+    if st_using_qualifier_key(left, doc.dialect) == st_using_qualifier_key(right, doc.dialect) { return [] }
+    let close = matching_paren(doc.tokens, at + 1)
+    // PostgreSQL can name the merged columns with USING (...) AS alias.
+    // There is no equivalent alias to attach to an ON predicate.
+    if close + 1 != source.limit || st_comments(doc.sql, doc.tokens, at, close + 1) { return [] }
+    let keys: Set<str> = []
+    let columns: Vec<str> = []
+    let i = at + 2
+    while i < close {
+        if !doc.tokens[i].ident() || (i + 1 < close && doc.tokens[i + 1].text != ",") { return [] }
+        let key = st_using_column_key(doc.tokens[i], doc.dialect)
+        let _ = keys.insert(move key)
+        let field = doc.tokens[i].text
+        columns.push("$left.$field = $right.$field")
+        i += 2
+    }
+    if keys.is_empty() || st_uses_merged_key(doc, query, source, keys) { return [] }
+    // A closing parenthesis can touch the next clause. Its replacement
+    // ends in a column name, which must stay separate from that keyword.
+    let t = doc.tokens
+    let replacement = if at > 0 && t[at - 1].end == t[at].start && t[at - 1].ident() { " ON " } else { "ON " }
+    replacement.push(std.text.join(columns, " AND "))
+    if close + 1 < t.len() && t[close].end == t[close + 1].start && t[close + 1].ident() { replacement.push(" ") }
+    [st_edit(st_span(t, at, close + 1), move replacement)]
+}
+
+priv fn st_uses_merged_key(doc: LintInput, query: StSelect, source: StSource, keys: Set<str>) -> bool {
+    // A bare DuckDB FROM has an implicit SELECT *.
+    if doc.tokens[query.at].word("FROM") { return true }
+    if query.projection_end < query.from_at && doc.tokens[query.projection_end].word("EXCLUDE") &&
+        st_uses_key(doc, query.projection_end + 1, query.from_at, keys) { return true }
+    for (a, b) in st_modifier_exprs(doc.tokens, query, doc.dialect) {
+        if st_uses_key(doc, a, b, keys) { return true }
+    }
+    for item in query.items {
+        if doc.tokens[item.expr_start].text == "*" {
+            // A wildcard still exposes any USING key not excluded explicitly.
+            let except = item.expr_start + 1
+            if except + 1 >= item.expr_end || !doc.tokens[except].word("EXCEPT") ||
+                doc.tokens[except + 1].text != "(" { return true }
+            let end = std.num.min(item.expr_end, matching_paren(doc.tokens, except + 1))
+            let excluded: Set<str> = []
+            let i = except + 2
+            while i < end {
+                let stop = am_item_end(doc.tokens, i, end, doc.dialect)
+                // EXCEPT (key.field) drops only the field, not the key.
+                if stop == i + 1 && doc.tokens[i].ident() {
+                    let _ = excluded.insert(st_using_column_key(doc.tokens[i], doc.dialect))
+                }
+                i = stop + 1
+            }
+            for name in keys.items_view() {
+                if !excluded.contains(name) { return true }
+            }
+            // REPLACE expressions following EXCEPT can still read a key.
+            if end < item.expr_end && st_uses_key(doc, end + 1, item.expr_end, keys) { return true }
+        } else if st_uses_key(doc, item.expr_start, item.expr_end, keys) { return true }
+    }
+    for join in query.sources {
+        // An alias on the entire join exposes its output as a relation,
+        // including through qualified wildcards and positional alias lists.
+        if source.nested && join.start < source.start && source.constraint < join.close &&
+            doc.tokens[join.start].text == "(" && (join.aliased ||
+                st_before_transform(doc.tokens, join.start, join.constraint, doc.dialect) < join.constraint) { return true }
+        // A later PIVOT, UNPIVOT or MATCH_RECOGNIZE can consume the
+        // entire joined row, even without naming the merged key.
+        if join.order_root == source.order_root && join.constraint > source.constraint && join.constraint < join.limit &&
+            st_before_transform(doc.tokens, join.constraint, join.limit, doc.dialect) < join.limit { return true }
+        // NATURAL re-merges every shared name, including potential USING
+        // keys. The source range ends at the following join's first word.
+        if join.order_root == source.order_root && join.limit >= source.limit && join.limit < query.tail &&
+            doc.tokens[join.limit].word("NATURAL") { return true }
+        // Arguments to a table function are references too. A later
+        // UNNEST(key) can consume the single column produced by USING.
+        if st_table_arguments(doc.tokens, join) is .Some((a, b)) && st_uses_key(doc, a, b, keys) { return true }
+        if st_match_condition(doc.tokens, join) is .Some(match_range) &&
+            st_uses_key(doc, match_range.start, match_range.end, keys) { return true }
+        if join.derived && join.start > source.start && join.close < join.constraint && (doc.dialect == "duckdb" ||
+            (doc.tokens[join.start - 1].upper is "LATERAL" | "APPLY")) &&
+            st_uses_key(doc, join.start, join.close + 1, keys) { return true }
+        if join.constraint >= join.limit { continue }
+        if doc.tokens[join.constraint].word("USING") {
+            // A later USING may merge any key from the whole left flank.
+            if join.order_root != source.order_root || join.constraint <= source.constraint { continue }
+        }
+        if st_uses_key(doc, join.constraint + 1, join.limit, keys) { return true }
+    }
+    st_uses_key(doc, query.tail, query.argument_end ?? query.end, keys)
+}
+
+priv fn st_uses_key(doc: LintInput, start: u64, end: u64, keys: Set<str>) -> bool {
+    let t = doc.tokens
+    let child = start
+    let locals = st_with_names(t, start, end, doc.dialect)
+    let skip = start
+    for at in start..end {
+        if at < skip { continue }
+        skip = st_wildcard_names_end(t, start, at, end, doc.dialect, true)
+        if at < skip || locals.declarations.contains(at) || locals.references.contains(at) { continue }
+        let i = at + 1
+        // A nested SELECT expands its own wildcard, but a bare name in
+        // it can still bind to the outer USING key through correlation.
+        if at >= child && t[at].text == "(" && i < end && st_query_start(t, i, end, doc.dialect) {
+            child = matching_paren(t, at)
+        }
+        if at >= child {
+            // COUNT(*) counts rows. A wildcard passed to a constructor
+            // or a DuckDB COLUMNS selector can expand every result column.
+            if t[at].text == "*" && at > start && t[at - 1].text == "(" &&
+                !(at >= start + 2 && t[at - 2].word("COUNT") && i < end && t[i].text == ")") { return true }
+            if doc.dialect == "duckdb" && t[at].word("COLUMNS") && i < end && t[i].text == "(" &&
+                (at == start || t[at - 1].text != ".") &&
+                !(i + 3 < end && t[i + 1].ident() && t[i + 2].text == "." && t[i + 3].text == "*") { return true }
+        }
+        let quoted = i < end && t[i].text == "." && st_string_identifier(t[at], doc.dialect)
+        let variable_value = at >= start + 2 && locals.declarations.contains(at - 2)
+        if (!t[at].ident() && !quoted) || (at > start && !variable_value && (t[at - 1].upper is "." | "::" | "AS")) ||
+            (i < end && t[i].text == "(") { continue }
+        // A T-SQL parameter can prefix a reference but is absent
+        // from its name parts. The first identifier can still be a key.
+        if i < end && t[i].text == "." && dialect_family(doc.dialect) == "mssql" && al_rf_parameter(t[at], doc.dialect) {
+            let stop = st_qualified_end(t, at, end, doc.dialect)
+            if al_rf_mssql_components(t, at, stop, doc.dialect) is .Some(parts) && !parts.is_empty() &&
+                keys.contains(st_using_column_key(t[parts[0]], doc.dialect)) { return true }
+        }
+        // A bare key and a struct access both depend on the merged column.
+        if keys.contains(st_using_column_key(t[at], doc.dialect)) { return true }
+    }
+    false
+}

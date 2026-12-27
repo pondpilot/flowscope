@@ -1,0 +1,432 @@
+namespace flowscope
+
+test "AL01 treats Oracle tables as implicit and Spark column lists as alias expressions" {
+    let sql = "SELECT u.id label FROM users u"
+    let aliases = al_test_config(sql, "oracle", .Null)
+    assert aliases.len() == 1 && aliases[0].code == "LINT_AL_002"
+    assert al_test_fix(sql, aliases[0]) == "SELECT u.id AS label FROM users u"
+    let columns = "SELECT * FROM (VALUES (1, 2)) (a, b)"
+    let issues = al_test(columns, "sparksql", "LINT_AL_001")
+    assert issues.len() == 1
+    let fixed = al_test_fix(columns, issues[0])
+    assert fixed == "SELECT * FROM (VALUES (1, 2)) AS (a, b)"
+    assert al_test(fixed, "sparksql", "LINT_AL_001").is_empty()
+}
+
+test "AL01 removing AS preserves indentation and comments" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"}}}"#)?
+    for gap in ["\n    ", "\r\n  ", " /* table */ "] {
+        let sql = "SELECT t.id FROM tab${gap}AS t"
+        let issues = al_test_config(sql, "ansi", config)
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_001"
+        assert al_test_fix(sql, issues[0]) == "SELECT t.id FROM tab${gap}t"
+    }
+}
+
+test "AL05 distinguishes whole row references from unrelated column aliases" {
+    for dialect in ["postgres", "redshift"] {
+        for expr in ["t", "to_jsonb(t)", "row_to_json(t.*)"] {
+            assert al_test("SELECT $expr FROM users AS t", dialect, "LINT_AL_005").is_empty()
+        }
+        assert al_test("SELECT id AS t FROM users AS t", dialect, "LINT_AL_005").len() == 1
+    }
+    assert al_test("SELECT f(t) FROM users AS t", "ansi", "LINT_AL_005").len() == 1
+    assert al_test("SELECT 1 FROM users AS u FOR UPDATE OF u", "postgres", "LINT_AL_005").is_empty()
+}
+
+test "AL05 only removes an unused declaration in the owning SELECT" {
+    let nested = "SELECT 1 FROM orders AS o WHERE EXISTS (SELECT 1 FROM o WINDOW w AS (ORDER BY o.id))"
+    let issues = al_test(nested, "postgres", "LINT_AL_005")
+    assert issues.len() == 1
+    assert al_test_fix(nested, issues[0]) == nested.replace("orders AS o", "orders")
+    let correlated = nested.replace("FROM o WINDOW", "FROM other WINDOW")
+    assert al_test(correlated, "postgres", "LINT_AL_005").is_empty()
+    let joined = "SELECT sub.id FROM users AS x CROSS JOIN (SELECT a.id FROM a UNION ALL SELECT x.id FROM b AS x) AS sub"
+    let outer = al_test(joined, "ansi", "LINT_AL_005")
+    assert outer.len() == 1
+    assert al_test_fix(joined, outer[0]) == joined.replace("users AS x", "users")
+}
+
+test "AL05 protects column lists and required table function aliases per branch" {
+    let columns = "SELECT x FROM foo AS f(x) CROSS JOIN bar AS b"
+    let issues = al_test(columns, "postgres", "LINT_AL_005")
+    assert issues.len() == 1
+    assert al_test_fix(columns, issues[0]) == "SELECT x FROM foo AS f(x) CROSS JOIN bar"
+    let sql = "SELECT 1 FROM numbers(2) AS x UNION ALL SELECT t.id FROM numbers(4) AS y, users AS t"
+    let click = al_test(sql, "clickhouse", "LINT_AL_005")
+    assert click.len() == 1
+    assert al_test_fix(sql, click[0]) == sql.replace(" AS x", "")
+    assert al_test(sql, "ansi", "LINT_AL_005").len() == 2
+    let array = "SELECT x FROM numbers(3) AS n ARRAY JOIN [1,2] AS x"
+    let array_issues = al_test(array, "clickhouse", "LINT_AL_005")
+    assert array_issues.len() == 1 && al_test_fix(array, array_issues[0]) == array.replace(" AS n", "")
+}
+
+test "AL09 reports a case change at the reference without removing the alias" {
+    let sql = "SELECT t.name AS Name, t.id AS id FROM users AS t"
+    let issues = al_test(sql, "ansi", "LINT_AL_009")
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 7, end: 8 })
+    assert issues[0].autofix.is_none()
+    assert al_test_fix(sql, issues[1]) == "SELECT t.name AS Name, t.id FROM users AS t"
+    assert al_test(sql, "clickhouse", "LINT_AL_009").len() == 1
+}
+
+test "AL07 expands correlated references without changing sibling or shadowed qualifiers" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let main = "SELECT t.id FROM users AS t WHERE EXISTS (SELECT 1 FROM logs WHERE logs.id = t.id)"
+    let branch = " UNION ALL SELECT t.id FROM orders AS t"
+    let issues = al_test_config("$main$branch", "postgres", config)
+    issues.retain { issue => issue.code == "LINT_AL_007" }
+    assert issues.len() == 2
+    assert al_test_fix("$main$branch", issues[0]) ==
+        "SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM logs WHERE logs.id = users.id)$branch"
+    assert al_test_fix("$main$branch", issues[1]) == "$main UNION ALL SELECT orders.id FROM orders"
+    let nested = "SELECT t.id, (SELECT t.id FROM orders AS t) FROM users AS t"
+    let inner = al_test_config(nested, "postgres", config)
+    inner.retain { issue => issue.code == "LINT_AL_007" }
+    assert inner.len() == 2
+    assert al_test_fix(nested, inner[0]) == "SELECT users.id, (SELECT t.id FROM orders AS t) FROM users"
+    assert al_test_fix(nested, inner[1]) == "SELECT t.id, (SELECT orders.id FROM orders) FROM users AS t"
+    let row = "SELECT row_to_json(t) AS payload FROM users AS t"
+    let whole = al_test_config(row, "postgres", config)
+    assert whole.len() == 1 && al_test_fix(row, whole[0]) == "SELECT row_to_json(users) AS payload FROM users"
+}
+
+test "AL07 refuses unsafe expansion into column lists, comments or captured correlated names" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for sql in [
+        "SELECT t.id FROM users AS t(id)",
+        "SELECT t.id FROM users /* retained */ AS t",
+        "SELECT t.id FROM users AS t WHERE EXISTS (SELECT t.id FROM users)",
+    ] {
+        let findings = al_test_config(sql, "postgres", config)
+        findings.retain { issue => issue.code == "LINT_AL_007" }
+        assert findings.len() == 1 && findings[0].autofix.is_none()
+    }
+    let call = al_test_config("SELECT n FROM generate_series(1, 3) AS n", "postgres", config)
+    assert !(call.any { issue => issue.code == "LINT_AL_007" })
+}
+
+test "AL07 cannot copy generated table names or rewrite generated references" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let tmpl = std.json.Value.parse(r#"{"mode":"jinja","context":{"source":"users","alias":"t"}}"#)?
+    for raw in ["SELECT t.id FROM {{ source }} AS t", "SELECT t.id FROM db.{{ source }} AS t",
+                "SELECT {{ alias }}.id FROM users AS t"] {
+        let errors: Vec<Issue> = []
+        let map = TemplateSourceMap { track: true }
+        let sql = tmpl_render(raw, tmpl, mut errors, mut map)
+        assert errors.is_empty()
+        let doc = LintInput { sql: sql.clone(), dialect: "ansi", tokens: lex(sql, "ansi"),
+                              spans: statement_spans(sql, "ansi"), config: config.clone(),
+                              source_map: map, is_templated: true }
+        let issues: Vec<Issue> = []
+        lint_al(doc, mut issues)
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_007" && issues[0].autofix.is_none()
+    }
+}
+
+test "T-SQL compound assignments do not require output aliases" {
+    for op in ["+", "-", "*", "/", "%", "&", "^", "|"] {
+        let sql = "SELECT @total $op= amount, @id = t.id FROM payments AS t"
+        assert al_test_config(sql, "mssql", .Null).is_empty()
+    }
+    let expr = "SELECT id, @total + amount FROM payments"
+    assert al_test(expr, "mssql", "LINT_AL_003").len() == 1
+}
+
+test "ClickHouse array join arguments reference the source without creating a table alias" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let sql = "SELECT e, o FROM users AS t LEFT ARRAY JOIN t.arr AS e, t.other AS o"
+    assert al_test_config(sql, "clickhouse", .Null).is_empty()
+    let issues = al_test_config(sql, "clickhouse", config)
+    assert issues.len() == 1 && issues[0].code == "LINT_AL_007"
+    assert al_test_fix(sql, issues[0]) == "SELECT e, o FROM users LEFT ARRAY JOIN users.arr AS e, users.other AS o"
+    let join = " INNER JOIN another AS a ON t.id = a.id"
+    assert al_test_config("$sql$join", "clickhouse", .Null).is_empty()
+    let remove = "SELECT x FROM numbers(3) AS n ARRAY JOIN [1, 2] AS x"
+    let finding = al_test_config(remove, "clickhouse", .Null)
+    assert finding.len() == 1 && finding[0].code == "LINT_AL_005"
+    let fixed = al_test_fix(remove, finding[0])
+    assert fixed == "SELECT x FROM numbers(3) ARRAY JOIN [1, 2] AS x"
+    assert al_test_config(fixed, "clickhouse", .Null).is_empty()
+}
+
+test "AL03 counts projection items independently in set branches, CTEs and derived tables" {
+    let code = "LINT_AL_003"
+    assert al_test("SELECT upper(a) FROM t UNION ALL SELECT count(*) FROM b", "ansi", code).is_empty()
+    let sql = "SELECT x FROM (SELECT a + b, 42, foo FROM tbl) AS d"
+    let issues = al_test(sql, "ansi", code)
+    assert issues.len() == 2
+    for i in 0..issues.len() {
+        let .Some(span) = issues[i].span else { assert false }
+        assert sql[span.start..span.end] == if i == 0 { "a + b" } else { "42" }
+        assert issues[i].autofix.is_none()
+    }
+    let cte = "WITH d(x, y, z) AS (SELECT a + b, 42, foo FROM tbl) SELECT x FROM d"
+    assert al_test(cte, "ansi", code).is_empty()
+    let strict = std.json.Value.parse(r#"{"ruleConfigs":{"AL03":{"allow_scalar":false}}}"#)?
+    assert al_test_config("SELECT max(id) FROM users", "ansi", strict).len() == 1
+}
+
+test "AL04 compares local declarations then the immediate parent with case intact" {
+    let code = "LINT_AL_004"
+    let sql = "SELECT 1 FROM users AS x JOIN events AS x ON true JOIN log AS y ON true JOIN notes AS y ON true"
+    let issues = al_test(sql, "ansi", code)
+    assert issues.len() == 2
+    let first = sql.find("x ON")?
+    let second = sql.rfind("y ON")?
+    assert issues[0].span == .Some(Span { start: first, end: first + 1 })
+    assert issues[1].span == .Some(Span { start: second, end: second + 1 })
+    assert al_test("SELECT 1 FROM users AS x JOIN events AS X ON true", "ansi", code).is_empty()
+    let child = "SELECT 1 FROM users AS x WHERE EXISTS (SELECT 1 FROM widgets AS x)"
+    let dup = al_test(child, "ansi", code)
+    let parent = child.find("x WHERE")?
+    assert dup.len() == 1 && dup[0].span == .Some(Span { start: parent, end: parent + 1 })
+    let grandchild = child.replace("EXISTS (", "EXISTS (SELECT 1 FROM s WHERE EXISTS (")
+    assert al_test("$grandchild)", "ansi", code).is_empty()
+}
+
+test "AL05 fixes only the unused name even when a sibling uses the same spelling" {
+    let query = "SELECT 't1.x' AS label FROM tbl AS t1 /* keep t1.id */ UNION ALL SELECT t1.label FROM items AS t1"
+    let issues = al_test(query, "ansi", "LINT_AL_005")
+    assert issues.len() == 1
+    assert al_test_fix(query, issues[0]) == query.replace("tbl AS t1", "tbl")
+    let same = "SELECT id FROM foo AS foo"
+    let alias = al_test(same, "ansi", "LINT_AL_005")
+    assert alias.len() == 1 && al_test_fix(same, alias[0]) == "SELECT id FROM foo"
+}
+
+test "AL08 reports the first element's line for repeated quoted and unquoted output names" {
+    let query = "SELECT\n    x\n        AS foo,\n    a AS \"Foo\",\n    t.FOO\nFROM t"
+    let issues = al_test(query, "postgres", "LINT_AL_008")
+    assert issues.len() == 2
+    assert issues[0].message == "Reuse of column alias '\"Foo\"' from line 2."
+    assert issues[1].message == "Reuse of column alias 'FOO' from line 2."
+    let sql = "SELECT a AS [x], b AS x, c AS [X] FROM t"
+    assert al_test(sql, "mssql", "LINT_AL_008").len() == 1
+}
+
+test "AL09 distinguishes a T-SQL alias assignment from equality and preserves comments" {
+    let code = "LINT_AL_009"
+    let sql = "SELECT id = t.id FROM users AS t"
+    let assignment = al_test(sql, "mssql", code)
+    assert assignment.len() == 1 && al_test_fix(sql, assignment[0]) == "SELECT t.id FROM users AS t"
+    for dialect in ["ansi", "postgres", "generic"] {
+        assert al_test("SELECT id = id FROM users", dialect, code).is_empty()
+    }
+    assert al_test("SELECT (id) AS id FROM users", "ansi", code).is_empty()
+    for expr in ["id /* retained */ AS id", "id = /* retained */ t.id"] {
+        let findings = al_test("SELECT $expr FROM users AS t", "mssql", code)
+        assert findings.len() == 1 && findings[0].autofix.is_none()
+    }
+}
+
+test "Teradata SEL has independent derived and outer alias scopes" {
+    let sql = "SEL id FROM (SEL x FROM t q) x"
+    let aliases = al_test(sql, "teradata", "LINT_AL_001")
+    assert aliases.len() == 2
+    let unused = al_test(sql, "teradata", "LINT_AL_005")
+    assert unused.len() == 1 && al_test_fix(sql, unused[0]) == "SEL id FROM (SEL x FROM t) x"
+    let table = "SELECT id FROM (sel) AS t"
+    assert al_test(table, "postgres", "LINT_AL_005").len() == 1
+}
+
+test "AL07 preserves implicit output labels and ORDER BY names while expanding whole rows" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for (sql, fixed) in [
+        ("SELECT id t FROM users AS t", "SELECT id t FROM users"),
+        ("SELECT t.id, id AS t FROM users AS t ORDER BY t", "SELECT users.id, id AS t FROM users ORDER BY t"),
+        ("SELECT DISTINCT t FROM users AS t", "SELECT DISTINCT users FROM users"),
+        ("SELECT t.id, (SELECT id t FROM lineitems) FROM users AS t",
+         "SELECT users.id, (SELECT id t FROM lineitems) FROM users"),
+        ("SELECT id FROM users AS t FOR UPDATE OF t", "SELECT id FROM users FOR UPDATE OF users"),
+    ] {
+        let issues = al_test_config(sql, "postgres", config)
+        issues.retain { issue => issue.code == "LINT_AL_007" }
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == fixed
+    }
+}
+
+test "AL07 leaves conflicting table bindings diagnostic only" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let sql = "SELECT t.id FROM users AS t JOIN orders AS t ON t.id = t.id"
+    let issues = al_test_config(sql, "postgres", config)
+    issues.retain { issue => issue.code == "LINT_AL_007" }
+    assert issues.len() == 2
+    for issue in issues { assert issue.autofix.is_none() }
+    let captured = "SELECT t.id FROM users AS t JOIN orders AS users ON users.id = t.id"
+    let aliases = al_test_config(captured, "postgres", config)
+    aliases.retain { issue => issue.code == "LINT_AL_007" }
+    assert aliases.len() == 2 && aliases[0].autofix.is_none()
+}
+
+test "AL05 sees qualifiers inside expressions, arrays and aggregate ordering" {
+    for expr in ["x.a IS TRUE", "x.a LIKE x.b", "ARRAY[x.a]", "(x.b, 1)", "x.arr[i]", "EXTRACT(YEAR FROM x.d)",
+                 "STRING_AGG(a ORDER BY x.b)", "x.d AT TIME ZONE 'UTC'"] {
+        let sql = "SELECT $expr AS result FROM tab AS x"
+        assert al_test(sql, "postgres", "LINT_AL_005").is_empty()
+        let unused = sql.replace("tab AS x", "tab AS y")
+        let issues = al_test(unused, "postgres", "LINT_AL_005")
+        assert issues.len() == 1 && al_test_fix(unused, issues[0]) == unused.replace("tab AS y", "tab")
+    }
+}
+
+test "AL02 and AL08 distinguish parameterized casts from projection commas and comparison operators" {
+    for (dialect, typ) in [
+        ("hive", "MAP<STRING, INT>"), ("hive", "UNIONTYPE<STRING, INT>"),
+        ("flink", "ROW<id INT, txt STRING>"), ("flink", "STRUCTURED<id INT, txt STRING>"),
+        ("bigquery", "STRUCT<id INT64, txt STRING>"),
+    ] {
+        let explicit = "SELECT data::$typ AS label, val AS label FROM tab"
+        assert al_test(explicit, dialect, "LINT_AL_002").is_empty()
+        assert al_test(explicit, dialect, "LINT_AL_003").is_empty()
+        assert al_test(explicit, dialect, "LINT_AL_008").len() == 1
+        let sql = "SELECT data::$typ label, val AS label FROM tab"
+        let issues = al_test(sql, dialect, "LINT_AL_002")
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == explicit
+    }
+    let ordinary = "SELECT map < x AS flag, y > z AS flag FROM tab"
+    assert al_test(ordinary, "hive", "LINT_AL_008").len() == 1
+    assert al_test("SELECT map < x, y > z FROM tab", "hive", "LINT_AL_003").len() == 2
+}
+
+test "AL02 separates adjacent aliases without changing literals or comments" {
+    for (sql, fixed) in [
+        ("SELECT sum(id)n FROM tab", "SELECT sum(id) AS n FROM tab"),
+        ("SELECT id/* hi */label FROM tab", "SELECT id/* hi */ AS label FROM tab"),
+        ("SELECT id\"label\" FROM tab", "SELECT id AS \"label\" FROM tab"),
+    ] {
+        let issues = al_test(sql, "ansi", "LINT_AL_002")
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == fixed
+        assert al_test(fixed, "ansi", "LINT_AL_002").is_empty()
+    }
+    let alias = "SELECT id 'label' FROM tab"
+    for dialect in ["mysql", "bigquery", "snowflake", "sparksql"] {
+        let issues = al_test(alias, dialect, "LINT_AL_002")
+        assert issues.len() == 1 && al_test_fix(alias, issues[0]) == "SELECT id AS 'label' FROM tab"
+        assert al_test("SELECT DATE '2025-01-01' FROM tab", dialect, "LINT_AL_002").is_empty()
+    }
+    assert al_test("SELECT 'a' 'b' FROM tab", "mysql", "LINT_AL_002").is_empty()
+    assert al_test(alias, "postgres", "LINT_AL_002").is_empty()
+}
+
+test "AL02 implicit aliasing deletes AS and one space token at document offsets" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL02":{"aliasing":"implicit"}}}"#)?
+    for (sql, fixed) in [
+        ("SELECT 1; SELECT sum(id)AS n FROM t", "SELECT 1; SELECT sum(id)n FROM t"),
+        ("SELECT col AS/*name*/ alias FROM t", "SELECT col /*name*/alias FROM t"),
+        ("SELECT col AS /*name*/ alias FROM t", "SELECT col /*name*/ alias FROM t"),
+        ("SELECT col AS\r\n  alias FROM t", "SELECT col \r\nalias FROM t"),
+        ("SELECT col AS --name\n    alias FROM t", "SELECT col --name\n    alias FROM t"),
+    ] {
+        let issues = al_test_config(sql, "postgres", config)
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_002"
+        let start = sql.find("AS")?
+        assert issues[0].span == .Some(Span { start, end: start + 2 })
+        let .Some(fix) = issues[0].autofix else {
+            assert false
+            return
+        }
+        assert lint_edit_offset(issues[0], fix) == .Some(0)
+        assert al_test_fix(sql, issues[0]) == fixed
+    }
+}
+
+test "AL01 recognizes parenthesized TABLE queries without inventing a table alias" {
+    for dialect in ["postgres", "redshift", "duckdb", "greenplum", "materialize"] {
+        for body in ["TABLE q", "(TABLE q) UNION TABLE r"] {
+            let sql = "SELECT * FROM ($body)"
+            let tokens = lex(sql, dialect)
+            let .Some(factor) = al_factor(tokens, 3, tokens.len(), dialect) else {
+                assert false
+                return
+            }
+            assert factor.kind == .Derived && factor.start == 3 && factor.alias.is_none()
+            assert al_test(sql, dialect, "LINT_AL_001").is_empty()
+        }
+    }
+    let call = lex("TABLE(fn()) t", "snowflake")
+    let .Some(factor) = al_factor(call, 0, call.len(), "snowflake") else {
+        assert false
+        return
+    }
+    assert factor.kind == .TableFunction && factor.alias.is_some()
+}
+
+test "AL01 and AL05 leave physical distribution clauses intact after a CTAS" {
+    for (dialect, suffix) in [
+        ("greenplum", "DISTRIBUTED RANDOMLY"), ("greenplum", "DISTRIBUTED BY (changed)"),
+        ("vertica", "SEGMENTED BY hash(changed) ALL NODES"), ("vertica", "UNSEGMENTED ALL NODES"),
+    ] {
+        let sql = "CREATE TABLE changed_rows AS SELECT a IS DISTINCT FROM b AS changed FROM src $suffix"
+        assert al_test_config(sql, dialect, .Null).is_empty()
+        let aliased = sql.replace("FROM src", "FROM src s")
+        let reports = al_test(aliased, dialect, "LINT_AL_001")
+        assert reports.len() == 1
+        assert al_test_fix(aliased, reports[0]) == sql.replace("FROM src", "FROM src AS s")
+    }
+    let union = "CREATE TABLE dst AS SELECT x FROM src UNION ALL SELECT f(y) DISTRIBUTED RANDOMLY"
+    assert al_test(union, "greenplum", "LINT_AL_002").is_empty()
+}
+
+test "AL02 treats Db2 labeled durations and Vertica multi-column output as expressions" {
+    let sql = "SELECT CURRENT_DATE + n YEARS, created_at FROM events"
+    assert al_test(sql, "db2", "LINT_AL_002").is_empty()
+    assert al_test(sql, "db2", "LINT_AL_003").len() == 1
+    let named = "SELECT CURRENT_DATE + n YEARS ends_at FROM events"
+    let alias = al_test(named, "db2", "LINT_AL_002")
+    assert alias.len() == 1
+    assert al_test_fix(named, alias[0]) == "SELECT CURRENT_DATE + n YEARS AS ends_at FROM events"
+    assert al_test("SELECT year_value year FROM events", "postgres", "LINT_AL_002").len() == 1
+    let multi = "SELECT id, mapkeys(attrs) OVER (PARTITION BY id) AS (k) FROM logs"
+    assert al_test_config(multi, "vertica", .Null).is_empty()
+    let without_alias = multi.replace(" AS (k)", "")
+    assert al_test(without_alias, "vertica", "LINT_AL_003").len() == 1
+}
+
+test "AL05 resolves quoted wildcard prefixes with embedded delimiters" {
+    for alias in [r#"""sales""#, r#""a.b""#, r#""a""b""#] {
+        let sql = "SELECT $alias.* FROM t AS $alias"
+        assert al_test(sql, "db2", "LINT_AL_005").is_empty()
+        let other = "SELECT x.* FROM t AS $alias"
+        assert al_test(other, "db2", "LINT_AL_005").len() == 1
+    }
+}
+
+test "AL visitors follow cursor and COPY source queries and skip opaque Materialize bodies" {
+    for (dialect, sql) in [
+        ("greenplum", "DECLARE c CURSOR FOR SELECT s.id FROM src s"),
+        ("materialize", "COPY (SELECT s.id FROM src s) TO STDOUT"),
+        ("vertica", "CREATE PROJECTION proj AS SELECT s.id FROM src s UNSEGMENTED ALL NODES"),
+        ("db2", "DECLARE GLOBAL TEMPORARY TABLE tmp AS (SELECT s.id FROM src s) WITH DATA"),
+    ] {
+        let reports = al_test(sql, dialect, "LINT_AL_001")
+        assert reports.len() == 1 && al_test_fix(sql, reports[0]) == sql.replace("src s", "src AS s")
+    }
+    let view = "CREATE VIEW answer AS SELECT s.id FROM src s"
+    assert al_test(view, "materialize", "LINT_AL_001").len() == 1
+    let stored = view.replace("VIEW", "MATERIALIZED VIEW")
+    assert al_test_config(stored, "materialize", .Null).is_empty()
+    assert al_test(stored, "postgres", "LINT_AL_001").len() == 1
+}
+
+test "AL05 resolves the table position in a multipart path and protects possible struct use" {
+    let code = "LINT_AL_005"
+    for dialect in ["ansi", "oracle", "postgres", "duckdb", "bigquery"] {
+        assert al_test("SELECT schema_name.c.id FROM users c", dialect, code).is_empty()
+        assert al_test("SELECT schema_name.c.* FROM users c", dialect, code).is_empty()
+        let path = "SELECT c.details.id FROM users c"
+        let found = al_test(path, dialect, code)
+        if dialect is "duckdb" | "bigquery" { assert found.is_empty() }
+        else {
+            assert found.len() == 1 && found[0].autofix.is_none()
+            assert found[0].span == .Some(Span { start: path.len() - 1, end: path.len() })
+        }
+        assert al_test("SELECT c.details.id, c.id FROM users c", dialect, code).is_empty()
+    }
+    let method = "SELECT c.payload.value('/x', 'int') FROM users AS c"
+    assert al_test(method, "mssql", code).is_empty()
+    let scalar = "SELECT (SELECT z.c.name FROM z.c) FROM users c"
+    assert al_test(scalar, "ansi", code).len() == 1
+}

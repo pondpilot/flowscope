@@ -1,0 +1,166 @@
+namespace flowscope
+
+// Parentheses apply to the entire command list. Mixing
+// grouped and ungrouped actions changes how commas are interpreted.
+priv fn val_clickhouse_alter(mut p: ValParser) fails { ValError } {
+    if val_clickhouse_access(mut p, "ALTER")? { return }
+    if val_pair(mut p, "NAMED", "COLLECTION") { val_clickhouse_collection(mut p, true)?; return }
+    if val_take(mut p, "HANDLER") { val_clickhouse_handler(mut p, true)?; return }
+    let database = val_take(mut p, "DATABASE")
+    if database {
+        val_click_identifier(mut p)?
+    } else {
+        let _ = val_take(mut p, "TEMPORARY")
+        val_need(mut p, "TABLE")?
+        val_click_table(mut p)?
+    }
+    val_click_cluster(mut p)?
+    let grouped = val_matches(p, "(")
+    loop {
+        if grouped { val_need(mut p, "(")? }
+        if database {
+            val_need(mut p, "MODIFY")?
+            if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+            else {
+                val_need(mut p, "SETTING")?
+                val_click_setting_list(mut p, true)?
+            }
+        } else { val_clickhouse_action(mut p)? }
+        if grouped { val_need(mut p, ")")? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_click_output(mut p)?
+}
+
+priv fn val_clickhouse_modify_column(mut p: ValParser, alter: bool) fails { ValError } {
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_clickhouse_column_name(mut p)?
+    if val_take(mut p, "REMOVE") {
+        match val_key(p) {
+            "DEFAULT" | "MATERIALIZED" | "ALIAS" | "COMMENT" | "CODEC" | "TTL" | "SETTINGS" => p.i += 1,
+            _ => fail val_expected(p, "column property"),
+        }
+        return
+    }
+    if val_clickhouse_change_settings(mut p, true)? { return }
+    if val_triple(mut p, "ADD", "ENUM", "VALUES") { val_ddl_exprs(mut p)?; return }
+    // SQLFluff also permits MODIFY COLUMN c TYPE t. ClickHouse itself
+    // spells this ALTER COLUMN c TYPE t or MODIFY COLUMN c t.
+    if !alter && p.lint_extensions && val_take(mut p, "TYPE") { val_type(mut p)? }
+    else { let _ = val_clickhouse_column_type(mut p, true, alter)? }
+    val_column_position(mut p)?
+}
+
+priv fn val_clickhouse_change_settings(mut p: ValParser, column: bool = false) -> bool fails { ValError } {
+    if val_pair(mut p, "MODIFY", "SETTING") { val_click_setting_list(mut p, true)? }
+    else if val_pair(mut p, "RESET", "SETTING") {
+        val_clickhouse_ident(mut p)?
+        while val_take(mut p, ",") { val_clickhouse_ident(mut p)? }
+    } else { return false }
+    if !column { let _ = val_triple(mut p, "ON", "LOCAL", "GROUP") }
+    true
+}
+
+priv fn val_clickhouse_alter_statistics(mut p: ValParser) fails { ValError } {
+    let add = val_matches(p, "ADD")
+    let typed = add || val_matches(p, "MODIFY")
+    let partition = val_key(p) is "CLEAR" | "MATERIALIZE"
+    p.i += 2
+    if partition && val_take(mut p, "ALL") { return }
+    if add { val_if_not_exists(mut p) }
+    else if !typed { let _ = val_pair(mut p, "IF", "EXISTS") }
+    loop {
+        if !typed && val_matches(p, "{") { val_relation_parameter(mut p)? }
+        else { val_clickhouse_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if typed {
+        val_need(mut p, "TYPE")?
+        val_clickhouse_statistics(mut p)?
+    } else if partition && val_pair(mut p, "IN", "PARTITION") {
+        val_clickhouse_partition(mut p)?
+    }
+}
+
+priv fn val_clickhouse_action(mut p: ValParser) fails { ValError } {
+    if val_clickhouse_change_settings(mut p)? || val_clickhouse_partition_action(mut p)? { return }
+    if val_next_is(p, "STATISTICS") && (val_key(p) is "ADD" | "MODIFY" | "DROP" | "CLEAR" | "MATERIALIZE") {
+        val_clickhouse_alter_statistics(mut p)?
+    } else if val_matches(p, "MODIFY") && (val_next(p) is "SQL" | "DEFINER") {
+        p.i += 1
+        val_clickhouse_security(mut p)?
+    } else if val_pair(mut p, "MODIFY", "REFRESH") { val_clickhouse_refresh(mut p)? }
+    else if val_pair(mut p, "MODIFY", "TTL") { val_clickhouse_ttl(mut p)? }
+    else if val_pair(mut p, "REMOVE", "TTL") || val_triple(mut p, "REMOVE", "SAMPLE", "BY") { return }
+    else if val_triple(mut p, "MODIFY", "ORDER", "BY") || val_triple(mut p, "MODIFY", "SAMPLE", "BY") {
+        val_clickhouse_key(mut p, false)?
+        if val_take(mut p, "AS") { val_clickhouse_ident(mut p)? }
+    } else if val_take(mut p, "EXECUTE") {
+        val_clickhouse_ident(mut p)?
+        val_arguments(mut p)?
+    } else if val_pair(mut p, "ADD", "COLUMN") {
+        val_if_not_exists(mut p)
+        val_column(mut p)?
+        val_column_position(mut p)?
+    } else if val_pair(mut p, "MODIFY", "QUERY") { val_query(mut p)? }
+    else if (val_key(p) is "MODIFY" | "ALTER") && val_next_is(p, "COLUMN") {
+        let alter = val_matches(p, "ALTER")
+        p.i += 2
+        val_clickhouse_modify_column(mut p, alter)?
+    } else if val_pair(mut p, "RENAME", "COLUMN") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_clickhouse_column_name(mut p)?
+        val_need(mut p, "TO")?
+        val_clickhouse_column_name(mut p)?
+    } else if val_matches(p, "DROP") && (val_next(p) is "COLUMN" | "INDEX" | "PROJECTION" | "CONSTRAINT") {
+        p.i += 2
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_clickhouse_column_name(mut p)?
+    } else if val_pair(mut p, "COMMENT", "COLUMN") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_clickhouse_column_name(mut p)?
+        val_comment_value(mut p)?
+    } else if val_pair(mut p, "MODIFY", "COMMENT") || (p.lint_extensions && val_take(mut p, "COMMENT")) {
+        val_comment_value(mut p)?
+    } else if p.lint_extensions && val_pair(mut p, "ADD", "ALIAS") {
+        val_if_not_exists(mut p)
+        val_clickhouse_ident(mut p)?
+        val_need(mut p, "FOR")?
+        val_clickhouse_ident(mut p)?
+    } else if (val_key(p) is "ADD" | "MODIFY") && val_next_is(p, "CONSTRAINT") {
+        let add = val_matches(p, "ADD")
+        p.i += 2
+        if add { val_if_not_exists(mut p) }
+        else { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_clickhouse_ident(mut p)?
+        if !val_take(mut p, "CHECK") { val_need(mut p, "ASSUME")? }
+        val_expr(mut p)?
+    } else if (val_has_pair(p, "ADD", "INDEX")) ||
+        ((val_key(p) is "ADD" | "MODIFY") && val_next_is(p, "PROJECTION")) {
+        let add = val_matches(p, "ADD")
+        let projection = val_next_is(p, "PROJECTION")
+        p.i += 2
+        if add { val_if_not_exists(mut p) }
+        else { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_clickhouse_ident(mut p)?
+        if projection { val_clickhouse_projection(mut p)? }
+        else { val_clickhouse_index(mut p)? }
+        if add { val_column_position(mut p)? }
+    } else if (val_key(p) is "MATERIALIZE" | "CLEAR") && (val_next(p) is "PROJECTION" | "COLUMN" | "INDEX") {
+        let optional = val_matches(p, "CLEAR") || !val_next_is(p, "COLUMN")
+        p.i += 2
+        if optional { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_clickhouse_column_name(mut p)?
+        if val_pair(mut p, "IN", "PARTITION") { val_clickhouse_partition(mut p)? }
+    } else if val_key(p) is "UPDATE" | "DELETE" {
+        let update = val_matches(p, "UPDATE")
+        p.i += 1
+        if update { val_assignments(mut p)? }
+        if val_pair(mut p, "IN", "PARTITION") {
+            val_clickhouse_partition(mut p)?
+            while val_take(mut p, ",") { val_clickhouse_partition(mut p)? }
+        }
+        val_need(mut p, "WHERE")?
+        val_expr(mut p)?
+    } else { fail val_alter_expected(p) }
+}

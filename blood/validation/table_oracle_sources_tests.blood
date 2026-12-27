@@ -1,0 +1,102 @@
+namespace flowscope
+
+test "Oracle JOIN TO ONE visits every named input and its optional condition" {
+    let sql = "JOIN TO ONE (hr.orders o, customers c ON o.id=c.id INNER JOIN sites@remote s) WHERE o.x>0"
+    let tokens = lex(sql, "oracle")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "oracle" }
+    let inputs: Vec<str> = []
+    val_oracle_join_to_one(mut p, { spec, table, condition =>
+        let join = if spec.start == spec.end { "" } else { sql[tokens[spec.start].start..tokens[spec.end - 1].end] }
+        let name = sql[tokens[table.start].start..tokens[table.end - 1].end]
+        let on = if condition.start == condition.end { "" } else { sql[tokens[condition.start].start..tokens[condition.end - 1].end] }
+        inputs.push("$join|$name|$on")
+    })?
+    assert val_key(p) == "WHERE" && p.expression_context == .Ordinary
+    assert inputs == ["|hr.orders o|", "|customers c|ON o.id=c.id", "INNER JOIN|sites@remote s|"]
+    for head in ["", "INNER JOIN ", "OUTER JOIN ", "LEFT OUTER JOIN "] {
+        check_val_accept("SELECT * FROM sales s JOIN TO ONE (${head}hr.orders o ON s.id=o.id, customers c)", "oracle")
+        check_val_accept("SELECT * FROM sales@site s JOIN TO ONE (${head}orders AS OF SCN :s o) JOIN q USING (k)", "oracle")
+    }
+    check_val_accept("SELECT * FROM t JOIN TO ONE (a INNER JOIN b ON a.k=b.k LEFT OUTER JOIN c)", "oracle")
+    check_val_accept("SELECT * FROM t JOIN q ON EXISTS (SELECT k FROM p)", "oracle")
+}
+
+test "Oracle JOIN TO ONE forbids derived inputs, missing types and nested query conditions" {
+    for left in ["t, q", "t CROSS JOIN q", "(SELECT * FROM t) x", "f(1) t", "t SAMPLE (10)", "t PARTITION (p)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $left JOIN TO ONE (dim)", "oracle")).is_err()
+    }
+    for body in ["", "a,", "a,,b", "INNER a", "LEFT JOIN a", "JOIN a", "CROSS JOIN a", "a JOIN b",
+        "a RIGHT OUTER JOIN b", "a LEFT JOIN b", "a, INNER JOIN b", "(SELECT * FROM q) a", "f(k)",
+        "a AS b", "a USING (k)", "a ON", "a ON a.x=", "a ON EXISTS (SELECT 1 FROM q)",
+        "a ON a.x IN (SELECT k FROM q)", "a ON a.x = (SELECT MAX(k) FROM q)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t JOIN TO ONE ($body)", "oracle")).is_err()
+    }
+    for tail in ["JOIN TO ONE (a) ON t.k=a.k", "LEFT JOIN TO ONE (a)", "JOIN TO ONE (a), b",
+        "JOIN TO ONE (a) JOIN TO ONE (b)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t $tail", "oracle")).is_err()
+    }
+    for dialect in ["postgres", "mysql", "sqlite", "trino", "snowflake"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t JOIN TO ONE (INNER JOIN a ON a.k=t.k)", dialect)).is_err()
+    }
+}
+
+test "Oracle NESTED separates the JSON source from the generated columns" {
+    let sql = "NESTED PATH o.doc.items[*] ERROR ON ERROR NULL ON EMPTY COLUMNS (k NUMBER, n FOR ORDINALITY) jt"
+    let tokens = lex(sql, "oracle")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "oracle" }
+    let (path, columns) = val_oracle_nested(mut p)?
+    assert sql[tokens[path.start].start..tokens[path.end - 1].end] == "o.doc.items[*]"
+    assert sql[tokens[columns.start].start..tokens[columns.end - 1].end] == "COLUMNS (k NUMBER, n FOR ORDINALITY)"
+    assert val_key(p) == "JT"
+    check_val_accept("SELECT jt.* FROM orders o $sql", "oracle")
+    check_val_accept("SELECT * FROM orders nested WHERE nested.k=1", "oracle")
+    check_val_accept("SELECT * FROM orders NESTED doc, '$.items[*]' COLUMNS (id, qty NUMBER)", "oracle")
+    check_val_accept("SELECT * FROM orders NESTED doc.items[0,2 TO 4] COLUMNS (id, NESTED items[*] COLUMNS(k)) j", "oracle")
+    check_val_accept("SELECT * FROM orders NESTED doc.items[*].\"Item Number\" COLUMNS (qty NUMBER)", "oracle")
+}
+
+test "Oracle JSON_TABLE accepts typed documents and nested relative paths" {
+    for mode in ["STRICT", "LAX"] {
+        check_val_accept("SELECT * FROM JSON_TABLE(doc, '$' ERROR ON ERROR TYPE ($mode) NULL ON EMPTY COLUMNS (id, NESTED orders[*] COLUMNS(k, NESTED lines[0] COLUMNS (n)))) j", "oracle")
+    }
+    for path in ["", "doc.", "doc.x[]", "doc.x[-1]", "doc.x[1.5]", "doc.x[1 TO]", "doc.x[0,]", "doc.x[k]",
+        "doc.x[*,0]", "doc.x[SELECT k FROM t]", "doc, k", "doc DEFAULT 1 ON EMPTY", "doc NULL ON EMPTY ERROR ON ERROR"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM orders NESTED $path COLUMNS(k)", "oracle")).is_err()
+    }
+    for suffix in ["TYPE STRICT", "TYPE ()", "TYPE (STRICT, LAX)", "TYPE (LOOSE)", "TYPE (LAX) TYPE (STRICT)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM JSON_TABLE(doc $suffix COLUMNS(k)) j", "oracle")).is_err()
+    }
+    for dialect in ["postgres", "mysql", "sqlite", "trino", "snowflake"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t NESTED doc.items[*] COLUMNS(k)", dialect)).is_err()
+    }
+}
+
+test "Oracle EXTERNAL MODIFY requires complete properties in access driver order" {
+    let base = "SELECT * FROM sales_external EXTERNAL MODIFY"
+    check_val_accept("$base (LOCATION 'sales_9.csv' REJECT LIMIT UNLIMITED)", "oracle")
+    check_val_accept("$base (DEFAULT DIRECTORY data_dir ACCESS PARAMETERS (BADFILE 'bad' LOGFILE logs:'sales_%p.log' DISCARDFILE 'skip') LOCATION (data_dir:'q1.csv', 'q2.csv') REJECT LIMIT 0) s JOIN t ON t.id=s.id", "oracle")
+    check_val_accept("SELECT external.* FROM sales_external external", "oracle")
+    for body in ["", "DEFAULT DIRECTORY", "DEFAULT DIRECTORY d DEFAULT DIRECTORY x",
+        "ACCESS PARAMETERS ()", "ACCESS PARAMETERS (LOGFILE)", "ACCESS PARAMETERS (LOGFILE d:)",
+        "LOCATION file", "LOCATION (d 'a')", "LOCATION ('a',)", "LOCATION 'a' DEFAULT DIRECTORY d",
+        "REJECT LIMIT", "REJECT LIMIT -1", "REJECT LIMIT 1.2", "REJECT LIMIT 5 LOCATION 'b'"] {
+        assert (try parse_sql_with_dialect("$base ($body)", "oracle")).is_err()
+    }
+    for dialect in ["postgres", "duckdb", "mysql", "sqlite", "trino", "teradata"] {
+        assert (try parse_sql_with_dialect("$base (LOCATION 'sales_9.csv')", dialect)).is_err()
+    }
+}
+
+test "JSON_TABLE reports leaf columns with paths and ordinality in source order" {
+    let sql = "COLUMNS (n FOR ORDINALITY, NESTED PATH '$.items[*]' COLUMNS (k INT PATH '$.id', NESTED PATH '$.lines[*]' COLUMNS (v INT PATH '$.value' NULL ON ERROR)), total INT PATH '$.total')"
+    for dialect in ["oracle", "mysql", "mariadb", "trino"] {
+        let tokens = lex(sql, dialect)
+        let p = ValParser { t: tokens.view_of(), sql, dialect }
+        let fields: Vec<str> = []
+        val_json_columns(mut p, val_sql_json_dialect(dialect), { leaf =>
+            fields.push(sql[tokens[leaf.start].start..tokens[leaf.end - 1].end].clone())
+        })?
+        assert p.i == tokens.len()
+        assert fields == ["n FOR ORDINALITY", "k INT PATH '$.id'", "v INT PATH '$.value' NULL ON ERROR", "total INT PATH '$.total'"]
+    }
+}

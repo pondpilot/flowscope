@@ -1,0 +1,77 @@
+namespace flowscope
+
+priv fn val_click_identifier(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "{") { val_relation_parameter(mut p)? }
+    else {
+        if val_kind(p, "string") { fail val_expected(p, "identifier") }
+        val_ident(mut p)?
+    }
+}
+
+priv fn val_click_table(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { fail val_expected(p, "a table name") }
+    val_click_relation_name(mut p)?
+}
+
+// A lone parenthesized SELECT is a table expression and can have an
+// alias. A set operation outside the parentheses belongs to the query.
+priv fn val_click_group_in_set(p: ValParser) -> bool {
+    if !val_matches(p, "(") { return false }
+    for i in p.i + 1..p.t.len() {
+        if p.t[i].depth == p.t[p.i].depth && p.t[i].text == ")" {
+            return val_at(p.t, i + 1) is "UNION" | "EXCEPT" | "INTERSECT"
+        }
+    }
+    false
+}
+
+priv fn val_click_describe_query(p: ValParser) -> bool {
+    (val_key(p) is "SELECT" | "WITH" | "FROM") && !(val_next(p) is "" | ";" | ".") ||
+        val_click_group_in_set(p)
+}
+
+priv fn val_click_describe(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_pair(mut p, "FILESYSTEM", "CACHE") { val_click_output(mut p)?; return }
+    let temporary = val_pair(mut p, "TEMPORARY", "TABLE")
+    if !temporary { let _ = val_take(mut p, "TABLE") }
+    if !temporary && val_click_describe_query(p) {
+        val_query(mut p)?
+        return
+    }
+    if !temporary && val_take(mut p, "(") {
+        let _ = val_derived_factor(mut p, false)?
+    } else {
+        val_click_relation_name(mut p)?
+        if !temporary && val_matches(p, "(") { val_table_arguments(mut p, true)? }
+        val_alias(mut p, true)?
+        let _ = val_take(mut p, "FINAL")
+        val_table_sample(mut p)?
+    }
+    let settings = val_settings(mut p)?
+    val_click_output(mut p, settings)?
+}
+
+priv fn val_click_properties(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "DATABASE") { val_click_identifier(mut p)?; return }
+    let _ = val_take(mut p, "TEMPORARY")
+    if val_key(p) is "TABLE" | "VIEW" | "DICTIONARY" { p.i += 1 }
+    val_click_table(mut p)?
+}
+
+priv fn val_click_check(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "GRANT") { val_click_rights(mut p)?; return }
+    if val_take(mut p, "ALL") { val_need(mut p, "TABLES")? }
+    else if val_take(mut p, "DATABASE") { val_click_identifier(mut p)? }
+    else {
+        val_need(mut p, "TABLE")?
+        val_click_table(mut p)?
+        if val_take(mut p, "PARTITION") { val_clickhouse_partition(mut p)? }
+        else if val_take(mut p, "PART") {
+            if val_matches(p, "''") { fail val_expected(p, "a non-empty part name") }
+            val_query_string(mut p)?
+        }
+    }
+    val_click_output(mut p)?
+}

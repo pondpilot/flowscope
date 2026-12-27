@@ -1,0 +1,162 @@
+namespace flowscope
+
+priv fn val_redshift_quota(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "UNLIMITED") { return }
+    val_ddl_number(mut p, false)?
+    if !(val_key(p) is "MB" | "GB" | "TB") { fail val_expected(p, "MB, GB or TB") }
+    p.i += 1
+}
+
+priv fn val_redshift_collation(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "CS" | "CI" | "CASE_SENSITIVE" | "CASE_INSENSITIVE") {
+        fail val_expected(p, "case sensitivity")
+    }
+    p.i += 1
+}
+
+priv fn val_redshift_limit(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "LIMIT")?
+    if !val_take(mut p, "UNLIMITED") { val_uint(mut p)? }
+}
+
+priv fn val_redshift_user(mut p: ValParser, alter: bool) fails { ValError } {
+    let _ = val_take(mut p, "WITH")
+    if alter {
+        if val_pair(mut p, "RENAME", "TO") {
+            val_ident(mut p)?
+            return
+        }
+        if val_take(mut p, "RESET") {
+            if !val_pair(mut p, "SESSION", "TIMEOUT") { val_ident(mut p)? }
+            return
+        }
+        if val_take(mut p, "SET") {
+            val_ident(mut p)?
+            if !val_take(mut p, "TO") { val_need(mut p, "=")? }
+            if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            return
+        }
+    }
+    let required = true
+    if !alter || val_matches(p, "PASSWORD") {
+        val_need(mut p, "PASSWORD")?
+        if !val_take(mut p, "DISABLE") { val_comment_value(mut p)? }
+        required = false
+    }
+    loop {
+        if val_key(p) is "CREATEDB" | "NOCREATEDB" | "CREATEUSER" | "NOCREATEUSER" { p.i += 1 }
+        else if val_pair(mut p, "SYSLOG", "ACCESS") {
+            if !val_take(mut p, "RESTRICTED") { val_need(mut p, "UNRESTRICTED")? }
+        } else if !alter && val_pair(mut p, "IN", "GROUP") { val_ddl_ident_list(mut p)? }
+        else if val_pair(mut p, "VALID", "UNTIL") { val_comment_value(mut p)? }
+        else if val_take(mut p, "CONNECTION") { val_redshift_limit(mut p)? }
+        else if val_pair(mut p, "SESSION", "TIMEOUT") { val_uint(mut p)? }
+        else if required { fail val_expected(p, "user option") }
+        else { break }
+        required = false
+    }
+}
+
+priv fn val_redshift_boolean(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "=")
+    if !val_take(mut p, "TRUE") { val_need(mut p, "FALSE")? }
+}
+
+priv fn val_redshift_datashare(mut p: ValParser, alter: bool) fails { ValError } {
+    val_ident(mut p)?
+    if alter && (val_take(mut p, "ADD") || val_take(mut p, "REMOVE")) {
+        if val_take(mut p, "ALL") {
+            if !val_take(mut p, "TABLES") { val_need(mut p, "FUNCTIONS")? }
+            val_need(mut p, "IN")?
+            val_need(mut p, "SCHEMA")?
+        } else if val_take(mut p, "FUNCTION") {
+            val_function_desc(mut p)?
+            while val_take(mut p, ",") { val_function_desc(mut p)? }
+            return
+        } else if !val_take(mut p, "SCHEMA") { val_need(mut p, "TABLE")? }
+        val_ddl_name_list(mut p)?
+        return
+    }
+    if alter { val_need(mut p, "SET")? }
+    else if !val_take(mut p, "SET") && !val_matches(p, "PUBLICACCESSIBLE") { return }
+    if alter && val_take(mut p, "INCLUDENEW") {
+        val_redshift_boolean(mut p)?
+        val_need(mut p, "FOR")?
+        val_need(mut p, "SCHEMA")?
+        val_ident(mut p)?
+    } else {
+        val_need(mut p, "PUBLICACCESSIBLE")?
+        val_redshift_boolean(mut p)?
+    }
+}
+
+priv fn val_redshift_database_source(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "DATASHARE") {
+        val_ident(mut p)?
+        val_need(mut p, "OF")?
+        if val_take(mut p, "ACCOUNT") {
+            if val_kind(p, "number") { val_uint(mut p)? }
+            else { val_comment_value(mut p)? }
+        }
+        val_need(mut p, "NAMESPACE")?
+        val_ident(mut p)?
+    } else if val_take(mut p, "ARN") {
+        val_comment_value(mut p)?
+        if val_take(mut p, "WITH") {
+            let no = val_take(mut p, "NO")
+            val_need(mut p, "DATA")?
+            val_need(mut p, "CATALOG")?
+            val_need(mut p, "SCHEMA")?
+            if !no { val_comment_value(mut p)? }
+        }
+    } else {
+        val_need(mut p, "INTEGRATION")?
+        val_comment_value(mut p)?
+        if val_take(mut p, "DATABASE") { val_comment_value(mut p)? }
+        if val_take(mut p, "SET") {
+            let start = p.i
+            loop {
+                if val_take(mut p, "REFRESH_INTERVAL") {
+                    let _ = val_take(mut p, "=")
+                    val_uint(mut p)?
+                } else if val_key(p) is "ACCEPTINVCHARS" | "QUERY_ALL_STATES" | "TRUNCATECOLUMNS" | "HISTORY_MODE" {
+                    p.i += 1
+                    val_redshift_boolean(mut p)?
+                } else { break }
+            }
+            if start == p.i { fail val_expected(p, "integration setting") }
+        }
+    }
+}
+
+priv fn val_redshift_database(mut p: ValParser, alter: bool) fails { ValError } {
+    if !alter { val_if_not_exists(mut p) }
+    val_ident(mut p)?
+    if alter && (val_pair(mut p, "RENAME", "TO") || val_pair(mut p, "OWNER", "TO")) {
+        val_ident(mut p)?
+        return
+    }
+    let required = alter || val_take(mut p, "WITH")
+    let source = false
+    loop {
+        if !alter && val_take(mut p, "OWNER") {
+            let _ = val_take(mut p, "=")
+            val_ident(mut p)?
+        } else if val_take(mut p, "CONNECTION") { val_redshift_limit(mut p)? }
+        else if val_take(mut p, "COLLATE") { val_redshift_collation(mut p)? }
+        else if val_pair(mut p, "ISOLATION", "LEVEL") {
+            if !val_take(mut p, "SNAPSHOT") { val_need(mut p, "SERIALIZABLE")? }
+        } else if !alter && !source && (val_key(p) is "PERMISSIONS" | "FROM") {
+            let _ = val_take(mut p, "PERMISSIONS")
+            val_need(mut p, "FROM")?
+            val_redshift_database_source(mut p)?
+            source = true
+            required = val_take(mut p, "WITH")
+            continue
+        } else if !alter && val_take(mut p, "IAM_ROLE") { val_copy_role(mut p)? }
+        else if required { fail val_expected(p, "database option") }
+        else { break }
+        if alter { return }
+        required = false
+    }
+}

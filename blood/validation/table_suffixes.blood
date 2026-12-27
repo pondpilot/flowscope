@@ -1,24 +1,49 @@
 namespace flowscope
 
-priv fn val_table_version(mut p: ValParser) fails { ValError } {
-    if val_key(p) == "FOR" && val_next(p) == "SYSTEM_TIME" &&
-        val_at(p.t, p.i + 2) == "AS" && val_at(p.t, p.i + 3) == "OF" {
-        p.i += 4
-        val_expr(mut p)?
-    } else if val_key(p) == "AT" || val_key(p) == "BEFORE" {
-        val_name(mut p)?
-        val_arguments(mut p)?
-    } else if (val_key(p) == "TIMESTAMP" || val_key(p) == "VERSION") &&
-        val_next(p) == "AS" && val_at(p.t, p.i + 2) == "OF" {
-        let version = val_key(p) == "VERSION"
-        p.i += 3
-        if version { val_ddl_number(mut p, false)? } else { val_expr(mut p)? }
-    }
-}
-
-// Only Hive samples ordinary tables before the alias. Derived tables
-// accept a sample after the alias in all dialects.
+// The caller controls whether a sample precedes or follows an alias.
 priv fn val_table_sample(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" {
+        if val_matches(p, "TABLESAMPLE") { let _ = val_bigquery_sample(mut p, { _ => () })? }
+        return
+    }
+    if p.dialect == "trino" { val_trino_sample(mut p)?; return }
+    if p.dialect == "oracle" { val_oracle_sample(mut p)?; return }
+    if p.dialect == "snowflake" && val_has_pair(p, "RESAMPLE", "(") {
+        val_snow_resample(mut p, { _ => () }, { _, _ => () })?
+        return
+    }
+    if p.dialect == "snowflake" {
+        val_snow_sample(mut p, false)?
+        return
+    }
+    if p.dialect == "postgres" {
+        if val_take(mut p, "TABLESAMPLE") { val_pg_sample(mut p)? }
+        return
+    }
+    if val_in_family(p, "databricks") && val_take(mut p, "TABLESAMPLE") {
+        val_spark_sample(mut p)?
+        return
+    }
+    if p.dialect == "teradata" && val_take(mut p, "SAMPLE") {
+        val_ddl_number(mut p, false)?
+        while val_take(mut p, ",") { val_ddl_number(mut p, false)? }
+        return
+    }
+    if (p.dialect == "duckdb" || p.dialect == "generic" && val_next_is(p, "RESERVOIR")) &&
+        val_take(mut p, "TABLESAMPLE") {
+        val_duck_sample(mut p)?
+        return
+    }
+    // The legacy DuckDB spelling SAMPLE n PERCENT coexists with
+    // native TABLESAMPLE and USING SAMPLE. SAMPLE alone is an alias.
+    if p.dialect == "duckdb" {
+        if val_take(mut p, "SAMPLE") {
+            val_ddl_number(mut p, false)?
+            if val_matches(p, "%") { fail val_error(p, "Expecting number or byte length e.g. 100M") }
+            val_need(mut p, "PERCENT")?
+        }
+        return
+    }
     if !val_take(mut p, "SAMPLE") && !val_take(mut p, "TABLESAMPLE") { return }
     if val_key(p) is "BERNOULLI" | "ROW" | "SYSTEM" | "BLOCK" { p.i += 1 }
     let parenthesized = val_take(mut p, "(")
@@ -27,7 +52,9 @@ priv fn val_table_sample(mut p: ValParser) fails { ValError } {
         val_need(mut p, "OUT")?
         val_need(mut p, "OF")?
         val_ddl_number(mut p, false)?
-        if val_take(mut p, "ON") { val_expr(mut p)? }
+        if val_take(mut p, "ON") {
+            if p.dialect == "hive" { val_expr_list(mut p)? } else { val_expr(mut p)? }
+        }
     } else {
         // A dialect may tokenize a byte length such as 100M as one word.
         let start = p.i
@@ -52,20 +79,86 @@ priv fn val_table_sample(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_table_arguments(mut p: ValParser, settings: bool) fails { ValError } {
+    if p.dialect == "bigquery" { val_bigquery_arguments(mut p)?; return }
+    // Range functions share the scalar argument grammar, including
+    // special invocations such as TRIM. OVER and FILTER do not apply.
+    if (p.dialect is "postgres" | "clickhouse") && p.i > 0 && val_matches(p, "(") {
+        let table = p.click_table
+        p.click_table = p.dialect == "clickhouse" && settings
+        defer { p.click_table = table }
+        let open = p.i
+        let _ = val_special_invocation(mut p, open - 1)?
+        if p.i == open {
+            p.i += 1
+            if p.dialect == "postgres" && p.lint_extensions && (val_key(p) is "SELECT" | "VALUES") {
+                if val_next_is(p, "DEFAULT") { fail val_expected(p, "a SELECT expression") }
+                val_query(mut p, .ReadOnly)?
+                val_need(mut p, ")")?
+            } else { let _ = val_argument_list(mut p)? }
+        }
+        return
+    }
+    // Other PostgreSQL-family dialects support the common scalar calls.
+    if val_in_family(p, "postgres") && p.i > 0 && val_matches(p, "(") &&
+        (p.t[p.i - 1].upper is "CAST" | "SUBSTRING" | "OVERLAY" | "TRIM" | "POSITION" | "EXTRACT") {
+        let _ = val_invocation(mut p, p.i - 1)?
+        return
+    }
     val_need(mut p, "(")?
+    if val_in_family(p, "databricks") {
+        let streaming = p.spark_streaming
+        defer { p.spark_streaming = streaming }
+        val_spark_table_args(mut p, { _, _ => () }, { _ => () })?
+        return
+    }
+    if val_in_family(p, "mssql") {
+        val_mssql_table_arguments(mut p, { _ => () })?
+        return
+    }
     if val_take(mut p, ")") { return }
+    // TABLE is a function name only in SQLFluff's DuckDB grammar.
+    // Native calls also allow a trailing comma before the close.
+    let table = p.dialect == "duckdb" && p.lint_extensions && p.i >= 2 &&
+        p.t[p.i - 2].word("TABLE") && (p.i == 2 || p.t[p.i - 3].text != ".")
     loop {
         if settings && val_settings(mut p)? { break }
+        if p.dialect == "duckdb" && p.lint_extensions && (val_key(p) is "SELECT" | "FROM") &&
+            (val_next(p) is "," | ")") { fail val_expected(p, "a complete query argument") }
         val_function_arg(mut p)?
         if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
+        // A SELECT or FROM after a comma can introduce another
+        // SQLFluff query argument, even though it ends a column list.
+        if p.dialect == "duckdb" && !table && val_list_end(p) &&
+            !(p.lint_extensions && (val_key(p) is "SELECT" | "FROM")) { break }
     }
     val_need(mut p, ")")?
+}
+
+// Only SQLFluff accepts a window on a table function. Parse that
+// window without registering a native SELECT window reference.
+// A terminal OVER can still be the alias of an ordinary DuckDB call.
+priv fn val_lint_duck_table_suffix(mut p: ValParser) fails { ValError } {
+    if val_has_pair(p, "FILTER", "(") && val_at(p.t, p.i + 2) == "WHERE" {
+        p.i += 3
+        val_search_condition(mut p)?
+        val_need(mut p, ")")?
+    }
+    if !val_matches(p, "OVER") || val_lint_label_end(p, true) ||
+        (val_next(p) is "SELECT" | "QUALIFY" | "OFFSET") { return }
+    p.i += 1
+    if val_matches(p, "(") { val_window(mut p)? }
+    else { val_duck_ident(mut p)? }
 }
 
 priv fn val_settings(mut p: ValParser) -> bool fails { ValError } {
     if (p.dialect != "generic" && p.dialect != "clickhouse") || !val_take(mut p, "SETTINGS") {
         return false
+    }
+    if p.dialect == "clickhouse" {
+        // A bare setting enables a flag. Parameters still require a
+        // value, and checking actual setting types belongs to the server.
+        val_click_setting_list(mut p, true)?
+        return true
     }
     loop {
         val_ident(mut p)?
@@ -74,4 +167,97 @@ priv fn val_settings(mut p: ValParser) -> bool fails { ValError } {
         if !val_take(mut p, ",") { break }
     }
     true
+}
+
+// SELECT from a Snowflake stage uses named arguments, unlike COPY's
+// key/value options. A following alias and its column names are separate.
+priv fn val_stage_source(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { p.i += 1 } else { val_stage(mut p)? }
+    if !val_take(mut p, "(") { return }
+    let pattern = false
+    let format = false
+    loop {
+        if !pattern && val_take(mut p, "PATTERN") {
+            pattern = true
+            val_need(mut p, "=>")?
+            val_query_string(mut p)?
+        } else if !format && val_take(mut p, "FILE_FORMAT") {
+            format = true
+            val_need(mut p, "=>")?
+            val_name(mut p)?
+        } else { fail val_expected(p, "a unique FILE_FORMAT or PATTERN argument") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// TABLE can name a regular TVF. Preserve the source-wrapper spelling
+// TABLE(f(TABLE t)) only for an enclosed call with an explicit table
+// argument. Other arguments, including f(DISTINCT x), remain scalar.
+priv fn val_bigquery_table_wrapper(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if (try val_bigquery_path(mut p)).is_ok() && val_matches(p, "(") {
+        let depth = p.t[p.i].depth
+        let i = p.i + 1
+        let table = false
+        while i < p.t.len() && p.t[i].depth > depth {
+            if p.t[i].depth == depth + 1 && p.t[i].word("TABLE") &&
+                (p.t[i - 1].text is "(" | "," | "=>") { table = true }
+            i += 1
+        }
+        if table && val_at(p.t, i + 1) == ")" {
+            val_bigquery_arguments(mut p)?
+            val_need(mut p, ")")?
+            return
+        }
+    }
+    p.i = start
+    val_bigquery_table_args(mut p, { _, _ => () }, { _ => () })?
+}
+
+// These SQLFluff profiles inherit ANSI sampling after the relation
+// alias. Oracle's native SAMPLE precedes flashback and the alias.
+priv fn val_lint_ansi_sample(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TABLESAMPLE")?
+    if !val_take(mut p, "SYSTEM") { val_need(mut p, "BERNOULLI")? }
+    val_need(mut p, "(")?
+    let _ = val_decimal_magnitude(p, "a sample size")?
+    p.i += 1
+    val_need(mut p, ")")?
+    if val_take(mut p, "REPEATABLE") {
+        val_need(mut p, "(")?
+        let _ = val_decimal_magnitude(p, "a repeatable seed")?
+        p.i += 1
+        val_need(mut p, ")")?
+    }
+}
+
+// Hive and Impala also permit the alias before TABLESAMPLE on the
+// lint path. Keep this separate from Hive's native snapshot syntax.
+priv fn val_lint_hive_sample(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TABLESAMPLE")?
+    val_need(mut p, "(")?
+    if val_take(mut p, "BUCKET") {
+        let _ = val_decimal_magnitude(p, "a bucket number")?
+        p.i += 1
+        val_need(mut p, "OUT")?
+        val_need(mut p, "OF")?
+        let _ = val_decimal_magnitude(p, "a bucket count")?
+        p.i += 1
+        if val_take(mut p, "ON") {
+            if val_reserved(p, false) || val_kind(p, "string") { fail val_expected(p, "a bucket key") }
+            val_ident(mut p)?
+            if val_matches(p, "(") { val_table_arguments(mut p, false)? }
+        }
+    } else {
+        let raw = val_key(p)
+        if (raw.ends_with("B") || raw.ends_with("K") || raw.ends_with("M") || raw.ends_with("G")) &&
+            val_number_suffix(raw[..raw.len() - 1], "") { p.i += 1 }
+        else {
+            let _ = val_decimal_magnitude(p, "a sample size")?
+            p.i += 1
+            if !val_take(mut p, "ROWS") { let _ = val_take(mut p, "PERCENT") }
+        }
+    }
+    val_need(mut p, ")")?
 }

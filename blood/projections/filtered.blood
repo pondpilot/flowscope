@@ -1,0 +1,121 @@
+namespace flowscope
+
+// Spark and BigQuery pipe joins emit each USING key once. Source-qualified
+// stars bypass this projection and keep the original key on each side.
+priv fn projection_spark_using(mut ctx: Context, target: Option<str>, mut outputs: Vec<OutputColumn>,
+                               names: Set<str>, include: bool, omitted: (u64, str) -> ()) -> Set<str> {
+    let keys: Set<str> = []
+    let depth = ctx.scopes.len() - 1
+    if ctx.scopes[depth].using_keys.is_empty() { return keys }
+    let ordered = ctx.scopes[depth].using_keys.clone()
+    for name in ordered {
+        let .Some(sources) = ctx.scopes[depth].column_aliases.lookup((.None, name.clone())) else { continue }
+        if sources.is_empty() && !query_bigquery_pipe(ctx) || !keys.insert(name.clone()) { continue }
+        if names.contains(name) != include { omitted(outputs.len(), name); continue }
+        let ty: Option<str> = .None
+        if !sources.is_empty() && column_match(ctx, sources[0], false) is .Bound(owner) &&
+            column_bound_relation(ctx, owner) is .Some(relation) {
+            ty = projection_relation_type(ctx, relation, name)
+        }
+        if add_output(mut ctx, target, name, sources, .None, ty, .None, false) is .Some(output) {
+            outputs.push(move output)
+        }
+    }
+    keys
+}
+
+// A named set operation can retain only a subset of a star. Conversely
+// PIVOT carries through input columns other than its keys and measures.
+// Filter before creating nodes so discarded columns leave no dangling edges.
+priv fn projection_filtered_star(mut ctx: Context, tokens: Vec<Token>, qualifier: Option<str>,
+                                 names: Set<str>, include: bool, target: Option<str>) -> Vec<OutputColumn> {
+    projection_filtered_fields(mut ctx, tokens, qualifier, names, include, target, [], { _, _ => () })
+}
+
+priv fn projection_filtered_fields(mut ctx: Context, tokens: Vec<Token>, qualifier: Option<str>,
+                                    names: Set<str>, include: bool, target: Option<str>,
+                                    generated_excluded: Set<str>, omitted: (u64, str) -> ()) -> Vec<OutputColumn> {
+    let outputs: Vec<OutputColumn> = []
+    if ctx.scopes.is_empty() { return outputs }
+    let depth = ctx.scopes.len() - 1
+    if qualifier is .Some(q) && !ctx.scopes[depth].qualified_inputs.is_empty() &&
+        column_qualified(ctx, q) is .Bound(owner) && owner.qualified_input &&
+        column_bound_relation(ctx, owner) is .Some(input) {
+        let fields = projection_table_fields(ctx, input)
+        for field in fields {
+            let name = normalize_identifier(ctx.reg, field.name)
+            if names.contains(name) != include { omitted(outputs.len(), name); continue }
+            wildcard_output(mut ctx, target, q, field.name, field.data_type, mut outputs)
+        }
+        return move outputs
+    }
+    let keys: Set<str> = if qualifier.is_none() {
+        projection_spark_using(mut ctx, target, mut outputs, names, include, omitted)
+    } else { [] }
+    let generated = qualifier.is_none() && !ctx.scopes[depth].generated_fields.is_empty()
+    let pending = ctx.wildcards.len()
+    let cursor: u64 = 0
+    let instances = column_instances(ctx.scopes[depth])
+    // A pipe AS gives the same input a new range variable. Bare stars
+    // deduplicate by node ID, but a qualified star needs the named instance.
+    if query_bigquery_pipe(ctx) && qualifier is .Some(q) &&
+        column_qualified(ctx, q) is .Bound(owner) && owner.position is .Some((scope, position)) &&
+        scope == depth && !owner.qualified_input { instances = [position] }
+    for i in instances {
+        if generated {
+            rel_generated_star(mut ctx, target, i, mut cursor, mut outputs, names, include, omitted, generated_excluded)
+        }
+        let relation = ctx.scopes[depth].relations[i].clone()
+        let key = relation.alias.clone() ?? relation.canonical.clone()
+        if qualifier is .Some(q) && normalize_table(ctx.reg, q) != normalize_table(ctx.reg, key) &&
+            normalize_identifier(ctx.reg, q) != normalize_identifier(ctx.reg, simple_name(key)) { continue }
+        if relation.exposed is .Some(fields) {
+            for field in fields {
+                if keys.contains(field.name) { continue }
+                if names.contains(field.name) != include {
+                    omitted(outputs.len(), field.name)
+                    continue
+                }
+                wildcard_output(mut ctx, target, key, field.name, field.data_type,
+                    mut outputs, rel_field_node(relation, field))
+            }
+        } else if relation.kind != "cte" && schema_lookup(ctx.reg, relation.canonical) is .Some(table) {
+            for column in table.columns {
+                let name = normalize_identifier(ctx.reg, column.name)
+                if keys.contains(name) { continue }
+                if names.contains(name) != include {
+                    omitted(outputs.len(), name)
+                    continue
+                }
+                let data_type = column.data_type.map { move t => normalize_schema_type(t) }
+                wildcard_output(mut ctx, target, key, column.name, data_type, mut outputs)
+            }
+        } else if relation.columns.is_empty() {
+            // A PIVOT or UNPIVOT generates fields. Back-propagating its
+            // entire output as a wildcard would assign them to the input.
+            if include { wildcard_unknown(mut ctx, tokens, relation, target) }
+        } else {
+            let positional = column_distinct_positions(ctx, relation)
+            for column in relation.columns {
+                if keys.contains(column.name) { continue }
+                if names.contains(column.name) != include {
+                    omitted(outputs.len(), column.name)
+                    continue
+                }
+                let id: Option<str> = if ctx.reg.dialect == "sparksql" || positional {
+                    .Some(column.node_id.clone())
+                } else { .None }
+                wildcard_output(mut ctx, target, key, column.name, column.data_type, mut outputs, id, positional)
+            }
+        }
+    }
+    if generated {
+        rel_generated_star(mut ctx, target, std.u64.MAX, mut cursor, mut outputs, names, include, omitted, generated_excluded)
+        rel_generated_pending(mut ctx, pending)
+    } else if qualifier is .Some(q) && !ctx.scopes[depth].generated_fields.is_empty() {
+        let key = rel_generated_key(ctx, ctx.scopes[depth], q)
+        rel_generated_star(mut ctx, target, std.u64.MAX, mut cursor, mut outputs, names, include, omitted,
+            generated_excluded, .Some(key))
+    }
+    outputs
+}

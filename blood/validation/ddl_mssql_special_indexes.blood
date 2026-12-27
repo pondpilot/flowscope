@@ -1,0 +1,149 @@
+namespace flowscope
+
+// Return the number of modifiers preceding INDEX. Classification and
+// parsing agree on JSON and VECTOR, which the Fabric DW grammar omits.
+priv fn val_mssql_index_prefix(p: ValParser) -> u64 {
+    if (val_key(p) is "PRIMARY" | "SELECTIVE") && val_next_is(p, "XML") && val_at(p.t, p.i + 2) == "INDEX" { return 2 }
+    if val_next_is(p, "INDEX") && ((val_key(p) is "XML" | "SPATIAL") ||
+        p.dialect == "mssql" && (val_key(p) is "JSON" | "VECTOR")) { return 1 }
+    0
+}
+
+priv fn val_mssql_special_index(mut p: ValParser) fails { ValError } {
+    let head = p.i
+    p.i += val_mssql_index_prefix(p) + 1
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "ON")?
+    let spatial = p.t[head].word("SPATIAL")
+    val_mssql_object_name(mut p, if spatial { 4 } else { 3 })?
+    val_need(mut p, "(")?
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, ")")?
+    if spatial { val_mssql_spatial_index(mut p)?; return }
+    let xml = p.t[head].upper is "PRIMARY" | "SELECTIVE" | "XML"
+    if p.t[head].word("SELECTIVE") { val_mssql_xml_paths(mut p, false)? }
+    else if p.t[head].word("XML") {
+        val_need(mut p, "USING")?
+        val_need(mut p, "XML")?
+        val_need(mut p, "INDEX")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "FOR")?
+        if val_take(mut p, "(") {
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, ")")?
+        } else if !val_take(mut p, "PATH") && !val_take(mut p, "VALUE") { val_need(mut p, "PROPERTY")? }
+    } else if p.t[head].word("JSON") && val_take(mut p, "FOR") {
+        val_need(mut p, "(")?
+        val_mssql_text(mut p)?
+        while val_take(mut p, ",") { val_mssql_text(mut p)? }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "WITH") { val_mssql_index_options(mut p, if xml { .Xml } else { .Create })? }
+    if p.t[head].word("VECTOR") { val_mssql_filegroup(mut p)? }
+}
+
+// SELECTIVE XML indexes promote paths to typed columns. ALTER accepts a
+// mixture of ADD declarations and REMOVE names in the same FOR list.
+priv fn val_mssql_xml_paths(mut p: ValParser, alter: bool) fails { ValError } {
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "XMLNAMESPACES")?
+        val_need(mut p, "(")?
+        val_namespaces(mut p, true)?
+    }
+    val_need(mut p, "FOR")?
+    val_need(mut p, "(")?
+    loop {
+        if alter && val_take(mut p, "REMOVE") { val_mssql_source_ident(mut p)? }
+        else {
+            if alter { val_need(mut p, "ADD")? }
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+            if val_take(mut p, "AS") { val_mssql_xml_path_type(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_xml_path_type(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "XQUERY") {
+        let start = p.i
+        if val_kind(p, "string") { val_mssql_text(mut p)? }
+        if val_take(mut p, "MAXLENGTH") {
+            val_need(mut p, "(")?
+            val_mssql_integer(mut p)?
+            val_need(mut p, ")")?
+        }
+        if p.i == start && !val_matches(p, "SINGLETON") { fail val_expected(p, "an XQuery type, MAXLENGTH or SINGLETON") }
+    } else {
+        val_need(mut p, "SQL")?
+        val_type(mut p)?
+    }
+    let _ = val_take(mut p, "SINGLETON")
+}
+
+priv fn val_mssql_spatial_index(mut p: ValParser) fails { ValError } {
+    let geography_grid = false
+    if val_take(mut p, "USING") {
+        geography_grid = val_matches(p, "GEOGRAPHY_GRID")
+        if !geography_grid && !(val_key(p) is "GEOMETRY_GRID" | "GEOGRAPHY_AUTO_GRID" | "GEOMETRY_AUTO_GRID") {
+            fail val_expected(p, "a spatial indexing scheme")
+        }
+        p.i += 1
+    }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        let regular = false
+        loop {
+            if !regular && !geography_grid && val_take(mut p, "BOUNDING_BOX") { val_mssql_bounding_box(mut p)? }
+            else if !regular && val_take(mut p, "GRIDS") { val_mssql_grids(mut p)? }
+            else if !regular && val_take(mut p, "CELLS_PER_OBJECT") {
+                val_need(mut p, "=")?
+                let _ = val_mssql_bounded_integer(mut p, 1, 8192)?
+            } else {
+                regular = true
+                val_mssql_index_option(mut p, .Spatial)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "ON") { val_mssql_storage_name(mut p)? }
+}
+
+priv fn val_mssql_bounding_box(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    val_need(mut p, "(")?
+    let named = val_next_is(p, "=")
+    let seen = Set.new<str>()
+    for i in 0..4 {
+        if i > 0 { val_need(mut p, ",")? }
+        if named {
+            if !(val_key(p) is "XMIN" | "XMAX" | "YMIN" | "YMAX") || !seen.insert(val_key(p).to_owned()) {
+                fail val_expected(p, "a distinct bounding box coordinate")
+            }
+            p.i += 1
+            val_need(mut p, "=")?
+        }
+        let _ = val_take(mut p, "-")
+        val_mssql_numeric(mut p, true, "a numeric coordinate")?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_grids(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    val_need(mut p, "(")?
+    let named = val_next_is(p, "=")
+    loop {
+        if named {
+            if !(val_key(p) is "LEVEL_1" | "LEVEL_2" | "LEVEL_3" | "LEVEL_4") { fail val_expected(p, "a grid level") }
+            p.i += 1
+            val_need(mut p, "=")?
+        }
+        if !val_take(mut p, "LOW") && !val_take(mut p, "MEDIUM") { val_need(mut p, "HIGH")? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

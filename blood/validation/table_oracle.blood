@@ -1,0 +1,216 @@
+namespace flowscope
+
+priv fn val_oracle_identifier(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") || val_reserved(p, false) || (val_key(p) is "AS" | "BETWEEN" | "AND" | "ON" | "OR" | "NULL" | "DEFAULT") {
+        fail val_expected(p, "identifier")
+    }
+    val_ident(mut p)?
+}
+
+priv fn val_oracle_partition_key(mut p: ValParser, value: Span -> ()) fails { ValError } {
+    let start = p.i
+    val_expr(mut p)?
+    // Partition keys must be resolved without a bind at parse time.
+    for i in start..p.i {
+        if p.t[i].upper is "DEFAULT" | "MAXVALUE" | ":" | "?" {
+            p.i = i
+            fail val_expected(p, "a partition key without DEFAULT, MAXVALUE or a bind")
+        }
+    }
+    value(Span { start, end: p.i })
+}
+
+// An AS OF point cannot contain a subquery. VERSIONS accepts separate
+// scalar expressions and uses AND as a delimiter between the bounds.
+priv fn val_oracle_flash_point(mut p: ValParser, value: Span -> (), snapshot: bool) fails { ValError } {
+    let start = p.i
+    let context = p.expression_context
+    let lint = snapshot && p.lint_extensions
+    if snapshot && !lint { p.expression_context = .NoSubquery }
+    defer { p.expression_context = context }
+    if val_key(p) is "BETWEEN" | "VERSIONS" | "OR" { fail val_expected(p, "a flashback value") }
+    val_time_value(mut p, if lint { 0 } else { 20 })?
+    if !lint {
+        let first = start
+        let end = p.i
+        while end > first + 2 && p.t[first].text == "(" && p.t[end - 1].text == ")" {
+            first += 1
+            end -= 1
+        }
+        if first + 1 == end && (p.t[first].upper is "NULL" | "MINVALUE" | "MAXVALUE") {
+            p.i = first
+            fail val_expected(p, "a non-null flashback value")
+        }
+    }
+    value(Span { start, end: p.i })
+}
+
+// A partition extension names a local object. Quoted object names
+// may contain @ without denoting a database link.
+priv fn val_oracle_linked(t: [Token], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if t[i].kind != "quoted" && t[i].text.contains("@") { return true }
+    }
+    false
+}
+
+// The caller consumed PARTITION or SUBPARTITION. A named partition
+// takes one identifier, whereas FOR supplies the partition key list.
+priv fn val_oracle_partition(mut p: ValParser, value: Span -> ()) fails { ValError } {
+    let keys = val_take(mut p, "FOR")
+    val_need(mut p, "(")?
+    if keys {
+        val_oracle_partition_key(mut p, value)?
+        while val_take(mut p, ",") { val_oracle_partition_key(mut p, value)? }
+    } else { val_oracle_identifier(mut p)? }
+    val_need(mut p, ")")?
+}
+
+// A database link can be part of the preceding unquoted word. If the
+// word ends at @, its quoted or whitespace-separated name is still due.
+priv fn val_oracle_source_link(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "@") && !(p.i > 0 && p.t[p.i - 1].kind == "word" &&
+        p.t[p.i - 1].text.ends_with("@")) { return }
+    val_oracle_identifier(mut p)?
+    while val_take(mut p, ".") { val_oracle_identifier(mut p)? }
+}
+
+priv fn val_oracle_version(mut p: ValParser) fails { ValError } {
+    val_oracle_version_values(mut p, { _ => () })?
+}
+
+// Visit the expressions, excluding syntactic endpoints and names. The
+// PARTITION BY of an outer join belongs after the complete table factor.
+priv fn val_oracle_version_values(mut p: ValParser, value: Span -> ()) fails { ValError } {
+    if val_has_pair(p, "PARTITION", "BY") { return }
+    if val_pair(mut p, "EXTERNAL", "MODIFY") { val_oracle_external_modify(mut p)?; return }
+    if val_take(mut p, "PARTITION") || val_take(mut p, "SUBPARTITION") {
+        val_oracle_partition(mut p, value)?
+    } else { val_oracle_source_link(mut p)? }
+    val_table_sample(mut p)?
+    val_oracle_flashback(mut p, value)?
+}
+
+priv fn val_oracle_flashback(mut p: ValParser, value: Span -> ()) fails { ValError } {
+    // VERSIONS on its own is also a legal table alias.
+    let versions = val_matches(p, "VERSIONS") && (val_next(p) is "BETWEEN" | "PERIOD")
+    if versions {
+        p.i += 1
+        if val_take(mut p, "PERIOD") {
+            val_need(mut p, "FOR")?
+            val_oracle_identifier(mut p)?
+            val_need(mut p, "BETWEEN")?
+        } else {
+            val_need(mut p, "BETWEEN")?
+            if !val_take(mut p, "SCN") { val_need(mut p, "TIMESTAMP")? }
+        }
+        if !val_take(mut p, "MINVALUE") { val_oracle_flash_point(mut p, value, false)? }
+        val_need(mut p, "AND")?
+        if !val_take(mut p, "MAXVALUE") { val_oracle_flash_point(mut p, value, false)? }
+    }
+    if val_pair(mut p, "AS", "OF") {
+        if !versions && val_take(mut p, "PERIOD") {
+            val_need(mut p, "FOR")?
+            val_oracle_identifier(mut p)?
+        } else if !val_take(mut p, "SCN") { val_need(mut p, "TIMESTAMP")? }
+        val_oracle_flash_point(mut p, value, true)?
+        p.oracle_as_of = true
+    }
+}
+
+priv fn val_oracle_sample(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "SAMPLE") { return }
+    let _ = val_take(mut p, "BLOCK")
+    val_need(mut p, "(")?
+    let size = val_decimal_magnitude(p, "a sample percentage")?
+    // 0.000001 <= percent < 100. Use the decimal point position so
+    // high precision probabilities just below 100 remain valid.
+    if size.digits.is_empty() || size.power < -5 || size.power > 2 {
+        fail val_expected(p, "a sample percentage from 0.000001 up to but excluding 100")
+    }
+    p.i += 1
+    val_need(mut p, ")")?
+    if val_take(mut p, "SEED") {
+        val_need(mut p, "(")?
+        if !val_kind(p, "number") || (std.num.parse_u64(p.t[p.i].text) ?? 4294967296) > 4294967295 {
+            fail val_expected(p, "an integer seed from 0 to 4294967295")
+        }
+        p.i += 1
+        val_need(mut p, ")")?
+    }
+}
+
+// Either join input can carry the partition. The visitor receives
+// the list without its parentheses.
+priv fn val_oracle_join_partition(mut p: ValParser) -> Option<Span> fails { ValError } {
+    if !val_pair(mut p, "PARTITION", "BY") { return .None }
+    val_need(mut p, "(")?
+    let start = p.i
+    val_expr_list(mut p)?
+    let end = p.i
+    val_need(mut p, ")")?
+    .Some(Span { start, end })
+}
+
+priv fn val_oracle_partitioned_join(mut p: ValParser, head: u64, right: u64) fails { ValError } {
+    let natural = p.t[head].word("NATURAL")
+    let side = if natural { head + 1 } else { head }
+    if !(val_at(p.t, side) is "LEFT" | "RIGHT") ||
+        !(right == side + 2 || right == side + 3 && p.t[side + 1].word("OUTER")) {
+        fail val_expected(p, "a LEFT or RIGHT outer join with PARTITION BY")
+    }
+    if natural { return }
+    if val_take(mut p, "USING") {
+        val_need(mut p, "(")?
+        val_oracle_identifier(mut p)?
+        while val_take(mut p, ",") { val_oracle_identifier(mut p)? }
+        val_need(mut p, ")")?
+        return
+    }
+    let context = p.expression_context
+    p.expression_context = .NoSubquery
+    defer { p.expression_context = context }
+    if !val_join_constraint(mut p)? { fail val_expected(p, "ON or USING after a partitioned join") }
+}
+
+priv fn val_oracle_file(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "string") {
+        val_oracle_identifier(mut p)?
+        val_need(mut p, ":")?
+    }
+    val_query_string(mut p)?
+}
+
+// The runtime overrides follow the external table property order.
+// The driver determines which directories and files are accessible.
+priv fn val_oracle_external_modify(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let start = p.i
+    if val_take(mut p, "DEFAULT") {
+        val_need(mut p, "DIRECTORY")?
+        val_oracle_identifier(mut p)?
+    }
+    if val_take(mut p, "ACCESS") {
+        val_need(mut p, "PARAMETERS")?
+        val_need(mut p, "(")?
+        let files = p.i
+        if val_take(mut p, "BADFILE") { val_oracle_file(mut p)? }
+        if val_take(mut p, "LOGFILE") { val_oracle_file(mut p)? }
+        if val_take(mut p, "DISCARDFILE") { val_oracle_file(mut p)? }
+        if p.i == files { fail val_expected(p, "BADFILE, LOGFILE or DISCARDFILE") }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "LOCATION") {
+        if val_take(mut p, "(") {
+            val_oracle_file(mut p)?
+            while val_take(mut p, ",") { val_oracle_file(mut p)? }
+            val_need(mut p, ")")?
+        } else { val_query_string(mut p)? }
+    }
+    if val_take(mut p, "REJECT") {
+        val_need(mut p, "LIMIT")?
+        if !val_take(mut p, "UNLIMITED") { val_uint(mut p)? }
+    }
+    if p.i == start { fail val_expected(p, "an external table property") }
+    val_need(mut p, ")")?
+}

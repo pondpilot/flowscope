@@ -1,0 +1,130 @@
+namespace flowscope
+
+test "BigQuery script ranges follow static leaves without reinterpreting dynamic SQL" {
+    let sql = "label: BEGIN DECLARE x DEFAULT (SELECT a FROM init); "
+    sql.push("EXECUTE IMMEDIATE 'SELECT * FROM hidden;'; FOR r IN (SELECT x FROM src) DO ")
+    sql.push("CASE r.x WHEN (SELECT k FROM keys) THEN INSERT INTO dst SELECT * FROM data; ")
+    sql.push("ELSE SET x=WITH q AS (SELECT a FROM lookup_t) SELECT a FROM q; END CASE; END FOR; ")
+    sql.push("EXCEPTION WHEN ERROR THEN RAISE USING MESSAGE=@@error.message; END label;")
+    let t = lex(sql, "bigquery")
+    let spans: Vec<str> = []
+    let kinds: Vec<ValBigQueryPart> = []
+    for (source, kind) in val_bigquery_script_parts(t, sql) {
+        spans.push(sql[t[source.start].start..t[source.end - 1].end].clone())
+        kinds.push(kind)
+    }
+    assert spans == ["(SELECT a FROM init)", "SELECT x FROM src", "r.x", "(SELECT k FROM keys)",
+        "INSERT INTO dst SELECT * FROM data", "WITH q AS (SELECT a FROM lookup_t) SELECT a FROM q", "@@error.message"]
+    assert kinds == [.Expr, .Query, .Expr, .Expr, .Statement, .Query, .Expr]
+    assert val_bigquery_script_parts(t) == val_bigquery_script_parts(t, sql)
+}
+
+test "BigQuery script ranges omit transactions, failed parses and nested procedure bodies" {
+    for sql in ["BEGIN TRANSACTION", "BEGIN READ ONLY", "BEGIN", "SELECT 1", "START TRANSACTION"] {
+        assert !val_bigquery_script_start(lex(sql, "bigquery"))
+    }
+    for sql in ["BEGIN SELECT 1; END garbage", "BEGIN SELECT 1; BAD; END", "IF TRUE THEN SELECT 1;",
+        "BEGIN EXECUTE IMMEDIATE 'SELECT 1'; RETURN; END"] {
+        assert val_bigquery_script_parts(lex(sql, "bigquery")).is_empty()
+    }
+    let sql = "BEGIN CREATE PROCEDURE p() BEGIN SELECT 1; END; CALL p(); END"
+    let t = lex(sql, "bigquery")
+    let parts = val_bigquery_script_parts(t)
+    assert parts.len() == 2
+    let (definition, first) = parts[0]
+    let (call, second) = parts[1]
+    assert first == .Statement && t[definition.start].word("CREATE")
+    assert second == .Statement && t[call.start].word("CALL")
+}
+
+test "BigQuery script ranges keep loop predicates, assignments and assertion inputs" {
+    let sql = "WHILE x > 0 DO REPEAT IF x=1 THEN SET x=0; ELSEIF y THEN ASSERT x=2 AS 'msg'; END IF; UNTIL y END REPEAT; END WHILE"
+    let t = lex(sql, "bigquery")
+    let expressions: Vec<str> = []
+    for (source, kind) in val_bigquery_script_parts(t) {
+        assert kind == .Expr
+        expressions.push(sql[t[source.start].start..t[source.end - 1].end].clone())
+    }
+    assert expressions == ["x > 0", "x=1", "0", "y", "x=2", "y"]
+}
+
+test "BigQuery DECLARE separates identifiers and data types from defaults" {
+    for sql in [
+        "DECLARE x, y STRING COLLATE 'und:ci' DEFAULT 'a'",
+        "DECLARE `select` STRING COLLATE @collation", "DECLARE rec pkg.1",
+        "DECLARE counts DEFAULT (SELECT AS STRUCT COUNT(*) AS n FROM src)",
+        "DECLARE entries ARRAY<STRUCT<k STRING(10), v INT64>> DEFAULT []",
+        "DECLARE d RANGE<DATE>", "DECLARE x STRUCT<> DEFAULT STRUCT<>()"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "DECLARE x", "DECLARE x DEFAULT", "DECLARE @x INT64", "DECLARE x, SELECT INT64",
+        "DECLARE 'x' STRING", "DECLARE a.b INT64", "DECLARE x ANY TYPE", "DECLARE x DOUBLE PRECISION",
+        "DECLARE x STRUCT<k BOOL DEFAULT TRUE>", "DECLARE x ARRAY", "DECLARE x RANGE", "DECLARE x STRUCT"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery SET assigns exactly one expression to a name, parameter or identifier list" {
+    for sql in [
+        "SET transaction=1", "SET @arg = TRUE", "SET @ `my.arg` = 1", "SET @@time_zone = 'UTC'",
+        "SET @@project.`from` = @@client.info", "SET @@ foo . bar = @param",
+        "SET (x) = 1", "SET (x,y) = STRUCT(1,2)", "SET (x,y) = (SELECT AS STRUCT a,b FROM src)"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "SET a.b = 1", "SET @a.b = 1", "SET @@ = 1", "SET x TO 1", "SET 'x'=1", "SET x=1,y=2",
+        "SET (x,y) TO s", "SET (x,@y)=(1,2)", "SET (@@a,b)=s", "SET (x,)=1", "SET n=SELECT x FROM t"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery dynamic SQL uses INTO identifiers and optional named USING values" {
+    check_utility("EXECUTE IMMEDIATE FORMAT('SELECT %d', x) INTO a, `select` USING @v AS v, (SELECT 1), ? AS k", "bigquery")?
+    check_utility("EXECUTE IMMEDIATE @@`x.y`", "bigquery")?
+    check_utility("ASSERT (SELECT COUNT(*)>0 FROM t) AS r'first' ' second'; RAISE USING MESSAGE=@@error.message", "bigquery")?
+    for sql in [
+        "EXECUTE IMMEDIATE stmt INTO @v", "EXECUTE IMMEDIATE stmt INTO a.b", "EXECUTE IMMEDIATE s USING x AS @v",
+        "EXECUTE IMMEDIATE s USING x INTO y", "EXECUTE IMMEDIATE stmt USING 1 AS SELECT",
+        "EXECUTE IMMEDIATE stmt INTO y,", "EXECUTE IMMEDIATE stmt USING", "EXECUTE proc()",
+        "EXEC IMMEDIATE 'SELECT 1'", "PREPARE s AS SELECT 1", "DEALLOCATE s", "PRINT x", "USE d", "RESET x",
+        "ASSERT TRUE AS @msg", "ASSERT TRUE AS CONCAT('a','b')", "ASSERT TRUE AS B'abc'",
+        "RAISE x", "RAISE USING err='x'", "RETURN 1", "RETURN NULL"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery script labels can use nonreserved verbs and quoted case variants" {
+    for sql in [
+        "BEGIN: BEGIN END `begin`", "`Loop`: LOOP BREAK loop; END LOOP LOOP",
+        "TABLE: FOR r IN (SELECT x FROM src) DO END FOR `table`",
+        "BEGIN transaction: LOOP BREAK transaction; END LOOP transaction; END",
+        "BEGIN exception: BEGIN END exception; EXCEPTION WHEN ERROR THEN END",
+        "REPEAT until: BEGIN END; UNTIL TRUE END REPEAT",
+        "IF TRUE THEN elseif: BEGIN END; ELSE RETURN; END IF",
+        "FOR r IN ((TABLE t)) DO END FOR", "FOR r IN (FROM t |> SELECT x) DO END FOR"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "SELECT: BEGIN END", "l: BEGIN END other", "x: BEGIN TRANSACTION", "l: LOOP: BEGIN END",
+        "l: IF TRUE THEN RETURN; END IF", "FOR @x IN (SELECT 1) DO END FOR", "FOR x IN (TABLE t) DO END FOR",
+        "LOOP CONTINUE @x; END LOOP", "LOOP LEAVE SELECT; END LOOP", "LOOP ITERATE 'l'; END LOOP"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery branches require separators and a single WHEN ERROR handler" {
+    check_utility("BEGIN CASE x WHEN 1 THEN RETURN; ELSE RAISE; END CASE; EXCEPTION WHEN ERROR THEN END", "bigquery")?
+    check_utility("BEGIN EXCEPTION WHEN ERROR THEN RAISE USING MESSAGE=@@error.message; END", "bigquery")?
+    check_val_error("BEGIN EXCEPTION WHEN other THEN RETURN; END", "bigquery", "ERROR, found: other")
+    check_val_error("BEGIN EXCEPTION WHEN ERROR OR other THEN RETURN; END", "bigquery", "THEN, found: OR")
+    check_val_error("BEGIN EXCEPTION WHEN ERROR THEN RETURN; WHEN ERROR THEN RETURN; END", "bigquery", "found: WHEN")
+    check_val_error("IF x THEN BEGIN END ELSE RETURN; END IF", "bigquery", ";, found: ELSE")
+    check_val_error("IF x THEN BEGIN END ELSEIF y THEN RETURN; END IF", "bigquery", ";, found: ELSEIF")
+    check_val_error("CASE x WHEN 1 THEN RETURN; END", "bigquery", "CASE, found: EOF")
+}
+
+test "BigQuery transactions have optional modes separated by commas" {
+    check_utility("BEGIN; COMMIT; START TRANSACTION READ ONLY; ROLLBACK TRANSACTION", "bigquery")?
+    check_utility("BEGIN READ WRITE, ISOLATION LEVEL read committed; COMMIT TRANSACTION", "bigquery")?
+    check_utility("SET TRANSACTION ISOLATION LEVEL custom, READ ONLY; BEGIN TRANSACTION ISOLATION LEVEL x y", "bigquery")?
+    for sql in [
+        "BEGIN WORK", "COMMIT WORK", "COMMIT AND CHAIN", "ROLLBACK TO x", "SAVEPOINT x", "RELEASE x",
+        "START", "SET TRANSACTION", "SET TRANSACTION READ ONLY,", "BEGIN READ ONLY READ WRITE",
+        "BEGIN ISOLATION LEVEL", "BEGIN TRANSACTION ISOLATION LEVEL a b c"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+    check_utility("BEGIN WORK; COMMIT AND CHAIN", "postgres")?
+}

@@ -1,0 +1,715 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum IndentTagKind { Open, Close, Branch, Expression, Ignore }
+
+@derive(Copy)
+priv struct IndentTag {
+    range: Span
+    kind: IndentTagKind
+    multiline: bool
+    trim_left: bool
+}
+
+priv struct IndentTemplateBlock {
+    row: u64
+    anchor: u64
+    outer: u64
+    inner: u64
+    framed: bool
+    source: Option<IndentSource> = .None
+}
+
+priv fn indent_tag_kind(text: str, mut non_sql: u64) -> IndentTagKind {
+    if text.starts_with("{%") {
+        let body = text[2..text.len() - 2].trim_view()
+        let start: u64 = if body.starts_with("-") { 1 } else { 0 }
+        let (first, last) = std.text.next_word(body, start)
+        let word = upper(body[first..last].clone())
+        if word.starts_with("END") && indent_non_sql(word[3..]) {
+            if non_sql > 0 { non_sql -= 1 }
+            return .Ignore
+        }
+        if indent_non_sql(word) {
+            if word != "SET" || !body.contains("=") { non_sql += 1 }
+            return .Ignore
+        }
+        if non_sql > 0 { return .Ignore }
+        return match word {
+            "FOR" | "IF" | "BLOCK" | "WITH" => .Open,
+            "ENDFOR" | "ENDIF" | "ENDBLOCK" | "ENDWITH" => .Close,
+            "ELSE" | "ELIF" => .Branch,
+            _ => .Ignore,
+        }
+    }
+    if non_sql == 0 && text.starts_with("{{") { .Expression } else { .Ignore }
+}
+
+// Control tags are zero-width SQL trivia. Keep an expression as a single
+// opaque operand, even if it contains quotes, keywords or parentheses.
+// All token offsets remain byte positions in the original document.
+priv fn indent_template_tokens(doc: LintInput, mut tags: Vec<IndentTag>) -> Option<Vec<Token>> {
+    let sql = doc.sql
+    let masked = std.bytes.of_str(sql)
+    let regions = doc.template_regions
+    // Hide unvisited arms, including their unmatched quotes. Keep
+    // whitespace so active controls retain their physical positions.
+    if regions.track {
+        let start: u64 = 0
+        for range in regions.visible {
+            if range.start > range.end || range.end > sql.len() || !sql.is_char_boundary(range.start) ||
+                !sql.is_char_boundary(range.end) { return .None }
+            for i in start..range.start {
+                if !std.text.is_ascii_space(masked[i]) { masked[i] = ' ' }
+            }
+            start = range.end
+        }
+        for i in start..masked.len() {
+            if !std.text.is_ascii_space(masked[i]) { masked[i] = ' ' }
+        }
+    }
+    let comment: u64 = 0
+    let non_sql: u64 = 0
+    let prior: u64 = 0
+    for span in lt_template_spans(sql, 0, sql.len()) {
+        while comment < regions.comments.len() && regions.comments[comment].range.end <= span.start { comment += 1 }
+        if comment < regions.comments.len() && regions.comments[comment].range.start <= span.start { continue }
+        let text = sql[span.start..span.end]
+        if text.len() < 4 || !text.ends_with(indent_template_open(text)) { return .None }
+        let start = if non_sql > 0 { prior } else { span.start }
+        let kind = indent_tag_kind(text, mut non_sql)
+        if kind == .Expression && masked[span.start] == ' ' { kind = .Ignore }
+        for i in start..span.end {
+            masked[i] = if kind == .Expression { 'x' } else if sql.byte(i) == '\n' { '\n' } else { ' ' }
+        }
+        prior = span.end
+        if kind == .Ignore { continue }
+        let multiline = lt_newline(text)
+        let trim_left = text.byte(2) == '-'
+        tags.push(IndentTag { range: span, kind, multiline, trim_left })
+    }
+    if non_sql > 0 { return .None }
+    for entry in regions.comments {
+        for i in entry.range.start..entry.range.end {
+            if !(masked[i] is '\r' | '\n') { masked[i] = ' ' }
+        }
+    }
+    for span in regions.quoted {
+        for i in span.start..span.end { masked[i] = 'x' }
+    }
+    let tokens = lex(std.text.from_utf8(masked) ?? "", doc.dialect)
+    if lex_failed(tokens, doc.dialect) { return .None }
+    .Some(move tokens)
+}
+
+priv fn indent_tag_empty(doc: LintInput, tag: IndentTag) -> bool {
+    let .Some(rendered) = doc.rendered_sql else { return false }
+    let text = doc.sql[tag.range.start + 2..tag.range.end - 2].trim_view()
+    let first: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let value = text[first..].trim_view()
+    if value.len() < 3 || !(value.byte(0) == '"' || value.byte(0) == '\'') { return false }
+    let end = std.bytes.find_byte(value, 1, value.len(), value.byte(0))
+    if end == value.len() || !value[end + 1..].trim_start_view().starts_with("if ") { return false }
+    // An escape need not appear verbatim in the rendered text.
+    !value[1..end].contains("\\") && !rendered.contains(value[1..end])
+}
+
+// Only template openings at the start of a projection target need
+// clause bounds. The projection visitor supplies them in SQL order.
+@derive(Copy)
+priv struct IndentTemplateTarget {
+    body: u64 = 0
+    end: u64 = 0
+    level: u64 = 0
+}
+
+// A control wrapping a complete parenthesized argument owns the
+// innermost indent. When just its body is on a new line, the group
+// can hang from the opening bracket. A break outside either tag
+// instead makes the surrounding brackets an independent block.
+priv fn indent_template_frames(mut plan: IndentLayout, tags: [IndentTag]) {
+    let stack: Vec<(u64, u64)> = []
+    let token: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        while token < plan.t.len() && plan.t[token].start < tag.range.start { token += 1 }
+        if token > 0 && plan.t[token - 1].end > tag.range.start { continue }
+        if tag.kind == .Open {
+            if token > 0 && token < plan.t.len() && !tag.multiline && !tag.trim_left &&
+                lt_whitespace(plan.sql[tag.range.end..plan.t[token].start]) {
+                plan.targets.insert(token, IndentTemplateTarget {})
+            }
+            stack.push((i, token))
+            continue
+        }
+        if tag.kind != .Close { continue }
+        let .Some((start, first)) = stack.try_pop() else { return }
+        indent_condition_frame(mut plan, tags[start..i + 1], first, token)
+        if first == 0 || first >= token || token >= plan.t.len() ||
+            plan.t[first - 1].text != "(" || plan.points[first - 1].close != token { continue }
+        let open = tags[start]
+        if tag.multiline || open.multiline { continue }
+        let before = plan.t[first - 1].end
+        let left = plan.sql[before..open.range.start]
+        let right = plan.sql[tag.range.end..plan.t[token].start]
+        let leading = lt_newline(left)
+        let trailing = lt_newline(right)
+        if !lt_whitespace(left) && !(leading && indent_commented_gap(plan, before, open.range.start)) { continue }
+        if !lt_whitespace(right) && !(trailing && indent_commented_gap(plan, tag.range.end, plan.t[token].start)) {
+            continue
+        }
+        if !leading && !lt_newline(plan.sql[open.range.end..tag.range.start]) { continue }
+        if plan.opts.template_blocks_indent && !leading && !trailing && (indent_broken(plan, first) ||
+            plan.points[first].row != plan.points[token - 1].row) {
+            plan.points[first - 1].frame = .Hanging
+            continue
+        }
+        plan.points[first - 1].frame = .Block
+        if !trailing { plan.points[token].mode = .Split }
+    }
+}
+
+// A control can open in one SQL clause and close in another. Align its
+// tags to the lowest level reached by any branch. When a branch already
+// adds a SQL indent, it supplies the block's indentation itself.
+priv struct IndentTagScope {
+    first: u64
+    minimum: u64
+    limit: u64 = 0
+    close: u64 = 0
+    last: u64 = 0
+    primary: u64 = 0
+    mixed: bool = false
+    value: u64 = 0
+    comma: bool = false
+    after: u64 = 0
+    branch: bool = false
+}
+
+priv fn indent_arm_tail(plan: IndentLayout, end: u64, active: [Span], mut scope: IndentTagScope) {
+    if end == 0 || active.is_empty() { return }
+    let last = plan.t[end - 1]
+    if last.text != plan.sql[last.start..last.end] { return }
+    if last.text == "," { scope.comma = true } else { scope.value = end }
+    if lint_region_contains(active, last.start) {
+        // A loop may evaluate both arms in the primary rendering.
+        // Neither is an alternate, even when LT12 also borrows the map.
+        if scope.primary > 0 && scope.primary != end { scope.mixed = true }
+        scope.primary = end
+    }
+}
+
+priv fn indent_tag_scopes(plan: IndentLayout, tags: [IndentTag], mapping: TemplateSourceMap) -> Vec<IndentTagScope> {
+    // A conditional can end in a comma in one rendering and an
+    // identifier in another. Keep the primary arm's boundary separate
+    // from the union of visited arms used to lay out the body.
+    let active: Vec<Span> = []
+    if mapping.track && !plan.targets.is_empty() && tags.any({ tag => tag.kind == .Branch }) {
+        for part in mapping.literals { active.push(lint_source_span(part, part.rendered)) }
+        lint_region_union(mut active)
+    }
+    let scopes: Vec<IndentTagScope> = []
+    let stack: Vec<u64> = []
+    let token: u64 = 0
+    for i in 0..tags.len() {
+        while token < plan.t.len() && plan.t[token].start < tags[i].range.start {
+            if !stack.is_empty() {
+                let open = stack[stack.len() - 1]
+                scopes[open].minimum = std.num.min(scopes[open].minimum, plan.points[token].level)
+            }
+            token += 1
+        }
+        let base: u64 = if token < plan.t.len() { plan.points[token].level } else { 0 }
+        scopes.push(IndentTagScope { first: base, minimum: base })
+        if token > 0 && plan.t[token - 1].end > tags[i].range.start { continue }
+        if tags[i].kind == .Open { stack.push(i) }
+        else if tags[i].kind == .Branch && !stack.is_empty() {
+            let open = stack[stack.len() - 1]
+            indent_arm_tail(plan, token, active, mut scopes[open])
+            // The opening line belongs to the first arm. A later
+            // branch cannot supply its first break or closing margin.
+            if !scopes[open].branch {
+                scopes[open].limit = token
+                scopes[open].close = tags[i].range.start
+                scopes[open].branch = true
+            }
+        } else if tags[i].kind == .Close && stack.try_pop() is .Some(child) {
+            scopes[child].last = token
+            if scopes[child].branch && token < plan.t.len() && lint_region_contains(active, plan.t[token].start) {
+                indent_arm_tail(plan, token, active, mut scopes[child])
+            } else { scopes[child].primary = 0 }
+            scopes[child].after = tags[i].range.end
+            if !scopes[child].branch {
+                scopes[child].limit = token
+                scopes[child].close = tags[i].range.start
+            }
+            if !stack.is_empty() {
+                let open = stack[stack.len() - 1]
+                scopes[open].minimum = std.num.min(scopes[open].minimum, scopes[child].minimum)
+            }
+        }
+    }
+    move scopes
+}
+
+// The SQL clause and its enclosing control may contribute one
+// margin together or two separate levels. The opening and closing
+// can also move with an earlier change to another line.
+priv struct IndentTemplateMargin {
+    active: bool
+    split: bool
+    join: bool = false
+    opening: u64
+    closing: u64
+    alternate: Option<u64> = .None
+    control: Option<u64> = .None
+    origin: Option<IndentSource> = .None
+    source: Option<IndentSource> = .None
+}
+
+// The next line is a new target after a comma and an implicit alias
+// after an expression. Use the primary arm for the one physical edit.
+// A conflicting margin from an alternate is diagnostic only.
+priv fn indent_target_tail(mut plan: IndentLayout, scope: IndentTagScope, level: u64,
+                          separate: bool) -> Option<u64> {
+    let i = scope.last
+    if !scope.comma || scope.value == 0 || !plan.t[i].ident() || plan.points[i].mode != .Keep ||
+        plan.source.contains(i) || plan.t[i].text != plan.sql[plan.t[i].start..plan.t[i].end] { return .None }
+    let pair: Vec<Token> = [plan.t[scope.value - 1].clone(), plan.t[i].clone()]
+    if !lt_implicit_alias(pair, 1) { return .None }
+    let target = plan.t[scope.primary - 1].text == ","
+    plan.points[i].level = if target { level } else { level + 1 }
+    if !separate {
+        if plan.points[i].row == plan.t[i].start { plan.source.insert(i, IndentSource { level, trigger: i }) }
+        return .None
+    }
+    .Some(if target { level + 1 } else { level })
+}
+
+priv fn indent_template_margin(mut plan: IndentLayout, tag: IndentTag, scope: IndentTagScope,
+                            first: u64) -> Option<IndentTemplateMargin> {
+    if plan.conditions.get_view(scope.last) is .Some(condition) && condition.open == tag.range &&
+        condition.layout is .Some(layout) { return .Some(layout.clone()) }
+    let .Some(target) = plan.targets.lookup(first) else { return .None }
+    if target.body == 0 || first >= scope.limit || scope.last < scope.limit || scope.last > target.end ||
+        (scope.first != target.level + 1 && scope.first != target.level) || plan.points[first].mode == .Skip ||
+        tag.trim_left || tag.multiline || plan.points[first].row == plan.points[scope.limit - 1].row { return .None }
+    let gap = plan.sql[plan.t[first - 1].end..tag.range.start]
+    let inside = plan.sql[tag.range.end..plan.t[first].start]
+    if !lt_whitespace(gap) || !lt_whitespace(inside) { return .None }
+    let inline = !lt_newline(inside)
+    let leading = lt_newline(plan.sql[plan.t[target.body - 1].end..tag.range.start])
+    let trailing = lt_newline(plan.sql[plan.t[scope.limit - 1].end..scope.close])
+    let same = scope.last < plan.t.len() && lt_skip_inline(plan.sql, scope.after) == plan.t[scope.last].start
+    let last = scope.last == target.end
+    let external = !last && (indent_multiline(plan, scope.last + 1, target.end) ||
+        (!same && target.end < plan.t.len() && indent_broken(plan, target.end)))
+    let enabled = plan.opts.template_blocks_indent
+    // An argument list or a comment can supply the first continuation
+    // itself. The template then shares the existing SQL margin.
+    let at = indent_after(plan, first, scope.limit)
+    while at < scope.limit && !indent_broken(plan, at) { at = indent_after(plan, at, scope.limit) }
+    let hanging = at == scope.limit || (inline && indent_comment_break(plan, at))
+    let opening = target.level + 1
+    let next = first > target.body
+    let detached = lt_newline(gap)
+    if scope.first != opening && !hanging { return .None }
+    let attached = hanging && inline && (!trailing || (leading && (!next || indent_broken(plan, target.body))))
+    let shared = scope.branch && !scope.mixed && scope.primary > first && scope.last > scope.limit &&
+        scope.last + 1 == target.end && !same && indent_broken(plan, scope.last)
+    let follows = shared && plan.points[scope.limit].row == plan.points[scope.last - 1].row
+    let outer = if attached { leading } else { !enabled || leading || (last && trailing) || external || follows }
+    let alternate: Option<u64> = if shared && outer {
+        indent_target_tail(mut plan, scope, opening, leading || external)
+    } else { .None }
+    if !outer {
+        if plan.points[target.body].mode == .Split { plan.points[target.body].mode = .Keep }
+        if target.end < plan.t.len() && plan.points[target.end].mode == .Split &&
+            lt_target_boundary(plan.t[target.end]) { plan.points[target.end].mode = .Keep }
+        if !last && !same { plan.points[scope.last].level = target.level }
+    }
+    if hanging && outer && next { indent_line_break(mut plan, target.body, .Split) }
+    let projection = next && plan.points[target.body].mode == .Split
+    let split = outer && !next && !leading
+    let free = last && !enabled && !same && !inline && trailing && (!next || detached)
+    let child = (at == scope.limit && !plan.t[first].word("CASE")) ||
+        (at < scope.limit && indent_window_call(plan, first, at + 1))
+    // With both tags on independent lines and block indentation
+    // disabled, a wrapped call supplies its own margin. An inline
+    // alias at the end of a continuation closes an additional level.
+    let own = free && child
+    let alias = if scope.limit > first + 2 && plan.t[scope.limit - 2].word("AS") {
+        scope.limit - 2
+    } else { scope.limit - 1 }
+    let named = free && !next && !child && alias > first && !indent_broken(plan, alias) &&
+        !indent_broken(plan, scope.limit - 1) && indent_alias_break(plan, first, alias)
+    if hanging || own {
+        let margin = if own || (attached && !outer) { target.level } else { opening }
+        let inserted = false
+        for i in first..scope.limit {
+            if plan.points[i].mode == .Split { inserted = true }
+        }
+        for i in first..scope.limit {
+            let level = plan.points[i].level
+            let offset = level - std.num.min(level, scope.first)
+            if own && (inserted || split || projection) && !plan.source.contains(i) {
+                let original = if (split || projection) && plan.points[i].mode == .Split { target.level } else { opening }
+                plan.source.insert(i, IndentSource { level: original + offset, trigger: i })
+            }
+            plan.points[i].level = margin + offset
+        }
+        if attached {
+            return .Some(IndentTemplateMargin { active: false, split: false, opening, closing: target.level })
+        }
+    }
+    if enabled && inline {
+        plan.points[first].mode = .Split
+        if next && detached && plan.points[target.body].mode == .Split {
+            plan.source.insert(first, IndentSource { level: opening, trigger: first })
+        }
+    }
+    let deferred = follows && !leading && !external && enabled && outer &&
+        (plan.points[first].mode == .Split || plan.t[first].start == plan.points[first].row)
+    if deferred {
+        // The trailing target opens the projection on a later pass.
+        // Until then the first arm is only one indent below SELECT.
+        indent_source_margin(mut plan, first, scope.limit, first, false)
+        if plan.points[first].mode == .Split {
+            plan.source.insert(first, IndentSource { level: opening, trigger: first })
+        }
+        if scope.value != 0 && scope.comma && projection {
+            plan.source.insert(target.body, IndentSource { level: 0, trigger: first, visible: false })
+        }
+    }
+    let flush = free && !named && (child || !next) && !scope.branch
+    let closing = if !outer || own || (last && (same || (next && !detached) ||
+        (!enabled && (inline || (!next && !named))))) { target.level } else { opening }
+    // A dependent closing margin should move with the projection or
+    // the first target instead of producing another source violation.
+    let source: Option<IndentSource> = .None
+    if last && closing == opening && (projection || (inline && enabled) || (named && split)) {
+        source = .Some(IndentSource { level: target.level, trigger: if projection { target.body } else { first } })
+    }
+    if named && !split && plan.t[first].word("CASE") && plan.points[first].close > first &&
+        plan.points[first].close < scope.limit && plan.points[plan.points[first].close].mode == .Split {
+        source = .Some(IndentSource { level: target.level, trigger: plan.points[first].close })
+    }
+    let anchor = if flush { target.level } else if named { opening + 1 } else { opening }
+    let origin: Option<IndentSource> = if !split && anchor > closing { source } else { .None }
+    .Some(IndentTemplateMargin { active: enabled && outer, split, opening: anchor, closing, alternate, source, origin })
+}
+
+// A statement written on the opening tag's line can still need a
+// block margin. With an inline close, a break into a SQL child scope
+// supplies its own indent. A closing tag on a separate line instead
+// requires a matching break at the start of a multiline body.
+priv fn indent_template_statement(mut plan: IndentLayout, tag: IndentTag, scope: IndentTagScope,
+                                  first: u64, row: u64) -> bool {
+    if scope.limit <= first || tag.multiline || plan.points[first].mode == .Skip ||
+        !plan.t[first].ident() || plan.points[first].row != row ||
+        lt_skip_inline(plan.sql, tag.range.end) != plan.t[first].start { return true }
+    let bracket = first > 0 && plan.points[first - 1].frame != .None
+    if scope.first > 0 && !bracket { return true }
+    let statement = first == 0 || (plan.t[first - 1].upper == ";" && plan.t[first - 1].end <= row)
+    let clause: IndentClause = if statement { .Other } else {
+        indent_clause(plan, first, scope.limit, .Other, false).kind
+    }
+    if !statement && !(clause is .Select | .Predicate | .From | .Body | .Join) { return true }
+    let next = first + 1
+    let child = false
+    while next < scope.limit && (!indent_broken(plan, next) ||
+        !lt_whitespace(plan.sql[plan.points[next].row..plan.t[next].start])) {
+        if plan.points[next].mode == .Split { child = true }
+        next += 1
+    }
+    let separate = lt_newline(plan.sql[plan.t[scope.limit - 1].end..scope.close])
+    let comment = plan.comments.partition_point { entry => entry.range.start < plan.t[first].end }
+    let limit = if next < scope.limit { plan.t[next].start } else { plan.t[scope.limit - 1].end }
+    let wrapped = comment < plan.comments.len() && plan.comments[comment].range.end <= limit &&
+        lt_newline(plan.sql[plan.comments[comment].range.start..plan.comments[comment].range.end])
+    if next >= scope.limit && !wrapped { return true }
+    // ON belongs to the JOIN's condition. Unlike the operand of
+    // WHERE or ORDER BY, its margin does not open the clause itself.
+    if !separate && clause != .Join && (wrapped || child || plan.points[next].level > scope.first) { return false }
+    plan.points[first].mode = .Split
+    if child && statement {
+        // A projection break on this line becomes visible only after
+        // the outer block has moved. Apply both changes together.
+        for i in first + 1..next {
+            if plan.points[i].mode == .Split && !plan.source.contains(i) {
+                plan.source.insert(i, IndentSource { level: 0, trigger: first, visible: false })
+            }
+        }
+        if next < scope.limit && plan.points[next].level > scope.first && !plan.source.contains(next) {
+            plan.source.insert(next, IndentSource { level: plan.points[next].level, trigger: first })
+        }
+    }
+    true
+}
+
+priv fn indent_control_pair(doc: LintInput) -> bool {
+    if doc.template_regions.track {
+        return lint_noqa_empty(doc.template_regions.primary) && doc.template_regions.masks.is_empty()
+    }
+    lint_noqa_empty(lint_noqa_ranges(doc.sql, lint_source_tokens(doc.sql, doc.dialect), doc.config))
+}
+
+@derive(Copy)
+priv struct IndentAlternate {
+    index: u64
+    level: u64
+    control: Option<Span> = .None
+    split: bool = false
+}
+
+priv fn indent_template_levels(doc: LintInput, tags: [IndentTag], mut plan: IndentLayout,
+                               mut paired: Option<Span>) -> bool {
+    let stack: Vec<IndentTemplateBlock> = []
+    let index: u64 = 0
+    let extra: u64 = 0
+    let scopes = indent_tag_scopes(plan, tags, doc.source_map)
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let at = tag.range.start
+        while index < plan.t.len() && plan.t[index].start < at {
+            plan.points[index].level += extra
+            if extra > 0 && plan.points[index].mode == .Keep && plan.source.lookup(index) is .Some(source) &&
+                source.visible && (source.trigger == index || source.trigger >= plan.t.len() ||
+                    plan.points[source.trigger].mode != .Split ||
+                    !plan.t[source.trigger].word("SELECT")) {
+                plan.source.insert(index, IndentSource { level: source.level + extra, trigger: source.trigger })
+            }
+            index += 1
+        }
+        if index > 0 && plan.t[index - 1].end > at { continue }
+        if tag.kind == .Expression {
+            if index < plan.t.len() && plan.t[index].start == at && (tag.multiline || indent_tag_empty(doc, tag)) {
+                plan.points[index].mode = .Skip
+            }
+            continue
+        }
+        let row = lt_line_start(plan.sql, at, 0)
+        let scope = scopes[i]
+        let anchor = scope.minimum + extra
+        let initial_close = false
+        let joined = false
+        let origin: Option<IndentSource> = .None
+        let framed = index > 0 && plan.points[index - 1].frame == .Block
+        if tag.kind == .Open {
+            let nested = !stack.is_empty() && stack[stack.len() - 1].row == row
+            if nested { anchor = stack[stack.len() - 1].anchor }
+            let outer = extra
+            let inner = extra
+            let crossed = scope.branch && scope.minimum < scope.first
+            let closing = anchor
+            let source: Option<IndentSource> = .None
+            if !nested && !crossed && indent_template_margin(mut plan, tag, scope, index) is .Some(block) {
+                if block.active { inner += 1; extra = inner }
+                framed = block.split
+                joined = block.join
+                anchor = outer + block.opening
+                closing = outer + block.closing
+                source = block.source
+                if block.alternate is .Some(level) {
+                    plan.alternates.push(IndentAlternate { index: scope.last, level: level + outer })
+                }
+                if block.control is .Some(level) {
+                    plan.alternates.push(IndentAlternate { index, level: level + outer, control: .Some(tag.range) })
+                }
+                origin = block.origin
+                if block.split && origin.is_none() && anchor != scope.first + outer {
+                    origin = .Some(IndentSource { level: scope.first + outer, trigger: index })
+                }
+            } else if plan.opts.template_blocks_indent && !crossed {
+                if !nested { inner += 1 }
+                let active = indent_template_statement(mut plan, tag, scope, index, row)
+                if active { extra = inner }
+                if !active && nested { extra = stack[stack.len() - 1].outer }
+            }
+            stack.push(IndentTemplateBlock { row, anchor: closing, outer, inner, framed, source })
+        } else {
+            if stack.is_empty() { return false }
+            let top = stack[stack.len() - 1]
+            anchor = top.anchor
+            framed = top.framed
+            origin = top.source
+            if tag.kind == .Close {
+                if plan.conditions.get_view(index) is .Some(condition) && condition.close == tag.range {
+                    if condition.finish is .Some((margin, initial)) {
+                        anchor = top.outer + margin
+                        origin = initial
+                    }
+                    if condition.bracket is .Some(level) && plan.points[index].mode == .Split {
+                        if condition.distinct_close {
+                            let closing = plan.points[index].level
+                            let other = if level == closing { closing + 1 } else { closing }
+                            plan.alternates.push(IndentAlternate { index, level: other + top.outer, split: true })
+                        }
+                        plan.source.insert(index, IndentSource { level: level + top.outer, trigger: index })
+                    }
+                }
+                initial_close = stack.len() == 1 && top.row == 0 && anchor == 0
+                extra = top.outer
+                stack.truncate(stack.len() - 1)
+            } else {
+                // A branch that starts a statement on its own tag line
+                // shares that line's margin. A branch on the next line
+                // can still take the full block indent independently.
+                let inline = index < plan.t.len() && scope.first == 0 && plan.points[index].row == row &&
+                    (index == 0 || plan.t[index - 1].upper == ";") &&
+                    lt_skip_inline(plan.sql, tag.range.end) == plan.t[index].start
+                extra = if inline { top.outer } else { top.inner }
+            }
+        }
+        if joined || (tag.kind == .Open && framed &&
+            lt_skip_inline(plan.sql, plan.t[index - 1].end) == at) {
+            let range = Span { start: plan.t[index - 1].end, end: at }
+            let mode: IndentBreak = if joined { .Join } else { .Split }
+            plan.controls.push(IndentControl { range, level: anchor, mode, source: origin })
+            continue
+        }
+        // A whitespace-consuming tag can be flush left even though its
+        // SQL body belongs to an indented clause. Keep the tag itself
+        // unchanged if it spans several lines.
+        if tag.multiline || (tag.trim_left && row == at && !framed) || !lt_whitespace(plan.sql[row..at]) { continue }
+        if at > 0 && !tag.trim_left && !lint_region_visible(doc.template_regions, at - 1) {
+            let left = tmpl_trim_end(plan.sql, 0, at)
+            if left < 3 || plan.sql.byte(left - 3) != '-' || !plan.sql[..left].ends_with("%}") { continue }
+        }
+        // If Jinja consumes both edges of an indented outer block, its
+        // initial margin and its closing margin are one alignment fix.
+        let margin = Span { start: row, end: at }
+        // Keep the edits independent in the presence of source directives.
+        if initial_close && tag.trim_left && tags[0].trim_left && !plan.controls.is_empty() &&
+            plan.controls[0].range.start == 0 && plan.controls[0].range.end > 0 &&
+            indent_control_pair(doc) {
+            paired = .Some(margin)
+        } else {
+            plan.controls.push(IndentControl { range: margin, level: anchor, source: origin })
+        }
+    }
+    stack.is_empty()
+}
+
+// Masking every expression as identifier bytes can join separate words.
+// A literal expansion can prove an earlier boundary without evaluating
+// any template logic or using generated text in the diagnostic.
+priv fn indent_template_word_end(plan: IndentLayout, tags: [IndentTag], start: u64, end: u64) -> u64 {
+    let first = tags.partition_point { tag => tag.range.start < start }
+    for i in first..tags.len() {
+        let tag = tags[i]
+        if tag.range.start >= end { break }
+        if tag.kind != .Expression || tag.range.end > end { continue }
+        let text = plan.sql[tag.range.start + 2..tag.range.end - 2].trim_view()
+        if text.len() < 2 || !(text.byte(0) is '"' | '\'') { continue }
+        let pos: u64 = 0
+        let .Ok(value) = try tmpl_quoted(text, mut pos, 1, 1) else { continue }
+        if pos != text.len() { continue }
+        let tail = lex_word_tail(value, 0, plan.dialect)
+        if tail == value.len() { continue }
+        if tail == 0 && tag.range.start > start { return tag.range.start }
+        return tag.range.end
+    }
+    end
+}
+
+// A trimmed gap is a single source segment, including blank lines and
+// any trailing padding. Only its last line receives an indentation edit.
+priv fn indent_template_anchor(sql: str, tags: [IndentTag], margin: Span) -> Option<Span> {
+    if margin.start == 0 { return .None }
+    let i = tags.partition_point { tag => tag.range.start < margin.end }
+    if i < tags.len() && tags[i].range.start == margin.end && tags[i].kind == .Open &&
+        lt_newline(sql[margin.start..margin.end]) {
+        return .Some(Span { start: margin.start, end: margin.start })
+    }
+    if sql.byte(margin.start - 1) != '\n' {
+        if margin.start == margin.end && i < tags.len() &&
+            tags[i].range.start == margin.end && tags[i].kind == .Open { return .Some(tags[i].range) }
+        return .None
+    }
+    let start = tmpl_trim_end(sql, 0, margin.start)
+    let left = i < tags.len() && tags[i].range.start == margin.end && tags[i].trim_left
+    let right = i > 0 && tags[i - 1].range.end == start && sql.byte(start - 3) == '-'
+    if left || right { return .Some(Span { start, end: margin.end }) }
+    if margin.start == margin.end && i < tags.len() && tags[i].range.start == margin.end &&
+        tags[i].kind != .Expression { return .Some(tags[i].range) }
+    .None
+}
+
+priv fn indent_template_reflow(doc: LintInput, options: IndentOptions, mut issues: Vec<Issue>) -> bool {
+    let tags: Vec<IndentTag> = []
+    // The width-only fallback cannot see generated quotes either.
+    if doc.template_regions.ambiguous { return true }
+    let guarded = doc.template_regions.track
+    let .Some(tokens) = indent_template_tokens(doc, mut tags) else { return guarded }
+    if tokens.is_empty() && (!guarded || tags.is_empty()) { return guarded }
+    let plan = IndentLayout { sql: doc.sql, dialect: doc.dialect, t: tokens.view_of(),
+        opts: options, comments: doc.template_regions.comments.view_of(), newline: lt_line_ending(doc.sql) }
+    if !indent_prepare(mut plan) { return guarded }
+    indent_template_frames(mut plan, tags)
+    indent_script(mut plan)
+    let paired: Option<Span> = .None
+    if !plan.valid || !indent_template_levels(doc, tags, mut plan, mut paired) { return guarded }
+    if !doc.template_regions.multiline.is_empty() {
+        for i in 0..tokens.len() {
+            if doc.template_regions.multiline.contains(tokens[i].start) { plan.points[i].mode = .Skip }
+        }
+    }
+    let first = issues.len()
+    indent_emit(doc, plan, tags, [], mut issues)
+    // Alternate margins cannot own patches or trigger dependent edits.
+    let budget = MAX_SOURCE_BYTES
+    for alt in plan.alternates {
+        let i = alt.index
+        let point = plan.points[i]
+        let span = Span { start: point.row, end: plan.t[i].start }
+        let offset: u64 = 0
+        if alt.control is .Some(tag) {
+            span = Span { start: lt_line_start(doc.sql, tag.start, 0), end: tag.start }
+        } else if alt.split {
+            if point.mode != .Split || i == 0 { continue }
+            let start = plan.t[i - 1].end
+            span.start = start + lt_nonspace_end(plan.sql[start..span.end])
+        } else {
+            if point.mode != .Keep { continue }
+            offset = indent_offset(plan, i)
+        }
+        if lint_region_suppressed(doc.template_regions, span.start, "LINT_LT_002") { continue }
+        let mode = if alt.split { IndentBreak.Split } else { IndentBreak.Keep }
+        let .Some(edit) = indent_gap_edit(plan, span, alt.level, offset, mode, mut budget) else { continue }
+        let message = indent_message(doc.sql, edit, plan.t, i, doc.dialect)
+        if span.start == span.end {
+            if alt.control is .Some(tag) { span = tag }
+            else { span.end = indent_token_end(doc.sql, plan.t, i, doc.dialect) }
+        }
+        issues.push(indent_issue(0, .Some(span), [], message))
+    }
+    if !doc.template_regions.anchors.is_empty() {
+        for i in first..issues.len() {
+            if issues[i].span is .Some(span) && span.start > 0 && plan.sql.byte(span.start - 1) == '\n' &&
+                issues[i].autofix is .Some(fix) && !fix.edits.is_empty() && fix.edits[0].span.end == span.start &&
+                doc.template_regions.anchors.lookup(span.start) is .Some(tag) { issues[i].span = .Some(tag) }
+        }
+    }
+    if paired is .Some(close) && first < issues.len() && issues[first].span is .Some(span) && span.start == 0 &&
+        std.mem.replace(mut issues[first].autofix, .None) is .Some(fix) {
+        fix.edits.push(st_edit(close, ""))
+        issues[first].autofix = .Some(move fix)
+    }
+    true
+}
+
+// A rendered comment can contain markers without changing the SQL
+// scope. Preserve physical breaks across that trivia, but never infer
+// a break across an unrelated template control.
+priv fn indent_commented_gap(plan: IndentLayout, start: u64, stop: u64) -> bool {
+    let first = plan.comments.partition_point { entry => entry.range.end <= start }
+    let cursor = start
+    for i in first..plan.comments.len() {
+        let range = plan.comments[i].range
+        if range.start >= stop { break }
+        if range.start < cursor || range.end > stop || !lt_whitespace(plan.sql[cursor..range.start]) { return false }
+        cursor = range.end
+    }
+    cursor > start && lt_whitespace(plan.sql[cursor..stop])
+}

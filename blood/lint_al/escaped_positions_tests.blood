@@ -1,0 +1,36 @@
+namespace flowscope
+
+test "AL01 and AL02 use UTF-8 positions after escaped and curly ClickHouse names" {
+    let sql = "SELECT “é”, `a\\`b` label FROM “café” t"
+    let tokens = lex(sql, "clickhouse")
+    assert tokens[1].text == "“é”" && !al_escaped(tokens[1], true)
+    let columns = al_test(sql, "clickhouse", "LINT_AL_002")
+    assert columns.len() == 1
+    assert al_test_fix(sql, columns[0]) == sql.replace(" label", " AS label")
+    let tables = al_test(sql, "clickhouse", "LINT_AL_001")
+    assert tables.len() == 1
+    assert al_test_fix(sql, tables[0]) == sql.replace(" t", " AS t")
+    let plain = "SELECT “name” AS “output”, 'a\\b' FROM “café” AS p"
+    assert al_test(plain, "clickhouse", "LINT_AL_002").is_empty()
+}
+
+test "A recovered alias in a separately parsed statement retains its absolute byte range" {
+    let prelude = "SELECT * FROM; "
+    for d in ["bigquery", "clickhouse"] {
+        let body = "SELECT `a\\`b`.id nickname FROM orders `a\\`b`"
+        let sql = "$prelude$body"
+        let spans: Vec<Span> = [Span { start: prelude.len(), end: sql.len() }]
+        let doc = LintInput { sql: sql.clone(), dialect: d.clone(), tokens: lex(sql, d), spans }
+        let issues: Vec<Issue> = []
+        lint_al(doc, mut issues)
+        // Diagnostics are document-relative, insertion edits are relative
+        // to the parsed statement until the fixer projects them.
+        let col = sql.find("nickname") ?? 0
+        let tab = sql.len() - "`a\\`b`".len()
+        assert issues.any { v => v.code == "LINT_AL_002" && v.span == .Some(Span { start: col, end: col + 8 }) &&
+            al_test_fix(body, v) == body.replace(" nickname", " AS nickname") }
+        assert issues.any { v => v.code == "LINT_AL_001" && v.span == .Some(Span { start: tab, end: sql.len() }) &&
+            al_test_fix(body, v) == body.replace("orders ", "orders AS ") }
+        assert rf_test_count(issues, "LINT_AL_005") == 0
+    }
+}

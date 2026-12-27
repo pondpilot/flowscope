@@ -1,0 +1,59 @@
+namespace flowscope
+
+// In [expr FOR value, index IN input IF predicate], the declarations
+// themselves are not column references. The expression and predicate can
+// use their local bindings, so a table qualifier could change their meaning.
+priv fn rf_comprehension(
+    doc: LintInput, start: u64, end: u64, parent: RfPiece, mut pending: Vec<RfPiece>
+) -> bool {
+    if start + 4 >= end { return false }
+    let t = doc.tokens
+    let depth = t[start].depth
+    let brackets: u64 = 0
+    for i in start..end {
+        if t[i].depth != depth || rf_bracketed(t[i], mut brackets, doc.dialect) || !t[i].word("FOR") { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: i + 1 }
+        loop {
+            if (try val_ident(mut p)).is_err() { return false }
+            if !val_take(mut p, ",") { break }
+        }
+        if !val_take(mut p, "IN") { return false }
+        let input = p.i
+        if (try val_expr(mut p)).is_err() || (p.i < end && !t[p.i].word("IF")) { return false }
+        let body = parent.walk
+        body.editable = false
+        rf_piece(mut pending, start, i, body, parent.params)
+        rf_piece(mut pending, input, p.i, parent.walk, parent.params)
+        if p.i < end { rf_piece(mut pending, p.i + 1, end, body, parent.params) }
+        return true
+    }
+    false
+}
+
+// A DuckDB struct has identifier labels, whereas MAP keys and values are
+// both expressions. Reuse the grammar's colon binding power for map keys,
+// then visit the expressions with the enclosing lambda and query scope.
+priv fn rf_duck_dictionary(
+    doc: LintInput, open: u64, map: bool, parent: RfPiece, rules: RfOptions,
+    mut pending: Vec<RfPiece>, mut out: RfFindings
+) -> u64 {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..parent.end], i: open + 1, sql: doc.sql, dialect: doc.dialect, lint_extensions: true }
+    while p.i < parent.end && val_key(p) != "}" {
+        let key = p.i
+        if map {
+            if (try val_subexpr(mut p, 21)).is_err() { return parent.end }
+        } else if (try val_ident(mut p)).is_err() { return parent.end }
+        if !val_take(mut p, ":") { return parent.end }
+        let value = p.i
+        if (try val_expr(mut p)).is_err() { return parent.end }
+        if map {
+            rf_piece(mut pending, key, value - 1, parent.walk, parent.params)
+        } else if parent.walk.identifiers && t[key].ident() {
+            rf_candidate(t[key], .Other, rules, mut out, parent.walk.aliased)
+        }
+        rf_piece(mut pending, value, p.i, parent.walk, parent.params)
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, "}") { p.i } else { parent.end }
+}

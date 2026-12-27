@@ -1,0 +1,183 @@
+namespace flowscope
+
+priv fn val_mysql_server(mut p: ValParser, create: bool) fails { ValError } {
+    if create && p.dialect == "mariadb" { val_if_not_exists(mut p) }
+    if create && p.dialect == "mysql" && val_plain_literal(p) && p.t[p.i].text.len() == 2 {
+        fail val_expected(p, "server name")
+    }
+    val_mysql_ident_or_text(mut p)?
+    if create {
+        val_need(mut p, "FOREIGN")?
+        val_need(mut p, "DATA")?
+        val_need(mut p, "WRAPPER")?
+        val_mysql_ident_or_text(mut p)?
+    }
+    val_need(mut p, "OPTIONS")?
+    val_need(mut p, "(")?
+    let seen: Set<str> = Set.new()
+    loop {
+        if val_take(mut p, "PORT") {
+            let port = val_mysql_ulong(mut p, "port number")?
+            if p.dialect == "mariadb" && port > 2147483647 { fail val_error(p, "Port number out of range") }
+        } else {
+            let key = val_key(p).to_owned()
+            if !(key is "HOST" | "USER" | "PASSWORD" | "SOCKET" | "DATABASE" | "SCHEMA" | "OWNER") {
+                fail val_expected(p, "server option")
+            }
+            if p.dialect == "mariadb" && !seen.insert(if key == "SCHEMA" { "DATABASE" } else { key.clone() }) {
+                fail val_error(p, "Duplicate server option $key")
+            }
+            p.i += 1
+            val_ddl_quoted(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_instance(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "RELOAD") {
+        if val_take(mut p, "KEYRING") { return }
+        val_need(mut p, "TLS")?
+        if val_pair(mut p, "FOR", "CHANNEL") { val_mysql_identifier(mut p)? }
+        if val_pair(mut p, "NO", "ROLLBACK") {
+            val_need(mut p, "ON")?
+            val_need(mut p, "ERROR")?
+        }
+    } else if val_take(mut p, "ROTATE") {
+        val_mysql_ident_or_text(mut p)?
+        if !(upper(unquote(p.t[p.i - 1].text)) is "INNODB" | "BINLOG") {
+            p.i -= 1
+            fail val_expected(p, "INNODB or BINLOG")
+        }
+        val_need(mut p, "MASTER")?
+        val_need(mut p, "KEY")?
+    } else {
+        if !val_take(mut p, "ENABLE") && !val_take(mut p, "DISABLE") {
+            fail val_expected(p, "RELOAD, ROTATE, ENABLE or DISABLE")
+        }
+        for word in ["INNODB", "REDO_LOG"] {
+            if !val_mysql_identifier_at(p) || upper(unquote(p.t[p.i].text)) != word { fail val_expected(p, word) }
+            p.i += 1
+        }
+    }
+}
+
+priv fn val_mysql_resource_group(mut p: ValParser, verb: str) fails { ValError } {
+    val_need(mut p, "GROUP")?
+    val_mysql_identifier(mut p)?
+    if verb == "CREATE" {
+        val_need(mut p, "TYPE")?
+        val_mysql_equal(mut p)
+        if !val_take(mut p, "SYSTEM") { val_need(mut p, "USER")? }
+    }
+    if verb != "DROP" {
+        if val_take(mut p, "VCPU") {
+            val_mysql_equal(mut p)
+            loop {
+                val_mysql_num(mut p)?
+                if val_take(mut p, "-") { val_mysql_num(mut p)? }
+                if !val_take(mut p, ",") && !val_kind(p, "number") { break }
+            }
+        }
+        if val_take(mut p, "THREAD_PRIORITY") {
+            val_mysql_equal(mut p)
+            let _ = val_take(mut p, "-")
+            val_mysql_num(mut p)?
+        }
+        if !val_take(mut p, "ENABLE") { let _ = val_take(mut p, "DISABLE") }
+    }
+    if verb != "CREATE" { let _ = val_take(mut p, "FORCE") }
+}
+
+priv fn val_mysql_srs(mut p: ValParser, drop: bool, replace: bool = false) fails { ValError } {
+    val_need(mut p, "REFERENCE")?
+    val_need(mut p, "SYSTEM")?
+    if drop { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else if !replace { val_if_not_exists(mut p) }
+    val_mysql_bounded_uint(mut p, 4294967295, true)?
+    if drop { return }
+    let seen: Set<str> = Set.new()
+    while val_key(p) is "NAME" | "DEFINITION" | "ORGANIZATION" | "DESCRIPTION" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_error(p, "Duplicate spatial reference system attribute $key") }
+        p.i += 1
+        let text = val_mysql_string_value(mut p)?
+        let limit: u64 = match key {
+            "NAME" => 80,
+            "ORGANIZATION" => 256,
+            "DESCRIPTION" => 2048,
+            _ => 4096,
+        }
+        if ((key is "NAME" | "ORGANIZATION") && (text.is_empty() || text.trim() != text)) ||
+            text.char_count() > limit {
+            fail val_error(p, "Invalid spatial reference system attribute $key")
+        }
+        for ch in text.chars() {
+            if ch < 32 || ch == 127 { fail val_error(p, "Invalid control character in $key") }
+        }
+        if key == "ORGANIZATION" {
+            val_need(mut p, "IDENTIFIED")?
+            val_need(mut p, "BY")?
+            val_mysql_bounded_uint(mut p, 4294967295)?
+        }
+    }
+    if !seen.contains("NAME") { fail val_expected(p, "NAME") }
+    if !seen.contains("DEFINITION") { fail val_expected(p, "DEFINITION") }
+}
+
+priv fn val_mysql_index_tail(mut p: ValParser, drop: bool) fails { ValError } {
+    if drop && p.dialect == "mariadb" {
+        if val_key(p) is "WAIT" | "NOWAIT" { val_mariadb_lock_wait(mut p)?; return }
+        // SQLFluff permits a single LOCK or ALGORITHM clause on DROP INDEX.
+        if !p.lint_extensions || !(val_key(p) is "LOCK" | "ALGORITHM") { return }
+        if val_matches(p, "ALGORITHM") {
+            let value = if val_next(p) is "=" | ":=" { val_at(p.t, p.i + 2) } else { val_next(p) }
+            if !(value is "DEFAULT" | "COPY" | "INPLACE") { fail val_expected(p, "DEFAULT, COPY or INPLACE") }
+        }
+        val_alter_index_option(mut p)?
+        return
+    }
+    let algorithm = val_matches(p, "ALGORITHM")
+    if !algorithm && !val_matches(p, "LOCK") { return }
+    val_alter_index_option(mut p)?
+    if val_key(p) == (if algorithm { "LOCK" } else { "ALGORITHM" }) { val_alter_index_option(mut p)? }
+}
+
+priv fn val_mysql_drop(mut p: ValParser) fails { ValError } {
+    let temporary = val_take(mut p, "TEMPORARY")
+    let table = val_take(mut p, "TABLE") || val_take(mut p, "TABLES")
+    let sequence = !table && p.dialect == "mariadb" && val_take(mut p, "SEQUENCE")
+    if table || sequence || (!temporary && val_take(mut p, "VIEW")) {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_mysql_table_list(mut p)?
+        if table { val_mariadb_lock_wait(mut p)? }
+        if !sequence && !val_take(mut p, "RESTRICT") { let _ = val_take(mut p, "CASCADE") }
+        return
+    }
+    if temporary { fail val_expected(p, "TABLE or TABLES") }
+    if val_mysql_storage(mut p, "DROP")? { return }
+    if p.dialect == "mysql" && val_take(mut p, "SPATIAL") { val_mysql_srs(mut p, true)?; return }
+    if p.dialect == "mysql" && val_take(mut p, "RESOURCE") { val_mysql_resource_group(mut p, "DROP")?; return }
+    let object = val_key(p).to_owned()
+    if !(object is "DATABASE" | "SCHEMA" | "INDEX" | "FUNCTION" | "PROCEDURE" | "TRIGGER" |
+        "EVENT" | "USER" | "ROLE" | "SERVER") && !(p.dialect == "mariadb" && object == "PACKAGE") {
+        fail val_expected(p, "an object type after DROP")
+    }
+    p.i += 1
+    if object == "PACKAGE" { let _ = val_take(mut p, "BODY") }
+    if object != "INDEX" || p.dialect == "mariadb" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    match object {
+        "DATABASE" | "SCHEMA" => val_mysql_identifier(mut p)?,
+        "SERVER" => val_mysql_ident_or_text(mut p)?,
+        "ROLE" => val_mysql_roles(mut p)?,
+        "USER" => val_mysql_accounts(mut p, true)?,
+        "INDEX" => {
+            val_mysql_identifier(mut p)?
+            val_need(mut p, "ON")?
+            val_mysql_table_name(mut p)?
+            val_mysql_index_tail(mut p, true)?
+        },
+        _ => val_mysql_object_name(mut p)?,
+    }
+}

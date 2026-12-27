@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "ClickHouse grants separate privileges and optional column lists from role membership" {
+    for sql in [
+        "GRANT SELECT(x,y), INSERT ON db.t TO john WITH GRANT OPTION",
+        "GRANT SELECT(x) ON db.t, INSERT(y) ON db.other TO alice WITH REPLACE OPTION",
+        "GRANT CREATE TEMPORARY TABLE, SHOW COLUMNS ON * TO analyst",
+        "GRANT ALTER ADD PROJECTION, ALTER MATERIALIZE PROJECTION ON db.t TO user1",
+        "GRANT SYSTEM DROP VECTOR SIMILARITY INDEX CACHE ON *.* TO admin",
+        "GRANT SELECT ON db.prefix* TO role", "GRANT INSERT ON team*.* TO role",
+        "GRANT READ, WRITE ON S3 TO user", "GRANT TABLE ENGINE ON MergeTree TO user",
+        "GRANT CURRENT GRANTS(SELECT ON db.t) TO me", "GRANT CURRENT GRANTS ON *.* TO me",
+        "GRANT r1, r2 TO u1, u2 WITH ADMIN OPTION", "GRANT SELECT TO u", "GRANT ON CLUSTER prod r TO u",
+        "GRANT {role:Identifier} TO {user:Identifier}", "GRANT SELECT ON *.* TO {user:Identifier}@'10.%'",
+        "REVOKE GRANT OPTION FOR SELECT(id) ON db.t FROM analyst", "REVOKE ADMIN OPTION FOR r FROM u",
+        "REVOKE SELECT ON *.* FROM ALL EXCEPT admin", "REVOKE ALL FROM u ON CLUSTER prod",
+        "CHECK GRANT INSERT, SELECT(id) ON db.t", "CHECK GRANT SYSTEM TEST VIEW ON *.*",
+    ] { check_utility(sql, "clickhouse")? }
+    for scope in ["*", "*.*", "db.*", "db.foo*", "db*.*"] {
+        check_val_error("GRANT SELECT(id) ON $scope TO me", "clickhouse", "a concrete table for column privileges")
+        check_val_error("CHECK GRANT SELECT(id) ON $scope", "clickhouse", "a concrete table for column privileges")
+    }
+    check_val_error("GRANT unknown ON db.t TO me", "clickhouse", "a ClickHouse privilege")
+    check_val_error("GRANT SELECT() ON db.t TO me", "clickhouse", "identifier, found: )")
+    check_val_error("GRANT SELECT ON *.t TO me", "clickhouse", "*, found: t")
+    check_val_error("GRANT SELECT ON db.t TO me WITH ADMIN OPTION", "clickhouse", "end of statement, found: WITH")
+    check_val_error("GRANT role1 TO me WITH GRANT OPTION", "clickhouse", "end of statement, found: WITH")
+    check_val_error("REVOKE ADMIN OPTION FOR SELECT ON db.t FROM me", "clickhouse", "matching role or privilege option")
+    check_val_error("REVOKE GRANT OPTION FOR role1 FROM me", "clickhouse", "matching role or privilege option")
+    check_val_error("CHECK GRANT SELECT", "clickhouse", "ON, found: EOF")
+}
+
+test "ClickHouse account and cluster literals must decode to nonempty names" {
+    for sql in [
+        "GRANT SELECT ON t TO me@'host'", "GRANT SELECT ON t TO 'me@host'",
+        "GRANT r ON CLUSTER 'prod' TO me", "GRANT SELECT ON t TO x'41'", "GRANT SELECT ON t TO b'1'",
+        r"GRANT SELECT ON t TO me@$$h$$", r"SHOW GRANTS FOR $$reader$$",
+        "GRANT SELECT ON t TO me ON CLUSTER x'61'", "SHOW CLUSTER x'66'", "SHOW CREATE ROLE x'52'",
+        "SHOW CREATE ROW POLICY x'66' ON t", "SHOW CREATE SETTINGS PROFILE x'66'",
+        "SHOW CREATE QUOTA x'66'", "BACKUP TABLE t ON CLUSTER x'61' TO Null",
+        "SYSTEM RESTART DISK x'41'", "SYSTEM RELOAD FUNCTION ''", "SYSTEM RELOAD DICTIONARY x'66'",
+    ] { check_utility(sql, "clickhouse")? }
+    for sql in [
+        "GRANT SELECT ON t TO ''", "GRANT SELECT ON t TO a, ''", "GRANT SELECT ON t TO me@''",
+        "GRANT SELECT ON t TO {u:Identifier}@''", "GRANT SELECT ON t TO '{user:Identifier}'",
+        "GRANT r TO x''", r"GRANT r TO $$$$", "REVOKE SELECT ON t FROM ''", "SHOW GRANTS FOR ''",
+        "SET ROLE ''", "SET ROLE ALL EXCEPT ''", "SHOW CREATE USER ''", "SHOW CREATE ROLE ''",
+        "SHOW CREATE SETTINGS PROFILES a,''", "SHOW CREATE POLICY '' ON t", "SHOW CREATE QUOTA ''",
+        "GRANT ON CLUSTER '' r TO me", "GRANT SELECT ON t ON CLUSTER '' TO u",
+        "GRANT r TO me ON CLUSTER ''", "GRANT r TO me WITH ADMIN OPTION ON CLUSTER ''",
+        "BACKUP TABLE t ON CLUSTER '' TO Null", "SYSTEM FLUSH LOGS ON CLUSTER ''", "SHOW CLUSTER ''",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+}
+
+test "ClickHouse global privilege parameters differ from table and column scopes" {
+    for sql in [
+        "GRANT READ, WRITE ON S3('bucket/*') TO u", "GRANT SOURCE READ ON PostgreSQL TO user",
+        "GRANT SOURCE WRITE ON File('files') TO u", "GRANT READ ON S3* TO u", "GRANT READ ON *.* TO u",
+        "GRANT READ ON FILE('a'), WRITE ON URL('b') TO me", "GRANT CREATE USER, SELECT ON *.* TO u",
+        "GRANT READ, TABLE ENGINE ON S3 TO me", "GRANT NAMED COLLECTION USAGE ON col TO u",
+        "GRANT EXECUTE AS ON u TO me", "GRANT TABLE ENGINE ON MergeTree('pattern') TO me",
+    ] { check_utility(sql, "clickhouse")? }
+    for sql in [
+        "GRANT READ ON s3 TO u", "GRANT SOURCE READ ON lake TO u", "GRANT READ ON db.t TO u",
+        "GRANT WRITE ON S3('') TO u", "GRANT WRITE ON S3*('x') TO me", "GRANT READ ON *(x) TO me",
+        "GRANT READ ON S3('a','b') TO u", "GRANT READ(x) ON S3 TO u", "GRANT READ, SELECT ON t TO me",
+        "GRANT SELECT('c') ON t TO u", "GRANT SELECT(d.c) ON t TO u", "GRANT IMPERSONATE ON db.u TO me",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+}

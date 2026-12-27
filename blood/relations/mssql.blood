@@ -1,0 +1,91 @@
+namespace flowscope
+
+// A graph alias follows FOR PATH on either a temporal table or a derived
+// relation. Query-level FOR XML and FOR JSON stay outside the binding.
+priv fn rel_mssql_path_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end || !t[start].word("FOR") || dialect_family(dialect) != "mssql" { return start }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_mssql_for_path(mut p)).is_ok() { p.i } else { start }
+}
+
+priv fn rel_mssql_builtin(t: Vec<Token>, first: u64, end: u64, dialect: str) -> bool {
+    first + 2 < end && t[first].text == "::" && t[first + 2].text == "(" && dialect_family(dialect) == "mssql"
+}
+
+priv fn rel_mssql_search(name: str) -> bool {
+    name is "CONTAINSTABLE" | "FREETEXTTABLE" | "SEMANTICKEYPHRASETABLE" |
+        "SEMANTICSIMILARITYTABLE" | "SEMANTICSIMILARITYDETAILSTABLE"
+}
+
+// Search rowsets expose generated result columns. KEY and document_key
+// refer to the full-text index key, which need not be a primary key.
+// Without index metadata the table is the narrowest known dependency.
+priv fn rel_mssql_search_fields(reg: Registry, name: str) -> Vec<RelField> {
+    let fields: Vec<RelField> = []
+    let spec: Vec<(str, str)> = match name {
+        "CONTAINSTABLE" | "FREETEXTTABLE" => [("KEY", ""), ("RANK", "INT")],
+        "SEMANTICKEYPHRASETABLE" => [("column_id", "INT"), ("document_key", ""),
+            ("keyphrase", "NVARCHAR"), ("score", "REAL")],
+        "SEMANTICSIMILARITYTABLE" => [("source_column_id", "INT"), ("matched_column_id", "INT"),
+            ("matched_document_key", ""), ("score", "REAL")],
+        "SEMANTICSIMILARITYDETAILSTABLE" => [("keyphrase", "NVARCHAR"), ("score", "REAL")],
+        _ => [],
+    }
+    for (label, kind) in spec {
+        let data_type: Option<str> = if kind.is_empty() { .None } else { .Some(kind.clone()) }
+        fields.push(RelField { name: normalize_identifier(reg, label), data_type })
+    }
+    move fields
+}
+
+// The two modes have different sets of tracking metadata. Only primary
+// keys pass through from the base object. VERSION supplies the key names
+// explicitly, even when the catalog is unavailable.
+priv fn rel_mssql_change_fields(mut ctx: Context, t: Vec<Token>, input: RelInput, alias: Option<u64>,
+                               end: u64, mut relation: Relation) {
+    let version = t[input.start - 1].word("VERSION")
+    let fields: Vec<RelField> = []
+    for (label, kind) in [("SYS_CHANGE_VERSION", "BIGINT"), ("SYS_CHANGE_CREATION_VERSION", "BIGINT"),
+        ("SYS_CHANGE_OPERATION", "NCHAR(1)"), ("SYS_CHANGE_COLUMNS", "VARBINARY(4100)"),
+        ("SYS_CHANGE_CONTEXT", "VARBINARY(128)")] {
+        if version && !(label is "SYS_CHANGE_VERSION" | "SYS_CHANGE_CONTEXT") { continue }
+        fields.push(RelField { name: normalize_identifier(ctx.reg, label), data_type: .Some(kind.clone()) })
+    }
+    let keys: Vec<str> = []
+    if version { keys = rel_alias_columns(t, input.end + 1, end, ctx.reg.dialect) }
+    else if ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+        for column in table.columns {
+            if column.is_primary_key == .Some(true) { keys.push(column.name.clone()) }
+        }
+    }
+    relation.unknown_keys = keys.is_empty()
+    for key in keys {
+        let data_type = schema_lookup_column_type(ctx.reg, relation.canonical, key)
+        fields.push(RelField { name: normalize_identifier(ctx.reg, key), source: .Some(key.clone()), data_type })
+    }
+    let labels = if alias is .Some(i) { rel_alias_columns(t, i + 1, end, ctx.reg.dialect) } else { [] }
+    if !labels.is_empty() && relation.unknown_keys {
+        while fields.len() < labels.len() { fields.push(RelField { name: "" }) }
+        relation.unknown_keys = false
+    }
+    relation.exposed = .Some(move fields)
+    if !labels.is_empty() { relation.exposed = .Some(rel_exposed_fields(mut ctx, relation, labels)) }
+}
+
+priv fn rel_mssql_table_source(mut ctx: Context, t: Vec<Token>, name: str, inputs: Vec<RelInput>,
+                              alias: Option<u64>, end: u64, target: Option<str>) {
+    // Search and change tracking require a physical object even when a
+    // CTE shadows the name supplied in the rowset.
+    let input = inputs[0]
+    let raw = rel_table_name(t, input.start, input.end, ctx.reg.dialect)
+    let occurrence = rel_named_occurrence(t, input.start, input.end, ctx.reg.dialect)
+    let label = rel_alias_name(t, alias, ctx.reg.dialect)
+    let .Some(relation) = rel_regular(mut ctx, t, raw, label, occurrence) else { return }
+    if name == "CHANGETABLE" {
+        rel_mssql_change_fields(mut ctx, t, input, alias, end, mut relation)
+        for value in inputs {
+            if value.modifier { query_clause_queries(mut ctx, t, QueryRange { start: value.start, end: value.end }, target) }
+        }
+    } else { relation.exposed = .Some(rel_mssql_search_fields(ctx.reg, name)) }
+    rel_bind_source(mut ctx, t, raw, move relation, target, occurrence)
+}

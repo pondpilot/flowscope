@@ -33,7 +33,8 @@ priv fn desc_create_table(mut descriptions: Descriptions, tokens: Vec<Token>, re
     let kind = statement_type(tokens)
     if !(kind is "CREATE_TABLE" | "CREATE_TABLE_AS") { return }
     let .Some(target) = ddl_target(tokens, kind, reg.dialect) else { return }
-    let resolution = resolve_table(reg, target.name)
+    let .Some(name) = target.name else { return }
+    let resolution = resolve_table(reg, name)
     // A Snowflake CTAS can resume its table options after the query. Use
     // the query boundary from DDL so a COMMENT predicate stays in the query.
     let (open, options) = if reg.dialect == "snowflake" {

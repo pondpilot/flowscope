@@ -1,0 +1,45 @@
+namespace flowscope
+
+// Fabric allows an external function without parentheses or a return
+// type. Other functions require both, even with no input parameters.
+priv fn val_mssql_function(mut p: ValParser) fails { ValError } {
+    let leading_dot = val_matches(p, ".")
+    val_mssql_module_name(mut p)?
+    let params = val_matches(p, "(")
+    if params { val_mssql_parameters(mut p, false)? }
+    let returns = val_take(mut p, "RETURNS")
+    let variable = returns && val_key(p).starts_with("@")
+    if variable { p.i += 1 }
+    let table = returns && val_take(mut p, "TABLE")
+    let declared = table && val_matches(p, "(")
+    if declared { val_columns(mut p)? }
+    else if variable { fail val_expected(p, "a table definition") }
+    else if returns && !table { val_type(mut p)? }
+
+    let fabric = p.dialect == "fabric"
+    if fabric && !leading_dot && !table && val_triple(mut p, "AS", "EXTERNAL", "FUNCTION") {
+        val_mssql_local_name(mut p)?
+        return
+    }
+    if !params || !returns { fail val_expected(p, "function parameters and RETURNS") }
+    let mode: ValMssqlRoutine = if !table { .Scalar } else if declared { .Function } else { .Inline }
+    val_mssql_routine_options(mut p, mode)?
+    if declared && !variable && val_take(mut p, "ORDER") { val_mssql_index_keys(mut p, true)? }
+    let _ = val_take(mut p, "AS")
+    if declared && !variable || (!table && !fabric && val_matches(p, "EXTERNAL")) {
+        val_mssql_method(mut p)?
+    } else if mode != .Inline && val_matches(p, "BEGIN") {
+        val_mssql_routine_body(mut p)?
+    } else if mode == .Inline || (variable && p.lint_extensions) {
+        val_need(mut p, "RETURN")?
+        let group = val_take(mut p, "(")
+        if !(val_key(p) is "SELECT" | "WITH" | "(") {
+            fail val_error(p, "Expected a subquery (or bare SELECT statement) after RETURN")
+        }
+        val_query(mut p, .MssqlFunction)?
+        if group { val_need(mut p, ")")? }
+    } else if !table && val_next_is(p, "(") && val_take(mut p, "RETURN") {
+        // Keep the parenthesized scalar RETURN spelling used by the API.
+        val_mssql_scalar(mut p)?
+    } else { fail val_error(p, "Unparsable function body") }
+}

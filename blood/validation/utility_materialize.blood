@@ -1,0 +1,38 @@
+namespace flowscope
+
+priv fn val_subscribe(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "SUBSCRIBE")?
+    if val_take(mut p, "(") { val_derived(mut p)? } else { val_name(mut p)? }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        loop {
+            if !val_take(mut p, "SNAPSHOT") { val_need(mut p, "PROGRESS")? }
+            if val_take(mut p, "=") || !(val_key(p) is ")" | ",") {
+                if !val_pg_boolean(mut p) { fail val_expected(p, "boolean value") }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_pair(mut p, "AS", "OF") { val_expr(mut p)? }
+    if val_take(mut p, "UP") {
+        val_need(mut p, "TO")?
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_materialize_fetch(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "FORWARD")
+    if val_kind(p, "number") { val_uint(mut p)? }
+    else { let _ = val_take(mut p, "ALL") }
+    if !val_take(mut p, "IN") { let _ = val_take(mut p, "FROM") }
+    val_ident(mut p)?
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_need(mut p, "TIMEOUT")?
+        let _ = val_take(mut p, "=")
+        val_comment_value(mut p)?
+        val_need(mut p, ")")?
+    }
+}

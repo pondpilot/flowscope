@@ -6,6 +6,15 @@ priv fn fmt_test(sql: str, dialect: str) -> str {
 }
 
 test "display expressions and predicates with contextual casing" {
+    assert fmt_test("xml '<a/>' is not document", "postgres") == "XML '<a/>' IS NOT DOCUMENT"
+    assert fmt_test("x at local", "postgres") == "x AT LOCAL"
+    assert fmt_test("collation for (x)", "postgres") == "COLLATION FOR (x)"
+    assert fmt_test("x between symmetric a and b", "dremio") == "x BETWEEN SYMMETRIC a AND b"
+    assert fmt_test("extract(dow_iso from d)", "sparksql") == "EXTRACT(DOW_ISO FROM d)"
+    assert fmt_test("sum(x) over(rows 1 preceding exclude no others)", "generic") ==
+        "sum(x) OVER (ROWS 1 PRECEDING EXCLUDE NO OTHERS)"
+    assert fmt_test("case when flag then x else case else y+1 end end", "ansi") ==
+        "CASE WHEN flag THEN x ELSE CASE ELSE y + 1 END END"
     let sql = "case when a<>-1 and (b between 1 and 8 or flag is not false) then coalesce(b, null) else TRUE end"
     assert fmt_test(sql, "generic") == "CASE WHEN a <> -1 AND (b BETWEEN 1 AND 8 OR flag IS NOT FALSE) THEN coalesce(b, NULL) ELSE true END"
     assert fmt_test("x!=-y and t.a not in(1,2,null)", "generic") == "x <> -y AND t.a NOT IN (1, 2, NULL)"
@@ -16,7 +25,63 @@ test "display expressions and predicates with contextual casing" {
     assert fmt_test("x not null and a is not null", "sqlite") == "x IS NOT NULL AND a IS NOT NULL"
 }
 
+test "PostgreSQL custom type modifiers retain their expressions" {
+    assert fmt_test("s.widget(1+2,3) E'v'", "postgres") == "s.widget(1 + 2, 3) E'v'"
+    assert fmt_test("interval + 1", "postgres") == "interval + 1"
+}
+
+test "national character, XML and varying binary types stop at the expression boundary" {
+    assert fmt_test_type("national character varying(100) title", "mssql") == "NATIONAL CHARACTER VARYING(100)"
+    assert fmt_test_type("nchar varying(8) title", "fabric") == "NCHAR VARYING(8)"
+    assert fmt_test_type("xml(content dbo.SomeCollection)", "mssql") == "XML(CONTENT dbo.SomeCollection)"
+    assert fmt_test_type("xml(document [dbo].[foo])", "fabric") == "XML(DOCUMENT [dbo].[foo])"
+    assert fmt_test_type("xml(date)", "mssql") == "XML(date)"
+    assert fmt_test_type("list<struct<id: int, name: varchar>> x", "dremio") == "LIST<STRUCT<id: INT, name: VARCHAR>>"
+    assert fmt_test_type("binary varying(10) payload", "redshift") == "BINARY VARYING(10)"
+    assert fmt_test_type("unsigned big int id", "sqlite") == "UNSIGNED BIG INT"
+    assert fmt_test_type("varying character(21) label", "sqlite") == "VARYING CHARACTER(21)"
+    assert fmt_test("v::array<int>[4]", "hive") == "v::ARRAY<INT>[4]"
+    assert fmt_test("timestamp_ns '2024-01-31'", "duckdb") == "TIMESTAMP_NS '2024-01-31'"
+    assert fmt_test("x::struct<a int, b int>", "risingwave") == "x::STRUCT<a INT, b INT>"
+}
+
+test "DuckDB aggregate suffixes, nanosecond types and newline continuations" {
+    assert fmt_test("finalize(sum(i) export_state)", "duckdb") == "finalize(sum(i) EXPORT_STATE)"
+    assert fmt_test("time_ns '10:00:00'", "duckdb") == "TIME_NS '10:00:00'"
+    assert fmt_test("cast(v as timestamptz_ns)", "duckdb") == "CAST(v AS TIMESTAMPTZ_NS)"
+    assert fmt_test("'a'\n'b'", "duckdb") == "'ab'"
+    assert fmt_test("x'f'\n'f'", "duckdb") == "X'f'\n'f'"
+}
+
+test "operator spacing preserves ternaries, typed arrays and DuckDB filters" {
+    assert fmt_test(r#"$"my var"[1]"#, "duckdb") == r#"$"my var"[1]"#
+    assert fmt_test("struct(t.a as x,t.b+1 as y)", "hive") == "STRUCT(t.a AS x, t.b + 1 AS y)"
+    assert fmt_test("current default transform group", "db2") == "CURRENT DEFAULT TRANSFORM GROUP"
+    assert fmt_test("cast(x as struct<time: varchar((50)), n: int>)", "hive") ==
+        "CAST(x AS STRUCT<time: VARCHAR((50)), n: INT>)"
+    assert fmt_test("t.a>1?t.b:t.c", "clickhouse") == "t.a > 1 ? t.b : t.c"
+    assert fmt_test("SUM(t.price) FILTER (t.qty>1)", "duckdb") == "SUM(t.price) FILTER (t.qty > 1)"
+    assert fmt_test("ARRAY<INT64>[t.id,1]", "bigquery") == "ARRAY<INT64>[t.id, 1]"
+    assert fmt_test("payload:items[*].name?::STRING", "databricks") == "payload:items[*].name?::STRING"
+    assert fmt_test("x=%(id_param)s AND y=%s AND a%s=1", "postgres") == "x = %(id_param)s AND y = %s AND a % s = 1"
+    assert fmt_test("x=%(n)s AND a%s=1", "redshift") == "x = %(n)s AND a % s = 1"
+    assert fmt_test("x=&value AND y ! = &&other", "oracle") == "x = &value AND y <> &&other"
+    assert fmt_test("a> = b", "oracle") == "a >= b"
+    assert fmt_test("a ! < b and c !> d and x <  > y", "mssql") == "a >= b AND c <= d AND x <> y"
+    assert fmt_test("if c not regexp_like p then a else b endif", "exasol") == "IF c NOT REGEXP_LIKE p THEN a ELSE b ENDIF"
+    assert fmt_test("model!PREDICT(t.x,t.y)", "snowflake") == "model!PREDICT(t.x, t.y)"
+    assert fmt_test("t.a.1.1.2+t.payload.^nested", "clickhouse") == "t.a.1.1.2 + t.payload.^nested"
+    assert fmt_test("x operator(pg_catalog.===) y", "postgres") == "x OPERATOR(pg_catalog.===) y"
+    assert fmt_test("'foo'\n'bar'", "postgres") == "'foobar'"
+    assert fmt_test("e'foo'\n'\\tbar'\n'baz'", "postgres") == "E'foo'\n'\\tbar'\n'baz'"
+    assert fmt_test("substring(x similar pattern escape marker)", "postgres") ==
+        "SUBSTRING(x SIMILAR pattern ESCAPE marker)"
+    assert fmt_test("avg(sum(x) per (c,d))", "generic") == "avg(sum(x) PER (c, d))"
+}
+
 test "expression syntax falls back to identifiers and ordinary calls" {
+    assert fmt_test("(table s.items limit 1)", "postgres") == "(TABLE s.items LIMIT 1)"
+    assert fmt_test("(table + 1)", "postgres") == "(table + 1)"
     assert fmt_test("coalesce(not = null, true)", "generic") == "coalesce(not = NULL, true)"
     assert fmt_test("coalesce(interval = null, true)", "snowflake") == "coalesce(interval = NULL, true)"
     assert fmt_test("x in (from(1), y=null)", "duckdb") == "x IN (from(1), y = NULL)"
@@ -31,6 +96,7 @@ test "expression syntax falls back to identifiers and ordinary calls" {
 }
 
 test "MySQL BINARY accepts unsigned precision and a complete operand" {
+    assert fmt_test("weight_string(v as binary(4))", "mysql") == "WEIGHT_STRING(v AS BINARY(4))"
     assert fmt_test("binary(16) (t.x) and t.ok", "mysql") == "CAST((t.x) AND t.ok AS BINARY)"
     assert fmt_test("binary(3.5) - x", "mysql") == "binary(3.5) - x"
     assert fmt_test("binary(18446744073709551616) - x", "mysql") == "binary(18446744073709551616) - x"
@@ -73,9 +139,42 @@ test "only a quoted window bound introduces an implicit interval" {
     let range = "sum(x) over(order by ts range between '1' day to second(3) preceding and '2' month following)"
     assert fmt_test(range, "postgres") ==
         "sum(x) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1' DAY TO SECOND (3) PRECEDING AND INTERVAL '2' MONTH FOLLOWING)"
+    assert fmt_test("f() over(range '1 year'::interval preceding)", "postgres") ==
+        "f() OVER (RANGE '1 year'::INTERVAL PRECEDING)"
+    assert fmt_test("f() over(rows between unbounded.x preceding and unbounded(1) following)", "postgres") ==
+        "f() OVER (ROWS BETWEEN unbounded.x PRECEDING AND unbounded(1) FOLLOWING)"
     assert fmt_test("f() over(rows '1' preceding)", "postgres") == "f() OVER (ROWS INTERVAL '1' PRECEDING)"
+    assert fmt_test("max(d) over(rows between '' preceding and '1' + 1 following)", "sqlite") ==
+        "max(d) OVER (ROWS BETWEEN '' PRECEDING AND '1' + 1 FOLLOWING)"
     assert fmt_test("f() over(rows t.x and 'a' preceding)", "generic") == "f() OVER (ROWS t.x AND 'a' PRECEDING)"
     assert fmt_test("f() over(rows '''1''' preceding)", "bigquery") == "f() OVER (ROWS '''1''' PRECEDING)"
+}
+
+test "PostgreSQL XML and JSON conversions format only their own options" {
+    assert fmt_test("xmlparse(document t.doc strip whitespace)", "postgres") ==
+        "XMLPARSE(DOCUMENT t.doc STRIP WHITESPACE)"
+    assert fmt_test("xmlserialize(content t.doc as character varying(20) no indent)", "postgres") ==
+        "XMLSERIALIZE(CONTENT t.doc AS CHARACTER VARYING(20) NO INDENT)"
+    assert fmt_test("xmlroot(t.version, version no value, standalone yes)", "postgres") ==
+        "XMLROOT(t.version, VERSION NO VALUE, STANDALONE YES)"
+    assert fmt_test("xmlexists(t.path passing by value doc by ref)", "postgres") ==
+        "XMLEXISTS(t.path PASSING BY VALUE doc BY REF)"
+    assert fmt_test("json_serialize(json(doc format json encoding utf8 with unique keys) returning bytea)", "postgres") ==
+        "JSON_SERIALIZE(JSON(doc FORMAT JSON ENCODING UTF8 WITH UNIQUE KEYS) RETURNING BYTEA)"
+    assert fmt_test("app.xmlparse(content, version)", "postgres") == "app.xmlparse(content, version)"
+}
+
+test "SQL/XML keywords retain value identifiers and qualified routines" {
+    assert fmt_test("xmlelement(name item, xmlattributes(t.id as id), xmlforest(t.name as label))", "postgres") ==
+        "XMLELEMENT(NAME item, XMLATTRIBUTES(t.id AS id), XMLFOREST(t.name AS label))"
+    assert fmt_test("xmlelement(evalname t.tag, xmlattributes(t.id as evalname t.n))", "oracle") ==
+        "XMLELEMENT(EVALNAME t.tag, XMLATTRIBUTES(t.id AS EVALNAME t.n))"
+    assert fmt_test("xmlserialize(content xmlparse(document t.x wellformed) as clob indent size = 2 show defaults)", "oracle") ==
+        "XMLSERIALIZE(CONTENT XMLPARSE(DOCUMENT t.x WELLFORMED) AS CLOB INDENT SIZE = 2 SHOW DEFAULTS)"
+    assert fmt_test("xmlexists('/r' passing by value t.x, t.y as v)", "oracle") ==
+        "XMLEXISTS('/r' PASSING BY VALUE t.x, t.y AS v)"
+    assert fmt_test("xmlpi(name style, t.style)", "oracle") == "XMLPI(NAME style, t.style)"
+    assert fmt_test("app.xmlparse(content, version)", "oracle") == "app.xmlparse(content, version)"
 }
 
 test "geometry prefixes use distinct display rules from function calls and casts" {
@@ -90,6 +189,8 @@ test "geometry prefixes use distinct display rules from function calls and casts
 }
 
 test "prefix operators and trailing argument separators follow dialect display" {
+    assert fmt_test("operator(pg_catalog.|/) (x + 1)", "postgres") == "OPERATOR(pg_catalog.|/) (x + 1)"
+    assert fmt_test("x operator(ext.===) y", "postgres") == "x OPERATOR(ext.===) y"
     assert fmt_test("connect_by_root title", "snowflake") == "CONNECT_BY_ROOT title"
     assert fmt_test("connect_by_root(x)", "oracle") == "CONNECT_BY_ROOT (x)"
     assert fmt_test("connect_by_root(x)", "generic") == "connect_by_root(x)"
@@ -97,7 +198,18 @@ test "prefix operators and trailing argument separators follow dialect display" 
     assert fmt_test("f(x, [y,z,],)", "duckdb") == "f(x, [y, z])"
 }
 
+test "Databricks separates adjacent markers inside a dynamic function name" {
+    let call = "IDENTIFIER(:catalog '.' :schema '.' :fn)(t.a, t.b)"
+    assert fmt_test(call, "databricks") == call
+    assert fmt_test("IDENTIFIER(:db :name)", "databricks") == "IDENTIFIER(:db :name)"
+    assert fmt_test("IDENTIFIER(doc:key)", "databricks") == "IDENTIFIER(doc:key)"
+}
+
 test "an omitted FILTER differs from a real predicate or an alias" {
+    for dialect in ["sqlite", "trino"] {
+        assert fmt_test("(select max(x) over, min(y) filter, sum(x) over w from t)", dialect) ==
+            "(SELECT max(x) AS over, min(y) AS filter, sum(x) OVER w FROM t)"
+    }
     assert fmt_test("COUNT(*) FILTER", "postgres") == "COUNT(*)"
     assert fmt_test("sum(x) filter (", "sqlite") == "sum(x)"
     assert fmt_test("sum(x) filter over w", "duckdb") == "sum(x) OVER w"
@@ -133,10 +245,21 @@ test "display casts and date fields" {
     assert fmt_test("safe_cast(t.x as array<int64>)", "bigquery") == "SAFE_CAST(t.x AS ARRAY<INT64>)"
     assert fmt_test("cast(array[1,2] as int[])", "postgres") == "CAST(ARRAY[1, 2] AS INT[])"
     assert fmt_test("cast(x as MyType(10,2))", "generic") == "CAST(x AS MyType(10, 2))"
+    assert fmt_test("x::timestamp with local time zone", "snowflake") == "x::TIMESTAMP WITH LOCAL TIME ZONE"
+    assert fmt_test("cast(n as long varchar)", "exasol") == "CAST(n AS LONG VARCHAR)"
+    assert fmt_test("cast(x as array<string not null>)", "flink") == "CAST(x AS ARRAY<STRING NOT NULL>)"
     assert fmt_test("array<struct<a int,b text>> 'abc'", "generic") == "ARRAY<STRUCT<a INT, b TEXT>> 'abc'"
     assert fmt_test("struct<x int,y string> 1", "bigquery") == "STRUCT<x INT, y STRING> 1"
+    assert fmt_test("cast(x as structured<'pkg.A',id int not null,kind string comment 'name'>)", "flink") ==
+        "CAST(x AS STRUCTURED<'pkg.A', id INT NOT NULL, kind STRING COMMENT 'name'>)"
     assert fmt_test("t.date:key.n", "snowflake") == "t.DATE :key.n"
     assert fmt_test("array:field", "generic") == "array:field"
+}
+
+test "DuckDB interval identifiers preserve arithmetic and predicates" {
+    assert fmt_test("interval+1", "duckdb") == "interval + 1"
+    assert fmt_test("interval is null", "duckdb") == "interval IS NULL"
+    assert fmt_test("interval 1 day", "duckdb") == "INTERVAL 1 DAY"
 }
 
 test "interval display omits leading type options only when a value follows" {
@@ -170,15 +293,24 @@ test "argument modifiers and prefixes preserve operand names" {
 test "display strings, placeholders and dialect-specific operators" {
     assert fmt_test(r"e'it''s\t\x41'", "postgres") == r"E'it\'s\tA'"
     assert fmt_test("u&'café'", "generic") == r"U&'caf\00E9'"
+    assert fmt_test("U&'café !0061' uescape '!'", "postgres") == "U&'café !0061' UESCAPE '!'"
+    assert fmt_test("U&'café'\n' !0061' uescape '!'", "postgres") == "U&'café'\n' !0061' UESCAPE '!'"
     assert fmt_test("0x3ABf", "mysql") == "X'3ABf'"
+    assert fmt_test("0x_FF+0o7", "postgres") == "0x_FF + 0o7"
+    assert fmt_test("0xab34_cd.P1_0", "clickhouse") == "0xab34_cd.P1_0"
+    assert fmt_test("0xFF", "mssql") == "0xFF"
+    assert fmt_test("geography::STGeomFromText('a',4326)", "mssql") == "geography::STGeomFromText('a', 4326)"
+    assert fmt_test("::FOO(a,b+1)", "mssql") == "::FOO(a, b + 1)"
     assert fmt_test("x=:id or y=?2", "generic") == "x = :id OR y = ?2"
     assert fmt_test("dt between date :lo and date :hi", "oracle") == "dt BETWEEN DATE :lo AND DATE :hi"
     assert fmt_test(r#"f(x,:"Case Name")"#, "generic") == "f(x, :Case Name)"
+    assert fmt_test(r#"f(:'status',:"Case Name")"#, "postgres") == r#"f(:'status', :"Case Name")"#
     assert fmt_test("j ?& array['a','b']", "generic") == "j ?& ARRAY['a', 'b']"
     assert fmt_test("date ?& array['a']", "generic") == "DATE ? & ARRAY['a']"
     assert fmt_test("date ?& array['a']", "postgres") == "date ?& ARRAY['a']"
     assert fmt_test("a operator(+) b", "postgres") == "a OPERATOR(+) b"
-    assert fmt_test("a <|+ b", "postgres") == "a <<|+ b"
+    assert fmt_test("a <|+ b", "postgres") == "a <|+ b"
+    assert fmt_test("a&>b", "postgres") == "a &> b"
     assert fmt_test("a &> b", "postgres") == "a &> b"
     assert fmt_test("a.id=b.id(+)", "oracle") == "a.id = b.id (+)"
 }
@@ -186,6 +318,9 @@ test "display strings, placeholders and dialect-specific operators" {
 test "display triple quoted and concatenated string literals" {
     let triple = r#"'''abc" '''"#
     assert fmt_test(triple, "bigquery") == triple
+    assert fmt_test(r"rb'\n' Br'\t'", "bigquery") == r"RB'\n' BR'\t'"
+    assert fmt_test("timestamp_ltz '1970-01-01'", "sparksql") == "TIMESTAMP_LTZ '1970-01-01'"
+    assert fmt_test("inet '127.0.0.1/32'", "postgres") == "INET '127.0.0.1/32'"
     assert fmt_test("'''😀'", "bigquery") == "'''😀'"
     assert fmt_test(r#"concat('a' "b'" 'c','x')"#, "mysql") == "concat('ab''c', 'x')"
     assert fmt_test("'foo'\n  'b''ar'\n'baz'", "redshift") == "'foob''arbaz'"
@@ -274,4 +409,54 @@ test "format nested expressions without recursive descent" {
     sql.push("x")
     for _ in 0..1024 { sql.push(")") }
     assert fmt_test(sql, "generic") == sql
+}
+
+test "Trino static arguments and generic parameters retain their expression and type boundaries" {
+    assert fmt_test("app.dt::method(k => t.z, f(t.v))", "trino") == "app.dt::method(k => t.z, f(t.v))"
+    assert fmt_test("cast(x as custom_type(timestamp(p) with time zone, bigint array))", "trino") ==
+        "CAST(x AS custom_type(TIMESTAMP(p) WITH TIME ZONE, BIGINT ARRAY))"
+    assert fmt_test("cast(x as row(bigint array, t time(p) with time zone))", "trino") ==
+        "CAST(x AS ROW(BIGINT ARRAY, t TIME(p) WITH TIME ZONE))"
+}
+
+test "Spark expression display preserves shifts, literal chunks and window frames" {
+    assert fmt_test("x>>>y", "sparksql") == "x >>> y"
+    assert fmt_test("cast(x as array<array<array<int>>>)", "sparksql") == "CAST(x AS ARRAY<ARRAY<ARRAY<INT>>>)"
+    assert fmt_test("coalesce(t.* except(a, b.c), t.x)", "sparksql") == "coalesce(t.* EXCEPT (a, b.c), t.x)"
+    assert fmt_test("max(x) over (cluster by y rows '1' preceding)", "sparksql") == "max(x) OVER (CLUSTER BY y ROWS '1' PRECEDING)"
+    assert fmt_test("transform(ys, all -> all*all)", "sparksql") == "transform(ys, all -> all * all)"
+    assert fmt_test("interval 1 second - 2 hours", "sparksql") == "INTERVAL 1 SECOND - 2 HOURS"
+    assert fmt_test("interval + 1", "sparksql") == "interval + 1"
+    assert fmt_test("'foo' R'bar'", "sparksql") == "'foo' R'bar'"
+}
+
+test "Spark datetime and comparison arguments retain their syntactic roles" {
+    assert fmt_test("timestampadd(day,t.n,t.ts)", "sparksql") == "timestampadd(DAY, t.n, t.ts)"
+    assert fmt_test("date_add(day,t.n)", "sparksql") == "date_add(day, t.n)"
+    assert fmt_test("x=any(y)", "sparksql") == "x = any(y)"
+}
+
+test "ClickHouse formats paths, lambda arrows, arithmetic and interval units" {
+    assert fmt_test("t.payload.@a.^b.:String", "clickhouse") == "t.payload.@a.^b.:String"
+    assert fmt_test("t.items.-1+t.n", "clickhouse") == "t.items.-1 + t.n"
+    assert fmt_test("overlayUTF8(s placing x from i for n)", "clickhouse") == "OVERLAYUTF8(s PLACING x FROM i FOR n)"
+    assert fmt_test("arrayMap((x,)->x+t.n,t.a)", "clickhouse") == "arrayMap((x,) -> x + t.n, t.a)"
+    assert fmt_test("t.x div t.y mod t.z", "clickhouse") == "t.x DIV t.y MOD t.z"
+    assert fmt_test("t.ts at local", "clickhouse") == "t.ts AT LOCAL"
+    assert fmt_test("interval '1 12:15' dd to mi", "clickhouse") == "INTERVAL '1 12:15' DD TO MI"
+}
+
+test "DuckDB type names before quoted labels and infix operators stay column names" {
+    for sql in ["date \"a\"", "text \"s\"", "interval \"n\"", "date @v", "text @ v"] {
+        let tokens = lex(sql, "duckdb")
+        assert !fmt_typed_value(tokens, 1, tokens.len(), "duckdb")
+    }
+    assert fmt_test("date '2026-02-01'", "duckdb") == "DATE '2026-02-01'"
+    assert fmt_test("date @v", "duckdb") == "date @ v"
+    assert fmt_test("date \"a\"", "duckdb") == "date \"a\""
+    assert fmt_test("interval \"n\"", "duckdb") == "interval \"n\""
+    for dialect in ["mysql", "sqlite"] {
+        let tokens = lex("date \"2026-02-01\"", dialect)
+        assert fmt_typed_value(tokens, 1, tokens.len(), dialect)
+    }
 }

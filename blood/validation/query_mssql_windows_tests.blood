@@ -1,0 +1,107 @@
+namespace flowscope
+
+test "T-SQL window names and references retain identifier boundaries" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT SUM(x) OVER w FROM t WINDOW w AS (PARTITION BY k)",
+            "SELECT SUM(x) OVER [order] FROM t WINDOW [order] AS (PARTITION BY k ORDER BY v)",
+            "SELECT SUM(x) OVER (rows ORDER BY y) FROM t WINDOW rows AS (PARTITION BY k)",
+            "SELECT SUM(x) OVER (partition PARTITION BY k) FROM t WINDOW partition AS ()",
+            "SELECT SUM(x) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (ORDER BY k)",
+            "SELECT SUM(x) OVER w FROM t WINDOW w AS (w2), w2 AS (ORDER BY v)",
+            "SELECT 1 AS n WINDOW w AS ()", "SELECT 1 window FROM t"] {
+            check_val_accept(sql, dialect)
+        }
+        for sql in ["SELECT SUM(x) OVER 'w' FROM t", "SELECT SUM(x) OVER @w FROM t",
+            "SELECT SUM(x) OVER SELECT FROM t", "SELECT SUM(x) OVER (a.b ORDER BY x) FROM t",
+            "SELECT SUM(x) OVER (@w ORDER BY y) FROM t", "SELECT 1 FROM t WINDOW @w AS ()",
+            "SELECT 1 FROM t WINDOW 'w' AS ()", "SELECT 1 FROM t WINDOW ORDER AS ()",
+            "SELECT 1 FROM t WINDOW w AS (PARTITION BY x=1)", "SELECT 1 WINDOW w AS ()"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    let sql = "SELECT SUM(x) OVER (w) FROM t WINDOW w AS (ORDER BY v)"
+    check_val_accept(sql, "fabric")
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+}
+
+test "T-SQL window frames use integer row offsets and ordered endpoint kinds" {
+    for dialect in ["mssql", "fabric"] {
+        for frame in ["ROWS 0 PRECEDING", "ROWS 2147483647 PRECEDING", "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN 3 FOLLOWING AND 2 FOLLOWING", "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            "RANGE CURRENT ROW", "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"] {
+            check_val_accept("SELECT SUM(x) OVER (ORDER BY k $frame) FROM t", dialect)
+            check_val_accept("SELECT SUM(x) OVER w FROM t WINDOW w AS (ORDER BY k $frame)", dialect)
+        }
+        for frame in ["ROWS -1 PRECEDING", "ROWS +1 PRECEDING", "ROWS 1.5 PRECEDING", "ROWS (1) PRECEDING",
+            "ROWS 2147483648 PRECEDING", "ROWS @n PRECEDING", "ROWS x PRECEDING", "ROWS CURRENT invalid",
+            "ROWS UNBOUNDED FOLLOWING", "ROWS 1 FOLLOWING", "ROWS BETWEEN CURRENT ROW AND 1 PRECEDING",
+            "ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW", "ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING",
+            "RANGE 1 PRECEDING", "RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING", "GROUPS CURRENT ROW"] {
+            assert (try parse_sql_with_dialect("SELECT SUM(x) OVER (ORDER BY k $frame) FROM t", dialect)).is_err()
+            assert (try parse_sql_with_dialect("SELECT SUM(x) OVER w FROM t WINDOW w AS (ORDER BY k $frame)", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL ordered aggregates and user routines have partition-only windows" {
+    for dialect in ["mssql", "fabric"] {
+        for call in ["PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)",
+            "PERCENTILE_DISC(.75) WITHIN GROUP (ORDER BY x DESC)", "STRING_AGG(v,',') WITHIN GROUP (ORDER BY k)",
+            "SUM(x) WITHIN GROUP (GRAPH PATH)", "dbo.f(x)", "[sum](x)", "SUM(ALL x)"] {
+            check_val_accept("SELECT $call OVER () FROM t", dialect)
+            check_val_accept("SELECT $call OVER (PARTITION BY a,b+1) FROM t", dialect)
+            for clause in ["w", "(ORDER BY k)", "(ROWS CURRENT ROW)", "(PARTITION BY x ORDER BY k)"] {
+                assert (try parse_sql_with_dialect("SELECT $call OVER $clause FROM t", dialect)).is_err()
+            }
+        }
+        check_val_accept("SELECT LAG(x) IGNORE NULLS OVER (ORDER BY k) FROM t", dialect)
+        check_val_accept("SELECT FIRST_VALUE(x) RESPECT NULLS WITHIN GROUP (ORDER BY k) OVER () FROM t", dialect)
+        for call in ["COUNT(DISTINCT x) OVER ()", "SUM(ALL x) WITHIN GROUP (ORDER BY y)",
+            "dbo.f(x) WITHIN GROUP (ORDER BY y)", "SUM(x) RESPECT NULLS OVER ()",
+            "LAG(x) WITHIN GROUP (ORDER BY k) IGNORE NULLS OVER ()"] {
+            assert (try parse_sql_with_dialect("SELECT $call FROM t", dialect)).is_err()
+        }
+    }
+    let ref = "SELECT dbo.f(x) OVER (w PARTITION BY k) FROM t"
+    check_val_accept(ref, "fabric")
+    assert (try parse_sql_with_dialect(ref, "mssql")).is_err()
+}
+
+test "T-SQL WINDOW and OFFSET lookahead precedes unterminated Service Broker commands" {
+    for dialect in ["mssql", "fabric"] {
+        for command in ["MOVE CONVERSATION @h TO @g", "RECEIVE [x] FROM q", "GET CONVERSATION GROUP @g FROM q"] {
+            check_val_accept("SELECT 1 WHERE 1=1; $command", dialect)
+            check_val_error("SELECT 1 WHERE 1=1 $command", dialect, "Expected: WINDOW")
+            check_val_error("SELECT 1 AS n $command", dialect, "Expected: WINDOW")
+            check_val_error("SELECT 1 ORDER BY 1 $command", dialect, "Expected: OFFSET")
+        }
+        check_val_accept("SELECT 1 AS n RECEIVE @x = id FROM q", dialect)
+        check_val_accept("SELECT 1 WHERE 1=1 RECEIVE * FROM q", dialect)
+        check_val_accept("SELECT 1 ORDER BY 1 RECEIVE TOP(1) * FROM q", dialect)
+        check_val_accept("SELECT 1 FROM t WINDOW w AS () RECEIVE x FROM q", dialect)
+    }
+}
+
+test "SQLFluff T-SQL windows can be linted independently of server frame rules" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT SUM(x) OVER (w) FROM t", "SELECT SUM(x) OVER @name FROM t",
+        "SELECT SUM(x) OVER w FROM t WINDOW w AS a",
+        "SELECT SUM(x) OVER (ORDER BY x OFFSET 1 ROWS) FROM t",
+        "SELECT SUM(x) OVER (ORDER BY x RANGE 2 PRECEDING) FROM t",
+        "SELECT SUM(x) OVER (ORDER BY x ROWS 1 FOLLOWING) FROM t"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    assert fix_errors(lint_source("SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND) FROM t", "mssql", config, .None), "PARSE_ERROR")
+}
+
+test "T-SQL bare TOP excludes money and binary tokens that can occur in expressions" {
+    for dialect in ["mssql", "fabric"] {
+        for token in ["$$10", "£.5", "€1.2", "¥0", "0x10", "$$1e", "$$1e-", "$$0x12"] {
+            assert (try parse_sql_with_dialect("SELECT TOP $token y FROM t", dialect)).is_err()
+        }
+        for expr in ["$$10", "0x10", "€1.2", "$$-1", "$$101"] {
+            check_val_accept("SELECT TOP ($expr) PERCENT y FROM t", dialect)
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace flowscope
+
+// Spark's ANSI intervals are signed counts of months or microseconds.
+// Keep sign and magnitude separate to represent both asymmetric minima
+// and check overflow before multiplying a user-supplied field.
+@derive(Copy)
+priv struct ValSparkInterval {
+    priv limit: u64 = 0
+    priv amount: u64 = 0
+    priv negative: bool = false
+}
+
+priv fn val_spark_interval_scale(unit: str) -> u64 {
+    match unit {
+        "YEAR" | "YEARS" => 12,
+        "MONTH" | "MONTHS" | "MICROSECOND" | "MICROSECONDS" => 1,
+        "WEEK" | "WEEKS" => 604800000000,
+        "DAY" | "DAYS" => 86400000000,
+        "HOUR" | "HOURS" => 3600000000,
+        "MINUTE" | "MINUTES" => 60000000,
+        "SECOND" | "SECONDS" => 1000000,
+        "MILLISECOND" | "MILLISECONDS" => 1000,
+        _ => 0,
+    }
+}
+
+priv fn val_spark_interval_add(mut total: ValSparkInterval, text: str, unit: str, negative: bool) -> bool {
+    let scale = val_spark_interval_scale(unit)
+    if scale == 0 || text.is_empty() { return false }
+    let limit: u64 = if unit is "YEAR" | "YEARS" | "MONTH" | "MONTHS" { 2147483647 } else { 9223372036854775807 }
+    if total.limit != 0 && total.limit != limit { return false }
+    total.limit = limit
+    let whole = lex_digits(text, 0, 10, false)
+    let value: u64 = if whole == 0 { 0 } else { std.num.parse_u64(text[..whole]) ?? (limit + 1) }
+    if value > 9223372036854775807 { return false }
+    let fraction: u64 = 0
+    if whole < text.len() {
+        if !(unit is "SECOND" | "SECONDS") || text.byte(whole) != '.' || text == "." { return false }
+        let start = whole + 1
+        if text.len() > start + 9 || lex_digits(text, start, 10, false) != text.len() { return false }
+        for i in start..start + 6 {
+            fraction *= 10
+            if i < text.len() { fraction += std.num.digit_value(text.byte(i)).to_u64() }
+        }
+    }
+    let maximum = if negative { limit + 1 } else { limit }
+    if value > (maximum - fraction) / scale { return false }
+    let amount = value * scale + fraction
+    if total.negative == negative {
+        if total.amount > maximum - amount { return false }
+        total.amount += amount
+    } else if amount > total.amount {
+        total.amount = amount - total.amount
+        total.negative = negative
+    } else { total.amount -= amount }
+    true
+}
+
+// SQLFluff also recognizes legacy calendar intervals that mix months
+// and days. Validate each dimension independently on the lint retry so
+// neither overflow nor an unknown unit can be masked by the other one.
+priv fn val_spark_interval_field(
+    mut total: ValSparkInterval, mut months: ValSparkInterval, mixed: bool, text: str, unit: str, negative: bool,
+) -> bool {
+    if mixed && (unit is "YEAR" | "YEARS" | "MONTH" | "MONTHS") {
+        return val_spark_interval_add(mut months, text, unit, negative)
+    }
+    val_spark_interval_add(mut total, text, unit, negative)
+}
+
+priv fn val_spark_embedded_interval(text: str, mixed: bool) -> bool {
+    let total = ValSparkInterval {}
+    let months = ValSparkInterval {}
+    let i: u64 = 0
+    if text.starts_with("INTERVAL") {
+        i = lex_skip_whitespace(text, 8)
+        if i == 8 { return false }
+    }
+    while i < text.len() {
+        let negative = text.byte(i) == '-'
+        if negative || text.byte(i) == '+' { i = lex_skip_whitespace(text, i + 1) }
+        let start = i
+        i = lex_digits(text, i, 10, false)
+        if i < text.len() && text.byte(i) == '.' { i = lex_digits(text, i + 1, 10, false) }
+        let number = text[start..i]
+        let unit = lex_skip_whitespace(text, i)
+        if unit == i { return false }
+        i = unit
+        while i < text.len() && std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+        if !val_spark_interval_field(mut total, mut months, mixed, number, text[unit..i], negative) { return false }
+        let next = lex_skip_whitespace(text, i)
+        if i < text.len() && next == i { return false }
+        i = next
+    }
+    total.limit != 0 || months.limit != 0
+}
+
+// Shared with inference and display so signed magnitudes never turn
+// into arithmetic and a bare INTERVAL remains a column name.
+priv fn val_spark_magnitude(t: [Token], at: u64) -> u64 {
+    let n = if val_at(t, at) is "-" | "+" { at + 1 } else { at }
+    if n + 1 >= t.len() || !(t[n].kind is "number" | "string") { return t.len() }
+    let unit = t[n + 1].upper
+    if val_spark_interval_scale(unit) > 0 || (unit is "NANOSECOND" | "NANOSECONDS") { n } else { t.len() }
+}
+
+priv fn val_spark_zone_offset(total: ValSparkInterval) -> bool {
+    total.amount <= 64800000000 && total.amount % 1000000 == 0
+}
+
+// Spark checks watermark delays as signed microseconds, counting 31
+// days per calendar month. Check the conversion before multiplying.
+priv fn val_spark_delay(total: ValSparkInterval) -> bool {
+    if total.amount == 0 { return true }
+    !total.negative && (total.limit != 2147483647 || total.amount <= 9223372036854775807 / 2678400000000)
+}
+
+// A sign belongs to the next field only if a magnitude and unit follow.
+// Otherwise it is an operator on the whole interval, or on a column
+// named INTERVAL. Parentheses after the name introduce an ordinary call.
+priv fn val_spark_interval(mut p: ValParser, timezone: bool = false, watermark: bool = false) -> bool fails { ValError } {
+    let total = ValSparkInterval {}
+    let months = ValSparkInterval {}
+    let days = ValSparkInterval {}
+    let at = p.i + 1
+    let range = false
+    loop {
+        let n = val_spark_magnitude(p.t, at)
+        if n == p.t.len() {
+            let marker = if val_at(p.t, at) is "+" | "-" { at + 1 } else { at }
+            if (val_at(p.t, marker) is ":" | "?") {
+                let unit = if p.t[marker].text == ":" { marker + 2 } else { marker + 1 }
+                if val_spark_interval_scale(val_at(p.t, unit)) != 0 {
+                    p.i = marker
+                    fail val_expected(p, "an interval literal")
+                }
+            }
+            if at == p.i + 1 && at < p.t.len() && (p.t[at].kind is "string" | "number") {
+                p.i = at
+                if timezone || watermark || p.t[at].kind != "string" ||
+                    !val_spark_embedded_interval(upper(val_spark_literal_text(p.t[at]).trim()), p.lint_extensions) {
+                    fail val_error(p, "INTERVAL requires a unit and a valid value for each field")
+                }
+                p.i += 1
+                return true
+            }
+            break
+        }
+        let negative = p.t[at].text == "-"
+        let unit = p.t[n + 1].upper
+        let value = val_spark_literal_text(p.t[n])
+        let text = value.trim()
+        if range { fail val_expected(p, "a single interval range") }
+        if val_at(p.t, n + 2) == "TO" && infer_interval_field(val_at(p.t, n + 3)) {
+            if total.limit != 0 || months.limit != 0 || days.limit != 0 || p.t[n].kind != "string" ||
+                !val_compound_interval(text, unit, val_at(p.t, n + 3), true, negative, timezone, watermark) {
+                p.i = n
+                fail val_expected(p, "a valid interval range")
+            }
+            range = true
+            at = n + 4
+        } else {
+            let sign: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+            // Zone offsets track calendar days independently of hours.
+            // For example, 1 DAY -24 HOURS still has a nonzero day field.
+            let magnitude = text[sign..].trim()
+            let minus = negative != text.starts_with("-")
+            let valid = if timezone && (unit is "DAY" | "DAYS" | "WEEK" | "WEEKS") {
+                val_spark_interval_add(mut days, magnitude, unit, minus)
+            } else {
+                val_spark_interval_field(mut total, mut months, timezone || p.lint_extensions && !watermark, magnitude, unit, minus)
+            }
+            if !valid {
+                p.i = n
+                fail val_expected(p, "a valid interval value and compatible unit")
+            }
+            at = n + 2
+        }
+    }
+    if at == p.i + 1 { return false }
+    if watermark && !val_spark_delay(total) {
+        fail val_expected(p, "a nonnegative watermark delay in range")
+    }
+    if timezone && (months.amount != 0 || days.amount != 0 || !val_spark_zone_offset(total)) {
+        fail val_expected(p, "a time zone offset in whole seconds within 18 hours")
+    }
+    p.i = at
+    true
+}

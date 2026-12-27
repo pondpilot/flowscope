@@ -57,19 +57,38 @@ priv fn query_sink(mut ctx: Context, stmt: PreparedStatement, dbt: bool) -> Opti
         ctx.sink = .Some(id.clone())
         return .Some(id)
     }
-    let output = Node {
-        id: output_id(ctx.index), node_type: "output"
-        label: if ctx.index == 0 { "Output" } else { "Output (${ctx.index + 1})" }
+    // The query visitor registers these statements' write destinations
+    // after binding any CTEs. They do not produce a separate result set.
+    if query_into_target(stmt.tokens, 0, stmt.tokens.len(), ctx.reg.dialect).is_some() ||
+        query_with_write(stmt.tokens, ctx.reg.dialect) {
+        return .None
     }
-    let id = add_node(mut ctx, move output)
-    ctx.sink = .Some(id)
+    ctx.sink = .Some(query_output_sink(mut ctx))
     .None
 }
 
+priv fn query_output_sink(mut ctx: Context) -> str {
+    let output = Node {
+        id: if ctx.part_start.is_some() { relation_scoped_id(ctx, "output", "output") } else { output_id(ctx.index) }
+        node_type: "output"
+        label: if ctx.index == 0 { "Output" } else { "Output (${ctx.index + 1})" }
+    }
+    add_node(mut ctx, move output)
+}
+
 priv fn analyze_statement(mut ctx: Context, stmt: PreparedStatement, dbt: bool) {
+    // The text matcher assumes one-byte delimiters. Prefer the lexer’s
+    // exact offsets when ClickHouse includes typographic quotes, even
+    // when a comment in the same statement required retaining its text.
+    let retained = if !ctx.diagnostic_sql.is_empty() && ctx.reg.dialect == "clickhouse" &&
+        (stmt.tokens.any { t => (t.kind is "quoted" | "string") && lex_quote_width(t.text) == 3 }) {
+        std.mem.take(mut ctx.diagnostic_sql)
+    } else { "" }
     index_column_identifiers(mut ctx, stmt.tokens)
     let kind = stmt.meta.statement_type
-    if pipeline_query(kind) {
+    if kind == "SCRIPT_INPUT" {
+        let _ = rel_derived_query(mut ctx, stmt.tokens, 0, stmt.tokens.len(), .None)
+    } else if pipeline_query(kind) {
         let target = query_sink(mut ctx, stmt, dbt)
         let _ = analyze_query(mut ctx, stmt.tokens, 0, stmt.tokens.len(), target)
     } else if pipeline_ddl(kind) {
@@ -80,8 +99,9 @@ priv fn analyze_statement(mut ctx: Context, stmt: PreparedStatement, dbt: bool) 
     finish_filters(mut ctx)
     propagate_wildcards(mut ctx)
     finish_joins(mut ctx)
-    register_sources(mut ctx)
+    if ctx.part_start.is_none() { register_sources(mut ctx) }
     finish_relation_warnings(mut ctx)
+    if !retained.is_empty() { ctx.diagnostic_sql = move retained }
 }
 
 /// Analyze an entire workload with a host-supplied UTC timestamp. No filesystem,
@@ -99,11 +119,25 @@ pub fn analyze_at(request: AnalyzeRequest, now_ns: i64) -> AnalyzeResult {
     issues.append_move(move work.issues)
     let ctx = Context { reg, requested_dialect: request.dialect.clone(), issues: move issues }
     let descriptions = Descriptions {}
-    for stmt in work.statements { collect_descriptions(mut descriptions, stmt.tokens, ctx.reg) }
+    let compound: Map<u64, Vec<ParsedStatement>> = []
+    for stmt in work.statements {
+        let parts = query_compound_parts(stmt.tokens, stmt.grammar)
+        if parts.is_empty() { collect_descriptions(mut descriptions, stmt.tokens, ctx.reg) }
+        else {
+            for part in parts { collect_descriptions(mut descriptions, part.tokens, ctx.reg) }
+            compound.insert(stmt.meta.statement_index, move parts)
+        }
+    }
     let dbt = work.mode == "dbt"
     if dbt { declare_models(mut ctx, work.statements) }
     for stmt in work.statements {
-        if pipeline_ddl(stmt.meta.statement_type) {
+        if compound.get_view(stmt.meta.statement_index) is .Some(parts) {
+            ctx.index = stmt.meta.statement_index
+            ctx.reg.dialect = stmt.grammar.clone()
+            for part in parts.view_of() {
+                if pipeline_ddl(part.kind) { precollect_ddl(mut ctx, part.tokens, part.kind) }
+            }
+        } else if pipeline_ddl(stmt.meta.statement_type) {
             ctx.index = stmt.meta.statement_index
             ctx.reg.dialect = stmt.grammar.clone()
             precollect_ddl(mut ctx, stmt.tokens, stmt.meta.statement_type)
@@ -128,13 +162,17 @@ pub fn analyze_at(request: AnalyzeRequest, now_ns: i64) -> AnalyzeResult {
             index: stmt.meta.statement_index, column_lineage: options.enable_column_lineage ?? true
             diagnostic_sql, diagnostic_offset: stmt.diagnostic_offset
         }
-        if stmt.meta.statement_type == "UNKNOWN" {
-            ctx.issues.push(Issue {
-                severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(ctx.index)
-                message: "Statement type not fully supported for lineage analysis"
-            })
+        if compound.remove(ctx.index) is .Some(parts) {
+            analyze_compound(mut ctx, stmt.tokens, move parts)
+        } else {
+            if stmt.meta.statement_type == "UNKNOWN" {
+                ctx.issues.push(Issue {
+                    severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(ctx.index)
+                    message: "Statement type not fully supported for lineage analysis"
+                })
+            }
+            analyze_statement(mut ctx, stmt, dbt)
         }
-        analyze_statement(mut ctx, stmt, dbt)
         let meta = stmt.meta.clone()
         statement_metrics(ctx.nodes, ctx.joins, mut meta)
         for node in ctx.nodes { filter_count += node.filters.len() }
@@ -163,6 +201,6 @@ pub fn analyze(request: AnalyzeRequest) -> AnalyzeResult needs { std.sys.Clock }
 }
 
 pub fn completion_items(request: CompletionRequest) -> CompletionItemsResult {
-    let context = completion_context(request)
+    let context = completion_context(request, true)
     completion_items_from_context(request, context)
 }

@@ -1,0 +1,334 @@
+namespace flowscope
+
+// Only an analytic function adds an extra scope before OVER.
+// NEXT VALUE FOR and named window definitions just open a bracket.
+priv fn indent_window_call(plan: IndentLayout, body: u64, open: u64) -> bool {
+    open > body + 1 && plan.t[open - 1].word("OVER") && (plan.t[open - 2].upper is ")" | "NULLS")
+}
+
+// A separate OVER and its argument list consume two openings.
+// Moving their final bracket down also releases the projection.
+// A following table expression cannot take over both margins.
+priv fn indent_releases_window(plan: IndentLayout, body: u64, end: u64) -> bool {
+    if end <= body || plan.t[end - 1].text != ")" || plan.points[end - 1].mode != .Split { return false }
+    let open = lt_group_start(plan.t, end - 1)
+    open < end - 1 && indent_window_call(plan, body, open) && indent_broken(plan, open - 1)
+}
+
+// If a BY list opens first, the following frame or ORDER clause can
+// close that list without breaking the enclosing OVER. A closing bracket
+// on the list line must move down and exposes the outer break next.
+priv fn indent_window_break(plan: IndentLayout, first: u64, close: u64) -> IndentQueryBreak {
+    if indent_broken(plan, first) || indent_broken(plan, close) || first + 2 >= close ||
+        !(plan.t[first].upper is "ORDER" | "PARTITION") || !plan.t[first + 1].word("BY") ||
+        (plan.dialect == "mssql" && plan.t[first].word("PARTITION")) { return .Open }
+    let body = first + 2
+    let next = indent_next_word(plan, body, close, ["ORDER", "ROWS", "RANGE", "GROUPS"])
+    let wrapped = indent_multiline(plan, body, next)
+    if next + 2 < close && plan.t[next].word("ORDER") && plan.t[next + 1].word("BY") {
+        let keys = next + 2
+        let frame = indent_next_word(plan, keys, close, ["ROWS", "RANGE", "GROUPS"])
+        let ordered = indent_multiline(plan, keys, frame)
+        if !wrapped && (indent_broken(plan, next) || !ordered) { return .Open }
+        if frame < close && plan.points[frame].row == plan.points[close].row { return .Hanging }
+        if !indent_broken(plan, next) && indent_broken(plan, body) && !indent_broken(plan, keys) { return .Hanging }
+        if ordered { return .Deferred }
+    }
+    if !wrapped { return .Open }
+    if next < close && (indent_broken(plan, next) || !plan.t[next].word("ORDER")) &&
+        plan.points[next].row == plan.points[close].row { return .Hanging }
+    .Deferred
+}
+
+// A nested argument and an inline window clause have the same
+// structural depth. With both ends of OVER still inline, the first
+// opening at that depth owns the break. Its closing bracket can hand
+// the margin directly to the window, even after the edits are applied.
+priv fn indent_window_argument(mut plan: IndentLayout, first: u64, call: u64, close: u64,
+                               over: u64, last: u64) {
+    let clause = over + 2
+    if call >= close || plan.points[call].close != close || clause >= last ||
+        plan.points[close].row != plan.points[over].row || plan.t[call].text != "(" ||
+        (!indent_broken(plan, clause) && plan.points[clause].mode != .Split) { return }
+    let i = call + 1
+    while i < close {
+        let after = indent_after(plan, i, close)
+        if after > i + 2 && plan.t[i].text == "(" && plan.points[after - 1].row == plan.points[over].row {
+            let body = i + 1
+            if plan.points[after - 1].mode == .Split {
+                if indent_broken(plan, body) && !plan.source.contains(clause) {
+                    indent_sibling_breaks(mut plan, i, over + 1, last)
+                } else { plan.points[after - 1].mode = .Keep }
+            } else if plan.points[clause].mode == .Split && plan.points[last].mode == .Split &&
+                plan.points[i].row == plan.points[over].row && !plan.source.contains(clause) {
+                indent_line_break(mut plan, body, .Split)
+                if plan.points[body].mode == .Split {
+                    plan.points[body].level = plan.points[i].level + 1
+                    let hidden = plan.points[first].mode == .Split && plan.points[first].row == plan.points[over].row
+                    if hidden { plan.source.insert(body, IndentSource { level: 0, trigger: first, visible: false }) }
+                    let trigger = if hidden { first } else { body }
+                    plan.source.insert(clause, IndentSource { level: 0, trigger, visible: false })
+                }
+            }
+            return
+        }
+        i = after
+    }
+}
+
+// A line can close the partition list and open the order list at the
+// same depth. As with sibling function calls, this leaves ORDER inline.
+// The first list owns a shared continuation until the closing bracket
+// moves down and makes each list's opening independent.
+priv fn indent_window_lists(mut plan: IndentLayout, first: u64, order: u64, end: u64, base: u64, depth: u64) {
+    let partition = first + 2
+    let keys = order + 2
+    let opening = plan.points[first].mode == .Split
+    let frame = plan.t[end].text != ")"
+    let shared = !indent_broken(plan, keys) && !(indent_broken(plan, end) && (opening || frame))
+    let level = indent_operand(mut plan, partition, order, base, false, false, shared)
+    indent_expr(mut plan, partition, order, level, depth)
+    indent_levels(mut plan, order, keys, base)
+    let hanging = shared && (if frame { indent_broken(plan, partition) } else { !opening })
+    let key_level = if hanging { base } else { indent_operand(mut plan, keys, end, base, false, false) }
+    indent_expr(mut plan, keys, end, key_level, depth)
+    if frame && key_level > base { indent_line_break(mut plan, end, .Split) }
+    let closing = plan.points[end].mode == .Split
+    let forced = plan.points[partition].mode == .Split
+    if opening && (frame || !closing) && forced {
+        plan.source.insert(partition, IndentSource { level: 0, trigger: first, visible: false })
+        indent_source_margin(mut plan, partition + 1, order, first, false)
+        if shared && closing {
+            plan.source.insert(end, IndentSource { level: 0, trigger: first, visible: false })
+            indent_source_margin(mut plan, keys, end, first, false)
+        }
+    } else if forced && (hanging || !shared) {
+        indent_source_margin(mut plan, keys, end, partition, true)
+        if closing && !hanging {
+            let margin = if frame { base } else { plan.points[end].level }
+            plan.source.insert(end, IndentSource { level: margin + 1, trigger: end })
+        }
+    }
+    if shared && closing && plan.points[keys].mode == .Split {
+        let trigger = if opening && frame { first } else { end }
+        plan.source.insert(keys, IndentSource { level: 0, trigger, visible: false })
+    }
+    if hanging && !forced { indent_closing_source(mut plan, end, 1) }
+}
+
+// PARTITION BY and ORDER BY own their lists. A window frame is
+// independent of the final ordering expression, even when it wraps.
+priv fn indent_window(mut plan: IndentLayout, first: u64, end: u64, base: u64, depth: u64) {
+    let i = first
+    while i + 1 < end && (plan.t[i].upper is "PARTITION" | "ORDER") && plan.t[i + 1].word("BY") {
+        indent_levels(mut plan, i, i + 2, base)
+        let body = i + 2
+        let limit = indent_next_word(plan, body, end, ["ORDER", "ROWS", "RANGE", "GROUPS"])
+        let flat = plan.dialect == "mssql" && plan.t[i].word("PARTITION")
+        if !flat && i == first && plan.t[i].word("PARTITION") && body < limit && limit + 2 < end &&
+            plan.t[limit].word("ORDER") && plan.t[limit + 1].word("BY") && !indent_broken(plan, limit) {
+            let frame = indent_next_word(plan, limit + 2, end, ["ROWS", "RANGE", "GROUPS"])
+            if indent_multiline(plan, limit + 2, frame) {
+                indent_window_lists(mut plan, i, limit, frame, base, depth)
+                i = frame
+                break
+            }
+        }
+        let level = if flat { base } else { indent_operand(mut plan, body, limit, base, false, false) }
+        indent_expr(mut plan, body, limit, level, depth)
+        if plan.points[first].mode == .Split && plan.points[body].mode == .Split &&
+            indent_broken(plan, end) && limit < end && !indent_broken(plan, limit) && plan.t[limit].word("ORDER") {
+            plan.source.insert(body, IndentSource { level: 0, trigger: first, visible: false })
+            plan.source.insert(limit, IndentSource { level: 0, trigger: first, visible: false })
+            indent_source_margin(mut plan, body + 1, limit, first, false)
+        }
+        // A newly opened partition list closes at both ORDER BY and
+        // the frame if those clauses still share the same source line.
+        let carried = i > first && plan.points[i].mode == .Split &&
+            plan.points[first + 2].mode == .Split && plan.points[i].row == plan.points[limit].row
+        if limit < end && (level > base || carried) {
+            indent_line_break(mut plan, limit, .Split)
+            if carried && plan.source.lookup(i) is .Some(source) && !source.visible {
+                plan.source.insert(limit, source)
+            }
+            if plan.points[body].mode == .Split && plan.points[limit].mode == .Split &&
+                plan.points[end].mode == .Split && plan.points[end].row == plan.points[limit].row &&
+                (plan.t[limit].upper is "ROWS" | "RANGE" | "GROUPS") {
+                plan.source.insert(end, IndentSource { level: base, trigger: end })
+            }
+        }
+        if !flat && !carried && limit == end && body < end && level == base { indent_closing_source(mut plan, end, 1) }
+        i = limit
+    }
+    indent_expr(mut plan, i, end, base, depth)
+}
+
+// With only the closing bracket on another line, the window opens
+// at the same depth as the function arguments.
+priv fn indent_window_tail(plan: IndentLayout, over: u64, after: u64) -> bool {
+    over > 0 && after > over + 2 && plan.t[over].word("OVER") && plan.t[over - 1].text == ")" &&
+        plan.t[over + 1].text == "(" && indent_broken(plan, after - 1) &&
+        plan.points[over].row == plan.points[after - 2].row
+}
+
+priv fn indent_window_operation(t: Token) -> bool {
+    lt_compare(t.text) || lt_binary(t.text) ||
+        (t.upper is "*" | "::" | "AND" | "OR" | "IS" | "IN" | "LIKE" | "BETWEEN")
+}
+
+priv fn indent_window_opening(mut plan: IndentLayout, first: u64, call: u64, over: u64, after: u64,
+                              end: u64, base: u64) {
+    let row = plan.points[over - 1].row
+    // An argument on its own line already supplies the opening until
+    // the function closes on a separate line.
+    if call >= over || (plan.points[call].row != row && !indent_broken(plan, over - 1)) { return }
+    let child = over
+    let i = over
+    while i > first && plan.points[i - 1].row == row {
+        i -= 1
+        if plan.t[i].depth != plan.t[over].depth { continue }
+        if plan.t[i].text == ")" && plan.points[i].mode == .Split {
+            plan.points[i].mode = .Keep
+            return
+        }
+        if plan.t[i].text == "(" && plan.points[i].close > i + 1 { child = i + 1 }
+    }
+    if indent_broken(plan, over) || plan.points[over].mode == .Split || indent_comment_break(plan, after - 1) { return }
+    indent_line_break(mut plan, child, .Split)
+    if plan.points[child].mode != .Split { return }
+    plan.points[child].level = base + 1
+    let forced = plan.points[first].mode == .Split
+    let deferred = plan.source.lookup(first) is .Some(source) && !source.visible
+    if forced && !deferred && plan.points[first].row == row {
+        plan.source.insert(child, IndentSource { level: 0, trigger: first, visible: false })
+        plan.source.insert(after - 1, IndentSource { level: base, trigger: first })
+    } else {
+        if forced { plan.source.insert(child, IndentSource { level: base, trigger: child }) }
+        let level = if deferred { base } else { base + 1 }
+        plan.source.insert(after - 1, IndentSource { level, trigger: child })
+    }
+    if child != over && ((deferred && (after == end || indent_split_name(plan, after, end))) ||
+        (after < end && indent_window_operation(plan.t[after]))) {
+        indent_line_break(mut plan, over, .Split)
+        plan.source.insert(over, IndentSource { level: 0, trigger: child, visible: false })
+    }
+}
+
+// IGNORE/RESPECT NULLS opens the window scope before OVER, except
+// where the dialect attaches it to the function itself (Snowflake).
+// If the function's argument list hands its margin to the window on
+// the same line, its closing bracket can stay alongside the argument.
+priv fn indent_over(mut plan: IndentLayout, first: u64, call: u64, over: u64, end: u64,
+                    base: u64, depth: u64) -> u64 {
+    let after = indent_after(plan, over + 1, end)
+    // T-SQL places the OVER of an ordered-set aggregate directly
+    // beside WITHIN GROUP, outside the ordinary analytic call scope.
+    if plan.dialect == "mssql" && call >= first + 2 && call < over &&
+        plan.t[call - 2].word("WITHIN") && plan.t[call - 1].word("GROUP") {
+        plan.points[over].level = base
+        if after > over + 2 { indent_bracket(mut plan, over + 1, after - 1, base, depth) }
+        else { plan.points[over + 1].level = base }
+        return after
+    }
+    let modifier = over >= first + 3 && plan.t[over - 1].word("NULLS") &&
+        (plan.t[over - 2].upper is "IGNORE" | "RESPECT") && plan.t[over - 3].text == ")"
+    let close = if modifier { over - 3 } else { over - 1 }
+    let anchor = if modifier && plan.dialect != "snowflake" { over - 2 } else { over }
+    let wrapped = plan.points[after - 1].row != plan.points[over].row
+    let tail = indent_window_tail(plan, over, after)
+    let alias = wrapped && after < end && plan.t[after].word("AS")
+    let split_alias = alias && !indent_broken(plan, after) && indent_split_name(plan, after, end) &&
+        plan.points[first].mode == .Split && after + 2 == end && end < plan.t.len() && indent_broken(plan, end) &&
+        !(plan.source.lookup(first) is .Some(source) && !source.visible)
+    let exposed = after == end && end < plan.t.len() && lt_target_boundary(plan.t[end]) &&
+        plan.t[end].upper != ";" && indent_broken(plan, end) && plan.points[first].mode == .Split &&
+        (tail || !indent_broken(plan, anchor))
+    if wrapped && (exposed || split_alias || (after < end && indent_broken(plan, after) && plan.t[after].text != ",")) {
+        indent_line_break(mut plan, anchor, .Split)
+        if (exposed || (alias && plan.points[first].mode == .Split &&
+            !(plan.source.lookup(first) is .Some(source) && !source.visible))) &&
+            plan.points[anchor].mode == .Split && plan.points[first].row != plan.points[anchor].row {
+            plan.source.insert(anchor, IndentSource { level: base, trigger: anchor })
+        }
+    }
+    if tail { indent_window_opening(mut plan, first, call, over, after, end, base) }
+    let detached = modifier && anchor == over && indent_broken(plan, close + 1)
+    if plan.points[close].mode == .Split && !detached &&
+        (wrapped || indent_broken(plan, anchor) || indent_broken(plan, over)) {
+        plan.points[close].mode = .Keep
+    }
+    let deferred = false
+    if anchor != over && !indent_broken(plan, anchor) && indent_broken(plan, over) {
+        if indent_broken(plan, close) {
+            indent_line_break(mut plan, anchor, .Split)
+        } else if call + 1 < close && plan.points[call].close == close && plan.points[call].row == plan.points[close].row {
+            indent_line_break(mut plan, call + 1, .Split)
+            if plan.points[call + 1].mode == .Split {
+                plan.points[call + 1].level = base + 1
+                deferred = true
+            }
+        }
+    }
+    let level = if indent_broken(plan, anchor) || plan.points[anchor].mode == .Split { base + 1 } else { base }
+    indent_levels(mut plan, anchor, over + 1, level)
+    if after == end && !indent_broken(plan, anchor) && end < plan.t.len() && plan.t[end].text == ")" {
+        indent_closing_source(mut plan, end, 1)
+    }
+    if after > over + 2 {
+        indent_bracket(mut plan, over + 1, after - 1, level, depth)
+        if level == base && wrapped { indent_window_argument(mut plan, first, call, close, over, after - 1) }
+    }
+    else { plan.points[over + 1].level = level }
+    // A binary operation continues at the expression margin, outside
+    // an explicitly opened OVER. A simultaneous closing break is still
+    // active when measuring the operator on the original line.
+    if level > base && after < end && indent_window_operation(plan.t[after]) {
+        indent_line_break(mut plan, after, .Split)
+        if plan.points[after].mode == .Split && plan.points[after - 1].mode == .Split {
+            plan.source.insert(after, IndentSource { level, trigger: after })
+        } else if tail && plan.points[after].mode == .Split && plan.points[first].mode == .Split &&
+            plan.source.lookup(anchor) is .Some(source) && !source.visible {
+            // An opening supplied by the projection exposes the
+            // operator break only once the window moves with it.
+            plan.source.insert(after, source)
+        }
+    }
+    if split_alias && plan.points[over].mode == .Split {
+        plan.source.insert(over, IndentSource { level: 0, trigger: after, visible: false })
+        indent_source_margin(mut plan, over + 1, after, after, false, true)
+    }
+    if split_alias && plan.points[after - 1].mode == .Split {
+        plan.source.insert(after - 1, IndentSource { level: 0, trigger: after, visible: false })
+    }
+    if alias && indent_broken(plan, after) && plan.points[over].mode == .Split &&
+        !(plan.source.lookup(first) is .Some(source) && !source.visible) {
+        let margin = IndentSource { level: level + 1, trigger: over }
+        plan.source.insert(after, margin)
+        if indent_split_name(plan, after, end) { plan.source.insert(after + 1, margin) }
+    }
+    if (tail || alias || (wrapped && after == end && indent_broken(plan, over))) &&
+        end < plan.t.len() && plan.points[end].mode == .Split {
+        if plan.source.lookup(first) is .Some(source) && !source.visible {
+            indent_source_margin(mut plan, first + 1, over, end, false)
+            let opened = indent_broken(plan, over)
+            if opened || (after < end && indent_broken(plan, after)) {
+                // With OVER already on a later line, indent_child_breaks
+                // discounts its newly opened lists from the source margin.
+                indent_source_margin(mut plan, over, after, end, false, !opened)
+                if opened && plan.points[after - 1].mode == .Split {
+                    indent_source_margin(mut plan, after - 1, after, end, false, true)
+                }
+                if opened && alias && indent_broken(plan, after) {
+                    plan.source.insert(after, IndentSource { level: base, trigger: end })
+                }
+            }
+        } else if after < end && plan.points[over].mode == .Split {
+            let hanging = alias && indent_broken(plan, after)
+            if plan.points[after].mode == .Split || hanging {
+                plan.source.insert(end, IndentSource { level: base, trigger: end })
+            }
+        }
+    }
+    if deferred { indent_source_margin(mut plan, over, after, call + 1, true) }
+    after
+}

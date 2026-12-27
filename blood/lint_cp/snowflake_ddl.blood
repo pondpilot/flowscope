@@ -1,0 +1,128 @@
+namespace flowscope
+
+// A basic ADD or MODIFY action contains a column reference. Structured
+// map parameters and inline constraints use the column-definition
+// grammar instead, so CP02's column_aliases policy applies to that name.
+priv fn cp_snow_column_definition(t: [Token], start: u64, end: u64, adding: bool) -> bool {
+    if t[start].word("MAP") && val_at(t, start + 1) == "(" { return true }
+    let p = ValParser { t, i: end, sql: "", dialect: "snowflake", lint_extensions: true }
+    if adding {
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if val_take(mut p, "DEFAULT") {
+            // A NOT NULL constraint after the default belongs to a
+            // column definition. Keep IS NOT NULL in the expression.
+            let limit = p.i
+            while limit < t.len() && t[limit].depth >= t[start].depth {
+                if t[limit].depth == t[start].depth {
+                    if t[limit].text is "," | ";" { break }
+                    if t[limit].word("NOT") && val_at(t, limit + 1) == "NULL" && !t[limit - 1].word("IS") { return true }
+                }
+                limit += 1
+            }
+            if (try val_expr(mut p)).is_err() { return false }
+        }
+    }
+    val_key(p) is "PRIMARY" | "UNIQUE" | "CONSTRAINT" | "CHECK" | "REFERENCES" | "FOREIGN" |
+        "COLLATE" | "NOT" | "NULL" | "FIRST" | "AFTER" | "DEFAULT"
+}
+
+// TASK accepts both reserved properties and a list of arbitrary session
+// parameters. A quoted warehouse is parsed as a parameter assignment,
+// while a warehouse reference belongs to the dedicated clause.
+priv fn cp_snow_task_option(t: [Token], i: u64, listed: bool, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let p = ValParser { t, sql: "", dialect: "snowflake", i: i + 2 }
+    let special = !listed && ((key is "SCHEDULE" | "ALLOW_OVERLAPPING_EXECUTION" | "OVERLAP_POLICY") ||
+        (key == "WAREHOUSE" && (!val_kind(p, "string") || val_snow_parameter(p))))
+    let contact = (key is "STEWARD" | "SUPPORT" | "ACCESS_APPROVAL") && (t[i - 1].upper is "CONTACT" | ",")
+    let create = !t[0].word("ALTER") && (key == "USER_TASK_TIMEOUT_MS" ||
+        (key == "LOG_LEVEL" && val_kind(p, "word")) ||
+        (key == "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE" && cp_snow_size(unquote(val_key(p).to_owned()))))
+    let reference = key is "ERROR_INTEGRATION" | "SUCCESS_INTEGRATION" | "FINALIZE"
+    words.insert(t[i].start, if special || create || reference || contact { .Keyword } else { .Protected })
+}
+
+priv fn cp_snow_size(size: str) -> bool {
+    upper(size) is "XSMALL" | "SMALL" | "MEDIUM" | "LARGE" | "XLARGE" | "XXLARGE" | "X2LARGE" |
+        "XXXLARGE" | "X3LARGE" | "X4LARGE" | "X5LARGE" | "X6LARGE" | "X-SMALL" | "X-LARGE" |
+        "2X-LARGE" | "3X-LARGE" | "4X-LARGE" | "5X-LARGE" | "6X-LARGE"
+}
+
+priv fn cp_snow_user_property(key: str) -> bool {
+    key is "PASSWORD" | "LOGIN_NAME" | "DISPLAY_NAME" | "FIRST_NAME" | "MIDDLE_NAME" | "LAST_NAME" |
+        "EMAIL" | "MUST_CHANGE_PASSWORD" | "DISABLED" | "WORKLOAD_IDENTITY" | "DAYS_TO_EXPIRY" |
+        "MINS_TO_UNLOCK" | "DEFAULT_WAREHOUSE" | "DEFAULT_NAMESPACE" | "DEFAULT_ROLE" | "DEFAULT_SECONDARY_ROLES" |
+        "MINS_TO_BYPASS_MFA" | "RSA_PUBLIC_KEY" | "RSA_PUBLIC_KEY_2" | "TYPE" | "COMMENT"
+}
+
+// A computed column has a column reference outside the ordinary
+// column_definition segment. Alias-only policies skip this name.
+priv fn cp_snow_computed_column(t: [Token], at: u64) -> bool {
+    let p = ValParser { t, sql: "", dialect: "snowflake", i: at + 1 }
+    if val_key(p) == "AS" { return true }
+    if (try val_type(mut p)).is_err() { return false }
+    val_key(p) == "AS" || val_triple(mut p, "GENERATED", "ALWAYS", "AS")
+}
+
+// EQUALITY, GEO, SUBSTRING and FULL_TEXT introduce method lists. They
+// have no bearing on the style of calls elsewhere in the document.
+priv fn cp_snow_search(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let i = start
+    while i < t.len() {
+        if (t[i].upper is "EQUALITY" | "SUBSTRING" | "GEO" | "FULL_TEXT") && val_at(t, i + 1) == "(" {
+            words.insert(t[i].start, .Keyword)
+            let end = cp_group_end(t, i + 1)
+            for j in i + 2..end {
+                if t[j].kind != "word" { continue }
+                let option = t[j].word("ANALYZER") && val_at(t, j + 1) == "=>"
+                words.insert(t[j].start, if option { .Keyword } else { .Identifier })
+            }
+            i = end
+        } else if t[i].ident() { i = cp_object_name(t, i, .Identifier, mut words) }
+        else if t[i].kind == "number" { i += 1 }
+        else { return }
+        if val_at(t, i) != "," { return }
+        i += 1
+    }
+}
+
+priv fn cp_snow_ddl(t: [Token], mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "snowflake", i: 1 }
+    let alter = t[0].word("ALTER")
+    if !alter && (try val_create_prefix(mut p)).is_err() { return }
+    let kind = val_key(p)
+    if kind == "FILE" && val_next(p) == "FORMAT" {
+        cp_snow_file_options(t, p.i + 2, t.len(), mut words)
+    }
+    for i in p.i..t.len() {
+        if t[i].depth != 0 || t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key == "SELECT" || key == "BEGIN" { return }
+        if alter && key == "SEARCH" && next == "OPTIMIZATION" && val_at(t, i + 2) == "ON" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            cp_snow_search(t, i + 3, mut words)
+        } else if alter && kind == "EXTERNAL" && val_at(t, p.i + 1) == "TABLE" &&
+            key == "FILES" && next == "(" && (t[i - 1].upper is "ADD" | "REMOVE") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "BACKUP" && t[i - 1].word("FROM") && next == "SET" && kind == "DATABASE" {
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if !alter && kind == "USER" && next == "=" {
+            words.insert(t[i].start, if cp_snow_user_property(key) { .Keyword } else { .Protected })
+        } else if !alter && kind == "TABLE" && key == "PARTITION" && next == "BY" && val_at(t, i + 2) == "(" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_constraint_group(t, i + 2, "snowflake", mut words)
+        } else if !alter && (kind is "TABLE" | "VIEW") && next == "=" &&
+            ((key == "DATA_METRIC_SCHEDULE" && val_at(t, i + 2) == "TRIGGER_ON_CHANGES") ||
+            (key == "REFRESH_MODE" && (val_at(t, i + 2) is "ADAPTIVE" | "AUTO" | "FULL" | "INCREMENTAL" | "CUSTOM_INCREMENTAL"))) {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 2].start, .Keyword)
+        } else if kind == "FUNCTION" && next == "=" {
+            if (key is "REQUEST_TRANSLATOR" | "RESPONSE_TRANSLATOR") {
+                let _ = cp_object_name(t, i + 2, .Function, mut words)
+            } else if key == "CONTEXT_HEADERS" && val_at(t, i + 2) == "(" {
+                cp_mark_words(t[i + 2..cp_group_end(t, i + 2)], .Keyword, mut words)
+            }
+        }
+    }
+}

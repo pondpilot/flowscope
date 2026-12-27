@@ -1,0 +1,286 @@
+namespace flowscope
+
+test "T-SQL permission keywords leave securable names and named grantees intact" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "grant all, select (col) on remote service binding::db..obj to public, null, reader with grant option as owner"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "GRANT ALL, SELECT (col) ON REMOTE SERVICE BINDING::db..obj TO PUBLIC, NULL, reader WITH GRANT OPTION AS owner"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "grant all, select (COL) on remote service binding::DB..OBJ to public, null, READER with grant option as OWNER"
+    }
+}
+
+test "T-SQL postfix casts participate in CP05 while static methods are diagnostic only" {
+    let casts = "select x::int, y::varchar(max), z::decimal(10,2) from t"
+    let issues = cp_object_issues(casts, "mssql")?
+    assert cp_test_fixed(casts, issues, "LINT_CP_005") ==
+        "select x::INT, y::VARCHAR(max), z::DECIMAL(10,2) from t"
+    assert cp_test_fixed(casts, issues, "LINT_CP_001") == "SELECT x::int, y::varchar(MAX), z::decimal(10,2) FROM t"
+    assert cp_test_fixed(casts, issues, "LINT_CP_003") == casts
+    let source = "SELECT geography::STGeomFromText(wkt, 4326) FROM places"
+    let settings = std.json.object()
+    settings.push("enabled", .Bool(true))
+    settings.push("disabledRules", fix_config(["LINT_CP_005"]).get("disabledRules") ?? .Null)
+    settings.push("ruleConfigs", std.json.Value.parse(r#"{"CP05":{"extended_capitalisation_policy":"upper"}}"#)?)
+    let config = settings.finish()
+    let diagnostics = lint_source(source, "mssql", config, .None)
+    assert diagnostics.len() == 1 && diagnostics[0].code == "LINT_CP_005"
+    assert diagnostics[0].span == .Some(Span { start: 18, end: 32 }) && diagnostics[0].autofix.is_none()
+    for unsafe in [false, true] {
+        assert !fix_sql(source, "mssql", config, FixOptions { include_unsafe: unsafe }, .None).changed
+    }
+}
+
+test "T-SQL table hints and argument lists keep separate roles" {
+    for table in ["#t", "##t", "tempdb..#t", "dbo.#t"] {
+        let sql = "select * from $table (nolock) as a"
+        let issues = cp_object_issues(sql, "mssql")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT * FROM $table (NOLOCK) AS a"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select * from ${table.replace("tempdb", "TEMPDB").replace("dbo", "DBO")} (nolock) as A"
+    }
+    assert cp_test_upper("select * from dbo.fn(nolock, x)", "mssql")? == "select * from dbo.fn(NOLOCK, X)"
+    assert cp_test_upper("select * from t cross apply dbo.fn(nolock)", "mssql")? ==
+        "select * from T cross apply DBO.FN(nolock)"
+    assert cp_test_upper("select a, dbo.fn(nolock) from t, dbo.fn(nolock)", "mssql")? ==
+        "select A, dbo.fn(NOLOCK) from T, DBO.FN(nolock)"
+    let join = "select * from a left join b using (id)"
+    assert cp_test_fixed(join, cp_test_upper_aliases(join, "mssql")?, "LINT_CP_002") == join.replace("using", "USING")
+}
+
+test "T-SQL bracketed calls participate in function style without editing quoted bindings" {
+    let sql = "select f([name](3)), [name](id) as result from [src](nolock)"
+    let issues = cp_object_issues(sql, "mssql")?
+    let names = issues.clone()
+    names.retain { issue => issue.code == "LINT_CP_003" }
+    assert names.len() == 3
+    assert cp_test_fixed(sql, names, "LINT_CP_003") == sql.replace("f(", "F(")
+    for i in 1..names.len() {
+        let .Some(span) = names[i].span else { fail NotFound {} }
+        assert sql[span.start..span.end] == "[name]" && names[i].autofix.is_none()
+    }
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT f([name](3)), [name](id) AS result FROM [src](NOLOCK)"
+    let cte = "with [q](a) as (select 1), [r](b) as (select a from [q]) select b from [r]"
+    assert !cp_object_issues(cte, "mssql")?.any { issue => issue.code == "LINT_CP_003" }
+    assert !cp_object_issues("insert [dest](x) values (1)", "mssql")?.any { issue => issue.code == "LINT_CP_003" }
+    let cast = "select convert([int](5), x) from t"
+    let typed = cp_object_issues(cast, "mssql")?
+    assert cp_test_fixed(cast, typed, "LINT_CP_005") == cast.replace("[int]", "[INT]")
+    assert !typed.any { issue => issue.code == "LINT_CP_003" }
+}
+
+test "T-SQL nested names outside function syntax use the identifier policy" {
+    let sql = "select f(_kind(x)), f(s._func(y)), g(name_2(z)), t.valid(z) from src"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select f(_KIND(X)), f(s._func(Y)), g(name_2(Z)), t.valid(Z) from SRC"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select F(_kind(x)), F(s._func(y)), G(NAME_2(z)), t.valid(z) from src"
+    let path = sql.find("s._func")?
+    for span in [Span { start: path, end: path + 1 }, Span { start: path + 2, end: path + 7 }] {
+        assert issues.any { issue => issue.code == "LINT_CP_002" && issue.span == .Some(span) && issue.autofix.is_none() }
+    }
+}
+
+test "T-SQL computed columns contain expressions and partition schemes are names" {
+    let ddl = "create table x (keycol int, created as year(dt), label as coalesce(a, b)) on ps(keycol)"
+    let issues = cp_object_issues(ddl, "mssql")?
+    assert cp_test_fixed(ddl, issues, "LINT_CP_003") == ddl.replace("year", "YEAR")
+    assert cp_test_fixed(ddl, issues, "LINT_CP_002") ==
+        "create table X (KEYCOL int, CREATED as year(DT), LABEL as coalesce(A, B)) on PS(KEYCOL)"
+}
+
+test "T-SQL inline table functions retain aliases inside the return query" {
+    let sql = "create function dbo.f() returns table as return (with q as (select col as id from s) select id as x from q)"
+    let aliases = cp_test_upper_aliases(sql, "mssql")?
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") == sql.replace("as id", "as ID").replace("as x", "as X")
+    assert cp_test_upper(sql, "mssql")? ==
+        "create function DBO.F() returns table as return (with Q as (select COL as ID from S) select ID as X from Q)"
+}
+
+test "T-SQL INSERT target columns and clustered keys in declarations are ordinary names" {
+    let proc = "create procedure p as insert into t (population, indicator, source) select a,b,c from src"
+    assert cp_test_upper(proc, "mssql")? ==
+        "create procedure P as insert into T (POPULATION, INDICATOR, SOURCE) select A,B,C from SRC"
+    let ddl = "create table [t] ([id] int identity(1,1) not null constraint [pk] primary key clustered (id asc))"
+    assert cp_test_upper(ddl, "mssql")? == ddl.replace("id asc", "ID asc")
+    assert cp_test_upper_aliases(ddl, "mssql")?.is_empty()
+}
+
+test "T-SQL catalog settings, securable classes and index options retain their individual roles" {
+    for (sql, keywords, names) in [
+        ("alter database scoped configuration set maxdop = 1",
+            "ALTER DATABASE SCOPED CONFIGURATION SET maxdop = 1",
+            "alter database scoped configuration set MAXDOP = 1"),
+        ("alter database reporting set multi_user with rollback immediate",
+            "ALTER DATABASE reporting SET multi_user WITH ROLLBACK IMMEDIATE",
+            "alter database REPORTING set MULTI_USER with rollback immediate"),
+        ("alter database reporting set auto_close off",
+            "ALTER DATABASE reporting SET AUTO_CLOSE OFF", "alter database REPORTING set auto_close off"),
+        ("alter authorization on asymmetric key::mykey to schema owner",
+            "ALTER AUTHORIZATION ON ASYMMETRIC KEY::mykey TO SCHEMA OWNER",
+            "alter authorization on asymmetric key::MYKEY to schema owner"),
+        ("create table db.events (id int) with (clustered columnstore index order (id), distribution = hash(id))",
+            "CREATE TABLE db.events (id int) WITH (CLUSTERED COLUMNSTORE INDEX ORDER (id), DISTRIBUTION = HASH(id))",
+            "create table DB.EVENTS (ID int) with (clustered columnstore index order (ID), distribution = hash(ID))"),
+        ("alter fulltext index on dbo.docs set stoplist = system",
+            "ALTER FULLTEXT INDEX ON dbo.docs SET STOPLIST = SYSTEM",
+            "alter fulltext index on DBO.DOCS set stoplist = system"),
+    ] {
+        let issues = cp_object_issues(sql, "mssql")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == keywords
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == names
+    }
+}
+
+test "T-SQL procedures distinguish nullable parameters and default literals from parameter names" {
+    let sql = "create proc dbo.p (@id int null = null, @msg varchar(30) = null output) as select @id as id"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE PROC dbo.p (@id int NULL = null, @msg varchar(30) = null OUTPUT) AS SELECT @id AS id"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create proc DBO.P (@id int null = null, @msg varchar(30) = null output) as select @id as ID"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "create proc dbo.p (@id int null = NULL, @msg varchar(30) = NULL output) as select @id as id"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create proc dbo.p (@id INT null = null, @msg VARCHAR(30) = null output) as select @id as id"
+
+    let body = "if object_id('tempdb..#tmp') is null create table #tmp(col int)"
+    let nested = cp_object_issues(body, "mssql")?
+    assert cp_test_fixed(body, nested, "LINT_CP_002") == "if object_id('tempdb..#tmp') is null create table #tmp(COL int)"
+    assert cp_test_fixed(body, nested, "LINT_CP_003") == "if OBJECT_ID('tempdb..#tmp') is null create table #tmp(col int)"
+    assert cp_test_fixed(body, nested, "LINT_CP_004") == "if object_id('tempdb..#tmp') is NULL create table #tmp(col int)"
+    assert cp_test_fixed(body, nested, "LINT_CP_005") == "if object_id('tempdb..#tmp') is null create table #tmp(col INT)"
+
+    let ctas = "create proc dbo.p as begin select 1 create table #tmp with (distribution=hash(id), heap) as (select id from src) end"
+    let options = cp_object_issues(ctas, "mssql")?
+    assert cp_test_fixed(ctas, options, "LINT_CP_001") ==
+        "CREATE PROC dbo.p AS BEGIN SELECT 1 CREATE TABLE #tmp WITH (DISTRIBUTION=HASH(id), HEAP) AS (SELECT id FROM src) END"
+    assert cp_test_fixed(ctas, options, "LINT_CP_002") ==
+        "create proc DBO.P as begin select 1 create table #tmp with (distribution=hash(ID), heap) as (select ID from SRC) end"
+}
+
+test "T-SQL session settings and cursor declarations preserve variable bindings and date formats" {
+    let sql = "set dateformat dmy; set language british; set statistics io, time off"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SET DATEFORMAT dmy; SET LANGUAGE british; SET STATISTICS IO, TIME OFF"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "set dateformat dmy; set language BRITISH; set statistics io, time off"
+    let cursor = "declare @c cursor; set @c = cursor scroll dynamic for select id from data"
+    let roles = cp_object_issues(cursor, "mssql")?
+    assert cp_test_fixed(cursor, roles, "LINT_CP_001") == "DECLARE @c cursor; SET @c = CURSOR SCROLL DYNAMIC FOR SELECT id FROM data"
+    assert cp_test_fixed(cursor, roles, "LINT_CP_002") == "declare @c cursor; set @c = cursor scroll dynamic for select ID from DATA"
+    assert cp_test_fixed(cursor, roles, "LINT_CP_005") == "declare @c CURSOR; set @c = cursor scroll dynamic for select id from data"
+}
+
+test "T-SQL cursor types in variable lists and procedure signatures are distinct from cursor options" {
+    let variables = "declare @i int, @c as cursor, @d cursor"
+    let roles = cp_object_issues(variables, "mssql")?
+    assert cp_test_fixed(variables, roles, "LINT_CP_005") == "declare @i INT, @c as CURSOR, @d CURSOR"
+    let routine = "create proc p @r cursor varying output as select 1"
+    let options = cp_object_issues(routine, "mssql")?
+    assert cp_test_fixed(routine, options, "LINT_CP_005") == routine.replace("cursor", "CURSOR")
+    assert cp_test_fixed(routine, options, "LINT_CP_001") == "CREATE PROC p @r cursor VARYING OUTPUT AS SELECT 1"
+    let named = "declare cur cursor scroll dynamic for select id from t"
+    assert cp_test_fixed(named, cp_object_issues(named, "mssql")?, "LINT_CP_001") ==
+        "DECLARE cur CURSOR SCROLL DYNAMIC FOR SELECT id FROM t"
+}
+
+test "T-SQL ALTER FUNCTION parameters and the inline TABLE return type share the datatype policy" {
+    for command in ["create", "alter"] {
+        let sql = "$command function dbo.f(@d as datetime, @i int) returns table as return (select @d as d)"
+        let roles = cp_object_issues(sql, "mssql")?
+        assert cp_test_fixed(sql, roles, "LINT_CP_005") ==
+            "$command function dbo.f(@d as DATETIME, @i INT) returns TABLE as return (select @d as d)"
+        assert cp_test_fixed(sql, roles, "LINT_CP_001") ==
+            "${upper(command)} FUNCTION dbo.f(@d AS datetime, @i int) RETURNS table AS RETURN (SELECT @d AS d)"
+    }
+    let rowset = "create function f() returns @t table (id int) as begin return; end"
+    assert cp_test_fixed(rowset, cp_object_issues(rowset, "mssql")?, "LINT_CP_005") ==
+        "create function f() returns @t table (id INT) as begin return; end"
+}
+
+test "T-SQL sequence AS can follow other options without changing the next statement" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "create sequence s start with 1 as bigint no cycle"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "CREATE SEQUENCE s START WITH 1 AS bigint NO CYCLE"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("bigint", "BIGINT")
+        let named = "create sequence s no cycle as dbo.counter_type cache 20; select x as v from t"
+        let roles = cp_object_issues(named, dialect)?
+        assert cp_test_fixed(named, roles, "LINT_CP_005") == named.replace("counter_type", "COUNTER_TYPE")
+        assert cp_test_fixed(named, roles, "LINT_CP_002") ==
+            "create sequence S no cycle as dbo.counter_type cache 20; select X as V from T"
+    }
+}
+
+test "T-SQL aliases distinguish multipart paths, MERGE sources and sequence expressions" {
+    for (sql, expected) in [
+        ("select id from db..items as src", "select id from db..items as SRC"),
+        ("select id from .dbo.items src", "select id from .dbo.items SRC"),
+        ("select next value for dbo.seq over (order by sortkey) as id from src",
+            "select next value for dbo.seq over (order by sortkey) as ID from src"),
+        ("merge into a as tgt using b as src on tgt.id=src.id when matched then delete;",
+            "merge into a as TGT using b as SRC on tgt.id=src.id when matched then delete;"),
+    ] {
+        let aliases = cp_test_upper_aliases(sql, "mssql")?
+        assert cp_test_fixed(sql, aliases, "LINT_CP_002") == expected
+    }
+}
+
+test "T-SQL bracketed cast targets are types and their schema and aliases stay quoted" {
+    let sql = "select cast(x as [nvarchar](max)), try_convert([decimal](10,2), x) as [int] from [dbo].[tbl]"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT CAST(x AS [nvarchar](MAX)), TRY_CONVERT([decimal](10,2), x) AS [int] FROM [dbo].[tbl]"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select cast(X as [nvarchar](max)), try_convert([decimal](10,2), X) as [int] from [dbo].[tbl]"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select cast(x as [NVARCHAR](max)), try_convert([DECIMAL](10,2), x) as [int] from [dbo].[tbl]"
+    let types = "select try_cast(x as [dbo].[my_type]), convert([dbo].other_type, x), cast(x as [some type]) from tbl"
+    assert cp_test_fixed(types, cp_object_issues(types, "mssql")?, "LINT_CP_005") ==
+        "select try_cast(x as [dbo].[MY_TYPE]), convert([dbo].OTHER_TYPE, x), cast(x as [some type]) from tbl"
+}
+
+test "T-SQL table-valued routines keep the return query outside the return schema" {
+    let sql = "create function f(@x varchar(4)) returns @t table (x int, y varchar(8)) as return (select @x as name)"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE FUNCTION f(@x varchar(4)) RETURNS @t TABLE (x int, y varchar(8)) AS RETURN (SELECT @x AS name)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create function F(@x varchar(4)) returns @t table (X int, Y varchar(8)) as return (select @x as NAME)"
+    let proc = "create procedure p @a table, @b int as select @a,@b"
+    assert cp_test_fixed(proc, cp_object_issues(proc, "mssql")?, "LINT_CP_005") ==
+        "create procedure p @a TABLE, @b INT as select @a,@b"
+}
+
+test "T-SQL postfix type diagnostics preserve static members and their qualifiers" {
+    let sql = "select x::sys.int, y::[int], z::dbo.my_type, x::[dbo].[custom] from tbl"
+    let issues = cp_object_issues(sql, "mssql")?
+    let types = issues.filter { issue => issue.code == "LINT_CP_005" }
+    assert types.len() == 4
+    assert cp_test_fixed(sql, types, "LINT_CP_005") ==
+        "select x::sys.INT, y::[INT], z::dbo.my_type, x::[dbo].[custom] from tbl"
+    for word in ["my_type", "[custom]"] {
+        let start = sql.find(word)?
+        assert types.any { issue => issue.span == .Some(Span { start, end: start + word.len() }) && issue.autofix.is_none() }
+    }
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select X::sys.int, Y::[int], Z::dbo.my_type, X::[dbo].[custom] from TBL"
+}
+
+test "T-SQL batch markers and SQLCMD variables keep command values and paths opaque" {
+    let sql = ":setvar db_name MiXeD\r\n:r .\\Dir\\lower.sql\r\nselect id from t;go;go 2;\r\n"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        ":setvar db_name MiXeD\r\n:r .\\Dir\\lower.sql\r\nSELECT id FROM t;GO;GO 2;\r\n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        ":setvar db_name MiXeD\r\n:r .\\Dir\\lower.sql\r\nselect ID from T;go;go 2;\r\n"
+    issues.retain { issue => issue.code == "LINT_CP_002" && issue.autofix.is_none() }
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 8, end: 15 })
+    assert cp_test_upper_aliases(sql, "mssql")?.is_empty()
+    let standalone = ":setvar db_name first\n:SetVar NAME second"
+    let variables = cp_test_identifiers(cp_test_doc(standalone, "mssql", "{}")?)
+    assert variables.len() == 1 && variables[0].autofix.is_none()
+    assert variables[0].span == .Some(Span { start: 30, end: 34 })
+}

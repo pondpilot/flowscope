@@ -1,0 +1,167 @@
+namespace flowscope
+
+priv fn val_exasol_user(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter {
+        if val_take(mut p, "PASSWORD_EXPIRY_POLICY") {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+            return
+        }
+        if val_pair(mut p, "PASSWORD", "EXPIRE") { return }
+        if val_triple(mut p, "RESET", "FAILED", "LOGIN") {
+            val_need(mut p, "ATTEMPTS")?
+            return
+        }
+        if val_pair(mut p, "SET", "CONSUMER_GROUP") {
+            val_need(mut p, "=")?
+            val_ident(mut p)?
+            return
+        }
+    }
+    val_need(mut p, "IDENTIFIED")?
+    if val_pair(mut p, "AT", "LDAP") {
+        val_need(mut p, "AS")?
+        val_comment_value(mut p)?
+        return
+    }
+    val_need(mut p, "BY")?
+    if val_pair(mut p, "KERBEROS", "PRINCIPAL") || val_pair(mut p, "OPENID", "SUBJECT") {
+        val_comment_value(mut p)?
+    } else {
+        val_ident(mut p)?
+        if alter && val_take(mut p, "REPLACE") { val_ident(mut p)? }
+    }
+}
+
+priv fn val_ddl_mysql_account(mut p: ValParser) fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb") {
+        val_ident(mut p)?
+        if val_take(mut p, "@") { val_ident(mut p)? }
+        else if val_ident_at(p) && val_key(p).starts_with("@") && !val_key(p).starts_with("@@") { p.i += 1 }
+        return
+    }
+    if val_take(mut p, "CURRENT_USER") || p.dialect == "mariadb" && val_take(mut p, "CURRENT_ROLE") {
+        if val_take(mut p, "(") { val_need(mut p, ")")? }
+        return
+    }
+    if val_plain_literal(p) || val_matches(p, "``") { p.i += 1 }
+    else { val_mysql_identifier(mut p)? }
+    if !val_key(p).starts_with("@") { return }
+    if val_key(p).starts_with("@@") { fail val_expected(p, "host name") }
+    // Unquoted hosts, including dotted addresses, occupy one @name
+    // token. A lone @ denotes an empty host unless it touches a quote.
+    let quoted = val_matches(p, "@")
+    p.i += 1
+    if quoted && (val_kind(p, "quoted") || val_plain_literal(p)) && p.t[p.i - 1].end == p.t[p.i].start {
+        if p.t[p.i].text.contains("@") { fail val_expected(p, "host name") }
+        p.i += 1
+    }
+}
+
+priv fn val_ddl_quoted(mut p: ValParser) fails { ValError } {
+    if (val_kind(p, "quoted") || val_kind(p, "string")) && p.t[p.i].text.starts_with("\"") { p.i += 1 }
+    else { val_comment_value(mut p)? }
+}
+
+priv fn val_mysql_authentication(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "IDENTIFIED")?
+    if val_take(mut p, "WITH") {
+        val_ident(mut p)?
+        if val_take(mut p, "AS") || val_take(mut p, "USING") {
+            val_ddl_quoted(mut p)?
+            return
+        }
+        if !val_matches(p, "BY") { return }
+    }
+    val_need(mut p, "BY")?
+    if !val_pair(mut p, "RANDOM", "PASSWORD") { val_ddl_quoted(mut p)? }
+}
+
+priv fn val_ddl_legacy_accounts(mut p: ValParser, drop: bool) fails { ValError } {
+    loop {
+        val_ddl_mysql_account(mut p)?
+        if !drop && val_matches(p, "IDENTIFIED") {
+            val_mysql_authentication(mut p)?
+            while val_take(mut p, "AND") { val_mysql_authentication(mut p)? }
+            if val_pair(mut p, "INITIAL", "AUTHENTICATION") { val_mysql_authentication(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if drop { return }
+    if val_pair(mut p, "DEFAULT", "ROLE") {
+        val_ddl_mysql_account(mut p)?
+        while val_take(mut p, ",") { val_ddl_mysql_account(mut p)? }
+    }
+}
+
+// MariaDB GRANT shares account TLS and resource limits, with GRANT
+// OPTION allowed among the limits of the same WITH clause.
+priv fn val_mysql_require(mut p: ValParser, grant: bool = false) fails { ValError } {
+    let native = p.dialect is "mysql" | "mariadb"
+    if val_take(mut p, "REQUIRE") && !val_take(mut p, "NONE") &&
+        !val_take(mut p, "SSL") && !val_take(mut p, "X509") {
+        let seen: Set<str> = Set.new()
+        loop {
+            if !(val_key(p) is "ISSUER" | "SUBJECT" | "CIPHER") { fail val_expected(p, "TLS requirement") }
+            if native && !seen.insert(val_key(p).to_owned()) { fail val_error(p, "Duplicate TLS requirement") }
+            p.i += 1
+            val_ddl_quoted(mut p)?
+            if !val_take(mut p, "AND") && !(val_key(p) is "ISSUER" | "SUBJECT" | "CIPHER") { break }
+        }
+    }
+    if val_take(mut p, "WITH") {
+        let start = p.i
+        loop {
+            if grant && val_pair(mut p, "GRANT", "OPTION") { continue }
+            if !(val_key(p) is "MAX_QUERIES_PER_HOUR" | "MAX_UPDATES_PER_HOUR" |
+                "MAX_CONNECTIONS_PER_HOUR" | "MAX_USER_CONNECTIONS") &&
+                !(p.dialect != "mysql" && val_matches(p, "MAX_STATEMENT_TIME")) { break }
+            p.i += 1
+            if native { val_mysql_resource_limit(mut p)? }
+            else { val_uint(mut p)? }
+        }
+        if p.i == start { fail val_expected(p, "resource limit") }
+    }
+}
+
+priv fn val_mysql_accounts(mut p: ValParser, drop: bool, alter: bool = false) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" {
+        if val_mysql_user_list(mut p, drop, alter)? { return }
+    } else {
+        val_ddl_legacy_accounts(mut p, drop)?
+        if drop { return }
+    }
+    val_mysql_require(mut p)?
+    let maria = p.dialect == "mariadb" && (alter || !p.lint_extensions)
+    let locked = false
+    let expired = false
+    loop {
+        if val_pair(mut p, "PASSWORD", "EXPIRE") {
+            if maria && expired { fail val_error(p, "Duplicate PASSWORD EXPIRE") }
+            expired = true
+            if val_take(mut p, "INTERVAL") {
+                val_mysql_password_limit(mut p, true)?
+                val_need(mut p, "DAY")?
+            } else if !val_take(mut p, "NEVER") { let _ = val_take(mut p, "DEFAULT") }
+        } else if val_take(mut p, "ACCOUNT") {
+            if p.dialect == "mariadb" && locked { fail val_error(p, "Duplicate ACCOUNT option") }
+            locked = true
+            if !val_take(mut p, "LOCK") { val_need(mut p, "UNLOCK")? }
+        } else if maria {
+            return
+        } else if val_triple(mut p, "PASSWORD", "REUSE", "INTERVAL") {
+            if !val_take(mut p, "DEFAULT") {
+                val_mysql_password_limit(mut p)?
+                val_need(mut p, "DAY")?
+            }
+        } else if val_triple(mut p, "PASSWORD", "REQUIRE", "CURRENT") {
+            if !val_take(mut p, "OPTIONAL") { let _ = val_take(mut p, "DEFAULT") }
+        } else if val_pair(mut p, "PASSWORD", "HISTORY") {
+            if !val_take(mut p, "DEFAULT") { val_mysql_password_limit(mut p)? }
+        } else if val_take(mut p, "FAILED_LOGIN_ATTEMPTS") { val_mysql_password_limit(mut p, false, true)? }
+        else if val_take(mut p, "PASSWORD_LOCK_TIME") {
+            if !val_take(mut p, "UNBOUNDED") { val_mysql_password_limit(mut p, false, true)? }
+        } else { break }
+    }
+    if val_take(mut p, "COMMENT") || val_take(mut p, "ATTRIBUTE") { val_ddl_quoted(mut p)? }
+}

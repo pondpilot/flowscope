@@ -1,0 +1,152 @@
+namespace flowscope
+
+priv struct QueryModelField {
+    priv name: str
+    priv sources: Vec<ColumnRef>
+    priv data_type: Option<str>
+    priv consumers: Vec<u64> = []
+}
+
+priv struct QueryModel {
+    priv fields: Vec<QueryModelField> = []
+    priv named: Map<(str, str), u64> = []
+    priv bare: Map<str, u64> = []
+}
+
+priv fn query_model_field(mut ctx: Context, t: Vec<Token>, mut model: QueryModel, value: Span,
+                          alias: Span, owner: str, reference: bool) {
+    let index = model.fields.len()
+    let label = if alias.start < alias.end { expr_identifier_name(t, alias.start, "oracle") }
+        else { derive_column_name(t, value.start, value.end, index, "oracle") }
+    let name = normalize_identifier(ctx.reg, label)
+    let inputs = rel_expansion_sources(mut ctx, t, value.start, value.end, false)
+    let ty = infer_expr_type(t, value.start, value.end, "oracle")
+    let data_type = projection_type(mut ctx, inputs, false, move ty)
+    // A main-model column takes precedence over any reference array.
+    // Two arrays with the same name require an explicit qualifier.
+    if !owner.is_empty() { model.named.insert((normalize_identifier(ctx.reg, owner), name.clone()), index) }
+    let binding = if reference && model.bare.contains(name) { std.u64.MAX } else { index }
+    model.bare.insert(name.clone(), binding)
+    model.fields.push(QueryModelField { name, sources: inputs, data_type })
+}
+
+// A cell's value comes from its measure. Coordinates select rows, just
+// as a filter does. Keep CV expressions that occur outside the brackets.
+priv fn query_model_rule(mut ctx: Context, t: Vec<Token>, mut model: QueryModel, first: u64,
+                         target: Span, value: Span) {
+    let key = normalize_identifier(ctx.reg, expr_identifier_name(t, target.start, "oracle"))
+    let .Some(index) = model.bare.lookup(key) else { return }
+    if index < first || index >= model.fields.len() { return }
+    let expr: Vec<Token> = []
+    let i = value.start
+    while i < value.end {
+        if t[i].text == "[" { i = infer_step(t, i, value.end); continue }
+        expr.push(t[i].clone())
+        i += 1
+    }
+    for input in column_refs_with_warning(mut ctx, expr, 0, expr.len()) {
+        let column = normalize_identifier(ctx.reg, input.column)
+        let dependency = if input.table is .Some(q) {
+            model.named.lookup((normalize_identifier(ctx.reg, q), column))
+        } else { model.bare.lookup(column) }
+        if dependency is .Some(other) && other < model.fields.len() && other != index {
+            model.fields[other].consumers.push(index)
+        }
+    }
+}
+
+// Rules may update only some cells. Keep the initial values and
+// propagate each distinct origin once per measure. Cycles terminate
+// without rescanning the whole chain for each projected field.
+priv fn query_model_propagate(mut model: QueryModel) {
+    let pending: Vec<(u64, u64)> = []
+    let seen: Set<(u64, Option<str>, str)> = []
+    for i in 0..model.fields.len() {
+        for j in 0..model.fields[i].sources.len() {
+            let source = model.fields[i].sources[j]
+            if seen.insert((i, source.table.clone(), source.column.clone())) && !model.fields[i].consumers.is_empty() {
+                pending.push((i, j))
+            }
+        }
+    }
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        let (i, j) = pending[cursor]
+        cursor += 1
+        let source = model.fields[i].sources[j].clone()
+        for n in 0..model.fields[i].consumers.len() {
+            let target = model.fields[i].consumers[n]
+            if !seen.insert((target, source.table.clone(), source.column.clone())) { continue }
+            if !model.fields[target].consumers.is_empty() { pending.push((target, model.fields[target].sources.len())) }
+            model.fields[target].sources.push(source.clone())
+        }
+    }
+}
+
+// Reference arrays have independent input queries and never contribute
+// columns to SELECT *. Open a projection scope containing only the main
+// model's partition, dimension and measure declarations in that order.
+priv fn query_oracle_model(mut ctx: Context, t: Vec<Token>, range: QueryRange, sink: Option<str>) {
+    let p = ValParser { t: t.view_of()[..range.end], i: range.start, sql: "", dialect: "oracle" }
+    let arrays: Vec<(Span, Span)> = []
+    let fields: Vec<(Span, Span, bool)> = []
+    let rules: Vec<(Span, Span)> = []
+    let parsed = try val_oracle_model(mut p,
+        { name, query => arrays.push((name, query)) },
+        { value, alias, reference => fields.push((value, alias, reference)) },
+        { _ => () },
+        { target, value => rules.push((target, value)) })
+    if parsed.is_err() {
+        query_clause_queries(mut ctx, t, range, sink)
+        push_scope(mut ctx)
+        return
+    }
+    let model = QueryModel {}
+    let at: u64 = 0
+    for i in 0..arrays.len() {
+        let (name, query) = arrays[i]
+        let owner = t[name.start].text
+        let relation = rel_derived_query(mut ctx, t, query.start, query.end, .None)
+        if sink is .Some(id) { column_flow(mut ctx, relation.id, id, .None, false) }
+        let depth = ctx.scopes.len()
+        push_scope(mut ctx)
+        ctx.scopes[depth].relations.push(move relation)
+        let limit = if i + 1 < arrays.len() { arrays[i + 1].0.start } else { range.end }
+        while at < fields.len() && fields[at].2 && fields[at].0.start < limit {
+            query_model_field(mut ctx, t, mut model, fields[at].0, fields[at].1, owner, true)
+            at += 1
+        }
+        // Keep the query under its private generated name. Its SQL
+        // alias exists only in rules and cannot shadow a visible CTE.
+        if ctx.scopes[depth].relations.try_pop() is .Some(input) {
+            ctx.ctes.insert(input.canonical.clone(), move input)
+        }
+        pop_scope(mut ctx)
+    }
+    let first = model.fields.len()
+    let main = ""
+    if at < fields.len() {
+        let start = fields[at].0.start
+        if start >= range.start + 5 && t[start - 5].word("MAIN") {
+            main = t[start - 4].text.clone()
+        }
+        while at < fields.len() {
+            query_model_field(mut ctx, t, mut model, fields[at].0, fields[at].1, main, false)
+            at += 1
+        }
+        // FOR ... IN (SELECT ...) supplies coordinates and reads a
+        // relation even when the assigned value is a literal.
+        query_clause_queries(mut ctx, t, QueryRange { start: fields[at - 1].0.end, end: range.end }, sink)
+        for (target, value) in rules { query_model_rule(mut ctx, t, mut model, first, target, value) }
+    }
+    query_model_propagate(mut model)
+    push_scope(mut ctx)
+    let qualifier: Option<str> = if main.is_empty() { .None } else { .Some(main) }
+    for i in first..model.fields.len() {
+        let inputs = std.mem.take(mut model.fields[i].sources)
+        let field = model.fields[i]
+        if qualifier.is_some() { column_bind_alias(mut ctx, qualifier, field.name, inputs.clone()) }
+        column_bind_alias(mut ctx, .None, field.name, move inputs)
+        rel_generated_field(mut ctx, field.name, field.data_type, qualifier)
+    }
+}

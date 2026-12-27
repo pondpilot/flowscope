@@ -1,0 +1,43 @@
+namespace flowscope
+
+test "Spark configuration values are raw up to the next statement" {
+    for raw in ["/a/b/*", "/*", "--x", "1=2", "+", "a ) ( b", "a 'unfinished", "é", "._", "x,y=z"] {
+        let sql = "SET `s.k` =  $raw  ; SELECT 1"
+        for t in [lex(sql, "sparksql"), lex_with_comments(sql, "sparksql"), lex_primary(sql, "sparksql")] {
+            assert t.len() == 7 && t[2].text == "="
+            assert t[3].kind == "config_value" && t[3].text == raw && t[3].start == 13
+            assert sql[t[3].start..t[3].end] == raw && t[4].text == ";" && t[5].depth == 0
+            assert lex_invalid(t, "sparksql").is_none()
+        }
+        lex_assert_split(sql, "sparksql", ["SET `s.k` =  $raw", "SELECT 1"])
+    }
+    let assignments = "EXPLAIN FORMATTED SET foo.bar=/a/b/*; SET x=; SET k==v; SET path=cat.db"
+    let payloads = lex(assignments, "sparksql").filter { t => t.kind == "config_value" }
+    assert payloads.len() == 2 && payloads[0].text == "/a/b/*" && payloads[1].text == "=v"
+    lex_assert_split("SET k=`a;b`; SELECT 2", "sparksql", ["SET k=`a;b`", "SELECT 2"])
+    assert (try parse_sql_with_dialect("SET k=`v` /*", "sparksql")).is_err()
+}
+
+test "Spark configuration lexing leaves ordinary variable assignments and nested queries visible" {
+    for sql in [
+        "SET VAR a=(SELECT x FROM t)", "SET VARIABLE x=1", "SET (a,b)=(SELECT x,y FROM t)",
+        "UPDATE t SET x=y", "BEGIN DECLARE x INT; SET x=(SELECT x FROM t); END",
+        "BEGIN IF true THEN SELECT 1; END IF; SET x=(SELECT 1); END",
+        "TABLE t |> SET x=x+1", "SET path=foo", "SET foo=`a;b`", "SET TIME ZONE 'UTC'",
+    ] { assert !lex(sql, "sparksql").any { t => t.kind == "config_value" } }
+    for dialect in ["databricks", "hive", "generic"] {
+        assert !lex("SET k=path/*", dialect).any { t => t.kind == "config_value" }
+    }
+}
+
+test "Spark requires backticks around non-ASCII identifiers including numeric prefixes" {
+    for name in ["é", "汉", "aß", "9汉", "1è"] {
+        let sql = "SELECT $name"
+        assert lex_invalid(lex_primary(sql, "sparksql"), "sparksql") ==
+            .Some((7, "Use backticks for non-ASCII identifiers"))
+        assert (try parse_sql_with_dialect("SELECT * FROM $name", "sparksql")).is_err()
+        assert (try parse_sql_with_dialect("UPDATE t SET $name=1", "sparksql")).is_err()
+        assert parse_sql_with_dialect("SELECT `$name`, '$name' FROM `$name`", "sparksql")?.len() == 1
+    }
+    assert parse_sql_with_dialect("SELECT 1è FROM 汉", "databricks")?.len() == 1
+}

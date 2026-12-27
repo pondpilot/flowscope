@@ -1,0 +1,65 @@
+namespace flowscope
+
+// SQLFluff splits adjacent operators that DuckDB can read as one,
+// including *= and !==. Never join across whitespace or comments.
+priv fn val_duck_split_symbol(sql: str, t: [Token]) -> bool {
+    let end: u64 = 0
+    for i in 1..t.len() {
+        if lex_duck_operator_gap(sql, t[i - 1], t[i], mut end) { return true }
+    }
+    false
+}
+
+// Re-lex the complete failing statement so native operators and numbers
+// agree. A slice can follow earlier statements, comments and UTF-8 text.
+priv fn val_duck_native_part(sql: str, t: [Token], mut ranges: Vec<Span>) -> Vec<Token> {
+    if !val_duck_split_symbol(sql, t) { return [] }
+    let start = t[0].start
+    let end = t[t.len() - 1].end
+    if start >= end || end > sql.len() || !sql.is_char_boundary(start) || !sql.is_char_boundary(end) { return [] }
+    let ignored: Vec<Span> = []
+    let tokens = lex_document(sql[start..end], "duckdb", mut ignored)
+    for token in mut tokens {
+        token.start += start
+        token.end += start
+    }
+    if (try val_parse_attempt(sql, tokens, "duckdb", mut ranges)).is_err() { return [] }
+    move tokens
+}
+
+// A native-only operator can share a batch with a SQLFluff-only
+// command such as MINUS. Validate every whole statement in its own
+// grammar and record the indices into the resulting token stream.
+// Only replace statements that failed both split-token attempts.
+priv fn val_duck_symbol_retry(sql: str, t: [Token], mut ranges: Vec<Span>) -> Vec<Token> {
+    if !val_duck_split_symbol(sql, t) { return [] }
+    ranges.clear()
+    let local: Vec<Span> = []
+    let result: Vec<Token> = []
+    let copied: u64 = 0
+    let first: u64 = 0
+    while first < t.len() {
+        if t[first].text == ";" { first += 1; continue }
+        let end = first
+        while end < t.len() && !(t[end].text == ";" && t[end].depth == 0) { end += 1 }
+        if first == 0 && end == t.len() { return val_duck_native_part(sql, t, mut ranges) }
+        let part = t[first..end]
+        let start = result.len() + (first - copied)
+        let length = part.len()
+        if (try val_parse_attempt(sql, part, "duckdb", mut local)).is_err() &&
+            (try val_parse_attempt(sql, part, "duckdb", mut local, true)).is_err() {
+            let native = val_duck_native_part(sql, part, mut local)
+            if native.is_empty() { return [] }
+            for i in copied..first { result.push(t[i].clone()) }
+            length = native.len()
+            result.append_move(move native)
+            copied = end
+        }
+        if local.len() != 1 || local[0].start != 0 || local[0].end != length { return [] }
+        ranges.push(Span { start, end: start + length })
+        first = end + 1
+    }
+    if copied == 0 { return [] }
+    for i in copied..t.len() { result.push(t[i].clone()) }
+    move result
+}

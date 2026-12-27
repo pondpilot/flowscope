@@ -1,0 +1,82 @@
+namespace flowscope
+
+// Only the outer parts of a multipart name belong to the object. The
+// expression in each Databricks IDENTIFIER clause keeps its own roles.
+priv fn cp_spark_name_parts(t: [Token], dialect: str, role: CpWord, mut words: Map<u64, CpWord>) {
+    if t.is_empty() { return }
+    for i in 0..t.len() {
+        if t[i].kind != "word" || t[i].depth != t[0].depth { continue }
+        let dynamic = dialect == "databricks" && t[i].word("IDENTIFIER") && val_at(t, i + 1) == "("
+        words.insert(t[i].start, if dynamic { .Keyword } else { role })
+    }
+}
+
+priv fn cp_spark_schema_name(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let end = cp_path_end(t, start)
+    if end > start && t[end - 1].word("IDENTIFIER") && val_at(t, end) == "(" {
+        let p = ValParser { t, i: start, dialect: "databricks", sql: "", lint_extensions: true }
+        if (try val_spark_relation_name(mut p)).is_ok() {
+            cp_spark_name_parts(t[start..p.i], "databricks", .Identifier, mut words)
+            return p.i
+        }
+    }
+    if words.lookup(t[start].start) == .Some(CpWord.Keyword) && val_at(t, start + 1) == "." { return end }
+    cp_object_name(t, start, .Identifier, mut words)
+}
+
+// INSERT and TRUNCATE use a table reference even when a component
+// spells a keyword or looks like the provider of a file relation.
+// Leave the expression inside IDENTIFIER(...) to the ordinary visitor.
+priv fn cp_spark_write_target(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    let p = ValParser { t, i: at + 1, dialect, sql: "", lint_extensions: true }
+    let insert = t[at].word("INSERT")
+    if insert {
+        val_insert_prefix(mut p)
+        if p.i == at + 1 || !(t[p.i - 1].upper is "INTO" | "OVERWRITE" | "LOCAL") { return at }
+        if val_insert_directory_start(p) {
+            // The reader options have their own property-name grammar.
+            // Only the storage prefix is part of INSERT, not its query.
+            for i in at..t.len() {
+                if t[i].depth != t[at].depth || t[i].kind != "word" { continue }
+                if i >= p.i && (t[i].upper is "SELECT" | "FROM" | "WITH" | "VALUES" | "OPTIONS") { return i }
+                words.insert(t[i].start, .Keyword)
+            }
+            return t.len()
+        }
+        if val_insert_table_prefix(p) { p.i += 1 }
+    } else { let _ = val_take(mut p, "TABLE") }
+    let start = p.i
+    if (try val_spark_relation_name(mut p, insert)).is_err() { return at }
+    cp_mark_words(t[at..start], .Keyword, mut words)
+    cp_spark_name_parts(t[start..p.i], dialect, .Identifier, mut words)
+    if insert && val_key(p) == "VALUES" { words.insert(t[p.i].start, .Keyword) }
+    p.i
+}
+
+// Spark permits a grouped query directly after the table name, without
+// AS. Databricks tries a column definition first when SELECT is itself
+// followed by a recognized datatype.
+priv fn cp_spark_create_query(t: [Token], open: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    if val_at(t, open) != "(" || !(val_at(t, open + 1) is "SELECT" | "WITH" | "VALUES" | "(") { return false }
+    if t[open + 1].word("VALUES") && val_at(t, open + 2) != "(" { return false }
+    let p = ValParser { t, i: open, dialect, sql: "", lint_extensions: true }
+    if dialect == "databricks" && open + 2 < t.len() && cp_spark_argument_type(t, open + 2, dialect) &&
+        (try val_columns(mut p)).is_ok() { return false }
+    p.i = open + 1
+    if (try val_query(mut p)).is_err() || val_key(p) != ")" { return false }
+    cp_query_names(t[open + 1..p.i], dialect, mut words)
+    if t[open + 1].kind == "word" { words.insert(t[open + 1].start, .Keyword) }
+    true
+}
+
+// SET FILEFORMAT also accepts a provider class in place of a built-in
+// data source or storage format.
+priv fn cp_spark_file_format(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    if at >= t.len() || t[at].kind != "word" { return }
+    let builtin = t[at].upper is "AVRO" | "BINARYFILE" | "CSV" | "DELTA" | "ICEBERG" |
+        "JSON" | "ORC" | "PARQUET" | "TEXT" | "JDBC" | "SEQUENCEFILE" | "TEXTFILE" | "RCFILE" | "JSONFILE"
+    if t[at].word("INPUTFORMAT") && val_at(t, at + 2) == "OUTPUTFORMAT" {
+        cp_mark_words(t[at..at + 3], .Keyword, mut words)
+    } else if builtin && val_at(t, at + 1) != "." { words.insert(t[at].start, .Keyword) }
+    else { let _ = cp_object_name(t, at, .Identifier, mut words) }
+}

@@ -1,0 +1,53 @@
+namespace flowscope
+
+test "Cast parameters can name expressions while declarations protect their raw arguments" {
+    let sql = "select cast(x as decimal(p,s)) from t"
+    for dialect in ["trino", "postgres"] {
+        assert cp_test_upper(sql, dialect)? == "select cast(X as decimal(P,S)) from T"
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_005") == sql.replace("decimal", "DECIMAL")
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    let sized = "select cast(x as varchar(max)) from t"
+    assert cp_test_upper(sized, "ansi")? == "select cast(X as varchar(MAX)) from T"
+    assert cp_test_fixed(sized, cp_object_issues(sized, "mssql")?, "LINT_CP_001") ==
+        "SELECT CAST(x AS varchar(MAX)) FROM t"
+    let ddl = "create table t (c varchar(max))"
+    assert cp_test_upper(ddl, "ansi")? == "create table T (C varchar(max))"
+}
+
+test "Snowflake treats MAP as an ordinary datatype and ARRAY and VECTOR as structured casts" {
+    let sql = "select x::map(varchar, int), cast(y as map(int, array(varchar))) from t"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select X::map(VARCHAR, INT), cast(Y as map(INT, array(VARCHAR))) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("array(", "ARRAY(").replace("cast(", "CAST(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("map(", "MAP(")
+    let ddl = "create table t (attrs map(varchar, int), v vector(float, 10), n vector(10), tags array(int))"
+    let types = cp_object_issues(ddl, "snowflake")?
+    assert cp_test_fixed(ddl, types, "LINT_CP_005") ==
+        "create table t (attrs MAP(varchar, int), v vector(FLOAT, 10), n VECTOR(10), tags array(INT))"
+    assert cp_test_fixed(ddl, types, "LINT_CP_001") ==
+        "CREATE TABLE t (attrs map(varchar, int), v VECTOR(float, 10), n vector(10), tags ARRAY(int))"
+    assert cp_test_fixed(ddl, types, "LINT_CP_002") ==
+        "create table T (ATTRS map(varchar, int), V vector(float, 10), N vector(10), TAGS array(int))"
+    let native = "select cast(x as map(varchar, int)) from t"
+    for dialect in ["trino", "duckdb"] {
+        assert cp_test_fixed(native, cp_object_issues(native, dialect)?, "LINT_CP_005") ==
+            "select cast(x as map(VARCHAR, INT)) from t"
+    }
+}
+
+test "Compound cast targets follow the dialect's datatype boundary" {
+    let sql = "select cast(x as interval day to second), cast(ts as timestamp with time zone) from t"
+    for dialect in ["databricks", "teradata"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select cast(X as interval DAY TO SECOND), cast(TS as timestamp WITH TIME ZONE) from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("interval", "INTERVAL").replace("timestamp", "TIMESTAMP")
+    }
+    assert cp_test_upper("select '45 days'::interval day", "postgres")? == "select '45 days'::interval DAY"
+    assert cp_test_upper("select cast(x as double precision) from t", "trino")? ==
+        "select cast(X as double PRECISION) from T"
+    assert cp_test_upper("select cast(x as double precision) from t", "postgres")? ==
+        "select cast(X as double precision) from T"
+}

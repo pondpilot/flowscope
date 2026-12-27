@@ -4,7 +4,8 @@ priv struct LintDocument {
     priv input: LintInput
     priv recovered: Option<LintInput>
     priv provenance: LintProvenance
-    priv noqa: Vec<LintNoqaRange>
+    priv noqa: LintNoqa
+    priv protected: Vec<Span>
 }
 
 // A successful retry affects confidence for the whole source. Keep the
@@ -64,28 +65,37 @@ priv fn lint_filter_recovery(sql: str, tokens: Vec<Token>, dialect: str, spans: 
     .Some(move parsed)
 }
 
+// Completion's original tokenizer projects MySQL executable comments
+// onto their opener and can split an escaped name into several tokens.
+// Lint and its suppression mask need the same physical byte boundaries.
+priv fn lint_source_stream(sql: str, dialect: str, record: Span -> ()) -> Vec<Token> {
+    lex_tokens(sql, dialect, .LintSource, record)
+}
+
+priv fn lint_source_tokens(sql: str, dialect: str) -> Vec<Token> {
+    lint_source_stream(sql, dialect, { _ => () })
+}
+
 priv fn lint_prepare(
     sql: str, dialect: str, config: std.json.Value, spans: Vec<Span>, is_templated: bool,
+    original_sql: str = "", mapping: TemplateSourceMap = TemplateSourceMap {},
 ) -> LintDocument {
-    let tokens = lex_primary(sql, dialect)
+    let executable: Vec<Span> = []
+    let tokens = lint_source_stream(sql, dialect) { span => executable.push(span) }
     let tokenizer_fallback = lex_failed(tokens, dialect)
-    let noqa: Vec<LintNoqaRange> = if tokenizer_fallback { [] } else { lint_noqa_ranges(sql, tokens) }
+    let protected = lint_script_ranges(sql, dialect, tokens, spans)
+    if !protected.is_empty() {
+        tokens.retain { t => t.kind != "comment" || !lint_script_overlap(protected, sql.len(), t.span()) }
+    }
+    let noqa = if tokenizer_fallback { LintNoqa {} } else if mapping.track {
+        lint_noqa_template(original_sql, tokens, mapping, config)
+    } else { lint_noqa_ranges(sql, tokens, config) }
     tokens.retain { token => token.kind != "comment" }
-    // An escaped identifier can be a single name in the recovered AST but
-    // several adjacent tokens in the original tokenizer. Only AST consumers
-    // use the recovered names. Spacing and other lexical rules need the gaps.
-    let parser_tokens: Option<Vec<Token>> = .None
-    if !spans.is_empty() && (dialect == "bigquery" || dialect == "clickhouse") &&
-        (sql.contains("\\`") || sql.contains("\\\"")) {
-        parser_tokens = .Some(lex(sql, dialect))
+    if dialect_family(dialect) == "mssql" && !spans.is_empty() {
+        lint_mssql_batches(spans, mut tokens)
     }
-    let retry = if parser_tokens is .Some(parsed) {
-        lint_statement_recovery(sql, dialect, spans, parsed)
-    } else {
-        lint_statement_recovery(sql, dialect, spans, tokens)
-    }
-    let parser_fallback = retry.is_some()
-    if parser_fallback { parser_tokens = move retry }
+    let parser_tokens = lint_statement_recovery(sql, dialect, spans, tokens)
+    let parser_fallback = parser_tokens.is_some()
     if val_filter_dialect(dialect) && !spans.is_empty() && (tokens.any { t => t.word("FILTER") }) {
         let filtered = if parser_tokens is .Some(parsed) {
             lint_filter_recovery(sql, parsed, dialect, spans)
@@ -94,7 +104,7 @@ priv fn lint_prepare(
     }
     let recovered: Option<LintInput> = match move parser_tokens {
         .Some(parsed) => .Some(LintInput {
-            sql: sql.clone(), dialect: dialect.clone(), tokens: move parsed,
+            sql: sql.clone(), dialect: dialect.clone(), tokens: move parsed, executable: executable.clone(),
             spans: spans.clone(), config: config.clone(), tokenizer_fallback, is_templated,
         }),
         .None => .None,
@@ -102,24 +112,56 @@ priv fn lint_prepare(
     if tokenizer_fallback && spans.is_empty() { tokens.clear() }
     LintDocument {
         input: LintInput {
-            sql: sql.clone(), dialect: dialect.clone(), tokens: move tokens,
+            sql: sql.clone(), dialect: dialect.clone(), tokens: move tokens, executable: move executable,
             spans: spans.clone(), config: config.clone(), tokenizer_fallback, is_templated,
         },
         recovered, provenance: LintProvenance { parser_fallback, tokenizer_fallback },
-        noqa,
+        noqa, protected,
     }
 }
 
-priv fn lint_names(doc: LintInput, groups: Set<str>, mut issues: Vec<Issue>) {
-    if groups.contains("AL") { lint_al(doc, mut issues) }
-    if groups.contains("AM") { lint_am(doc, mut issues) }
-    if groups.contains("RF") { lint_rf(doc, mut issues) }
-    if groups.contains("ST") { lint_st(doc, mut issues) }
+// A rule anchored to a whole syntax segment must not report only the
+// literal prefix when part of that segment came from a template.
+priv fn lint_ignored_anchor(doc: LintInput, span: Span) -> bool {
+    if lint_is_literal(doc, span) { return false }
+    (lint_options(doc, "core").get("ignore_templated_areas") ?? .Null).as_bool() ?? true
 }
 
-// A retry can join several lexical tokens into one quoted identifier.
-// Keep the diagnostic, but never apply a lexical spacing or unquoting
-// patch to part of that identifier. An edit at either boundary is valid.
+// The AL, AM, RF and ST visitors and CV13's final SELECT check expect
+// split DuckDB parameters to occupy one token. Prepare their input once,
+// preserving the original byte spans for diagnostics and fixes.
+priv fn lint_names(doc: LintInput, original: LintInput, groups: Set<str>, mut issues: Vec<Issue>) {
+    let last_select = groups.contains("CV") && lint_opted_in(doc, "CV13")
+    if doc.dialect == "duckdb" && (last_select || groups.contains("AL") || groups.contains("AM") ||
+        groups.contains("RF") || groups.contains("ST")) && al_rf_duck_parameters(doc) is .Some(input) {
+        lint_name_rules(input, groups, mut issues)
+        if last_select { cv_last_select(input, mut issues) }
+    } else {
+        lint_name_rules(doc, groups, mut issues)
+        // Keep the physical SELECT extent, including a trailing comma
+        // that a parser retry may drop from the recovered token stream.
+        if last_select { cv_last_select(original, mut issues) }
+    }
+}
+
+priv fn lint_name_rules(doc: LintInput, groups: Set<str>, mut issues: Vec<Issue>) {
+    if groups.contains("AL") {
+        lint_al(doc, mut issues)
+        if lint_supports_dialect("LINT_AL_010", doc.dialect) { al_required(doc, mut issues) }
+    }
+    if groups.contains("AM") { lint_am(doc, mut issues) }
+    if groups.contains("RF") {
+        lint_rf(doc, mut issues)
+        if lint_opted_in(doc, "RF07") { rf_window_alias(doc, mut issues) }
+    }
+    if groups.contains("ST") {
+        if groups.contains("CP") { st_document(doc, st_boolean_policy(doc), mut issues) }
+        else { lint_st(doc, mut issues) }
+    }
+}
+
+// An edit may replace a complete name or touch either boundary. A
+// partial replacement would change the bytes of an escaped identifier.
 priv fn lint_splits_name(names: Vec<Span>, at: u64) -> bool {
     let low: u64 = 0
     let high = names.len()
@@ -130,21 +172,61 @@ priv fn lint_splits_name(names: Vec<Span>, at: u64) -> bool {
     low < names.len() && names[low].start < at
 }
 
-priv fn lint_protect_escaped_names(tokens: Vec<Token>, mut issues: Vec<Issue>) {
+priv fn lint_protect_escaped_names(doc: LintInput, mut issues: Vec<Issue>) {
     let names: Vec<Span> = []
-    for t in tokens {
+    for t in doc.tokens {
         if al_escaped(t, true) { names.push(t.span()) }
     }
     if names.is_empty() { return }
     for issue in mut issues {
-        if lint_splits_any_name(names, issue) { issue.autofix = .None }
+        if lint_splits_any_name(names, doc.sql.len(), issue) { issue.autofix = .None }
     }
 }
 
-priv fn lint_splits_any_name(names: Vec<Span>, issue: Issue) -> bool {
-    if !(issue.code is "LINT_LT_001" | "LINT_RF_006") { return false }
+priv fn lint_splits_any_name(names: Vec<Span>, size: u64, issue: Issue) -> bool {
     let .Some(fix) = issue.autofix else { return false }
-    fix.edits.any { edit => lint_splits_name(names, edit.span.start) || lint_splits_name(names, edit.span.end) }
+    let .Some(offset) = lint_edit_offset(issue, fix) else { return true }
+    offset > size || fix.edits.any { edit =>
+        edit.span.start > edit.span.end || edit.span.end > size - offset ||
+            lint_splits_name(names, offset + edit.span.start) ||
+            lint_splits_name(names, offset + edit.span.end)
+    }
+}
+
+// Each MySQL version comment can be inactive. A patch may edit its SQL
+// in place, but must preserve the delimiters and version and cannot move
+// expressions between the conditional body and the surrounding query.
+priv fn lint_executable_patch(sql: str, blocks: Vec<Span>, issue: Issue, dialect: str) -> bool {
+    let .Some(fix) = issue.autofix else { return false }
+    let .Some(offset) = lint_edit_offset(issue, fix) else { return true }
+    let owner: Option<u64> = .None
+    for edit in fix.edits {
+        if offset > sql.len() || edit.span.start > edit.span.end || edit.span.end > sql.len() - offset { return true }
+        let start = offset + edit.span.start
+        let end = offset + edit.span.end
+        let i = blocks.view_of().partition_point { block => block.end <= start }
+        let inside = i < blocks.len() && blocks[i].start < end
+        if inside {
+            let block = blocks[i]
+            let body = lex_executable_body(sql, block.start, dialect)
+            if start < body || end > block.end - 2 { return true }
+            // A leading digit joined to the opener becomes a version digit.
+            if start == body {
+                let first = if edit.replacement.is_empty() { sql.byte(end) } else { edit.replacement.byte(0) }
+                if std.text.is_ascii_digit(first) { return true }
+            }
+        }
+        let current = if inside { i + 1 } else { 0u64 }
+        if owner is .Some(prior) && prior != current { return true }
+        owner = .Some(current)
+    }
+    false
+}
+
+priv fn lint_protect_executable(doc: LintInput, mut issues: Vec<Issue>) {
+    for issue in mut issues {
+        if lint_executable_patch(doc.sql, doc.executable, issue, doc.dialect) { issue.autofix = .None }
+    }
 }
 
 // Each family walks the shared token stream once. Families can emit findings
@@ -152,19 +234,27 @@ priv fn lint_splits_any_name(names: Vec<Span>, issue: Issue) -> bool {
 priv fn lint_dispatch(doc: LintInput, recovered: Option<LintInput>, groups: Set<str>) -> Vec<Issue> {
     let issues: Vec<Issue> = []
     if recovered is .Some(parsed) {
-        lint_names(parsed, groups, mut issues)
+        lint_names(parsed, doc, groups, mut issues)
         if groups.contains("CP") { lint_cp_recovered(doc, parsed.tokens, mut issues) }
     } else {
-        lint_names(doc, groups, mut issues)
+        lint_names(doc, doc, groups, mut issues)
         if groups.contains("CP") { lint_cp(doc, mut issues) }
+    }
+    if groups.contains("BQ") && lint_opted_in(doc, "BQ01", "forbid_with_expressions") {
+        bq_with_expressions(doc, mut issues)
     }
     if groups.contains("CV") { lint_cv(doc, mut issues) }
     if groups.contains("JJ") { lint_jj(doc, mut issues) }
     if groups.contains("LT") { lint_lt(doc, mut issues) }
-    if groups.contains("TQ") { lint_tq(doc, mut issues) }
-    if (doc.dialect is "bigquery" | "clickhouse") && recovered is .Some(parsed) {
-        lint_protect_escaped_names(parsed.tokens, mut issues)
+    if groups.contains("OR") { or_empty_batches(doc, mut issues) }
+    if groups.contains("PG") { pg_ddl(doc, mut issues) }
+    if groups.contains("TQ") {
+        lint_tq(doc, mut issues)
+        if lint_opted_in(doc, "TQ04") { tq_prefer_as(doc, mut issues) }
+        if lint_opted_in(doc, "TQ05") { tq_control_bodies(doc, mut issues) }
     }
+    if doc.dialect is "bigquery" | "clickhouse" { lint_protect_escaped_names(doc, mut issues) }
+    if !doc.executable.is_empty() { lint_protect_executable(doc, mut issues) }
     if doc.tokenizer_fallback {
         // Only these rules require a complete token stream for this view.
         // Other rules can retokenize a recovered statement or inspect raw SQL.
@@ -182,9 +272,10 @@ pub fn lint_document(
     statement_local_positions: bool = false,
 ) -> Vec<Issue> {
     let plan = lint_schedule(config, dialect, !spans.is_empty())
-    if plan.rules.is_empty() { return [] }
+    if !plan.active { return [] }
     let doc = lint_prepare(sql, dialect, config, spans, false)
     doc.input.statement_local_positions = statement_local_positions
     let issues = lint_dispatch(doc.input, doc.recovered, plan.groups)
+    lint_protect_scripts(doc.protected, sql.len(), mut issues)
     lint_finish(doc.input, plan, doc.provenance, doc.noqa, first_index, source, move issues)
 }

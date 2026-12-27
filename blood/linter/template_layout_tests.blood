@@ -1,0 +1,62 @@
+namespace flowscope
+
+test "LT01 distinguishes literal and template whitespace with physical byte anchors" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    let raw = "select {{ ' 1' }}\n"
+    assert lint_source(raw, "ansi", lint_test_selection("LINT_LT_001")?, template).is_empty()
+    assert lint_source("select {{ ' 1' }} -- noqa: LT01\n", "ansi", config, template).is_empty()
+    let single = lint_source(raw, "ansi", config, template)
+    assert single.len() == 1 && single[0].span == .Some(Span { start: 8, end: 17 })
+    assert single[0].message == "Removing duplicate whitespace." && single[0].autofix.is_none()
+    let double = lint_source("select  {{ ' 1' }}", "ansi", config, template)
+    assert double.len() == 2 && double[0].span == .Some(Span { start: 6, end: 8 })
+    assert double[0].message == "Expected only single space before numeric literal. Found '  '."
+    assert double[1].span == .Some(Span { start: 10, end: 18 })
+    for eol in ["", "\n", "\r\n"] {
+        let source = "select 1 {{ ' ' }}$eol"
+        let findings = lint_source(source, "ansi", config, template)
+        assert findings.len() == 2
+        assert findings[0].span == .Some(Span { start: 8, end: 9 })
+        assert findings[1].span == .Some(Span { start: 10, end: 18 })
+        assert findings[0].autofix.is_none() && findings[1].autofix.is_none()
+        if eol.is_empty() {
+            assert findings[0].message == "Unnecessary trailing whitespace at end of file."
+            assert findings[1].message == "Removing duplicate whitespace."
+        } else {
+            assert findings[0].message == "Unnecessary trailing whitespace."
+            assert findings[1].message == findings[0].message
+        }
+        assert !fix_sql(source, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+    let reverse = lint_source("select {{ '1 ' }} from t", "ansi", config, template)
+    assert reverse.len() == 1 && reverse[0].span == .Some(Span { start: 7, end: 18 })
+    assert reverse[0].message == "Expected only single space before 'from' keyword. Found '  '."
+    assert reverse[0].autofix.is_none()
+    let source = "select 'λ'   from t where x = {{ ' 1' }}\n"
+    let fixed = fix_sql(source, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == "select 'λ' from t where x = {{ ' 1' }}\n"
+}
+
+test "LT04 counts distinct loop destinations and moves only consistent commas" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_004")?
+    for (items, count) in [("[]", 0u64), ("['b']", 1u64), ("['b','c']", 2u64), ("['b','c','d']", 2u64)] {
+        let head = "SELECT\n    a\n    {% for c in $items %}\n    "
+        let sql = "$head, {{ c }}\n    {% endfor %}\nFROM t\n"
+        let findings = lint_source(sql, "ansi", config, template)
+        assert findings.len() == count
+        for issue in findings {
+            assert issue.code == "LINT_LT_004"
+            assert issue.span == .Some(Span { start: head.len(), end: head.len() + 1 })
+            assert issue.autofix.is_none()
+        }
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+    let head = "SELECT\n    a,\n    {% for c in ['b','c'] %}\n    {{ c }}_1"
+    let tail = "{{ c }}_2,\n    {% endfor %}\n    d\nFROM t\n"
+    let sql = "$head\n    , $tail"
+    let findings = lint_source(sql, "ansi", config, template)
+    assert findings.len() == 1 && findings[0].autofix.is_some()
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == "$head,\n    $tail"
+}

@@ -1,0 +1,189 @@
+namespace flowscope
+
+// SQLFluff anchors an existing semicolon at the first raw segment after
+// code. An indented clause ends in a zero-width dedent. A closing bracket
+// or an unindented option leaves the following gap or semicolon as anchor.
+// The distinction affects the diagnostic span, never the edit range.
+priv fn cv_has_word(t: Vec<Token>, first: u64, end: u64, word: view str) -> bool {
+    first < end && cv_top_level(t, first, end, t[first].depth, word) < end
+}
+
+// Some definitions indent the options or body independently of their
+// contents. Others end in a SQL query, whose last clause owns the anchor.
+priv fn cv_definition_dedent(doc: LintInput, stmt: CvStatement, mut first: u64) -> Option<bool> {
+    let t = doc.tokens
+    let end = stmt.end
+    let dialect = doc.dialect
+    let alter = t[first].word("ALTER")
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect, i: first + 1 }
+    if (try val_create_prefix(mut p)).is_err() { return .Some(false) }
+    let spark = dialect_family(dialect) == "databricks"
+    if spark && val_take(mut p, "PRIVATE") && (try val_create_prefix(mut p)).is_err() { return .Some(false) }
+    let kind = p.i
+    if kind >= end { return .Some(false) }
+    let obj = val_key(p)
+    first = kind + 1
+    if obj == "TABLE" && alter && !(dialect is "flink" | "clickhouse") { return .Some(dialect == "mysql" || spark) }
+    if obj == "INDEX" && dialect == "mssql" {
+        if alter { return .Some(false) }
+        // Columnstore options terminate outside the index column list.
+        return .Some(!t[kind - 1].word("COLUMNSTORE") ||
+            (cv_has_word(t, first, end, "WHERE") && !cv_has_word(t, first, end, "WITH")))
+    }
+    if dialect_family(dialect) == "mysql" && (obj is "FUNCTION" | "PROCEDURE" | "EVENT" | "TRIGGER") {
+        if obj == "EVENT" && !cv_has_word(t, first, end, "DO") { return .Some(false) }
+        // Compound routine bodies close with END outside their statement list.
+        return .Some((!alter || obj == "EVENT") && !cv_has_word(t, first, end, "BEGIN"))
+    }
+    if dialect == "snowflake" {
+        if obj == "STAGE" || am_pair(t, kind, end, "FILE", "FORMAT") {
+            return .Some(!alter || cv_has_word(t, first, end, "SET"))
+        }
+        if obj is "TASK" | "ALERT" { return .Some(!alter) }
+        if obj == "PIPE" { return .Some(t[stmt.start].word("DEFINE")) }
+        if obj == "USER" { return .Some(!alter && cv_has_word(t, first, end, "=")) }
+    }
+    if dialect_family(dialect) == "postgres" {
+        if obj == "ACCESS" && val_next(p) == "METHOD" { return .Some(!alter) }
+        if (obj is "TRUSTED" | "PROCEDURAL" | "LANGUAGE") && cv_has_word(t, kind, end, "LANGUAGE") {
+            return .Some(cv_has_word(t, first, end, "HANDLER"))
+        }
+        if obj == "DATA" && val_next(p) == "WRAPPER" {
+            return .Some(!alter || !cv_has_word(t, first, end, "RENAME") && !cv_has_word(t, first, end, "OWNER"))
+        }
+        if alter && (obj == "SERVER" || am_pair(t, kind, end, "USER", "MAPPING")) {
+            return .Some(cv_has_word(t, first, end, "OPTIONS") || cv_has_word(t, first, end, "VERSION"))
+        }
+        if obj == "RULE" {
+            let action = cv_top_level(t, first, end, t[kind].depth, "DO")
+            if action == end { return .Some(false) }
+            first = action + 1
+        }
+    }
+    if dialect == "duckdb" && (obj is "FUNCTION" | "MACRO") {
+        return .Some(cv_has_word(t, first, end, "TABLE"))
+    }
+    if obj == "TABLE" && dialect == "vertica" && cv_has_word(t, first, end, "ORDER") { return .Some(true) }
+    if spark && obj == "TABLE" && (cv_has_word(t, first, end, "CLUSTER") || cv_has_word(t, first, end, "FLOW")) {
+        return .Some(true)
+    }
+    if obj is "TABLE" | "VIEW" | "FUNCTION" | "CORTEX" | "MODEL" | "FLOW" | "RULE" { return .None }
+    .Some(false)
+}
+
+// Non-query table groups end at the closing parenthesis. A derived
+// SELECT is a normal from-expression, with its own final dedent.
+priv fn cv_from_dedent(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if at + 1 >= end || t[at + 1].text != "(" || matching_paren(t, at + 1) + 1 != end { return true }
+    let i = at + 2
+    while i < end && t[i].text == "(" { i += 1 }
+    i < end && (st_query_word(t[i], dialect) || t[i].word("TABLE") ||
+        (dialect_family(dialect) == "databricks" && t[i].word("DESCRIBE")))
+}
+
+priv fn cv_ends_in_dedent(doc: LintInput, stmt: CvStatement) -> bool {
+    let t = doc.tokens
+    let end = stmt.end
+    let dialect = doc.dialect
+    let first = stmt.start
+    let head = t[first]
+    let last = t[end - 1]
+    if (head.upper is "GRANT" | "REVOKE" | "DENY" | "DROP" | "BULK" | "BEGIN") ||
+        am_opaque_command(doc, first, end) { return false }
+    let replace = head.word("REPLACE") && (dialect_family(dialect) is "mysql" | "sqlite")
+    if !replace && (head.upper is "CREATE" | "ALTER" | "REPLACE" | "DEFINE") {
+        if cv_definition_dedent(doc, stmt, mut first) is .Some(result) { return result }
+    } else if dialect == "mssql" {
+        if head.upper is "FETCH" | "SET" | "CALL" { return true }
+        if head.upper is "EXEC" | "EXECUTE" {
+            return first + 1 < end && t[first + 1].text != "(" && !cv_has_word(t, first, end, "WITH")
+        }
+        if head.word("DECLARE") && !cv_has_word(t, first, end, "CURSOR") { return true }
+        if head.word("COPY") { return !cv_has_word(t, first, end, "WITH") }
+    } else if dialect == "snowflake" && (head.upper is "EXCEPTION" | "DECLARE") { return true }
+
+    // The contents of a declaration or block do not determine its last
+    // raw segment. A wrapper like PREPARE instead ends with its inner SQL.
+    if head.word("SET") || cv_has_word(t, first, end, ";") { return false }
+    let clause = false
+    // Standalone DML and actions following DO can own a query. A
+    // definition can also contain DELETE as an option, e.g. TTL.
+    let mutation = first == stmt.start || head.word("ALTER") || t[first - 1].word("DO")
+    let query = head.text == "(" || replace
+    let insert = replace
+    let upsert = false
+    let depth = head.depth
+    for i in first..end {
+        let token = t[i]
+        if token.depth != depth || (i > first && (t[i - 1].upper is "." | ":")) { continue }
+        let word = token.upper
+        let next = if i + 1 < end { t[i + 1].upper } else { "" }
+        if lint_select_keyword(token, dialect) || (word == "FROM" && i == first && val_from_first(dialect)) ||
+            (word == "VALUES" && (i == first || !(t[i - 1].upper is "DEFAULT" | "FOR"))) {
+            query = true
+            clause = true
+            continue
+        }
+        if i > first && t[i - 1].word("AS") && (query || !head.word("PREPARE")) { continue }
+        if word == "INSERT" && !query { insert = true; query = true; continue }
+        if !query && mutation &&
+            !(i > first && (t[i - 1].upper is "COMMIT" | "ON" | "FOR" | "ROLLBACK")) &&
+            ((word is "DELETE" | "UPDATE" | "MERGE" | "TRUNCATE") ||
+            (dialect == "teradata" && (word is "DEL" | "UPD"))) {
+            query = true
+            clause = true
+            continue
+        }
+        if dialect == "bigquery" && word == "|>" {
+            query = true
+            clause = !(next is "DISTINCT" | "CALL" | "TABLESAMPLE" | "PIVOT" | "UNPIVOT" | "UNION" | "INTERSECT" | "EXCEPT")
+            continue
+        }
+        if !query { continue }
+        // A sample percentage ends in a postfix % rather than a binary
+        // operator. A following ORDER BY or LIMIT starts a fresh clause.
+        if am_operand_position(t, i) && !(dialect == "duckdb" && i > first && t[i - 1].text == "%") { continue }
+        if lint_set_rhs(t, i, end, dialect).is_some() { clause = false }
+        else if word == "FROM" { clause = cv_from_dedent(t, i, end, dialect) }
+        else if word == "WHERE" { clause = !(upsert && dialect == "sqlite") && !am_pair(t, i + 1, end, "CURRENT", "OF") }
+        else if (word is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") && (next is "(" | "INCLUDE" | "EXCLUDE") {
+            let open = if next == "(" { i + 1 } else { i + 3 }
+            let close = if open < end && t[open].text == "(" { matching_paren(t, open) } else { end }
+            clause = dialect_family(dialect) == "databricks" || (dialect != "mssql" && close + 1 < end)
+        } else if word == "JOIN" { clause = true }
+        else if word == "FETCH" { clause = dialect == "mssql" }
+        else if word == "OFFSET" && (last.upper is "ROW" | "ROWS") {
+            clause = dialect == "mssql" || dialect_family(dialect) == "trino"
+        } else if word == "WITH" && (next == "DATA" || am_pair(t, i + 1, end, "NO", "DATA") ||
+            am_pair(t, i + 1, end, "NO", "SCHEMA") || am_pair(t, i + 1, end, "READ", "ONLY") ||
+            am_pair(t, i + 1, end, "CHECK", "OPTION") ||
+            ((next is "LOCAL" | "CASCADED") && am_pair(t, i + 2, end, "CHECK", "OPTION")) ||
+            (dialect == "db2" && (next is "UR" | "RS" | "RR" | "CS" | "NO" | "ROW"))) { clause = false }
+        else if word == "FOR" && (next is "SHARE" | "UPDATE" | "NO" | "KEY" | "READ") {
+            clause = if head.word("DECLARE") && (dialect_family(dialect) == "mysql" || dialect == "mssql") {
+                dialect != "mssql"
+            } else { dialect != "oracle" && cv_has_word(t, i + 1, end, "OF") && !(last.upper is "LOCKED" | "NOWAIT") }
+        } else if word == "RETURNING" { clause = dialect != "oracle" && !(insert && dialect == "duckdb") }
+        else if insert && word == "ON" && next == "CONFLICT" { upsert = true }
+        else if insert && word == "DO" { clause = next == "UPDATE" }
+        else if insert && (word == "SET" || (word == "ON" && next == "DUPLICATE")) { clause = true }
+        else if word == "LIMIT" { clause = dialect != "exasol" && !(i > first && t[i - 1].word("REJECT")) }
+        else if word is "GROUP" | "ORDER" | "HAVING" | "QUALIFY" { clause = true }
+        else if dialect == "mariadb" && word == "FOR" && next == "PORTION" {
+            // The temporal interval owns the following FROM and TO.
+            clause = cv_has_word(t, i + 1, end, "SET") || cv_has_word(t, i + 1, end, "WHERE")
+            break
+        } else if (word == "OPTION" && next == "(") ||
+            (word == "CONNECT" && next == "BY") || (word == "USING" && next == "SAMPLE") ||
+            (dialect == "ansi" && word == "OVERLAPS" && next == "(") ||
+            (dialect == "snowflake" && word == "CHANGES" && next == "(") ||
+            (dialect == "oracle" && word == "LOG" && next == "ERRORS") ||
+            (dialect == "exasol" && word == "REFERENCING") ||
+            (dialect == "greenplum" && word == "DISTRIBUTED") ||
+            (dialect == "clickhouse" && ((word is "FORMAT" | "SETTINGS" | "COMMENT") || (word == "INTO" && next == "OUTFILE"))) ||
+            (dialect == "exasol" && word == "COMMENT" && next == "IS") { clause = false }
+    }
+    if head.word("TRUNCATE") && (last.upper is "IDENTITY" | "CASCADE" | "RESTRICT") { return false }
+    if dialect == "exasol" && head.word("MERGE") && last.word("DELETE") { return false }
+    clause
+}

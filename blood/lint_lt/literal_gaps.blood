@@ -1,0 +1,73 @@
+namespace flowscope
+
+// The layout grammar may split a native literal into a type or alias
+// and a quoted value. Preserve its payload, including the prefix. Only
+// ANSI recovery also accepts N and the quoted body as separate tokens.
+priv fn lt_split_prefix(token: Token, dialect: str) -> bool {
+    let family = dialect_family(dialect)
+    if token.upper.starts_with("N'") {
+        return family != "mysql" && !(family == "mssql" && token.text.starts_with("N'"))
+    }
+    if !(token.upper.starts_with("X'") || token.upper.starts_with("B'")) { return false }
+    if family is "postgres" | "duckdb" | "redshift" | "sqlite" | "bigquery" | "generic" { return false }
+    if family == "databricks" && token.text.starts_with("X'") { return false }
+    if family is "mysql" | "mssql" {
+        let bits = token.upper.starts_with("B'")
+        if token.text.len() > 3 && (bits || token.text.len() % 2 == 1) &&
+            lex_digits(token.text, 2, if bits { 2 } else { 16 }, false) == token.text.len() - 1 { return false }
+    }
+    true
+}
+
+priv fn lt_prefix_alias(dialect: str) -> bool {
+    dialect_family(dialect) is "snowflake" | "databricks" | "mysql" | "trino" | "exasol"
+}
+
+priv fn lt_unicode_prefix(token: Token, dialect: str) -> bool {
+    dialect_family(dialect) == "trino" && (token.upper.starts_with("U&'") || token.upper.starts_with("U&\""))
+}
+
+priv fn lt_literal_prefix(token: Token, dialect: str, mut gaps: Vec<LtGap>) {
+    let start = token.start + 1
+    if lt_unicode_prefix(token, dialect) {
+        // One native token spans the identifier, ampersand and quote.
+        // Report each boundary separately, leaving all three intact.
+        gaps.push(LtGap { span: Span { start, end: start } })
+        gaps.push(LtGap { span: Span { start: start + 1, end: start + 1 } })
+    } else if lt_split_prefix(token, dialect) {
+        if (dialect is "ansi" | "generic") && token.upper.starts_with("N'") { gaps.push(lt_gap(start, start, " ")) }
+        else { gaps.push(LtGap { span: Span { start, end: start } }) }
+    } else if dialect == "soql" && (token.upper.starts_with("LAST_N_") || token.upper.starts_with("NEXT_N_")) {
+        if (try token.text.find(":")) is .Ok(colon) {
+            gaps.push(LtGap { span: Span { start: start + colon, end: token.end }, kind: .DateCount })
+        }
+    }
+}
+
+// These dialects inherit PostgreSQL's bit string and Unicode escape
+// segments even when the native scanner emits multiple tokens.
+priv fn lt_prefixed_value(t: [Token], i: u64, dialect: str) -> bool {
+    if !(dialect is "redshift" | "duckdb") || t[i - 1].end != t[i].start { return false }
+    if dialect == "redshift" && t[i - 1].word("B") && t[i].kind == "string" && t[i].text.starts_with("'") {
+        return lex_digits(t[i].text, 1, 16, false) == t[i].text.len() - 1
+    }
+    let amp = if t[i].text == "&" { i } else { i - 1 }
+    amp > 0 && amp + 1 < t.len() && t[amp].text == "&" && t[amp - 1].word("U") &&
+        t[amp - 1].end == t[amp].start && t[amp].end == t[amp + 1].start &&
+        ((t[amp + 1].kind == "string" && t[amp + 1].text.starts_with("'")) ||
+            (t[amp + 1].kind == "quoted" && t[amp + 1].text.starts_with("\"")))
+}
+
+// ClickHouse lexes t.1.2 as a path. After a call or subscript the
+// layout grammar sees .1 and .2 as distinct numeric segments. Report
+// each whole segment, but do not turn tuple access into a decimal.
+priv fn lt_tuple_fields(sql: str, start: u64, expression: bool, mut gaps: Vec<LtGap>) -> u64 {
+    let dot = start
+    while dot < sql.len() && sql.byte(dot) == '.' {
+        let end = lex_digits(sql, dot + 1, 10, false)
+        if end == dot + 1 { break }
+        if expression { gaps.push(LtGap { span: Span { start: dot, end }, kind: .TupleIndex }) }
+        dot = end
+    }
+    dot
+}

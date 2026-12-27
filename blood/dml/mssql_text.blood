@@ -1,0 +1,49 @@
+namespace flowscope
+
+// A text pointer identifies a row, never an additional relation. Only
+// UPDATETEXT's column-valued replacement introduces a second read.
+priv fn dml_mssql_text(mut ctx: Context, t: Vec<Token>) {
+    let p = ValParser { t: t.view_of(), sql: "", dialect: ctx.reg.dialect }
+    let .Ok((table, column, replacement)) = try val_mssql_text_command(mut p) else { return }
+    if t[0].word("READTEXT") {
+        let output = query_output_sink(mut ctx)
+        dml_mssql_text_input(mut ctx, t, table, column, output, .None)
+        return
+    }
+    let raw = rel_table_name(t, table.start, table.end, ctx.reg.dialect)
+    let canonical = resolve_table(ctx.reg, raw).canonical
+    let target = dml_table(mut ctx, t, table.start, table.end, raw, canonical, true)
+    let name = normalize_identifier(ctx.reg, expr_identifier_name(t, column, ctx.reg.dialect))
+    if ctx.column_lineage { dml_column(mut ctx, .Some(target.clone()), name, .Some("$canonical.$name")) }
+    if replacement is .Some((source, field)) {
+        dml_mssql_text_input(mut ctx, t, source, field, target, .Some(name))
+    }
+}
+
+priv fn dml_mssql_text_input(mut ctx: Context, t: Vec<Token>, table: Span, column: u64,
+                            sink: str, destination: Option<str>) {
+    let raw = rel_table_name(t, table.start, table.end, ctx.reg.dialect)
+    let occurrence = rel_named_occurrence(t, table.start, table.end, ctx.reg.dialect)
+    let .Some(relation) = rel_regular(mut ctx, t, raw, .None, occurrence) else { return }
+    let canonical = relation.canonical.clone()
+    // Different text columns of the same table can be copied. The table
+    // is then both consumed and produced, without a graph self-loop.
+    let target: Option<str> = if sink == relation.id { .None } else { .Some(sink.clone()) }
+    push_scope(mut ctx)
+    rel_bind_source(mut ctx, t, raw, move relation, target, occurrence)
+    if ctx.column_lineage {
+        let name = expr_identifier_name(t, column, ctx.reg.dialect)
+        let reference = ColumnRef { column: name.clone() }
+        if destination is .Some(field) {
+            let source = column_add_source(mut ctx, ColumnBinding { canonical }, reference)
+            let output = column_id(.Some(sink.clone()), field)
+            if source != output { column_flow(mut ctx, source, output, .None, false) }
+        } else {
+            let kind = schema_lookup_column_type(ctx.reg, canonical, name)
+            if add_output(mut ctx, target, name, [reference], .None, kind, .None, false) is .Some(output) {
+                ctx.query_columns.push(move output)
+            }
+        }
+    }
+    pop_scope(mut ctx)
+}

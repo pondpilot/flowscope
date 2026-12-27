@@ -1,0 +1,65 @@
+namespace flowscope
+
+priv fn pg_ddl(doc: LintInput, mut issues: Vec<Issue>) {
+    let locks = lint_opted_in(doc, "PG01")
+    let foreign_keys = lint_opted_in(doc, "PG02")
+    if !locks && !foreign_keys { return }
+    let t = doc.tokens
+    let ranges = lint_query_ranges(doc)
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index]
+        if start >= end { continue }
+        let span = st_span(t, start, end)
+        if lint_ignored_anchor(doc, span) { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+        if locks && pg_locking_ddl(mut p) {
+            let command = t[start].upper
+            let message = if command == "CREATE" {
+                "CREATE INDEX should use CONCURRENTLY to avoid locking the table during the build."
+            } else { "$command statement should use CONCURRENTLY to avoid locking the table." }
+            issues.push(Issue {
+                code: "LINT_PG_001", severity: "warning", message, statement_index: .Some(index),
+                span: .Some(span),
+            })
+        } else if foreign_keys && t[start].word("ALTER") && pg_foreign_key(mut p) {
+            issues.push(Issue {
+                code: "LINT_PG_002", severity: "warning", statement_index: .Some(index),
+                span: .Some(span),
+                message: "ADD CONSTRAINT ... FOREIGN KEY should use NOT VALID, then VALIDATE CONSTRAINT separately, to avoid locking the table while validating existing rows.",
+            })
+        }
+    }
+}
+
+// Only command keywords affect PG01. Names, expressions and options inside
+// parentheses (including a REINDEX option list) do not count. CREATE UNIQUE
+// INDEX does not match the plain CREATE INDEX production.
+priv fn pg_locking_ddl(mut p: ValParser) -> bool {
+    if val_take(mut p, "REINDEX") {
+        if val_key(p) == "(" && (try val_group(mut p)).is_err() { return false }
+        if !(val_key(p) is "INDEX" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM") { return false }
+        p.i += 1
+    } else if !val_pair(mut p, "CREATE", "INDEX") && !val_pair(mut p, "DROP", "INDEX") &&
+        !val_triple(mut p, "REFRESH", "MATERIALIZED", "VIEW") { return false }
+    p.i < p.t.len() && val_key(p) != "CONCURRENTLY"
+}
+
+priv fn pg_foreign_key(mut p: ValParser) -> bool {
+    if !val_pair(mut p, "ALTER", "TABLE") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    let _ = val_take(mut p, "ONLY")
+    if (try val_name(mut p)).is_err() { return false }
+    let _ = val_take(mut p, "*")
+    if !val_take(mut p, "ADD") { return false }
+    if val_take(mut p, "CONSTRAINT") && (try val_ident(mut p)).is_err() { return false }
+    if !val_pair(mut p, "FOREIGN", "KEY") { return false }
+    // A later ALTER action cannot affect the first constraint.
+    while p.i < p.t.len() {
+        if p.t[p.i].depth == 0 {
+            if val_key(p) == "," { break }
+            if val_pair(mut p, "NOT", "VALID") { return false }
+        }
+        p.i += 1
+    }
+    true
+}

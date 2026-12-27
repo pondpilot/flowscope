@@ -1,0 +1,168 @@
+namespace flowscope
+
+// In DATETIME and TIMESTAMP columns a parenthesized default has a
+// keyword function name. Bare CURRENT_TIMESTAMP remains a CP03 segment.
+priv fn cp_mysql_temporal_default(t: [Token], start: u64, after: u64, mut words: Map<u64, CpWord>) {
+    for i in after..t.len() {
+        if t[i].depth < t[start].depth || (t[i].depth == t[start].depth && (t[i].text is "," | ";")) { break }
+        if t[i].depth != t[start].depth || !(t[i - 1].upper is "DEFAULT" | "UPDATE") { continue }
+        if t[i].word("NULL") || ((t[i].upper is "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "NOW") &&
+            val_at(t, i + 1) == "(") { words.insert(t[i].start, .Keyword) }
+    }
+}
+
+// CREATE TABLE parses free-form option keys and values as parameters.
+// ALTER TABLE and column definitions use typed charset and collation
+// clauses instead. Stop before partition definitions or a query body.
+priv fn cp_mysql_create_options(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect, i: start, lint_extensions: true }
+    if val_key(p) == "COMMENT" && p.i + 1 < t.len() && t[p.i + 1].kind == "string" {
+        words.insert(t[p.i].start, .Keyword)
+        p.i += 2
+    }
+    while p.i < t.len() {
+        let at = p.i
+        let .Ok(true) = try val_mysql_table_option(mut p) else { break }
+        if p.i <= at { break }
+        cp_mark_words(t[at..p.i], .Protected, mut words)
+        let key = at
+        if t[at].word("DEFAULT") { words.insert(t[at].start, .Keyword); key += 1 }
+        if key + 1 < p.i && ((t[key].word("CHARACTER") && t[key + 1].word("SET")) ||
+            (t[key].word("WITH") && t[key + 1].word("SYSTEM")) ||
+            ((t[key].upper is "DATA" | "INDEX") && t[key + 1].word("DIRECTORY"))) {
+            cp_mark_words(t[key..key + 2], .Keyword, mut words)
+        } else if t[at].word("UNION") {
+            let open = if val_at(t, at + 1) == "=" { at + 2 } else { at + 1 }
+            if val_at(t, open) == "(" { cp_mark_words(t[open..p.i], .Identifier, mut words) }
+        }
+        let _ = val_take(mut p, ",")
+    }
+}
+
+// ALTER TABLE ADD shares CREATE TABLE's key grammar, including named
+// foreign keys, optional index methods and column prefix lengths.
+priv fn cp_mysql_table_action(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    let verb = t[at].upper
+    if verb == "ADD" && at + 1 < t.len() && cp_constraint_head(t, at + 1, dialect) {
+        words.insert(t[at].start, .Keyword)
+        return cp_column_key(t, at + 1, dialect, mut words)
+    }
+    if !(verb is "DROP" | "RENAME" | "ALTER") { return at }
+    let p = ValParser { t, sql: "", dialect, i: at + 1 }
+    if !val_take(mut p, "INDEX") && !val_take(mut p, "KEY") &&
+        !(verb == "DROP" && (val_pair(mut p, "FOREIGN", "KEY") || val_take(mut p, "CONSTRAINT"))) { return at }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if !val_ident_at(p) { return at }
+    cp_mark_words(t[at..p.i], .Keyword, mut words)
+    let end = cp_object_name(t, p.i, .Identifier, mut words)
+    if verb == "RENAME" && val_at(t, end) == "TO" {
+        words.insert(t[end].start, .Keyword)
+        return cp_object_name(t, end + 1, .Identifier, mut words)
+    }
+    end
+}
+
+// MySQL's CREATE TABLE grammar accepts an unbracketed list after
+// PARTITION BY KEY and one column after SUBPARTITION BY KEY. Other
+// bracketed lists fall back to table options with identifier arguments.
+// MariaDB's SYSTEM_TIME clause has its own multi-column KEY syntax.
+priv fn cp_mysql_key_options(t: [Token], at: u64, open: u64, mut words: Map<u64, CpWord>) -> bool {
+    let end = cp_group_end(t, open)
+    if end <= open { return false }
+    if t[at].word("SUBPARTITION") {
+        if end <= open + 3 { return false }
+        for i in 1..at {
+            if t[i].depth == 0 && t[i].word("SYSTEM_TIME") && t[i - 1].word("BY") { return false }
+        }
+    }
+    cp_mark_words(t[at..open], .Protected, mut words)
+    cp_mark_words(t[open..end], .Identifier, mut words)
+    if val_at(t, end) is "PARTITIONS" | "SUBPARTITIONS" { words.insert(t[end].start, .Protected) }
+    true
+}
+
+priv fn cp_mysql_definition(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let key = t[at].upper
+    let prev = if at > 0 { t[at - 1].upper } else { "" }
+    let next = val_at(t, at + 1)
+    if key == "BINARY" && (prev == ")" || (at > 0 && words.lookup(t[at - 1].start) == .Some(CpWord.Type))) {
+        words.insert(t[at].start, .Type)
+    } else if (key == "CHARSET" || (key == "CHARACTER" && next == "SET") || (key == "COLLATE" && next == "=")) &&
+        (!(prev is "(" | "," | "TABLE" | "COLUMN" | "DATABASE" | "SCHEMA") ||
+            (prev == "," && t[0].word("ALTER") && t[at].depth == 0)) {
+        let end = if key == "CHARACTER" { at + 2 } else { at + 1 }
+        cp_mark_words(t[at..end], .Keyword, mut words)
+        if val_at(t, end) == "=" { end += 1 }
+        if end < t.len() && t[end].kind == "word" && words.lookup(t[end].start) != .Some(CpWord.Protected) {
+            let role: CpWord = if t[end].upper is "BINARY" | "DEFAULT" { .Keyword }
+                else if key == "COLLATE" { .Identifier } else { .Protected }
+            words.insert(t[end].start, role)
+        }
+    } else if key == "AS" && next == "(" && (t[at].depth > 0 || t[0].word("ALTER")) &&
+        !(val_at(t, at + 2) is "SELECT" | "WITH") {
+        let end = cp_group_end(t, at + 1)
+        if end <= at + 1 { return false }
+        words.insert(t[at].start, .Keyword)
+        cp_ddl_expression(t, at + 2, end - 1, dialect, mut words)
+    } else if key == "ENGINE" && t[0].word("ALTER") {
+        let name = if next == "=" { at + 2 } else { at + 1 }
+        words.insert(t[at].start, .Keyword)
+        let _ = cp_object_name(t, name, .Identifier, mut words)
+    } else if (key is "PARTITION" | "SUBPARTITION") && next == "BY" {
+        let p = ValParser { t, sql: "", dialect, i: at + 2 }
+        let _ = val_take(mut p, "LINEAR")
+        if !(val_key(p) is "LIST" | "RANGE" | "HASH" | "KEY") { return false }
+        p.i += 1
+        if t[0].word("CREATE") && t[at].depth == 0 && t[p.i - 1].word("KEY") && val_key(p) == "(" &&
+            cp_mysql_key_options(t, at, p.i, mut words) { return true }
+        cp_mark_words(t[at..p.i], .Keyword, mut words)
+        if val_key(p) == "COLUMNS" { words.insert(t[p.i].start, .Function); p.i += 1 }
+        if val_key(p) == "(" { let _ = cp_constraint_group(t, p.i, dialect, mut words) }
+    } else if key == "PARTITION" && t[0].word("CREATE") && t[at].depth == 0 && at > 0 &&
+        (prev == ")" || t[at - 1].kind == "number") && val_at(t, at + 2) == "VALUES" {
+        // Outside a bracketed partition list these are raw table options.
+        for i in at..t.len() {
+            if t[i].depth == 0 && (t[i].upper is ";" | "AS" | "SELECT") { break }
+            if t[i].depth == 0 && t[i].kind == "word" { words.insert(t[i].start, .Protected) }
+        }
+    } else if key == "PARTITION" && (prev is "TRUNCATE" | "DROP") && next != "ALL" {
+        let p = ValParser { t, sql: "", dialect, i: at + 1 }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        cp_mark_words(t[at..p.i], .Keyword, mut words)
+        let _ = cp_name_list(t, p.i, mut words)
+    } else if key == "READ" && next == "ONLY" && (prev is "DATABASE" | "SCHEMA") {
+        cp_mark_words(t[at..at + 2], .Keyword, mut words)
+    } else if key == "PERIOD" && dialect == "mariadb" {
+        let p = ValParser { t, sql: "", dialect, i: at + 1 }
+        val_if_not_exists(mut p)
+        if !val_take(mut p, "FOR") || !val_ident_at(p) { return false }
+        cp_mark_words(t[at..p.i], .Keyword, mut words)
+        words.insert(t[p.i].start, if val_key(p) == "SYSTEM_TIME" { .Keyword } else { .Identifier })
+        if val_next(p) == "(" { let _ = cp_constraint_group(t, p.i + 1, dialect, mut words) }
+    } else { return false }
+    true
+}
+
+priv fn cp_mysql_command(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    if (head is "INSTALL" | "UNINSTALL") && val_at(t, 1) == "PLUGIN" {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let _ = cp_object_name(t, 2, .Identifier, mut words)
+    } else if head == "CALL" {
+        words.insert(t[0].start, .Keyword)
+        let _ = cp_object_name(t, 1, .Function, mut words)
+    } else if head == "LOCK" && (val_at(t, 1) is "TABLE" | "TABLES") {
+        let p = ValParser { t, sql: "", dialect, i: 2 }
+        cp_mark_words(t, .Keyword, mut words)
+        while val_ident_at(p) {
+            p.i = cp_object_name(t, p.i, .Identifier, mut words)
+            if val_take(mut p, "AS") || !(val_key(p) is "READ" | "WRITE" | "LOW_PRIORITY") {
+                // This alias is outside a FROM clause in the grammar.
+                p.i = cp_object_name(t, p.i, .ColumnAlias, mut words)
+            }
+            if val_take(mut p, "READ") { let _ = val_take(mut p, "LOCAL") }
+            else { let _ = val_take(mut p, "LOW_PRIORITY"); let _ = val_take(mut p, "WRITE") }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Nested statement dispatch can use over 2 MiB before the parser reaches
+# its 50-level recursion limit. Reserve enough room to unwind and report it.
+# Release modules need neither debug offsets nor padded relocation slots.
+set -eu
+exec "${FLOWSCOPE_WASM_LD:-wasm-ld}" "$@" -z stack-size=4194304 --strip-debug --compress-relocations

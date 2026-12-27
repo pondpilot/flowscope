@@ -2,8 +2,33 @@ namespace flowscope
 
 priv struct QueryCte {
     priv name: str
+    priv columns: Span
     priv query: Span
     priv id: str
+    priv accumulated: bool
+    priv hidden: Option<str> = .None
+}
+
+// Only declarations from this WITH need to be undone. In particular, a
+// table used before the nested WITH keeps its original graph owner.
+priv struct QueryCteBinding {
+    priv name: str
+    priv previous: Option<Relation>
+    priv owner: Option<str>
+}
+
+priv fn query_close_with(mut ctx: Context, move bindings: Vec<QueryCteBinding>) {
+    while bindings.try_pop() is .Some(binding) {
+        let name = binding.name
+        let current = ctx.ctes.remove(name)
+        if binding.previous is .Some(outer) {
+            ctx.ctes.insert(outer.canonical.clone(), move outer)
+        } else if current is .Some(completed) {
+            ctx.completed_ctes.push(move completed)
+        }
+        if binding.owner is .Some(id) { ctx.table_node_ids.insert(name, move id) }
+        else { let _ = ctx.table_node_ids.remove(name) }
+    }
 }
 
 priv fn query_cte_open(tokens: Vec<Token>, name: u64, end: u64) -> u64 {
@@ -16,10 +41,39 @@ priv fn query_cte_open(tokens: Vec<Token>, name: u64, end: u64) -> u64 {
     if i < end && tokens[i].text == "(" { i } else { end }
 }
 
-priv fn query_cte_node(mut ctx: Context, tokens: Vec<Token>, raw: str,
+// A FROM alias can supply the first explicit names for an earlier CTE.
+// Find those lists before building the definition's output nodes. Record
+// the use offset so an identically named physical input in the CTE itself
+// cannot change how its projection is represented.
+priv fn query_cte_lists(t: Vec<Token>, declarations: Vec<CteRange>, end: u64, reg: Registry) -> Map<str, u64> {
+    let lists: Map<str, u64> = []
+    if reg.dialect != "postgres" || declarations.is_empty() { return lists }
+    let level = t[declarations[0].name].depth
+    let scope = level
+    for i in declarations[0].query.end..end {
+        if t[i].depth < scope { scope = t[i].depth }
+        // A nested WITH owns a separate set of declarations.
+        if t[i].depth > level && t[i].word("WITH") && t[i - 1].text == "(" { scope = t[i].depth }
+        if scope != level || !t[i].ident() || !(t[i - 1].upper is "FROM" | "JOIN" | ",") { continue }
+        let alias = if i + 1 < end && t[i + 1].word("AS") { i + 2 } else { i + 1 }
+        if alias + 1 >= end || !t[alias].ident() || t[alias + 1].text != "(" { continue }
+        let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect: reg.dialect }
+        let .Ok(factor) = try val_factor(mut p) else { continue }
+        if factor.alias is .Some(names) && names.start == i + 1 && names.end > alias + 3 {
+            lists.insert(normalize_identifier(reg, rel_table_name(t, i, i + 1, reg.dialect)), i)
+        }
+    }
+    lists
+}
+
+priv fn query_cte_node(mut ctx: Context, tokens: Vec<Token>, raw: str, definition: u64,
                        anchors: Vec<u64>, mut next: u64) -> str {
+    let id = relation_scoped_id(ctx, "cte", raw)
+    if ctx.reg.dialect != "generic" && ctx.node_index.contains(id) {
+        id = scoped_id("cte", ctx.index, "${raw}::scope_${tokens[definition].start}")
+    }
     let node = Node {
-        id: scoped_id("cte", ctx.index, raw)
+        id
         node_type: "cte"
         label: raw.clone()
         qualified_name: .Some(raw.clone())
@@ -53,30 +107,184 @@ priv fn query_cte_node(mut ctx: Context, tokens: Vec<Token>, raw: str,
     add_node(mut ctx, move node)
 }
 
-/// Register every definition before walking the first body. This lets a
-/// recursive reference (or a reference to a later CTE) reuse its node.
-priv fn query_with(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+/// Allocate definition nodes in source order. A nonrecursive declaration
+/// can read a physical table of the same name before it becomes visible.
+priv fn query_with(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                   mut bindings: Vec<QueryCteBinding>) -> (u64, bool) {
     let items: Vec<QueryCte> = []
     let anchors: Vec<u64> = []
     let next: u64 = 0
-    let (body, declarations) = query_with_ranges(tokens, start, end, ctx.reg.dialect)
+    let scalars: Vec<Span> = []
+    let (body, declarations) = query_with_items(tokens, start, end, ctx.reg.dialect, mut scalars)
+    let recursive = !declarations.is_empty() && declarations[0].name > start + 1 &&
+        tokens[start + 1].word("RECURSIVE")
+    let duck = ctx.reg.dialect == "duckdb"
+    // MySQL permits self-reference with RECURSIVE but never makes later
+    // declarations visible. MariaDB, PostgreSQL and BigQuery permit
+    // forward references with RECURSIVE. DuckDB binds its seed first.
+    let mysql = ctx.reg.dialect == "mysql"
+    let ordered = duck || mysql || !recursive &&
+        (ctx.reg.dialect == "mariadb" || (dialect_family(ctx.reg.dialect) is "postgres" | "bigquery"))
+    let local = ctx.reg.dialect != "generic" && (ctx.query_depth > 1 || !ctx.scopes.is_empty())
+    let inherited: Map<str, str> = Map.new()
+    if local && !declarations.is_empty() && ctx.reg.case_sensitivity != "exact" {
+        for name in ctx.ctes.keys_view() {
+            inherited.insert(normalize_identifier(ctx.reg, name), name.clone())
+        }
+    }
+    if !scalars.is_empty() {
+        // Scalar WITH expressions are shared by the CTEs and all set operands.
+        // Keep them separate from SELECT-local aliases and pop them together.
+        push_scope(mut ctx)
+    }
     for cte in declarations {
         let raw = ""
-        fmt_literal(mut raw, tokens[cte.name], ctx.reg.dialect)
+        let unicode = tokens[cte.name].kind == "quoted" && val_unicode_token(tokens[cte.name], ctx.reg.dialect)
+        let spark = rel_spark_alias(tokens, cte.name, ctx.reg.dialect)
+        if spark is .Some(name) { raw = name.clone() }
+        else if unicode { raw = rel_unicode_identifier(tokens, cte.name, ctx.reg.dialect) }
+        else { fmt_literal(mut raw, tokens[cte.name], ctx.reg.dialect) }
         if items.is_empty() {
             // A singleton may stop at its first matching WITH, without
             // scanning unrelated subsequent set operands for comma anchors.
-            anchors = query_cte_anchors(ctx, tokens, if declarations.len() > 1 { "" } else { raw })
+            anchors = query_cte_anchors(ctx, tokens, cte.name, if declarations.len() > 1 { "" } else { raw })
         }
-        let id = query_cte_node(mut ctx, tokens, raw, anchors, mut next)
-        ctx.ctes.insert(raw.clone(), Relation { canonical: raw.clone(), kind: "cte", id: id.clone() })
-        items.push(QueryCte { name: move raw, query: cte.query, id })
+        let id = query_cte_node(mut ctx, tokens, raw, cte.name, anchors, mut next)
+        let after = if cte.columns.start < cte.columns.end { cte.columns.end + 1 } else { cte.columns.end }
+        let keyed = after + 1 < cte.query.start && tokens[after].word("USING") && tokens[after + 1].word("KEY")
+        // The text-based span search assumes a plain name, optional
+        // column list and AS. Use the parsed group for other headers.
+        let spark_header = ctx.reg.dialect == "sparksql" && after < cte.query.start &&
+            (tokens[after].upper is "MAX" | "(")
+        if (unicode || spark.is_some() || spark_header || keyed || cte.query.start == cte.name + 2) && cte.query.end < end &&
+            ctx.node_index.lookup(id) is .Some(index) {
+            if unicode || spark.is_some() {
+                let span = tokens[cte.name].span()
+                if spark.is_some() {
+                    span.end = tokens[expr_identifier_end(tokens, cte.name, cte.query.start, ctx.reg.dialect, true) - 1].end
+                }
+                ctx.nodes[index].span = .Some(span)
+                ctx.nodes[index].name_spans = [span]
+                ctx.span_search_cursor = span.end
+            }
+            ctx.nodes[index].body_span = .Some(Span {
+                start: tokens[cte.query.start - 1].start, end: tokens[cte.query.end].end
+            })
+        }
+        let hidden: Option<str> = .None
+        if local {
+            let key = inherited.lookup(normalize_identifier(ctx.reg, raw)) ?? raw.clone()
+            if key != raw { hidden = .Some(key.clone()) }
+            bindings.push(QueryCteBinding {
+                name: raw.clone(), previous: ctx.ctes.lookup(key), owner: ctx.table_node_ids.lookup(raw)
+            })
+        }
+        if !ordered {
+            if hidden is .Some(key) { let _ = ctx.ctes.remove(key) }
+            ctx.ctes.insert(raw.clone(), Relation { canonical: raw.clone(), kind: "cte", id: id.clone() })
+        }
+        let accumulated = keyed || duck && recursive
+        items.push(QueryCte { name: move raw, columns: cte.columns, query: cte.query, id, accumulated, hidden })
     }
+    // In MariaDB a subquery's WITH definitions cannot refer to CTEs
+    // inherited from an enclosing SELECT. Its main query can. A WITH
+    // directly inside another definition still sees earlier siblings.
+    let outer: Vec<QueryCteBinding> = []
+    if ctx.reg.dialect == "mariadb" && !ctx.scopes.is_empty() && !ctx.ctes.is_empty() {
+        let names: Set<str> = []
+        for item in items {
+            let _ = names.insert(item.name.clone())
+            if item.hidden is .Some(key) { let _ = names.insert(key.clone()) }
+        }
+        for key in move ctx.ctes.keys() {
+            // Shadowed names already have a binding. A recursive name
+            // now points to its new declaration and must remain visible.
+            if names.contains(key) {
+                if ordered { let _ = ctx.ctes.remove(key) }
+            } else {
+                outer.push(QueryCteBinding {
+                    previous: ctx.ctes.remove(key), owner: ctx.table_node_ids.lookup(key), name: key
+                })
+            }
+        }
+    }
+    for item in scalars {
+        let .Some(index) = query_scalar_alias(tokens, item) else {
+            query_clause_queries(mut ctx, tokens, QueryRange { start: item.start, end: item.end }, .None)
+            continue
+        }
+        let name = projection_alias_name(tokens[index], ctx.reg.dialect)
+        let stop = index - 1
+        let refs = column_refs_with_warning(mut ctx, tokens, item.start, stop)
+        let sources = column_expand_refs(ctx, move refs)
+        rel_scalar_inputs(mut ctx, tokens, item.start, stop, mut sources)
+        column_bind_alias(mut ctx, .None, name, move sources)
+    }
+    let lists = query_cte_lists(tokens, declarations, end, ctx.reg)
     for item in move items {
-        let columns = analyze_query(mut ctx, tokens, item.query.start, item.query.end, .Some(item.id.clone()))
+        if mysql && recursive {
+            if item.hidden is .Some(key) { let _ = ctx.ctes.remove(key) }
+            ctx.ctes.insert(item.name.clone(), Relation { canonical: item.name.clone(), kind: "cte", id: item.id.clone() })
+        }
+        // A writable CTE can name its own physical target. The CTE is
+        // visible to subsequent reads only after its RETURNING projection.
+        if item.query.start < item.query.end && (dialect_family(ctx.reg.dialect) is "postgres" | "duckdb") &&
+            tokens[item.query.start].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE" {
+            let _ = ctx.ctes.remove(item.name)
+        }
+        let column_names = if item.columns.start < item.columns.end {
+            rel_alias_columns(tokens, item.columns.start - 1, item.columns.end, ctx.reg.dialect)
+        } else { [] }
+        let labelled = duck || !column_names.is_empty() || !lists.is_empty() &&
+            (lists.lookup(normalize_identifier(ctx.reg, item.name)) ?? 0) > item.query.end
+        let columns = if item.accumulated { query_accumulated_cte(mut ctx, tokens, item, column_names) }
+            else { query_result(mut ctx, tokens, item.query.start, item.query.end,
+                .Some(item.id.clone()), !recursive, labelled) }
+        if ordered && item.hidden is .Some(key) { let _ = ctx.ctes.remove(key) }
+        let cte = Relation { canonical: item.name.clone(), kind: "cte", id: item.id, columns }
+        if !column_names.is_empty() || duck && !item.accumulated {
+            rel_projection_labels(mut ctx, tokens, item.query.start, item.query.end, mut cte, column_names)
+            cte.column_names = move column_names
+        }
+        ctx.ctes.insert(item.name, move cte)
+    }
+    query_close_with(mut ctx, move outer)
+    (body, !scalars.is_empty())
+}
+
+// Recursion can expose a second name for the accumulated rows, but
+// only in the recursive term. The seed and the enclosing query can still
+// refer to a real table or a separate CTE with the same spelling.
+priv fn query_accumulated_cte(mut ctx: Context, t: Vec<Token>, item: QueryCte,
+                              names: Vec<str>) -> Vec<OutputColumn> {
+    let q = item.query
+    let target: Option<str> = .Some(item.id.clone())
+    let p = ValParser { t: t.view_of()[..q.end], i: q.start, sql: "", dialect: ctx.reg.dialect }
+    if (try val_set_operand(mut p)).is_err() || val_key(p) != "UNION" {
+        return analyze_query(mut ctx, t, q.start, q.end, target)
+    }
+    let split = p.i
+    if (val_set_operator(mut p) ?? .None).is_none() { return analyze_query(mut ctx, t, q.start, q.end, target) }
+    let outputs = analyze_query(mut ctx, t, q.start, split, target)
+    if ctx.reg.dialect == "duckdb" {
+        if item.hidden is .Some(name) { let _ = ctx.ctes.remove(name) }
         ctx.ctes.insert(item.name.clone(), Relation {
-            canonical: item.name, kind: "cte", id: item.id, columns
+            id: item.id.clone(), canonical: item.name.clone(), kind: "cte"
+            columns: outputs.clone(), column_names: names.clone()
         })
     }
-    body
+    let key = if ctx.reg.dialect == "clickhouse" { "${unquote(item.name)}_settled" }
+        else { "recurring.${item.name}" }
+    let previous = ctx.ctes.lookup(key)
+    let owner = ctx.table_node_ids.lookup(key)
+    ctx.ctes.insert(key.clone(), Relation {
+        id: item.id.clone(), canonical: key.clone(), kind: "cte"
+        columns: outputs.clone(), column_names: names.clone()
+    })
+    outputs.append_move(analyze_query(mut ctx, t, p.i, q.end, target))
+    if previous is .Some(other) { ctx.ctes.insert(key.clone(), move other) }
+    else { let _ = ctx.ctes.remove(key) }
+    if owner is .Some(id) { ctx.table_node_ids.insert(key.clone(), move id) }
+    else { let _ = ctx.table_node_ids.remove(key) }
+    move outputs
 }

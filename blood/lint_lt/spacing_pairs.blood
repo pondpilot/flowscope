@@ -1,8 +1,64 @@
 namespace flowscope
 
-// Tight and Single allow a line break, whereas Join and Inline replace it.
+// The inline variants remove physical line breaks while applying the
+// matching horizontal policy (any, touch or single).
 @derive(Copy)
-priv enum LtSpace { Skip, Tight, Join, Single, Inline }
+priv enum LtSpace { Skip, KeepInline, Tight, Join, Single, Inline }
+
+// Hive and Spark accept arbitrary text after a single assignment. SET VAR and
+// SET VARIABLE instead have a separate name followed by a SQL expression.
+// A parenthesized list or function argument list still has SQL spacing.
+@derive(Copy)
+priv struct LtSqlSetting {
+    priv value: u64 = 0
+    priv end: u64 = 0
+    priv raw_end: u64 = 0
+    priv dotted_end: u64 = 0
+    priv file_start: u64 = 0
+    priv file_end: u64 = 0
+}
+
+priv fn lt_sql_setting(t: [Token], dialect: str) -> LtSqlSetting {
+    // A Flink property can contain hyphens in either the key or the
+    // value. Spacing the apparent arithmetic changes the setting. Keep
+    // diagnostics but leave that assignment intact, including its '='.
+    if dialect == "flink" && !t.is_empty() && (t[0].upper is "SET" | "RESET") {
+        let end: u64 = 1
+        let opaque = false
+        while end < t.len() && t[end].upper != ";" {
+            if t[end].text is "-" | "/" | ":" | "+" { opaque = true }
+            end += 1
+        }
+        return if opaque { LtSqlSetting { end } } else { LtSqlSetting {} }
+    }
+    if !(dialect is "sparksql" | "databricks" | "hive") || t.len() < 3 { return LtSqlSetting {} }
+    let set: u64 = 0
+    if dialect != "hive" && t[0].word("EXPLAIN") {
+        set = if t[1].upper is "EXTENDED" | "CODEGEN" | "COST" | "FORMATTED" | "LOGICAL" { 2 } else { 1 }
+    }
+    if !t[set].word("SET") || set + 1 >= t.len() || !t[set + 1].ident() { return LtSqlSetting {} }
+    let i = set + 2
+    if dialect == "hive" && i + 1 < t.len() && t[i].text == ":" && t[i + 1].ident() { i += 2 }
+    while i + 1 < t.len() && (t[i].text is "." | "-") && t[i + 1].ident() { i += 2 }
+    if i == t.len() || t[i].text == ";" { return LtSqlSetting { value: i + 1 } }
+    if i + 1 >= t.len() || t[i].text != "=" { return LtSqlSetting {} }
+    let value = i + 1
+    let end = value
+    while end < t.len() && t[end].upper != ";" { end += 1 }
+    let first = value
+    if first < end && t[first].ident() {
+        first += 1
+        while first + 1 < end && t[first].text == "." && t[first + 1].ident() { first += 2 }
+    }
+    let bracketed = first < end && t[first].text == "(" && lt_close(t, first) + 1 == end
+    let dotted = first == end && first > value + 1
+    let dotted_end = if dotted { end } else { 0 }
+    let raw_end = if dialect == "hive" || dotted || (bracketed && first > value) ||
+        lt_spark_literal(t[value..end], dialect) { 0 } else { end }
+    if bracketed || first == end || end == value + 1 { end = value }
+    let (file_start, file_end) = lt_spark_file(t, value, raw_end)
+    LtSqlSetting { value, end, raw_end, dotted_end, file_start, file_end }
+}
 
 priv fn lt_binary(op: str) -> bool {
     match op {
@@ -25,12 +81,69 @@ priv fn lt_arrow(op: str) -> bool {
     }
 }
 
+// SQLFluff represents the pieces of some comparison operators separately.
+// Keep the lexer token intact when editing either side or moving the operator.
+priv fn lt_comparison(op: str, dialect: str) -> bool {
+    if (dialect is "mssql" | "fabric") && (op is "!<" | "!>") { return true }
+    if dialect is "postgres" | "redshift" {
+        if op is "<=>" | "~=" { return false }
+        if op is "&&" | "&<" | "&>" | "-|-" | "^@" { return true }
+    }
+    lt_compare(op)
+}
+
+// Some dialects expose a complete comparison segment at both edges.
+// Other dialects use the first and last raw symbols as their anchors.
+priv fn lt_atomic_comparison(op: str, dialect: str) -> bool {
+    (op == "==" && (dialect is "sqlite" | "duckdb" | "sparksql" | "databricks" | "clickhouse")) ||
+        (op == "<=>" && (dialect is "sparksql" | "databricks"))
+}
+
+priv fn lt_like_symbol(op: str) -> bool {
+    op is "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*"
+}
+
+// DuckDB's glob and SQLFluff's SQLite LIKE spelling can span two
+// lexer tokens. A space between them, or two leading complements
+// in SQLite, makes them separate operators.
+priv fn lt_split_like(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || i + 1 >= t.len() || t[i + 1].text != "~" || t[i].end != t[i + 1].start { return false }
+    (dialect == "duckdb" && t[i].text == "~~") ||
+        (dialect == "sqlite" && t[i].text == "~" && !lt_operand_position(t, i))
+}
+
+// Reuse the parser's operator alphabet, including PostgreSQL extensions.
+// A prefix (e.g. ~x) or the name inside OPERATOR(schema.symbol) is not
+// an infix expression. The two gaps around those have different rules.
+priv fn lt_dialect_infix(tokens: [Token], i: u64, dialect: str) -> bool {
+    let op = tokens[i]
+    if op.kind != "operator" || i == 0 || i + 1 >= tokens.len() { return false }
+    if lt_like_symbol(op.text) {
+        return !lt_prefix_sign(tokens, i, dialect) && !lex_named_operator(tokens, i)
+    }
+    if dialect == "bigquery" { return op.text == "|>" }
+    if dialect == "duckdb" { return op.text is "<->" | "**" | "//" | "^@" }
+    if lt_mysql_boolean(op.text, dialect) { return true }
+    if dialect == "oracle" || dialect == "teradata" { return op.text == "**" }
+    if op.text == "@" && (dialect_family(dialect) is "postgres" | "redshift") {
+        return !lt_call_operand(tokens, i, dialect) && !lex_named_operator(tokens, i)
+    }
+    if !(dialect is "postgres" | "redshift") { return false }
+    if op.text is "::" | ":" | "!" | "=>" | ":=" | "|/" | "||/" | "!!" | "*" | "+" | "-" { return false }
+    if (op.text is "~" | "?" | "#") && lt_operand_position(tokens, i) { return false }
+    if lex_named_operator(tokens, i) { return false }
+    // These extension operators are understood by the layout grammar.
+    // An arbitrary user-defined operator may instead be prefix or postfix.
+    fmt_precedence(op.upper, dialect) > 0 || (op.text is "<#>" | "<+>" | "<%" | "%>" |
+        "<<%" | "%>>" | "<<->" | "<->>" | "<<<->" | "<->>>" | "&&&" | "|=|" | "<<->>" | "<<#>>")
+}
+
 priv fn lt_unary_prefix(word: str) -> bool {
     match word {
         "," | "(" | "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" |
         "SELECT" | "WHERE" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "ON" |
-        "SET" | "CASE" | "BETWEEN" | "IN" | "VALUES" | "INTERVAL" | "YEAR" |
-        "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "RETURN" | "RETURNS" => true,
+        "SET" | "CASE" | "BETWEEN" | "IN" | "VALUES" | "INTERVAL" |
+        "RETURN" | "RETURNS" => true,
         _ => false,
     }
 }
@@ -56,23 +169,11 @@ priv fn lt_paren_keyword(word: str) -> bool {
     }
 }
 
-priv fn lt_into_target(tokens: [Token], at: u64, command: str) -> bool {
-    let cursor = at
-    let limit: u64 = if command == "INSERT" { 16 } else { 64 }
-    while cursor > 0 && at - cursor <= limit {
-        cursor -= 1
-        let t = tokens[cursor]
-        if t.word("INTO") { return cursor > 0 && tokens[cursor - 1].word(command) }
-        if command == "INSERT" {
-            if t.text != "." && t.kind != "word" { return false }
-        } else {
-            match t.upper {
-                "FROM" | "SELECT" | "WHERE" | "JOIN" | "ON" | "HAVING" | ";" | "," | "(" | ")" => return false,
-                _ => (),
-            }
-        }
-    }
-    false
+priv fn lt_into_target(tokens: [Token], start: u64) -> bool {
+    // The target is the qualified name immediately following INTO. A
+    // later SELECT function, e.g. INSERT INTO t SELECT now(), is not a
+    // column list even if intervening tokens are all words.
+    start >= 2 && tokens[start - 1].word("INTO") && (tokens[start - 2].upper is "INSERT" | "REPLACE" | "COPY")
 }
 
 priv fn lt_name_prefix(tokens: [Token], at: u64) -> u64 {
@@ -96,14 +197,43 @@ priv fn lt_ddl_target(tokens: [Token], start: u64) -> bool {
     }
 }
 
-priv fn lt_before_paren(tokens: [Token], i: u64, dialect: str) -> LtSpace {
+priv fn lt_before_paren(tokens: [Token], i: u64, dialect: str, config: LtSpacing, ctx: LtNameContext) -> LtSpace {
     let left = tokens[i]
+    // A BigQuery STRUCT literal can break between its type and value.
+    // In contrast, the name of a function stays with its arguments.
+    if dialect == "bigquery" && left.word("STRUCT") && lt_operand_position(tokens, i) { return .Tight }
+    if dialect != "generic" && lt_bracket_name(left, dialect) {
+        return match lt_bracket_role(tokens, i, dialect, ctx) {
+            .Call | .Type | .Parameters | .Constructor => .Join,
+            .Alias => config.alias_columns,
+            .Keyword | .Columns | .Routine | .Procedure | .Word | .SpacedType => .Single,
+        }
+    }
     if left.kind != "word" {
+        if left.text == "(" && dialect != "generic" { return .Tight }
+        if left.text == ")" && (dialect is "snowflake" | "databricks" | "postgres") {
+            let start = lt_group_start(tokens, i)
+            if dialect == "postgres" {
+                if lt_aggregate_signature(tokens, start) { return .Tight }
+            } else if start > 0 && start < tokens.len() && tokens[start - 1].word("IDENTIFIER") {
+                let name = lt_decl_prefix(tokens, lt_name_prefix(tokens, start - 1))
+                if name > 0 && lt_operand_position(tokens, name) { return .Join }
+            }
+        }
         if left.text == ")" || left.text == "]" || left.text == "," ||
             lt_sql_literal(left, dialect) { return .Single }
         return .Skip
     }
-    if dialect == "snowflake" && (left.word("MATCH_RECOGNIZE") || left.word("PATTERN")) { return .Single }
+    if i > 0 {
+        let prev = tokens[i - 1]
+        if left.word("INSERT") && prev.word("THEN") { return .Single }
+        if left.word("LATERAL") && (prev.upper is "FROM" | "," | "JOIN") { return .Single }
+        if left.word("SETS") && prev.word("GROUPING") { return .Single }
+        if (left.upper is "ROLLUP" | "CUBE") && (prev.upper is "BY" | ",") { return .Single }
+        if (left.upper is "REPLACE" | "RENAME" | "EXCLUDE") && lt_after_wildcard(tokens, i) {
+            return .Single
+        }
+    }
     if left.word("EXISTS") {
         if i == 0 { return .Join }
         return match tokens[i - 1].upper {
@@ -113,82 +243,156 @@ priv fn lt_before_paren(tokens: [Token], i: u64, dialect: str) -> LtSpace {
         }
     }
     if left.word("AS") { return .Inline }
-    if lt_paren_keyword(left.upper) || lt_into_target(tokens, i, "INSERT") { return .Single }
-    if completion_keyword(left.upper) { return .Join }
     let start = lt_name_prefix(tokens, i)
-    if (start > 0 && tokens[start - 1].word("REFERENCES")) || lt_into_target(tokens, i, "COPY") {
-        return .Single
-    }
+    if lt_paren_keyword(left.upper) || lt_into_target(tokens, start) { return .Single }
+    if completion_keyword(left.upper) { return .Join }
+    if start > 0 && tokens[start - 1].word("REFERENCES") { return .Single }
     if lt_ddl_target(tokens, start) { return .Skip }
     .Join
 }
 
-priv fn lt_project_hyphen(tokens: [Token], i: u64) -> bool {
-    let dash = if tokens[i].text == "-" { i } else { i + 1 }
-    dash > 0 && dash + 2 < tokens.len() && tokens[dash].text == "-" &&
-        tokens[dash - 1].ident() && tokens[dash + 1].ident() && tokens[dash + 2].text == "."
+priv fn lt_table_path_part(t: Token) -> bool {
+    t.ident() || t.kind == "number" || (t.text is "." | "-")
 }
 
-// FROM in a scalar expression (EXTRACT, IS DISTINCT FROM, etc.) and a
-// projection comma must not turn subtraction into a table name.
-priv fn lt_relation_prefix(tokens: [Token], at: u64) -> bool {
-    let comma = tokens[at].text == ","
-    if !comma && !tokens[at].word("FROM") {
-        return tokens[at].upper is "JOIN" | "INTO" | "UPDATE" | "TABLE" | "MERGE" | "USING"
+// BigQuery can split a dashed name into words, numeric suffixes and
+// periods, including a period in the number itself. Only an uninterrupted
+// target path can introduce a column list. In x-f(y), f is still a call.
+priv fn lt_bigquery_target(t: [Token], at: u64) -> bool {
+    let first = at
+    while first > 0 && t[first - 1].end == t[first].start && lt_table_path_part(t[first - 1]) {
+        first -= 1
     }
-    if !comma && at > 0 && tokens[at - 1].word("DISTINCT") { return false }
-    let depth = tokens[at].depth
-    if !comma && depth == 0 { return true }
-    let i = at
-    while i > 0 {
-        i -= 1
-        let t = tokens[i]
-        if t.depth < depth { break }
-        if t.depth != depth { continue }
-        if t.word("SELECT") { return !comma }
-        if lt_target_boundary(t) { return comma && t.word("FROM") }
-    }
-    false
+    if !t[first].ident() { return false }
+    let prefix = lt_decl_prefix(t, first)
+    prefix > 0 && ((t[prefix - 1].upper is "TABLE" | "VIEW" | "INTO" | "REFERENCES") ||
+        lt_load_overwrite(t, prefix - 1) ||
+        (prefix == 1 && t[0].word("INSERT")))
+}
+
+priv fn lt_load_overwrite(t: [Token], i: u64) -> bool {
+    i >= 2 && t[i].word("OVERWRITE") && t[i - 1].word("DATA") && t[i - 2].word("LOAD")
 }
 
 // A Snowflake stage or BigQuery table path can contain punctuation that
-// looks like an operator. Remember its end while visiting adjacent pairs.
-priv fn lt_compact_path_end(tokens: [Token], first: u64, dialect: str) -> u64 {
-    let stage = dialect == "snowflake"
-    if stage {
-        if tokens[first].text != "@" { return first }
-    } else if first == 0 || !tokens[first].ident() ||
-        (tokens[first - 1].kind != "word" && tokens[first - 1].text != ",") {
-        return first
-    }
+// looks like an operator. Recognize it before measuring or changing gaps.
+priv fn lt_compact_path_end(tokens: [Token], first: u64, stage: bool) -> u64 {
     let end = first + 1
     let dashed = false
     while end < tokens.len() && tokens[end].start == tokens[end - 1].end {
         let t = tokens[end]
+        if stage && t.kind == "stage_path" { return end + 1 }
         if t.text == "-" { dashed = true }
-        else if !t.ident() && t.kind != "number" && t.text != "." &&
+        else if !lt_table_path_part(t) &&
             !(stage && (t.text is "@" | "~" | "%" | "/" | "+")) { break }
         end += 1
     }
-    if stage || (dashed && lt_relation_prefix(tokens, first - 1)) { end } else { first }
+    if stage || dashed { end } else { first }
 }
 
-priv fn lt_path(tokens: [Token], i: u64, dialect: str) -> bool {
-    if dialect != "snowflake" && dialect != "clickhouse" && dialect != "databricks" { return false }
-    let slash = if tokens[i].text == "/" { i } else { i + 1 }
-    if tokens[slash].text != "/" { return false }
-    if slash != i && (tokens[i].word("JAR") || tokens[i].word("MODEL")) &&
-        (i == 0 || tokens[i - 1].text != "/") { return false }
-    if !(slash > 0 && tokens[slash - 1].ident()) &&
-        !(slash + 1 < tokens.len() && tokens[slash + 1].ident()) { return false }
-    let limit: u64 = if dialect == "snowflake" { 12 } else { 6 }
-    let first: u64 = if slash > limit { slash - limit } else { 0 }
-    for j in first..slash {
-        if dialect == "snowflake" {
-            if tokens[j].text.starts_with("@") { return true }
-        } else if tokens[j].word("JAR") || tokens[j].word("MODEL") { return true }
+// Match resource commands at a statement boundary. JAR and MODEL are
+// legal column names elsewhere, including as the numerator of a division.
+priv fn lt_resource_start(tokens: [Token], dialect: str) -> u64 {
+    if tokens.len() >= 3 && (dialect is "sparksql" | "databricks") &&
+        (tokens[0].upper is "ADD" | "LIST") &&
+        (tokens[1].upper is "JAR" | "JARS" | "FILE" | "FILES" | "ARCHIVE" | "ARCHIVES") { return 2 }
+    if tokens.len() >= 4 && dialect == "clickhouse" && tokens[0].word("SYSTEM") &&
+        tokens[1].word("RELOAD") && tokens[2].word("MODEL") {
+        if tokens.len() >= 7 && tokens[3].word("ON") && tokens[4].word("CLUSTER") { return 6 }
+        return 3
     }
-    false
+    tokens.len()
+}
+
+priv fn lt_resource_paths(tokens: [Token], dialect: str) -> Vec<Span> {
+    let paths: Vec<Span> = []
+    let first: u64 = 0
+    while first < tokens.len() {
+        let stop = first
+        while stop < tokens.len() && tokens[stop].upper != ";" { stop += 1 }
+        let i = first + lt_resource_start(tokens[first..stop], dialect)
+        while i < stop {
+            let start = tokens[i].start
+            i += 1
+            while i < stop && tokens[i].start == tokens[i - 1].end { i += 1 }
+            paths.push(Span { start, end: tokens[i - 1].end })
+        }
+        first = stop + 1
+    }
+    move paths
+}
+
+@derive(Copy, Eq)
+priv enum LtRelationScope { Other, Select, From }
+
+// SQLite's table_reference accepts a single JSON path after the
+// qualified name. The same arrows in scalar expressions keep spaces.
+priv fn lt_sqlite_path_end(t: [Token], start: u64) -> u64 {
+    if !(val_at(t, start + 1) is "->" | "->>" | ".") { return start }
+    let p = ValParser { t, i: start, sql: "", dialect: "sqlite" }
+    if (try val_sqlite_name(mut p)).is_err() || p.i + 1 >= t.len() ||
+        !(t[p.i].text is "->" | "->>") { return start }
+    let path = t[p.i + 1]
+    if (path.kind is "number" | "string") || (path.upper is "TRUE" | "FALSE" | "NULL") {
+        return p.i + 2
+    }
+    start
+}
+
+// FROM in a scalar expression (EXTRACT, IS DISTINCT FROM, etc.) and a
+// projection comma must not turn subtraction into a table name. A stack
+// keeps the scan linear for long lists of dashed names or expressions.
+priv fn lt_compact_paths(tokens: [Token], dialect: str) -> Vec<Span> {
+    if dialect is "sparksql" | "databricks" | "clickhouse" { return lt_resource_paths(tokens, dialect) }
+    if !(dialect is "snowflake" | "bigquery" | "sqlite") { return [] }
+    let stage = dialect == "snowflake"
+    let sqlite = dialect == "sqlite"
+    let paths: Vec<Span> = []
+    let scopes: Vec<LtRelationScope> = []
+    let scope: LtRelationScope = .Other
+    let relation = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if (stage && t.text == "@") || (!stage && relation && (t.ident() || (sqlite && t.kind == "string"))) {
+            let stop = if sqlite { lt_sqlite_path_end(tokens, i) } else { lt_compact_path_end(tokens, i, stage) }
+            if stop > i + 1 {
+                paths.push(Span { start: t.start, end: tokens[stop - 1].end })
+                relation = false
+                i = stop
+                continue
+            }
+        }
+        if !stage {
+            relation = false
+            match t.upper {
+                "(" => { scopes.push(scope); scope = .Other },
+                ")" => scope = scopes.try_pop() ?? .Other,
+                "SELECT" => scope = .Select,
+                "FROM" if (i == 0 || !tokens[i - 1].word("DISTINCT")) && (t.depth == 0 || scope == .Select) => {
+                    scope = .From
+                    relation = true
+                },
+                "," if scope == .From => relation = true,
+                "JOIN" => relation = true,
+                "OF" if !sqlite && i > 0 && tokens[i - 1].word("REPLICA") => relation = true,
+                "TABLE" | "VIEW" if !sqlite => {
+                    if val_at(tokens, i + 1) == "IF" {
+                        let exists = if val_at(tokens, i + 2) == "NOT" { i + 3 } else { i + 2 }
+                        if val_at(tokens, exists) == "EXISTS" { i = exists }
+                    }
+                    relation = true
+                },
+                "INSERT" | "DELETE" if !sqlite && i == 0 => relation = true,
+                "OVERWRITE" if !sqlite && lt_load_overwrite(tokens, i) => relation = true,
+                "INTO" | "UPDATE" | "REFERENCES" | "MERGE" | "USING" if !sqlite => relation = true,
+                _ if lt_target_boundary(t) && !t.word("FROM") => scope = .Other,
+                _ => (),
+            }
+        }
+        i += 1
+    }
+    move paths
 }
 
 // The lexer groups several sqlparser token kinds as strings. LT01's
@@ -206,18 +410,206 @@ priv fn lt_sql_literal(t: Token, dialect: str) -> bool {
 priv fn lt_value(t: Token, dialect: str) -> bool {
     if t.ident() || lt_sql_literal(t, dialect) { return true }
     if t.kind == "string" && t.text.starts_with("$") {
-        return t.text.len() == 1 || !t.text.ends_with("$")
+        // A PostgreSQL dollar-quoted body is one opaque literal. Its
+        // surrounding whitespace still separates it from AS or LANGUAGE.
+        return dialect == "postgres" || t.text.len() == 1 || !t.text.ends_with("$")
     }
     t.text.starts_with("?") && dialect != "postgres" && dialect != "redshift"
 }
 
-priv fn lt_expected_space(tokens: [Token], i: u64, dialect: str) -> LtSpace {
+// TOP accepts a signed expression in T-SQL. A sign after the count
+// can instead start the first target. In particular, PERCENT and WITH
+// TIES close the modifier, and Snowflake consumes only a numeric count.
+priv fn lt_top_sign(t: [Token], i: u64, dialect: str) -> bool {
+    let prev = t[i - 1]
+    if dialect is "snowflake" | "redshift" {
+        return i >= 3 && prev.kind == "number" && t[i - 2].word("TOP") &&
+            (t[i - 3].upper is "SELECT" | "DISTINCT" | "ALL")
+    }
+    if !(dialect is "mssql" | "fabric" | "teradata") { return false }
+    if prev.word("TOP") {
+        return dialect != "teradata" && (i == 1 || (t[i - 2].upper is "SELECT" | "DISTINCT" | "ALL"))
+    }
+    if !prev.word("PERCENT") && !(prev.word("TIES") && i > 1 && t[i - 2].word("WITH")) { return false }
+    let start = i - 1
+    while start > 0 && t[start - 1].depth >= prev.depth {
+        if t[start - 1].depth == prev.depth && (t[start - 1].upper is "SELECT" | ";" | ",") { break }
+        start -= 1
+    }
+    lt_name_target(t, start, dialect) == i
+}
+
+// Joining adjacent signs can create a comment (--) or a different
+// operator (~~). Only the innermost prefix may touch its operand.
+priv fn lt_prefix_sign(tokens: [Token], i: u64, dialect: str = "") -> bool {
+    if !(tokens[i].text is "-" | "+" | "~") { return false }
+    if i == 0 { return true }
+    let prior = tokens[i - 1]
+    if lt_top_sign(tokens, i, dialect) { return true }
+    // A qualified wildcard is the left operand of arithmetic and LIKE.
+    // T-SQL keeps the multiplication and signed operand interpretation.
+    if prior.text == "*" && i >= 2 && tokens[i - 2].text == "." &&
+        !(dialect is "generic" | "mssql" | "fabric" | "") { return false }
+    if tokens[i].text == "~" && (lt_split_like(tokens, i - 1, dialect) ||
+        (dialect == "duckdb" && prior.text == "*" && i > 1 && !lt_infix_operator(tokens, i - 1, dialect))) {
+        return false
+    }
+    if lt_binary_word(tokens, i - 1, dialect) || lt_comparison_word(tokens, i - 1, dialect) { return true }
+    if i + 1 < tokens.len() && tokens[i + 1].kind == "number" {
+        if dialect == "oracle" && prior.word("EXIT") && i >= 3 && tokens[i - 3].word("WHENEVER") &&
+            (tokens[i - 2].upper is "OSERROR" | "SQLERROR") { return true }
+        if prior.text == ")" && (dialect is "mssql" | "fabric" | "bigquery") {
+            let open = lt_group_start(tokens, i - 1)
+            if open > 0 && open < i && lt_signed_type(tokens, open - 1, i, dialect_family(dialect)) &&
+                lt_sized_literal(tokens, open - 1, dialect).is_some() { return true }
+        }
+        if (tokens[0].upper is "FETCH" | "MOVE") && (i == 1 ||
+            (i == 2 && (prior.upper is "RELATIVE" | "ABSOLUTE" | "FORWARD" | "BACKWARD"))) { return true }
+        if i >= 2 && tokens[i - 2].word("SET") && prior.word("DEADLOCK_PRIORITY") { return true }
+    }
+    if prior.upper is "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" {
+        // Spark compound intervals permit a signed quantity for each
+        // unit. In INTERVAL '1' DAY + INTERVAL '2' HOUR, + is binary.
+        return i > 1 && i + 2 < tokens.len() && (tokens[i - 2].kind is "number" | "string") &&
+            (tokens[i + 1].kind is "number" | "string") && (tokens[i + 2].upper is "YEAR" | "MONTH" | "DAY" |
+                "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND")
+    }
+    if (prior.upper is "MINVALUE" | "MAXVALUE" | "DEFAULT" | "PARTITION" | "LIMIT" | "OFFSET" | "STATISTICS") &&
+        i + 1 < tokens.len() && tokens[i + 1].kind == "number" { return true }
+    if prior.word("WITH") && i > 1 && (tokens[i - 2].upper is "START" | "RESTART") { return true }
+    if prior.text == ")" { return i > 1 && tokens[i - 2].kind == "operator" && lt_after_operator_group(tokens, i) }
+    lt_unary_prefix(prior.upper) || lt_binary(prior.text) || lt_compare(prior.text) || lt_arrow(prior.text) ||
+        (prior.kind == "operator" && (lex_pg_custom_operator(prior) || lt_like_symbol(prior.text) ||
+            (prior.text is "@" | "<->" | "@@" | "&&" | "?&" | "?|" | "@?" | "^@" | "#-" | "**" | "//"))) ||
+        (prior.upper is "*" | "~" | "[" | ":" | "=>" | "DISTINCT" | "ALL" | "BY")
+}
+
+// The name in value:from:field is an accessor, even when its spelling
+// would normally introduce a new SQL operand.
+priv fn lt_snowflake_bind(tokens: [Token], i: u64) -> bool {
+    (i < 2 || !(tokens[i - 2].text is ":" | ".")) &&
+        (lt_operand_position(tokens, i) || (i > 0 && tokens[i - 1].word("INTO")))
+}
+
+// SQL Server recognizes both a single size literal (16MB) and a number
+// followed by a unit keyword (16 MB). FILEGROWTH percentages are two
+// separate segments even when adjacent.
+priv fn lt_mssql_unit(t: [Token], i: u64) -> bool {
+    if i < 2 || i + 1 >= t.len() || t[i].kind != "number" || t[i - 1].text != "=" { return false }
+    let unit = t[i + 1].upper
+    match t[i - 2].upper {
+        "SIZE" | "MAXSIZE" | "FILEGROWTH" | "MAX_MEMORY" | "MAX_EVENT_SIZE" =>
+            unit is "KB" | "MB" | "GB" | "TB",
+        "MAX_DISPATCH_LATENCY" | "MAX_DURATION" => unit is "SECONDS" | "MINUTES" | "HOURS" | "DAYS",
+        _ => false,
+    }
+}
+
+priv fn lt_mssql_trace_flag(t: [Token], i: u64) -> bool {
+    i > 2 && t[0].word("DBCC") && (t[1].upper is "TRACEON" | "TRACEOFF" | "TRACESTATUS") &&
+        t[i].text == "-" && val_at(t, i + 1) == "1"
+}
+
+priv fn lt_expected_space(tokens: [Token], i: u64, dialect: str, config: LtSpacing, ctx: LtNameContext) -> LtSpace {
     let left = tokens[i]
     let right = tokens[i + 1]
     let a = left.text
     let b = right.text
-    if a == "." || b == "." || a == "::" || b == "::" ||
-        (dialect == "snowflake" && (a == ":" || b == ":")) { return .Join }
+    if lt_split_like(tokens, i, dialect) { return .Skip }
+    if lt_split_comparison(left, right, dialect) { return .Tight }
+    if dialect is "mssql" | "fabric" {
+        // An exclamation mark may be a separate raw segment in a
+        // negated comparison, even with trivia inside the operator.
+        if (b == "!" && i + 2 < tokens.len() && (tokens[i + 2].text is "=" | "<" | ">")) ||
+            (a is "!<" | "!>") || (b is "!<" | "!>") { return .Single }
+        // JSON_OBJECT and its aggregate forms bind the key and value.
+        // Statement labels use a different colon at the top level.
+        if left.depth > 0 && (a == ":" || b == ":") { return .Join }
+        if left.word("FROM") && (b is "." | "..") { return .Single }
+        if lt_mssql_trace_flag(tokens, i) { return .Single }
+        if lt_mssql_unit(tokens, i) {
+            return if left.end == right.start { .Tight } else { .Single }
+        }
+    }
+    if dialect == "sqlite" && a == "0" && right.upper.starts_with("X") && left.end == right.start &&
+        right.upper.len() > 1 {
+        for j in 1..right.upper.len() {
+            if !std.text.is_ascii_hexdigit(right.upper.byte(j)) { return .Single }
+        }
+        return .Tight
+    }
+    if dialect == "oracle" {
+        if b == "!" && val_at(tokens, i + 2) == "=" { return .Single }
+        if a == ".." || b == ".." { return .Join }
+        if a == "%" && oracle_attribute_name(right.upper) { return .Tight }
+        if b == "%" && oracle_attribute_name(val_at(tokens, i + 2)) { return .Tight }
+        if a == "&" || b == "&" {
+            // SQL*Plus uses &name for substitution. A quoted literal or
+            // delimited identifier cannot start a substitution variable.
+            let amp = if a == "&" { i } else { i + 1 }
+            if amp > 0 && amp + 1 < tokens.len() && !lt_operand_position(tokens, amp) &&
+                (tokens[amp + 1].text.starts_with("'") || tokens[amp + 1].text.starts_with("\"")) { return .Single }
+            return .Skip
+        }
+        if a == "&&" || b == "&&" { return .Skip }
+        if b == ":" && left.word("INTO") { return .Single }
+        if b == ":" && left.kind == "string" { return .Tight }
+        if a == ":" && i > 0 && tokens[i - 1].kind == "string" { return .Single }
+    }
+    if dialect == "postgres" && b == "(" && left.kind == "operator" && lex_named_operator(tokens, i) {
+        return .Single
+    }
+    if dialect == "exasol" && (a == ".." || b == "..") {
+        // The two tokens in a variadic (...) header form one ellipsis,
+        // while the same double dot in a loop separates two operands.
+        if (a == ".." && b == ".") || (b == ".." && val_at(tokens, i + 2) == ".") { return .Tight }
+        return .Single
+    }
+    if dialect == "db2" && (a is "+" | "-") && i > 0 && (tokens[i - 1].upper is "STARTING" | "ENDING") &&
+        right.kind == "number" { return config.sign_after }
+    if dialect == "hive" && i == 1 && tokens[0].word("SET") && a == "-" && right.word("V") { return .Single }
+    if dialect == "vertica" {
+        if (b == "::" && i + 2 < tokens.len() && tokens[i + 2].text == "!") ||
+            (a == "!" && i > 0 && tokens[i - 1].text == "::") { return .Single }
+    }
+    if dialect is "mysql" | "mariadb" {
+        if a == ":" && (right.upper is "BEGIN" | "LOOP" | "REPEAT" | "WHILE") { return .Single }
+        if b == "@" && (left.kind is "string" | "quoted") && i + 2 < tokens.len() &&
+            (tokens[i + 2].kind is "string" | "quoted") { return .Join }
+        if a == "!" || (b == "!" && !(a is "(" | "[")) { return .Single }
+    }
+    if dialect == "duckdb" {
+        if a == "*" && right.word("COLUMNS") && val_at(tokens, i + 2) == "(" &&
+            (i == 0 || !lt_infix_operator(tokens, i)) { return .Tight }
+    }
+    if (dialect is "athena" | "trino") && (a == ":" || b == ":") { return .Join }
+    if dialect == "snowflake" && (a == ":" || b == ":") {
+        // A bind variable starts an operand. It retains the separator
+        // before its colon, unlike an object accessor or JSON key.
+        if b == ":" && lt_snowflake_bind(tokens, i + 1) {
+            return if a is "(" | "[" { .Tight } else { .Single }
+        }
+        if a == ":" && i > 0 && tokens[i - 1].kind == "string" &&
+            !tokens[i - 1].text.starts_with("$") { return .Single }
+        return .Join
+    }
+    if (dialect is "duckdb" | "clickhouse" | "ansi") && (a == ":" || b == ":") {
+        if b == ":" && (a == "," || a == "(" || lt_operand_position(tokens, i + 1)) { return .Skip }
+        if a == ":" && (i == 0 || lt_operand_position(tokens, i)) { return .Skip }
+        return if a == ":" { .Single } else { .Tight }
+    }
+    if (a == "[" || b == "]") && dialect != "generic" { return .Tight }
+    if lt_prefix_sign(tokens, i, dialect) {
+        if right.kind == "operator" { return .Skip }
+        return if a == "~" { config.tilde_after } else { config.sign_after }
+    }
+    if (dialect is "databricks" | "sparksql") && b == "?" &&
+        i + 2 < tokens.len() && tokens[i + 2].text == "::" { return .Join }
+    if dialect == "bigquery" && b == "." && (left.kind is "string" | "number") { return .Tight }
+    if a == ")" && b == "." && (dialect is "bigquery" | "mssql") { return .Tight }
+    if a == "." && ((dialect == "athena" && b != "*") || (dialect == "oracle" && b == "*")) { return .Tight }
+    if dialect != "generic" && (b == "::" || (b == "." && !(dialect is "mssql" | "oracle"))) { return .Tight }
+    if a == "." || b == "." || a == "::" || b == "::" { return .Join }
     if (b == "=" && (a == ">" || a == "<" || a == "<>" || a == "!=")) ||
         (a == "<" && b == ">") { return .Join }
     if dialect == "mssql" && b == "=" {
@@ -226,23 +618,55 @@ priv fn lt_expected_space(tokens: [Token], i: u64, dialect: str) -> LtSpace {
             _ => (),
         }
     }
-    if b == "(" { return lt_before_paren(tokens, i, dialect) }
+    // Multiplication is an infix operator. Projection wildcards, COUNT(*)
+    // and qualified stars are operands and follow bracket and dot spacing.
+    if dialect != "generic" {
+        if dialect == "bigquery" && a == "*" && (right.upper is "EXCEPT" | "REPLACE") &&
+            lt_chained_access(tokens, lt_name_prefix(tokens, i)) { return .Tight }
+        if (a == "*" && !(b is "," | ")" | "]" | ";")) ||
+            (b == "*" && a != "(" && a != ".") { return .Single }
+        if (b == "(" || b == "[") && (lt_binary(a) || lt_compare(a) || lt_arrow(a) ||
+            lt_binary_word(tokens, i, dialect) || lt_comparison_word(tokens, i, dialect) ||
+            lt_dialect_infix(tokens, i, dialect)) { return .Single }
+    }
+    if b == "(" { return lt_before_paren(tokens, i, dialect, config, ctx) }
     if a == ")" {
+        if dialect == "postgres" && (right.word("SEARCH") || right.word("CYCLE")) { return .Inline }
         return match b {
+            "[" if dialect != "generic" => .Join,
             "[" | "]" | "," | ")" => .Tight,
             ";" => .Skip,
             _ => .Single,
         }
     }
-    if b == "[" { return if lt_bracket_type(left.upper) { .Single } else { .Tight } }
-    if a == "]" { return if b == ")" { .Tight } else { .Single } }
+    if b == "[" {
+        if dialect == "bigquery" && i > 0 && tokens[i - 1].text == "." && left.ident() { return .Join }
+        if (left.upper is "SELECT" | "AS" | "THEN" | "ELSE" | "WHEN" | "," | "=" | "IN" | "WITH" |
+            "DEFAULT" | "JOIN") || (dialect == "flink" && (left.upper is "ARRAY" | "MAP" | "MULTISET")) ||
+            (a == "]" && dialect == "redshift") || (dialect == "impala" && i + 2 < tokens.len() &&
+                (tokens[i + 2].upper is "SHUFFLE" | "NOSHUFFLE" | "CLUSTERED" | "NOCLUSTERED")) { return .Single }
+        if dialect == "postgres" {
+            if lt_aggregate_signature(tokens, ctx.open) { return .Single }
+            if lt_bracket_type(left.upper) { return .Tight }
+        }
+        if lt_bracket_type(left.upper) { return .Single }
+        return if dialect != "generic" && !left.word("ARRAY") { .Join } else { .Tight }
+    }
+    if a == "]" { return if b is ")" | "]" | "," | ";" { .Tight } else { .Single } }
     if b == "," { return .Tight }
-    if a == "," { return .Single }
+    if a == "," { return if b == ")" && dialect != "generic" { .Tight } else { .Single } }
     if a == ";" || b == ";" { return .Skip }
     if a == "(" || b == ")" { return .Tight }
-    if dialect == "bigquery" && lt_project_hyphen(tokens, i) { return .Tight }
-    if lt_path(tokens, i, dialect) { return .Join }
+    if dialect != "generic" && (a == "=>" || b == "=>") { return .Single }
+    if (dialect is "duckdb" | "ansi" | "snowflake" | "bigquery") && (a == "{" || b == "}" || a == "}" || b == "{") {
+        return .Single
+    }
+    if dialect == "duckdb" && (a == "!" || b == "!") { return .Single }
+    if dialect == "clickhouse" && (a == "?" || b == "?") { return .Single }
+    if dialect != "generic" && (lt_dialect_infix(tokens, i, dialect) ||
+        lt_dialect_infix(tokens, i + 1, dialect)) { return .Single }
     if lt_binary(a) || lt_binary(b) {
+        if dialect != "generic" && (b == "+" || b == "-") { return .Single }
         if (b == "+" || b == "-") && lt_unary_prefix(left.upper) { return .Skip }
         if (a == "+" || a == "-") && (i == 0 || lt_unary_prefix(tokens[i - 1].upper)) { return .Skip }
         return .Single

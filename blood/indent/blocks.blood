@@ -1,0 +1,580 @@
+namespace flowscope
+
+// Routine bodies are a document-level scope. A semicolon ends an action,
+// but only an END (possibly named or labelled) closes its enclosing block.
+@derive(Copy, Eq)
+priv enum IndentBlockKind { Declarations, Begin, Conditional, Loop, Case, Exception, CompoundTrigger }
+
+@derive(Copy)
+priv struct IndentContinuation {
+    trigger: u64
+    first: u64
+    through_end: bool = false
+}
+
+@derive(Copy)
+priv enum IndentPending {
+    None
+    Condition(IndentContinuation)
+    Branch(u64, u64)
+}
+
+@derive(Copy)
+priv struct IndentBlock {
+    kind: IndentBlockKind
+    base: u64
+    restore: u64
+    // First action after BEGIN, THEN or a loop introducer. When it
+    // starts a new line the matching END must release that margin.
+    body: u64 = 0
+    pending: IndentPending = .None
+}
+
+priv struct IndentScript {
+    level: u64 = 0
+    stack: Vec<IndentBlock> = []
+    // T-SQL ELSE binds to the nearest unmatched IF at the same block
+    // depth. A statement terminator can precede it.
+    conditions: Vec<IndentTsqlCondition> = []
+}
+
+priv fn indent_push(mut script: IndentScript, kind: IndentBlockKind, base: u64, body: u64 = 0,
+                    flat: bool = false) {
+    script.stack.push(IndentBlock { kind, base, restore: script.level, body: if flat { 0 } else { body } })
+    script.level = if flat { base } else { base + 1 }
+}
+
+priv fn indent_top(script: IndentScript) -> Option<IndentBlock> {
+    if script.stack.is_empty() { .None } else { .Some(script.stack[script.stack.len() - 1]) }
+}
+
+priv fn indent_pop(mut script: IndentScript) {
+    if script.stack.try_pop() is .Some(previous) { script.level = previous.restore }
+    while !script.conditions.is_empty() && script.conditions[script.conditions.len() - 1].depth > script.stack.len() {
+        let _ = script.conditions.try_pop()
+    }
+}
+
+priv fn indent_routine(mut plan: IndentLayout, first: u64, end: u64, base: u64, mut script: IndentScript) -> u64 {
+    let mysql = plan.dialect is "mysql" | "mariadb"
+    let declared = plan.dialect is "oracle" | "exasol"
+    let i = first
+    if plan.t[first].upper is "CREATE" | "ALTER" | "DEFINE" {
+        i = indent_object_kind(plan, first, end)
+    }
+    if i == end { return first }
+    if plan.t[i].word("MEMBER") || plan.t[i].word("STATIC") { i += 1 }
+    if i < end && plan.dialect == "snowflake" && (plan.t[first].upper is "CREATE" | "DEFINE") &&
+        (plan.t[i].upper is "TASK" | "ALERT") {
+        let options = indent_after_name(plan, i + 1, end)
+        let alert = plan.t[i].word("ALERT")
+        indent_expr(mut plan, first, options, base, 0)
+        return indent_task(mut plan, options, end, base, alert, mut script)
+    }
+    if i == end || !(plan.t[i].upper is "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "EVENT" | "PACKAGE" | "TYPE") {
+        return first
+    }
+    // Only a type body opens a declaration scope. AS OBJECT, AS TABLE
+    // and collection types end with the definition itself.
+    if plan.t[i].word("TYPE") && (i + 1 == end || !plan.t[i + 1].word("BODY")) { return first }
+    if plan.dialect == "mssql" && (plan.t[i].upper is "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER") {
+        return indent_tsql_routine(mut plan, first, i, end, base)
+    }
+    let start = i + 1
+    let body = end
+    if plan.dialect == "oracle" && plan.t[i].word("TRIGGER") {
+        // REFERENCING NEW AS ... is still part of the event header.
+        body = indent_next_word(plan, start, end, ["DECLARE", "BEGIN", "COMPOUND"])
+        if body + 1 < end && plan.t[body].word("COMPOUND") && plan.t[body + 1].word("TRIGGER") {
+            body += 2
+            indent_push(mut script, .CompoundTrigger, base)
+        }
+    } else if declared {
+        let separator = indent_next_word(plan, start, end, ["IS", "AS"])
+        if separator + 1 < end && (plan.t[separator + 1].upper is "LANGUAGE" | "EXTERNAL") {
+            body = end
+        } else if separator < end {
+            body = separator + 1
+            indent_push(mut script, .Declarations, base)
+        } else {
+            body = indent_next_word(plan, start, end, ["BEGIN"])
+        }
+    } else if mysql {
+        let action = start
+        if plan.t[i].word("TRIGGER") {
+            let row = indent_next_word(plan, start, end, ["ROW"])
+            if row < end { action = row + 1 }
+        } else if plan.t[i].word("EVENT") {
+            let after = indent_next_word(plan, start, end, ["DO"])
+            if after < end { action = after + 1 }
+        }
+        body = indent_next_word(plan, action, end, ["BEGIN", "RETURN", "SET", "SELECT", "DELETE",
+            "INSERT", "UPDATE", "CALL", "SIGNAL", "WITH", "REPLACE", "TRUNCATE"])
+        if body >= action + 2 && body < end && plan.t[body - 1].text == ":" { body -= 2 }
+    } else if plan.dialect == "snowflake" {
+        body = indent_next_word(plan, start, end, ["DECLARE", "BEGIN"])
+    } else {
+        body = indent_next_word(plan, start, end, ["BEGIN"])
+    }
+    indent_expr(mut plan, first, body, base, 0)
+    if mysql && body < end && !plan.t[body].word("BEGIN") &&
+        !(body + 1 < end && plan.t[body + 1].text == ":") {
+        // A trigger action starting alongside FOR EACH ROW can pass
+        // its first break to a predicate. A clause on a separate line
+        // instead opens the action itself.
+        let inline = plan.t[i].word("TRIGGER") && !indent_broken(plan, body)
+        if inline {
+            let at = body + 1
+            while at < end && !indent_broken(plan, at) { at = indent_after(plan, at, end) }
+            if at < end && lt_target_boundary(plan.t[at]) { indent_line_break(mut plan, body, .Split) }
+        }
+        let nested = if inline && plan.points[body].mode != .Split { base } else { base + 1 }
+        indent_query(mut plan, body, end, nested, 0)
+        if inline { indent_child_breaks(mut plan, body, end) }
+        return end
+    }
+    body
+}
+
+priv fn indent_condition(mut plan: IndentLayout, first: u64, last: u64, end: u64, level: u64) {
+    plan.points[first].level = level
+    let body = indent_operand(mut plan, first + 1, last, level, true, false)
+    indent_expr(mut plan, first + 1, last, body, 0)
+    if last < end { plan.points[last].level = level }
+}
+
+// A MySQL condition that starts alongside its keyword and wraps before
+// THEN or DO still contributes a level to the source body. Splitting
+// before the predicate removes it for every action in that branch.
+priv fn indent_condition_body(plan: IndentLayout, start: u64, close: u64, mut script: IndentScript) {
+    if !(plan.dialect is "mysql" | "mariadb") || start >= close || close >= plan.t.len() ||
+        plan.points[start].mode != .Split || indent_broken(plan, close) || script.stack.len() > 64 { return }
+    script.stack[script.stack.len() - 1].pending = .Condition(IndentContinuation { trigger: start, first: close + 1 })
+}
+
+priv fn indent_declaration(mut plan: IndentLayout, first: u64, end: u64, level: u64) -> u64 {
+    let cursor = indent_next_word(plan, first, end, ["CURSOR", "HANDLER"])
+    if cursor == end { return first }
+    let oracle = plan.dialect == "oracle" && first == cursor
+    let action = if oracle {
+        // RETURN specifies the cursor's row type before IS SELECT.
+        indent_next_word(plan, cursor + 1, end, ["SELECT", "WITH"])
+    } else {
+        indent_next_word(plan, cursor + 1, end, ["BEGIN", "SELECT", "WITH", "SET", "SIGNAL", "RESIGNAL",
+            "RETURN", "INSERT", "UPDATE", "DELETE", "CALL"])
+    }
+    indent_expr(mut plan, first, action, level, 0)
+    if action < end && plan.t[action].word("BEGIN") { return action }
+    if oracle && action < end && plan.t[action - 1].word("IS") {
+        indent_oracle_cursor(mut plan, first, action, end, level)
+        return end
+    }
+    // In T-SQL and PostgreSQL the query follows FOR directly. Other
+    // dialects indent the declared handler or cursor body.
+    let nested = if plan.dialect is "mssql" | "postgres" { level } else { level + 1 }
+    if action < end { indent_query(mut plan, action, end, nested, 0) }
+    end
+}
+
+priv fn indent_segment(mut plan: IndentLayout, start: u64, end: u64, mut script: IndentScript) {
+    let first = start
+    let tsql = plan.dialect == "mssql"
+    let mysql = plan.dialect is "mysql" | "mariadb"
+    let procedural = mysql || tsql || (plan.dialect is "oracle" | "snowflake" | "exasol" | "postgres" | "bigquery" | "sqlite")
+    let extra: u64 = 0
+    let continuation: Option<IndentContinuation> = .None
+    // As in val_declare, a Snowflake declaration list continues with
+    // another variable name. A keyword begins the next statement.
+    if plan.dialect == "snowflake" && first < end && indent_top(script) is .Some(block) &&
+        block.kind == .Declarations && !(plan.t[first].word("BEGIN") && first + 1 < end &&
+            !(plan.t[first + 1].upper is "WORK" | "TRAN" | "TRANSACTION")) &&
+        (!plan.t[first].ident() || completion_keyword(unquote(plan.t[first].text))) { indent_pop(mut script) }
+    if tsql && first < end && !plan.t[first].word("ELSE") {
+        while !script.conditions.is_empty() && script.conditions[script.conditions.len() - 1].depth == script.stack.len() {
+            let _ = script.conditions.try_pop()
+        }
+    }
+    while first < end {
+        if indent_top(script) is .Some(block) && block.kind == .CompoundTrigger &&
+            (plan.t[first].upper is "BEFORE" | "AFTER" | "INSTEAD") { indent_pop(mut script) }
+        let level = script.level + extra
+        // SQL/PSM labels precede the introducer and share its indentation.
+        if procedural && first + 2 < end && plan.t[first + 1].text == ":" &&
+            (plan.t[first + 2].upper is "BEGIN" | "LOOP" | "REPEAT" | "WHILE") {
+            indent_levels(mut plan, first, first + 2, level)
+            first += 2
+        }
+        let word = plan.t[first].upper.clone()
+        let pos = first + 1
+        if plan.dialect == "databricks" && word == "APPLY" && pos < end && plan.t[pos].word("CHANGES") {
+            indent_flow(mut plan, first, end, level, false)
+            return
+        }
+        if word == "REPLACE" && (plan.dialect is "flink" | "databricks" | "clickhouse") {
+            let kind = indent_object_kind(plan, first, end)
+            if kind < end && plan.t[kind].word("TABLE") {
+                indent_ddl(mut plan, first, end, level)
+                return
+            }
+        }
+        if word == "EXPLAIN" && (plan.dialect is "sparksql" | "databricks") {
+            let statement = indent_next_word(plan, pos, end, ["SELECT", "WITH", "CREATE", "ALTER", "INSERT"])
+            if statement < end && (plan.t[statement].upper is "CREATE" | "ALTER") {
+                indent_levels(mut plan, first, statement, level)
+                first = statement
+                continue
+            }
+        }
+        if plan.dialect == "flink" {
+            if word == "END" && !script.stack.is_empty() {
+                indent_pop(mut script)
+                indent_levels(mut plan, first, end, script.level)
+                return
+            }
+            if word is "BEGIN" | "EXPLAIN" | "EXECUTE" | "COMPILE" {
+                let set = indent_next_word(plan, pos, end, ["STATEMENT"])
+                if set + 1 < end && plan.t[set + 1].word("SET") &&
+                    (word == "BEGIN" || (set + 2 < end && plan.t[set + 2].word("BEGIN"))) {
+                    // Both BEGIN STATEMENT SET; and EXECUTE STATEMENT
+                    // SET BEGIN open a list of semicolon-delimited INSERTs.
+                    let after = if word == "BEGIN" { set + 2 } else { set + 3 }
+                    indent_expr(mut plan, first, after, level, 0)
+                    indent_push(mut script, .Begin, level)
+                    first = after
+                    continue
+                }
+            }
+        }
+        if word == "DECLARE" && plan.dialect == "db2" && pos < end && plan.t[pos].word("GLOBAL") {
+            indent_ddl(mut plan, first, end, level)
+            return
+        }
+        let ddl = (word is "CREATE" | "ALTER") || (word == "DEFINE" && plan.dialect == "snowflake")
+        if ddl || (word is "PROCEDURE" | "FUNCTION" | "MEMBER" | "STATIC") {
+            if procedural {
+                let body = indent_routine(mut plan, first, end, level, mut script)
+                if body > first {
+                    first = body
+                    continue
+                }
+            }
+            if ddl {
+                indent_ddl(mut plan, first, end, level)
+                return
+            }
+        }
+        // Transfer commands and privilege lists use SQL keywords as
+        // object names and permissions, without opening query clauses.
+        if indent_plain_statement(plan, first, end) {
+            indent_expr(mut plan, first, end, level, 0)
+            return
+        }
+        if !procedural {
+            indent_query(mut plan, first, end, level, 0)
+            return
+        }
+        let top = indent_top(script)
+        if plan.dialect == "oracle" {
+            if word == "EXECUTE" && pos < end && plan.t[pos].word("IMMEDIATE") {
+                indent_oracle_execute(mut plan, first, end, level)
+                return
+            }
+            if (word is "WHEN" | "ELSE" | "END") && top is .Some(block) && block.pending is .Branch(branch, then) {
+                indent_oracle_branch(mut plan, branch, then, first, block.base + 1)
+                script.stack[script.stack.len() - 1].pending = .None
+            }
+        }
+        if tsql && word == "LINENO" && pos < end && plan.t[pos].kind == "number" {
+            indent_levels(mut plan, first, pos + 1, level)
+            first = pos + 1
+            continue
+        }
+        if tsql && pos < end && ((word == "END" && plan.t[pos].word("CONVERSATION")) ||
+            (word == "BEGIN" && plan.t[pos].word("DIALOG"))) {
+            indent_expr(mut plan, first, end, level, 0)
+            return
+        }
+        if mysql && (word is "END" | "WHEN" | "ELSE" | "ELSEIF") &&
+            top is .Some(block) && block.pending is .Condition(pending) {
+            indent_source_margin(mut plan, pending.first, first, pending.trigger, true)
+            script.stack[script.stack.len() - 1].pending = .None
+        }
+        if tsql && word == "BEGIN" && pos == end && end < plan.t.len() && plan.t[end].text == ";" {
+            // In a T-SQL block the optional semicolon belongs to the
+            // first body statement, including when it is on its own line.
+            plan.points[first].level = level
+            indent_push(mut script, .Begin, level)
+            plan.points[end].level = level + 1
+            if end + 1 < plan.t.len() && indent_broken(plan, end + 1) { indent_line_break(mut plan, end, .Split) }
+            return
+        }
+        if word == "BEGIN" && pos < end && !(plan.t[pos].upper is "WORK" | "TRAN" | "TRANSACTION" | "DISTRIBUTED" |
+            "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE") {
+            if top is .Some(block) && block.kind == .Declarations { indent_pop(mut script) }
+            let base = if tsql && indent_broken(plan, first) { level } else { script.level }
+            if plan.dialect == "snowflake" && top is .Some(block) && block.kind == .Declarations {
+                base = block.base
+            }
+            let after = if plan.t[pos].word("ATOMIC") || (tsql && (plan.t[pos].upper is "TRY" | "CATCH")) {
+                pos + 1
+            } else { pos }
+            if tsql && plan.t[pos].word("ATOMIC") && after + 1 < end && plan.t[after].word("WITH") &&
+                plan.t[after + 1].text == "(" {
+                after = indent_after(plan, after + 1, end)
+                indent_expr(mut plan, first, after, base, 0)
+            } else { indent_levels(mut plan, first, after, base) }
+            indent_push(mut script, .Begin, base, after)
+            if script.stack.len() <= 64 && continuation is .Some(pending) {
+                script.stack[script.stack.len() - 1].pending = .Condition(pending)
+                continuation = .None
+            }
+            first = after
+            extra = 0
+            continue
+        }
+        if word == "END" {
+            let base = if top is .Some(block) { block.base } else { 0 }
+            if top is .Some(block) && block.body > 0 && block.body < first {
+                let action = block.body
+                if !indent_broken(plan, action) && plan.points[action].row != plan.points[first - 1].row &&
+                    (indent_broken(plan, first) || indent_statement_break(plan, action, first)) {
+                    indent_line_break(mut plan, action, .Split)
+                }
+                if indent_broken(plan, action) || plan.points[action].mode == .Split {
+                    indent_line_break(mut plan, first, .Split)
+                }
+            }
+            indent_pop(mut script)
+            if !tsql {
+                indent_levels(mut plan, first, end, base)
+                return
+            }
+            let after = if pos < end && (plan.t[pos].upper is "TRY" | "CATCH") { pos + 1 } else { pos }
+            indent_levels(mut plan, first, after, base)
+            if top is .Some(block) && block.pending is .Condition(pending) {
+                let stop = if pending.through_end { after } else { first }
+                indent_source_margin(mut plan, pending.first, stop, pending.trigger, true)
+            }
+            first = after
+            extra = 0
+            continue
+        }
+        if word == "DECLARE" && (plan.dialect is "oracle" | "snowflake") {
+            // In recovered Oracle input, an assignment immediately
+            // after the name has no declaration type. Do not carry a
+            // declaration scope into the next statement.
+            if plan.dialect == "oracle" && pos < end && plan.t[pos].ident() {
+                let after = indent_after_name(plan, pos, end)
+                if after < end && plan.t[after].text == ":=" {
+                    indent_expr(mut plan, first, end, level, 0)
+                    return
+                }
+            }
+            plan.points[first].level = level
+            indent_push(mut script, .Declarations, level)
+            first = pos
+            continue
+        }
+        if word is "CURSOR" | "DECLARE" {
+            let body = indent_declaration(mut plan, first, end, level)
+            if body > first {
+                first = body
+                continue
+            }
+        }
+        if word == "EXCEPTION" && plan.dialect == "bigquery" && top is .Some(block) &&
+            block.kind == .Begin && pos + 2 < end && plan.t[pos].word("WHEN") &&
+            plan.t[pos + 1].word("ERROR") && plan.t[pos + 2].word("THEN") {
+            // Both arms of a BigQuery handler share the BEGIN margin.
+            indent_levels(mut plan, first, pos + 3, block.base)
+            first = pos + 3
+            continue
+        }
+        if word == "EXCEPTION" && (plan.dialect is "oracle" | "snowflake") {
+            // Snowflake also accepts consecutive standalone handler
+            // sections. A new EXCEPTION ends the preceding section.
+            if plan.dialect == "snowflake" && top is .Some(block) && block.kind == .Exception {
+                indent_pop(mut script)
+            }
+            let base = script.level
+            if top is .Some(block) && block.kind == .Begin {
+                base = block.base
+                indent_pop(mut script)
+            }
+            let branch = if plan.dialect == "oracle" { base + 1 } else { base }
+            plan.points[first].level = branch
+            indent_push(mut script, .Exception, base)
+            first = pos
+            continue
+        }
+        if word == "CASE" && (!script.stack.is_empty() || plan.dialect == "mariadb") {
+            let branch = indent_next_word(plan, pos, end, ["WHEN"])
+            indent_expr(mut plan, first, branch, level, 0)
+            indent_push(mut script, .Case, level)
+            first = branch
+            continue
+        }
+        if word == "WHEN" && top is .Some(block) && (block.kind is .Case | .Exception) {
+            let head = if block.kind == .Exception && plan.dialect == "oracle" { block.base + 2 } else { block.base + 1 }
+            let then = indent_next_word(plan, pos, end, ["THEN"])
+            indent_condition(mut plan, first, then, end, head)
+            indent_condition_body(plan, pos, then, mut script)
+            script.level = head + 1
+            if plan.dialect == "oracle" && block.kind == .Case && then < end {
+                if script.stack.len() <= 64 { script.stack[script.stack.len() - 1].pending = .Branch(first, then) }
+                if plan.opts.indented_then && indent_broken(plan, then) {
+                    plan.points[then].level = head + 1
+                    script.level += 1
+                }
+                if !plan.opts.indented_then_contents { script.level -= 1 }
+            }
+            first = then + 1
+            continue
+        }
+        if tsql && (word is "IF" | "ELSE" | "WHILE") {
+            first = indent_tsql_condition(mut plan, first, end, mut script, mut extra, mut continuation)
+            continue
+        }
+        if word == "ELSE" && top is .Some(block) {
+            let head = if block.kind == .Case { block.base + 1 } else { block.base }
+            plan.points[first].level = head
+            script.level = head + 1
+            if block.kind == .Conditional { script.stack[script.stack.len() - 1].body = pos }
+            first = pos
+            continue
+        }
+        if word is "IF" | "ELSIF" | "ELSEIF" | "WHILE" {
+            let closing = indent_next_word(plan, pos, end, ["THEN", "DO", "LOOP"])
+            if closing < end {
+                if word == "ELSIF" || word == "ELSEIF" { indent_pop(mut script) }
+                let base = script.level
+                indent_condition(mut plan, first, closing, end, base)
+                indent_push(mut script, if word == "WHILE" { .Loop } else { .Conditional },
+                    base, closing + 1, word == "WHILE" && plan.dialect == "exasol")
+                indent_condition_body(plan, pos, closing, mut script)
+                first = closing + 1
+                continue
+            }
+        }
+        if word is "FOR" | "LOOP" | "REPEAT" {
+            let after = if word == "FOR" { indent_next_word(plan, pos, end, ["LOOP", "DO"]) + 1 } else { pos }
+            if after <= end {
+                if word == "FOR" && plan.dialect == "bigquery" && pos + 2 < after &&
+                    plan.t[pos + 1].word("IN") {
+                    indent_levels(mut plan, first, pos + 2, level)
+                    indent_options_body(mut plan, pos + 2, after - 1, level)
+                    plan.points[after - 1].level = level
+                } else { indent_expr(mut plan, first, after, level, 0) }
+                indent_push(mut script, .Loop, level, after, plan.dialect == "exasol")
+                first = after
+                continue
+            }
+        }
+        if word == "UNTIL" && top is .Some(block) && block.kind == .Loop {
+            let close = indent_next_word(plan, pos, end, ["END"])
+            if plan.dialect == "bigquery" { indent_expr(mut plan, first, close, level, 0) }
+            else { indent_condition(mut plan, first, close, end, block.base) }
+            first = close
+            continue
+        }
+        if mysql && (word is "SIGNAL" | "RESIGNAL") {
+            let action = indent_next_word(plan, pos, end, ["SET"])
+            indent_expr(mut plan, first, action, level, 0)
+            if action < end { indent_query(mut plan, action, end, level + 1, 0) }
+            return
+        }
+        let stop = if tsql { indent_tsql_boundary(plan, pos, end, extra > 0, !script.stack.is_empty()) } else { end }
+        if !(tsql && word == "SET" && indent_tsql_cursor(mut plan, first, stop, level)) {
+            indent_query(mut plan, first, stop, level, 0)
+        }
+        if continuation is .Some(pending) {
+            indent_source_margin(mut plan, pending.first, stop, pending.trigger, true)
+            continuation = .None
+        }
+        if stop < end && !plan.t[stop].word("ELSE") { extra = 0 }
+        first = stop
+    }
+}
+
+// Only a continuation at the block's own depth can open an inline
+// action. A newline inside the action's expression belongs to it.
+priv fn indent_statement_break(plan: IndentLayout, body: u64, end: u64) -> bool {
+    let row = plan.points[body].row
+    let i = body + plan.points.view_of()[body..end].partition_point { point => point.row == row }
+    i < end && indent_broken(plan, i) && plan.points[i].level == plan.points[body].level
+}
+
+priv fn indent_plain_statement(plan: IndentLayout, first: u64, end: u64) -> bool {
+    let next = if first + 1 < end { plan.t[first + 1].upper } else { "" }
+    match plan.t[first].upper {
+        "BEGIN" => next == "NAME" && plan.dialect == "snowflake",
+        // Standalone variables and session settings do not open the
+        // assignment list that belongs to UPDATE ... SET.
+        "SET" => (plan.dialect is "snowflake" | "mysql" | "mariadb" | "postgres" | "redshift" |
+            "greenplum" | "sparksql" | "databricks") || (next == "QUERY_BAND" && plan.dialect == "teradata"),
+        "COLLECT" => plan.dialect == "teradata" && (next is "STATS" | "STATISTICS"),
+        "EXECUTE" => next == "IMMEDIATE" && (plan.dialect is "sparksql" | "databricks"),
+        "OPTIMIZE" => plan.dialect == "databricks",
+        "GRANT" | "REVOKE" | "DENY" | "IMPORT" => true,
+        "COPY" => plan.dialect != "mssql",
+        "EXPORT" => plan.dialect != "bigquery",
+        "APPLY" => next == "CHANGES",
+        "ATTACH" | "DETACH" => (next is "MASKING" | "RLS") && plan.dialect == "redshift",
+        // UPDATE HISTOGRAM and DROP HISTOGRAM are table options.
+        "ANALYZE" => (plan.dialect is "mysql" | "mariadb") && (next is "TABLE" | "LOCAL" | "NO_WRITE_TO_BINLOG"),
+        "BACKUP" | "RESTORE" => plan.dialect == "mssql",
+        "DROP" => next == "SENSITIVITY" && plan.dialect == "mssql",
+        "LOAD" => (next == "DATA" && plan.dialect == "bigquery") ||
+            ((next is "DATA" | "XML") && (plan.dialect is "mysql" | "mariadb")),
+        _ => false,
+    }
+}
+
+// Embedded Lua, Python and other script bodies have their own whitespace
+// semantics. The client batch marker ends the body, not an inner semicolon.
+priv fn indent_script_start(plan: IndentLayout, first: u64, end: u64) -> u64 {
+    if plan.dialect != "exasol" || !plan.opts.skip_scripts || first >= end ||
+        !plan.t[first].word("CREATE") { return end }
+    let kind = indent_next_word(plan, first + 1, end, ["SCRIPT", "TABLE", "VIEW", "FUNCTION"])
+    if kind == end || !plan.t[kind].word("SCRIPT") { return end }
+    let after = indent_next_word(plan, kind + 1, end, ["AS"])
+    if after < end { after + 1 } else { end }
+}
+
+priv fn indent_script(mut plan: IndentLayout) {
+    let first: u64 = 0
+    let script = IndentScript {}
+    let opaque = false
+    for i in 0..plan.t.len() + 1 {
+        let done = i == plan.t.len()
+        if i < first { continue }
+        // A psql command can submit a buffer without a semicolon.
+        // SQL*Plus can likewise end a client command at the newline.
+        if !done && ((plan.t[i].text == "\\" && dialect_family(plan.dialect) == "postgres") ||
+            (plan.dialect == "oracle" && i == first && script.stack.is_empty())) {
+            let command = ValParser { sql: plan.sql, t: plan.t, dialect: plan.dialect, i }
+            if val_psql_buffer(command) || val_client_start(plan.t, i, plan.dialect) {
+                let after = val_client_bounds(command).1
+                if first < i { indent_segment(mut plan, first, i, mut script) }
+                indent_levels(mut plan, i, after, script.level)
+                first = after
+                continue
+            }
+        }
+        if !done && (plan.t[i].upper != ";" || plan.t[i].depth != 0) { continue }
+        let stop = if opaque { first } else { indent_script_start(plan, first, i) }
+        if first < stop { indent_segment(mut plan, first, stop, mut script) }
+        if !done && plan.t[i].text == ";" && indent_broken(plan, i) {
+            plan.points[i].level = script.level
+        }
+        if stop < i {
+            opaque = true
+            for j in stop..i { plan.points[j].mode = .Skip }
+        }
+        if !done && plan.t[i].kind == "batch" {
+            script = IndentScript {}
+            opaque = false
+        }
+        first = i + 1
+    }
+}

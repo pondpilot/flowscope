@@ -1,0 +1,26 @@
+namespace flowscope
+
+test "Numbered T-SQL procedure references retain their internal semicolon" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "/* 🌱 */ EXEC [dbo].[π];2 @v; SELECT 1"
+        let parts = parse_sql_with_dialect(sql, dialect)?
+        let spans = statement_spans(sql, dialect)
+        assert parts.len() == 2 && spans == [parts[0].span, parts[1].span]
+        lex_assert_split("EXEC dbo.p;1 DEFAULT; SELECT 2", dialect, ["EXEC dbo.p;1 DEFAULT", "SELECT 2"])
+        lex_assert_split("EXEC @rc = [db]..[proc]; 2 @a; EXEC p;3;", dialect,
+            ["EXEC @rc = [db]..[proc]; 2 @a", "EXEC p;3"])
+        lex_assert_split("CREATE OR ALTER PROC dbo.p;2 AS SELECT 1; SELECT 2", dialect,
+            ["CREATE OR ALTER PROC dbo.p;2 AS SELECT 1", "SELECT 2"])
+        lex_assert_split("EXEC p;\n1; EXEC q;/*gap*/2", dialect, ["EXEC p", "1", "EXEC q", "2"])
+        lex_assert_split("SELECT [p];1; EXEC p @x;2", dialect, ["SELECT [p]", "1", "EXEC p @x", "2"])
+        lex_assert_split("EXEC p;1;\nGO\nEXEC p;2", dialect, ["EXEC p;1", "EXEC p;2"])
+        lex_assert_split("dbo.p;1;\nGO\np;2; SELECT 1", dialect, ["dbo.p;1", "p;2", "SELECT 1"])
+        lex_assert_split("COMMIT;1; RETURN;2; EXEC p;0x01", dialect,
+            ["COMMIT", "1", "RETURN", "2", "EXEC p", "0x01"])
+        lex_assert_split("EXEC p;1.5; EXEC p;1e2; EXEC p;\t3", dialect,
+            ["EXEC p", "1.5", "EXEC p", "1e2", "EXEC p;\t3"])
+        lex_assert_split("EXEC OPENDATASOURCE('P','C')..dbo.p;1 @x; SELECT 1", dialect,
+            ["EXEC OPENDATASOURCE('P','C')..dbo.p;1 @x", "SELECT 1"])
+    }
+    lex_assert_split("EXEC p;1", "postgres", ["EXEC p", "1"])
+}

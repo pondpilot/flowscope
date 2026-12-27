@@ -1,0 +1,185 @@
+namespace flowscope
+
+priv fn val_snow_object_key(kind: str, key: str) -> bool {
+    if key == "COMMENT" { return true }
+    if kind.ends_with(" POLICY") { return val_snow_policy_key(kind, key) }
+    if kind.ends_with(" INTEGRATION") && kind != "STORAGE INTEGRATION" {
+        return val_snow_integration_key(kind, key)
+    }
+    match kind {
+        "TASK" => key is "WAREHOUSE" | "SCHEDULE" | "ALLOW_OVERLAPPING_EXECUTION" | "USER_TASK_TIMEOUT_MS" |
+            "SUSPEND_TASK_AFTER_NUM_FAILURES" | "TASK_AUTO_RETRY_ATTEMPTS" | "ERROR_INTEGRATION" |
+            "SUCCESS_INTEGRATION" | "OVERLAP_POLICY" | "FINALIZE" | "CONFIG" | "TARGET_COMPLETION_INTERVAL" |
+            "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE" | "SERVERLESS_TASK_MIN_STATEMENT_SIZE" |
+            "SERVERLESS_TASK_MAX_STATEMENT_SIZE" | "USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS" | "LOG_LEVEL",
+        "ALERT" => key is "WAREHOUSE" | "SCHEDULE" | "CONFIG" | "RUNBOOK" | "SUSPEND_ALERT_AFTER_NUM_FAILURES",
+        "STREAM" => key is "APPEND_ONLY" | "INSERT_ONLY" | "SHOW_INITIAL_ROWS",
+        "PIPE" => key is "PIPE_EXECUTION_PAUSED" | "AUTO_INGEST" | "INTEGRATION" | "ERROR_INTEGRATION" | "AWS_SNS_TOPIC",
+        "WAREHOUSE" => key is "WAREHOUSE_SIZE" | "WAREHOUSE_TYPE" | "GENERATION" | "RESOURCE_CONSTRAINT" |
+            "RESOURCE_MONITOR" | "WAIT_FOR_COMPLETION" | "MAX_CLUSTER_COUNT" | "MIN_CLUSTER_COUNT" |
+            "SCALING_POLICY" | "AUTO_SUSPEND" | "AUTO_RESUME" | "INITIALLY_SUSPENDED" | "MAX_CONCURRENCY_LEVEL" |
+            "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS" | "STATEMENT_TIMEOUT_IN_SECONDS" |
+            "ENABLE_QUERY_ACCELERATION" | "QUERY_ACCELERATION_MAX_SCALE_FACTOR",
+        "COMPUTE POOL" => key is "MIN_NODES" | "MAX_NODES" | "INSTANCE_FAMILY" | "BACKUP_INSTANCE_FAMILIES" |
+            "AUTO_RESUME" | "INITIALLY_SUSPENDED" | "AUTO_SUSPEND_SECS" | "PLACEMENT_GROUP",
+        "STREAMLIT" => key is "ROOT_LOCATION" | "MAIN_FILE" | "QUERY_WAREHOUSE" | "TITLE" | "RUNTIME_NAME",
+        "NOTEBOOK" => key is "MAIN_FILE" | "QUERY_WAREHOUSE" | "WAREHOUSE" | "RUNTIME_NAME" | "COMPUTE_POOL" |
+            "IDLE_AUTO_SHUTDOWN_TIME_SECONDS" | "SECRETS" | "EXTERNAL_ACCESS_INTEGRATIONS",
+        "DBT PROJECT" => key is "DEFAULT_TARGET" | "DBT_VERSION" | "EXTERNAL_ACCESS_INTEGRATIONS" |
+            "GIT_COMMIT" | "GIT_BRANCH" | "GIT_URL",
+        "DCM PROJECT" => key == "LOG_LEVEL",
+        "CORTEX SEARCH SERVICE" => key is "WAREHOUSE" | "TARGET_LAG" | "EMBEDDING_MODEL",
+        "IMAGE REPOSITORY" => key == "ENCRYPTION",
+        "EXTERNAL VOLUME" => key == "ALLOW_WRITES",
+        "GIT REPOSITORY" => key is "ORIGIN" | "API_INTEGRATION" | "GIT_CREDENTIALS",
+        "STORAGE INTEGRATION" => key is "TYPE" | "STORAGE_PROVIDER" | "STORAGE_AWS_ROLE_ARN" | "STORAGE_AWS_OBJECT_ACL" |
+            "STORAGE_AWS_EXTERNAL_ID" | "STORAGE_ALLOWED_LOCATIONS" | "STORAGE_BLOCKED_LOCATIONS" |
+            "AZURE_TENANT_ID" | "USE_PRIVATELINK_ENDPOINT" | "ENABLED",
+        "NETWORK RULE" => key is "TYPE" | "VALUE_LIST" | "MODE",
+        "SHARE" => key == "ACCOUNTS",
+        _ => false,
+    }
+}
+
+priv fn val_snow_object_value(mut p: ValParser, kind: str, key: str) fails { ValError } {
+    val_need(mut p, "=")?
+    if kind.ends_with(" POLICY") && key != "COMMENT" {
+        val_snow_policy_value(mut p, kind, key)?
+        return
+    }
+    if kind.ends_with(" INTEGRATION") && kind != "STORAGE INTEGRATION" && key != "COMMENT" {
+        val_snow_integration_value(mut p, key)?
+        return
+    }
+    match key {
+        "SECRETS" => val_snow_string_map(mut p, true)?,
+        "DBT_VERSION" => {
+            if val_kind(p, "number") { p.i += 1 }
+            else { val_comment_value(mut p)? }
+        },
+        "LOG_LEVEL" if kind == "DCM PROJECT" => {
+            if !(val_key(p) is "DEBUG" | "INFO" | "WARN" | "ERROR" | "FATAL" | "TRACE" | "OFF") {
+                fail val_expected(p, "log level")
+            }
+            p.i += 1
+        },
+        "ENCRYPTION" => {
+            val_need(mut p, "(")?
+            val_need(mut p, "TYPE")?
+            val_need(mut p, "=")?
+            if !(unquote(val_key(p).to_owned()) is "SNOWFLAKE_SSE" | "SNOWFLAKE_FULL") {
+                fail val_expected(p, "SNOWFLAKE_SSE or SNOWFLAKE_FULL")
+            }
+            p.i += 1
+            val_need(mut p, ")")?
+        },
+        "TARGET_LAG" => {
+            if !val_take(mut p, "DOWNSTREAM") { val_comment_value(mut p)? }
+        },
+        "EXTERNAL_ACCESS_INTEGRATIONS" => val_names(mut p)?,
+        "DEFAULT_TARGET" => val_name(mut p)?,
+        "COMPUTE_POOL" | "GIT_COMMIT" | "GIT_BRANCH" | "GIT_URL" | "EMBEDDING_MODEL" => val_comment_value(mut p)?,
+        "IDLE_AUTO_SHUTDOWN_TIME_SECONDS" => val_uint(mut p)?,
+        "COMMENT" | "MAIN_FILE" | "ROOT_LOCATION" | "TITLE" | "RUNTIME_NAME" | "CONFIG" | "RUNBOOK" |
+        "TARGET_COMPLETION_INTERVAL" | "AWS_SNS_TOPIC" | "ORIGIN" | "STORAGE_AWS_ROLE_ARN" |
+        "STORAGE_AWS_OBJECT_ACL" | "STORAGE_AWS_EXTERNAL_ID" | "AZURE_TENANT_ID" | "PLACEMENT_GROUP" => val_comment_value(mut p)?,
+        "SCHEDULE" => val_snow_string_parameter(mut p)?,
+        "WAREHOUSE" | "QUERY_WAREHOUSE" | "SUCCESS_INTEGRATION" | "ERROR_INTEGRATION" | "FINALIZE" |
+        "INTEGRATION" | "RESOURCE_MONITOR" | "API_INTEGRATION" | "GIT_CREDENTIALS" => val_snow_name_parameter(mut p)?,
+        "MAX_CLUSTER_COUNT" | "MIN_CLUSTER_COUNT" | "MAX_CONCURRENCY_LEVEL" | "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS" |
+        "STATEMENT_TIMEOUT_IN_SECONDS" | "QUERY_ACCELERATION_MAX_SCALE_FACTOR" | "USER_TASK_TIMEOUT_MS" |
+        "SUSPEND_TASK_AFTER_NUM_FAILURES" | "TASK_AUTO_RETRY_ATTEMPTS" | "USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS" |
+        "SUSPEND_ALERT_AFTER_NUM_FAILURES" | "MIN_NODES" | "MAX_NODES" | "AUTO_SUSPEND_SECS" => val_uint(mut p)?,
+        "AUTO_SUSPEND" => {
+            if !val_take(mut p, "NULL") { val_uint(mut p)? }
+        },
+        "ENABLE_QUERY_ACCELERATION" | "WAIT_FOR_COMPLETION" | "AUTO_RESUME" | "INITIALLY_SUSPENDED" |
+        "ALLOW_OVERLAPPING_EXECUTION" | "PIPE_EXECUTION_PAUSED" | "AUTO_INGEST" | "APPEND_ONLY" |
+        "INSERT_ONLY" | "SHOW_INITIAL_ROWS" | "USE_PRIVATELINK_ENDPOINT" | "ENABLED" | "ALLOW_WRITES" => val_snow_boolean(mut p)?,
+        "STORAGE_ALLOWED_LOCATIONS" | "STORAGE_BLOCKED_LOCATIONS" | "VALUE_LIST" |
+        "BACKUP_INSTANCE_FAMILIES" => val_snow_strings(mut p)?,
+        "OVERLAP_POLICY" => {
+            if !(val_key(p) is "NO_OVERLAP" | "ALLOW_ALL_OVERLAP" | "ALLOW_CHILD_OVERLAP") {
+                fail val_expected(p, "task overlap policy")
+            }
+            p.i += 1
+        },
+        "SCALING_POLICY" => {
+            if !(unquote(val_key(p).to_owned()) is "STANDARD" | "ECONOMY") { fail val_expected(p, "STANDARD or ECONOMY") }
+            p.i += 1
+        },
+        "TYPE" if kind == "STORAGE INTEGRATION" => val_need(mut p, "EXTERNAL_STAGE")?,
+        "STORAGE_PROVIDER" => {
+            if !(unquote(val_key(p).to_owned()) is "S3" | "S3GOV" | "S3CHINA" | "GCS" | "AZURE") {
+                fail val_expected(p, "storage provider")
+            }
+            p.i += 1
+        },
+        "ACCOUNTS" => val_ddl_name_list(mut p)?,
+        _ => val_ident(mut p)?,
+    }
+}
+
+// Snowflake also accepts session parameters on tasks. They are identifiers
+// assigned a scalar value. Keep keywords for dependency and body clauses.
+priv fn val_snow_task_parameter(mut p: ValParser, unset: bool) -> bool fails { ValError } {
+    if !val_kind(p, "word") || (val_key(p) is "AFTER" | "EXECUTE" | "WHEN" | "AS" | "COPY" | "WITH") ||
+        (!unset && !val_next_is(p, "=")) { return false }
+    p.i += 1
+    if unset { return true }
+    val_need(mut p, "=")?
+    if val_kind(p, "number") || (val_key(p) is "TRUE" | "FALSE" | "NULL") { val_value(mut p)? }
+    else { val_snow_string_parameter(mut p)? }
+    true
+}
+
+priv fn val_snow_object_options(mut p: ValParser, kind: str, alter: bool) fails { ValError } {
+    let unset = alter && val_take(mut p, "UNSET")
+    if alter && !unset { val_need(mut p, "SET")? }
+    let required = alter || (kind == "WAREHOUSE" && !val_next_is(p, "TAG") && val_take(mut p, "WITH"))
+    let seen = Set.new<str>()
+    let provider = ""
+    loop {
+        let key = val_key(p).to_owned()
+        if !alter && kind == "NOTEBOOK" && val_take(mut p, "FROM") {
+            if !seen.insert("FROM") { fail val_expected(p, "distinct notebook option") }
+            val_comment_value(mut p)?
+        } else if !alter && (key is "WITH" | "TAG" | "CONTACT") { val_snow_governance(mut p)? }
+        else if !alter && kind == "TASK" && val_pair(mut p, "COPY", "GRANTS") {
+            if !seen.insert("COPY") { fail val_expected(p, "distinct task option") }
+        } else if alter && val_take(mut p, "TAG") { val_snow_tag_changes(mut p, !unset)? }
+        else if alter && !unset && val_take(mut p, "CONTACT") { val_snow_contact(mut p)? }
+        else if val_snow_object_key(kind, key) {
+            if !seen.insert(key.clone()) { fail val_expected(p, "distinct object option") }
+            if !alter && (key is "API_PROVIDER" | "CATALOG_SOURCE" | "NOTIFICATION_PROVIDER") {
+                provider = val_at(p.t, p.i + 2).to_owned()
+            }
+            p.i += 1
+            if !unset { val_snow_object_value(mut p, kind, key)? }
+        } else if kind != "TASK" || !val_snow_task_parameter(mut p, unset)? {
+            if required { fail val_expected(p, "Snowflake object option") }
+            break
+        }
+        required = val_take(mut p, ",")
+        if !required && unset && !kind.ends_with(" POLICY") { break }
+    }
+    if alter { return }
+    if kind.ends_with(" INTEGRATION") && kind != "STORAGE INTEGRATION" {
+        val_snow_integration_required(p, kind, provider, seen)?
+    }
+    if kind == "CORTEX SEARCH SERVICE" && (!seen.contains("WAREHOUSE") || !seen.contains("TARGET_LAG")) {
+        fail val_expected(p, "WAREHOUSE and TARGET_LAG")
+    }
+    if kind == "STORAGE INTEGRATION" && (!seen.contains("TYPE") || !seen.contains("STORAGE_PROVIDER") ||
+        !seen.contains("ENABLED") || !seen.contains("STORAGE_ALLOWED_LOCATIONS")) {
+        fail val_expected(p, "TYPE, STORAGE_PROVIDER, ENABLED and STORAGE_ALLOWED_LOCATIONS")
+    }
+    if kind == "COMPUTE POOL" && (!seen.contains("MIN_NODES") || !seen.contains("MAX_NODES") ||
+        !seen.contains("INSTANCE_FAMILY")) { fail val_expected(p, "MIN_NODES, MAX_NODES and INSTANCE_FAMILY") }
+    if kind == "GIT REPOSITORY" && (!seen.contains("ORIGIN") || !seen.contains("API_INTEGRATION")) {
+        fail val_expected(p, "ORIGIN and API_INTEGRATION")
+    }
+    if kind == "NETWORK RULE" && (!seen.contains("TYPE") || !seen.contains("VALUE_LIST")) {
+        fail val_expected(p, "TYPE and VALUE_LIST")
+    }
+}

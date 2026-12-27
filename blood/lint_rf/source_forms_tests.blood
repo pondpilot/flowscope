@@ -1,0 +1,127 @@
+namespace flowscope
+
+test "RF02 recognizes aliases of other projection items and preserves the defining expression" {
+    let code = "LINT_RF_002"
+    let sql = "SELECT a + later, b AS later, c AS c FROM t JOIN u ON t.id=u.id"
+    let issues = lint_test_findings(sql, "ansi", code)?
+    assert issues.len() == 3
+    let names = ["a", "b", "c"]
+    for i in 0..names.len() {
+        let .Some(at) = issues[i].span else { assert false }
+        assert sql[at.start..at.end] == names[i]
+    }
+    let anon = "SELECT * FROM (VALUES (1)), (VALUES (2))"
+    assert lint_test_findings(anon, "ansi", code)?.is_empty()
+    let joined = "SELECT * FROM (VALUES (1)) CROSS JOIN t"
+    assert lint_test_findings(joined, "ansi", code)?.len() == 1
+}
+
+test "RF02 separates JOIN hints, nested ON predicates and table arguments" {
+    let code = "LINT_RF_002"
+    for (dialect, sql) in [
+        ("mssql", "SELECT a.id FROM a JOIN b JOIN c ON b.id=c.id ON a.id=b.id OPTION (MERGE JOIN)"),
+        ("snowflake", "SELECT a.id FROM a JOIN b ON a.id=b.id INNER DIRECTED JOIN c ON b.id=c.id"),
+        ("redshift", "SELECT APPROXIMATE COUNT(DISTINCT x.id) FROM x,y"),
+    ] {
+        assert rf_test_count(rf_test(sql, dialect, "{}")?, code) == 0
+    }
+    for (dialect, sql) in [
+        ("athena", "SELECT a.id FROM a CROSS JOIN UNNEST(items) AS u(id)"),
+        ("mssql", "SELECT a.id FROM a CROSS APPLY OPENJSON(items) AS j"),
+        ("snowflake", "SELECT a.id FROM a, LATERAL FLATTEN(input => items) AS f"),
+        ("oracle", "SELECT a.id FROM a, b WHERE items(+) = b.id"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, code)?
+        let at = sql.find("items")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 5 })
+        assert lint_test_findings(sql.replace("items", "a.items"), dialect, code)?.is_empty()
+    }
+    let stream = "SELECT a, b FROM STREAM(live.raw)"
+    assert rf_test_count(rf_test(stream, "databricks", "{}")?, "LINT_RF_003") == 0
+    let obj = "SELECT JSON_OBJECT(KEY 'name' VALUE d.name, KEY 'id' VALUE d.id) FROM dept d"
+    assert rf_test_count(rf_test(obj, "oracle", "{}")?, "LINT_RF_003") == 0
+}
+
+test "RF02 checks DuckDB and Redshift wildcard modifiers in their proper dialects" {
+    let code = "LINT_RF_002"
+    let sql = "SELECT a.id, b.* EXCLUDE (id, x) FROM a, b"
+    for dialect in ["duckdb", "redshift"] {
+        assert lint_test_findings(sql, dialect, code)?.len() == 2
+        assert lint_test_findings(sql.replace("(id, x)", "(b.id, b.x)"), dialect, code)?.is_empty()
+    }
+    assert lint_test_findings(sql, "snowflake", code)?.is_empty()
+    assert lint_test_findings(sql.replace("EXCLUDE", "EXCEPT"), "bigquery", code)?.is_empty()
+    let rename = r#"SELECT t.* RENAME (x AS "name") FROM t"#
+    let found = rf_test(rename, "duckdb", "{}")?
+    assert rf_test_fix(rename, found, "LINT_RF_006") == "SELECT t.* RENAME (x AS name) FROM t"
+    assert rf_test_fix(rename, found, "LINT_RF_003") == rename.replace("(x", "(t.x")
+}
+
+test "RF03 and RF06 preserve local names and declarations in DuckDB comprehensions" {
+    let sql = r#"SELECT ["value" + "pos" FOR "value", "pos" IN t.vals] FROM t"#
+    let found = rf_test(sql, "duckdb", "{}")?
+    assert rf_test_count(found, "LINT_RF_006") == 2
+    assert rf_test_fix(sql, found, "LINT_RF_006") == r#"SELECT [value + pos FOR "value", "pos" IN t.vals] FROM t"#
+    assert rf_test_fix(sql, found, "LINT_RF_003") == sql
+    let input = "SELECT t.id, [x+i FOR x,i IN vals IF x>0] FROM t"
+    let refs = rf_test(input, "duckdb", "{}")?
+    assert rf_test_fix(input, refs, "LINT_RF_003") == input.replace("IN vals", "IN t.vals")
+    let series = "SELECT t.id FROM t CROSS JOIN UNNEST(items) AS u"
+    assert rf_test_fix(series, rf_test(series, "duckdb", "{}")?, "LINT_RF_003") == series.replace("(items)", "(t.items)")
+}
+
+test "RF02 and RF03 check named argument values independently of their labels" {
+    let code = "LINT_RF_003"
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        for op in [":=", "=>"] {
+            let source = "SELECT fn.id FROM lookup(arg $op 1) AS fn"
+            assert lint_test_findings(source, dialect, code)?.is_empty()
+            let expr = "SELECT lookup(arg $op key_col), t.id FROM t"
+            let refs = rf_test(expr, dialect, "{}")?
+            assert rf_test_fix(expr, refs, code) == expr.replace("key_col", "t.key_col")
+            let multi = "SELECT t.id FROM t, lookup(arg $op key_col) AS fn"
+            let cols = lint_test_findings(multi, dialect, "LINT_RF_002")?
+            let pos = multi.find("key_col")?
+            assert cols.len() == 1 && cols[0].span == .Some(Span { start: pos, end: pos + 7 })
+        }
+    }
+    let comparison = "SELECT lookup(arg = 1), t.id FROM t"
+    assert rf_test_fix(comparison, rf_test(comparison, "postgres", "{}")?, code) == comparison.replace("arg", "t.arg")
+}
+
+test "Snowflake positional stage fields are columns, and session variables are expressions" {
+    let sql = r"SELECT $1, $1 FROM @stage"
+    assert al_test(sql, "snowflake", "LINT_AL_003").is_empty()
+    assert al_test(sql, "snowflake", "LINT_AL_008").len() == 1
+    let expr = r"SELECT $1 + 1, $2, $var FROM @stage"
+    assert al_test(expr, "snowflake", "LINT_AL_003").len() == 2
+    let joined = r"SELECT $1, $2 FROM t, u"
+    assert lint_test_findings(joined, "snowflake", "LINT_RF_002")?.len() == 2
+    let err = r"SELECT a.$1, b.$2 FROM @stage AS a"
+    assert lint_test_findings(err, "snowflake", "LINT_RF_001")?.len() == 1
+    let mixed = r"SELECT t.$1, $2 FROM @stage AS t"
+    let refs = lint_test_findings(mixed, "snowflake", "LINT_RF_003")?
+    assert refs.len() == 2
+    assert rf_test_fix(mixed, refs, "LINT_RF_003") == r"SELECT t.$1, t.$2 FROM @stage AS t"
+}
+
+test "Snowflake stage format names cannot be qualified by the stage alias" {
+    let sql = r#"SELECT t.$1, t.$2 FROM @mystage (file_format => "MYFORMAT") t"#
+    let refs = rf_test(sql, "snowflake", "{}")?
+    assert rf_test_count(refs, "LINT_RF_003") == 2
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql
+    assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+    let opaque = sql.replace("\"MYFORMAT\"", "'fmt'")
+    assert rf_test(opaque, "snowflake", "{}")?.is_empty()
+}
+
+test "RF06 sees Snowflake scalar LET expressions once and skips literal values" {
+    for sql in [
+        r#"LET v := "_SUFFIX""#,
+        r#"FOR r IN c DO LET v := r.col || "_SUFFIX"; END FOR;"#,
+        r#"BEGIN LET v := 'A'; LET k := (SELECT "ID" FROM t); END;"#,
+    ] {
+        let refs = lint_test_findings(sql, "snowflake", "LINT_RF_006")?
+        assert refs.len() == 1 && rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+    }
+}

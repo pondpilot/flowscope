@@ -1,0 +1,164 @@
+namespace flowscope
+
+// A simplified PIVOT is a complete query operand, including inside a CTE.
+// The parenthesized clause after a FROM item uses the shared PIVOT grammar.
+priv fn cp_duck_pivot(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", i: at, dialect: "duckdb" }
+    if (try val_duck_pivot(mut p)).is_err() { return }
+    if val_pair(mut p, "ORDER", "BY") && (try val_query_order(mut p)).is_err() { return }
+    words.insert(t[at].start, .Keyword)
+    cp_expression_names(t, at + 1, p.i, "duckdb", mut words)
+    for i in at + 1..p.i {
+        if t[i].depth != t[at].depth || t[i].kind != "word" { continue }
+        if t[i].word("INTO") && val_at(t, i + 1) == "NAME" && i + 3 < p.i {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            words.insert(t[i + 2].start, .Identifier)
+            words.insert(t[i + 3].start, .Keyword)
+        } else if t[i - 1].word("AS") { words.insert(t[i].start, .ColumnAlias) }
+    }
+}
+
+priv fn cp_duck_describe(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: at }
+    if (try val_duck_describe(mut p)).is_err() { return }
+    words.insert(t[at].start, .Keyword)
+    let i = at + 1
+    if val_at(t, i) == "ALL" { words.insert(t[i].start, .Keyword); i += 1 }
+    if (val_at(t, i) is "DATABASES" | "SCHEMAS" | "VARIABLES") && val_at(t, i + 1) != "." {
+        words.insert(t[i].start, .Keyword)
+    } else if val_at(t, i) == "TABLE" {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+    } else if val_at(t, i) == "TABLES" {
+        words.insert(t[i].start, .Keyword)
+        if val_at(t, i + 1) == "FROM" {
+            words.insert(t[i + 1].start, .Keyword)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        }
+    } else if i < p.i && val_query_statement(t[i].upper, "duckdb") {
+        cp_query_names(t[i..p.i], "duckdb", mut words)
+    } else if i < p.i { let _ = cp_object_name(t, i, .Identifier, mut words) }
+}
+
+// Parameter declarations in a lambda and in a list comprehension are
+// separate grammar segments. References in the body are normal names.
+priv fn cp_duck_parameter_end(t: [Token], at: u64) -> u64 {
+    let lambda = t[at].word("LAMBDA")
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: at + 1 }
+    if lambda && val_key(p) == "(" {
+        if (try val_names(mut p)).is_err() { return at }
+    } else {
+        loop {
+            if !val_ident_at(p) { return at }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_key(p) == (if lambda { ":" } else { "IN" }) { p.i + 1 } else { at }
+}
+
+priv fn cp_duck_parameter(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let end = cp_duck_parameter_end(t, at)
+    if end == at { return }
+    words.insert(t[at].start, .Keyword)
+    cp_mark_words(t[at + 1..end - 1], .Protected, mut words)
+    if t[at].word("LAMBDA") { cp_after_colon(t, end, "duckdb", mut words) }
+}
+
+priv fn cp_duck_arrow(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    if at < 2 { return }
+    let start = at - 1
+    if t[start].text == ")" {
+        while start > 0 && !(t[start].text == "(" && t[start].depth == t[at].depth) { start -= 1 }
+        let p = ValParser { t, sql: "", dialect: "duckdb", i: start }
+        if (try val_names(mut p)).is_err() || p.i != at { return }
+    } else if !t[start].ident() { return }
+    // A lone expression in parentheses can use -> for JSON extraction.
+    // COLUMNS and arguments in a delimited list prefer lambda syntax.
+    if start == 0 || t[at].depth == 0 { return }
+    if t[start - 1].text != "," {
+        if start < 2 || t[start - 1].text != "(" || !t[start - 2].ident() { return }
+        if !t[start - 2].word("COLUMNS") {
+            let rhs = ValParser { t, sql: "", dialect: "duckdb", i: at + 1 }
+            if (try val_expr(mut rhs)).is_err() || val_key(rhs) != "," { return }
+        }
+    }
+    cp_mark_words(t[start..at], .Protected, mut words)
+}
+
+priv fn cp_duck_wildcard(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Keyword)
+    let end = cp_constraint_group(t, at + 1, "duckdb", mut words)
+    for i in at + 2..end {
+        if t[i].depth == t[at].depth + 1 && t[i - 1].word("AS") && t[i].ident() {
+            words.insert(t[i].start, .ColumnAlias)
+        }
+    }
+}
+
+priv fn cp_duck_query(t: [Token], mut words: Map<u64, CpWord>) {
+    let list: u64 = 0
+    let dictionary: u64 = 0
+    for i in 0..t.len() {
+        if t[i].text == "[" { list += 1 }
+        if t[i].text == "]" && list > 0 { list -= 1 }
+        if t[i].text == "{" { dictionary += 1 }
+        if t[i].text == "}" && dictionary > 0 { dictionary -= 1 }
+        if t[i].text == "->" { cp_duck_arrow(t, i, mut words) }
+        if t[i].kind != "word" || i > 0 && val_duck_named_marker(t, i - 1) { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if prev == "." { continue }
+        if (key is "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER") &&
+            (i == 0 || prev == "(" || (t[0].word("WITH") && prev == ")" && next != "(")) {
+            cp_duck_pivot(t, i, mut words)
+        } else if key == "BY" && prev == "JOIN" && next == "(" {
+            words.insert(t[i].start, .Function)
+            if val_at(t, i + 2) == "TYPE" && i + 4 < t.len() && t[i + 3].ident() && t[i + 4].text == ")" {
+                cp_mark_words(t[i + 2..i + 4], .Identifier, mut words)
+            }
+        } else if !words.contains(t[i].start) && ((key == "STRAIGHT_JOIN" && next != "(") ||
+            (key == "RANGE" && next != "(" && i > 0 && !(next is "BETWEEN" | "UNBOUNDED" | "CURRENT" | "INTERVAL") &&
+                !(val_at(t, i + 2) is "PRECEDING" | "FOLLOWING") && (t[i - 1].kind == "operator" ||
+                    (prev is "SELECT" | "AS" | "BY" | "WHERE" | "THEN" | "ELSE" | "," | "(" | "+" | "-" | "*" | "/"))) ||
+            ((next is ":=" | "=>") && t[i].depth > 0 && (prev is "(" | ","))) {
+            words.insert(t[i].start, .Identifier)
+        } else if (key is "DESCRIBE" | "DESC" | "SUMMARIZE" | "SHOW") && (i == 0 || prev == "(") {
+            cp_duck_describe(t, i, mut words)
+        } else if (key == "SAMPLE" && prev == "USING") ||
+            (key == "TABLESAMPLE" && words.lookup(t[i].start) == .Some(CpWord.Keyword)) {
+            let p = ValParser { t, sql: "", dialect: "duckdb", i: i + 1 }
+            if (try val_duck_sample(mut p)).is_ok() { cp_mark_words(t[i..p.i], .Keyword, mut words) }
+        } else if key == "COLUMNS" && next == "(" && !words.contains(t[i].start) && !(prev is "TABLE" | "INTO" | "VIEW") {
+            let unpack = i > 0 && prev == "*" && t[i - 1].end == t[i].start
+            words.insert(t[i].start, if unpack { .Protected } else { .Keyword })
+        } else if (key is "EXCLUDE" | "REPLACE" | "RENAME") && next == "(" &&
+            ((prev is "*" | ")") || lint_wildcard_option(t, 0, i)) {
+            cp_duck_wildcard(t, i, mut words)
+        } else if key == "GLOB" && i > 0 && ((prev is "NOT" | "*") || t[i - 1].ident() ||
+            (t[i - 1].kind is "number" | "string") || (prev is ")" | "]")) &&
+            !cp_expression_boundary(prev) && !cp_expression_boundary(next) && !(next is "" | "." | ")") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "LAMBDA" || (key == "FOR" && list > 0) {
+            cp_duck_parameter(t, i, mut words)
+        } else if dictionary > 0 || list > 0 {
+            if prev == ":" { cp_after_colon(t, i, "duckdb", mut words) }
+            if next == "." { cp_qualified_word(t, i, "duckdb", mut words) }
+            if !(key is "IF" | "FOR" | "LAMBDA") { cp_expression_names(t, i, i + 1, "duckdb", mut words) }
+        } else if key == "KEY" && prev == "USING" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_constraint_group(t, i + 1, "duckdb", mut words)
+        } else if (key is "IGNORE" | "REPLACE") && prev == "OR" && i >= 2 && t[i - 2].word("INSERT") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "VALUES" && prev == "INSERT" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "SOURCE" | "TARGET") && prev == "BY" && i >= 2 && t[i - 2].word("MATCHED") {
+            words.insert(t[i].start, .Keyword)
+        } else if prev == "BY" && (key is "NAME" | "POSITION") && i >= 2 &&
+            ((t[i - 2].upper is "UNION" | "ALL" | "INSERT") ||
+                (t[0].word("INSERT") && (next is "SELECT" | "VALUES" | "FROM" | "WITH" | "("))) {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+}

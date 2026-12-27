@@ -1,0 +1,139 @@
+namespace flowscope
+
+priv fn val_sqlite_conflict(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "ON") { return }
+    val_need(mut p, "CONFLICT")?
+    match val_key(p) {
+        "ROLLBACK" | "ABORT" | "FAIL" | "IGNORE" | "REPLACE" => p.i += 1,
+        _ => fail val_expected(p, "one of ROLLBACK or ABORT or FAIL or IGNORE or REPLACE"),
+    }
+}
+
+// SQLite permits either order, with an explicit comma between options.
+priv fn val_sqlite_table_options(mut p: ValParser) -> bool fails { ValError } {
+    let strict = false
+    let without = false
+    loop {
+        if !strict && val_take(mut p, "STRICT") { strict = true }
+        else if !without && val_take(mut p, "WITHOUT") {
+            val_need(mut p, "ROWID")?
+            without = true
+        } else { fail val_expected(p, "a new STRICT or WITHOUT ROWID option") }
+        if !val_take(mut p, ",") { break }
+    }
+    strict
+}
+
+// FTS5 parses a tokenizer directive a second time after SQL dequoting.
+// Its arguments are bare words or strings using doubled single quotes.
+priv fn val_sqlite_fts5_tokenizer(mut p: ValParser) fails { ValError } {
+    if !val_ident_at(p) { fail val_expected(p, "an FTS5 tokenizer") }
+    let text = unquote(p.t[p.i].text)
+    let i: u64 = 0
+    let first = true
+    while i < text.len() {
+        if text.byte(i) == ' ' { i += 1; continue }
+        let start = i
+        if text.byte(i) == '\'' {
+            i += 1
+            loop {
+                if i == text.len() { fail val_expected(p, "a closed FTS5 tokenizer argument") }
+                i += 1
+                if text.byte(i - 1) != '\'' { continue }
+                if i == text.len() || text.byte(i) != '\'' { break }
+                i += 1
+            }
+            if first && i == start + 2 { fail val_expected(p, "an FTS5 tokenizer name") }
+        } else {
+            while i < text.len() {
+                let b = text.byte(i)
+                if b < 128 && b != '_' && b != 26 && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { break }
+                i += 1
+            }
+            if i == start { fail val_expected(p, "an FTS5 tokenizer argument") }
+        }
+        first = false
+    }
+    if first { fail val_expected(p, "an FTS5 tokenizer name") }
+    p.i += 1
+}
+
+// FTS5 compares the unquoted key with each directive in this order.
+// Thus c= sets content, col= sets columnsize and t= sets tokenize.
+priv fn val_sqlite_fts5_key(p: ValParser) -> str fails { ValError } {
+    let key = val_key(p)
+    if !val_kind(p, "word") || key.is_empty() { fail val_expected(p, "FTS5 option") }
+    if "PREFIX".starts_with(key) { return "PREFIX" }
+    if "TOKENIZE".starts_with(key) { return "TOKENIZE" }
+    if "CONTENT".starts_with(key) { return "CONTENT" }
+    if "CONTENTLESS_DELETE".starts_with(key) { return "CONTENTLESS_DELETE" }
+    if "CONTENTLESS_UNINDEXED".starts_with(key) { return "CONTENTLESS_UNINDEXED" }
+    if "CONTENT_ROWID".starts_with(key) { return "CONTENT_ROWID" }
+    if "COLUMNSIZE".starts_with(key) { return "COLUMNSIZE" }
+    if "LOCALE".starts_with(key) { return "LOCALE" }
+    if "DETAIL".starts_with(key) { return "DETAIL" }
+    if "TOKENDATA".starts_with(key) { return "TOKENDATA" }
+    fail val_expected(p, "FTS5 option")
+}
+
+// Each name is a single module word. Only the content table can have
+// a database prefix. FTS5 also accepts numbers in name positions.
+priv fn val_sqlite_fts5_name(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") { val_uint(mut p)? }
+    else if val_ident_at(p) { p.i += 1 }
+    else { fail val_expected(p, "identifier") }
+}
+
+priv fn val_sqlite_fts5(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let unique: Set<str> = Set.new()
+    let prefixes: u64 = 0
+    let columns = false
+    let contentless = false
+    let deleting = false
+    let unindexed = false
+    let columnsize = true
+    loop {
+        if val_next_is(p, "=") {
+            let key = val_sqlite_fts5_key(p)?
+            if (key is "CONTENT" | "CONTENT_ROWID" | "TOKENIZE") && !unique.insert(key.clone()) {
+                fail val_expected(p, "a single FTS5 directive of this kind")
+            }
+            p.i += 2
+            if key == "CONTENT" {
+                val_sqlite_fts5_name(mut p)?
+                contentless = unquote(p.t[p.i - 1].text).is_empty()
+                if !contentless && val_take(mut p, ".") { val_sqlite_fts5_name(mut p)? }
+            } else if key == "CONTENT_ROWID" { val_sqlite_fts5_name(mut p)? }
+            else if key == "TOKENIZE" { val_sqlite_fts5_tokenizer(mut p)? }
+            else if key == "PREFIX" { val_sqlite_prefixes(mut p, true, mut prefixes)? }
+            else if key == "DETAIL" {
+                if !val_ident_at(p) { fail val_expected(p, "FULL, COLUMN or NONE") }
+                let value = upper(unquote(p.t[p.i].text))
+                if value.is_empty() || !("FULL".starts_with(value) || "COLUMNS".starts_with(value) || "NONE".starts_with(value)) {
+                    fail val_expected(p, "FULL, COLUMN or NONE")
+                }
+                p.i += 1
+            } else {
+                if p.i >= p.t.len() || !(unquote(p.t[p.i].text) is "0" | "1") { fail val_expected(p, "0 or 1") }
+                let enabled = unquote(p.t[p.i].text) == "1"
+                if key == "CONTENTLESS_DELETE" { deleting = enabled }
+                else if key == "CONTENTLESS_UNINDEXED" { unindexed = enabled }
+                else if key == "COLUMNSIZE" { columnsize = enabled }
+                p.i += 1
+            }
+        } else {
+            if val_ident_at(p) && (upper(unquote(p.t[p.i].text)) is "RANK" | "ROWID") {
+                fail val_expected(p, "a non-reserved FTS5 column name")
+            }
+            val_sqlite_fts5_name(mut p)?
+            columns = true
+            if val_ident_at(p) && upper(unquote(p.t[p.i].text)) == "UNINDEXED" { p.i += 1 }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if !columns { fail val_expected(p, "at least one FTS5 column") }
+    if (deleting || unindexed) && !contentless { fail val_expected(p, "content='' for a contentless FTS5 option") }
+    if deleting && !columnsize { fail val_expected(p, "columnsize=1 with contentless_delete=1") }
+    val_need(mut p, ")")?
+}

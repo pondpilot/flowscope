@@ -1,0 +1,39 @@
+namespace flowscope
+
+test "AL05 and AL07 recognize expression inputs after FROM in function calls and predicates" {
+    let opts = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for expression in ["EXTRACT(YEAR FROM a.dt)", "TRIM(BOTH FROM a.title)", "SUBSTRING(x FROM a.pos)",
+            "x IS DISTINCT FROM a.y", "x IS NOT DISTINCT FROM a.y", "(SELECT EXTRACT(YEAR FROM a.dt))"] {
+        let sql = "SELECT $expression FROM sales AS a"
+        for d in ["ansi", "postgres", "bigquery"] {
+            let issues = al_test_config(sql, d, opts)
+            assert rf_test_count(issues, "LINT_AL_005") == 0
+            assert rf_test_count(issues, "LINT_AL_007") == 1
+            let expected = sql.replace("a.", "sales.").replace(" AS a", "")
+            assert issues.any { v => v.code == "LINT_AL_007" && al_test_fix(sql, v) == expected }
+        }
+    }
+    let sql = "SELECT * FROM sales AS a WHERE EXISTS (SELECT 1 FROM audit WHERE field IS DISTINCT FROM a.id)"
+    let issues = al_test_config(sql, "postgres", opts)
+    assert rf_test_count(issues, "LINT_AL_005") == 0
+    let fixed = sql.replace("a.id", "sales.id").replace(" AS a", "")
+    assert issues.any { v => v.code == "LINT_AL_007" && al_test_fix(sql, v) == fixed }
+    let unused = "SELECT b IS DISTINCT FROM other.keycol FROM sales AS a"
+    assert al_test(unused, "postgres", "LINT_AL_005").len() == 1
+}
+
+test "AL07 never rewrites the component of a dashed BigQuery table matching another alias" {
+    let opts = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for path in ["p-b.ds.t", "p-2b.ds.t", "q.ds-b.t", "q.ds.t-b"] {
+        let sql = "SELECT b.id FROM $path AS x JOIN other AS b ON x.id=b.id"
+        let issues = al_test_config(sql, "bigquery", opts)
+        let fixed = "SELECT other.id FROM $path AS x JOIN other ON x.id=other.id"
+        assert issues.any { v => v.code == "LINT_AL_007" && al_test_fix(sql, v) == fixed }
+    }
+    let minus = "SELECT a.v-b.x FROM sales AS a JOIN orders AS b ON a.k=b.k"
+    let issues = al_test_config(minus, "bigquery", opts)
+    let left = "SELECT sales.v-b.x FROM sales JOIN orders AS b ON sales.k=b.k"
+    let right = "SELECT a.v-orders.x FROM sales AS a JOIN orders ON a.k=orders.k"
+    assert issues.any { v => v.code == "LINT_AL_007" && al_test_fix(minus, v) == left }
+    assert issues.any { v => v.code == "LINT_AL_007" && al_test_fix(minus, v) == right }
+}

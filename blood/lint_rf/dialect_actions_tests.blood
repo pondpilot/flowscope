@@ -1,0 +1,170 @@
+namespace flowscope
+
+test "RF04 and RF06 distinguish schema columns from table actions and policy inputs" {
+    for (dialect, sql) in [
+        ("snowflake", "ALTER TABLE t ADD ROW ACCESS POLICY rap ON (id)"),
+        ("snowflake", "ALTER TABLE t ADD DATA METRIC FUNCTION db.fn ON (email)"),
+        ("snowflake", "ALTER TABLE t ADD SEARCH OPTIMIZATION ON EQUALITY(id)"),
+        ("snowflake", "CREATE EXTERNAL TABLE t LOCATION=@st FILE_FORMAT=(TYPE=JSON)"),
+        ("sparksql", "ALTER TABLE t ADD COLUMNS (name STRING, id INT)"),
+        ("databricks", "CREATE TABLE t (name STRING, id INT)"),
+        ("flink", "ALTER TABLE t ADD DISTRIBUTION BY HASH (uid) INTO 4 BUCKETS"),
+        ("mariadb", "ALTER TABLE rooms ADD PERIOD FOR p(checkin, checkout)"),
+        ("postgres", "ALTER TABLE t ADD COLUMN name TEXT"),
+    ] {
+        assert !statement_spans(sql, dialect).is_empty()
+        assert rf_test_count(rf_test(sql, dialect, "{}")?, "LINT_RF_004") == 0
+    }
+    let add = "ALTER TABLE t ADD (column_name NUMBER(18))"
+    assert rf_test_count(rf_test(add, "oracle", "{}")?, "LINT_RF_004") == 1
+    let keyword = "CREATE TABLE t (name TEXT, id NUMBER)"
+    assert rf_test_count(rf_test(keyword, "snowflake", "{}")?, "LINT_RF_004") == 1
+    let policy = r#"ALTER TABLE t ADD ROW ACCESS POLICY "RAP" ON ("ID")"#
+    assert rf_test_fix(policy, rf_test(policy, "snowflake", "{}")?, "LINT_RF_006") ==
+        "ALTER TABLE t ADD ROW ACCESS POLICY RAP ON (ID)"
+}
+
+test "RF04 to RF06 visit ClickHouse cluster and projection names independently" {
+    let code = "LINT_RF_006"
+    let sql = "ALTER TABLE t ON CLUSTER 'east' ADD PROJECTION IF NOT EXISTS `proj` (SELECT id, count(*) GROUP BY id)"
+    let issues = rf_test(sql, "clickhouse", "{}")?
+    assert rf_test_count(issues, "LINT_RF_004") == 0
+    assert rf_test_fix(sql, issues, code) == sql.replace("'east'", "east").replace("`proj`", "proj")
+    let real = "CREATE TABLE t (projection String, id Int32) ENGINE=Log"
+    assert rf_test_count(rf_test(real, "clickhouse", "{}")?, "LINT_RF_004") == 2
+    let query = "ALTER TABLE mv ON CLUSTER '{cluster}' MODIFY QUERY SELECT a.key, bad.value FROM t AS a"
+    assert rf_test_count(rf_test(query, "clickhouse", "{}")?, "LINT_RF_001") == 0
+    let result = rf_test(query, "clickhouse", r#"{"RF01":{"force_enable":true}}"#)?
+    assert rf_test_count(result, "LINT_RF_005") == 1 && rf_test_count(result, "LINT_RF_001") == 1
+    assert rf_test_fix(query, result, code) == query
+}
+
+test "RF05 recognizes grant roles and account hosts without treating passwords as names" {
+    let code = "LINT_RF_005"
+    let account = "CREATE USER 'svc-user'@'%' IDENTIFIED BY 'p@ss-word'"
+    let checked = rf_test(account, "mysql", "{}")?
+    assert rf_test_count(checked, code) == 2 && rf_test_count(checked, "LINT_RF_006") == 0
+    assert rf_test_count(rf_test("GRANT 'r-1'@'%' TO 'user01'@'%'", "mysql", "{}")?, code) == 3
+    assert rf_test_count(rf_test("SET DEFAULT ROLE ALL TO 'user01'@'%'", "mysql", "{}")?, code) == 1
+    let grant = r#"GRANT `roles/bigquery.dataViewer` ON TABLE `db.table` TO "user:a@b.example""#
+    let roles = rf_test(grant, "bigquery", "{}")?
+    assert rf_test_count(roles, code) == 1 && roles[0].span == .Some(Span { start: 6, end: 33 })
+    let schema = r#"GRANT SELECT FOR TABLES IN SCHEMA "logistics" TO "dev_user""#
+    assert rf_test_fix(schema, rf_test(schema, "redshift", "{}")?, "LINT_RF_006") ==
+        "GRANT SELECT FOR TABLES IN SCHEMA logistics TO dev_user"
+}
+
+test "RF06 checks ALTER TABLE targets without unquoting comments or values" {
+    for sql in [
+        "ALTER TABLE `t` RENAME AS `t_new`",
+        "ALTER TABLE `t` RENAME KEY `old_key` TO `new_key`",
+        "ALTER TABLE `t` DROP PARTITION IF EXISTS `p1`, `p2`",
+        "ALTER TABLE `t` DROP FOREIGN KEY IF EXISTS `fk`",
+        "ALTER TABLE `t` DROP INDEX IF EXISTS `idx_old`, ADD INDEX `idx_new` (`a`, `b`)",
+        "ALTER TABLE `t` CHANGE COLUMN `a` `b` INT AFTER `c`",
+        "ALTER TABLE `t` COMMENT = 'comment' UNION = (`tbl1`, `tbl2`)",
+    ] {
+        let issues = rf_test(sql, "mariadb", "{}")?
+        assert rf_test_fix(sql, issues, "LINT_RF_006") == sql.replace("`", "")
+    }
+}
+
+test "RF06 checks JSON_TABLE columns including nested paths without qualifying them" {
+    let sql = "SELECT jt.`id`, jt.`tag` FROM JSON_TABLE(@doc, '$[*]' COLUMNS (`id` FOR ORDINALITY, NESTED PATH '$.tags[*]' COLUMNS (`tag` VARCHAR(10) PATH '$'))) AS jt"
+    let results = rf_test(sql, "mysql", "{}")?
+    assert rf_test_count(results, "LINT_RF_003") == 0
+    assert rf_test_fix(sql, results, "LINT_RF_006") == sql.replace("`", "")
+}
+
+test "RF01 uses SQLFluff visibility for a parenthesized FROM expression and a bracketed join target" {
+    let grouped = "SELECT a.id, b.key_id, other FROM (a JOIN b ON a.id = b.key_id)"
+    let names = rf_test(grouped, "ansi", "{}")?
+    assert rf_test_count(names, "LINT_RF_001") == 4
+    assert rf_test_count(names, "LINT_RF_002") == 0
+    let target = "SELECT a.id, b.key_id FROM a JOIN (b JOIN c ON b.key_id = c.id) ON a.id = b.key_id"
+    assert rf_test_count(rf_test(target, "ansi", "{}")?, "LINT_RF_001") == 0
+    let derived = "SELECT x.id FROM (SELECT a.id FROM a) AS x"
+    assert rf_test(derived, "ansi", "{}")?.is_empty()
+}
+
+test "RF01 and RF04 skip SQLite conflict modes and Databricks schema evolution" {
+    let update = "UPDATE OR IGNORE t AS x NOT INDEXED SET a = 2 WHERE x.a = 1"
+    assert rf_test(update, "sqlite", "{}")?.is_empty()
+    let merge = "MERGE WITH SCHEMA EVOLUTION INTO t USING s ON t.k = s.k WHEN MATCHED THEN UPDATE SET *"
+    assert rf_test(merge, "databricks", "{}")?.is_empty()
+    // RF01 examines SELECT references. The mutation target is visible
+    // inside the USING query, while the ON condition is outside its scope.
+    let direct = merge.replace("s.k", "broken.k")
+    assert rf_test_count(rf_test(direct, "databricks", "{}")?, "LINT_RF_001") == 0
+    let derived = merge.replace("USING s", "USING (SELECT t.k FROM a INNER JOIN b ON a.id=b.id) AS s")
+    assert rf_test_count(rf_test(derived, "databricks", "{}")?, "LINT_RF_001") == 0
+    let typo = derived.replace("SELECT t.k", "SELECT broken.k")
+    assert rf_test_count(rf_test(typo, "databricks", "{}")?, "LINT_RF_001") == 1
+}
+
+test "RF06 distinguishes charset tokens from real quoted names and COPY paths from objects" {
+    let config = r#"{"RF04":{"unquoted_identifiers_policy":"all"}}"#
+    assert rf_test("ALTER TABLE t CONVERT TO CHARACTER SET ascii", "mysql", config)?.is_empty()
+    let convert = "ALTER TABLE t CONVERT TO CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci'"
+    assert rf_test_fix(convert, rf_test(convert, "mysql", "{}")?, "LINT_RF_006") ==
+        "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE 'utf8mb4_unicode_ci'"
+    let copy = r#"COPY INTO '@stage/path/' FROM "SC"."SOURCE_T" FILE_FORMAT = (TYPE = PARQUET)"#
+    assert rf_test_fix(copy, rf_test(copy, "snowflake", "{}")?, "LINT_RF_006") ==
+        "COPY INTO '@stage/path/' FROM SC.SOURCE_T FILE_FORMAT = (TYPE = PARQUET)"
+    let load = "COPY INTO t FROM 's3://bucket/key' FILEFORMAT = CSV"
+    assert rf_test(load, "databricks", "{}")?.is_empty()
+}
+
+test "RF05 and RF06 separate ClickHouse identifier slots from required string values" {
+    for sql in [
+        "ALTER TABLE `t` DROP PARTITION 'abc'",
+        "ALTER TABLE `t` REPLACE PARTITION 'abc' FROM `backup`",
+        "SYSTEM DROP REPLICA 'node' FROM TABLE `db`.`tbl`",
+        "SYSTEM DROP REPLICA 'node' FROM ZKPATH '/home/table'",
+        "CREATE TABLE t (c String COMMENT 'column label') ENGINE = Memory COMMENT 'description'",
+    ] {
+        let refs = rf_test(sql, "clickhouse", "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 0
+        assert rf_test_count(refs, "LINT_RF_006") > 0
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "")
+    }
+    let comment = "CREATE TABLE t (c String COMMENT 'column label') ENGINE = Memory COMMENT 'table label'"
+    let refs = lint_test_findings(comment, "clickhouse", "LINT_RF_005")?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: comment.len() - 13, end: comment.len() })
+}
+
+test "ClickHouse hypothetical projections expose query and index bodies independently of settings" {
+    let query = "CREATE HYPOTHETICAL PROJECTION IF NOT EXISTS `p` ON `db`.`tbl` (WITH 1 AS n SELECT x, count(`y`) GROUP BY x)"
+    let index = "CREATE HYPOTHETICAL PROJECTION `p` ON `tbl` INDEX lower(`x`) TYPE basic WITH SETTINGS (index_granularity = 4096)"
+    assert al_test(query, "clickhouse", "LINT_AL_003").len() == 1
+    assert al_test(index, "clickhouse", "LINT_AL_003").is_empty()
+    for sql in [query, index, "DROP HYPOTHETICAL PROJECTION IF EXISTS `proj` ON `db`.`tbl`"] {
+        let refs = lint_test_findings(sql, "clickhouse", "LINT_RF_006")?
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "")
+    }
+}
+
+test "RF04 applies ANSI column name policy only to standalone named CHECK declarations" {
+    let code = "LINT_RF_004"
+    let sql = "CREATE TABLE t (x INT, CONSTRAINT limits CHECK (x > 0))"
+    let found = lint_test_findings(sql, "ansi", code)?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: 23, end: 33 })
+    assert found[0].autofix.is_none()
+    assert lint_test_findings(sql, "postgres", code)?.is_empty()
+    assert lint_test_findings(sql.replace("INT,", "INT"), "ansi", code)?.is_empty()
+    assert lint_test_findings(sql.replace("CHECK (x > 0)", "UNIQUE (x)"), "ansi", code)?.is_empty()
+    assert lint_test_findings("ALTER TABLE t ADD CONSTRAINT limits CHECK (x>0)", "ansi", code)?.len() == 1
+}
+
+test "RF02 and RF03 keep Vertica compound date units intact during qualification" {
+    let sql = "SELECT t.id, EXTRACT(TIME ZONE FROM t.ts) AS z FROM t"
+    let style = lint_test_findings(sql, "vertica", "LINT_RF_003")?
+    assert style.len() == 2
+    for issue in style {
+        assert issue.autofix.is_none()
+        assert issue.span == .Some(Span { start: 26, end: 30 })
+    }
+    let multi = "$sql, second_table"
+    assert lint_test_findings(multi, "vertica", "LINT_RF_002")?.len() == 1
+    assert rf_test(sql.replace("TIME ZONE", "TIMEZONE_HOUR"), "vertica", "{}")?.is_empty()
+}

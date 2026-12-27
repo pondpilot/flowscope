@@ -1,32 +1,43 @@
 namespace flowscope
 
 priv struct LintSchedule {
+    priv active: bool = false
     priv rules: Map<str, LintRule> = []
     priv groups: Set<str> = []
 }
 
-priv fn lint_disabled(config: std.json.Value) -> Set<str> {
-    let disabled: Set<str> = []
-    if config.get_view("disabledRules") is .Some(list) && list.is_array() {
+priv fn lint_selected(config: std.json.Value, key: str) -> Set<str> {
+    let selected: Set<str> = []
+    if config.get_view(key) is .Some(list) && list.is_array() {
         for i in 0..list.len() {
             let .Some(value) = list.at_view(i) else { continue }
             let .Some(name) = value.as_str_view() else { continue }
-            if canonicalize_rule_code(name) is .Some(code) {
-                let _ = disabled.insert(code)
-            }
+            lint_expand_selector(name, mut selected)
         }
     }
-    disabled
+    move selected
+}
+
+// Rules that coordinate their fixes with another family member must see
+// the same selection as the dispatcher, including an empty allowlist.
+priv fn lint_disabled(config: std.json.Value) -> Set<str> {
+    let disabled = lint_selected(config, "disabledRules")
+    if config.get_view("enabledRules") is .Some(list) && list.is_array() {
+        let enabled = lint_selected(config, "enabledRules")
+        for rule in LINT_RULES {
+            if !enabled.contains(rule.code) { let _ = disabled.insert(rule.code.clone()) }
+        }
+    }
+    move disabled
 }
 
 priv fn lint_supports_dialect(code: str, dialect: str) -> bool {
     if code.starts_with("LINT_TQ_") { return dialect == "mssql" }
-    if code != "LINT_AM_007" { return true }
-    match dialect {
-        "generic" | "ansi" | "bigquery" | "clickhouse" | "databricks" |
-        "hive" | "mysql" | "redshift" | "snowflake" => true,
-        _ => false,
-    }
+    if code.starts_with("LINT_PG_") { return dialect == "postgres" }
+    if code == "LINT_BQ_001" { return dialect == "bigquery" }
+    if code == "LINT_OR_001" { return dialect == "oracle" }
+    if code == "LINT_AL_010" { return !(dialect is "bigquery" | "duckdb" | "snowflake" | "sqlite") }
+    true
 }
 
 priv fn lint_document_scope(rule: LintRule) -> bool {
@@ -41,7 +52,13 @@ priv fn lint_schedule(config: std.json.Value, dialect: str, has_statements: bool
     let disabled = lint_disabled(config)
     for rule in LINT_RULES {
         if disabled.contains(rule.code) || !lint_supports_dialect(rule.code, dialect) { continue }
-        if !has_statements && !rule.fallback && !lint_document_scope(rule) { continue }
+        // A comment-only file can contain malformed or unused directives
+        // even when no selected SQL visitor runs without a statement.
+        plan.active = true
+        // Named profiles check leading whitespace even for a comment-only
+        // document. The generic profile requires a parsed statement.
+        let file_start = rule.code == "LINT_LT_013" && dialect != "generic"
+        if !has_statements && !rule.fallback && !lint_document_scope(rule) && !file_start { continue }
         let _ = plan.groups.insert(rule.code[5..7].clone())
         plan.rules.insert(rule.code.clone(), rule.clone())
     }
@@ -90,32 +107,19 @@ priv fn lint_statement_index(issue: Issue, rule: LintRule, spans: Vec<Span>) -> 
 }
 
 priv fn lint_finish(
-    doc: LintInput, plan: LintSchedule, provenance: LintProvenance, noqa: Vec<LintNoqaRange>,
+    doc: LintInput, plan: LintSchedule, provenance: LintProvenance, noqa: LintNoqa,
     first_index: u64, source: Option<str>, move findings: Vec<Issue>,
 ) -> Vec<Issue> {
     let issues: Vec<Issue> = []
     for issue in move findings {
         let .Some(rule) = plan.rules.get_view(issue.code) else { continue }
         let index = lint_statement_index(issue, rule, doc.spans)
-        // Suppress against rendered SQL before applying the enclosing batch index.
-        // Spanless findings on statementless input have no line to suppress.
-        if !noqa.is_empty() {
-            let offset: Option<u64> = if issue.span is .Some(span) {
-                .Some(span.start)
-            } else if index < doc.spans.len() {
-                .Some(doc.spans[index].start)
-            } else {
-                .None
-            }
-            if offset is .Some(pos) && lint_noqa_suppressed(noqa, std.num.min(pos, doc.sql.len()), issue.code) {
-                continue
-            }
-        }
         issue.statement_index = .Some(first_index + index)
         issue.source_name = source.clone()
         lint_annotate(mut issue, rule, provenance)
         issues.push(move issue)
     }
+    lint_apply_noqa(noqa, doc.spans, first_index, source, mut issues)
     lint_normalize(mut issues)
     move issues
 }

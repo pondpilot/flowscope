@@ -1,0 +1,51 @@
+namespace flowscope
+
+test "SQLFluff additional MySQL INSERT aliases stay scoped to lint parsing" {
+    for (dialect, sql) in [
+        ("mysql", "INSERT INTO t (a) TABLE src AS s(b) ON DUPLICATE KEY UPDATE a=s.b"),
+        ("mariadb", "INSERT INTO t (a) TABLE src AS s(b) ON DUPLICATE KEY UPDATE a=s.b"),
+        ("mariadb", "INSERT INTO t SET a=1 AS s(b) ON DUPLICATE KEY UPDATE a=s.b RETURNING a"),
+    ] {
+        let ranges: Vec<Span> = []
+        let tokens = lex(sql, dialect)
+        assert (try val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges, true)?
+        assert ranges.len() == 1
+        for invalid in ["INSERT INTO t SET a=1 AS x()", "INSERT INTO t SET a=1 AS x(i,)"] {
+            assert (try val_parse_ranges_with_dialect(invalid, lex(invalid, dialect), dialect, mut ranges, true)).is_err()
+        }
+    }
+}
+
+test "MySQL and MariaDB INSERT distinguish rows, assignments and query inputs" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("INSERT LOW_PRIORITY IGNORE t PARTITION(p0) (a,b) VALUE (1,DEFAULT),(2,DEFAULT(b))", dialect)?
+        check_utility("INSERT INTO directory () VALUES (); REPLACE DELAYED INTO local SET a:=1, t.b=DEFAULT", dialect)?
+        check_utility("INSERT INTO dst (a) SELECT x FROM src ON DUPLICATE KEY UPDATE a:=DEFAULT", dialect)?
+        check_utility("UPDATE dst SET db.dst.x = DEFAULT, dst.y:=DEFAULT(z)+1", dialect)?
+        for sql in ["INSERT INTO t", "INSERT INTO t VALUE ROW(1)", "INSERT INTO t VALUES(1),ROW(2)",
+            "INSERT INTO t (x) SET x=1", "INSERT INTO t (x) PARTITION(p) VALUES(1)", "INSERT t DEFAULT VALUES",
+            "INSERT t VALUES (DEFAULT+1)", "INSERT t VALUES(1) ON CONFLICT DO NOTHING", "INSERT t SET @x=1",
+            "REPLACE IGNORE t VALUES(2)", "REPLACE t VALUES(1) ON DUPLICATE KEY UPDATE a=1",
+            "UPDATE t SET (a,b)=(1,2)", "UPDATE t SET a.b.c.d=1", "UPDATE t SET a=1+DEFAULT"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("INSERT INTO t VALUES ROW(1),ROW(DEFAULT) UNION ALL SELECT 2", "mysql")?
+    check_utility("INSERT INTO t SET i=1 AS x(c) ON DUPLICATE KEY UPDATE i=x.c", "mysql")?
+    check_utility("INSERT INTO t (TABLE src); INSERT t SELECT x INTO @v FROM src", "mysql")?
+    check_utility("INSERT INTO .t VALUE (1) UNION SELECT 2; REPLACE t VALUES(1) LIMIT 2 RETURNING *", "mariadb")?
+    check_utility("UPDATE t SET .t.a=1", "mariadb")?
+    for sql in ["INSERT t VALUES(1) LIMIT 1", "INSERT t VALUES ROW(1),(2)", "REPLACE t VALUES(1) RETURNING a",
+        "INSERT t SELECT x FROM src INTO @v"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["INSERT t TABLE src", "INSERT t VALUES ROW(1)", "INSERT t SELECT x INTO @v FROM src"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    let sql = "REPLACE t(a) VALUES ROW(1),ROW(2)"
+    let ranges: Vec<Span> = []
+    assert (try val_parse_ranges_with_dialect(sql, lex(sql, "mariadb"), "mariadb", mut ranges)).is_err()
+    let _ = val_parse_ranges_with_dialect(sql, lex(sql, "mariadb"), "mariadb", mut ranges, true)?
+    assert ranges.len() == 1
+}

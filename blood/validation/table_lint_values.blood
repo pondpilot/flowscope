@@ -1,0 +1,123 @@
+namespace flowscope
+
+// Some SQLFluff profiles allow only parenthesized rows. The ANSI
+// production also permits a ROW prefix and singular VALUE. A smaller
+// group uses an expression list, including unparenthesized scalars.
+priv fn val_lint_values_tuple(dialect: str) -> bool {
+    dialect is "postgres" | "greenplum" | "materialize" | "redshift" | "sqlite" |
+        "impala" | "snowflake"
+}
+
+// SQLFluff reads a zero-argument call in FROM as a table function.
+// Keep a standalone VALUES statement and all row lists nonempty.
+priv fn val_lint_values_function(t: [Token], at: u64, dialect: str) -> bool {
+    if !(val_at(t, at) is "VALUE" | "VALUES") || val_at(t, at + 1) != "(" ||
+        val_at(t, at + 2) != ")" { return false }
+    if dialect_family(dialect) == "mssql" { return t[at].word("VALUE") }
+    t[at].word("VALUES") && (dialect is "duckdb" | "postgres" | "snowflake" | "sqlite" | "trino")
+}
+
+priv fn val_lint_values_start(t: [Token], at: u64, dialect: str) -> bool {
+    if at + 1 >= t.len() || !(t[at].upper is "VALUE" | "VALUES") { return false }
+    if val_lint_values_function(t, at, dialect) { return false }
+    let plural = t[at].word("VALUES")
+    let next = t[at + 1]
+    if val_lint_value_operand(t, at + 1, dialect) { return true }
+    if val_lint_values_tuple(dialect) { return plural && next.text == "(" }
+    if dialect is "trino" | "athena" | "exasol" {
+        if !plural { return false }
+    } else if !(dialect is "ansi" | "bigquery" | "clickhouse" | "doris" | "flink" | "hive" |
+        "mssql" | "fabric" | "oracle" | "soql" | "starrocks" | "teradata" | "vertica") { return false }
+    // A zero-argument Oracle function named value is still a call.
+    if next.text == "(" { return dialect != "oracle" || val_at(t, at + 2) != ")" }
+    if next.word("ROW") && val_at(t, at + 2) == "(" { return true }
+    // A physical table called VALUE may be followed by JOIN (query).
+    // The parentheses belong to the next relation, not a function.
+    if next.word("JOIN") { return false }
+    if dialect == "trino" && next.ident() &&
+        !val_trino_reserved(ValParser { t, i: at + 1, dialect, sql: "" }) { return true }
+    // An expression followed by its own AS label needs a row list.
+    // Keep a table named value and its single ordinary alias intact.
+    if dialect == "oracle" && (next.text == ":" || (next.upper is "CASE" | "INTERVAL") ||
+        (next.upper is "DATE" | "TIMESTAMP") && at + 2 < t.len() && t[at + 2].kind == "string" ||
+        next.ident() && (val_at(t, at + 2) is "AS" | "||")) { return true }
+    (dialect is "oracle" | "trino" | "athena" | "exasol") && ((next.kind is "number" | "string") ||
+        (next.upper is "+" | "-" | "NULL" | "TRUE" | "FALSE" | "DEFAULT") ||
+        next.ident() && (val_at(t, at + 2) is "(" | "." | "+" | "-" | "*" | "/" | ","))
+}
+
+// SQLFluff permits a bare SELECT in a row or a SQLite table function.
+// A set expression there still needs another pair of parentheses.
+priv fn val_lint_row_select(mut p: ValParser, tail: ValQueryContext = .ReadOnly) fails { ValError } {
+    let predicate = p.lint_predicate
+    p.lint_predicate = false
+    defer { p.lint_predicate = predicate }
+    if val_take(mut p, "WITH") { val_with_items(mut p)? }
+    val_need(mut p, "SELECT")?
+    if val_matches(p, "DEFAULT") && (p.dialect is "postgres" | "greenplum" | "redshift" |
+        "sqlite" | "duckdb" | "snowflake" | "impala" | "bigquery" | "exasol" | "vertica") {
+        fail val_expected(p, "a SELECT expression")
+    }
+    let mode = val_select_body(mut p, false, true)?
+    val_query_tail(mut p, tail, mode is .Top | .Ties, mode == .Ties)?
+}
+
+// Distinguish the parentheses of a grouped join from a subquery.
+// In Oracle a top-level pair normally bounds the whole list of values.
+priv fn val_lint_grouped_rows(p: ValParser) -> bool {
+    let depth = p.t[p.i].depth
+    if depth == 0 { return false }
+    let i = p.i
+    while i > 0 && p.t[i - 1].depth >= depth { i -= 1 }
+    !(val_at(p.t, i) is "SELECT" | "WITH")
+}
+
+priv fn val_lint_values_rows(mut p: ValParser, source: bool) fails { ValError } {
+    if source && val_lint_value_operand(p.t, p.i, p.dialect) { p.i += 1; return }
+    let scalar = p.dialect is "oracle" | "trino" | "athena" | "exasol"
+    let single = source && p.dialect == "oracle" && val_matches(p, "(") && !val_lint_grouped_rows(p)
+    let first = p.i
+    let row = !val_lint_values_tuple(p.dialect)
+    loop {
+        let constructor = row && val_has_pair(p, "ROW", "(")
+        if constructor { p.i += 1 }
+        if scalar && !constructor && !val_matches(p, "(") {
+            if val_reserved(p, true) || (val_key(p) is "AS" | "SELECT" | "WITH") {
+                fail val_expected(p, "a row value")
+            }
+            if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        } else {
+            if p.dialect == "oracle" && p.i != first && val_next_is(p, "DEFAULT") {
+                fail val_expected(p, "an Oracle row expression")
+            }
+            val_need(mut p, "(")?
+            if scalar && p.dialect != "exasol" && (val_key(p) is "SELECT" | "WITH") {
+                if p.dialect == "oracle" && val_next_is(p, "DEFAULT") { fail val_expected(p, "a SELECT expression") }
+                val_query(mut p, .ReadOnly)?
+            } else if val_matches(p, "SELECT") { val_lint_row_select(mut p)? }
+            else {
+                loop {
+                    if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+                    if p.dialect == "impala" { val_alias(mut p, false)? }
+                    if !val_take(mut p, ",") { break }
+                }
+            }
+            val_need(mut p, ")")?
+            // A parenthesized scalar can be just the first operand of
+            // a longer expression, as in VALUE (n + 1) * 2, total.
+            if scalar && val_precedence(p) > 0 {
+                let _ = val_infix(mut p, 0)?
+                single = false
+            }
+        }
+        // Leave a comma introducing a different FROM item to the table
+        // list. The factor's alias and column mapping are parsed there.
+        if val_has_pair(p, ",", "ROW") && val_at(p.t, p.i + 2) != "(" &&
+            (p.dialect is "oracle" | "exasol") {
+            fail val_expected(p, "a parenthesized ROW constructor")
+        }
+        if single || !val_matches(p, ",") || !scalar && !val_next_is(p, "(") &&
+            !(row && val_next_is(p, "ROW") && val_at(p.t, p.i + 2) == "(" && val_at(p.t, p.i + 3) != ")") { break }
+        p.i += 1
+    }
+}

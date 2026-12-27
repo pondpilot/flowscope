@@ -1,0 +1,128 @@
+namespace flowscope
+
+test "RF01 resolves mutation targets only in the SELECTs nested in a mutation" {
+    let code = "LINT_RF_001"
+    let sql = "UPDATE t SET x=s.x FROM (SELECT z.x FROM src) s WHERE t.id=bad.id"
+    let issues = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(issues, code) == 1
+    let at = sql.find("z.x")?
+    for issue in issues {
+        if issue.code == code { assert issue.span == .Some(Span { start: at, end: at + 1 }) }
+    }
+    assert rf_test_count(rf_test(sql.replace("z.x", "t.x"), "postgres", "{}")?, code) == 0
+    assert rf_test_count(rf_test("DELETE FROM a WHERE b.name='x'", "mysql", "{}")?, code) == 0
+    let hive = "FROM a JOIN b ON a.x=b.x INSERT INTO t SELECT a.x INSERT INTO u SELECT b.x"
+    let branches = rf_test(hive, "hive", "{}")?
+    assert rf_test_count(branches, code) == 2 && rf_test_count(branches, "LINT_RF_002") == 0
+}
+
+test "RF02 gives nested mutation sources independent qualification checks" {
+    let code = "LINT_RF_002"
+    let source = "(SELECT x FROM u INNER JOIN v ON u.id=v.id)"
+    for (dialect, sql) in [
+        ("mssql", "MERGE INTO a WITH (ROWLOCK) AS t USING $source AS s ON s.x=t.x WHEN MATCHED THEN DELETE;"),
+        ("postgres", "UPDATE a SET x=$source"),
+        ("mysql", "DELETE FROM a WHERE id IN $source"),
+    ] {
+        let issues = rf_test(sql, dialect, "{}")?
+        assert rf_test_count(issues, code) == 1
+        assert rf_test_count(issues, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(sql.replace("SELECT x", "SELECT u.x"), dialect, "{}")?, code) == 0
+    }
+    assert rf_test_count(rf_test("UPDATE a SET x=(SELECT id FROM b)", "postgres", "{}")?, code) == 0
+}
+
+test "T-SQL search inputs do not receive the output alias as a qualifier" {
+    let search = "SELECT t.a FROM FREETEXTTABLE(tab, (x, y), 'foo') AS t"
+    let issues = rf_test(search, "mssql", "{}")?
+    assert rf_test_count(issues, "LINT_RF_003") == 3
+    assert rf_test_fix(search, issues, "LINT_RF_003") == search
+    let predict = "SELECT d.*,p.* FROM src AS d CROSS APPLY PREDICT(MODEL = my_model, DATA = d AS a) WITH (prediction FLOAT) AS p"
+    let found = rf_test(predict, "mssql", "{}")?
+    assert rf_test_count(found, "LINT_RF_001") == 0 && rf_test_count(found, "LINT_RF_002") == 1
+    let variable = predict.replace("my_model", "@model")
+    assert rf_test_count(rf_test(variable, "mssql", "{}")?, "LINT_RF_002") == 0
+}
+
+test "Temporal FROM bounds contribute no extra tables or aliases" {
+    for (dialect, sql) in [
+        ("mssql", "SELECT * FROM t FOR SYSTEM_TIME FROM @start TO @end"),
+        ("mariadb", "SELECT * FROM t FOR SYSTEM_TIME FROM '2016-01-01' TO '2017-01-01'"),
+        ("mariadb", "DELETE HISTORY FROM t PARTITION (p) BEFORE SYSTEM_TIME NOW()"),
+        ("mariadb", "DELETE FROM t FOR PORTION OF period_col FROM '2001-01-01' TO '2018-01-01'"),
+        ("mariadb", "UPDATE t FOR PORTION OF p FROM '2001-01-01' TO '2018-01-01' SET x=1"),
+    ] {
+        assert !statement_spans(sql, dialect).is_empty()
+        assert al_test(sql, dialect, "LINT_AL_001").is_empty()
+        assert rf_test(sql, dialect, "{}")?.is_empty()
+    }
+}
+
+test "RF04 and RF05 visit per-row aliases and multi-target INSERT values" {
+    let values = "INSERT INTO people VALUES ('John' AS name, 31 AS age)"
+    assert rf_test_count(rf_test(values, "impala", "{}")?, "LINT_RF_004") == 1
+    let sql = r#"INSERT ALL INTO t1 VALUES (a,"test-name") SELECT 1 AS a, 2 AS "test-name""#
+    assert rf_test_count(rf_test(sql, "snowflake", "{}")?, "LINT_RF_005") == 2
+}
+
+test "T-SQL derived OUTPUT visits mutation columns in the enclosing SELECT" {
+    let select = "SELECT d.id, t.name FROM "
+    let tail = " AS d JOIN tt AS t ON d.id=t.id"
+    let filter = "DELETE tbl OUTPUT deleted.id WHERE deleted_date < '2020'"
+    let sql = "$select($filter)$tail"
+    let issues = lint_test_findings(sql, "mssql", "LINT_RF_002")?
+    let at = sql.find("deleted_date")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 12 })
+    assert rf_test(filter, "mssql", "{}")?.is_empty()
+    let mutations: Vec<(str, u64)> = [
+        ("UPDATE t SET k=v OUTPUT inserted.id, deleted.id WHERE done=0", 3),
+        ("INSERT INTO t (id,title) OUTPUT inserted.id AS id SELECT id, title FROM u", 2),
+        ("INSERT INTO t (id,title) OUTPUT inserted.id VALUES (1, expr)", 3),
+        ("DELETE FROM t OUTPUT deleted.id, lower(label) AS label WHERE state=1", 2),
+    ]
+    for (mutation, count) in mutations {
+        let found = rf_test("$select($mutation)$tail", "mssql", "{}")?
+        assert rf_test_count(found, "LINT_RF_001") == 0
+        assert rf_test_count(found, "LINT_RF_002") == count
+    }
+}
+
+test "T-SQL OUTPUT inputs are never rewritten with the outer alias" {
+    let sql = "SELECT d.id FROM (UPDATE t SET k=v OUTPUT inserted.id WHERE done=0) AS d"
+    let issues = rf_test(sql, "mssql", "{}")?
+    assert rf_test_count(issues, "LINT_RF_003") == 4
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    assert rf_test(sql.replace("d.id", "id"), "mssql", "{}")?.is_empty()
+    let sub = "FROM (DELETE t OUTPUT deleted.id WHERE k IN (SELECT k FROM src)) AS d"
+    assert rf_test_count(rf_test("SELECT d.id $sub", "mssql", "{}")?, "LINT_RF_002") == 0
+    let joined = "SELECT d.id $sub JOIN u ON d.id=u.id"
+    assert rf_test_count(rf_test(joined, "mssql", "{}")?, "LINT_RF_002") == 2
+    let qualified = joined.replace("SELECT k", "SELECT d.k")
+    assert rf_test_count(rf_test(qualified, "mssql", "{}")?, "LINT_RF_001") == 0
+    let special = "SELECT id FROM (DELETE [t!] OUTPUT deleted.[bad!] AS [a!]) AS d"
+    assert rf_test_count(rf_test(special, "mssql", "{}")?, "LINT_RF_005") == 3
+}
+
+test "T-SQL OUTPUT resolves destination and projection names independently of its input source" {
+    let code = "LINT_RF_006"
+    for sql in [
+        "INSERT INTO [DEST] ([COL]) OUTPUT inserted.[ID] AS [NEW_ID] INTO [AUDIT_DB].[CHANGES] ([SAVED]) VALUES (@v)",
+        "INSERT TOP (2) INTO [DEST] WITH (TABLOCK) ([COL]) OUTPUT inserted.[ID] INTO @ids ([OLD_ID]) VALUES (1),(2)",
+        "DELETE FROM [DEST] OUTPUT deleted.[OLD_ID] AS [KEY_NAME] INTO [AUDIT_DB].[CHANGES] ([SAVED]) WHERE [ID]=1",
+        "UPDATE [DEST] SET [COL] = 1 OUTPUT deleted.[OLD_ID], inserted.[ID] AS [NEW_ID] WHERE [ID]=1",
+        "INSERT INTO [DEST] ([COL]) OUTPUT UPPER(inserted.[ID]) AS [NEW_ID], inserted.* VALUES (@v)",
+        r"MERGE INTO [DEST] AS d USING [SRC] AS s ON s.[X]=d.[X] WHEN MATCHED THEN DELETE OUTPUT $action, deleted.[ID] AS [DELETED_ID];",
+    ] {
+        let findings = rf_test(sql, "mssql", "{}")?
+        assert rf_test_count(findings, "LINT_RF_001") == 0
+        assert rf_test_count(findings, "LINT_RF_003") == 0
+        assert rf_test_fix(sql, findings, code) == sql.replace("[", "").replace("]", "")
+    }
+    let sql = "INSERT INTO [DEST] ([COL]) OUTPUT inserted.id AS new_id INTO @changes (saved) SELECT [COL] FROM [SOURCE_TABLE]"
+    let quote = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    assert rf_test_count(rf_test(sql, "mssql", quote)?, code) == 3
+    let special = "INSERT INTO t (v) OUTPUT inserted.[bad!] AS [label!], 'literal.value' AS [OK] VALUES (1)"
+    assert rf_test_count(rf_test(special, "mssql", "{}")?, "LINT_RF_005") == 2
+    let name = "UPDATE [DEST] SET [OUTPUT] = [OUTPUT] + 1 WHERE [ID] = @id"
+    assert rf_test_count(rf_test(name, "mssql", "{}")?, code) == 4
+}

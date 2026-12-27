@@ -1,0 +1,75 @@
+namespace flowscope
+
+// Exasol SQL functions have a declaration section and a small procedural
+// language. The terminating slash, when present, belongs to the document.
+priv fn val_exasol_function(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            val_ident(mut p)?
+            let _ = val_take(mut p, "IN")
+            val_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "RETURN")?
+    val_type(mut p)?
+    if !val_take(mut p, "AS") { val_need(mut p, "IS")? }
+    while !val_matches(p, "BEGIN") {
+        val_ident(mut p)?
+        val_type(mut p)?
+        if val_take(mut p, ":=") || val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        val_need(mut p, ";")?
+    }
+    val_need(mut p, "BEGIN")?
+    val_exasol_statements(mut p)?
+    val_need(mut p, "END")?
+    if val_ident_at(p) { val_name(mut p)? }
+}
+
+priv fn val_exasol_statements(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    let start = p.i
+    while p.i < p.t.len() && !(val_key(p) is "END" | "ELSE" | "ELSEIF") {
+        if val_take(mut p, "IF") {
+            loop {
+                val_expr(mut p)?
+                val_need(mut p, "THEN")?
+                val_exasol_statements(mut p)?
+                if !val_take(mut p, "ELSEIF") { break }
+            }
+            if val_take(mut p, "ELSE") { val_exasol_statements(mut p)? }
+            val_need(mut p, "END")?
+            val_need(mut p, "IF")?
+        } else if val_take(mut p, "FOR") {
+            val_ident(mut p)?
+            let range = val_take(mut p, "IN")
+            if !range { val_need(mut p, ":=")? }
+            val_expr(mut p)?
+            val_need(mut p, val_choice(range, "..", "TO"))?
+            val_expr(mut p)?
+            val_need(mut p, val_choice(range, "LOOP", "DO"))?
+            val_exasol_statements(mut p)?
+            val_need(mut p, "END")?
+            val_need(mut p, val_choice(range, "LOOP", "FOR"))?
+        } else if val_take(mut p, "WHILE") {
+            val_expr(mut p)?
+            val_need(mut p, "DO")?
+            val_exasol_statements(mut p)?
+            val_need(mut p, "END")?
+            val_need(mut p, "WHILE")?
+        } else {
+            if !val_take(mut p, "RETURN") {
+                val_ident(mut p)?
+                val_need(mut p, ":=")?
+            }
+            val_expr(mut p)?
+        }
+        if val_kind(p, "batch") { fail val_expected(p, ";") }
+        val_need(mut p, ";")?
+    }
+    if p.i == start { fail val_expected(p, "function statement") }
+    p.level -= 1
+}

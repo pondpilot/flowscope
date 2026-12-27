@@ -1,0 +1,108 @@
+namespace flowscope
+
+test "SQLite qualified calls keep keyword-shaped schema names protected" {
+    let sql = "select top.foo(bar) as n, end.x from t as end"
+    assert cp_test_upper(sql, "sqlite")? == "select top.foo(BAR) as N, END.X from T as END"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "sqlite")?, "LINT_CP_003") == sql
+    assert cp_test_alias_scope("select x top from t", "sqlite", "column_aliases")? == "select x TOP from t"
+}
+
+test "SQLite pattern operators distinguish identifier operands, placeholders and calls" {
+    let sql = "select case when match then glob else like end from t where match not like :p order by regexp desc nulls last"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT CASE WHEN match THEN glob ELSE like END FROM t WHERE match NOT LIKE :p ORDER BY regexp DESC NULLS LAST"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select case when MATCH then GLOB else LIKE end from T where MATCH not like :p order by REGEXP desc nulls last"
+    let calls = "select glob(pat, name) glob (pattern), match like end from t"
+    assert cp_test_fixed(calls, cp_object_issues(calls, "sqlite")?, "LINT_CP_003") ==
+        "select GLOB(pat, name) glob (pattern), match like end from t"
+}
+
+test "SQLite relation names and nested WITH clauses keep their alias boundaries" {
+    let sql = "select * from (with recursive recursive(x) as (select 1) select x from recursive) q join lateral l on l.x = q.x"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM (WITH RECURSIVE recursive(x) AS (SELECT 1) SELECT x FROM recursive) q JOIN lateral l ON l.x = q.x"
+    assert cp_test_alias_scope(sql, "sqlite", "table_aliases")? ==
+        "select * from (with recursive recursive(x) as (select 1) select x from recursive) Q join lateral L on l.x = q.x"
+    let types = "select window + 1, indexed - 2, begin + 3 from t"
+    assert cp_test_fixed(types, cp_object_issues(types, "sqlite")?, "LINT_CP_005") ==
+        "select WINDOW + 1, INDEXED - 2, begin + 3 from t"
+}
+
+test "SQLite keyword fallback applies in expressions without capturing CASE or window syntax" {
+    let expr = "select end + 1, current || last, row from src where end is not null"
+    let issues = cp_object_issues(expr, "sqlite")?
+    assert cp_test_fixed(expr, issues, "LINT_CP_001") ==
+        "SELECT end + 1, current || last, row FROM src WHERE end IS NOT null"
+    assert cp_test_fixed(expr, issues, "LINT_CP_002") ==
+        "select END + 1, CURRENT || LAST, ROW from SRC where END is not null"
+    let labels = "select case when flag then 1 else 2 end end, x as begin from src current where id = 1"
+    assert cp_test_alias_scope(labels, "sqlite", "column_aliases")? ==
+        "select case when flag then 1 else 2 end END, x as BEGIN from src current where id = 1"
+    assert cp_test_alias_scope(labels, "sqlite", "table_aliases")? == labels.replace("current", "CURRENT")
+    let frame = "select sum(x) over (partition by a order by x desc nulls last rows between 1 preceding and current row) from t"
+    assert cp_test_upper(frame, "sqlite")? ==
+        "select sum(X) over (partition by A order by X desc nulls last rows between 1 preceding and current row) from T"
+}
+
+test "SQLite postfix NOT NULL remains separate from unary NOT and IS NOT NULL" {
+    let sql = "select a not null, b is not null, not null, c notnull from t where d isnull"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT a NOT NULL, b IS NOT null, NOT null, c NOTNULL FROM t WHERE d ISNULL"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "select a not null, b is not NULL, not NULL, c notnull from t where d isnull"
+    let constraint = "create table t (id int check(id notnull))"
+    assert cp_test_upper(constraint, "sqlite")? == "create table T (ID int check(ID notnull))"
+}
+
+test "SQLite conflict actions and RAISE words stay outside identifier and alias scopes" {
+    let sql = "update or ignore event as e not indexed set name='abc' where rowid=3"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "UPDATE OR IGNORE event AS e NOT INDEXED SET name='abc' WHERE rowid=3"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "update or ignore EVENT as E not indexed set NAME='abc' where ROWID=3"
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "sqlite")?, "LINT_CP_002") == sql.replace("as e", "as E")
+    let trigger = "create trigger trig after insert on users begin select raise(ignore); insert into log(action) values ('NEW'); end"
+    let body = cp_object_issues(trigger, "sqlite")?
+    assert cp_test_fixed(trigger, body, "LINT_CP_001") ==
+        "CREATE TRIGGER trig AFTER INSERT ON users BEGIN SELECT raise(IGNORE); INSERT INTO log(action) VALUES ('NEW'); END"
+    assert cp_test_fixed(trigger, body, "LINT_CP_002") ==
+        "create trigger TRIG after insert on USERS begin select raise(ignore); insert into LOG(ACTION) values ('NEW'); end"
+    assert cp_test_fixed(trigger, body, "LINT_CP_003") == trigger.replace("raise(", "RAISE(")
+}
+
+test "SQLite window exclusions, comparison operators and fallback identifiers use their grammatical roles" {
+    let sql = "select sum(price) over(order by id groups between unbounded preceding and current row exclude no others) as n from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "sqlite")?, "LINT_CP_001") ==
+        "SELECT sum(price) OVER(ORDER BY id GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) AS n FROM t"
+    let words = "create table t (exclude int, like int, data text, row int, glob text)"
+    assert cp_test_upper(words, "sqlite")? == "create table T (EXCLUDE int, LIKE int, DATA text, ROW int, GLOB text)"
+    let query = "select glob('a*', name), name glob pattern from t indexed by idx where row > 0"
+    let issues = cp_object_issues(query, "sqlite")?
+    assert cp_test_fixed(query, issues, "LINT_CP_001") ==
+        "SELECT glob('a*', name), name GLOB pattern FROM t INDEXED BY idx WHERE row > 0"
+    assert cp_test_fixed(query, issues, "LINT_CP_003") == query.replace("glob(", "GLOB(")
+    assert cp_test_upper_aliases(query, "sqlite")?.is_empty()
+}
+
+test "SQLite module arguments, PRAGMA settings and maintenance targets are not function calls" {
+    let sql = "create virtual table ft using fts5(unindexed, name, body unindexed, tokenize='porter ascii')"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create virtual table FT using FTS5(UNINDEXED, NAME, BODY unindexed, TOKENIZE='porter ascii')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE VIRTUAL TABLE ft USING fts5(unindexed, name, body UNINDEXED, tokenize='porter ascii')"
+    let pragmas = "pragma main.table_info(name); pragma journal_mode=wal; reindex nocase; vacuum main"
+    assert cp_test_upper(pragmas, "sqlite")? ==
+        "pragma MAIN.TABLE_INFO(NAME); pragma JOURNAL_MODE=wal; reindex NOCASE; vacuum MAIN"
+    let quoted = "pragma 'aux db'.table_info(items); pragma main.'journal_mode'=wal"
+    let options = cp_object_issues(quoted, "sqlite")?
+    assert cp_test_fixed(quoted, options, "LINT_CP_002") ==
+        "pragma 'aux db'.TABLE_INFO(ITEMS); pragma MAIN.'journal_mode'=wal"
+    assert cp_test_fixed(quoted, options, "LINT_CP_001") ==
+        "PRAGMA 'aux db'.table_info(items); PRAGMA main.'journal_mode'=WAL"
+}

@@ -1,0 +1,34 @@
+namespace flowscope
+
+test "Teradata conversions allow attributes, types and chained postfixes" {
+    check_val_accept("SELECT SUM(t.amount) (DECIMAL(12, 2)) (BIGINT), t.x (NAMED result, TITLE 'Heading') FROM t", "teradata")
+    check_val_accept("SELECT DATE (FORMAT 'MMMbdd,bYYYY') (CHAR(12), UC), '2026-01-01' (DATE FORMAT 'YYYY-MM-DD')", "teradata")
+    check_val_accept("SELECT 'ABC' (NOT CASESPECIFIC) = 'abc' (CS), CAST(NULL AS VARCHAR(50) CHARACTER SET LATIN NOT CASESPECIFIC)", "teradata")
+    check_val_accept("SELECT CAST('1992-01' AS FORMAT 'YYYY-DD'), TRYCAST(value AS DECIMAL(5,2)) FROM t", "teradata")
+    check_val_accept("SELECT UPPER(TITLE(x (TITLE 'Heading'))), my_udf(DECIMAL(n)), f(INTEGER, 1) FROM t", "teradata")
+    check_val_accept("SELECT x (FORMAT '999') (NAMED result) (TITLE 'Heading') AS a FROM t", "teradata")
+    check_val_error("SELECT x (TITLE)", "teradata", "a title string, found: )")
+    check_val_error("SELECT x (TITLE 'a', TITLE 'b')", "teradata", "a conversion type or attribute, found: TITLE")
+    check_val_error("SELECT x (NAMED 123)", "teradata", "Expected: identifier, found: 123")
+    check_val_error("SELECT x (FORMAT '999',)", "teradata", "a conversion type or attribute, found: )")
+    check_val_error("SELECT 1 (TITLE 'x')", "postgres", "end of statement, found: (")
+}
+
+test "Teradata comparison spellings and character translations keep their operands" {
+    check_val_accept("SELECT a EQ b, a NE b, a ^= b, a NOT= b, a LT b, a LE b, a GT b, a GE b, 2 ** MOD(a, 5) FROM t", "teradata")
+    check_val_accept("SELECT TRANSLATE(x USING LATIN_TO_UNICODE WITH ERROR), TRUNC(CURRENT_DATE, '4D4D'XC) FROM t", "teradata")
+    check_val_accept("SELECT '0A'XCV, 'not hex' XC", "teradata")
+    check_val_error("SELECT * FROM t WHERE a EQ", "teradata", "an expression, found: EOF")
+    check_val_error("SELECT TRANSLATE(x USING )", "teradata", "identifier, found: )")
+    check_val_error("SELECT '0G'XC", "teradata", "a hexadecimal character literal")
+    check_val_error("SELECT * FROM t WHERE x LE 3", "mysql", "end of statement, found: LE")
+}
+
+test "Teradata converts completed intervals and distinguishes hex from format strings" {
+    check_val_accept("SELECT INTERVAL '1' DAY (INTEGER), INTERVAL '2' SECOND (DECIMAL(10,2))", "teradata")
+    check_val_accept("SELECT INTERVAL '1' DAY(3), INTERVAL '2.3' SECOND(3,1)", "teradata")
+    for suffix in ["XC", "XCV"] {
+        check_val_error("SELECT INTERVAL '31'$suffix DAY", "teradata", "an interval value")
+        check_val_error("SELECT value LIKE 'a' ESCAPE '21'$suffix", "teradata", "an escape character")
+    }
+}

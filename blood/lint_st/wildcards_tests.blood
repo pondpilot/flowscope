@@ -1,0 +1,53 @@
+namespace flowscope
+
+test "ST11 separates row labels from inputs and retains wildcard options" {
+    let code = "LINT_ST_011"
+    let join = "FROM c LEFT JOIN u ON u.id=c.id"
+    for (dialect, target) in [
+        ("oracle", "u.* z"), ("oracle", "u.* AS z(x,y)"),
+        ("snowflake", "c.* EXCLUDE (b) RENAME x AS z"),
+        ("sparksql", "c.* (x,y)"), ("hive", "c.* AS (x,y)"),
+        ("impala", "c.* (x,y)"), ("databricks", "c.* AS (x,y)"), ("vertica", "c.* (x,y)"),
+    ] {
+        let sql = "SELECT c.id, $target $join"
+        let hits = lint_test_findings(sql, dialect, code)?
+        let at = sql.find("u ON")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    for (dialect, target) in [("mssql", "c.* z"), ("oracle", "u.*"), ("sparksql", "u.* (x,y)")] {
+        assert lint_source("SELECT c.id, $target $join", dialect, fix_config([code.clone()]), .None).is_empty()
+    }
+}
+
+test "ST06 leaves an Exasol validity constraint on the SELECT" {
+    let clause = "SELECT t.k, t.* WITH INVALID PRIMARY KEY (k)"
+    let sql = "$clause FROM t"
+    let hits = lint_test_findings(sql, "exasol", "LINT_ST_006")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: clause.len() })
+    let fixed = fix_sql(sql, "exasol", fix_config(["LINT_ST_006"]), FixOptions {})
+    assert fixed.sql == "SELECT t.*, t.k WITH INVALID PRIMARY KEY (k) FROM t"
+    let check = "SELECT t.k WITH INVALID UNIQUE(id) FROM t LEFT JOIN u ON u.k=t.k"
+    assert lint_test_findings(check, "exasol", "LINT_ST_011")?.is_empty()
+    let set_sql = "SELECT t.k, t.* WITH INVALID FOREIGN KEY (id) FROM t REFERENCING t2(id) UNION ALL SELECT 1,2"
+    let config = fix_config(["LINT_ST_006"])
+    assert lint_source(set_sql, "exasol", config, .None).is_empty()
+    assert !fix_sql(set_sql, "exasol", config, FixOptions {}).changed
+}
+
+test "A projection wildcard requires the complete target and an adjacent star" {
+    for (dialect, target) in [
+        ("ansi", "*"), ("ansi", "db . t .*"), ("duckdb", "* EXCLUDE (x)"),
+        ("bigquery", "t.* EXCEPT (x) REPLACE (1 AS y)"), ("clickhouse", "t.* APPLY (sum)"),
+        ("snowflake", "t.* RENAME x AS y"), ("sparksql", "t.* EXCEPT (x)"),
+    ] {
+        let t = lex(target, dialect)
+        assert lint_wildcard_target(t, 0, t.len(), dialect)
+    }
+    for (dialect, target) in [
+        ("ansi", "t. *"), ("ansi", "t.* AS x"), ("ansi", "t.*::int"), ("ansi", "t.* + x"),
+        ("ansi", "t.* EXCLUDE (x)"), ("duckdb", "* COLUMNS('x')"), ("bigquery", "F(t).*"),
+    ] {
+        let t = lex(target, dialect)
+        assert !lint_wildcard_target(t, 0, t.len(), dialect)
+    }
+}

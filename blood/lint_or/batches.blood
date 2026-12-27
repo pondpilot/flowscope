@@ -1,0 +1,41 @@
+namespace flowscope
+
+// Comments are trivia between batches. Remove only the slash token and its
+// immediately adjacent line ending, preserving any comments or indentation.
+priv fn or_empty_batches(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback { return }
+    let empty = true
+    let terminated = true
+    let script = false
+    let comment_end: u64 = 0
+    let previous: u64 = 0
+    for token in doc.tokens {
+        if token.start < comment_end { continue }
+        // SQLFluff treats these line-oriented SQL*Plus commands as comments.
+        // The parser still handles each command as a statement.
+        if token.depth == 0 && (token.upper is "PROMPT" | "REMARK" | "REM" | "ACCEPT" | "ACC") &&
+            lex_batch_start(doc.sql, token.start).is_some() {
+            comment_end = lex_line_end(doc.sql, token.end)
+            continue
+        }
+        if token.text == "/" && token.depth == 0 && (token.kind == "batch" || terminated) {
+            // SQL*Plus file commands can supply the current buffer. Preserve
+            // following slashes until a visible statement takes ownership.
+            if script { continue }
+            if empty {
+                issues.push(Issue {
+                    severity: "warning", code: "LINT_OR_001", span: .Some(token.span()),
+                    message: "Empty batch with only / statement should be removed.",
+                    autofix: lint_empty_batch_fix(doc, previous, token),
+                })
+            }
+            previous = token.start
+            empty = true
+            terminated = true
+        } else {
+            script = token.kind == "batch"
+            empty = false
+            terminated = token.text == ";"
+        }
+    }
+}

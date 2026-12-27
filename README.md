@@ -72,11 +72,16 @@ Output formats: `table` (default), `json`, `mermaid`, `html`, `sql`, `csv`, `xls
 
 ### Linting
 
-FlowScope includes a SQL linter with 72 rules covering aliasing, layout, conventions, structure, and more:
+FlowScope supports the 81 standard rule names in SQLFluff 4.6.1. Select
+rules by code, group or pattern. Some checks require a specific dialect or
+an explicit [rule setting](docs/linter-architecture.md).
 
 ```bash
 # Lint SQL files
 flowscope --lint queries/*.sql
+
+# Check layout and keyword case, excluding line length
+flowscope --lint -d trino --rules 'layout,CP01' --exclude-rules LT05 queries/*.sql
 
 # Lint and auto-fix
 flowscope --lint --fix queries/*.sql
@@ -85,7 +90,8 @@ flowscope --lint --fix queries/*.sql
 flowscope --lint -f json queries/*.sql
 ```
 
-See [CLI documentation](cli/README.md) for all lint options and rule configuration.
+See the [CLI examples](cli/README.md#lint-and-auto-fix) and the
+[SQLFluff comparisons](docs/dialect-parity.md) for coverage and differences.
 
 ### Serve Mode (Local Web UI)
 
@@ -109,10 +115,10 @@ See [CLI documentation](cli/README.md) for all options.
 ## Key Features
 
 - Local SQL lineage analysis by default, with explicit provider requests only when Librarian is configured and used
-- Multi-dialect coverage (PostgreSQL, Snowflake, BigQuery, DuckDB, Redshift, and more)
+- [38 SQL dialects](docs/dialect-coverage.md) for analysis, linting and editor completions
 - dbt and Jinja templating support with built-in macro stubs (`ref()`, `source()`, `var()`)
 - Table and column lineage with schema-aware wildcard expansion
-- SQL linting with 72 rules across 9 categories (aliasing, layout, convention, structure, and more)
+- SQL linting with 81 rules across 12 families
 - Auto-fix engine with safe and unsafe fix modes
 - Structured diagnostics with spans for precise highlighting
 - Completion API for SQL authoring workflows

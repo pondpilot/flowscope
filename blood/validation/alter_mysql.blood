@@ -1,0 +1,136 @@
+namespace flowscope
+
+priv fn val_mysql_alter_object(mut p: ValParser) -> bool fails { ValError } {
+    let native = p.dialect is "mysql" | "mariadb"
+    if (native && val_matches(p, "TABLE")) || (p.dialect == "mariadb" && (val_key(p) is "ONLINE" | "IGNORE")) {
+        val_mysql_alter_table(mut p)?
+        return true
+    }
+    if val_mysql_storage(mut p, "ALTER")? { return true }
+    if p.dialect == "mysql" && val_take(mut p, "INSTANCE") { val_mysql_instance(mut p)?; return true }
+    if p.dialect == "mysql" && val_take(mut p, "RESOURCE") { val_mysql_resource_group(mut p, "ALTER")?; return true }
+    if native && val_take(mut p, "SERVER") { val_mysql_server(mut p, false)?; return true }
+    if native && (val_take(mut p, "FUNCTION") || val_take(mut p, "PROCEDURE")) {
+        val_mysql_object_name(mut p)?
+        val_mysql_characteristics(mut p, .Alter)?
+        return true
+    }
+    if val_take(mut p, "DATABASE") || val_take(mut p, "SCHEMA") {
+        // Unreserved CHARSET and ENCRYPTION in first position name the
+        // database. A leading DEFAULT makes them option names.
+        if native {
+            let comment = p.dialect == "mariadb" && val_matches(p, "COMMENT") && p.i + 1 < p.t.len() &&
+                (val_next_is(p, "=") || p.t[p.i + 1].kind == "string")
+            if !comment && val_mysql_identifier_at(p) {
+                p.i += 1
+                if p.dialect == "mariadb" && val_triple(mut p, "UPGRADE", "DATA", "DIRECTORY") {
+                    val_need(mut p, "NAME")?
+                    return true
+                }
+            }
+        } else if !(val_key(p) is "DEFAULT" | "CHARACTER" | "COLLATE" | "CHARSET" | "ENCRYPTION") &&
+            !(val_has_pair(p, "CHAR", "SET")) &&
+            !(val_has_pair(p, "READ", "ONLY")) { val_name(mut p)? }
+        val_mysql_database_options(mut p, true)?
+    } else if p.dialect == "mariadb" && val_take(mut p, "SEQUENCE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_mysql_table_name(mut p)?
+        val_flexible_sequence(mut p, true)?
+    } else if val_key(p) is "ALGORITHM" | "DEFINER" | "SQL" | "VIEW" | "EVENT" {
+        if native { val_mysql_view_prefix(mut p)? }
+        else { val_create_view_params(mut p)? }
+        if val_take(mut p, "EVENT") { val_mysql_event(mut p, true)? }
+        else {
+            val_need(mut p, "VIEW")?
+            if native { val_mysql_view(mut p, false)? }
+            else { val_create_view(mut p)? }
+        }
+    } else if val_take(mut p, "USER") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_mysql_accounts(mut p, false, true)?
+    } else if native { fail val_expected(p, "an object type after ALTER") }
+    else { return false }
+    true
+}
+
+priv fn val_singlestore_alter_partitions(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "EXCHANGE", "PARTITION") {
+        val_ident(mut p)?
+        val_need(mut p, "WITH")?
+        val_need(mut p, "TABLE")?
+        val_name(mut p)?
+        if val_take(mut p, "WITH") || val_take(mut p, "WITHOUT") { val_need(mut p, "VALIDATION")? }
+    } else if val_pair(mut p, "COALESCE", "PARTITION") { val_uint(mut p)? }
+    else if val_pair(mut p, "REMOVE", "PARTITIONING") { return true }
+    else if val_pair(mut p, "ADD", "PARTITION") {
+        if val_take(mut p, "PARTITIONS") { val_uint(mut p)? }
+        else { val_mysql_partitions(mut p, "")? }
+    } else if val_next_is(p, "PARTITION") && (val_key(p) is "DROP" | "TRUNCATE" | "REBUILD" | "OPTIMIZE" |
+        "ANALYZE" | "CHECK" | "REPAIR" | "REORGANIZE") {
+        let action = val_key(p).to_owned()
+        p.i += 2
+        if !(action is "DROP" | "REORGANIZE") && val_take(mut p, "ALL") { return true }
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        if action == "REORGANIZE" {
+            val_need(mut p, "INTO")?
+            val_mysql_partitions(mut p, "")?
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_mysql_table_action(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect is "doris" | "starrocks" { return val_mysql_alter_charset(mut p)? }
+    if p.dialect == "singlestore" {
+        if val_matches(p, "CONVERT") { return val_mysql_alter_charset(mut p)? }
+        if val_mysql_layout(mut p, true)? || val_singlestore_alter_partitions(mut p)? { return true }
+    }
+    if val_take(mut p, "FORCE") || val_pair(mut p, "DISABLE", "KEYS") ||
+        val_pair(mut p, "ENABLE", "KEYS") { return true }
+    if val_take(mut p, "MODIFY") || val_take(mut p, "CHANGE") {
+        let rename = p.t[p.i - 1].word("CHANGE")
+        let _ = val_take(mut p, "COLUMN")
+        if p.dialect == "mariadb" { let _ = val_pair(mut p, "IF", "EXISTS") }
+        if p.dialect is "mysql" | "mariadb" {
+            if rename { val_mysql_field_name(mut p)? }
+            val_mysql_field_name(mut p)?
+        } else {
+            if rename { val_ident(mut p)? }
+            val_ident(mut p)?
+        }
+        if p.dialect == "singlestore" && rename && (p.i == p.t.len() || (val_key(p) is "," | ";")) { return true }
+        if p.dialect is "mysql" | "mariadb" { val_mysql_field(mut p, true)? }
+        else {
+            val_mysql_scalar_type(mut p, .Column)?
+            val_column_options(mut p)?
+        }
+        val_column_position(mut p)?
+    } else if p.dialect != "singlestore" { return false }
+    else if val_matches(p, "ALTER") && (val_next(p) is "INDEX" | "KEY") {
+        p.i += 2
+        val_ident(mut p)?
+        if !val_take(mut p, "VISIBLE") { val_need(mut p, "INVISIBLE")? }
+    } else if val_pair(mut p, "ALTER", "CHECK") || val_pair(mut p, "ALTER", "CONSTRAINT") {
+        val_ident(mut p)?
+        let _ = val_take(mut p, "NOT")
+        val_need(mut p, "ENFORCED")?
+    } else if val_matches(p, "RENAME") && (val_next(p) is "KEY" | "INDEX") {
+        p.i += 2
+        val_ident(mut p)?
+        val_need(mut p, "TO")?
+        val_ident(mut p)?
+    } else if val_matches(p, "RENAME") && !(val_next(p) is "COLUMN" | "AS" | "TO") {
+        p.i += 1
+        val_name(mut p)?
+    } else if val_pair(mut p, "DROP", "KEY") || val_pair(mut p, "DROP", "INDEX") ||
+        val_pair(mut p, "DROP", "CHECK") || val_triple(mut p, "DROP", "FOREIGN", "KEY") {
+        val_ident(mut p)?
+    } else if val_matches(p, "ADD") && (val_next_is(p, "(") ||
+        (val_next_is(p, "COLUMN") && val_at(p.t, p.i + 2) == "(")) {
+        p.i += 1
+        let _ = val_take(mut p, "COLUMN")
+        val_columns(mut p)?
+    } else { return false }
+    true
+}

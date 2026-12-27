@@ -1,0 +1,122 @@
+namespace flowscope
+
+test "AM03 carries directions past expressions and only edits direct columns" {
+    let config = fix_config(["LINT_AM_003"])
+    let head = "SELECT 'é', a FROM t ORDER BY "
+    for (terms, expected) in [
+        ("1 DESC, a, b", "1 DESC, a, b ASC"),
+        ("lower(a) DESC, b, c /* keep */", "lower(a) DESC, b, c ASC /* keep */"),
+        ("a, lower(b) DESC, c", "a ASC, lower(b) DESC, c"),
+        ("a DESC, t.by, CURRENT_DATE", "a DESC, t.by ASC, CURRENT_DATE"),
+        ("a, row_number() OVER (ORDER BY c,d DESC) DESC, b",
+            "a ASC, row_number() OVER (ORDER BY c ASC,d DESC) DESC, b"),
+    ] {
+        let sql = "$head$terms"
+        let issues = lint_test_findings(sql, "postgres", "LINT_AM_003")?
+        let count: u64 = if terms.contains("OVER") { 2 } else { 1 }
+        assert issues.len() == count
+        let end = sql.find(" /*") ?? sql.len()
+        assert issues[0].span == .Some(Span { start: sql.find("ORDER")?, end })
+        let fixed = fix_sql(sql, "postgres", config, FixOptions {})
+        assert fixed.sql == "$head$expected"
+        assert !fix_sql(fixed.sql, "postgres", config, FixOptions { include_unsafe: true }).changed
+    }
+    for terms in ["a ASC, 2 DESC, b", "a DESC, NULL", "a DESC, CURRENT_DATE", "a DESC, FALSE",
+        "a DESC, b[1]", "lower(a) DESC, b"] {
+        assert lint_source("$head$terms", "postgres", config, .None).is_empty()
+    }
+}
+
+test "AM03 withholds the whole edit for custom sort operators or generated items" {
+    let config = fix_config(["LINT_AM_003"])
+    let template = std.json.Value.parse(r#"{"mode":"jinja","context":{"column":"x","table":"t"}}"#)?
+    for terms in ["a DESC, b USING <", "a USING OPERATOR(pg_catalog.<), b, c DESC", "a DESC, {{ column }}, b"] {
+        let sql = "SELECT a FROM t ORDER BY $terms"
+        let issues = lint_source(sql, "postgres", config, .Some(template.clone()))
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_003"
+        assert issues[0].span == .Some(Span { start: sql.find("ORDER")?, end: sql.len() })
+        assert issues[0].autofix.is_none()
+        for opts in [FixOptions {}, FixOptions { include_unsafe: true }] {
+            assert fix_sql(sql, "postgres", config, opts, .Some(template.clone())).sql == sql
+        }
+    }
+    let literal = "SELECT a FROM {{ table }} ORDER BY a DESC, b"
+    assert fix_sql(literal, "postgres", config, FixOptions {}, .Some(template)).sql == "$literal ASC"
+}
+
+test "AM03 and AM06 share complete order ranges without sorting query options" {
+    let config = fix_config(["LINT_AM_003"])
+    for (dialect, keyword, paging, suffix) in [
+        ("mssql", "ORDER BY", " OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", " OPTION (RECOMPILE)"),
+        ("clickhouse", "ORDER BY", "", " FORMAT JSON"),
+        ("mysql", "ORDER BY", "", " LOCK IN SHARE MODE"),
+        ("oracle", "ORDER SIBLINGS BY", "", ""),
+    ] {
+        let head = "SELECT a,b FROM t "
+        let order = "$keyword a DESC,b$paging"
+        let sql = "$head$order$suffix"
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_003")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: head.len() + order.len() })
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "${head}$keyword a DESC,b ASC$paging$suffix"
+    }
+    let sql = "SELECT a FROM t GROUP BY a ORDER BY 1 OFFSET 2 ROWS OPTION (RECOMPILE)"
+    let hits = lint_test_findings(sql, "mssql", "LINT_AM_006")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("ORDER")?, end: sql.find(" OPTION")? })
+}
+
+test "AM06 distinguishes grouping lists, suffixes and ordinary function arguments" {
+    let head = "SELECT a FROM t GROUP BY "
+    for (dialect, terms, anchor) in [
+        ("ansi", "1, ROLLUP(a,b)", "GROUP BY 1, ROLLUP(a,b)"),
+        ("postgres", "1, ROLLUP(a,b)", "a,b"),
+        ("databricks", "a GROUPING SETS (1,2)", "1,2"),
+    ] {
+        let sql = "$head$terms"
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_006")?
+        let start = sql.find(anchor)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + anchor.len() })
+    }
+    for (dialect, terms) in [
+        ("ansi", "a, CUBE(1,2)"), ("snowflake", "GROUPING SETS (1,2) ORDER BY a"),
+        ("snowflake", "1 ORDER BY TRUE"), ("bigquery", "@key ORDER BY 1"),
+        ("postgres", "0x10 ORDER BY 1"),
+    ] {
+        assert lint_source("$head$terms", dialect, fix_config(["LINT_AM_006"]), .None).is_empty()
+    }
+}
+
+test "AM visits child queries in grouping and order expressions in clause order" {
+    let sql = "SELECT a FROM t GROUP BY (SELECT a FROM z GROUP BY 1 ORDER BY x) ORDER BY 1"
+    let hits = lint_test_findings(sql, "postgres", "LINT_AM_006")?
+    assert hits.len() == 2 && hits[0].span == .Some(Span { start: 42, end: 52 })
+    assert hits[1].span == .Some(Span { start: 65, end: sql.len() })
+    let nested = "SELECT a FROM t ORDER BY (SELECT x FROM b JOIN c LIMIT 3)"
+    for (rule, part) in [("LINT_AM_005", "JOIN"), ("LINT_AM_008", "JOIN c"), ("LINT_AM_009", "LIMIT 3")] {
+        let issues = lint_test_findings(nested, "ansi", rule)?
+        let start = nested.find(part)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + part.len() })
+    }
+    let config = fix_config(["LINT_AM_005"])
+    let fixed = fix_sql(nested, "ansi", config, FixOptions {})
+    assert fixed.sql == nested.replace("JOIN", "INNER JOIN")
+    // PostgreSQL requires a predicate even within a scalar subquery.
+    assert lint_source(nested, "postgres", config, .None).any { i => i.code == "PARSE_ERROR" }
+    assert !fix_sql(nested, "postgres", config, FixOptions { include_unsafe: true }).changed
+    let valid = nested.replace(" LIMIT", " ON b.x=c.x LIMIT")
+    assert fix_sql(valid, "postgres", config, FixOptions {}).sql == valid.replace("JOIN", "INNER JOIN")
+}
+
+test "AM03 and AM06 distinguish array queries, aggregate orders and scalar subqueries" {
+    let array = "SELECT ARRAY(SELECT a FROM z ORDER BY x DESC,y) FROM t"
+    let config = fix_config(["LINT_AM_003", "LINT_AM_006"])
+    assert lint_source(array, "postgres", config, .None).is_empty()
+    assert fix_sql(array, "bigquery", config, FixOptions {}).sql == array.replace(",y)", ",y ASC)")
+    assert lint_source(array.replace("x DESC", "1"), "bigquery", config, .None).is_empty()
+    let aggregate = "SELECT sum(a ORDER BY 1,x) FROM t"
+    assert lint_source(aggregate, "postgres", config, .None).is_empty()
+    let hits = lint_test_findings(aggregate, "sqlite", "LINT_AM_006")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 13, end: 25 })
+    let scalar = "SELECT max((SELECT id FROM u GROUP BY 1) ORDER BY x,y) FROM t"
+    assert lint_source(scalar, "postgres", config, .None).is_empty()
+    assert lint_test_findings("$scalar ORDER BY x", "postgres", "LINT_AM_006")?.len() == 1
+}

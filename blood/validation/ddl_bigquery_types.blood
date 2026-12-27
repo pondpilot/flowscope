@@ -1,0 +1,78 @@
+namespace flowscope
+
+priv fn val_bigquery_data_type(mut p: ValParser, column_schema: bool = false) fails { ValError } {
+    let _ = val_checked_type(mut p, column_schema)?
+    if val_take(mut p, "COLLATE") { val_bigquery_text_or_parameter(mut p)? }
+}
+
+// Type parameters are literal values or MAX, including for custom
+// types. Expressions and query parameters cannot substitute for them.
+priv fn val_bigquery_type_parameters(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    if p.lint_extensions && val_take(mut p, ")") { return }
+    loop {
+        if val_key(p) is "MAX" | "TRUE" | "FALSE" { p.i += 1 }
+        else if p.i < p.t.len() && val_bigquery_chunk(p.t[p.i]) {
+            p.i += 1
+            val_concat_literals(mut p)
+        } else {
+            if p.lint_extensions && (val_key(p) is "+" | "-") { p.i += 1 }
+            if !val_kind(p, "number") { fail val_expected(p, "a literal type parameter or MAX") }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Stop before any following parentheses. In STRUCT<x INT64>(x) they
+// contain constructor arguments, while a declaration can have parameters.
+priv fn val_bigquery_angle_type(mut p: ValParser, column_schema: bool) -> bool fails { ValError } {
+    if val_take(mut p, "ARRAY") {
+        val_need(mut p, "<")?
+        let extra = val_nested_type(mut p, false, column_schema)?
+        return val_close_angle(mut p, extra)?
+    }
+    if val_take(mut p, "STRUCT") {
+        if !(val_key(p) is "<" | "<>") { fail val_expected(p, "<") }
+        return val_struct_fields(mut p, false, column_schema)?
+    }
+    val_need(mut p, "RANGE")?
+    val_need(mut p, "<")?
+    if !val_bigquery_identifier_at(p) || !(upper(unquote(p.t[p.i].text)) is "DATE" | "DATETIME" | "TIMESTAMP") {
+        fail val_expected(p, "DATE, DATETIME or TIMESTAMP")
+    }
+    p.i += 1
+    val_close_angle(mut p, false)?
+}
+
+// A pending angle from >> belongs to the outer type, as do any
+// following parameters. SQLFluff also permits bare STRUCT and RANGE.
+priv fn val_bigquery_type(mut p: ValParser, column_schema: bool) -> bool fails { ValError } {
+    if p.lint_extensions && (val_key(p) is "STRUCT" | "RANGE") && !(val_next(p) is "<" | "<>") {
+        p.i += 1
+        return false
+    }
+    if val_key(p) is "ARRAY" | "STRUCT" | "RANGE" {
+        if val_bigquery_angle_type(mut p, column_schema)? { return true }
+    } else if !val_take(mut p, "INTERVAL") {
+        if !val_bigquery_identifier_at(p) { fail val_expected(p, "a data type name") }
+        val_bigquery_path(mut p)?
+    }
+    val_bigquery_type_parameters(mut p)?
+    false
+}
+
+// SQLGlot also recognizes NULL, an unparameterized STRUCT and REF(table)
+// as cast targets. Keep these aliases out of column and parameter types.
+priv fn val_bigquery_cast_alias(mut p: ValParser) -> bool fails { ValError } {
+    // Token-only projection visitors must still find a trailing alias
+    // after an incomplete or dialect-independent cast.
+    if val_take(mut p, "NULL") ||
+        (p.lint_extensions || p.sql.is_empty()) && val_pair(mut p, "ANY", "TYPE") { return true }
+    if val_matches(p, "STRUCT") && !(val_next(p) is "<" | "<>") { p.i += 1; return true }
+    if !val_pair(mut p, "REF", "(") { return false }
+    val_bigquery_path(mut p)?
+    val_need(mut p, ")")?
+    true
+}

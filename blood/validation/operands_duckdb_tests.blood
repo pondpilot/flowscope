@@ -1,0 +1,285 @@
+namespace flowscope
+
+test "DuckDB checks the initial operand name before field access and after typed literals" {
+    for (sql, kind) in [
+        ("SELECT exists, exists.x, interval.x, exclude, top, top(v) AS score, y FROM t", "SELECT"),
+        ("SELECT t.table, t.left(x), t.not(x), s.true(x), s.null(x), s.exists(x), s.interval(x) FROM t", "SELECT"),
+        ("SELECT 1 AS table, 2 AS left, \"table\".x, \"left\"(x), f(\"true\") FROM t", "SELECT"),
+        ("SELECT x: exclude, \"table\": CASE WHEN NOT exists THEN FALSE ELSE DEFAULT END FROM t", "SELECT"),
+        ("SELECT NOT EXISTS(SELECT 1), NOT NOT x, (SHOW), EXISTS(VALUES (1)) FROM t", "SELECT"),
+        ("SELECT DEFAULT.x, TRUE.x, FALSE.x, NULL.x, f(x, exclude) FROM t", "SELECT"),
+        ("SELECT i 'hello' AS x, \"i\" 'hello' AS y, main.i 'hello' AS z FROM src", "SELECT"),
+        ("SELECT left 'x', f(like $$$$abc$$$$), i E'one', i 'a'\n'b' FROM t", "SELECT"),
+        ("CREATE TABLE t(a INT CHECK(exists), b AS (i 'hello'), c AS (main.f(a).b), d AS ((a).x))", "CREATE_TABLE"),
+        ("CREATE TABLE t(a INT, b AS (s.ty 'x'), c AS (DEFAULT.x), d AS (\"s.x\"), e AS (interval.f(a)))", "CREATE_TABLE"),
+        ("CREATE VIEW v AS SELECT t.table, t.left(x), \"table\" AS id FROM src t", "CREATE_VIEW"),
+        ("UPDATE t SET v = i 'hello' WHERE exists AND val > 0", "UPDATE"),
+        ("SELECT i(4) 'hello' AS x, main.i(4) 'hello' AS y, \"i\"(-1) 'ok' AS z FROM src", "SELECT"),
+        ("SELECT custom(1,2)[] 'abc', custom((4)) 'four', custom('text') 't' FROM t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT TABLE",
+        "SELECT BY.x FROM t",
+        "SELECT left, x FROM t",
+        "SELECT NOT",
+        "SELECT CASE",
+        "SELECT LAMBDA",
+        "SELECT f(TABLE)",
+        "SELECT f(z, ANTI.a) FROM t",
+        "SELECT f(QUALIFY.s.x) FROM t",
+        "SELECT x + JOiN FROM t",
+        "SELECT * FROM t WHERE ASOF",
+        "SELECT * FROM t WHERE NOT CONSTRAINT",
+        "SELECT TABLE: x FROM t",
+        "SELECT LEFT: x FROM t",
+        "SELECT * FROM TABLE: src",
+        "SELECT i 42 AS x",
+        "SELECT i $$1 AS x",
+        "SELECT i $$name AS x",
+        "SELECT i ? AS x",
+        "SELECT i 'a' 'b' FROM t",
+        "SELECT coalesce 'x' FROM t",
+        "CREATE TABLE t(a INT GENERATED ALWAYS AS (TABLE))",
+        "CREATE TABLE t(a INT, b AS (TABLE.f(a)))",
+        "CREATE TABLE t(a INT CHECK (TABLE.a > 0))",
+        "CREATE TABLE t(a INT DEFAULT (INNER))",
+        "CREATE TABLE t(a INT, b AS (interval.x))",
+        "CREATE TABLE t(a INT, b AS (s.x))",
+        "CREATE TABLE t(a INT, b AS (f(WHERE)))",
+        "CREATE VIEW v AS SELECT table.x FROM src",
+        "UPDATE t SET x = JOIN",
+        "SELECT i(x) 'hello' AS x FROM src",
+        "SELECT s.foo(4+1) 'value' AS result FROM t",
+        "SELECT s.foo(,4) 'value' AS result FROM t",
+        "SELECT foo(4)[-1] 'value' AS result FROM t",
+        "SELECT foo((SELECT 4)) 'value' AS result FROM t",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB distinguishes keyword expressions from unqualified routines and named arguments" {
+    for (sql, kind) in [
+        ("SELECT left(x, 2), right(x, 2), top(v) AS score, y FROM t", "SELECT"),
+        ("SELECT f(left := x, between := y), f(type => x), f(TRUE = x), f(label = ANY(SELECT a FROM t))", "SELECT"),
+        ("SELECT f(\"table\" := x), f(\"JOIN\" = x), f(\"left\" => y) FROM t", "SELECT"),
+        ("SELECT ARRAY[1,2], ARRAY(SELECT x FROM t), ARRAY(VALUES (1)), CAST(a AS INT) FROM s", "SELECT"),
+        ("SELECT GROUPING(x), GROUPING_ID(), ROW(), COALESCE(x, y), NULLIF(a, b) FROM t", "SELECT"),
+        ("SELECT EXTRACT(epoch FROM x), EXTRACT('day' FROM x), POSITION('a' IN x), TRIM(x) FROM t", "SELECT"),
+        ("SELECT \"cast\"(x), s.cast(x), s.case(x), s.int(x), s.extract(x), operator(x) FROM t", "SELECT"),
+        ("SELECT CASE WHEN x THEN 1 ELSE 0 END, list_transform(xs, lambda x: x + 1) FROM t", "SELECT"),
+        ("CREATE TABLE t(a INT, y AS (LEFT(a, 1)), CHECK (NULLIF(a, b) IS NULL))", "CREATE_TABLE"),
+        ("SELECT FIRST(a ORDER BY ALL), LAST(a ORDER BY ALL DESC NULLS FIRST), mode() WITHIN GROUP (ORDER BY ALL) FROM t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT TABLE(x)",
+        "SELECT INT(x)",
+        "SELECT VALUES(x)",
+        "SELECT CASE(x)",
+        "SELECT LAMBDA(x)",
+        "SELECT EXTRACT(x)",
+        "SELECT EXTRACT(x, d)",
+        "SELECT POSITION(x, y)",
+        "SELECT NULLIF(x)",
+        "SELECT NULLIF(x,y,z)",
+        "SELECT ARRAY(1)",
+        "SELECT CAST(x)",
+        "SELECT COALESCE()",
+        "SELECT GROUPING(DISTINCT x)",
+        "SELECT ROW(x) OVER ()",
+        "SELECT f(LEFT = x)",
+        "SELECT f(WHERE := x)",
+        "SELECT f(z, TABLE => x)",
+        "SELECT f(TRUE := x)",
+        "SELECT f(x, SELECT = 2)",
+        "CREATE TABLE t(a INT, b AS (TABLE(a)))",
+        "CREATE TABLE t(a INT, CHECK (NULLIF(a)))",
+        "SELECT FIRST(a ORDER BY ALL, x) FROM t",
+        "SELECT mode() WITHIN GROUP (ORDER BY ALL,) FROM t",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB aliases, lambda parameters and interval arguments keep their own keyword rules" {
+    for (sql, kind) in [
+        ("SELECT 1, sort, distribute, minus, exclude, a: exclude FROM t", "SELECT"),
+        ("SELECT x between, y regexp, z rlike, a div, c match, d member, e xor FROM t", "SELECT"),
+        ("SELECT x BETWEEN 1 AND 2, y NOT BETWEEN 1 AND 2, z GLOB 'a*' FROM t", "SELECT"),
+        ("SELECT x COLLATE en.nocase, (x+1) COLLATE \"left\", y COLLATE (nocase) FROM t", "SELECT"),
+        ("SELECT [x FOR x, i IN xs IF i > 1], list_filter(xs, lambda x, i: i > 1) FROM t", "SELECT"),
+        ("SELECT [\"left\" FOR \"left\" IN xs], {'left': 1, \"table\": 2}, MAP {TRUE: 2} FROM t", "SELECT"),
+        ("SELECT x => y, f(NOT => x), f(ALL => x), f(DISTINCT => x), f(exists => x) FROM t", "SELECT"),
+        ("SELECT (VALUES (1)), (TABLE 'items'), (FROM 'items')", "SELECT"),
+        ("SELECT INTERVAL ((SELECT n)) DAY, INTERVAL ((x,y)), INTERVAL (x + 1) MONTH FROM t", "SELECT"),
+        ("CREATE TABLE t(x INT, y AS ([i FOR i IN xs]), z AS ({'left': x}), CHECK (x BETWEEN 1 AND 2))", "CREATE_TABLE"),
+        ("SELECT lambda x,: x", "SELECT"),
+        ("SELECT a minus FROM t", "SELECT"),
+        ("SELECT * FROM t minus JOIN b ON minus.x=b.x", "SELECT"),
+        ("SELECT minus FROM t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT x REGEXP y FROM t",
+        "SELECT x RLIKE y FROM t",
+        "SELECT x XOR y FROM t",
+        "SELECT x DIV y FROM t",
+        "SELECT x MEMBER OF (y) FROM t",
+        "SELECT x MATCH y FROM t",
+        "SELECT x BETWEEN 1 FROM t",
+        "SELECT x COLLATE FROM t",
+        "SELECT x COLLATE LEFT FROM t",
+        "SELECT x COLLATE TABLE.a FROM t",
+        "SELECT x MINUS SELECT y",
+        "SELECT lambda TABLE: x FROM t",
+        "SELECT list_filter(xs, lambda left: x > 1) FROM t",
+        "SELECT [x FOR LEFT IN xs] FROM t",
+        "SELECT {table: x} FROM t",
+        "SELECT INTERVAL(1,2) DAY",
+        "SELECT INTERVAL() DAY",
+        "SELECT INTERVAL(SELECT n) DAY",
+        "CREATE TABLE t(a INT CHECK (a RLIKE 'x'))",
+        "CREATE TABLE t(a INT, b AS ([x FOR TABLE IN xs]))",
+        "SELECT [x FOR x,, IN xs]",
+        "SELECT [x FOR x, LEFT IN xs]",
+        "SELECT [x FOR x, IN]",
+        "SELECT lambda x,, : x",
+        "SELECT id FROM a MINUS (SELECT id FROM b)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB relation aliases preserve UPDATE assignments and grouped expressions" {
+    for (sql, kind) in [
+        ("SELECT x FROM a set JOIN b ON true", "SELECT"),
+        ("SELECT * FROM a set WHERE set.x > 0", "SELECT"),
+        ("SELECT * FROM a set(x)", "SELECT"),
+        ("SELECT a FROM t format, u settings, v open, w match_condition, z match_recognize", "SELECT"),
+        ("SELECT x COLLATE en.nocase, (x COLLATE en)::VARCHAR, (x COLLATE en).a FROM t", "SELECT"),
+        ("SELECT x = NOT TRUE, x + (NOT y), x + NOT EXISTS(SELECT 1), NOT EXISTS(SELECT 1) FROM t", "SELECT"),
+        ("SELECT INTERVAL 1 DECADE AS d, INTERVAL (n) MICROSECONDS AS us, INTERVAL 1 epoch FROM t", "SELECT"),
+        ("SELECT list_filter(xs, lambda value: value IS NOT NULL) FROM t", "SELECT"),
+        ("UPDATE t SET x=1", "UPDATE"),
+        ("UPDATE t SET set = 1", "UPDATE"),
+        ("UPDATE t AS set SET x = 4", "UPDATE"),
+        ("UPDATE t SET (x,y) = (2,3)", "UPDATE"),
+        ("UPDATE t SET (a,b) = (SELECT id,v FROM u)", "UPDATE"),
+        ("UPDATE t format SET x = 1", "UPDATE"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT x COLLATE TRUE.nocase FROM t",
+        "SELECT x COLLATE (en).nocase FROM t",
+        "SELECT x COLLATE en::VARCHAR FROM t",
+        "SELECT x COLLATE en[i] FROM t",
+        "SELECT x COLLATE en AT TIME ZONE 'UTC' FROM t",
+        "SELECT x + NOT TRUE FROM t",
+        "SELECT x LIKE NOT y FROM t",
+        "SELECT x BETWEEN 1 AND NOT z FROM t",
+        "SELECT x IS DISTINCT FROM NOT TRUE FROM t",
+        "SELECT x + NOT exists FROM t",
+        "SELECT INTERVAL 1 NANOSECONDS AS x",
+        "SELECT INTERVAL 1 EPOCH AS x",
+        "UPDATE t set SET x = 1",
+        "UPDATE t SET set =",
+        "UPDATE t SET (x,y) =",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB lint keeps SQLFluff calls and aliases distinct from native expressions" {
+    for sql in ["SELECT TABLE FROM t", "SELECT ARRAY(1)", "SELECT CAST(x)", "SELECT CASE(x)",
+        "SELECT 1 'two words'"] {
+        check_query_lint_only(sql, "duckdb")
+    }
+    check_val_accept("SELECT top(v) AS score, y FROM t", "duckdb")
+    check_val_accept("SELECT TOP (1) score, y FROM t", "mssql")
+    check_val_accept("SELECT ARRAY(1), CASE(x) FROM t", "generic")
+    check_val_accept("SELECT s.int(x), t.table FROM s", "postgres")
+    check_val_error("SELECT TABLE FROM t", "postgres", "an expression")
+}
+
+test "DuckDB typed strings leave quoted aliases and binary operators on column names" {
+    for head in ["DATE", "TEXT", "INTERVAL", "t.DATE", "\"DATE\"", "DATE(v)"] {
+        let sql = "$head \"label\""
+        check_val_accept("SELECT $sql FROM t", "duckdb")
+        let tokens = lex(sql, "duckdb")
+        let item = projection_item(tokens, 0, tokens.len(), "duckdb")
+        assert item.end == tokens.len() - 1 && item.alias == .Some(item.end)
+        assert (try parse_sql_with_dialect("SELECT $sql AS z FROM t", "duckdb")).is_err()
+    }
+    for value in [
+        "DATE '2026-02-01'", "TEXT 'abc'", "INTERVAL '1' DAY", "INTERVAL DAYS TO SECONDS '2 03:04:05'",
+        "DATE $$$$2020-01-01$$$$", "custom(4) 'hello'", "t.custom(2) 'x'", "TIMESTAMP(3) '2026-02-01'",
+        "DECIMAL(4,2) 1.2", "INT 2", "DATE ?", "DATE :arg",
+    ] {
+        check_val_accept("SELECT $value AS z FROM t", "duckdb")
+        let tokens = lex(value, "duckdb")
+        let item = projection_item(tokens, 0, tokens.len(), "duckdb")
+        assert item.end == tokens.len() && item.alias.is_none()
+    }
+    check_val_accept("SELECT x @ v AS z, DATE @v AS d, INTERVAL @ v AS n FROM t", "duckdb")
+    check_val_accept("SELECT f(date @v), f(date @ v), f(x @ v), f(interval @v) FROM t", "duckdb")
+    check_val_accept("CREATE TABLE t(x TEXT, y AS (x @ 'a'))", "duckdb")
+    for sql in [
+        "SELECT DATE $$name AS z", "SELECT TEXT \"s\" + v FROM t", "SELECT (INTERVAL \"n\") FROM t",
+        "SELECT x @ FROM t", "SELECT x @ NOT v FROM t", "SELECT f(date @) FROM t",
+        "CREATE TABLE t(x TEXT, y AS (DATE \"tag\"))",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+    for sql in ["SELECT DATE TRUE AS d", "SELECT DATE NULL AS d", "SELECT DATE 2 AS d", "SELECT DATE $$1 AS d"] {
+        check_query_lint_only(sql, "duckdb")
+    }
+    check_val_accept("SELECT DATE \"2026-02-01\" AS d", "mysql")
+    check_val_accept("SELECT DATE(\"2026-02-01\") AS d", "sqlite")
+}
+
+test "DuckDB interval values keep magnitude and type qualifiers separate" {
+    for sql in [
+        "SELECT INTERVAL x, INTERVAL \"a\", INTERVAL[1] AS f FROM t",
+        "SELECT INTERVAL DAY '2', INTERVAL YEAR TO MONTH '1-1', INTERVAL DAYS TO HOURS '1 02'",
+        "SELECT INTERVAL WEEK[] '[1]', INTERVAL[] '[2]', INTERVAL (x + 1) DAY FROM t",
+        "SELECT INTERVAL 1 MONTH, INTERVAL -2, INTERVAL NOT NULL FROM t",
+        "CREATE TABLE t(x INT, y AS (INTERVAL (x) DAY))",
+    ] { check_val_accept(sql, "duckdb") }
+    for tail in ["x AS z", "TRUE AS n", "DAY", "DAY TO SECOND", "YEAR TO WEEK '3'", "DAY(2) '1'",
+        "DAY '2' MINUTES", "1 DAY TO SECOND", "2 YEAR TO MONTH", "SECOND() '1'"] {
+        assert (try parse_sql_with_dialect("SELECT INTERVAL $tail FROM t", "duckdb")).is_err()
+    }
+    for tail in ["x DAY", "\"n\" DAY", "-2 DAY", "? DAY"] {
+        check_query_lint_only("SELECT INTERVAL $tail FROM t", "duckdb")
+    }
+    assert (try parse_sql_with_dialect("CREATE TABLE t(x INT, y AS (INTERVAL x DAY))", "duckdb")).is_err()
+}
+
+test "DuckDB distinguishes negated subqueries and positional parameters from PostgreSQL operators" {
+    for sql in [
+        "SELECT x + NOT (SELECT 1), x LIKE NOT ((SELECT 1)), x ~ ANY NOT EXISTS(SELECT 1) FROM t",
+        "SELECT x = ANY (NOT v), a ~ ALL (NOT b), x LIKE NOT (VALUES(1)) FROM t",
+        "SELECT x LIKE NOT ((SELECT 1) UNION SELECT 2), x + NOT (((SELECT 1) LIMIT 1)) FROM t",
+        "SELECT x ->> 'key' IS NULL, x @> y, x <@ y, x @@ y FROM t",
+        "SELECT x @? AS z, DATE @?17 AS d FROM t",
+        "SELECT INTERVAL :arg FROM t",
+    ] { check_val_accept(sql, "duckdb") }
+    let params = lex("x @?17", "duckdb")
+    assert params.len() == 3 && params[1].text == "@" && params[2].text == "?17"
+    let pg = lex("x @? 'a'", "postgres")
+    assert pg.len() == 3 && pg[1].text == "@?"
+    for op in ["#>", "#>>", "#-", "@?"] {
+        let sql = "SELECT x $op 'a' FROM t"
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        check_val_accept(sql, "postgres")
+    }
+    for expr in ["x LIKE NOT (v)", "x + NOT ((SELECT 1) + 2)", "x + NOT ((SELECT 1), (SELECT 2))",
+        "x ~ ANY ((SELECT 1) UNION SELECT 2)", "x ~* ALL (((SELECT 1) ORDER BY 1))",
+        "x @ NOT v", "x @@ NOT v", "x ->> NOT v", "x @?0"] {
+        assert (try parse_sql_with_dialect("SELECT $expr FROM t", "duckdb")).is_err()
+    }
+}

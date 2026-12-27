@@ -48,120 +48,144 @@ priv fn cv_left_operand(ts: Vec<Token>, start: u64, op: u64) -> u64 {
     else { i }
 }
 
-priv fn cv_right_operand(ts: Vec<Token>, op: u64, end: u64) -> u64 {
-    let depth = ts[op].depth
-    let cases: u64 = 0
-    let brackets: u64 = 0
-    let i = op + 1
-    while i < end {
-        let t = ts[i]
-        if t.depth < depth { break }
-        if t.depth == depth && !cv_in_brackets(t, mut brackets) && !(ts[i - 1].text is "." | ":") {
-            if t.word("CASE") {
-                cases += 1
-            } else if t.word("END") {
-                if cases == 0 { break }
-                cases -= 1
-            } else if cases == 0 && (cv_comparison_boundary(t.upper) || t.word("IS") || t.word("NOT")) {
-                break
-            }
-        }
-        i += 1
-    }
-    // An implicit alias belongs to the select item, outside the comparison.
-    if i > op + 2 && ts[i - 1].ident() && !ts[i - 1].word("END") &&
-        (ts[i - 2].ident() || (ts[i - 2].text is ")" | "]") || (ts[i - 2].kind is "number" | "string")) &&
-        !ts[i - 2].word("OVER") && !(ts[i - 1].upper is "PRECISION" | "VARYING" | "ZONE") { i -= 1 }
-    i
-}
+@derive(Copy, Eq)
+priv enum CvNullUse { Comparison, Assignment, ReportOnly }
 
-priv fn cv_assignment(doc: LintInput, stmt: CvStatement, op: u64) -> bool {
+// Use complete SELECT items, including nested queries and TOP modifiers.
+// TQ04 recognizes quoted aliases, and a compound variable assignment
+// spans two operator tokens. A bare @@ system value is a comparison.
+priv fn cv_mssql_null_targets(doc: LintInput, selects: Vec<CvSelect>) -> Map<u64, CvNullUse> {
     let ts = doc.tokens
-    if ts[op].text != "=" { return false }
-    if doc.dialect == "duckdb" && op >= stmt.start + 2 && ts[op - 1].ident() && ts[op].depth > 0 {
-        let open = cv_enclosing_paren(ts, stmt, op)
-        if open > stmt.start && cv_argument_label(doc, op - 1, open, stmt.end) { return true }
-    }
-    // T-SQL's SELECT name = expr assigns a projection alias (or variable).
-    // It does not apply to qualified names, parentheses or WHERE predicates.
-    if doc.dialect == "mssql" && op >= stmt.start + 2 && ts[op - 1].ident() && !ts[op - 1].word("NULL") {
-        let before = op - 1
-        while before > stmt.start {
-            before -= 1
-            if ts[before].depth < ts[op].depth { break }
-            if ts[before].depth != ts[op].depth { continue }
-            if ts[before].word("SELECT") {
-                if ts[op - 2].text == "," { return true }
-                let first = before + 1
-                if ts[first].upper is "DISTINCT" | "ALL" { first += 1 }
-                return cv_after_top(ts, first, op) == op - 1
+    let targets: Map<u64, CvNullUse> = []
+    for query in selects {
+        tq_projection_items(doc, query.projection_start, query.projection_end) { start, end =>
+            if al_rf_assignment_rhs(ts, start, end, doc.dialect) is .Some(rhs) {
+                if ts[rhs].word("NULL") && (rhs > start + 2 || !ts[start].text.starts_with("@@")) {
+                    targets.insert(rhs - 1, .Assignment)
+                }
+            } else if start + 2 < end && ts[start + 1].text == "=" && ts[start + 2].word("NULL") {
+                if tq_assignment_alias(doc, start, end) {
+                    targets.insert(start + 1, .Assignment)
+                } else if ts[start].text.starts_with("#") {
+                    // SQLFluff treats a temporary name as a comparison.
+                    // SQL Server can bind it as a column alias.
+                    targets.insert(start + 1, .ReportOnly)
+                }
             }
-            if ts[before].upper is "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "ON" | "SET" { break }
         }
     }
-    cv_set_assignment(ts, stmt, op)
+    move targets
 }
 
-// A SET or duplicate-key target is outside the expression visitor. A
-// T-SQL projection assignment is different because its alias is visited.
-priv fn cv_set_assignment(ts: Vec<Token>, stmt: CvStatement, op: u64) -> bool {
-    if op >= stmt.end || ts[op].text != "=" || ts[op].depth != ts[stmt.start].depth ||
-        !(ts[stmt.start].upper is "UPDATE" | "INSERT" | "MERGE" | "WITH") { return false }
+priv fn cv_null_use(doc: LintInput, stmt: CvStatement, op: u64, selects: Vec<CvSelect>,
+                    mut targets: Option<Map<u64, CvNullUse>>) -> CvNullUse {
+    let ts = doc.tokens
+    if ts[op].text != "=" { return .Comparison }
+    if doc.dialect == "mssql" && op >= stmt.start + 2 {
+        if targets.is_none() { targets = .Some(cv_mssql_null_targets(doc, selects)) }
+        if targets is .Some(items) && (try items.get(op)) is .Ok(usage) { return usage }
+        // ALTER USER ... WITH DEFAULT_SCHEMA and the remote archive
+        // options of ALTER TABLE clear a setting with an explicit NULL.
+        if ts[op - 1].word("DEFAULT_SCHEMA") && (ts[op - 2].upper is "WITH" | ",") { return .Assignment }
+        if ts[op - 1].word("FILTER_PREDICATE") && ts[op].depth > 0 {
+            let open = cv_enclosing_paren(ts, stmt, op)
+            if open > stmt.start && ts[open - 1].word("ON") { return .Assignment }
+        }
+    }
+    if (doc.dialect is "duckdb" | "bigquery") && op >= stmt.start + 2 &&
+        ts[op - 1].ident() && ts[op].depth > 0 {
+        let open = cv_enclosing_paren(ts, stmt, op)
+        if open > stmt.start && (cv_argument_label(doc, op - 1, open, stmt.end) ||
+            (doc.dialect == "bigquery" && ts[open - 1].word("OPTIONS"))) { return .Assignment }
+    }
+    cv_set_assignment(doc, stmt, op)
+}
+
+// Search the enclosing command even inside a procedure. In x = y = NULL,
+// only the first operator is the assignment. A new comma resets the target.
+priv fn cv_set_assignment(doc: LintInput, stmt: CvStatement, op: u64) -> CvNullUse {
+    let ts = doc.tokens
     let i = op
     let previous_assignment = false
     while i > stmt.start {
         i -= 1
+        if ts[i].depth < ts[op].depth { break }
         if ts[i].depth != ts[op].depth { continue }
+        if i > stmt.start && (ts[i - 1].text is "." | ":") { continue }
         if ts[i].text == "," { previous_assignment = true }
-        if ts[i].text == "=" && !previous_assignment { return false }
-        if ts[i].word("SET") || (i > stmt.start && ts[i].word("UPDATE") && ts[i - 1].word("KEY")) { return true }
-        if ts[i].upper is "WHERE" | "SELECT" | "WHEN" | "RETURNING" | "ON" | "FROM" { return false }
-    }
-    false
-}
-
-priv fn cv_lower_null(text: str) -> bool {
-    let folded = lower(text)
-    let i = folded.len()
-    while i >= 4 {
-        if folded.byte(i - 4) == 'n' && folded.byte(i - 3) == 'u' && folded.byte(i - 2) == 'l' &&
-            folded.byte(i - 1) == 'l' { return text[i - 4..i] == "null" }
-        i -= 1
-    }
-    false
-}
-
-priv fn cv_null_comparisons(doc: LintInput, stmt: CvStatement, mut issues: Vec<Issue>) {
-    let ts = doc.tokens
-    let brackets: u64 = 0
-    for op in stmt.start + 1..stmt.end {
-        if cv_in_brackets(ts[op], mut brackets) { continue }
-        if op + 1 == stmt.end || !(ts[op].text is "=" | "==" | "<>" | "!=") { continue }
-        if !ts[op - 1].word("NULL") && !ts[op + 1].word("NULL") { continue }
-        if cv_assignment(doc, stmt, op) || !cv_expression_site(doc, stmt, op) { continue }
-        let left = cv_left_operand(ts, stmt.start, op)
-        let end = cv_right_operand(ts, op, stmt.end)
-        if end > op + 2 && ts[end - 1].kind == "string" && cv_string_alias(doc, end - 1) { end -= 1 }
-        if left == op || end == op + 1 { continue }
-        if cv_unvisited_suffix(ts, end, stmt.end) ||
-            (left > stmt.start && (ts[left - 1].upper is "LIKE" | "ILIKE" | "RLIKE")) { continue }
-        let null_left = left + 1 == op && ts[left].word("NULL")
-        let null_right = op + 2 == end && ts[op + 1].word("NULL")
-        if !null_left && !null_right { continue }
-        if null_left && !null_right && left > stmt.start && (ts[left - 1].text is "=" | "==" | "<>" | "!=") &&
-            !cv_assignment(doc, stmt, left - 1) { continue }
-        let span = Span { start: ts[left].start, end: ts[end - 1].end }
-        let eq = ts[op].text == "=" || ts[op].text == "=="
-        let message = if eq { "Use IS NULL instead of = NULL." }
-            else { "Use IS NOT NULL instead of <> NULL or != NULL." }
-        if cv_has_comments(doc, left, end) {
-            issues.push(cv_issue(stmt.index, "LINT_CV_005", message, .Some(span), []))
-            continue
+        if ts[i].text == "=" && !previous_assignment { break }
+        if ts[i].word("SET") && i + 1 < op {
+            // SQLFluff visits BigQuery SET statements and MySQL duplicate
+            // keys as comparisons. Replacing those assignments is invalid.
+            if doc.dialect == "bigquery" && (i == stmt.start ||
+                (ts[i - 1].upper is ";" | "BEGIN" | "THEN" | "ELSE" | "DO")) { return .ReportOnly }
+            return .Assignment
         }
-        let target = if null_left { format_sql(ts, op + 1, end, doc.dialect) }
-            else { format_sql(ts, left, op, doc.dialect) }
-        let suffix = if eq { " IS NULL" } else { " IS NOT NULL" }
-        if cv_lower_null(doc.sql[span.start..span.end]) { suffix = lower(suffix) }
-        issues.push(cv_replace(stmt.index, "LINT_CV_005", message, span, "$target$suffix"))
+        if i > stmt.start && ts[i].word("UPDATE") && ts[i - 1].word("KEY") {
+            return if dialect_family(doc.dialect) == "mysql" { .ReportOnly } else { .Assignment }
+        }
+        if doc.dialect == "mssql" && (ts[i].word("DECLARE") ||
+            ((ts[i].upper is "EXEC" | "EXECUTE") && ts[op - 1].text.starts_with("@"))) { return .Assignment }
+        if ts[i].upper is ";" | "WHERE" | "SELECT" | "WHEN" | "RETURNING" | "ON" | "FROM" |
+            "IF" | "WHILE" | "BEGIN" | "THEN" | "ELSE" | "RETURN" | "HAVING" { break }
+    }
+    .Comparison
+}
+
+// Parameter defaults are declarations, even when the procedure body contains
+// queries. The header parser skips optional parentheses and EXECUTE AS.
+priv fn cv_null_start(doc: LintInput, stmt: CvStatement) -> u64 {
+    let ts = doc.tokens
+    if doc.dialect != "mssql" || !(ts[stmt.start].upper is "CREATE" | "ALTER") { return stmt.start + 1 }
+    let kind = lint_create_kind(doc, stmt.start, stmt.end)
+    let p = ValParser { t: ts.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: kind, lint_extensions: true }
+    if val_take(mut p, "PROC") || val_take(mut p, "PROCEDURE") {
+        if (try val_mssql_procedure_header(mut p)).is_err() { return stmt.end }
+        return p.i
+    }
+    if val_take(mut p, "FUNCTION") && (try val_name(mut p)).is_ok() && val_key(p) == "(" {
+        return std.num.min(stmt.end, matching_paren(ts, p.i) + 1)
+    }
+    stmt.start + 1
+}
+
+priv fn cv_horizontal_gap(text: str) -> bool {
+    for i in 0..text.len() {
+        if !(text.byte(i) is ' ' | '\t') { return false }
+    }
+    true
+}
+
+// CV05 is anchored to an equality operator followed by a NULL literal.
+// Leave the operands untouched, including the spelling of NULL itself.
+// Only reflow adjacent horizontal whitespace, never comments or newlines.
+priv fn cv_null_comparisons(doc: LintInput, stmt: CvStatement, selects: Vec<CvSelect>, mut issues: Vec<Issue>) {
+    let targets: Option<Map<u64, CvNullUse>> = .None
+    let ts = doc.tokens
+    for op in cv_null_start(doc, stmt)..stmt.end {
+        if op + 1 >= stmt.end || !(ts[op].text is "=" | "<>" | "!=") || !ts[op + 1].word("NULL") { continue }
+        if op + 2 < stmt.end && (ts[op + 2].text is "::" | "." | "[") { continue }
+        let usage = cv_null_use(doc, stmt, op, selects, mut targets)
+        if usage == .Assignment { continue }
+        if op + 2 < stmt.end && (ts[op + 2].text is "+" | "-" | "*" | "/" | "%") { usage = .ReportOnly }
+        let span = ts[op].span()
+        let eq = ts[op].text == "="
+        let message = r#"Comparisons with NULL should use "IS" or "IS NOT"."#
+        let replacement = if eq { "IS" } else { "IS NOT" }
+        if ts[op + 1].text.byte(0) == 'n' { replacement = lower(replacement) }
+        let edit = span
+        let left = doc.sql[ts[op - 1].end..span.start]
+        let right = doc.sql[span.end..ts[op + 1].start]
+        if left != " " && cv_horizontal_gap(left) {
+            edit.start = ts[op - 1].end
+            replacement = " $replacement"
+        }
+        if right != " " && cv_horizontal_gap(right) {
+            edit.end = ts[op + 1].start
+            replacement.push(" ")
+        }
+        let literal = lint_is_literal(doc, Span { start: edit.start, end: ts[op + 1].end })
+        let edits: Vec<IssuePatchEdit> = if literal && usage == .Comparison { [cv_edit(edit, replacement)] } else { [] }
+        issues.push(cv_issue(stmt.index, "LINT_CV_005", message, .Some(span), move edits))
     }
 }

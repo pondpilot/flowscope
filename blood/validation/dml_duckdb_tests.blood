@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "DuckDB INSERT distinguishes grouped sources, target names, overrides and conflicts" {
+    let result = parse_sql_with_dialect("INSERT INTO directory (VALUES (1),(2)) ON CONFLICT DO NOTHING", "duckdb")?
+    assert result.len() == 1 && result[0].kind == "INSERT"
+    check_utility("INSERT INTO t BY POSITION (a,b) OVERRIDING SYSTEM VALUE SELECT 1,2", "duckdb")?
+    check_utility("INSERT INTO t (a) OVERRIDING USER VALUE VALUES (DEFAULT); INSERT INTO t (values,id) SELECT 1,2", "duckdb")?
+    check_utility("INSERT INTO t BY NAME (SELECT 1 AS a); INSERT INTO t (VALUES (1),(2)) RETURNING *", "duckdb")?
+    check_val_error("INSERT INTO t (a) DEFAULT VALUES", "duckdb", "query or VALUES after column list")
+    check_val_error("INSERT INTO t OVERRIDING USER VALUE DEFAULT VALUES", "duckdb", "query or VALUES after column list")
+    check_val_error("INSERT INTO t OVERRIDING VALUE VALUES (1)", "duckdb", "USER, found: VALUE")
+    check_val_error("INSERT OR IGNORE INTO t VALUES (1) ON CONFLICT DO NOTHING", "duckdb", "Cannot combine")
+    check_val_error("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE x=2", "duckdb", "CONFLICT, found: DUPLICATE")
+    check_val_error("INSERT t VALUES (1)", "duckdb", "INTO, found: t")
+}
+
+test "DuckDB tuple assignments check explicit rows only" {
+    check_utility("UPDATE t SET (a,b) = (coalesce(x,y), [1,2]), c = 3", "duckdb")?
+    check_utility("UPDATE t SET (a,b) = ROW({'x': 1, 'y': 2}, 3)", "duckdb")?
+    check_utility("UPDATE t SET (a,b) = (SELECT id,v FROM u)", "duckdb")?
+    check_val_error("UPDATE t SET (a,b) = (1,2,3)", "duckdb", "expected 2, found 3")
+    check_val_error("UPDATE t SET (a,b,c) = ROW(1,2)", "duckdb", "expected 3, found 2")
+    check_val_error("UPDATE t SET (a) = ROW()", "duckdb", "expected 1, found 0")
+    check_val_error("UPDATE t SET (a,b) = ()", "duckdb", "expected 2, found 0")
+    check_val_error("UPDATE t SET t.a = 1", "duckdb", "=, found: .")
+    check_utility("UPDATE t SET t.a = 1", "mysql")?
+}
+
+test "DuckDB MERGE separates action expressions from the next branch and permits one VALUES row" {
+    check_utility("MERGE INTO t USING s JOIN u ON s.k=u.k ON t.k=s.k WHEN MATCHED THEN DO NOTHING", "duckdb")?
+    check_utility("MERGE INTO t USING s USING (id) WHEN MATCHED AND s.bad THEN ERROR 'bad row' WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT BY NAME * RETURNING merge_action, *", "duckdb")?
+    check_utility("MERGE INTO t USING s USING (id) WHEN MATCHED THEN ERROR WHEN NOT MATCHED THEN INSERT DEFAULT VALUES", "duckdb")?
+    check_utility("MERGE INTO t USING s USING (id) WHEN NOT MATCHED THEN INSERT *", "duckdb")?
+    check_val_error("MERGE INTO t USING s USING (id) WHEN NOT MATCHED THEN INSERT VALUES (1),(2)", "duckdb", "end of statement, found: ,")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE *", "duckdb", "SET, found: *")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN DO DELETE", "duckdb", "NOTHING, found: DELETE")
+    check_val_error("MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT (a) DEFAULT VALUES", "duckdb", "VALUES, found: DEFAULT")
+    check_val_error("MERGE INTO t USING s ON true WHEN NOT MATCHED BY TARGET THEN DELETE", "duckdb", "not allowed")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN ERROR 1+", "duckdb", "an expression, found: EOF")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN ERROR 'bad row'", "postgres", "expected UPDATE, DELETE or INSERT")
+}

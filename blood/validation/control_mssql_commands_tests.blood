@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "T-SQL conditions, messages and return values use distinct expression rules" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "IF EXISTS (SELECT k FROM t WHERE k=1) PRINT N'found'",
+            "WHILE (@i<2 OR @x IS NULL) AND @n<>0 BEGIN BREAK; END",
+            "BEGIN TRY PRINT 1 END TRY BEGIN CATCH END CATCH",
+            "RAISERROR(N'%s %d',-1,@state,@msg,-1.5) WITH LOG, NOWAIT",
+            "IF @n=1 RETURN (SELECT k FROM t) + 1 ELSE RETURN 0",
+            "SELECT 1 throw", "SELECT 1 RECEIVE .t.c FROM q",
+            r"UPDATE TOP ($1.25) t SET x=2"
+        ] { check_utility(sql, dialect)? }
+        for batch in ["THROW PRINT 1", "PRINT 1 THROW 50000, 'msg', 1", "THROW (SELECT 1)"] {
+            assert parse_sql_with_dialect(batch, dialect)?.len() == 2
+        }
+        assert parse_sql_with_dialect("RETURN THROW (SELECT 1)", dialect)?.len() == 3
+        assert parse_sql_with_dialect("RETURN THROW ((SELECT 1))", dialect)?.len() == 1
+        for sql in [
+            "IF @flag PRINT 1", "IF 1 PRINT 1", "WHILE TRUE BEGIN BREAK; END",
+            "IF @n=1 IN (1) SELECT 1", "BEGIN END", "BEGIN TRY END TRY BEGIN CATCH PRINT 1 END CATCH",
+            "RETURN x=1", "PRINT x>2", "PRINT ?", "RETURN ?", "RAISERROR(1+1,16,1)",
+            "RAISERROR('x','16',1)", "RAISERROR('x',16,@n+1)", "RAISERROR('x',16,1,GETDATE())",
+            r"DELETE TOP $1.25 FROM t", "UPDATE TOP €1 t SET x=2"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+    for sql in ["IF @flag PRINT 1", "PRINT x>2", "RAISERROR('x',16,1,GETDATE())"] {
+        assert !fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL command arguments retain their integer, string and variable slots" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "KILL -12 WITH STATUSONLY", "KILL N'transaction' WITH STATUSONLY",
+            "KILL QUERY NOTIFICATION SUBSCRIPTION ALL", "KILL QUERY NOTIFICATION SUBSCRIPTION 23",
+            "KILL STATS JOB -3", "SHUTDOWN WITH NOWAIT", "SETUSER N'guest' WITH NORESET",
+            "SETUSER @who", "SETUSER", "REVERT WITH COOKIE = 10", "REVERT WITH COOKIE = @cookie + 1",
+            "WAITFOR DELAY @time", "THROW @code, @message, @state", "THROW 50000, N'fail', 1"
+        ] { check_utility(sql, dialect)? }
+        let commands = parse_sql_with_dialect("SETUSER 'u'\nCHECKPOINT 1\nSHUTDOWN WITH NOWAIT", dialect)?
+        assert commands.len() == 3
+        assert parse_sql_with_dialect("RETURN (SELECT 1)", dialect)?.len() == 1
+        for batch in ["SETUSER (SELECT 1)", "CHECKPOINT ((SELECT 1))", "BEGIN TRAN t WITH MARK (SELECT 1)",
+            "EXEC p (SELECT 1)"] {
+            let statements = parse_sql_with_dialect(batch, dialect)?
+            assert statements.len() == 2 && statements[1].kind == "SELECT"
+        }
+        for sql in [
+            "KILL @id", "KILL 1.2", "KILL +1", "KILL QUERY 1", "KILL CONNECTION 1",
+            "KILL QUERY NOTIFICATION SUBSCRIPTION -1", "KILL STATS JOB 1 WITH STATUSONLY",
+            "SHUTDOWN NOWAIT", "SHUTDOWN WITH WAIT", "SETUSER WITH NORESET", "SETUSER [guest]",
+            "SETUSER 'guest' WITH RESET", "REVERT WITH COOKIE = ?", "CHECKPOINT 2147483648", "LINENO 2147483648",
+            "WAITFOR TIME [@t]", "THROW 1, 2, 3", "THROW -1, 'bad', 2", "THROW 1, 'bad', 1+2"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL labels precede keyword dispatch and transaction names follow TRAN" {
+    for dialect in ["mssql", "fabric"] {
+        let labels = parse_sql_with_dialect("start: SELECT 1; from: GOTO start", dialect)?
+        assert labels.len() == 4 && labels[0].kind == "UNKNOWN" && labels[2].kind == "UNKNOWN"
+        for sql in [
+            "BEGIN TRAN myTransaction WITH MARK @description", "BEGIN DISTRIBUTED TRAN @name WITH MARK",
+            "SAVE TRANSACTION [a name]", "ROLLBACK TRAN -12:db.[name]",
+            "COMMIT WORK WITH (DELAYED_DURABILITY = ON)", "COMMIT TRAN t WITH (DELAYED_DURABILITY = OFF)",
+            "IF @i=1 GOTO done; done: RETURN", "BEGIN end: PRINT N'x' END"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "GOTO [label]", "GOTO @label", "GOTO SELECT", "@label:", "name :", "name/**/:",
+            "BEGIN TRAN 'name'", "BEGIN TRAN 1:db", "SAVE TRAN 1:.name", "BEGIN TRAN t WITH MARK 1",
+            "COMMIT TRAN BEGIN", "BEGIN TRAN BEGIN",
+            "COMMIT TRAN t WITH (DELAYED_DURABILITY = 1)", "ROLLBACK WORK WITH (DELAYED_DURABILITY=ON)"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+    for sql in ["SAVE TRANSACTION", "ROLLBACK namey", "COMMIT @variable"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}

@@ -1,0 +1,155 @@
+namespace flowscope
+
+test "BigQuery lint separates complete DELETE and FROM statements" {
+    for prefix in ["DELETE t", "DELETE FROM t", "WITH b AS (SELECT 1 k) DELETE t",
+        "WITH c AS (SELECT 1), b AS (SELECT * FROM c) DELETE FROM t"] {
+        let source = "FROM (a JOIN b ON a.k=b.k)"
+        let sql = "$prefix $source"
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        let statements = parse_sql_input(sql, "bigquery", true)?
+        assert statements.len() == 2
+        assert statements[0].span.end == prefix.len()
+        assert statements[1].span.start == prefix.len() + 1
+        assert statements[1].span.end == sql.len()
+        assert statements[1].kind == "SELECT"
+    }
+    for sql in ["DELETE t FROM", "DELETE t FROM src WHERE TRUE", "DELETE t FROM (a JOIN)",
+        "WITH b AS (SELECT 1) DELETE FROM t FROM", "WITH b AS (SELECT 1) SELECT * FROM b FROM src"] {
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery lint separates a standalone FROM from a following query" {
+    for prefix in ["FROM a", "FROM a AS x", "FROM a JOIN b ON q.k=k",
+        "FROM (SELECT id FROM a) x", "WITH q AS (SELECT 1 k) FROM q"] {
+        for query in ["SELECT q.k, k", "WITH b AS (SELECT 1) SELECT * FROM b", "FROM b"] {
+            let sql = "$prefix $query"
+            assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+            let statements = parse_sql_input(sql, "bigquery", true)?
+            assert statements.len() == 2 && statements[0].span.end == prefix.len()
+            assert statements[1].span == Span { start: prefix.len() + 1, end: sql.len() }
+        }
+    }
+    assert parse_sql_input("DELETE t FROM a SELECT x.k AS id WHERE z.k=1", "bigquery", true)?.len() == 3
+    assert parse_sql_input("FROM a |> SELECT q.k, k", "bigquery", true)?.len() == 1
+    for sql in ["FROM a SELECT", "FROM a SELECT 1 +", "FROM a JOIN SELECT 1", "SELECT 1 SELECT 2",
+        "FROM a |> SELECT k SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a SELECT 2"] {
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "GoogleSQL mutation hints and versions precede aliases and column lists" {
+    for sql in [
+        "INSERT dst@1 AT (branch => @b) (x) VALUES (1)",
+        "INSERT INTO dst WITH TIMESTAMP AS ts SELECT 1",
+        "INSERT INTO dst WITH timestamp AS (SELECT 1 x) SELECT * FROM timestamp",
+        "UPDATE dst@{force_index=idx} AT (x=>1,y=>2) AS d SET x=1 WHERE TRUE",
+        "DELETE FROM dst d WITH TIMESTAMP AS ts WITH OFFSET AS i WHERE i=0",
+        "MERGE dst AT (branch=>'x') d USING UNNEST([1,2])@1 AT (x=>@time) u ON TRUE WHEN MATCHED THEN DELETE",
+        "CALL p(TABLE f(TABLE src AT (ver=>2))@1 AS y)",
+        "CALL p(TABLE (src AT (ver=>2) PARTITION BY k ORDER BY n))"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "INSERT INTO dst@{} VALUES (1)", "INSERT dst WITH TIMESTAMP ts SELECT 1",
+        "UPDATE dst AS d AT (x=>1) SET x=1", "UPDATE dst AT (x=1) SET x=1",
+        "DELETE FROM dst AT (x=>1) WITH TIMESTAMP WHERE TRUE",
+        "MERGE dst@1 USING src ON TRUE WHEN MATCHED THEN DELETE",
+        "MERGE dst USING (SELECT 1)@1 ON TRUE WHEN MATCHED THEN DELETE",
+        "CALL p(TABLE fn(1) AT (x=>1))", "CALL p(TABLE src@1)"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "BigQuery MERGE reads UNNEST arguments and versioned sources up to ON" {
+    for source in [
+        "UNNEST(a AS elem, b AS val, mode=>'zip') WITH OFFSET AS n",
+        "UNNEST((SELECT ARRAY_AGG(x) FROM src)) AS u", "UNNEST(a) FOR VERSION AS OF 1",
+        "ds.src s FOR TIMESTAMP AS OF CURRENT_TIMESTAMP()"
+    ] { check_utility("MERGE INTO dst USING $source ON true WHEN MATCHED THEN DELETE", "bigquery")? }
+    for source in ["UNNEST()", "UNNEST(x AS @alias)", "UNNEST(x,y,mode=>TABLE t)", "src FOR VERSION AS OF"] {
+        assert (try parse_sql_with_dialect("MERGE INTO dst USING $source ON true WHEN MATCHED THEN DELETE", "bigquery")).is_err()
+    }
+}
+
+test "BigQuery INSERT distinguishes table names, columns and grouped query sources" {
+    for name in ["table", "directory", "local", "overwrite", "values", "replace", "update"] {
+        check_utility("INSERT INTO $name (v) VALUES (1), (DEFAULT)", "bigquery")?
+    }
+    for source in ["(x) SELECT x FROM s", "(values) WITH q AS (SELECT 1) SELECT * FROM q",
+        "(SELECT 1)", "((SELECT 1))", "(FROM s |> SELECT *)", "TABLE s", "(TABLE s ORDER BY id)",
+        "VALUES (STRUCT(1 AS a), DEFAULT), ((SELECT x FROM s), 1)"] {
+        check_utility("INSERT my-project.ds.t $source", "bigquery")?
+    }
+    check_val_error("INSERT INTO TABLE t VALUES(1)", "bigquery", "found: t")
+    check_val_error("INSERT OVERWRITE t SELECT 1", "bigquery", "found: t")
+    check_val_error("INSERT INTO t (DEFAULT) VALUES(1)", "bigquery", "identifier, found: DEFAULT")
+    check_val_error("INSERT INTO t (x.y) SELECT 1", "bigquery", "), found: .")
+    check_val_error("INSERT INTO t (x) DEFAULT VALUES", "bigquery", "found: DEFAULT")
+    check_val_error("INSERT INTO t TABLE s ORDER BY id", "bigquery", "end of statement, found: ORDER")
+    check_val_error("INSERT INTO p.ds.t-1 VALUES (1)", "bigquery", "found: -")
+    check_val_error("INSERT INTO @t VALUES (1)", "bigquery", "identifier, found: @t")
+    check_val_error("INSERT INTO t VALUES(1, DEFAULT+2)", "bigquery", "), found: +")
+    check_val_error("INSERT INTO t VALUES ROW(1)", "bigquery", "(, found: ROW")
+    check_val_error("INSERT t VALUES (1) LIMIT 1", "bigquery", "end of statement, found: LIMIT")
+    check_val_error("INSERT t VALUES (1) RETURNING x", "bigquery", "end of statement, found: RETURNING")
+}
+
+test "GoogleSQL conflict targets attach to rows and parenthesized queries" {
+    check_utility("INSERT UPDATE t VALUES (1); INSERT REPLACE INTO t SELECT x FROM s", "bigquery")?
+    check_utility("INSERT OR IGNORE INTO t VALUES (1); INSERT update.t SELECT 1", "bigquery")?
+    check_utility("INSERT t VALUES (1) ON CONFLICT (x) DO UPDATE SET x=DEFAULT WHERE x>1", "bigquery")?
+    check_utility("INSERT t (SELECT * FROM s) ON CONFLICT ON UNIQUE CONSTRAINT uq DO NOTHING", "bigquery")?
+    check_val_error("INSERT t SELECT * FROM s ON CONFLICT DO NOTHING", "bigquery", "end of statement, found: ON")
+    check_val_error("INSERT t (SELECT 1) UNION ALL (SELECT 2) ON CONFLICT DO NOTHING", "bigquery", "end of statement, found: ON")
+    check_val_error("INSERT t VALUES (1) ON CONFLICT (t.x) DO NOTHING", "bigquery", "), found: .")
+    check_val_error("INSERT t VALUES (1) ON DUPLICATE KEY UPDATE x=2", "bigquery", "end of statement, found: ON")
+    check_utility("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE x=2", "mysql")?
+}
+
+test "BigQuery DELETE and UPDATE accept one named target and a separate source" {
+    check_utility("UPDATE replace AS d SET d.x=DEFAULT, d.select=1 FROM src s WHERE d.id=s.id", "bigquery")?
+    check_utility("UPDATE t SET items[OFFSET(1)].price=0, matrix[1][2]=NULL WHERE TRUE", "bigquery")?
+    check_utility("UPDATE t WITH OFFSET AS off SET x=1 WHERE off=0", "bigquery")?
+    check_utility("UPDATE x SET y=NULL; DELETE t AS x WHERE x.id=1", "bigquery")?
+    check_utility("DELETE FROM t WITH OFFSET AS i WHERE i=0", "bigquery")?
+    check_utility("DELETE FROM t USING s WHERE s.k=t.k", "bigquery")?
+    check_val_error("UPDATE t AS d(x) SET d.x=1 WHERE TRUE", "bigquery", "SET, found: (")
+    check_val_error("UPDATE t FROM y SET x=2 WHERE TRUE", "bigquery", "SET, found: FROM")
+    check_val_error("UPDATE t JOIN s ON TRUE SET x=1 WHERE TRUE", "bigquery", "SET, found: JOIN")
+    check_utility("UPDATE dest t SET `t.x`=s.x, `t.a`=s.a, `t.b`=s.b FROM src s WHERE t.id=s.id", "bigquery")?
+    // SQLGlot also accepts grouped assignments to quoted fields.
+    check_utility("UPDATE dest t SET `t.x`=s.x, (`t.a`,`t.b`)=(s.a,s.b) FROM src s WHERE t.id=s.id", "bigquery")?
+    check_val_error("UPDATE t SET (x,@y)=(1,2)", "bigquery", "identifier, found: @y")
+    check_val_error("UPDATE t SET x=DEFAULT+1", "bigquery", "end of statement, found: +")
+    check_val_error("UPDATE t SET @x=1", "bigquery", "identifier, found: @x")
+    check_val_error("UPDATE p.ds.t-1 SET x=1", "bigquery", "SET, found: -")
+    check_utility("UPDATE p.ds.t SET x.3col=1 WHERE TRUE", "bigquery")?
+    check_val_error("UPDATE t SET x[1,2]=1", "bigquery", "], found: ,")
+    check_val_error("DELETE FROM t, s WHERE TRUE", "bigquery", "end of statement, found: ,")
+    check_val_error("DELETE FROM t AS 'x' WHERE TRUE", "bigquery", "identifier, found: 'x'")
+    check_val_error("DELETE FROM t WHERE TRUE ORDER BY id", "bigquery", "end of statement, found: ORDER")
+    check_val_error("UPDATE t SET x=1 WHERE FALSE LIMIT 1", "bigquery", "end of statement, found: LIMIT")
+    check_utility("TRUNCATE TABLE my-project.dataset.t", "bigquery")?
+    check_val_error("TRUNCATE t", "bigquery", "TABLE, found: t")
+    check_val_error("TRUNCATE TABLE t, s", "bigquery", "end of statement, found: ,")
+}
+
+test "BigQuery MERGE preserves the source boundary and enforces a single insert row" {
+    for source in ["s", "UNNEST(arr) AS s WITH OFFSET AS pos", "(SELECT * FROM src) AS s",
+        "s AS src FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP()", "src PIVOT(SUM(v) FOR k IN (1,2))",
+        "src UNPIVOT (v FOR k IN (x,y))"] {
+        check_utility("MERGE INTO ds.t AS d USING $source ON FALSE WHEN MATCHED THEN DELETE", "bigquery")?
+    }
+    let merge = "MERGE t USING s ON TRUE"
+    check_utility("$merge WHEN MATCHED THEN UPDATE SET x=DEFAULT WHEN NOT MATCHED BY TARGET THEN INSERT (x) VALUES (DEFAULT) WHEN NOT MATCHED BY SOURCE THEN DELETE", "bigquery")?
+    check_utility("$merge WHEN NOT MATCHED THEN INSERT ROW", "bigquery")?
+    check_val_error("MERGE t USING tvf(1) s ON TRUE WHEN MATCHED THEN DELETE", "bigquery", "ON, found: (")
+    check_val_error("MERGE t USING (a JOIN b ON TRUE) ON TRUE WHEN MATCHED THEN DELETE", "bigquery", "found: a")
+    check_val_error("MERGE t USING s x(c) ON TRUE WHEN MATCHED THEN DELETE", "bigquery", "ON, found: (")
+    check_val_error("MERGE t USING p.ds.t-1 ON TRUE WHEN MATCHED THEN DELETE", "bigquery", "ON, found: -")
+    check_val_error("$merge WHEN MATCHED THEN UPDATE SET x=y WHERE TRUE", "bigquery", "end of statement, found: WHERE")
+    check_val_error("$merge WHEN MATCHED THEN DELETE OUTPUT 1", "bigquery", "end of statement, found: OUTPUT")
+    check_val_error("$merge WHEN NOT MATCHED THEN INSERT(x.y) VALUES(1)", "bigquery", "), found: .")
+    check_val_error("$merge WHEN NOT MATCHED THEN INSERT VALUES(1),(2)", "bigquery", "end of statement, found: ,")
+    check_val_error("$merge WHEN NOT MATCHED THEN INSERT VALUES ROW(1)", "bigquery", "(, found: ROW")
+    check_val_error("$merge WHEN NOT MATCHED THEN INSERT ROW WHERE TRUE", "bigquery", "end of statement, found: WHERE")
+}

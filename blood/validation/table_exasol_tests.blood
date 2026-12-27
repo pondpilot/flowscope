@@ -1,0 +1,32 @@
+namespace flowscope
+
+test "Exasol imports are derived tables with a bounded source and schema" {
+    check_val_accept("SELECT * FROM (IMPORT INTO (v VARCHAR(1)) FROM EXA AT conn TABLE sys.dual)", "exasol")
+    check_val_accept("SELECT * FROM (IMPORT INTO (LIKE src) FROM JDBC DRIVER='db' AT conn STATEMENT 'SELECT * FROM t') x", "exasol")
+    check_val_accept("SELECT * FROM (IMPORT FROM ORA AT server TABLE s.tab(k) ERRORS INTO rejected (CURRENT_TIMESTAMP) REJECT LIMIT 10)", "exasol")
+    check_val_accept("SELECT * FROM (IMPORT FROM SCRIPT etl.reader AT source WITH x='abc' n=3)", "exasol")
+    check_val_accept("SELECT * FROM (EXPLAIN VIRTUAL SELECT id FROM vs.events WHERE id > 1)", "exasol")
+    check_val_error("SELECT * FROM (IMPORT FROM EXA AT TABLE sys.dual)", "exasol", "Expected: a connection")
+    check_val_error("SELECT * FROM (IMPORT INTO (id) FROM EXA AT srv TABLE src)", "exasol", "Expected: a data type")
+    check_val_error("SELECT * FROM (IMPORT FROM SCRIPT etl.s WITH k=)", "exasol", "Expected: a value")
+    check_val_error("SELECT * FROM (EXPLAIN VIRTUAL SELECT * FROM t)", "postgres", "Expected: joined table")
+}
+
+test "Exasol file transfers enforce direction and column formats" {
+    check_val_accept("SELECT * FROM (IMPORT FROM CSV AT server FILE 'a.csv' FILE 'b.csv' (1, 2..4 FORMAT='YYYYMMDD') COLUMN SEPARATOR='|' SKIP=2)", "exasol")
+    check_val_accept("SELECT * FROM (IMPORT FROM LOCAL SECURE FBV FILE 'in.fbv' (SIZE=8 PADDING='+' ALIGN=RIGHT, SIZE=4) TRIM)", "exasol")
+    check_val_error("SELECT * FROM (IMPORT FROM CSV AT srv FILE 'x' (1..))", "exasol", "Expected: literal int")
+    check_val_error("SELECT * FROM (IMPORT FROM CSV AT srv FILE)", "exasol", "Expected: a string literal")
+    check_val_error("SELECT * FROM (IMPORT FROM FBV AT srv FILE 'x' (ALIGN=LEFT))", "exasol", "Expected: a column SIZE")
+    check_val_error("SELECT * FROM (IMPORT FROM LOCAL CSV FILE 'x' SKIP=2 SKIP=4)", "exasol", "Duplicate file option")
+    for sql in [
+        "CSV AT srv FILE 'out.csv' (1 FORMAT='YYYY', 2..3 DELIMIT=NEVER) COLUMN SEPARATOR='|' ENCODING='Latin1' WITH COLUMN NAMES",
+        "EXA AT remote TABLE s.t CREATED BY 'CREATE TABLE t (k INT)'",
+        "LOCAL FBV FILE 'out.fbv' (SIZE=10, SIZE=4 ALIGN=LEFT) REPLACE",
+    ] {
+        let tokens = lex(sql, "exasol")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "exasol" }
+        val_exasol_transfer(mut p, true)?
+        assert p.i == tokens.len()
+    }
+}

@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "MATCH_RECOGNIZE wraps relations and derived inputs before aliasing" {
+    for dialect in ["trino", "presto", "athena", "dune", "databricks", "oracle", "snowflake"] {
+        check_val_accept("SELECT * FROM (SELECT a FROM src) s MATCH_RECOGNIZE (ORDER BY a MEASURES FINAL LAST(A.a) AS hi, RUNNING FIRST(A.a) AS lo ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A+ B) DEFINE A AS a > 0) m", dialect)
+        check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A |) DEFINE A AS a = 1)", dialect, "Expected: a pattern term")
+        check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A++) DEFINE A AS a = 1)", dialect, "Expected: a pattern term")
+    }
+    check_val_accept("SELECT * FROM UNNEST(ARRAY[1,2]) AS u(y) MATCH_RECOGNIZE (ORDER BY y PATTERN (A+) DEFINE A AS y > 0) m", "trino")
+    check_val_accept("SELECT * FROM TABLE(SEQUENCE(start => 1, stop => 3)) MATCH_RECOGNIZE (ORDER BY sequential_number PATTERN (A+) DEFINE A AS sequential_number > 0) m", "trino")
+    check_val_accept("SELECT * FROM a JOIN b ON a.k=b.x MATCH_RECOGNIZE (ORDER BY y PATTERN (A+) DEFINE A AS y > 0) m", "databricks")
+    check_val_accept("SELECT * FROM a JOIN (b MATCH_RECOGNIZE (ORDER BY y PATTERN (A+) DEFINE A AS y > 0) m) ON a.k=m.x", "databricks")
+}
+
+test "row patterns check delimiters, subsets, time limits and pattern-specific options" {
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x AFTER MATCH SKIP TO A PATTERN (^A{2,4}? {- B* C+ -} D{,} () $) SUBSET U=(A,B),V=(C,D) DEFINE A AS x > 0) m", "trino")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x PATTERN (A B+) WITHIN INTERVAL '5' MINUTE DEFINE A AS x > 0)", "flink")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x MEASURES COUNT(*) AS n PATTERN (A B+) DEFINE A AS x > 0 OPTIONS (use_longest_match=true))", "bigquery")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+) SUBSET u=() DEFINE A AS true)", "trino", "Expected: identifier")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+) WITHIN 5 DEFINE A AS true)", "flink", "Expected: INTERVAL")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+) DEFINE A AS true OPTIONS (bogus=true))", "bigquery", "Expected: USE_LONGEST_MATCH")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A{,}) DEFINE A AS true)", "snowflake", "Expected: literal number")
+}
+
+test "Trino samples matched rows and Snowflake can skip to a pattern variable" {
+    let match_clause = "MATCH_RECOGNIZE (ORDER BY y PATTERN (A+) DEFINE A AS y > 0) m"
+    check_val_accept("SELECT * FROM (a $match_clause TABLESAMPLE BERNOULLI (0))", "trino")
+    check_val_accept("SELECT * FROM a $match_clause TABLESAMPLE SYSTEM (20) JOIN b ON TRUE", "trino")
+    check_val_error("SELECT * FROM a $match_clause TABLESAMPLE BERNOULLI ()", "trino", "Expected: an expression")
+    check_val_error("SELECT * FROM a $match_clause TABLESAMPLE (20)", "trino", "Expected: SYSTEM")
+    check_val_accept("SELECT * FROM a MATCH_RECOGNIZE (ORDER BY y AFTER MATCH SKIP TO X PATTERN (X+) DEFINE X AS true)", "snowflake")
+    check_val_error("SELECT * FROM a MATCH_RECOGNIZE (AFTER MATCH SKIP PATTERN (X+) DEFINE X AS true)", "snowflake", "Expected: TO")
+}
+
+test "nested exclusions and permutations respect the shared recursion budget" {
+    let sql = "SELECT * FROM t MATCH_RECOGNIZE (PATTERN ("
+    for _ in 0..30 { sql.push("PERMUTE({- ") }
+    sql.push("A")
+    for _ in 0..30 { sql.push(" -}, B)") }
+    sql.push(") DEFINE A AS true)")
+    check_val_error(sql, "trino", "recursion limit exceeded")
+}
+
+test "Trino table row patterns require named measures and both pattern and definition" {
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (MEASURES COUNT(*) AS n ALL ROWS PER MATCH SEEK PATTERN (A+) DEFINE A AS true)", "trino")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (MEASURES COUNT(*) n PATTERN (A+) DEFINE A AS true)", "trino", "a measure alias")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (DEFINE A AS true)", "trino", "Expected: PATTERN")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+))", "trino", "Expected: DEFINE")
+}
+
+test "Trino measure expressions and pattern names respect identifier boundaries" {
+    let head = "SELECT * FROM t MATCH_RECOGNIZE ("
+    let tail = "PATTERN (A+) DEFINE A AS true)"
+    check_val_accept("$head MEASURES final + 1 AS n, RUNNING FIRST(x) AS m $tail", "trino")
+    check_val_accept("$head AFTER MATCH SKIP TO FIRST $tail", "trino")
+    check_val_accept("$head AFTER MATCH SKIP TO LAST A $tail", "trino")
+    check_val_accept("$head PATTERN (PERMUTE() A) DEFINE A AS true)", "trino")
+    check_val_error("$head MEASURES FINAL x AS n $tail", "trino", "a measure alias")
+    check_val_error("$head MEASURES x AS select $tail", "trino", "identifier, found: select")
+    check_val_error("$head AFTER MATCH SKIP TO select $tail", "trino", "identifier, found: select")
+    check_val_error("$head PATTERN (select) DEFINE A AS true)", "trino", "a pattern term")
+    check_val_error("$head PATTERN (A) SUBSET u=(A,select) DEFINE A AS true)", "trino", "identifier, found: select")
+    check_val_error("$head PATTERN (A) DEFINE 'a' AS true)", "trino", "identifier, found: 'a'")
+}
+
+test "Trino row pattern quantifiers use integer tokens and contiguous exclusion delimiters" {
+    let head = "SELECT * FROM t MATCH_RECOGNIZE (PATTERN ("
+    let tail = ") DEFINE A AS true)"
+    check_val_accept("$head A{0xFE,2_000}? {- B+ -} C{,} $tail", "trino")
+    check_val_accept("$head A{4294967296} B{0o77,} C{,0b101} $tail", "trino")
+    check_val_error("$head A{9223372036854775808} $tail", "trino", "Invalid numeric literal")
+    check_val_error("$head A{2.5} $tail", "trino", "a quantifier bound")
+    check_val_error("$head A{1,2e2} $tail", "trino", "a quantifier bound")
+    check_val_error("$head A{ - B -} $tail", "trino", "a pattern term")
+    check_val_error("$head A{- B - } $tail", "trino", "a pattern term")
+}

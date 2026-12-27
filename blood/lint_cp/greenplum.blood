@@ -1,0 +1,55 @@
+namespace flowscope
+
+// Greenplum stores option names as parameter segments. A storage value
+// can still be a literal, an identifier or the special COLUMN keyword.
+priv fn cp_greenplum_options(t: [Token], open: u64, storage: bool, mut words: Map<u64, CpWord>) {
+    for i in open + 1..cp_group_end(t, open) {
+        if t[i].kind != "word" || t[i].depth != t[open].depth + 1 { continue }
+        if t[i - 1].text is "(" | "," {
+            words.insert(t[i].start, .Protected)
+        } else if storage && t[i - 1].text == "=" {
+            let role: CpWord = match t[i].upper {
+                "TRUE" | "FALSE" | "NULL" => .Literal,
+                "COLUMN" => .Keyword,
+                _ => .Identifier,
+            }
+            words.insert(t[i].start, role)
+        }
+    }
+}
+
+priv fn cp_greenplum_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "greenplum", i: 1 }
+    let table = t[0].word("CREATE") && (try val_create_prefix(mut p)).is_ok() && val_key(p) == "TABLE"
+    let partition = false
+    let query = false
+    for i in 1..t.len() {
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if !table || t[i].depth != 0 || prev == "." { continue }
+        if key == "SELECT" { query = true }
+        if key == "DISTRIBUTED" && (next is "BY" | "RANDOMLY" | "REPLICATED") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            if next == "BY" && val_at(t, i + 2) == "(" {
+                cp_mark_words(t[i + 2..cp_group_end(t, i + 2)], .Identifier, mut words)
+            }
+        } else if query { continue }
+        else if key == "WITH" && next == "(" {
+            cp_greenplum_options(t, i + 1, true, mut words)
+        } else if key == "OPTIONS" && next == "(" {
+            cp_greenplum_options(t, i + 1, false, mut words)
+        } else if key == "FORMAT" && val_at(t, i + 2) == "(" && t[i + 1].kind == "string" {
+            cp_greenplum_options(t, i + 2, false, mut words)
+        } else if (key is "PARTITION" | "SUBPARTITION") && next == "BY" &&
+            (val_at(t, i + 2) is "RANGE" | "LIST") && val_at(t, i + 3) == "(" {
+            partition = true
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            cp_mark_words(t[i + 3..cp_group_end(t, i + 3)], .Identifier, mut words)
+        } else if partition && key == "(" && (prev is ")" | "TEMPLATE") {
+            // SQLFluff leaves both templates and partition definitions
+            // as raw words, including names that resemble reserved words.
+            cp_mark_words(t[i..cp_group_end(t, i)], .Protected, mut words)
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace flowscope
+
+test "PostgreSQL EXPLAIN distinguishes options from a parenthesized query" {
+    check_utility("EXPLAIN (SELECT 1) UNION SELECT 2; EXPLAIN ((TABLE t) UNION VALUES (1))", "postgres")?
+    check_utility("EXPLAIN (VALUES (1)); EXPLAIN (WITH x AS (SELECT 1) SELECT * FROM x)", "postgres")?
+    check_utility("EXPLAIN (ANALYSE, BUFFERS ON, COSTS false, FORMAT 'json') (SELECT * FROM t)", "postgres")?
+    check_utility("EXPLAIN (analyze on, verbose off, buffers on, format json) SELECT 1", "postgres")?
+    check_utility("EXPLAIN (SERIALIZE BINARY, GENERIC_PLAN OFF, MEMORY TRUE) SELECT id FROM t", "postgres")?
+    check_val_error("EXPLAIN (ANALYZE, COSTS 1+2) SELECT 1", "postgres", "), found: +")
+    check_val_error("EXPLAIN (ANALYZE, FORMAT lower('json')) SELECT 1", "postgres", "), found: (")
+    check_val_error("EXPLAIN (FORMAT (SELECT 1)) SELECT 1", "postgres", "an expression, found: (")
+    check_val_error("EXPLAIN (ANALYZE, SELECT) SELECT 1", "postgres", "identifier, found: SELECT")
+    check_val_error("EXPLAIN (FORMAT NULL) SELECT 1", "postgres", "an expression, found: NULL")
+    check_val_error("EXPLAIN (FORMAT N'json') SELECT 1", "postgres", "an expression, found: N'json'")
+}
+
+test "PostgreSQL EXPLAIN requires an explainable statement" {
+    check_utility("EXPLAIN DECLARE c CURSOR FOR SELECT 1; EXPLAIN EXECUTE q(1)", "postgres")?
+    check_utility("EXPLAIN ANALYZE CREATE TEMP TABLE dst AS SELECT * FROM src", "postgres")?
+    check_utility("EXPLAIN CREATE TABLE dst AS EXECUTE q(1) WITH NO DATA", "postgres")?
+    check_utility("CREATE UNLOGGED TABLE dst AS EXECUTE q WITH DATA", "postgres")?
+    check_val_error("CREATE TABLE dst AS EXECUTE q()", "postgres", "an expression, found: )")
+    check_val_error("EXPLAIN CREATE TABLE dst AS EXECUTE SELECT", "postgres", "identifier, found: SELECT")
+    check_utility("EXPLAIN CREATE MATERIALIZED VIEW v AS SELECT 1; EXPLAIN REFRESH MATERIALIZED VIEW v", "postgres")?
+    check_val_error("EXPLAIN source_table", "postgres", "statement after EXPLAIN, found: source_table")
+    check_val_error("EXPLAIN CREATE TABLE t(id int)", "postgres", "AS and a query after CREATE TABLE")
+    check_val_error("EXPLAIN CREATE VIEW v AS SELECT 1", "postgres", "TABLE, found: VIEW")
+    check_val_error("EXPLAIN COPY t TO STDOUT", "postgres", "statement after EXPLAIN, found: COPY")
+    check_val_error("EXPLAIN QUERY PLAN SELECT 1", "postgres", "statement after EXPLAIN, found: QUERY")
+    check_utility("EXPLAIN QUERY PLAN SELECT 1", "sqlite")?
+    check_utility("EXPLAIN source_table", "mysql")?
+}
+
+test "PostgreSQL PREPARE distinguishes named plans from transactions and utility statements" {
+    let sql = r"PREPARE transaction (int) AS SELECT $1; EXECUTE transaction(1); PREPARE TRANSACTION 'x'"
+    let statements = parse_sql_with_dialect(sql, "postgres")?
+    assert statements.len() == 3
+    assert statements[0].kind == "UNKNOWN" && statements[2].kind == "TRANSACTION"
+    check_utility("PREPARE q AS (SELECT 1); PREPARE r AS WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c", "postgres")?
+    check_utility("PREPARE m AS MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DELETE", "postgres")?
+    check_val_error("PREPARE SELECT AS SELECT 1", "postgres", "identifier, found: SELECT")
+    check_val_error("PREPARE p AS PREPARE q AS SELECT 1", "postgres", "preparable statement, found: PREPARE")
+    check_val_error("PREPARE p AS DROP TABLE t", "postgres", "preparable statement, found: DROP")
+    check_val_error("PREPARE p AS EXPLAIN SELECT 1", "postgres", "preparable statement, found: EXPLAIN")
+}
+
+test "PostgreSQL EXECUTE and DEALLOCATE require plan names and anchored arguments" {
+    check_utility(r#"EXECUTE "select"(1, now()); DEALLOCATE PREPARE "select"; DEALLOCATE ALL"#, "postgres")?
+    check_utility("EXECUTE prepare; DEALLOCATE prepare; DEALLOCATE PREPARE ALL", "postgres")?
+    check_val_error("EXECUTE p()", "postgres", "an expression, found: )")
+    check_val_error("EXECUTE p 1, 2", "postgres", "end of statement, found: 1")
+    check_val_error("EXECUTE p(1) USING 2", "postgres", "end of statement, found: USING")
+    check_val_error("EXECUTE 'p'", "postgres", "identifier, found: 'p'")
+    check_val_error("EXECUTE JOIN", "postgres", "identifier, found: JOIN")
+    check_utility(r#"PREPARE "JOIN" AS SELECT 1; EXECUTE "JOIN"; DEALLOCATE "JOIN""#, "postgres")?
+    check_val_error("EXEC p(1)", "postgres", "an SQL statement, found: EXEC")
+    check_val_error("DEALLOCATE SELECT", "postgres", "identifier, found: SELECT")
+}

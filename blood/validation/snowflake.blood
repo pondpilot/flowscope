@@ -15,7 +15,7 @@ priv fn val_snow_table_end(p: ValParser) -> bool {
         "TRIGGER" | "UNION" | "UNIQUE" | "UPDATE" | "USING" | "VALUES" | "WHEN" |
         "WHENEVER" | "WHERE" | "WINDOW" | "WITH" => true,
         "LIMIT" => val_snow_reserved(p, true),
-        "TABLE" => val_next(p) != "(",
+        "TABLE" => !val_next_is(p, "("),
         _ => false,
     }
 }
@@ -25,23 +25,26 @@ priv fn val_snow_reserved(p: ValParser, table: bool) -> bool {
         "WITH" | "SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "UNION" |
         "INTERSECT" | "MINUS" | "FROM" => true,
         "INTO" => !table,
+        // A bare RESAMPLE or RESAMPLE(col, ...) is still a table alias.
+        "RESAMPLE" => table && val_next_is(p, "(") && val_at(p.t, p.i + 2) == "USING",
         "RETURNING" | "EXCEPT" => val_next(p) != "" && val_next(p) != (if table { ";" } else { "," }),
-        "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => table && val_next(p) != "" && val_next(p) != ";",
+        "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => table && val_next(p) != "" && !val_next_is(p, ";"),
         "LIMIT" | "OFFSET" | "FETCH" => {
             if p.i + 1 >= p.t.len() { return false }
             let next = p.t[p.i + 1]
             if next.kind == "number" { return !next.text.starts_with("0x") }
+            if next.text == ":" { return val_snow_bind_after(p) }
+            if p.lint_extensions && next.kind == "string" && next.text.starts_with("'") { return true }
             if next.text.starts_with("$") {
                 // Dollar parameters and empty dollar-quoted strings are
                 // counts. A nonempty string leaves LIMIT as an alias.
-                let tag_end = next.text.find_from("$", 1) ?? next.text.len()
-                return tag_end == next.text.len() || (tag_end + 1) * 2 == next.text.len()
+                return val_snow_dollar_count(next.text)
             }
             next.word("NULL") || next.text.starts_with("?") || next.text == "''" ||
-                (val_key(p) == "FETCH" && (next.upper is "FIRST" | "NEXT"))
+                (val_matches(p, "FETCH") && (next.upper is "FIRST" | "NEXT"))
         },
-        "SEMI" | "ANTI" => table && (val_next(p) == "JOIN" || val_next(p) == "OUTER"),
-        "GLOBAL" => table && val_next(p) == "FULL",
+        "SEMI" | "ANTI" => table && (val_next_is(p, "JOIN") || val_next_is(p, "OUTER")),
+        "GLOBAL" => table && val_next_is(p, "FULL"),
         "LATERAL" | "ON" | "JOIN" | "INNER" | "CROSS" | "FULL" | "LEFT" | "RIGHT" |
         "NATURAL" | "USING" | "ASOF" | "MATCH_CONDITION" | "SET" | "QUALIFY" | "FOR" |
         "START" | "CONNECT" | "SAMPLE" | "TABLESAMPLE" => table,
@@ -49,23 +52,25 @@ priv fn val_snow_reserved(p: ValParser, table: bool) -> bool {
     }
 }
 
-// COPY, LIST and REMOVE read @stage components without skipping whitespace,
-// but consume the separating period as an ordinary SQL token. A gap before
-// a period is allowed, while a gap after it ends that component.
+// Stage paths stop before options, aliases and statement delimiters. A gap
+// before a qualifying period is allowed, a gap after it ends the component.
 priv fn val_stage(mut p: ValParser) fails { ValError } {
     if !val_take(mut p, "@") {
         val_name(mut p)?
         return
     }
-    while p.i < p.t.len() && (val_key(p) == "." || p.t[p.i].start == p.t[p.i - 1].end) {
+    if p.i >= p.t.len() || p.t[p.i].start != p.t[p.i - 1].end ||
+        (!p.t[p.i].ident() && !(val_key(p) is "~" | "%")) {
+        fail val_expected(p, "stage name identifier")
+    }
+    if val_take(mut p, "%") && (p.i >= p.t.len() || !p.t[p.i].ident() ||
+        p.t[p.i].start != p.t[p.i - 1].end) { fail val_expected(p, "table stage name") }
+    while p.i < p.t.len() && (val_matches(p, ".") || p.t[p.i].start == p.t[p.i - 1].end) {
         match val_key(p) {
-            ")" => break,
-            ";" => {
-                p.i += 1
-                break
-            },
+            "(" | ")" | ";" | "," => break,
             "." | "@" | "~" | "%" | "/" | "+" | "-" => p.i += 1,
-            _ if p.t[p.i].ident() || val_kind(p, "number") => p.i += 1,
+            _ if val_kind(p, "stage_path") => { p.i += 1; break },
+            _ if p.t[p.i].ident() || val_kind(p, "number") || val_snow_parameter(p) => p.i += 1,
             _ => {
                 p.i += 1
                 fail val_expected(p, "stage name identifier")
@@ -76,7 +81,7 @@ priv fn val_stage(mut p: ValParser) fails { ValError } {
 
 priv fn val_snow_option(mut p: ValParser) fails { ValError } {
     val_need(mut p, "=")?
-    if val_key(p) == "(" {
+    if val_matches(p, "(") {
         // Parenthesized values can be lists of literals (NULL_IF) or
         // nested key/value options. Retry from the opening parenthesis.
         let start = p.i
@@ -85,30 +90,34 @@ priv fn val_snow_option(mut p: ValParser) fails { ValError } {
             val_ddl_key_values(mut p, true)?
         }
     } else if (val_kind(p, "number") && !p.t[p.i].text.starts_with("0x")) ||
-        (val_plain_literal(p) && p.t[p.i].text.starts_with("'")) || val_key(p) == "TRUE" || val_key(p) == "FALSE" {
+        (val_plain_literal(p) && p.t[p.i].text.starts_with("'")) || val_matches(p, "TRUE") || val_matches(p, "FALSE") {
         val_value(mut p)?
     } else if val_kind(p, "word") || val_kind(p, "quoted") {
         p.i += 1
     } else { fail val_expected(p, "expected option value") }
 }
 
-// Snowflake first tries its own CREATE grammar. OR ALTER and view options
-// follow the common parser, which uses different table clauses.
+// DDL extraction uses the same prefix as validation to locate the column
+// list and the query, including when CREATE OR ALTER has modifiers.
 priv fn val_snow_create_prefix(mut p: ValParser) -> (bool, u64) {
-    let _ = val_pair(mut p, "OR", "REPLACE")
+    if !val_pair(mut p, "OR", "REPLACE") { let _ = val_pair(mut p, "OR", "ALTER") }
     let modifiers = p.i
     if !val_take(mut p, "LOCAL") { let _ = val_take(mut p, "GLOBAL") }
+    if val_next(p) is "TEMP" | "TEMPORARY" { let _ = val_take(mut p, "SCOPED") }
     let _ = val_take(mut p, "DYNAMIC")
-    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
-    let iceberg = !temporary && val_take(mut p, "ICEBERG")
-    if !temporary && !iceberg && !val_take(mut p, "TRANSIENT") { let _ = val_take(mut p, "VOLATILE") }
-    // The dialect hook rewinds CREATE, OR REPLACE and TEMP only.
-    (iceberg, p.i - modifiers - (if temporary { 1 } else { 0 }))
+    if val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY") {
+        let _ = val_pair(mut p, "READ", "ONLY")
+    } else if !val_take(mut p, "TRANSIENT") { let _ = val_take(mut p, "VOLATILE") }
+    let iceberg = val_take(mut p, "ICEBERG")
+    if !iceberg && val_next_is(p, "TABLE") && !val_take(mut p, "HYBRID") &&
+        !val_take(mut p, "INTERACTIVE") { let _ = val_take(mut p, "EVENT") }
+    (iceberg, p.i - modifiers)
 }
 
 priv fn val_snow_create(mut p: ValParser) -> bool fails { ValError } {
     let start = p.i
-    let (iceberg, extra) = val_snow_create_prefix(mut p)
+    let (iceberg, modifiers) = val_snow_create_prefix(mut p)
+    if modifiers == 0 && val_snow_object(mut p, false)? { return true }
     if val_take(mut p, "TABLE") {
         val_if_not_exists(mut p)
         val_name(mut p)?
@@ -116,14 +125,33 @@ priv fn val_snow_create(mut p: ValParser) -> bool fails { ValError } {
     } else if val_take(mut p, "STAGE") {
         val_create_stage(mut p)?
     } else if val_take(mut p, "DATABASE") {
-        val_snow_database(mut p)?
+        val_snow_database(mut p, false)?
+    } else if val_take(mut p, "SCHEMA") {
+        val_snow_database(mut p, true)?
+    } else if val_pair(mut p, "EXTERNAL", "TABLE") {
+        val_snow_external(mut p)?
+    } else if val_take(mut p, "SEQUENCE") {
+        val_snow_sequence(mut p, false)?
     } else {
-        p.i = start
-        if extra > 0 {
-            p.i += extra - 1
-            fail val_expected(p, "an SQL statement")
+        let _ = val_take(mut p, "SECURE")
+        if modifiers == 0 && val_triple(mut p, "DATA", "METRIC", "FUNCTION") {
+            val_snow_metric_function(mut p)?
+            return true
         }
-        return false
+        if modifiers == 0 && val_pair(mut p, "EXTERNAL", "FUNCTION") {
+            val_snow_external_function(mut p)?
+            return true
+        }
+        if !val_take(mut p, "TEMPORARY") { let _ = val_take(mut p, "TEMP") }
+        let _ = val_take(mut p, "INTERACTIVE")
+        let materialized = val_take(mut p, "MATERIALIZED")
+        if !materialized { let _ = val_take(mut p, "RECURSIVE") }
+        if val_take(mut p, "VIEW") {
+            val_snow_view(mut p, materialized)?
+        } else {
+            p.i = start
+            return false
+        }
     }
     true
 }
@@ -133,13 +161,51 @@ priv fn val_snow_create(mut p: ValParser) -> bool fails { ValError } {
 priv fn val_snow_property(mut p: ValParser, key: u64) fails { ValError } {
     val_need(mut p, "=")?
     match p.t[key].upper {
-        "ENABLE_SCHEMA_EVOLUTION" | "CHANGE_TRACKING" | "REPLACE_INVALID_CHARACTERS" => {
-            if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") {
-                fail val_expected(p, "TRUE or FALSE")
+        "ENABLE_SCHEMA_EVOLUTION" | "CHANGE_TRACKING" | "REPLACE_INVALID_CHARACTERS" | "AUTO_REFRESH" |
+        "REFRESH_ON_CREATE" | "ERROR_LOGGING" | "ROW_TIMESTAMP" | "ROW_TIMESTAMP_DEFAULT" |
+        "ENABLE_DATA_COMPACTION" | "ALLOW_V3_EXPRESSION_DEFAULTS" | "ENABLE_ICEBERG_MERGE_ON_READ" =>
+            val_snow_boolean(mut p)?,
+        "ICEBERG_MERGE_ON_READ_BEHAVIOR" => {
+            if !val_kind(p, "string") || !(upper(p.t[p.i].text) is "'AUTO'" | "'ENABLED'" | "'DISABLED'") {
+                fail val_expected(p, "'AUTO', 'ENABLED' or 'DISABLED'")
             }
+            p.i += 1
         },
-        "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" => val_uint(mut p)?,
-        "WAREHOUSE" => val_ident(mut p)?,
+        "TABLE_PROPERTIES" => val_snow_string_map(mut p, false)?,
+        "LOG_EVENT_LEVEL" => {
+            if !(val_key(p) is "ERROR" | "WARN" | "INFO" | "DEBUG") { fail val_expected(p, "log event level") }
+            p.i += 1
+        },
+        "MATCH_BY_COLUMN_NAME" => {
+            if !val_take(mut p, "CASE_INSENSITIVE") { val_need(mut p, "CASE_SENSITIVE")? }
+        },
+        "TIME_TRAVEL_TIMESTAMP_SOURCE" => {
+            if !val_kind(p, "string") || !(upper(p.t[p.i].text) is "'SNOWFLAKE_METADATA'" | "'ICEBERG_METADATA'") {
+                fail val_expected(p, "'SNOWFLAKE_METADATA' or 'ICEBERG_METADATA'")
+            }
+            p.i += 1
+        },
+        "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" | "ICEBERG_VERSION" => val_uint(mut p)?,
+        "WAREHOUSE" | "INITIALIZATION_WAREHOUSE" | "EVENT_TABLE" => val_name(mut p)?,
+        "COMMENT" | "DATA_QUALITY_MONITORING_SETTINGS" => val_ddl_quoted(mut p)?,
+        "TARGET_LAG" => {
+            if !val_take(mut p, "DOWNSTREAM") { val_comment_value(mut p)? }
+        },
+        "SCHEDULER" => {
+            if !val_take(mut p, "ENABLE") { val_need(mut p, "DISABLE")? }
+        },
+        "DATA_METRIC_SCHEDULE" => {
+            if !val_take(mut p, "TRIGGER_ON_CHANGES") { val_comment_value(mut p)? }
+        },
+        "STAGE_FILE_FORMAT" => val_snow_format_value(mut p)?,
+        "STAGE_COPY_OPTIONS" => val_snow_copy_options(mut p)?,
+        "PATH_LAYOUT" => {
+            if !val_take(mut p, "HIERARCHICAL") { val_need(mut p, "FLAT")? }
+        },
+        "OBJECT_VISIBILITY" => {
+            if !val_take(mut p, "PRIVILEGED") { val_comment_value(mut p)? }
+        },
+        "LOG_LEVEL" | "METRIC_LEVEL" | "TRACE_LEVEL" => val_ident(mut p)?,
         "STORAGE_SERIALIZATION_POLICY" => {
             if !val_take(mut p, "COMPATIBLE") && !val_take(mut p, "OPTIMIZED") {
                 fail val_expected(p, "storage_serialization_policy")
@@ -152,10 +218,11 @@ priv fn val_snow_property(mut p: ValParser, key: u64) fails { ValError } {
             }
         },
         "REFRESH_MODE" => {
-            if !val_take(mut p, "AUTO") && !val_take(mut p, "FULL") && !val_take(mut p, "INCREMENTAL") {
+            if !(val_key(p) is "AUTO" | "FULL" | "INCREMENTAL" | "CUSTOM_INCREMENTAL" | "ADAPTIVE") {
                 p.i = key
-                fail val_expected(p, "AUTO, FULL or INCREMENTAL")
+                fail val_expected(p, "AUTO, FULL, INCREMENTAL, CUSTOM_INCREMENTAL or ADAPTIVE")
             }
+            p.i += 1
         },
         "INITIALIZE" => {
             if !val_take(mut p, "ON_CREATE") && !val_take(mut p, "ON_SCHEDULE") {
@@ -184,15 +251,19 @@ priv fn val_snow_table(mut p: ValParser, iceberg: bool) -> bool fails { ValError
 }
 
 priv fn val_snow_table_layout(mut p: ValParser, iceberg: bool) -> ValSnowTable fails { ValError } {
-    let location = false
+    let source = false
+    let inferred = false
+    let grants = false
+    let tags = false
     let end = p.t.len()
     let layout = ValSnowTable { open: end, comment: end, query_start: end, query_end: end }
-    while p.i < p.t.len() && val_key(p) != ";" && val_key(p) != ")" {
+    while p.i < p.t.len() && !val_matches(p, ";") && !val_matches(p, ")") {
         match val_key(p) {
             "(" => {
                 layout.open = p.i
-                val_columns(mut p)?
+                if val_snow_table_columns(mut p)? { inferred = true }
             },
+            "WITH" if val_next_is(p, "COMMENT") => p.i += 1,
             "COMMENT" => {
                 if layout.comment == end { layout.comment = p.i }
                 p.i += 1
@@ -205,59 +276,77 @@ priv fn val_snow_table_layout(mut p: ValParser, iceberg: bool) -> ValSnowTable f
                 val_query(mut p)?
                 layout.query_end = p.i
             },
-            "COPY" => {
-                p.i += 1
-                val_need(mut p, "GRANTS")?
-            },
-            "CLONE" => {
-                p.i += 1
-                val_ddl_optional_source(mut p)?
-            },
-            "LIKE" => {
+            "COPY" | "IGNORE" => val_snow_copy_clause(mut p, mut grants, mut tags)?,
+            "CLONE" | "LIKE" => {
+                source = true
                 p.i += 1
                 val_name(mut p)?
             },
             "AT" | "BEFORE" => val_table_version(mut p)?,
             "CLUSTER" => {
                 p.i += 1
+                val_snow_cluster(mut p, iceberg)?
+            },
+            "WITH" | "ROW" | "TAG" | "AGGREGATION" | "JOIN" | "STORAGE" | "CONTACT" =>
+                val_snow_governance(mut p, true)?,
+            "USING" => {
+                p.i += 1
+                val_snow_template(mut p)?
+            },
+            "PARTITION" if iceberg => {
+                p.i += 1
                 val_need(mut p, "BY")?
+                val_ddl_exprs(mut p)?
+            },
+            "EXECUTE" => {
+                p.i += 1
+                val_snow_execute_as(mut p, false)?
+            },
+            "FROZEN" => {
+                p.i += 1
+                val_need(mut p, "WHERE")?
+                val_check_expr(mut p)?
+            },
+            "REFRESH" => {
+                p.i += 1
+                val_need(mut p, "USING")?
                 val_need(mut p, "(")?
-                val_expr_list(mut p)?
+                if !(val_key(p) is "INSERT" | "DELETE" | "UPDATE" | "MERGE") {
+                    fail val_expected(p, "DML statement")
+                }
+                val_dml(mut p)?
                 val_need(mut p, ")")?
             },
-            "WITH" | "ROW" | "TAG" | "AGGREGATION" => {
-                let _ = val_take(mut p, "WITH")
-                if val_take(mut p, "ROW") {
-                    val_need(mut p, "ACCESS")?
-                    val_need(mut p, "POLICY")?
-                    val_name(mut p)?
-                    val_need(mut p, "ON")?
-                    val_names(mut p)?
-                } else if val_take(mut p, "AGGREGATION") {
-                    val_need(mut p, "POLICY")?
-                    val_name(mut p)?
-                } else if val_take(mut p, "TAG") { val_snow_tags(mut p)? }
-                else { fail val_expected(p, "one of AGGREGATION or TAG or ROW") }
+            "BACKFILL" => {
+                p.i += 1
+                val_need(mut p, "FROM")?
+                val_name(mut p)?
             },
-            "ENABLE_SCHEMA_EVOLUTION" | "CHANGE_TRACKING" | "DATA_RETENTION_TIME_IN_DAYS" |
-            "MAX_DATA_EXTENSION_TIME_IN_DAYS" | "DEFAULT_DDL_COLLATION" | "EXTERNAL_VOLUME" |
-            "CATALOG" | "BASE_LOCATION" | "CATALOG_SYNC" | "STORAGE_SERIALIZATION_POLICY" |
-            "TARGET_LAG" | "WAREHOUSE" | "REFRESH_MODE" | "INITIALIZE" => {
-                if val_key(p) == "BASE_LOCATION" { location = true }
+            "START" if val_next_is(p, "AT") => {
+                p.i += 1
+                val_table_version(mut p)?
+            },
+            _ if val_snow_table_property(val_key(p), iceberg) => {
+                if val_key(p) is "BASE_LOCATION" | "CATALOG_TABLE_NAME" | "METADATA_FILE_PATH" { source = true }
                 let key = p.i
                 p.i += 1
                 val_snow_property(mut p, key)?
             },
-            "IF" if val_next(p) == "NOT" && val_at(p.t, p.i + 2) == "EXISTS" => p.i += 3,
-            "REQUIRE" if val_next(p) == "USER" => p.i += 2,
-            "ON" if val_next(p) == "COMMIT" => {
+            "IF" if val_next_is(p, "NOT") && val_at(p.t, p.i + 2) == "EXISTS" => p.i += 3,
+            "REQUIRE" if val_next_is(p, "USER") => p.i += 2,
+            "ON" if val_next_is(p, "COMMIT") => {
                 p.i += 2
                 val_on_commit(mut p)?
             },
             _ => fail val_expected(p, "end of statement"),
         }
     }
-    if iceberg && !location { fail ValError { text: "BASE_LOCATION is required for ICEBERG tables" } }
+    if inferred && layout.query_start == end { fail val_expected(p, "AS after column names") }
+    // Snowflake generates the write path for a managed table if BASE_LOCATION
+    // is omitted. External catalogs can instead supply the schema by reference.
+    if iceberg && !source && layout.query_start == end && (layout.open == end || val_at(p.t, layout.open + 1) == ")") {
+        fail val_expected(p, "Iceberg table columns, query or source")
+    }
     layout
 }
 
@@ -265,7 +354,7 @@ priv fn val_session(mut p: ValParser) fails { ValError } {
     let set = val_take(mut p, "SET")
     if !set && !val_take(mut p, "UNSET") { fail val_expected(p, "SET or UNSET") }
     let any = false
-    while p.i < p.t.len() && val_key(p) != ";" {
+    while p.i < p.t.len() && !val_matches(p, ";") {
         if val_take(mut p, ",") { continue }
         if !p.t[p.i].ident() { fail val_expected(p, "another option or end of statement") }
         p.i += 1
@@ -286,38 +375,52 @@ priv fn val_stage_params(mut p: ValParser) fails { ValError } {
     val_ddl_stage_options(mut p, "ENCRYPTION")?
 }
 
+priv fn val_snow_copy_source(mut p: ValParser) fails { ValError } {
+    if val_triple(mut p, "TABLE", "(", "DATA_SOURCE") {
+        val_need(mut p, "(")?
+        val_need(mut p, "TYPE")?
+        val_need(mut p, "=>")?
+        if unquote(val_key(p).to_owned()) != "STREAMING" { fail val_expected(p, "STREAMING") }
+        p.i += 1
+        val_need(mut p, ")")?
+        val_need(mut p, ")")?
+    } else {
+        val_stage(mut p)?
+        val_stage_params(mut p)?
+    }
+}
+
 priv fn val_load_columns(mut p: ValParser) fails { ValError } {
     val_need(mut p, "SELECT")?
     loop {
-        let column = if val_ident_at(p) && val_next(p) == "." { p.i + 2 } else { p.i }
-        if column < p.t.len() && p.t[column].text.starts_with("$") &&
-            p.t[column].text.len() > 1 && std.text.is_ascii_digit(p.t[column].text.byte(1)) {
-            p.i = column + 1
-            if val_take(mut p, ":") { val_ident(mut p)? }
-            if val_take(mut p, "AS") { val_ident(mut p)? }
-        } else {
-            val_projection_item(mut p)?
-        }
+        // Positional fields support the same paths, casts and aliases as
+        // projections of SELECT ... FROM @stage.
+        val_projection_item(mut p)?
         if !val_take(mut p, ",") { break }
     }
     val_need(mut p, "FROM")?
-    val_stage(mut p)?
-    val_stage_params(mut p)?
+    val_snow_copy_source(mut p)?
     val_alias(mut p, true)?
     val_need(mut p, ")")?
 }
 
 priv fn val_copy_into(mut p: ValParser) fails { ValError } {
-    let unload = val_key(p) == "@" || (val_kind(p, "string") && p.t[p.i].text.contains("://"))
+    let unload = val_matches(p, "@") || (val_kind(p, "string") &&
+        (p.t[p.i].text.contains("://") || p.t[p.i].text.starts_with("'@")))
     val_stage(mut p)?
     if unload { val_stage_params(mut p)? }
-    if val_key(p) == "(" && !val_take_empty_list(mut p) { val_names(mut p)? }
-    val_need(mut p, "FROM")?
-    if val_take(mut p, "(") {
+    if val_matches(p, "(") && !val_take_empty_list(mut p) { val_names(mut p)? }
+    // A table load can use its own stage when the source is omitted.
+    // Unloading to a location always requires a source table or query.
+    let source = val_take(mut p, "FROM")
+    if !source && (unload || !(val_key(p) is "" | ";" | "FILES" | "PATTERN" | "FILE_FORMAT" |
+        "COPY_OPTIONS" | "VALIDATION_MODE" | "ON_ERROR" | "SIZE_LIMIT" | "PURGE" | "FORCE" |
+        "MATCH_BY_COLUMN_NAME" | "INCLUDE_METADATA" | "ENFORCE_LENGTH" | "TRUNCATECOLUMNS" |
+        "RETURN_FAILED_ONLY" | "LOAD_UNCERTAIN_FILES" | "LOAD_MODE")) { fail val_expected(p, "FROM") }
+    if source && val_take(mut p, "(") {
         if unload { val_derived(mut p)? } else { val_load_columns(mut p)? }
-    } else {
-        val_stage(mut p)?
-        val_stage_params(mut p)?
+    } else if source {
+        val_snow_copy_source(mut p)?
         if val_take(mut p, "AS") {
             // The stage alias must be a word. Rust consumes the candidate
             // before reporting an invalid alias at the following token.
@@ -326,7 +429,7 @@ priv fn val_copy_into(mut p: ValParser) fails { ValError } {
             if !valid { fail val_expected(p, "stage alias") }
         }
     }
-    while p.i < p.t.len() && val_key(p) != ";" {
+    while p.i < p.t.len() && !val_matches(p, ";") {
         if val_take(mut p, ",") { continue }
         if val_pair(mut p, "PARTITION", "BY") {
             val_expr(mut p)?
@@ -340,14 +443,23 @@ priv fn val_copy_into(mut p: ValParser) fails { ValError } {
             }
             val_need(mut p, ")")?
         } else if val_take(mut p, "FILE_FORMAT") || val_take(mut p, "COPY_OPTIONS") {
+            let format = p.t[p.i - 1].word("FILE_FORMAT")
             val_need(mut p, "=")?
-            val_ddl_key_values(mut p, true)?
+            if format && !val_matches(p, "(") { val_snow_name_parameter(mut p)? }
+            else if format && val_pair(mut p, "(", "FORMAT_NAME") {
+                val_need(mut p, "=")?
+                val_snow_name_parameter(mut p)?
+                // COPY can override individual properties of a named format.
+                if val_take(mut p, ",") || val_next_is(p, "=") { val_snow_format_options(mut p)? }
+                val_need(mut p, ")")?
+            } else { val_ddl_key_values(mut p, true)? }
         } else if val_take(mut p, "VALIDATION_MODE") {
             val_need(mut p, "=")?
-            if p.i < p.t.len() { p.i += 1 }
+            if !val_ident_at(p) && !val_kind(p, "string") { fail val_expected(p, "validation mode") }
+            p.i += 1
         } else if val_take(mut p, "PATTERN") {
             val_need(mut p, "=")?
-            if !val_plain_literal(p) { fail val_expected(p, "pattern") }
+            if !val_plain_literal(p) && !val_snow_parameter(p) { fail val_expected(p, "pattern") }
             p.i += 1
         } else if p.t[p.i].ident() {
             p.i += 1
@@ -357,7 +469,6 @@ priv fn val_copy_into(mut p: ValParser) fails { ValError } {
             fail val_expected(p, "another copy option, ; or EOF'")
         }
     }
-    let _ = val_take(mut p, ";")
 }
 
 // WITH belongs to this option only when a Snowflake-specific clause follows.
@@ -368,7 +479,7 @@ priv fn val_snow_column_option(mut p: ValParser) -> bool fails { ValError } {
         val_identity(mut p)?
     } else if val_pair(mut p, "MASKING", "POLICY") || val_pair(mut p, "PROJECTION", "POLICY") {
         val_name(mut p)?
-        if val_take(mut p, "USING") { val_names(mut p)? }
+        if val_take(mut p, "USING") { val_ddl_exprs(mut p)? }
     } else if val_take(mut p, "TAG") {
         val_snow_tags(mut p)?
     } else {

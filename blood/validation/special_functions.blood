@@ -1,12 +1,17 @@
 namespace flowscope
 
-// CASE(expr) is an ordinary call unless a WHEN follows the candidate
+// CASE(expr) is an ordinary call unless an arm follows the candidate
 // operand. Avoid parsing a deeply nested function argument twice.
 priv fn val_case_ahead(p: ValParser) -> bool {
     let depth = p.t[p.i].depth
     for i in p.i + 2..p.t.len() {
+        if p.t[i].depth < depth { break }
         if p.t[i].depth != depth { continue }
         if p.t[i].word("WHEN") { return true }
+        if p.dialect == "clickhouse" {
+            if p.t[i].upper is "ELSE" | "END" { return true }
+            if p.t[i].word("AS") && (val_at(p.t, i + 2) is "WHEN" | "ELSE" | "END") { return true }
+        }
         if p.t[i].word("FROM") && p.t[i - 1].word("DISTINCT") { continue }
         if p.t[i].upper is "," | ";" | "FROM" | "WHERE" | "AS" | "THEN" | "ELSE" |
             "END" | "CASE" | "GROUP" | "ORDER" | "HAVING" | "UNION" { break }
@@ -21,7 +26,7 @@ priv fn val_case_call(mut p: ValParser, start: u64) -> bool fails { ValError } {
     let depth = p.t[start].depth
     for i in start + 2..p.i {
         if p.t[i].depth == depth && p.t[i].text == ")" {
-            p.i = i + 1
+            val_rewind_expr(mut p, i + 1)
             val_call_suffix(mut p, false)?
             return true
         }
@@ -39,11 +44,11 @@ priv fn val_group_call_tail(mut p: ValParser, open: u64) -> bool fails { ValErro
         if p.t[arg - 1].depth == depth && p.t[arg - 1].text == "," { break }
         arg -= 1
     }
-    if val_key(p) == "." && val_next(p) == "*" {
+    if val_has_pair(p, ".", "*") {
         if !val_star_qualifier(p, arg) { return false }
         p.i += 2
-    } else if val_key(p) == "VALUE" || (val_key(p) == "=>" && p.dialect != "mssql") ||
-        (val_key(p) == ":" && (p.dialect == "mssql" || p.dialect == "postgres")) {
+    } else if val_matches(p, "VALUE") || (val_matches(p, "=>") && p.dialect != "mssql") ||
+        (val_matches(p, ":") && (p.dialect == "mssql" || p.dialect == "postgres")) {
         if p.dialect != "mssql" && p.dialect != "postgres" &&
             (p.i != arg + 1 || !p.t[arg].ident()) { return false }
         p.i += 1
@@ -83,10 +88,37 @@ priv fn val_call_only_star(p: ValParser) -> bool {
         val_at(p.t, first + 1) == "." && val_at(p.t, first + 2) == "*"
 }
 
+// A typed query parameter after a dot is a tuple selector. The exact
+// type name Identifier also permits more JSON path components.
+priv fn val_click_identifier_parameter(t: [Token], at: u64) -> bool {
+    at + 4 < t.len() && t[at].text == "{" && t[at + 1].kind == "word" && t[at + 2].text == ":" &&
+        t[at + 3].text == "Identifier" && t[at + 4].text == "}"
+}
+
 priv fn val_brace(mut p: ValParser) fails { ValError } {
+    if p.dialect == "clickhouse" {
+        val_click_typed_parameter(mut p)?
+        return
+    }
     let start = p.i
     let level = p.level
     p.i += 1
+    // The MySQL grammar permits an identifier followed by a scalar
+    // expression, including ODBC function and date escapes.
+    if p.dialect is "mysql" | "mariadb" {
+        val_mysql_identifier(mut p)?
+        val_expr(mut p)?
+        val_need(mut p, "}")?
+        return
+    }
+    if (p.dialect is "mssql" | "fabric") && !p.lint_extensions { val_mssql_odbc(mut p)?; return }
+    if p.dialect == "snowflake" && (val_matches(p, "*") || (val_ident_at(p) &&
+        val_next_is(p, ".") && val_at(p.t, p.i + 2) == "*")) {
+        let _ = val_argument_expr(mut p)?
+        if val_key(p) is "ILIKE" | "EXCLUDE" { val_wildcard(mut p)? }
+        val_need(mut p, "}")?
+        return
+    }
     if val_take(mut p, "FN") {
         let result = try val_odbc_call(mut p)
         if result.is_ok() {
@@ -101,9 +133,9 @@ priv fn val_brace(mut p: ValParser) fails { ValError } {
             return
         }
     }
-    p.i = start
+    val_rewind_expr(mut p, start)
     p.level = level
-    if !(p.dialect is "generic" | "duckdb" | "clickhouse" | "snowflake") {
+    if !(p.dialect is "generic" | "ansi" | "duckdb" | "snowflake") {
         fail val_expected(p, "an expression")
     }
     val_dictionary(mut p, false)?
@@ -117,7 +149,12 @@ priv fn val_odbc_call(mut p: ValParser) fails { ValError } {
 priv fn val_against(mut p: ValParser) fails { ValError } {
     val_need(mut p, "AGAINST")?
     val_need(mut p, "(")?
-    val_value(mut p)?
+    // A bit expression stops before the optional IN ... MODE. An
+    // explicitly parenthesized search term can contain a comparison.
+    if p.dialect is "mysql" | "mariadb" {
+        if val_key(p) is "IN" | "WITH" | "SELECT" { fail val_expected(p, "a search expression") }
+        val_subexpr(mut p, 20)?
+    } else { val_value(mut p)? }
     let boolean_mode = val_pair(mut p, "IN", "BOOLEAN")
     if boolean_mode { val_need(mut p, "MODE")? }
     else {
@@ -133,18 +170,412 @@ priv fn val_against(mut p: ValParser) fails { ValError } {
 // Only ordinary calls are legal at the end of a dotted name. Return true
 // for a function and false for a keyword expression (CAST, TRIM, etc.).
 priv fn val_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    let open = p.i
+    if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions && val_mysql_invocation(mut p, name)? {
+        return true
+    }
+    let ordinary = if p.dialect == "duckdb" && !p.lint_extensions { val_duck_invocation(mut p, name)? }
+        else { val_special_invocation(mut p, name)? }
+    if p.i == open { val_arguments(mut p)? }
+    else if p.dialect == "duckdb" && p.lint_extensions && !ordinary &&
+        (p.t[name].upper is "TRIM" | "SUBSTRING" | "OVERLAY") && (val_key(p) is "OVER" | "FILTER") {
+        val_call_suffix(mut p, false)?
+    }
+    else if p.dialect == "bigquery" && (val_key(p) is "@" | "OVER") &&
+        (val_binary_builtin(p.t[name].upper, p.dialect) ||
+         !ordinary && (p.t[name].upper is "TRIM" | "SUBSTR" | "SUBSTRING" | "CEIL" | "FLOOR")) {
+        val_call_suffix(mut p, false)?
+    }
+    ordinary
+}
+
+// A name with no special syntax leaves the opening parenthesis in
+// place. Parse its arguments only after returning from this dispatch.
+priv fn val_special_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    // A quoted or qualified routine may share a built-in's name but
+    // define an entirely different argument list.
+    let builtin = p.t[name].kind == "word" && (name == 0 || p.t[name - 1].text != ".")
+    if builtin && (p.dialect is "mssql" | "fabric") {
+        if p.t[name].word("IIF") && !p.lint_extensions {
+            p.i += 1
+            val_mssql_condition(mut p)?
+            val_need(mut p, ",")?
+            val_mssql_scalar(mut p)?
+            val_need(mut p, ",")?
+            val_mssql_scalar(mut p)?
+            val_need(mut p, ")")?
+            return true
+        }
+        if p.t[name].upper is "PARSE" | "TRY_PARSE" {
+            p.i += 1
+            val_mssql_scalar(mut p)?
+            val_need(mut p, "AS")?
+            val_type(mut p)?
+            if val_take(mut p, "USING") { val_mssql_scalar(mut p)? }
+            val_need(mut p, ")")?
+            return true
+        }
+        if p.dialect == "fabric" && val_fabric_ai(p.t[name].upper) {
+            val_fabric_ai_call(mut p, name)?
+            return true
+        }
+    }
+    if p.dialect == "mariadb" && builtin &&
+        (p.t[name].upper is "COLUMN_ADD" | "COLUMN_CREATE" | "COLUMN_DELETE" | "COLUMN_GET") {
+        val_mariadb_dynamic_column(mut p, name)?
+        return true
+    }
+    if (p.dialect is "postgres" | "trino" | "sparksql" | "bigquery") && !builtin { return true }
+    if p.dialect == "sparksql" && val_spark_ordinary_routine(p.t, p.i, p.t[name].upper) { return true }
+    if p.click_table && val_click_query_arg(mut p)?.is_some() { return true }
+    if p.dialect == "clickhouse" && val_click_columns_name(p.t, name) {
+        val_click_columns_call(mut p, name)?
+        return true
+    }
+    if p.dialect == "clickhouse" {
+        let key = p.t[name].upper
+        if !builtin || (key is "SAFE_CAST" | "SUBSTR") { return true }
+        if key is "CAST" | "TRY_CAST" {
+            val_click_cast(mut p)?
+            return false
+        }
+        if val_click_alias_call(key) {
+            val_click_special_call(mut p, key.clone())?
+            return false
+        }
+    }
+    if p.dialect == "trino" && val_trino_json_routine(p.t, p.i, p.t[name].upper) { return true }
+    // SQLFluff admits ordinary routine calls and aggregate suffixes
+    // for several names with dedicated DuckDB expression syntax.
+    if p.dialect == "duckdb" && (!builtin || (p.t[name].upper is "SUBSTR" | "CEIL" | "FLOOR") ||
+        p.t[name].word("TRIM") && val_next_is(p, ")")) { return true }
     match p.t[name].upper {
-        "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+        "GROUPING" if builtin && p.dialect == "trino" => {
+            p.i += 1
+            val_trino_name(mut p)?
+            while val_take(mut p, ",") { val_trino_name(mut p)? }
+            val_need(mut p, ")")?
+            return false
+        },
+        "LISTAGG" if builtin && p.dialect == "trino" => {
+            p.i += 1
+            if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+            val_expr(mut p)?
+            if val_take(mut p, ",") { val_query_string(mut p)? }
+            if val_pair(mut p, "ON", "OVERFLOW") { val_overflow(mut p)? }
+            val_need(mut p, ")")?
+            if !val_matches(p, "WITHIN") || !val_next_is(p, "GROUP") { fail val_expected(p, "WITHIN GROUP") }
+            val_call_suffix(mut p, false)?
+            return true
+        },
+        "SUBSTR" if p.dialect == "trino" => return true,
+        "CAST" | "TREAT" if p.dialect == "postgres" || (p.dialect == "trino" && builtin && p.t[name].word("CAST")) => {
+            p.i += 1
+            if !p.lint_extensions || !val_lint_call_pair(mut p, true)? { val_expr(mut p)? }
+            val_need(mut p, "AS")?
+            val_cast_target(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "ARRAY" if p.dialect == "postgres" => {
+            p.i += 1
+            val_derived(mut p)?
+            return false
+        },
+        "ROW" | "GROUPING" | "COALESCE" | "GREATEST" | "LEAST" | "XMLCONCAT" if p.dialect == "postgres" => {
+            p.i += 1
+            if p.t[name].word("ROW") && val_take(mut p, ")") { return false }
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "MERGE_ACTION" if p.dialect == "postgres" => {
+            p.i += 1
+            val_need(mut p, ")")?
+            return false
+        },
+        "NORMALIZE" if builtin && (p.dialect is "postgres" | "trino") => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, ",") {
+                if !(val_key(p) is "NFC" | "NFD" | "NFKC" | "NFKD") { fail val_expected(p, "a Unicode normal form") }
+                p.i += 1
+            }
+            val_need(mut p, ")")?
+            return false
+        },
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+            if builtin && (p.dialect is "postgres" | "trino") => {
+            p.i += 1
+            val_uint(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "EXTRACT" if builtin && (p.dialect is "postgres" | "trino") => {
+            p.i += 1
+            if p.dialect == "trino" { val_trino_ident(mut p)? }
+            else {
+                if val_pg_reserved(p) { fail val_expected(p, "date/time field") }
+                val_date_field(mut p)?
+            }
+            val_need(mut p, "FROM")?
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "POSITION" if p.dialect == "postgres" => {
+            p.i += 1
+            val_subexpr(mut p, 20)?
+            val_need(mut p, "IN")?
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "IF" if builtin && p.dialect == "generic" => {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            val_expr(mut p)?
+            if val_take(mut p, ",") { val_expr(mut p)? }
+            val_need(mut p, ")")?
+            return true
+        },
+        _ if builtin && val_binary_builtin(p.t[name].upper, p.dialect) => {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+            return true
+        },
+        "COLLECT_SET" if builtin && p.dialect == "doris" => {
+            p.i += 1
+            if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+            val_expr(mut p)?
+            if val_take(mut p, ",") { val_expr(mut p)? }
+            val_need(mut p, ")")?
+            val_call_suffix(mut p, false)?
+            return true
+        },
+        "MAP" if builtin && p.dialect == "doris" => {
+            val_pair_arguments(mut p, false)?
+            return true
+        },
+        "OBJECT_CONSTRUCT" | "OBJECT_CONSTRUCT_KEEP_NULL" if builtin && p.dialect == "snowflake" => {
+            val_pair_arguments(mut p, true)?
+            return true
+        },
+        _ if builtin && p.dialect == "clickhouse" && (p.t[name].text is "arrayMin" | "arrayMax") &&
+            val_next_is(p, ")") => {
+            p.i += 1
+            fail val_expected(p, "an array expression")
+        },
+        "AI_GENERATE_EMBEDDINGS" if val_in_family(p, "mssql") => {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, "USE")?
+            val_need(mut p, "MODEL")?
+            val_name(mut p)?
+            if val_take(mut p, "PARAMETERS") { val_expr(mut p)? }
+            val_need(mut p, ")")?
+            return true
+        },
+        "CONTAINS" | "FREETEXT" if val_in_family(p, "mssql") => {
+            p.i += 1
+            val_mssql_search(mut p, true)?
+            return true
+        },
+        // The compatibility grammar treats an empty CAST() as an
+        // ordinary routine. A value makes AS and the target mandatory.
+        "CAST" if p.dialect == "bigquery" && val_next_is(p, ")") => return true,
+        "CAST" | "SAFE_CAST" | "TRYCAST" if (p.dialect == "bigquery" && !p.t[name].word("TRYCAST")) ||
+            (p.dialect == "teradata" && p.t[name].word("TRYCAST")) => {
+            p.i += 1
+            if !p.lint_extensions || !val_lint_call_pair(mut p, true)? { val_expr(mut p)? }
+            val_need(mut p, "AS")?
+            val_cast_type(mut p)?
+            return false
+        },
+        "TRANSLATE" if p.dialect == "teradata" => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, "USING") {
+                val_ident(mut p)?
+                let _ = val_pair(mut p, "WITH", "ERROR")
+                val_need(mut p, ")")?
+            } else { val_arguments_tail(mut p)? }
+            return true
+        },
+        "CURSOR" | "MULTISET" if p.dialect == "oracle" => {
+            p.i += 1
+            val_derived(mut p)?
+            return false
+        },
+        "JSON_TABLE" | "XMLTABLE" if builtin && p.dialect == "postgres" => {
+            fail val_error(p, "${p.t[name].upper} is a table expression")
+        },
+        "XMLTABLE" if p.dialect == "oracle" => {
+            val_xml_table(mut p)?
+            return true
+        },
+        "TO_NUMBER" | "TO_DATE" | "TO_TIMESTAMP" | "TO_TIMESTAMP_TZ" if p.dialect == "oracle" => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, "DEFAULT") {
+                val_expr(mut p)?
+                val_need(mut p, "ON")?
+                val_need(mut p, "CONVERSION")?
+                val_need(mut p, "ERROR")?
+            }
+            val_arguments_tail(mut p)?
+            return true
+        },
+        "CHR" if p.dialect == "oracle" => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, "USING") { val_need(mut p, "NCHAR_CS")? }
+            val_need(mut p, ")")?
+            return true
+        },
+        "WEIGHT_STRING" if val_in_family(p, "mysql") => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, "AS") {
+                if !val_take(mut p, "CHAR") && !val_take(mut p, "BINARY") {
+                    fail val_expected(p, "CHAR or BINARY")
+                }
+                val_precision(mut p)?
+                val_need(mut p, ")")?
+            } else { val_arguments_tail(mut p)? }
+            return true
+        },
+        "MID" if val_in_family(p, "mysql") => {
+            p.i += 1
+            val_expr(mut p)?
+            return val_keyword_tail(mut p, name)?
+        },
+        "CEILING" if p.dialect == "flink" => {
+            p.i += 1
+            val_expr(mut p)?
+            if val_take(mut p, "TO") { val_date_field(mut p)? }
+            val_need(mut p, ")")?
+            return false
+        },
+        "JSON" | "JSON_SCALAR" | "JSON_SERIALIZE" if builtin && (p.dialect == "postgres" ||
+            p.dialect == "trino" && !p.t[name].word("JSON_SCALAR")) => {
+            p.i += 1
+            val_expr(mut p)?
+            if !p.t[name].word("JSON_SCALAR") { val_json_format(mut p)? }
+            if p.t[name].word("JSON_SERIALIZE") {
+                val_json_returning(mut p)?
+                if p.dialect == "trino" && (val_take(mut p, "ERROR") || val_take(mut p, "NULL")) {
+                    val_need(mut p, "ON")?
+                    val_need(mut p, "ERROR")?
+                }
+            }
+            if p.dialect == "postgres" && p.t[name].word("JSON") && (val_key(p) is "WITH" | "WITHOUT") {
+                val_unique_keys(mut p)?
+            }
+            val_need(mut p, ")")?
+            return true
+        },
+        "JSON_EXISTS" | "JSON_QUERY" | "JSON_VALUE" if val_sql_json_dialect(p.dialect) ||
+            (val_in_family(p, "mssql") && !p.t[name].word("JSON_EXISTS")) ||
+            (p.t[name].word("JSON_VALUE") && val_in_family(p, "mysql")) => {
+            val_json_lookup(mut p, name)?
+            return true
+        },
+        "JSON_ARRAYAGG" if !p.lint_extensions && (p.dialect == "fabric" ||
+            p.dialect == "mssql" && val_next_is(p, ")")) => return true,
+        "JSON_OBJECT" | "JSON_OBJECTAGG" | "JSON_ARRAY" | "JSON_ARRAYAGG" if val_sql_json_dialect(p.dialect) ||
+            val_in_family(p, "mssql") ||
+            (p.dialect == "generic" && p.t[name].word("JSON_OBJECT") &&
+                (val_next_is(p, "KEY") || (val_at(p.t, p.i + 2) is ":" | "VALUE"))) => {
+            val_json_constructor(mut p, name)?
+            return true
+        },
+        "XMLPARSE" | "XMLSERIALIZE" | "XMLPI" | "XMLROOT" | "XMLEXISTS" if builtin &&
+            (p.dialect == "postgres" || p.dialect == "oracle" && !p.t[name].word("XMLROOT")) => {
+            val_xml_expression(mut p, name)?
+            return true
+        },
+        "XMLELEMENT" | "XMLATTRIBUTES" | "XMLFOREST" if builtin && (dialect_family(p.dialect) is "postgres" | "oracle") => {
+            val_xml_fields(mut p, name)?
+            return true
+        },
+        "COLUMNS" if p.dialect == "duckdb" => {
+            val_columns_call(mut p)?
+            return true
+        },
+        "VIEW" if p.dialect == "clickhouse" && p.lint_extensions && (val_next(p) is "SELECT" | "WITH") => {
+            p.i += 1
+            val_derived(mut p)?
+            return true
+        },
+        "TUPLE" if p.dialect == "clickhouse" => {
+            p.i += 1
+            if !val_take(mut p, ")") {
+                val_aliased_arguments(mut p)?
+                val_need(mut p, ")")?
+            }
+            return true
+        },
+        "WITH" if p.dialect == "bigquery" => {
+            p.i += 1
+            loop {
+                val_ident(mut p)?
+                val_need(mut p, "AS")?
+                val_expr(mut p)?
+                val_need(mut p, ",")?
+                if !val_next_is(p, "AS") { break }
+            }
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+            return false
+        },
+        "IDENTIFIER" if dialect_family(p.dialect) is "databricks" | "snowflake" => {
+            if val_in_family(p, "databricks") { val_spark_identifier_clause(mut p)? }
+            else { val_arguments(mut p)? }
+            if val_matches(p, "(") { val_arguments(mut p)? }
+            return true
+        },
+        "CHAR" | "CHARACTER" if val_in_family(p, "mysql") &&
+            (p.t[name].word("CHAR") || (p.dialect is "mysql" | "mariadb")) => {
+            p.i += 1
+            val_expr_list(mut p)?
+            if val_take(mut p, "USING") {
+                if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions { val_mysql_charset_value(mut p)? }
+                else { val_name(mut p)? }
+            }
+            val_need(mut p, ")")?
+            return true
+        },
+        "MATCH" if p.dialect == "singlestore" && val_next_is(p, "TABLE") => {
+            p.i += 2
+            val_table_name(mut p)?
+            val_need(mut p, ")")?
+            return true
+        },
+        "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+            if p.dialect != "bigquery" => {
             p.i += 1
             let _ = val_argument_list(mut p)?
             return true
         },
+        "TRIM" if (p.dialect is "mssql" | "fabric") && (!builtin || val_call_only_star(p)) => return true,
         "TRIM" => {
             val_trim(mut p)?
             return false
         },
+        "SUBSTR" if p.dialect == "oracle" && name > 0 && p.t[name - 1].text == "." => {
+            // Package functions such as DBMS_LOB.SUBSTR use ordinary
+            // positional or named arguments.
+            val_arguments(mut p)?
+            return true
+        },
         "EXTRACT" => return val_extract(mut p)?,
-        "POSITION" if val_position_in(p) => return val_position(mut p)?,
+        "DATE_PART" if p.dialect == "snowflake" => return val_extract(mut p)?,
+        "POSITION" if val_first_argument_word(p, "IN") => return val_position(mut p)?,
         "CONVERT" | "TRY_CONVERT" if p.dialect == "mssql" ||
             (p.dialect == "redshift" && p.t[name].word("CONVERT")) => return val_type_first_convert(mut p)?,
         "TRY_CONVERT" if p.dialect != "generic" => (),
@@ -161,30 +592,45 @@ priv fn val_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
                 p.i -= 2
                 return val_regular_call(mut p, error, true)?
             }
-            if !modifier && val_next(p) != ")" && !val_call_only_star(p) &&
-                op != "VALUE" && (op != "=>" || p.dialect == "mssql") {
+            // Only a label can introduce a VALUE argument. In :value,
+            // (value) and NOT value it belongs to the scalar operand.
+            let named_value = op == "VALUE" && (p.t[p.i + 1].ident() || p.t[p.i + 1].kind == "string") &&
+                !(val_next(p) is "NOT" | "CASE" | "NEXT" | "PREVIOUS")
+            if !modifier && !val_next_is(p, ")") && !val_call_only_star(p) &&
+                !named_value && (op != "=>" || p.dialect == "mssql") {
                 let open = p.i
                 p.i += 1
-                val_expr(mut p)?
+                if p.t[name].word("SUBSTRING") && val_in_family(p, "postgres") {
+                    // SIMILAR alone separates arguments. SIMILAR TO remains
+                    // a predicate in the first expression.
+                    val_subexpr(mut p, 20)?
+                    if val_matches(p, "SIMILAR") && !val_next_is(p, "TO") {
+                        p.i += 1
+                        val_expr(mut p)?
+                        val_need(mut p, "ESCAPE")?
+                        val_expr(mut p)?
+                        val_need(mut p, ")")?
+                        return false
+                    }
+                    let _ = val_infix(mut p, 0)?
+                } else if !p.lint_extensions || !(p.t[name].upper is "CAST" | "SAFE_CAST" | "TRY_CAST") ||
+                    !val_lint_call_pair(mut p, true)? { val_expr(mut p)? }
                 if val_key(p) is "." | ":" | "=>" | "VALUE" {
                     let boundary = p.i
                     let level = p.level
-                    let filters = p.partial_filters.len()
                     match try val_group_call_tail(mut p, open) {
                         .Ok(true) => return true,
                         .Err(e) if e.text == "recursion limit exceeded" => fail e,
                         _ => (),
                     }
-                    p.i = boundary
+                    val_rewind_expr(mut p, boundary)
                     p.level = level
-                    p.partial_filters.truncate(filters)
                 }
                 return val_keyword_tail(mut p, name)?
             }
         },
         _ => (),
     }
-    val_arguments(mut p)?
     true
 }
 
@@ -216,7 +662,7 @@ priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError }
             if val_take(mut p, "FOR") { val_expr(mut p)? }
             val_need(mut p, ")")?
         },
-        "SUBSTR" | "SUBSTRING" => {
+        "SUBSTR" | "SUBSTRING" | "MID" => {
             let from = val_take(mut p, "FROM")
             if from || val_take(mut p, ",") {
                 if !from && p.dialect == "duckdb" && val_take(mut p, ")") { return true }
@@ -227,6 +673,9 @@ priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError }
                 if !from && !length && p.dialect == "duckdb" && val_take(mut p, ")") { return true }
                 val_expr(mut p)?
             }
+            if length && !from && val_in_family(p, "postgres") && val_take(mut p, "FROM") {
+                val_expr(mut p)?
+            }
             if !val_take(mut p, ")") {
                 if from || length { fail val_expected(p, ")") }
                 return val_regular_call(mut p, val_expected(p, ")"), false)?
@@ -235,7 +684,7 @@ priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError }
         "CEIL" | "FLOOR" => {
             if val_take(mut p, "TO") {
                 val_date_field(mut p)?
-            } else if val_key(p) == "," {
+            } else if val_matches(p, ",") {
                 let comma = p.i
                 p.i += 1
                 let numeric = val_kind(p, "number") && !p.t[p.i].text.starts_with("0x")
@@ -244,13 +693,13 @@ priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError }
                     p.i = comma
                     return val_regular_call(mut p, error, false)?
                 }
-                if !numeric || val_key(p) != ")" {
+                if !numeric || !val_matches(p, ")") {
                     let error = if numeric { val_expected(p, ")") }
                         else { ValError { text: "Scale field can only be of number type" } }
                     p.i = comma
                     return val_regular_call(mut p, error, false)?
                 }
-            } else if val_key(p) != ")" {
+            } else if !val_matches(p, ")") {
                 return val_regular_call(mut p, val_expected(p, ")"), false)?
             }
             val_need(mut p, ")")?
@@ -273,6 +722,7 @@ priv fn val_keyword_tail(mut p: ValParser, name: u64) -> bool fails { ValError }
 
 priv fn val_convert_type(mut p: ValParser) fails { ValError } {
     val_need(mut p, ",")?
+    if p.dialect is "mysql" | "mariadb" { val_cast_type(mut p)?; return }
     val_type(mut p)?
     if val_pair(mut p, "CHARACTER", "SET") { val_name(mut p)? }
     val_need(mut p, ")")?
@@ -297,10 +747,45 @@ priv fn val_type_first_convert(mut p: ValParser) -> bool fails { ValError } {
 
 priv fn val_trim(mut p: ValParser) fails { ValError } {
     p.i += 1
-    if val_key(p) is "BOTH" | "LEADING" | "TRAILING" { p.i += 1 }
+    let direction = val_key(p) is "BOTH" | "LEADING" | "TRAILING"
+    if (p.dialect is "mssql" | "fabric") && !p.lint_extensions {
+        if direction && !val_next_is(p, ")") {
+            p.i += 1
+            if !val_matches(p, "FROM") { val_mssql_scalar(mut p)? }
+            val_need(mut p, "FROM")?
+            val_mssql_scalar(mut p)?
+        } else {
+            val_mssql_scalar(mut p)?
+            if val_take(mut p, "FROM") { val_mssql_scalar(mut p)? }
+        }
+        val_need(mut p, ")")?
+        return
+    }
+    if direction { p.i += 1 }
+    if p.dialect == "postgres" {
+        if !val_take(mut p, "FROM") {
+            val_expr(mut p)?
+            if !val_take(mut p, "FROM") && !val_take(mut p, ",") {
+                val_need(mut p, ")")?
+                return
+            }
+        }
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+        return
+    }
+    if !direction && val_in_family(p, "mysql") && val_matches(p, "FROM") {
+        fail val_expected(p, "a TRIM argument")
+    }
+    if (direction || p.dialect == "sparksql") && val_take(mut p, "FROM") {
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+        return
+    }
     val_expr(mut p)?
     if val_take(mut p, "FROM") { val_expr(mut p)? }
-    else if val_take(mut p, ",") && (p.dialect is "generic" | "duckdb" | "snowflake" | "bigquery") {
+    else if ((dialect_family(p.dialect) is "generic" | "duckdb" | "snowflake" | "bigquery" | "hive" |
+        "databricks" | "sqlite" | "trino") || p.dialect == "starrocks") && val_take(mut p, ",") {
         val_expr_list(mut p)?
     }
     val_need(mut p, ")")?
@@ -309,12 +794,27 @@ priv fn val_trim(mut p: ValParser) fails { ValError } {
 priv fn val_extract(mut p: ValParser) -> bool fails { ValError } {
     let open = p.i
     p.i += 1
-    if (try val_date_field(mut p)) is .Err(error) {
+    if p.dialect == "bigquery" {
+        val_expr(mut p)?
+        val_need(mut p, "FROM")?
+        val_expr(mut p)?
+        if val_pair(mut p, "AT", "TIME") {
+            val_need(mut p, "ZONE")?
+            val_expr(mut p)?
+        }
+        val_need(mut p, ")")?
+        return false
+    }
+    // Catalyst accepts a simple identifier as the field and resolves
+    // aliases such as YR and DAYOFWEEK_ISO during analysis.
+    if val_in_family(p, "databricks") && p.i < p.t.len() && p.t[p.i].ident() && val_next_is(p, "FROM") {
+        p.i += 1
+    } else if (try val_date_field(mut p)) is .Err(error) {
         p.i = open
         return val_regular_call(mut p, error, true)?
     }
     if val_take(mut p, "FROM") {
-        if val_key(p) == ")" {
+        if val_matches(p, ")") {
             let error = val_expected(p, "an expression")
             p.i = open
             return val_regular_call(mut p, error, true)?
@@ -331,12 +831,12 @@ priv fn val_extract(mut p: ValParser) -> bool fails { ValError } {
     false
 }
 
-priv fn val_position_in(p: ValParser) -> bool {
+priv fn val_first_argument_word(p: ValParser, word: str) -> bool {
     let depth = p.t[p.i].depth + 1
     for i in p.i + 1..p.t.len() {
         if p.t[i].depth < depth { break }
         if p.t[i].depth > depth { continue }
-        if p.t[i].word("IN") { return true }
+        if p.t[i].word(word) && p.t[i - 1].text != "." { return true }
         if p.t[i].text == "," { break }
     }
     false
@@ -357,7 +857,7 @@ priv fn val_position(mut p: ValParser) -> bool fails { ValError } {
         val_arguments_tail(mut p)?
         return true
     }
-    let open = val_key(p) == "("
+    let open = val_matches(p, "(")
     if (try val_expr(mut p)) is .Err(error) {
         if open || error.text == "recursion limit exceeded" { fail error }
         p.i = in_at + 1

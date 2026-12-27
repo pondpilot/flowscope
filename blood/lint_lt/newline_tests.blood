@@ -1,0 +1,662 @@
+namespace flowscope
+
+test "LT15 counts physical file edges and never pads a file to the statement minimum" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"],"ruleConfigs":{"LT15":{"minimum_empty_lines_between_statements":2}}}"#)?
+    let sql = "\r\n\r\n\r\n\r\nSELECT 1;\r\n\r\n\r\n\r\n"
+    let fixed = "\r\n\r\nSELECT 1;\r\n\r\n\r\n"
+    let issues = lint_source(sql, "ansi", cfg, .None)
+    assert issues.len() == 3
+    assert issues[0].span == .Some(Span { start: 4, end: 6 })
+    assert issues[1].span == .Some(Span { start: 6, end: 8 })
+    assert issues[2].span == .Some(Span { start: 23, end: 25 })
+    assert fix_sql(sql, "ansi", cfg, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "ansi", cfg, .None).is_empty()
+    lt_check_reflow("  \n\n\n\nSELECT 1\n\n\n\n-- last\n", "  \n\n\nSELECT 1\n\n\n-- last\n",
+        "ansi", cfg, "LINT_LT_015")
+    assert lint_source("-- heading\nSELECT 1;\n-- tail\n", "ansi", cfg, .None).is_empty()
+    assert lt_default("\n\n\n\nSELECT 1;\n\n\n\n", "LINT_LT_015").is_empty()
+}
+
+test "LT15 uses the file limit in a comment-only document even for batch dialects" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT15"],"ruleConfigs":{"layout.newlines":{"maximum_empty_lines_between_batches":0}}}"#)?
+    for dialect in ["ansi", "oracle", "mssql", "fabric"] {
+        for (input, fixed) in [
+            ("\n\n\n\n", "\n\n"),
+            ("\n\n\n\n-- a\n\n\n\n-- b\n", "\n\n-- a\n\n\n-- b\n"),
+            ("/*a*/\n\n\n\n/*b*/", "/*a*/\n\n\n/*b*/")
+        ] {
+            assert fix_sql(input, dialect, config, FixOptions {}).sql == fixed
+            assert lint_source(fixed, dialect, config, .None).is_empty()
+        }
+    }
+}
+
+test "LT15 distinguishes the two sides of a batch terminator" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT15":{"maximum_empty_lines_between_batches":0,"minimum_empty_lines_between_statements":2}}}"#)?
+    for (dialect, batch) in [("mssql", "GO 3"), ("fabric", "GO"), ("oracle", "/")] {
+        let sql = "\n\nSELECT 1;\n\n\n\n$batch\n\n\n\nSELECT 2;\n\n\n\n"
+        lt_check_reflow(sql, "SELECT 1;\n\n\n$batch\nSELECT 2;\n", dialect, config, "LINT_LT_015")
+        assert lt_test_rule("SELECT 1;\n$batch\nSELECT 2;", dialect, config, "LINT_LT_015").is_empty()
+    }
+}
+
+test "LT15 keeps same-line comments with the next statement and skips leading empty statements" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"],"ruleConfigs":{"LT15":{"minimum_empty_lines_between_statements":1}}}"#)?
+    for (input, fixed) in [
+        ("SELECT 1; /* info */ SELECT 2;", "SELECT 1;\n\n/* info */ SELECT 2;"),
+        ("SELECT 1;\t/*one*/ /*two*/SELECT 2;", "SELECT 1;\n\n/*one*/ /*two*/SELECT 2;"),
+        ("SELECT 1; ; SELECT 2;", "SELECT 1;\n\n;\n\nSELECT 2;"),
+        ("SELECT 1; -- note\nSELECT 2;", "SELECT 1; -- note\n\nSELECT 2;")
+    ] {
+        lt_check_reflow(input, fixed, "ansi", cfg, "LINT_LT_015")
+        assert fix_sql(input, "ansi", cfg, FixOptions {}).sql == fixed
+    }
+    for input in ["; ; SELECT 1;", "SELECT 1;\n;", "SELECT 1;\n/*note*/ SELECT 2;",
+        "SELECT 1; /* a\nb */ SELECT 2;", "SELECT 1;\n \n-- note\nSELECT 2;"] {
+        assert lt_test_rule(input, "ansi", cfg, "LINT_LT_015").is_empty()
+    }
+    let sql = "SELECT 'é';\r\n  SELECT 2;"
+    let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_015")
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 12, end: 14 })
+    assert lt_fixed(sql, issues) == "SELECT 'é';\r\n\r\n  SELECT 2;"
+}
+
+test "LT15 uses verified WITH declarations including data-modifying CTEs" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"LT15":{"maximum_empty_lines_inside_statements":0,"maximum_empty_lines_between_statements":1}}}"#)?
+    let sql = "WITH RECURSIVE\n\n\nx AS (\n\nTABLE a\n\n),\n\n\ny AS (SELECT 2)\n\n\nSELECT * FROM x"
+    lt_check_reflow(sql, "WITH RECURSIVE\n\nx AS (\nTABLE a\n),\n\ny AS (SELECT 2)\n\nSELECT * FROM x",
+        "postgres", cfg, "LINT_LT_015")
+    let deletion = "WITH\n\ny AS (DELETE FROM t RETURNING *)\n\nSELECT * FROM y"
+    assert lt_test_rule(deletion, "postgres", cfg, "LINT_LT_015").is_empty()
+    lt_check_reflow("CREATE VIEW x AS (SELECT 1)\n\nWITH CHECK OPTION",
+        "CREATE VIEW x AS (SELECT 1)\nWITH CHECK OPTION", "postgres", cfg, "LINT_LT_015")
+}
+
+test "LT15 reports block comment runs without rewriting protected bytes" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT15"]}"#)?
+    let sql = "SELECT 'a\n\n\n\nb' /* note\n\n\n\nend */\n\n\n\nFROM t"
+    let fixed = "SELECT 'a\n\n\n\nb' /* note\n\n\n\nend */\n\nFROM t"
+    let issues = lint_source(sql, "postgres", config, .None)
+    assert issues.len() == 4
+    assert issues[0].autofix.is_none() && issues[1].autofix.is_none()
+    assert issues[2].autofix.is_some() && issues[3].autofix.is_some()
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(sql, "postgres", config, options).sql == fixed
+        assert !fix_sql(fixed, "postgres", config, options).changed
+    }
+    assert lt_test_rule("SELECT 1 /* note\n\n\n\n", "ansi", config, "LINT_LT_015").is_empty()
+}
+
+test "LT15 file runs cooperate with leading and trailing newline fixes" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT12","LT13","LT15"]}"#)?
+    let sql = "\n\n\n\n-- heading\n\n\n\nSELECT 1;\n\n\n\n/* end */\n\n\n\n"
+    let fixed = "-- heading\n\n\nSELECT 1;\n\n\n/* end */\n"
+    let result = fix_sql(sql, "ansi", cfg, FixOptions {})
+    assert result.sql == fixed
+    assert lint_source(fixed, "ansi", cfg, .None).is_empty()
+    assert !fix_sql(fixed, "ansi", cfg, FixOptions { include_unsafe: true }).changed
+}
+
+test "LT13 checks whitespace-only and comment-only files only in named profiles" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["layout.start_of_file"]}"#)?
+    let disabled = std.json.Value.parse(r#"{"enabledRules":["LT13"],"disabledRules":["L050"]}"#)?
+    for dialect in ["ansi", "mssql", "postgres", "mysql", "oracle"] {
+        for (input, fixed) in [("  ", ""), ("\r\n\r\n", ""), ("  -- note", "-- note"),
+            ("\n\n/* λ */\n", "/* λ */\n"), ("\t-- noqa: LT12\n", "-- noqa: LT12\n")] {
+            let issues = lint_source(input, dialect, cfg, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_LT_013"
+            assert issues[0].span == .Some(Span { start: 0, end: input.len() })
+            assert issues[0].statement_index == .Some(0)
+            assert fix_sql(input, dialect, cfg, FixOptions {}).sql == fixed
+            assert lint_source(fixed, dialect, cfg, .None).is_empty()
+            assert lint_source(input, dialect, disabled, .None).is_empty()
+            assert lint_source(input, "generic", cfg, .None).is_empty()
+        }
+        for protected in ["  -- noqa: LT13\n", "  -- noqa: disable=LT13\n", "  -- noqa\n",
+            "  /* missing", "  SELECT FROM", "  SELECT 'unfinished"] {
+            assert !lint_source(protected, dialect, cfg, .None).any { x => x.code == "LINT_LT_013" }
+            assert !fix_sql(protected, dialect, cfg, FixOptions { include_unsafe: true }).changed
+        }
+    }
+    assert lint_document("  DROP TABLE t", "ansi", cfg, [], 0, .None).is_empty()
+}
+
+test "LT01 limits an initial inline gap independently of LT13" {
+    let spacing = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT13"]}"#)?
+    let any = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{"keyword":{"spacing_before":"any"}}}}}"#)?
+    for dialect in ["ansi", "mysql", "postgres", "mssql"] {
+        let sql = "  SELECT 1;"
+        let issues = lint_source(sql, dialect, spacing, .None)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: 2 })
+        assert issues[0].message == "Expected only single space before 'SELECT' keyword. Found '  '."
+        assert fix_sql(sql, dialect, spacing, FixOptions {}).sql == " SELECT 1;"
+        assert lint_source(sql, dialect, any, .None).is_empty()
+        assert fix_sql(sql, dialect, both, FixOptions {}).sql == "SELECT 1;"
+        for input in [" SELECT 1;", "\n  SELECT 1;", "   -- note\nSELECT 1;", "  /* note */ SELECT 1;"] {
+            assert lint_source(input, dialect, spacing, .None).is_empty()
+        }
+    }
+    assert lint_source("  SELECT 1;", "generic", spacing, .None).is_empty()
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let printed = "  {{ 'SELECT' }} 1;"
+    assert fix_sql(printed, "ansi", spacing, FixOptions {}, tpl).sql == " {{ 'SELECT' }} 1;"
+    assert lint_source(printed, "ansi", any, tpl).is_empty()
+    let tight = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{"keyword":{"spacing_before":"touch"}}}}}"#)?
+    assert fix_sql("  ; SELECT 1;", "mysql", tight, FixOptions {}).sql == ";SELECT 1;"
+    let sep = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{"statement_terminator":{"spacing_before":"single"}}}}}"#)?
+    let script = "DELIMITER $$\nSELECT 1$$\nDELIMITER ;\n"
+    assert fix_sql(script, "mysql", sep, FixOptions {}).sql == "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;\n"
+}
+
+test "LT01 and LT13 accept valid statementless terminators without accepting discarded SQL" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT13"]}"#)?
+    for dialect in ["mysql", "mariadb", "mssql", "fabric"] {
+        let sql = "  ;"
+        let issues = lint_source(sql, dialect, cfg, .None)
+        assert issues.len() == 2 && issues[0].code == "LINT_LT_001" && issues[1].code == "LINT_LT_013"
+        assert issues[0].message == "Unexpected whitespace before statement terminator ';'."
+        assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == ";"
+        assert fix_sql("\n  /* ok */ ;", dialect, cfg, FixOptions {}).sql == "/* ok */ ;"
+        assert lint_document("  UPDATE t SET x = 1;", dialect, cfg, [], 0, .None).is_empty()
+    }
+    assert fix_sql("  GO 2\n", "mssql", cfg, FixOptions {}).sql == "GO 2\n"
+    assert fix_sql("  /\n", "oracle", cfg, FixOptions {}).sql == "/\n"
+}
+
+test "LT13 preserves whitespace consumed by a left-trimming tag" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT13"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tag in ["{#- comment #}", "{%- set x = 1 %}", "{{- '' }}"] {
+        let sql = "\n  $tag\nSELECT 1;"
+        assert lint_source(sql, "ansi", cfg, tpl).is_empty()
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+    let sql = "\n  {# comment #}\nSELECT 1;"
+    assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "{# comment #}\nSELECT 1;"
+}
+
+test "LT01 only advises on skipped template branches and ignores empty loops" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let branch = "{% if false %}SELECT  2;{% endif %}"
+    let issues = lint_source(branch, "ansi", cfg, tpl)
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: 20, end: 22 }) && issues[0].autofix.is_none()
+    for sql in [branch, "{% if false %}SELECT  2;{% endif %}\nSELECT 1;"] {
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+    for sql in ["{% if false %}SELECT 2;{% endif %}", "{% for i in [] %}SELECT  1;{% endfor %}\n",
+        "  {# keep #}\n", "  {{ '' }}\n"] {
+        assert lint_source(sql, "ansi", cfg, tpl).is_empty()
+    }
+    let active = "{% if false %}SELECT  2;{% else %}SELECT  1;{% endif %}"
+    assert fix_sql(active, "ansi", cfg, FixOptions {}, tpl).sql ==
+        "{% if false %}SELECT  2;{% else %}SELECT 1;{% endif %}"
+    let branches = "{% if false %}SELECT x {% else %}SELECT 1;{% endif %}"
+    assert lint_source(branches, "ansi", cfg, tpl).is_empty()
+    let spaced = branches.replace("x ", "x  \n")
+    let gaps = lint_source(spaced, "ansi", cfg, tpl)
+    assert gaps.len() == 1 && gaps[0].autofix.is_none()
+}
+
+test "LT01 anchors trailing spaces at the physical template edge and keeps erased placeholders" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tag in ["{# λ #}", "{% set x = 1 %}", "{% if true %}{% endif %}", "{{ '' }}"] {
+        for prefix in ["", "SELECT 1;", "SELECT 1; "] {
+            let start = prefix.len() + tag.len()
+            for end in ["\n", "\r\n", "\nSELECT 2;"] {
+                let sql = "$prefix$tag  $end"
+                let issues = lint_source(sql, "ansi", cfg, tpl)
+                assert issues.len() == 1 && issues[0].code == "LINT_LT_001"
+                assert issues[0].span == .Some(Span { start, end: start + 2 })
+                assert issues[0].message == "Unnecessary trailing whitespace."
+                assert issues[0].autofix.is_none()
+                assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+            }
+        }
+    }
+    let sql = "SELECT 1;{# end #}  "
+    assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;{# end #}"
+    let active = "{% if true %}  \nSELECT 2;\n{% endif %}  "
+    assert fix_sql(active, "ansi", cfg, FixOptions {}, tpl).sql == "{% if true %}  \nSELECT 2;\n{% endif %}"
+    let gap = "SELECT 1;{# end #}\n  \nSELECT 2;"
+    assert fix_sql(gap, "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;{# end #}\n\nSELECT 2;"
+}
+
+test "LT01 honors ignore_templated_areas for mixed generated padding and identifiers" {
+    let normal = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for prefix in ["", "SELECT 1;", "SELECT 1;\n"] {
+        let sql = "$prefix{{ ' ' }}  \n"
+        assert lint_source(sql, "ansi", normal, tpl).is_empty()
+        let issues = lint_source(sql, "ansi", all, tpl)
+        assert issues.len() == 1 && issues[0].message == "Unnecessary trailing whitespace."
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: sql.len() - 1 })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, "ansi", all, FixOptions { include_unsafe: true }, tpl).changed
+    }
+    let mixed = "SELECT x ={% if false %}xx{% endif %}{{ 'a+b' }}cd"
+    assert lint_source(mixed, "ansi", normal, tpl).is_empty()
+    assert !fix_sql(mixed, "ansi", normal, FixOptions {}, tpl).changed
+}
+
+test "LT12 reaches a Jinja comment-only source without exposing raw or failed templates" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12","LT13"]}"#)?
+    for mode in ["jinja", "dbt"] {
+        let tpl: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (sql, fixed) in [
+            ("{# λ #}", "{# λ #}\n"), ("{#- λ #}", "{#- λ #}\n"),
+            ("{# λ #}{# next #}", "{# λ #}{# next #}\n"),
+            ("{% set x = 1 %}{# λ #}", "{% set x = 1 %}{# λ #}\n"),
+            ("{# note -#}  ", "{# note -#}\n"),
+            ("{# x\r\nλ #}", "{# x\r\nλ #}\r\n"),
+            ("{# x\r\nλ -#}  \r\n\r\n", "{# x\r\nλ -#}\r\n")
+        ] {
+            let issues = lint_source(sql, "ansi", cfg, tpl)
+            assert issues.len() == 1 && issues[0].code == "LINT_LT_012"
+            assert issues[0].statement_index == .Some(0)
+            for unsafe in [true, false] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(sql, "ansi", cfg, options, tpl).sql == fixed
+                assert lint_source(fixed, "ansi", cfg, tpl).is_empty()
+                assert !fix_sql(fixed, "ansi", cfg, options, tpl).changed
+            }
+        }
+        let broken = "{# unfinished"
+        let failed = lint_source(broken, "ansi", cfg, tpl)
+        assert failed.len() == 1 && failed[0].code == "TEMPLATE_ERROR"
+        assert !fix_sql(broken, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+        assert lint_source("", "ansi", cfg, tpl).is_empty()
+        assert lint_source("{# done #}\r\n", "ansi", cfg, tpl).is_empty()
+        assert lint_source("{# x #}\r\n{# y #}", "ansi", cfg, tpl).is_empty()
+    }
+    let raw: Option<std.json.Value> = .Some(tmpl_mode_config("raw"))
+    assert lint_source("", "ansi", cfg, raw).is_empty()
+    let sql = "SELECT '{# bytes #}' AS txt;\r\n"
+    assert lint_source(sql, "ansi", cfg, raw).is_empty()
+    assert !fix_sql(sql, "ansi", cfg, FixOptions {}, raw).changed
+    let bad = "{# note #}{{ unavailable }}"
+    let issues = lint_source(bad, "ansi", cfg, .Some(tmpl_mode_config("jinja")))
+    assert issues.len() == 1 && issues[0].code == "TEMPLATE_ERROR"
+    let request = AnalyzeRequest {
+        sql: "", dialect: "ansi", template_config: .Some(tmpl_mode_config("jinja")),
+        options: .Some(AnalysisOptions { lint: .Some(cfg) }),
+        files: .Some([
+            FileSource { name: "first.sql", content: bad },
+            FileSource { name: "empty.sql", content: "" },
+            FileSource { name: "note.sql", content: "{# λ #}" },
+            FileSource { name: "main.sql", content: "SELECT 1;\r\n" }
+        ])
+    }
+    let combined = lint_workload(request, true)
+    assert combined.len() == 2
+    assert combined[0].code == "TEMPLATE_ERROR" && combined[0].source_name == .Some("first.sql")
+    assert combined[1].code == "LINT_LT_012"
+}
+
+test "LT12 reports the original file ending once after the final rendered statement" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT {{ 1 }};\nSELECT {{ 2 }};"
+    let issues = lint_source(sql, "ansi", cfg, tpl)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert issues[0].span == .Some(Span { start: sql.len() - 1, end: sql.len() })
+    assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "$sql\n"
+}
+
+test "LT12 locates the last physical segment before terminal Jinja comments and assignments" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tag in ["{# note #}", "{% set x = 1 %}", "{# λ #}{% set x = 1 %}"] {
+        let source = "SELECT 'λ';$tag"
+        let issues = lint_source(source, "ansi", cfg, tpl)
+        assert issues.len() == 1
+        assert issues[0].span == .Some(Span { start: 11, end: 12 })
+        let fixed = "SELECT 'λ';\n$tag"
+        assert fix_sql(source, "ansi", cfg, FixOptions {}, tpl).sql == fixed
+        assert lint_source(fixed, "ansi", cfg, tpl).is_empty()
+        assert fix_sql("SELECT 1;\r\n\r\n$tag", "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;\r\n$tag"
+        assert fix_sql("SELECT 1;$tag  ", "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;$tag  \n"
+    }
+    for tag in ["{#- end #}", "{%- set x = 1 %}"] {
+        let sql = "SELECT 1;\n   $tag"
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;\n$tag"
+    }
+}
+
+test "LT12 anchors generated whitespace on the final print and edits only literal breaks" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for eol in ["\n", "\r\n"] {
+        let tag = "{{ ' ' }}"
+        let prefix = "SELECT 1;$eol$eol"
+        let before = "$prefix$tag"
+        let issues = lint_source(before, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: before.len() })
+        let fixed = "SELECT 1;$eol$tag"
+        assert fix_sql(before, "ansi", cfg, FixOptions {}, tpl).sql == fixed
+        assert lint_source(fixed, "ansi", cfg, tpl).is_empty()
+        let both = "$prefix$tag$eol$eol"
+        let target = "SELECT 1;$tag$eol"
+        assert fix_sql(both, "ansi", cfg, FixOptions {}, tpl).sql == target
+        assert !fix_sql(target, "ansi", cfg, FixOptions {}, tpl).changed
+        for marker in ["{# λ #}", "{% set n = 2 %}", "{{ '' }}", "{% if true %}{% endif %}"] {
+            let input = "SELECT 1;$marker  $eol$eol"
+            assert fix_sql(input, "ansi", cfg, FixOptions {}, tpl).sql == "SELECT 1;$marker  $eol"
+            let adjacent = "SELECT 1;$marker$eol$eol"
+            let warnings = lint_source(adjacent, "ansi", cfg, tpl)
+            assert warnings.len() == 1 && warnings[0].autofix.is_none()
+        }
+    }
+}
+
+test "LT01 LT12 and LT15 reconcile a shared newline run after structural markers" {
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01","LT12","LT15"]}"#)?
+    let maximum = std.json.Value.parse(r#"{"enabledRules":["LT15"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tag in ["{# λ #}", "{% if true %}{% endif %}"] {
+        for gap in ["", "  "] {
+            let start = "SELECT 1;$tag$gap"
+            let sql = "$start\r\n\r\n\r\n\r\n"
+            let issues = lint_source(sql, "ansi", all, tpl)
+            let count: u64 = if gap.is_empty() { 2 } else { 3 }
+            assert issues.len() == count && issues.all { issue => issue.autofix.is_none() }
+            assert !fix_sql(sql, "ansi", all, FixOptions { include_unsafe: true }, tpl).changed
+            assert fix_sql(sql, "ansi", maximum, FixOptions {}, tpl).sql == "$start\r\n\r\n\r\n"
+        }
+    }
+    for marker in ["{% set x = 1 %}", "{{ '' }}"] {
+        let sql = "SELECT 1;$marker  \n\n"
+        assert fix_sql(sql, "ansi", all, FixOptions {}, tpl).sql == "SELECT 1;$marker  \n"
+    }
+}
+
+test "LT12 keeps generated line-comment anchors separate from quoted comment text" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for part in ["-- note{# λ #}  ", "-- note{% set n = 1 %} ", "{{ '-- note' }} ", "-- x{{ 'y' }}"] {
+        let sql = "SELECT 1; $part"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 10, end: sql.len() })
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "$sql\n"
+    }
+    let quoted = "SELECT '-- note';{# λ #}  "
+    let issues = lint_source(quoted, "ansi", cfg, tpl)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: quoted.len() - 2, end: quoted.len() })
+    let unsafe = "SELECT 1; -- x{# λ #}"
+    assert !fix_sql(unsafe, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+}
+
+test "LT12 distinguishes a printed value from a placeholder or a generated delimiter" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (prefix, tag, expression) in [
+        ("SELECT ", "{{ 2 }}", true), ("SELECT ", "{{ \"'λ'\" }}", true),
+        ("SELECT 1;", "{{ '' }}", false), ("SELECT ", "{{ \"'λ';\" }}", false),
+        ("SELECT 1;", "{{ '-- note' }}", false), ("SELECT 1;\n", "{{ 'SELECT 2;' }}", false)
+    ] {
+        let sql = "$prefix$tag"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1
+        let start = if expression { sql.len() } else { prefix.len() }
+        assert issues[0].span == .Some(Span { start, end: sql.len() })
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == "$sql\n"
+        assert lint_source("$sql\n", "ansi", cfg, tpl).is_empty()
+    }
+    let generated = "{{ '\n\n' }}\n\n"
+    assert fix_sql(generated, "ansi", cfg, FixOptions {}, tpl).sql == "{{ '\n\n' }}\n"
+    for tag in ["{{ '' }}", "{% set x = 1 %}", "{# note #}", "{% if false %}SELECT 2;{% endif %}"] {
+        let sql = "SELECT 1;$tag\n\n"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+}
+
+test "LT15 projects literal controls independently and counts the stripped final newline" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (input, fixed) in [
+        ("\n\n\n\nSELECT {{ 1 }};\n\n\n\n", "\n\nSELECT {{ 1 }};\n\n\n"),
+        ("\n\n\n\n{# note #}\n\n\n\n", "\n\n{# note #}\n\n\n"),
+        ("SELECT 1;\n\n\n\n{# between #}\n\n\n\nSELECT 2;", "SELECT 1;\n\n\n{# between #}\n\n\nSELECT 2;"),
+        ("SELECT 1;\n{% if true %}\n\n\n\nSELECT 2;\n{% endif %}", "SELECT 1;\n{% if true %}\n\n\nSELECT 2;\n{% endif %}"),
+        ("SELECT 1;{{ '' }}\n\n\n\nSELECT 2;", "SELECT 1;{{ '' }}\n\n\nSELECT 2;")
+    ] {
+        assert fix_sql(input, "ansi", cfg, FixOptions {}, tpl).sql == fixed
+        assert lint_source(fixed, "ansi", cfg, tpl).is_empty()
+        assert !fix_sql(fixed, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+    let trimmed = "SELECT 1;\n\n\n\n{#- note -#}\n\n\n\nSELECT 2;"
+    assert lint_source(trimmed, "ansi", cfg, tpl).is_empty()
+}
+
+test "LT15 never edits an inactive branch or a repeated source range" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for sql in ["SELECT 1;\n{% if false %}\n\n\n\nSELECT 2;\n{% endif %}\nSELECT 3;",
+        "SELECT 1;{% for x in [1, 2] %}\n\n\n\nSELECT {{ x }};{% endfor %}"] {
+        let findings = lint_source(sql, "ansi", cfg, tpl)
+        assert findings.len() == 1
+        for issue in findings { assert issue.autofix.is_none() }
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+}
+
+test "LT15 pads a literal statement gap but never crosses a template boundary" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"],"ruleConfigs":{"LT15":{"minimum_empty_lines_between_statements":1}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for sql in ["SELECT 1;{{ '\\n\\n\\n\\n' }}SELECT 2;", "SELECT 1;\n{{ '\\n' }}\nSELECT 2;",
+        "SELECT 1{{ ';' }} SELECT 2;", "SELECT 1;{# keep #}SELECT 2;", "SELECT 1;{% if true %}\nSELECT 2;{% endif %}"] {
+        assert lint_source(sql, "ansi", cfg, tpl).is_empty()
+        assert !fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).changed
+    }
+    for sql in ["SELECT 1{{ ';' }}\nSELECT 2;", "SELECT {{ 1 }};\n{{ 'SELECT 2;' }}"] {
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).sql == sql.replace("\n", "\n\n")
+    }
+}
+
+test "LT07 LT08 and LT15 recognize a lint-only T-SQL recursive modifier and a CTE named recursive" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT07","LT08","LT15"],"ruleConfigs":{"LT15":{"maximum_empty_lines_between_statements":1,"maximum_empty_lines_inside_statements":0}}}"#)?
+    for dialect in ["mssql", "fabric"] {
+        for first in ["WITH RECURSIVE c(id)", "WITH recursive(id)"] {
+            let name = if first.ends_with("c(id)") { "c" } else { "recursive" }
+            let sql = "$first AS (\nSELECT 1) SELECT * FROM $name"
+            let fixed = "$first AS (\nSELECT 1\n)\n\nSELECT * FROM $name"
+            assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == fixed
+            assert lint_source(fixed, dialect, cfg, .None).is_empty()
+        }
+    }
+}
+
+test "LT01 counts a literal prefix merged with printed horizontal space" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for prefix in ["SELECT a", "SELECT 1;", "SELECT 1; /* λ */", "SELECT 1;\n"] {
+        let tail = if prefix == "SELECT a" { "" } else { "\r\nSELECT 2;" }
+        let sql = "$prefix  {{ ' ' }}$tail"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 2 })
+        let suffix = if tail.is_empty() { " at end of file" } else { "" }
+        assert issues[0].message == "Unnecessary trailing whitespace$suffix."
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+        let both = lint_source(sql, "ansi", all, tpl)
+        assert both.len() == 2 && both[0].span == issues[0].span
+        assert both.all { issue => issue.autofix.is_none() }
+    }
+    for sql in ["SELECT 'v  {{ ' ' }}' AS x;", "SELECT \"val  {{ ' ' }}\" FROM t;",
+        "SELECT a; -- comment {{ ' ' }}\nSELECT 2;", "SELECT 1; /* {{ ' ' }} */\nSELECT 2;"] {
+        assert lint_source(sql, "ansi", cfg, tpl).is_empty()
+        assert !fix_sql(sql, "ansi", cfg, FixOptions {}, tpl).changed
+    }
+}
+
+test "LT01 never rewrites padding removed by a Jinja trim marker" {
+    let enabled = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let tpl: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for config in [enabled.clone(), all.clone()] {
+            for gap in [" \n  \n{#- note -#}  \n \n", " \n  \n{#- note #}\n",
+                "\n  \n{{- '' }}\n", "\n\t\t\n{%- set i = 1 %}\n",
+                "{% set x = 1 -%}\r\n \t\r\n", "{{ '' -}}\r\n  \r\n"] {
+                let sql = "SELECT 1;${gap}SELECT 2;"
+                assert lint_source(sql, "ansi", config, tpl).is_empty()
+                assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, tpl).changed
+            }
+        }
+        let raw = "SELECT 1;\n{% raw %}/* {{ ' ' -}} */  \n{% endraw %}SELECT 2;"
+        assert fix_sql(raw, "ansi", enabled, FixOptions {}, tpl).sql == raw.replace("*/  \n", "*/\n")
+    }
+}
+
+test "LT15 measures both sides of a loop boundary once without editing repeated source" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT15"],"ruleConfigs":{"LT15":{"minimum_empty_lines_between_statements":1}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let open = "{% for x in [0,1,2] %}"
+    let body = "SELECT {{ x }};"
+    for newline in ["\n", "\r\n"] {
+        for tail in ["", newline.clone()] {
+            let sql = "$open$newline$body$tail{% endfor %}"
+            let issues = lint_source(sql, "ansi", cfg, tpl)
+            assert issues.len() == 2 && issues.all { i => i.autofix.is_none() }
+            let first = open.len() + newline.len()
+            let last = first + body.len()
+            assert issues[0].span == .Some(Span { start: open.len(), end: first })
+            let span = if tail.is_empty() { Span { start: last - 1, end: last } }
+                else { Span { start: last, end: last + newline.len() } }
+            assert issues[1].span == .Some(span)
+            assert issues[1].message.contains("statements share a line") == tail.is_empty()
+            for unsafe in [false, true] {
+                assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: unsafe }, tpl).changed
+            }
+        }
+    }
+    for sql in ["{% for x in [0] %}SELECT 1;{% endfor %}", "${open}SELECT 1{{ ';' }}{% endfor %}",
+        "$open\n$body{# note #}{% endfor %}", "$open\n$body{{ '' }}{% endfor %}",
+        "$open\n/* heading */$body\n-- tail\n{% endfor %}", "$open\n\n$body\n\n{% endfor %}"] {
+        assert lint_source(sql, "ansi", cfg, tpl).is_empty()
+        assert !fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).changed
+    }
+}
+
+test "LT01 checks the literal prefix before a right-trimmed print without crossing its whitespace" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tail in ["\n", "\r\n  \r\nSELECT 2;"] {
+        let sql = "SELECT 1;  {{ ' ' -}}$tail"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: 9, end: 11 })
+        let message = if tail == "\n" { "Unnecessary trailing whitespace at end of file." }
+            else { "Expected only single space before 'SELECT' keyword. Found '  '." }
+        assert issues[0].message == message
+        let both = lint_source(sql, "ansi", all, tpl)
+        assert both.len() == 2 && both[0].message == message && both[0].span == issues[0].span
+        assert both[1].message == "Removing duplicate whitespace."
+        assert both.all { issue => issue.autofix.is_none() }
+        assert !fix_sql(sql, "ansi", all, FixOptions { include_unsafe: true }, tpl).changed
+    }
+}
+
+test "LT01 keeps a comment opened by a print or continued by a trim opaque" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (dialect, marker) in [("ansi", "--"), ("mysql", "#"), ("snowflake", "//"), ("clickhouse", "//")] {
+        for start in ["{{ '$marker note' }}", "$marker note\n  \n{{- '' }}", "$marker note\n  \n{#- λ #}"] {
+            let first = "SELECT 1; $start X+1,2   \n"
+            let sql = "$first  \nSELECT 2;"
+            let fixed = "$first\nSELECT 2;"
+            let issues = lint_source(sql, dialect, cfg, tpl)
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start: first.len(), end: first.len() + 2 })
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(sql, dialect, cfg, options, tpl).sql == fixed
+                assert !fix_sql(fixed, dialect, cfg, options, tpl).changed
+            }
+        }
+    }
+}
+
+test "LT01 can project the literal gap after a template supplies one delimiter" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for part in ["{{ \"'\" }}a,b'", "'a,b{{ \"'\" }}", "{{ '\"' }}x+1\"", "\"x+1{{ '\"' }}",
+        "/* note {{ '*/' }} 1"] {
+        let prefix = "SELECT $part"
+        let sql = "$prefix  FROM t;"
+        let fixed = "$prefix FROM t;"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].code == "LINT_LT_001"
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 2 })
+        assert lt_fixed(sql, issues) == fixed
+        assert lint_source(fixed, "ansi", cfg, tpl).is_empty()
+    }
+    for end in ["*/", "{{ '*/' }}"] {
+        let prefix = "SELECT {{ '/*' }}x+1,2"
+        let body = "$prefix  \r\nλ$end 1"
+        let sql = "$body  FROM t;"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 2 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 2 })
+        assert issues[0].message == "Unnecessary trailing whitespace."
+        assert fix_sql(sql, "ansi", cfg, FixOptions { include_unsafe: true }, tpl).sql == "$body FROM t;"
+    }
+}
+
+test "LT12 can remove one editable line ending next to a pinned template run" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT12"]}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for newline in ["\n", "\r\n"] {
+        let fixed = "{# λ #}$newline$newline{{ ' ' }}$newline"
+        let sql = "$fixed$newline"
+        let issues = lint_source(sql, "ansi", cfg, tpl)
+        assert issues.len() == 1 && issues[0].autofix.is_some()
+        let left = lint_source(fixed, "ansi", cfg, tpl)
+        assert left.len() == 1 && left[0].autofix.is_none()
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "ansi", cfg, options, tpl).sql == fixed
+            assert !fix_sql(fixed, "ansi", cfg, options, tpl).changed
+            for prefix in ["SELECT 1; -- note", "SELECT 1; {{ '-- note' }}"] {
+                let comment = "$prefix$newline$newline{{ ' ' }}$newline$newline"
+                let findings = lint_source(comment, "ansi", cfg, tpl)
+                assert findings.len() == 1 && findings[0].autofix.is_none()
+                assert !fix_sql(comment, "ansi", cfg, options, tpl).changed
+            }
+        }
+    }
+}
+
+test "LT01 uses rendered boundaries when prints split statements and terminate line comments" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let all = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let tpl: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for newline in ["\n", "\r\n"] {
+        let prefix = "SELECT 1; {{ 'SELECT 2;' -}}$newline  $newline"
+        let sql = "${prefix}SELECT 3;"
+        let head = "SELECT 1; -- λ  {{ '\\n' }}"
+        let padded = "$head  ${newline}SELECT 2;"
+        let fixed = "$head${newline}SELECT 2;"
+        for config in [cfg.clone(), all.clone()] {
+            let issues = lint_source(sql, "ansi", config, tpl)
+            assert issues.len() == 1 && issues[0].autofix.is_none()
+            assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 6 })
+            let after = lint_source(padded, "ansi", config, tpl)
+            assert after.len() == 1 && after[0].span == .Some(Span { start: head.len(), end: head.len() + 2 })
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert !fix_sql(sql, "ansi", config, options, tpl).changed
+                assert fix_sql(padded, "ansi", config, options, tpl).sql == fixed
+                assert !fix_sql(fixed, "ansi", config, options, tpl).changed
+            }
+        }
+    }
+}

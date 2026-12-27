@@ -1,0 +1,206 @@
+namespace flowscope
+
+test "Redshift distinguishes the MAX literal from a name, a call and a direct grouping key" {
+    let sql = "select max, max(max) as max, t.max from t group by max order by max+1"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select max, max(max) as MAX, T.MAX from T group by MAX order by max+1"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("max(max)", "MAX(max)")
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "redshift")?, "LINT_CP_002") ==
+        sql.replace("as max", "as MAX")
+    assert cp_test_upper("select sum(max) over (partition by max order by max) from t", "redshift")? ==
+        "select sum(max) over (partition by max order by MAX) from T"
+    assert cp_test_upper("select varchar(max) 1", "redshift")? == "select varchar(max) 1"
+}
+
+test "Redshift column slots retain MAX in USING, assignments and declarations" {
+    assert cp_test_upper("select max from t join u using(max) where max=t.max", "redshift")? ==
+        "select max from T join U using(MAX) where max=T.MAX"
+    assert cp_test_upper("update t set max=max, y=max where max=y", "redshift")? ==
+        "update T set MAX=max, Y=max where max=Y"
+    let sql = "create table t(max int, a int default max, b int default min)"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE t(max int, a int DEFAULT max, b int DEFAULT min)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table T(MAX int, A int default max, B int default MIN)"
+}
+
+test "Redshift includes its own datatypes in arguments and predicates" {
+    let sql = "select f(geometry 1), f(nchar(2) 3), f(timestamp_ntz '2021-01-01'), f(interval null) from tbl where y = super false"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(GEOMETRY 1), f(NCHAR(2) 3), f(timestamp_ntz '2021-01-01'), f(INTERVAL null) from tbl where y = SUPER false"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select f(geometry 1), f(nchar(2) 3), f(TIMESTAMP_NTZ '2021-01-01'), f(interval null) from TBL where Y = super false"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("null", "NULL").replace("false", "FALSE")
+    assert cp_test_upper_aliases(sql, "redshift")?.is_empty()
+    let signed = "select datetime+1, dt + 1 from tbl"
+    assert cp_test_fixed(signed, cp_object_issues(signed, "redshift")?, "LINT_CP_005") ==
+        "select DATETIME+1, dt + 1 from tbl"
+}
+
+test "Redshift LATERAL prefixes stay distinct from projection names" {
+    let sql = "select lateral(y), x from t, lateral f(x) as ff"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT lateral(y), x FROM t, LATERAL f(x) AS ff"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select lateral(Y), X from T, lateral f(X) as FF"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select LATERAL(y), x from t, lateral F(x) as ff"
+    assert cp_test_upper("select lateral z from t, lateral f(x)", "redshift")? == "select LATERAL Z from T, lateral f(X)"
+}
+
+test "Redshift definition and MERGE keywords stay outside expression fallback" {
+    let policy = "create masking policy p if not exists with (name varchar) using ('xxxx')"
+    assert cp_test_fixed(policy, cp_object_issues(policy, "redshift")?, "LINT_CP_001") ==
+        "CREATE MASKING POLICY p IF NOT EXISTS WITH (name varchar) USING ('xxxx')"
+    let dml = "merge into dst using src on dst.id = src.id when matched then delete when not matched then insert values (src.id)"
+    assert cp_test_fixed(dml, cp_object_issues(dml, "redshift")?, "LINT_CP_001") ==
+        "MERGE INTO dst USING src ON dst.id = src.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (src.id)"
+    assert cp_test_upper("select case when x then update else y end from t", "redshift")? ==
+        "select case when X then UPDATE else Y end from T"
+}
+
+test "Redshift unreserved operands do not consume their column or table aliases" {
+    let sql = "select current x, filter + 1 as n, first, last from over t where row is null"
+    assert cp_test_upper(sql, "redshift")? ==
+        "select CURRENT X, FILTER + 1 as N, FIRST, LAST from OVER T where ROW is null"
+    assert cp_test_alias_scope(sql, "redshift", "aliases")? ==
+        "select current X, filter + 1 as N, first, last from over T where row is null"
+    let view = "create view v as with index as (select x from src) select x from index"
+    assert cp_test_upper(view, "redshift")? == "create view V as with INDEX as (select X from SRC) select X from INDEX"
+}
+
+test "Redshift PRIOR and TOP distinguish operands from complete calls" {
+    let sql = "select prior value, prior(val), x as prior from t"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT PRIOR value, prior(val), x AS prior FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select prior value, PRIOR(val), x as prior from t"
+    let set = "select top 2 distinct (x), y from t"
+    assert cp_test_fixed(set, cp_object_issues(set, "redshift")?, "LINT_CP_003") ==
+        "select top 2 DISTINCT (x), y from t"
+    let derived = "select top 1 * from (select 1) t"
+    assert cp_test_fixed(derived, cp_object_issues(derived, "redshift")?, "LINT_CP_001") ==
+        "SELECT TOP 1 * FROM (SELECT 1) t"
+    assert cp_test_alias_scope(derived, "redshift", "table_aliases")? == "select top 1 * from (select 1) T"
+}
+
+test "Redshift PIVOT is a function only in a call position" {
+    let sql = "select pivot(x) as k from sales pivot (sum(amount) for category in (1, 2)) p"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT pivot(x) AS k FROM sales PIVOT (sum(amount) FOR category IN (1, 2)) p"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select PIVOT(x) as k from sales pivot (SUM(amount) for category in (1, 2)) p"
+    let labels = "select qualify x, y as values from t before"
+    assert cp_test_alias_scope(labels, "redshift", "aliases")? == "select qualify X, y as VALUES from t BEFORE"
+}
+
+test "Redshift unreserved clause words can name CTEs, calls and aliases" {
+    let sql = "with qualify as (select 1 as x) select x from qualify q qualify row_number() over (order by x) = 1"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "WITH qualify AS (SELECT 1 AS x) SELECT x FROM qualify q QUALIFY row_number() OVER (ORDER BY x) = 1"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "with QUALIFY as (select 1 as X) select X from QUALIFY Q qualify row_number() over (order by X) = 1"
+    let labels = "select x qualify, y window, z fetch from src filter"
+    assert cp_test_alias_scope(labels, "redshift", "aliases")? ==
+        "select x QUALIFY, y WINDOW, z FETCH from src FILTER"
+    let calls = "select qualify(x), over(x), case(x), case (x) when 1 then 2 else 3 end as lhs from t"
+    assert cp_test_fixed(calls, cp_object_issues(calls, "redshift")?, "LINT_CP_003") ==
+        "select QUALIFY(x), OVER(x), CASE(x), case (x) when 1 then 2 else 3 end as lhs from t"
+}
+
+test "Redshift window frame exclusions are distinct from projection exclusions" {
+    let sql = "select sum(x) over (order by id rows between current row and unbounded following exclude ties) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "redshift")?, "LINT_CP_001") ==
+        "SELECT sum(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t"
+}
+
+test "Redshift distribution changes and typed policy inputs keep column names distinct" {
+    let sql = "alter table sales alter diststyle key distkey name, alter sortkey(name)"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER TABLE sales ALTER DISTSTYLE KEY DISTKEY name, ALTER SORTKEY(name)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table SALES alter diststyle key distkey NAME, alter sortkey(NAME)"
+    let policy = "create rls policy dept_filter with (team int, category varchar(10)) as rel using (team=42)"
+    let fields = cp_object_issues(policy, "redshift")?
+    assert cp_test_fixed(policy, fields, "LINT_CP_005") == policy.replace("int", "INT").replace("varchar", "VARCHAR")
+    assert cp_test_fixed(policy, cp_test_upper_aliases(policy, "redshift")?, "LINT_CP_002") ==
+        policy.replace("as rel", "as REL")
+    let binding = "attach masking policy hide on public.sales (name) using (id) to role admin"
+    assert cp_test_upper(binding, "redshift")? ==
+        "attach masking policy HIDE on PUBLIC.SALES (NAME) using (ID) to role ADMIN"
+}
+
+test "Redshift COPY formats and MERGE actions are keywords while aliases and arguments retain their scopes" {
+    let copy = "copy event (name, id) from 's3://Bucket/Keep' iam_role 'Role' json 'auto' null as 'unknown'"
+    let issues = cp_object_issues(copy, "redshift")?
+    assert cp_test_fixed(copy, issues, "LINT_CP_001") ==
+        "COPY event (name, id) FROM 's3://Bucket/Keep' IAM_ROLE 'Role' JSON 'auto' NULL AS 'unknown'"
+    assert cp_test_fixed(copy, issues, "LINT_CP_002") == copy.replace("event (name, id)", "EVENT (NAME, ID)")
+    assert !(issues.any { issue => issue.code == "LINT_CP_004" || issue.code == "LINT_CP_005" })
+    let merge = "merge into ds.target t using ds.source as s on t.id=s.id when not matched then insert values (s.id)"
+    assert cp_test_fixed(merge, cp_test_upper_aliases(merge, "redshift")?, "LINT_CP_002") ==
+        "merge into ds.target T using ds.source as S on t.id=s.id when not matched then insert values (s.id)"
+    let actions = cp_object_issues(merge, "redshift")?
+    assert cp_test_fixed(merge, actions, "LINT_CP_001") ==
+        "MERGE INTO ds.target t USING ds.source AS s ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)"
+    let model = "create model churn function predict(varchar, int, float) returns int sagemaker 'endpoint' iam_role 'role'"
+    let prediction = cp_object_issues(model, "redshift")?
+    assert cp_test_fixed(model, prediction, "LINT_CP_005") ==
+        "create model churn function predict(VARCHAR, INT, FLOAT) returns INT sagemaker 'endpoint' iam_role 'role'"
+    assert cp_test_fixed(model, prediction, "LINT_CP_002") == model.replace("churn", "CHURN").replace("predict", "PREDICT")
+}
+
+test "Redshift SUPER reports field spelling without changing keys or treating ordinal bindings as table aliases" {
+    let sql = "select messages[0].CaseKey, a.oid from events as a, unpivot a.data as v at k;\r\n"
+    let config = std.json.Value.parse(r#"{
+        "enabledRules":["CP02"],"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}
+    }"#)?
+    let found = lint_source(sql, "redshift", config, .None)
+    let start = sql.find("CaseKey")?
+    assert found.any { issue => issue.code == "LINT_CP_002" &&
+        issue.span == .Some(Span { start, end: start + 7 }) && issue.autofix.is_none() }
+    for unsafe in [false, true] {
+        let fixed = fix_sql(sql, "redshift", config, FixOptions { include_unsafe: unsafe }, .None)
+        assert fixed.sql == "select MESSAGES[0].CaseKey, A.oid from EVENTS as A, unpivot A.DATA as V at K;\r\n"
+        assert !fix_sql(fixed.sql, "redshift", config, FixOptions { include_unsafe: unsafe }, .None).changed
+    }
+    let aliases = cp_test_upper_aliases(sql, "redshift")?
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") == sql.replace("events as a", "events as A")
+}
+
+test "Redshift names in DDL and procedural arguments honor the surrounding grammar" {
+    let sql = "create table sales(name varchar(max) collate case_sensitive, id int sortkey)"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE sales(name varchar(max) COLLATE CASE_SENSITIVE, id int SORTKEY)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar", "VARCHAR").replace("int", "INT")
+    assert cp_test_upper_aliases(sql, "redshift")?.is_empty()
+    let proc_sql = r#"create procedure my_proc(in cost int) as $$ begin return; end; $$ language plpgsql set search_path to 'App'"#
+    assert cp_test_upper(proc_sql, "redshift")? == proc_sql.replace("plpgsql", "PLPGSQL")
+    let options = "alter user bob reset search_path; alter user bob with reset search_path"
+    assert cp_test_upper(options, "redshift")? ==
+        "alter user BOB reset search_path; alter user BOB with reset SEARCH_PATH"
+    let prepare = "prepare report(int, varchar(max)) as select name from event"
+    let parameters = cp_object_issues(prepare, "redshift")?
+    assert cp_test_fixed(prepare, parameters, "LINT_CP_005") == prepare.replace("int", "INT").replace("varchar", "VARCHAR")
+    assert cp_test_fixed(prepare, parameters, "LINT_CP_002") ==
+        "prepare REPORT(int, varchar(max)) as select NAME from EVENT"
+}
+
+test "Redshift SELECT EXCLUDE and CONVERT preserve standalone identifiers and function calls" {
+    let sql = "select exclude(x), y as exclude from t"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("exclude(", "EXCLUDE(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select exclude(X), Y as EXCLUDE from T"
+    let query = "select convert(int, id), approximate count(distinct name) exclude (id) from t"
+    let clauses = cp_object_issues(query, "redshift")?
+    assert cp_test_fixed(query, clauses, "LINT_CP_001") ==
+        "SELECT CONVERT(int, id), APPROXIMATE count(DISTINCT name) EXCLUDE (id) FROM t"
+    assert cp_test_fixed(query, clauses, "LINT_CP_003") == query.replace("count(", "COUNT(")
+    let lateral = "select (1 as one) + 1 as two"
+    assert cp_test_fixed(lateral, cp_test_upper_aliases(lateral, "redshift")?, "LINT_CP_002") ==
+        "select (1 as ONE) + 1 as TWO"
+}

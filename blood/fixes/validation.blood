@@ -1,0 +1,129 @@
+namespace flowscope
+
+priv fn fix_comment_markers(sql: str) -> bool {
+    sql.contains("--") || sql.contains("/*") || sql.contains("#") || sql.contains("//")
+}
+
+// LT02 can shift the margin of a multiline comment. Preserve every line
+// ending and all bytes after the margin. Hints and executable comments are
+// SQL directives, so their full contents remain protected.
+priv fn fix_block_comment(text: str) -> str {
+    if text.starts_with("/*+") || text.starts_with("/*!") || text.starts_with("/*M!") ||
+        text.starts_with("/*m!") || !text.ends_with("*/") { return text.clone() }
+    let out = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        if end == text.len() { out.push(text[start..]); break }
+        out.push(text[start..end + 1])
+        start = end + 1
+        while start < text.len() && (text.byte(start) == ' ' || text.byte(start) == '\t') { start += 1 }
+    }
+    out
+}
+
+priv fn fix_comments(sql: str, dialect: str, indent: bool = false) -> Vec<str> {
+    let comments: Vec<str> = []
+    for token in lex_with_comments(sql, dialect) {
+        if token.kind != "comment" { continue }
+        if indent && token.text.starts_with("/*") {
+            comments.push(fix_block_comment(token.text))
+            continue
+        }
+        // Trailing spaces and tabs can move onto or off the end of a line
+        // comment. Preserve all other bytes, including block comment padding.
+        let end = token.text.len()
+        if !token.text.starts_with("/*") {
+            while end > 0 && (token.text.byte(end - 1) == ' ' || token.text.byte(end - 1) == '\t') { end -= 1 }
+        }
+        comments.push(token.text[..end].clone())
+    }
+    comments
+}
+
+priv fn fix_comments_changed(before: str, after: str, dialect: str, indent: bool) -> bool {
+    (fix_comment_markers(before) || fix_comment_markers(after)) &&
+        fix_comments(before, dialect, indent) != fix_comments(after, dialect, indent)
+}
+
+// A blank source is valid for lint. A patch may empty a file only if
+// there was no SQL or comment to lose. The dialect lexer distinguishes
+// stand-alone batch separators from division operators and GO identifiers.
+priv fn fix_can_empty(sql: str, dialect: str, rules: Set<str>) -> bool {
+    if sql.trim_view().is_empty() { return true }
+    if !((dialect == "oracle" && rules.contains("LINT_OR_001")) ||
+        (dialect == "mssql" && rules.contains("LINT_TQ_003"))) { return false }
+    for token in lex_with_comments(sql, dialect) {
+        if token.kind != "batch" { return false }
+    }
+    true
+}
+
+// Some dialects recognize a comparison even with whitespace between its
+// symbols. In DuckDB, for example, 5! = 120 compares a factorial instead.
+priv fn fix_comparison(joined: str, split: [Token], dialect: str) -> bool {
+    split.len() >= 2 && (joined is ">=" | "<=" | "!=" | "<>" | "!<" | "!>") &&
+        split[0].text == joined[..1] && split[1].text == joined[1..] &&
+        !val_split_comparison(split[0].text, split[1].text, dialect).is_empty()
+}
+
+// The tokens are identical in @name and @ name, but removing a gap
+// in Redshift can turn an operand into a bind. A typed placeholder
+// such as POINT @route also needs to stay compact.
+priv fn fix_at_bind(t: Vec<Token>, i: u64, dialect: str) -> bool {
+    if i + 1 >= t.len() || t[i].end != t[i + 1].start { return false }
+    if dialect == "redshift" && lint_parameter_prefix(t.view_of(), i, dialect) { return true }
+    if i == 0 || !t[i + 1].ident() { return false }
+    let start = i - 1
+    if t[start].text == ")" {
+        let open = lt_group_start(t.view_of(), start)
+        if open == 0 || open >= start { return false }
+        start = open - 1
+    }
+    (start == 0 || t[start - 1].text != ".") && fmt_literal_type(t, start, i, dialect)
+}
+
+// Layout edits may rearrange trivia, but they must not rewrite a string or
+// quoted identifier, turn two operators into a comment, or change token order.
+priv fn fix_same_tokens(before: str, after: str, dialect: str, spacing: bool = false) -> bool {
+    let original = lex(before, dialect)
+    let updated = lex(after, dialect)
+    let old_type = LtAngleRange {}
+    let new_type = LtAngleRange {}
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < original.len() && j < updated.len() {
+        let a = original[i]
+        let b = updated[j]
+        if a.newline_before != b.newline_before { return false }
+        if a.text == "@" && b.text == "@" && (dialect_family(dialect) is "postgres" | "redshift") &&
+            fix_at_bind(original, i, dialect) != fix_at_bind(updated, j, dialect) { return false }
+        // LT01 can compact nested type closers and LT05 can wrap them.
+        // Spark also distinguishes >> > from >>> by adjacency alone.
+        if (a.text is ">" | ">>") && (b.text is ">" | ">>") &&
+            (a.text != b.text || val_spark_unsigned_shift(original, i, dialect) !=
+                val_spark_unsigned_shift(updated, j, dialect)) {
+            let .Some(old) = lt_angle_merge(before, original, i, dialect, mut old_type) else { return false }
+            let .Some(new) = lt_angle_merge(after, updated, j, dialect, mut new_type) else { return false }
+            if old.1 != new.1 { return false }
+            i = old.0
+            j = new.0
+            continue
+        }
+        if (a.kind != b.kind || a.text != b.text) && !(spacing && lt_same_delimiter(a, b, dialect)) {
+            if spacing && fix_comparison(b.text, original.view_of()[i..], dialect) {
+                i += 1
+            } else if spacing && dialect_family(dialect) == "mssql" &&
+                fix_comparison(a.text, updated.view_of()[j..], dialect) {
+                j += 1
+            } else if spacing && dialect == "ansi" && j + 1 < updated.len() &&
+                a.kind == "string" && b.upper == "N" && a.text.starts_with(b.text) &&
+                updated[j + 1].kind == "string" && updated[j + 1].text == a.text[1..] {
+                j += 1
+            } else { return false }
+        }
+        i += 1
+        j += 1
+    }
+    i == original.len() && j == updated.len()
+}

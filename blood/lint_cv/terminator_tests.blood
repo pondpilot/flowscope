@@ -1,0 +1,477 @@
+namespace flowscope
+
+test "CV06 inherits the closing clause of the query inside a command" {
+    let code = "LINT_CV_006"
+    let config = lint_test_selection(code)?
+    for (dialect, text, anchor) in [
+        ("postgres", "PREPARE p AS SELECT * FROM t", ""),
+        ("postgres", "PREPARE p AS UPDATE t SET k=1", ""),
+        ("postgres", "CREATE VIEW v AS SELECT * FROM t WITH LOCAL CHECK OPTION", " "),
+        ("postgres", "GRANT SELECT ON t TO reader", " "),
+        ("postgres", "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", " "),
+        ("postgres", "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING RETURNING *", ""),
+        ("duckdb", "EXPLAIN SELECT x FROM t", ""),
+        ("duckdb", "SELECT * FROM a UNION SELECT * FROM b USING SAMPLE 10% ORDER BY 1", ""),
+        ("duckdb", "SELECT * FROM a USING SAMPLE 10%", " "),
+        ("duckdb", "CREATE MACRO m() AS TABLE (SELECT 1)", ""),
+        ("duckdb", "INSERT INTO t VALUES (1) RETURNING *", " "),
+        ("clickhouse", "SELECT a FROM t FORMAT JSON", " "),
+        ("clickhouse", "SELECT comment FROM settings", ""),
+        ("sqlite", "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a=b WHERE c=d", " "),
+        ("sqlite", "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING RETURNING *", ""),
+        ("bigquery", "BEGIN SELECT 1; END", " "),
+        ("databricks", "APPLY CHANGES INTO dst FROM STREAM(cdc.src) KEYS (id) APPLY AS DELETE WHEN op='d' SEQUENCE BY n", " "),
+        ("ansi", "SELECT * FROM (t JOIN u ON t.id=u.id)", " "),
+        ("ansi", "SELECT * FROM (SELECT 1)", ""),
+        ("mysql", "ALTER TABLE t ADD COLUMN x INT", ""),
+        ("mariadb", "ALTER TABLE t ADD COLUMN x INT", " "),
+        ("mssql", "EXEC('SELECT 1')", " "),
+        ("mssql", "EXEC dbo.p @x=1", ""),
+        ("snowflake", "ALTER STAGE s SET COMMENT = 'λ'", ""),
+        ("snowflake", "ALTER STAGE s RENAME TO n", " "),
+    ] {
+        let sql = "$text ;"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code)?
+        let start = text.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + anchor.len() })
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "$text;"
+    }
+}
+
+test "CV06 counts query buffer continuations but never moves the command" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true,"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for command in ["\\gset p_", "\\gexec", "\\crosstabview"] {
+        let text = "SELECT 'λ' $command\nSELECT 1"
+        let sql = "$text;"
+        assert parse_sql_with_dialect(sql, "postgres")?.len() == 2
+        let issues = lint_test_findings(sql, "postgres", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(cv_point(text.len()))
+        let fixed = fix_sql(sql, "postgres", config, FixOptions {})
+        assert fixed.sql == "$text\n;" && !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+    }
+    for sql in [
+        "SELECT 1;\n\\echo done\nSELECT 2;",
+        "\\copy (SELECT 1\n FROM t) TO 'out.csv' CSV HEADER;",
+        "SELECT U&'a'\n UESCAPE '!';",
+        "SELECT U&\"a\" UESCAPE\n '!';",
+    ] {
+        assert !parse_sql_with_dialect(sql, "postgres")?.is_empty()
+        assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+        assert !fix_sql(sql, "postgres", config, FixOptions {}).changed
+    }
+    let comment = "SELECT U&'a' /* keep */\n UESCAPE '!';"
+    assert fix_sql(comment, "postgres", config, FixOptions {}).sql == "SELECT U&'a' /* keep */\n UESCAPE '!'\n;"
+}
+
+test "CV06 distinguishes body semicolons from outer script separators" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true,"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for (dialect, stmt, suffix) in [
+        ("oracle", "CREATE PACKAGE p AS\n PROCEDURE f;\n END p", "\n/"),
+        ("oracle", "CREATE PACKAGE BODY p AS\n PROCEDURE f IS BEGIN NULL; END f;\n END p", "\n/"),
+        ("mssql", "CREATE PROC p AS\n EXTERNAL NAME db.cl.m", "\nGO"),
+        ("snowflake", "CREATE PROCEDURE p() RETURNS STRING LANGUAGE SQL AS DECLARE\n x VARCHAR; BEGIN RETURN x; END", ""),
+    ] {
+        let sql = "$stmt;$suffix"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: stmt.len(), end: stmt.len() + 1 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "$stmt\n;$suffix" && !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    for (dialect, sql) in [
+        ("oracle", "CREATE FUNCTION f RETURN NUMBER AS\n BEGIN RETURN 1; END;\n/"),
+        ("exasol", "CREATE FUNCTION f() RETURN NUMBER IS\n BEGIN RETURN 1; END f;\n/"),
+        ("mssql", "CREATE PROC p AS\n SELECT 1;;"),
+        ("mssql", "CREATE PROC p AS\n IF @x=1 SELECT 1; ;"),
+        ("mssql", "IF @x=1 SELECT 1;;"),
+    ] {
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        assert lint_test_findings(sql, dialect, code, options)?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+    }
+    for (branch, gap, expected) in [
+        ("IF @x=1 SELECT 1;", " ", ""),
+        ("IF @x=1\n SELECT 1;", "", "\n"),
+        ("WHILE @x=1\n SELECT 1;", "  ", "\n"),
+    ] {
+        let sql = "$branch$gap;"
+        let issues = lint_test_findings(sql, "mssql", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(cv_point(branch.len()))
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "$branch$expected;" && !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+}
+
+test "CV06 reports empty SQL Server separators after GO without changing a batch command" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true}}"#
+    let config = lint_test_selection(code, options)?
+    for prefix in ["", "SELECT 1;"] {
+        let sql = "${prefix}GO;GO;;"
+        let issues = lint_test_findings(sql, "mssql", code, options)?
+        let starts: Vec<u64> = [2, 5, 6]
+        assert issues.len() == starts.len()
+        for i in 0..issues.len() {
+            let start = prefix.len() + starts[i]
+            assert issues[i].span == .Some(Span { start, end: start + 1 }) && issues[i].autofix.is_none()
+        }
+        assert !fix_sql(sql, "mssql", config, FixOptions { include_unsafe: true }).changed
+    }
+    let query = "SELECT go FROM [go] ;"
+    assert fix_sql(query, "mssql", config, FixOptions {}).sql == "SELECT go FROM [go];"
+}
+
+test "CV06 anchors empty statements at trailing comments and preserves the separator count" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true}}"#
+    let config = lint_test_selection(code, options)?
+    for (dialect, prefix, gap, ending) in [
+        ("ansi", "SELECT 1;", "", ""),
+        ("ansi", "SELECT 1; /* keep */", "  ", "\nSELECT 2;"),
+        ("mssql", "IF @x=1\n SELECT 1;", " ", "\nGO\n"),
+    ] {
+        let sql = "$prefix$gap; /* block */ -- λ$ending"
+        let found = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.find("--")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start, end: start + "-- λ".len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "$prefix /* block */ -- λ\n;$ending"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    for sql in ["GO; -- keep\nSELECT 2;", "SELECT 1; GO /* keep */ ; -- keep\nGO\n"] {
+        let found = lint_test_findings(sql, "mssql", code, options)?
+        let start = sql.find("--")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start, end: start + "-- keep".len() })
+        assert found[0].autofix.is_none() && !fix_sql(sql, "mssql", config, FixOptions {}).changed
+    }
+    for sql in ["SELECT\n 1;; -- keep\nSELECT 2;", "SELECT\n 1; SELECT 2; -- keep\nSELECT 3;"] {
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql.split(";").len() == sql.split(";").len()
+        assert fixed.sql.contains("-- keep") && fixed.sql.contains("SELECT 2;")
+        assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "CV06 distinguishes the last conditional from a following empty GO batch" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    for suffix in [" GO;", " GO;GO;;", "\nGO\n;", "\nGO 2\n;\nGO"] {
+        let sql = "IF @x=1 SELECT 1;$suffix"
+        let start = sql.find("GO")?
+        let end = if suffix.contains("GO 2") { start + 4 } else { start + 2 }
+        let issues = lint_test_findings(sql, "mssql", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end })
+        assert issues[0].autofix.is_none()
+        assert lint_test_findings("$sql\nSELECT 2;", "mssql", code, options)?.is_empty()
+    }
+}
+
+test "CV06 accepts a single line break before a semicolon regardless of the statement line endings" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true,"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for first in ["\n", "\r\n", "\r"] {
+        for second in ["\n", "\r\n", "\r"] {
+            for sql in [
+                "SELECT${first}1${second};",
+                "SELECT${first}1 -- keep${second};",
+                "SELECT 1;${first};${second};",
+            ] {
+                assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+                assert !fix_sql(sql, "postgres", config, FixOptions {}).changed
+            }
+        }
+    }
+    for gap in ["", "  ", "\r ", "\n\r\n"] {
+        let sql = "SELECT\r\n1$gap;"
+        let fixed = fix_sql(sql, "postgres", config, FixOptions {})
+        assert fixed.sql == "SELECT\r\n1\r\n;" && !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+    }
+}
+
+test "CV06 never inserts a second terminator or splits an inline comment at a bare CR" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true,"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for dialect in ["ansi", "mssql", "mysql", "sqlite", "oracle", "postgres"] {
+        let hidden = "SELECT\n1 -- keep\r;"
+        assert lint_test_findings(hidden, dialect, code, options)?.is_empty()
+        assert !fix_sql(hidden, dialect, config, FixOptions {}).changed
+    }
+    for dialect in ["ansi", "mysql", "sqlite"] {
+        let sql = "SELECT\n1; -- keep\rSELECT 2;\nSELECT 3;"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 10, end: 17 })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    // These dialects end line comments at CR, leaving both commands visible.
+    for dialect in ["postgres", "mssql", "oracle"] {
+        let pair = "SELECT\n1; -- keep\rSELECT 2;"
+        assert fix_sql(pair, dialect, config, FixOptions {}).sql == "SELECT\n1 -- keep\n;\rSELECT 2;"
+        let visible = "$pair\nSELECT 3;"
+        let issues = lint_test_findings(visible, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 10, end: 17 })
+        let fixed = fix_sql(visible, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT\n1 -- keep\n;\rSELECT 2;\nSELECT 3;"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "CV06 terminates both versions of a MySQL conditional query" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    let prefix = "SELECT 'π🐟' FROM t"
+    let start = prefix.len()
+    let clause = "/*!50120 WHERE k=1 */"
+    for dialect in ["mysql", "mariadb", "generic"] {
+        for (suffix, gap) in [(" $clause", " "), ("$clause", clause.clone()), (" $clause /*!50130 AND z=2 */", " ")] {
+            let sql = "$prefix$suffix"
+            assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+            assert lint_test_findings(sql, dialect, code)?.is_empty()
+            let found = lint_test_findings(sql, dialect, code, options)?
+            assert found.len() == 1 && found[0].span == .Some(Span { start, end: start + gap.len() })
+            let .Some(fix) = found[0].autofix else { fail NotFound {} }
+            assert fix.edits == [cv_edit(cv_point(sql.len()), ";")]
+            let direct = cv_test(sql, dialect, code, r#"{"ruleConfigs":{"CV06":{"require_final_semicolon":true}}}"#)?
+            assert cv_fixed(sql, direct) == "$sql;"
+            let existing = lint_test_findings("$sql;", dialect, code)?
+            assert existing.len() == 1 && existing[0].span == .Some(cv_point(start)) && existing[0].autofix.is_none()
+            for include_unsafe in [false, true] {
+                let mode = FixOptions { include_unsafe }
+                for input in [sql.clone(), "$sql  ;", "$sql -- comment"] {
+                    let fixed = fix_sql(input, dialect, config, mode)
+                    let expected = if input.ends_with("-- comment") { "$sql; -- comment" } else { "$sql;" }
+                    assert fixed.sql == expected && !fix_sql(fixed.sql, dialect, config, mode).changed
+                }
+            }
+        }
+    }
+}
+
+test "CV06 separates outer comments from delimiters inside MySQL executable comments" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true,"multiline_newline":true}}"#
+    let config = lint_test_selection(code, options)?
+    let prefix = "SELECT x\r\nFROM t /*!50120 WHERE k=1 */"
+    let comment = "-- λ"
+    let sql = "$prefix; $comment"
+    let start = prefix.len() + 2
+    let found = lint_test_findings(sql, "mysql", code, options)?
+    assert found.len() == 1 && found[0].span == .Some(Span { start, end: sql.len() })
+    for input in [sql, "$prefix $comment"] {
+        let fixed = fix_sql(input, "mysql", config, FixOptions {})
+        assert fixed.sql == "$prefix $comment\r\n;" && lint_test_findings(fixed.sql, "mysql", code, options)?.is_empty()
+    }
+    let adjacent = "$prefix$comment\r\n;"
+    assert lint_test_findings(adjacent, "mysql", code, options)?.is_empty()
+    let single = "SELECT x FROM t /*!50120 WHERE\n k=1 */"
+    assert fix_sql(single, "mysql", config, FixOptions {}).sql == "$single;"
+    for input in ["SELECT 1 /*!50120 + 2; */", "SELECT 1 /*!; SELECT 2 */", "SELECT 1 /*!50120 + 2; */;"] {
+        let issues = lint_test_findings(input, "mysql", code, options)?
+        let end: u64 = if input.ends_with(";") { 8 } else { 9 }
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 8, end }) && issues[0].autofix.is_none()
+        assert !fix_sql(input, "mysql", config, FixOptions { include_unsafe: true }).changed
+    }
+    for input in ["DELIMITER //\nSELECT 1 /*!50120 + 2 */ //", "SELECT 1 /*!50120 + 2 */ -- noqa: CV06"] {
+        assert lint_test_findings(input, "mysql", code, options)?.is_empty()
+    }
+}
+
+test "CV06 keeps semicolons outside MySQL version comments containing only trivia" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true,"multiline_newline":true}}"#
+    let config = lint_test_selection(code, options)?
+    for query in ["SELECT\n1", "SELECT\n1 /*!50120 + 1 */"] {
+        for comment in ["/*!50121 */", "/*!50121 -- note\n*/", "/*!50121 # π */"] {
+            let expected = "$query\n; $comment"
+            for sql in ["$query $comment", "$query; $comment", "$query $comment   ;"] {
+                let fixed = fix_sql(sql, "mysql", config, FixOptions {})
+                assert fixed.sql == expected && !fix_sql(fixed.sql, "mysql", config, FixOptions {}).changed
+                let direct = cv_test(sql, "mysql", code,
+                    r#"{"ruleConfigs":{"CV06":{"require_final_semicolon":true,"multiline_newline":true}}}"#)?
+                assert cv_fixed(sql, direct) == expected
+            }
+        }
+    }
+}
+
+test "CV06 anchors adjacent block comments at the first raw segment but edits outside the block" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for (prefix, first, suffix, insert_before) in [
+        ("SELECT 1", "/* π🐟", "", true),
+        ("SELECT 1", "/*!50120 + 1", "", false),
+        ("SET @x = 1", "/*!50120 + 1", "  ;", false),
+        ("SELECT 1;", "/* π🐟", "  ;", false),
+    ] {
+        let comment = "$first  \r\n */"
+        let sql = "$prefix$comment$suffix"
+        let issues = lint_test_findings(sql, "mysql", code, options)?
+        let start = prefix.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + first.len() })
+        let expected = if insert_before { "$prefix;$comment" } else { "$prefix$comment;" }
+        let fixed = fix_sql(sql, "mysql", config, FixOptions {})
+        assert fixed.sql == expected && !fix_sql(fixed.sql, "mysql", config, FixOptions {}).changed
+    }
+}
+
+test "CV06 preserves the gap before a comment when ST12 removes the moved separator" {
+    let config = fix_config(["LINT_CV_006", "LINT_ST_012"])
+    let prefix = "SELECT 'π🐟' FROM t;"
+    let next = "SELECT y FROM t;"
+    for dialect in ["ansi", "mssql"] {
+        for (gap, comment, suffix) in [
+            ("\n\n", "-- keep\n", "; ; ;"),
+            ("\r\n\r\n", "-- keep\r\n", ";"),
+            ("\n  ", "-- keep\n", "; ;"),
+            (" \n", "-- keep\n", "; ;"),
+            ("\n\n", "/*keep*/", ";"),
+        ] {
+            let sql = "$prefix$gap$comment$suffix$next"
+            let expected = "$prefix$gap$comment$next"
+            for include_unsafe in [false, true] {
+                let mode = FixOptions { include_unsafe }
+                let fixed = fix_sql(sql, dialect, config, mode)
+                assert fixed.sql == expected
+                assert !fix_sql(fixed.sql, dialect, config, mode).changed
+                assert lint_source(fixed.sql, dialect, config, .None).is_empty()
+            }
+        }
+    }
+}
+
+test "CV06 coordinates spacing and separator collapse with the effective rules and noqa" {
+    let all = fix_config(["LINT_CV_006", "LINT_ST_012", "LINT_LT_001"])
+    let together = fix_config(["LINT_CV_006", "LINT_ST_012"])
+    let without = std.json.Value.parse(r#"{"enabledRules":["CV06","ST12"],"disabledRules":["structure.*"]}"#)?
+    let sql = "SELECT 1;\n\n-- keep\n;SELECT 2;"
+    let alone = "SELECT 1;;\n-- keep\nSELECT 2;"
+    assert fix_sql(sql, "ansi", without, FixOptions {}).sql == alone
+    let suppressed = "-- noqa: disable=ST12\n"
+    assert fix_sql("$suppressed$sql", "ansi", together, FixOptions {}).sql == "$suppressed$alone"
+    let same = "SELECT 1; -- noqa: ST12\n; SELECT 2;"
+    assert fix_sql(same, "ansi", together, FixOptions {}).sql == "SELECT 1;;-- noqa: ST12\n SELECT 2;"
+    let gap = "SELECT 1;  /* keep */  ; SELECT 2;"
+    assert fix_sql(gap, "ansi", together, FixOptions {}).sql == "SELECT 1;  /* keep */ SELECT 2;"
+    assert fix_sql(gap, "ansi", all, FixOptions {}).sql == "SELECT 1;/* keep */ SELECT 2;"
+    let protected = "SELECT 1;  -- noqa: LT01\n; SELECT 2;"
+    assert fix_sql(protected, "ansi", all, FixOptions {}).sql == "SELECT 1;  -- noqa: LT01\n SELECT 2;"
+    assert fix_sql("SELECT 1; -- noqa: CV06\n;SELECT 2;", "ansi", all, FixOptions {}).sql ==
+        "SELECT 1; -- noqa: CV06\n; SELECT 2;"
+}
+
+test "LT01 only spaces separators that remain after CV06 moves a terminator" {
+    let all = fix_config(["LINT_CV_006", "LINT_ST_012", "LINT_LT_001"])
+    let pair = fix_config(["LINT_CV_006", "LINT_LT_001"])
+    for (sql, expect) in [
+        ("SELECT 1 -- keep\n;SELECT 2;", "SELECT 1; -- keep\nSELECT 2;"),
+        ("SELECT 1 -- keep\n;  SELECT 2;", "SELECT 1; -- keep\n  SELECT 2;"),
+        ("SELECT 1 /* keep */ ;SELECT 2;", "SELECT 1; /* keep */SELECT 2;"),
+        ("SELECT 1 ;SELECT 2;", "SELECT 1; SELECT 2;"),
+        ("SELECT 1;SELECT 2;", "SELECT 1; SELECT 2;"),
+    ] {
+        for config in [all.clone(), pair.clone()] {
+            let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+            assert fixed.sql == expect && !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+        }
+    }
+    let query = "SELECT 1;\n\n-- keep\n;SELECT 2;"
+    assert fix_sql(query, "ansi", all, FixOptions {}).sql == "SELECT 1;\n\n-- keep\nSELECT 2;"
+    assert fix_sql(query, "ansi", pair, FixOptions {}).sql == "SELECT 1;;\n-- keep\nSELECT 2;"
+    assert fix_sql("SELECT 1;\n\n-- keep\n; ; ;SELECT 2;", "ansi", all, FixOptions {}).sql ==
+        "SELECT 1;\n\n-- keep\n SELECT 2;"
+}
+
+test "CV06 keeps original line endings between line comments and moving empty statements" {
+    let config = fix_config(["LINT_CV_006", "LINT_ST_012", "LINT_LT_001"])
+    let terminators = fix_config(["LINT_CV_006", "LINT_ST_012"])
+    for newline in ["\n", "\r\n"] {
+        for gap in ["", "  ", newline.clone()] {
+            let prefix = "SELECT 1 -- π🐟$newline"
+            let sql = "$prefix;$gap;SELECT 2;"
+            let space = if gap.is_empty() { " " } else { "" }
+            let expected = "SELECT 1;$space-- π🐟$newline SELECT 2;"
+            let plain = fix_sql(sql, "ansi", terminators, FixOptions {})
+            assert plain.sql == "SELECT 1; -- π🐟${newline}SELECT 2;"
+            let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+            assert fixed.sql == expected && !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+            assert parse_sql_with_dialect(fixed.sql, "ansi")?.len() == 2
+        }
+        let single = "SELECT 1 -- π🐟$newline;SELECT 2;"
+        let found = lint_test_findings(single, "ansi", "LINT_CV_006")?
+        let .Some(fix) = found[0].autofix else { fail NotFound {} }
+        let at = single.find(";")?
+        assert fix.edits[1] == cv_edit(Span { start: at, end: at + 1 }, "")
+        assert fix_sql(single, "ansi", config, FixOptions {}).sql == "SELECT 1; -- π🐟${newline}SELECT 2;"
+    }
+}
+
+test "CV06 and ST12 keep multiline separators attached to the surviving terminator" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CV06","ST12"],"ruleConfigs":{"CV06":{"multiline_newline":true}}}"#)?
+    for (run, gap) in [(";", "\n"), (";;;", "\n\n"), ("; ; ;", "\n\n")] {
+        let sql = "SELECT 1;\n\n-- keep\n${run}SELECT 2;"
+        let expected = "SELECT 1;\n\n$gap-- keep\nSELECT 2;"
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql == expected && !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "only the LT01 gap after an accepted CV06 move is deferred" {
+    let config = fix_config(["LINT_CV_006", "LINT_LT_001", "LINT_LT_012"])
+    let sql = "SELECT 1 -- keep\n;SELECT 2;"
+    let issues = lint_source(sql, "ansi", config, .None)
+    let skipped = SkippedFixes {}
+    let plan = fix_plan(sql, "ansi", issues, FixOptions {}, mut skipped)
+    assert plan.len() == 2 && skipped.overlap_conflict_blocked == 1
+    assert fix_apply(sql, plan, .None) == "SELECT 1; -- keep\nSELECT 2;\n"
+    let end = "SELECT 1 -- keep\n;"
+    let trailing = lint_source(end, "ansi", config, .None)
+    skipped = SkippedFixes {}
+    let both = fix_plan(end, "ansi", trailing, FixOptions {}, mut skipped)
+    assert both.len() == 2 && skipped.overlap_conflict_blocked == 0
+    assert fix_apply(end, both, .None) == "SELECT 1; -- keep\n"
+    let words = fix_config(["LINT_CV_006", "LINT_LT_001", "LINT_CP_001"])
+    assert fix_sql("SELECT 1 -- keep\n;select 2;", "ansi", words, FixOptions {}).sql ==
+        "SELECT 1; -- keep\nSELECT 2;"
+}
+
+test "CV06 respects inline separator spacing without deleting indentation after a move" {
+    let raw = r#"{"enabledRules":["CV06","ST12","LT01"],"ruleConfigs":{"layout":{"type":{
+        "statement_terminator":{"spacing_after":"mode"}
+    }}}}"#
+    for (after, gap) in [("touch", "\n\n"), ("touch:inline", "\n"), ("single:inline", "\n")] {
+        let config = std.json.Value.parse(raw.replace("mode", after))?
+        for (sql, expected) in [
+            ("SELECT 1 -- keep\n;  SELECT 2;", "SELECT 1; -- keep\n  SELECT 2;"),
+            ("SELECT 1 -- keep\n;\n  SELECT 2;", "SELECT 1; -- keep\n  SELECT 2;"),
+            ("SELECT 1;\n\n-- keep\n;  SELECT 2;", "SELECT 1;$gap-- keep\n  SELECT 2;"),
+            ("SELECT 1;  -- noqa: LT01\n;  SELECT 2;", "SELECT 1;  -- noqa: LT01\n  SELECT 2;"),
+        ] {
+            let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+            assert fixed.sql == expected && !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+        }
+    }
+}
+
+test "LT01 split gap edits cannot expose SQL to a comment when CV06 moves a terminator" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CV06","LT01","LT12"],"ruleConfigs":{"layout":{"type":{
+        "statement_terminator":{"spacing_after":"touch:inline"}
+    }}}}"#)?
+    for (gap, keep) in [("\n", "\n"), ("\r\n", "\r\n"), ("  \n", "\n"), ("\n\n", "\n\n")] {
+        let sql = "SELECT 1 -- keep\n;$gap  SELECT 2;"
+        let issues = lint_source(sql, "ansi", config, .None)
+        let skipped = SkippedFixes {}
+        let plan = fix_plan(sql, "ansi", issues, FixOptions {}, mut skipped)
+        let expected = "SELECT 1; -- keep$keep  SELECT 2;\n"
+        assert fix_apply(sql, plan, .None) == expected
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == expected
+    }
+}

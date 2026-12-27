@@ -1,0 +1,64 @@
+namespace flowscope
+
+test "Databricks notebook cells preserve SQL source ranges across foreign languages" {
+    let foreign = "%python\n# SQL is not parsed here\ns = 'unfinished; SELECT 1; /*\nprint('☃')\n\n"
+    let first = "SELECT '📔' AS note FROM a"
+    let second = "SELECT x % 2 FROM b"
+    let boundary = "-- COMMAND ----------\n"
+    let sql = "-- Databricks notebook source\n%sql\n$first\n\n$boundary$foreign$boundary%sql $second;"
+    lex_assert_split(sql, "databricks", [first.clone(), second.clone()])
+    let parsed = parse_sql_with_dialect(sql, "databricks")?
+    assert parsed.len() == 2
+    assert sql[parsed[0].span.start..parsed[0].span.end] == first
+    assert sql[parsed[1].span.start..parsed[1].span.end] == second
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "databricks" }, 0)
+    assert !result.summary.has_errors
+    assert result.nodes.any { n => n.label == "a" }
+    assert result.nodes.any { n => n.label == "b" }
+}
+
+test "only a known magic at the beginning of a Databricks cell suppresses SQL" {
+    let sep = "-- COMMAND ----------\r\n"
+    let first = "SELECT x\r\n%md, y%r, z % sql FROM t"
+    lex_assert_split("$sep%scala\r\n// ;\r\n$sep$first", "databricks", [first.clone()])
+    lex_assert_split("%run ./path; select * from invalid(", "databricks", [])
+    lex_assert_split("%uv pip install pkg\nx = 1;", "databricks", [])
+    lex_assert_split("%python\nSELECT (", "sparksql", ["%python\nSELECT ("])
+    lex_assert_split("SELECT 1;\n%r", "databricks", ["SELECT 1", "%r"])
+    assert (try parse_sql_with_dialect("%sql SELECT (", "databricks")).is_err()
+    assert (try parse_sql_with_dialect("%python_code\nSELECT 1", "databricks")).is_err()
+    assert (try parse_sql_with_dialect("%sql\nSELECT 1\n-- COMMAND ----------\nSELECT (", "databricks")).is_err()
+    assert parse_sql_with_dialect(first, "databricks")?.len() == 1
+    let literal = "SELECT 'a\n-- COMMAND ----------\n%python\nb' AS example"
+    lex_assert_split(literal, "databricks", [literal.clone()])
+}
+
+test "the ClickHouse lexer distinguishes pipe operators from separated arithmetic" {
+    let t = lex("FROM x |> WHERE i > 0", "clickhouse")
+    assert t.len() == 7 && t[2].text == "|>"
+    assert lex("a | > b", "clickhouse").len() == 4
+}
+
+test "Databricks completion, lint and fixes stay in the active SQL cell" {
+    let other = "%python\n  print('SELECT foo FROM bad ;')  \n# keep this   \n"
+    let sep = "-- COMMAND ----------\n"
+    let markdown = "-- MAGIC %md\n-- MAGIC line break  \n"
+    let prefix = "$other$sep$markdown$sep%sql\n"
+    let sql = "${prefix}SELECT  id FROM orders"
+    let foreign = completion_items(CompletionRequest { sql: sql.clone(), dialect: "databricks", cursor_offset: 21 })
+    assert !foreign.should_show && foreign.items.is_empty()
+    let eof = completion_items(CompletionRequest { sql: other.clone(), dialect: "databricks", cursor_offset: other.len() })
+    assert !eof.should_show
+    let query = completion_context(CompletionRequest { sql: sql.clone(), dialect: "databricks", cursor_offset: prefix.len() + 7 })
+    assert query.statement_span.start == prefix.len() && query.statement_index == 0
+    assert query.tables_in_scope.len() == 1
+    let config = std.json.Value.parse(r#"{"enabledRules": ["LT01", "LT02", "LT12", "LT13"]}"#)?
+    let issues = lint_document(sql, "databricks", config, statement_spans(sql, "databricks"), 0, .None)
+    assert issues.any { issue => issue.code == "LINT_LT_001" }
+    for issue in issues {
+        if issue.span is .Some(s) { assert s.start >= prefix.len() }
+    }
+    let fix = fix_sql(sql, "databricks", config, FixOptions { include_unsafe: true })
+    assert fix.sql == "${prefix}SELECT id FROM orders\n"
+    assert fix_sql(other, "databricks", .Null, FixOptions { include_unsafe: true }).sql == other
+}

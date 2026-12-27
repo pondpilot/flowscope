@@ -1,0 +1,74 @@
+namespace flowscope
+
+// An intermediate pipe set exposes a single ordered row to later stages.
+// Compute name intersections from the resolved operands, since EXTEND,
+// RENAME and nested pipelines may have changed the projected names.
+priv fn query_pipe_set_output(mut ctx: Context, t: Vec<Token>, stage: Span, op: Span, offset: u64,
+                               sink: Option<str>, pending: u64) {
+    query_clause_queries(mut ctx, t, QueryRange { start: op.start + 1, end: op.end }, sink)
+    if !(t[op.end - 1].upper is "NAME" | "CORRESPONDING" | ")") {
+        query_pipe_positional(mut ctx, t, stage, op.end, offset, sink, pending)
+        return
+    }
+    let common = t[stage.start].word("INNER") || stage.start == op.start &&
+        t[op.end - 1].word("CORRESPONDING") && !t[op.end - 2].word("STRICT")
+    let restricted = common || t[stage.start].word("LEFT")
+    let selected: Set<str> = []
+    if restricted {
+        for i in offset..ctx.query_columns.len() { let _ = selected.insert(ctx.query_columns[i].name.clone()) }
+    }
+    for operand in query_pipe_operands(t, op.end, stage.end) {
+        let first = ctx.query_columns.len()
+        query_visit(mut ctx, t, operand.start, operand.end, sink, [], true)
+        if common {
+            let names: Set<str> = []
+            for i in first..ctx.query_columns.len() { let _ = names.insert(ctx.query_columns[i].name.clone()) }
+            selected = query_common_names(selected, names)
+        }
+    }
+    // Repeated fields of named branches already share a graph node.
+    // Retain the first position unless an explicit list orders the fields.
+    let fields = ctx.query_columns.slice(offset, ctx.query_columns.len())
+    ctx.query_columns.truncate(offset)
+    if t[op.end - 1].text == ")" {
+        let open = query_after_hint(t, op.start + 1, op.end, "bigquery")
+        while open < op.end && t[open].text != "(" { open += 1 }
+        let columns: Map<str, OutputColumn> = []
+        for field in move fields { columns.insert(field.name.clone(), move field) }
+        for name in rel_alias_columns(t, open, op.end, "bigquery") {
+            if columns.remove(normalize_identifier(ctx.reg, name)) is .Some(field) {
+                ctx.query_columns.push(move field)
+            }
+        }
+    } else {
+        let seen: Set<str> = []
+        for field in move fields {
+            if restricted && !selected.contains(field.name) { continue }
+            if seen.insert(field.node_id.clone()) { ctx.query_columns.push(move field) }
+        }
+    }
+}
+
+// Positional operands feed the first input's slots without exposing their
+// local aliases. A partially expanded star does not establish row width.
+priv fn query_pipe_positional(mut ctx: Context, t: Vec<Token>, stage: Span, first: u64, offset: u64,
+                               sink: Option<str>, pending: u64) {
+    let partial = sink is .Some(id) && ctx.wildcards.view_of()[pending..].any { star => star.target_id == id }
+    let width = if partial { 0 } else { ctx.query_columns.len() - offset }
+    let names: Vec<str> = if partial { [] } else { query_output_names(ctx, offset) }
+    for operand in query_pipe_operands(t, first, stage.end) {
+        if !names.is_empty() && query_fixed_result(t, operand, names.len(), "bigquery") {
+            query_visit(mut ctx, t, operand.start, operand.end, sink, [], true, names)
+        } else {
+            let before = ctx.wildcards.len()
+            let right = rel_derived_query(mut ctx, t, operand.start, operand.end, .None)
+            if width > 0 && width == right.columns.len() &&
+                !(ctx.wildcards.view_of()[before..].any { star => star.target_id == right.id }) {
+                for i in 0..width {
+                    let id = ctx.query_columns[offset + i].node_id.clone()
+                    column_flow(mut ctx, right.columns[i].node_id, id, .None, false)
+                }
+            } else if sink is .Some(owner) { column_flow(mut ctx, right.id, owner, .None, true) }
+        }
+    }
+}

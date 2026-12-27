@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "RF03 tracks output names for consistency without qualifying the alias" {
+    let rule = "LINT_RF_003"
+    let opts = r#"{"RF03":{"force_enable":true}}"#
+    for d in ["postgres", "mysql", "bigquery", "databricks"] {
+        let first = "SELECT x AS x, a.y FROM t AS a"
+        let transition = lint_test_findings(first, d, rule, opts)?
+        assert transition.len() == 1 && transition[0].span == .Some(Span { start: 15, end: 18 })
+        assert transition[0].autofix.is_none()
+        let later = "SELECT a.y, x AS x, z FROM t AS a"
+        assert lint_test_findings(later, d, rule, opts)?.is_empty()
+        let earlier = "SELECT z, x AS x, a.y FROM t AS a"
+        let edits = lint_test_findings(earlier, d, rule, opts)?
+        assert edits.len() == 2 && rf_test_fix(earlier, edits, rule) == "SELECT a.z, x AS x, a.y FROM t AS a"
+    }
+}
+
+test "Spark hint identifiers retain their byte positions and never receive edits" {
+    let prefer = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let never = r#"{"AL07":{"force_enable":true}}"#
+    let rule = "LINT_RF_006"
+    let prefix = "SELECT 'é';\r\n"
+    let sql = "$prefix SELECT /*+ BROADCAST(db.src), MERGE(`other table`) */ k FROM tab AS src"
+    for d in ["sparksql", "databricks"] {
+        let issues = lint_test_findings(sql, d, rule, prefer)?
+        assert issues.len() == 5 && issues[0].statement_index == .Some(1)
+        let db = sql.find("db.src")?
+        assert issues[0].span == .Some(Span { start: db, end: db + 2 })
+        assert issues[1].span == .Some(Span { start: db + 3, end: db + 6 })
+        let special = lint_test_findings(sql, d, "LINT_RF_005")?
+        let at = sql.find("`other table`")?
+        assert special.len() == 1 && special[0].span == .Some(Span { start: at, end: at + 13 })
+        let hinted = "SELECT /*+ BROADCAST(src) */ k FROM tab AS src"
+        let unused = lint_test_findings(hinted, d, "LINT_AL_005")?
+        assert unused.len() == 1 && unused[0].autofix.is_none()
+        let named = lint_test_findings(hinted, d, "LINT_AL_007", never)?
+        assert named.len() == 1 && named[0].autofix.is_none()
+        let ordinary = "SELECT /* BROADCAST(src) */ k FROM tab AS src"
+        let remove = lint_test_findings(ordinary, d, "LINT_AL_005")?
+        assert remove.len() == 1 && al_test_fix(ordinary, remove[0]) == "SELECT /* BROADCAST(src) */ k FROM tab"
+        let plain = "SELECT /*+ BROADCAST(`SRC`) */ src.k FROM tab AS src"
+        let diagnostic = lint_test_findings(plain, d, rule)?
+        assert diagnostic.len() == 1 && diagnostic[0].autofix.is_none()
+    }
+}
+
+test "MySQL derived rows retain required aliases in AL05 edits" {
+    let sql = "SELECT x FROM (VALUES ROW (1)) v"
+    assert parse_sql_with_dialect(sql, "mysql")?.len() == 1
+    assert (try parse_sql_with_dialect("SELECT x FROM (VALUES ROW (1))", "mysql")).is_err()
+    let issues = lint_test_findings(sql, "mysql", "LINT_AL_005")?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let lint_only = "SELECT x FROM (VALUES (1)) v"
+    let alias = lint_test_findings(lint_only, "mysql", "LINT_AL_005")?
+    assert alias.len() == 1 && al_test_fix(lint_only, alias[0]) == "SELECT x FROM (VALUES (1))"
+}
+
+test "A lint-only T-SQL grouped join alias does not supply a native qualification edit" {
+    let sql = "SELECT k FROM (t JOIN g ON t.id=g.id) v"
+    let qualify = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let refs = lint_test_findings(sql, "mssql", "LINT_RF_003", qualify)?
+    assert refs.len() == 1 && refs[0].autofix.is_none()
+    let mixed = lint_test_findings(sql, "mssql", "LINT_RF_003")?
+    assert mixed.len() == 2 && mixed[0].autofix.is_none() && mixed[1].autofix.is_none()
+    assert mixed[1].span == .Some(Span { start: 27, end: 31 })
+    assert lint_test_findings(sql, "mssql", "LINT_RF_002")?.is_empty()
+    let missing = lint_test_findings(sql, "mssql", "LINT_RF_001")?
+    assert missing.len() == 1 && missing[0].span == .Some(Span { start: 32, end: 33 })
+    let style = lint_test_findings(sql, "mssql", "LINT_AL_001")?
+    assert style.len() == 1 && style[0].autofix.is_none()
+    let alias = lint_test_findings(sql, "mssql", "LINT_AL_005")?
+    assert alias.len() == 1 && al_test_fix(sql, alias[0]) == "SELECT k FROM (t JOIN g ON t.id=g.id)"
+    let batch = "SELECT k FROM (t AS t1 JOIN g AS g1 ON t1.id=g1.id) proc_name"
+    assert lint_test_findings(batch, "mssql", "LINT_AL_001")?.is_empty()
+}

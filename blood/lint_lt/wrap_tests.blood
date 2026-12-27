@@ -1,0 +1,297 @@
+namespace flowscope
+
+test "LT05 distinguishes PostgreSQL rule events and their data changes" {
+    let config = fix_config(["LINT_LT_002", "LINT_LT_005"])
+    let prefix = "CREATE RULE log1 AS ON UPDATE TO orders DO ALSO"
+    for (command, wrapped) in [
+        ("INSERT INTO audit_log (id) VALUES (new.id);", "INSERT INTO\n    audit_log (id)\nVALUES (new.id);"),
+        ("UPDATE audit_log SET total = total + 1 WHERE id = new.id;", "UPDATE audit_log SET\n    total = total + 1\nWHERE id = new.id;"),
+        ("DELETE FROM old_orders WHERE old_orders.id = new.id;", "DELETE FROM old_orders\nWHERE old_orders.id = new.id;"),
+    ] {
+        let fixed = "$prefix $wrapped"
+        assert fix_sql("$prefix $command", "postgres", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "postgres", config, FixOptions {}).changed
+    }
+}
+
+test "LT05 keeps closing labels with complete MySQL loop terminators" {
+    let config = fix_config(["LINT_LT_002", "LINT_LT_005"])
+    for dialect in ["mysql", "mariadb"] {
+        for (head, end) in [
+            ("iteration: LOOP SELECT 1; ITERATE iteration; LEAVE iteration;", "END LOOP iteration;"),
+            ("mylabel: WHILE counter < 10 DO SELECT 111; SELECT 222; SELECT 333;", "END WHILE mylabel;"),
+            ("mylabel: REPEAT SELECT 1; SELECT 22222; SELECT 333333;", "UNTIL counter > 10 END REPEAT mylabel;"),
+        ] {
+            let fixed = "$head\n$end"
+            assert fix_sql("$head $end", dialect, config, FixOptions {}).sql == fixed
+            assert fix_sql(fixed, dialect, config, FixOptions {}).sql == fixed
+        }
+    }
+}
+
+test "LT05 wraps Snowflake options and PostgreSQL rule actions at their own margins" {
+    let config = fix_config(["LINT_LT_002", "LINT_LT_005"])
+    for (dialect, header, body) in [
+        ("snowflake", "CREATE USER IF NOT EXISTS staff_reader", "    DEFAULT_ROLE = STAFF_VIEWER DEFAULT_WAREHOUSE = ANALYTICS;"),
+        ("snowflake", "CREATE OR REPLACE FILE FORMAT analytics.file_format", "    TYPE = CSV SKIP_HEADER = 1 FIELD_DELIMITER = '|';"),
+        ("snowflake", "CREATE TEMPORARY STAGE ops.public.ext_stage", "    URL = 's3://my-bucket/files' FILE_FORMAT = (TYPE = JSON);"),
+        ("postgres", "CREATE OR REPLACE RULE report_lookup AS ON SELECT TO report_view DO INSTEAD", "SELECT 2 AS a;"),
+        ("mysql", "ANALYZE NO_WRITE_TO_BINLOG TABLE some_table UPDATE HISTOGRAM ON some_col1,", "some_col2;"),
+        ("redshift", "DETACH RLS POLICY access_policy ON public.orders FROM ROLE analyst,", "ROLE senior_analyst;"),
+    ] {
+        let sql = "$header ${body.trim_start()}"
+        let fixed = "$header\n$body"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert fix_sql(fixed, dialect, config, FixOptions {}).sql == fixed
+    }
+}
+
+test "LT05 wraps arguments across lines without adding blank lines at trailing commas" {
+    let config = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":45}}"#)?
+    lt_check_reflow("SELECT\n    concat('the first long text parameter', a, b,\n           x, y) AS long_text\nFROM src;",
+        "SELECT\n    concat(\n        'the first long text parameter',\n        a,\n        b,\n           x, y) AS long_text\nFROM src;",
+        "postgres", config, "LINT_LT_005")
+    let sql = "RAISERROR ('Error with lots of arguments %a %b %c %d', 16, 1,\r\n        @foo,\r\n        @bar);"
+    let fixed = "RAISERROR (\r\n    'Error with lots of arguments %a %b %c %d',\r\n    16,\r\n    1,\r\n        @foo,\r\n        @bar);"
+    assert lt_fixed(sql, lt_test_rule(sql, "mssql", config, "LINT_LT_005")) == fixed
+}
+
+test "LT05 does not split a BETWEEN pair or a type conversion at an alias keyword" {
+    let config = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":44}}"#)?
+    let range = "SELECT COUNT(*) FROM t WHERE datum\n    BETWEEN '2024-01-01'::timestamp AND '2025-03-01'::timestamp"
+    let sql = "$range AND x > 3;"
+    assert lt_fixed(sql, lt_test_rule(sql, "postgres", config, "LINT_LT_005")) == "$range\n    AND x > 3;"
+    let cast = "SELECT CAST(some_really_long_preferred_value AS STRING) AS result"
+    let fixed = "SELECT\n    CAST(\n        some_really_long_preferred_value AS STRING\n    ) AS result"
+    assert lt_fixed(cast, lt_test_rule(cast, "bigquery", config, "LINT_LT_005")) == fixed
+    assert lt_fixed(fixed, lt_test_rule(fixed, "bigquery", config, "LINT_LT_005")) == fixed
+}
+
+test "LT05 separates result columns from arguments and table offsets from their aliases" {
+    let config = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":50}}"#)?
+    lt_check_reflow("SELECT stack(2, 'A', 10, 'B', 20) AS (col0,col1,col2);",
+        "SELECT\n    stack(2, 'A', 10, 'B', 20)\n        AS (col0,col1,col2);", "hive", config, "LINT_LT_005")
+    lt_check_reflow("SELECT * FROM UNNEST(ARRAY_REVERSE(orders)) AS item WITH OFFSET AS pos",
+        "SELECT *\nFROM\n    UNNEST(ARRAY_REVERSE(orders))\n        AS item\n    WITH OFFSET AS pos",
+        "bigquery", config, "LINT_LT_005")
+}
+
+test "LT05 separates trigger bodies and language handlers from their headers" {
+    let config = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":52}}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        lt_check_reflow("CREATE TRIGGER t AFTER DELETE ON log FOR EACH ROW DELETE FROM t2;",
+            "CREATE TRIGGER t AFTER DELETE ON log FOR EACH ROW\n    DELETE FROM t2;", dialect, config, "LINT_LT_005")
+    }
+    lt_check_reflow("CREATE PROCEDURAL LANGUAGE lang HANDLER h INLINE helper VALIDATOR validator;",
+        "CREATE PROCEDURAL LANGUAGE lang\n    HANDLER h INLINE helper VALIDATOR validator;", "postgres", config, "LINT_LT_005")
+}
+
+test "LT05 preserves directive placement and inline comment order" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"max_line_length":40},"indentation":{"trailing_comments":"after"}}}"#)?
+    let body = "SELECT a /* field */ FROM t"
+    lt_check_reflow("$body -- descriptive comment", "$body\n-- descriptive comment", "ansi", cfg, "LINT_LT_005")
+    for note in ["-- noqa: LT02", "-- sqlfluff:indentation", "-- fmt: off", "--+ join_order(t)"] {
+        let sql = "SELECT some_pretty_long_name FROM t $note"
+        assert lt_fixed(sql, lt_test_rule(sql, "ansi", cfg, "LINT_LT_005")) == sql
+    }
+}
+
+test "LT05 wraps outside an expression continued from a previous line" {
+    let config = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":60}}"#)?
+    lt_check_reflow("SELECT\n  (a * w +\n   count1 * bits[OFFSET(4)] + count2 * bits[OFFSET(5)]) / audience_size AS ratio\nFROM sample",
+        "SELECT\n  (a * w +\n   count1 * bits[OFFSET(4)] + count2 * bits[OFFSET(5)])\n   / audience_size AS ratio\nFROM sample",
+        "bigquery", config, "LINT_LT_005")
+    lt_check_reflow("SELECT\n    SUM(\n        subtotal * 2 + tax_cost * 8 + freight_cost) AS amount_total\nFROM sales;",
+        "SELECT\n    SUM(\n        subtotal * 2 + tax_cost * 8 + freight_cost)\n        AS amount_total\nFROM sales;",
+        "postgres", config, "LINT_LT_005")
+    let narrow = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":46}}"#)?
+    lt_check_reflow("SELECT\n    SUM(\n        subtotal * 2 + tax_cost * 8 + freight_cost) / items AS avg_bo\nFROM sales;",
+        "SELECT\n    SUM(\n        subtotal * 2\n        + tax_cost * 8\n        + freight_cost\n        )\n        / items AS avg_bo\nFROM sales;",
+        "postgres", narrow, "LINT_LT_005")
+}
+
+test "LT05 comment options keep escaped delimiters inside quoted names" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"max_line_length":19,"ignore_comment_clauses":true}}}"#)?
+    for dialect in ["bigquery", "clickhouse"] {
+        let sql = r"SELECT `col\` -- long name here`"
+        let projected = lt_projected_tokens(sql, sql, dialect)
+        assert projected.len() == 2 && projected[1].kind == "quoted" && projected[1].end == sql.len()
+        for input in [sql, "{#short#}\n$sql", "SELECT `a\ncolumn with a very long name`"] {
+            let marked = LintInput {
+                sql: input.clone(), dialect: dialect.clone(), tokens: lex(input, dialect), config: config.clone(),
+                spans: [Span { start: 0, end: input.len() }]
+            }
+            let issues: Vec<Issue> = []
+            lt_long_lines(marked, mut issues)
+            if input.contains("column with") { assert issues.is_empty() }
+            else { assert issues.len() == 1 }
+        }
+        assert lt_test_rule("SELECT 1 -- long comment here", dialect, config, "LINT_LT_005").is_empty()
+    }
+}
+
+test "LT05 suspends BigQuery type layout inside field options" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":60}}}"#)?
+    lt_check_reflow("CREATE TABLE t (v ARRAY<STRUCT<x STRING OPTIONS (k = IF(a > 2, b >> 1, 0)), y INT64>>)",
+        "CREATE TABLE t (\n    v ARRAY<\n        STRUCT<\n            x STRING OPTIONS (k = IF(a > 2, b >> 1, 0)),\n            y INT64\n        >\n    >\n)",
+        "bigquery", config, "LINT_LT_005")
+    lt_check_reflow("CREATE TABLE t (v STRUCT<x STRUCT<>, y INT64, z ARRAY<STRING>>)",
+        "CREATE TABLE t (\n    v STRUCT<x STRUCT<>, y INT64, z ARRAY<STRING>>\n)",
+        "bigquery", config, "LINT_LT_005")
+}
+
+test "LT05 keeps aggregate limits, window clauses and implicit aliases distinct" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":55}}}"#)?
+    lt_check_reflow("SELECT ARRAY_CONCAT_AGG(x ORDER BY y LIMIT 5) OVER (PARTITION BY z) AS array_concat_agg FROM t",
+        "SELECT\n    ARRAY_CONCAT_AGG(x ORDER BY y LIMIT 5\n    ) OVER (PARTITION BY z) AS array_concat_agg\nFROM t",
+        "bigquery", config, "LINT_LT_005")
+    lt_check_reflow("SELECT DATEADD(MS, PARSE_JSON($1):EVENT, 12345) EVENT_TIMESTAMP FROM t",
+        "SELECT\n    DATEADD(MS, PARSE_JSON($1):EVENT, 12345)\n        EVENT_TIMESTAMP\nFROM t",
+        "snowflake", config, "LINT_LT_005")
+    lt_check_reflow("SELECT listagg(value, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY value) csv_value",
+        "SELECT\n    listagg(value, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY value)\n        csv_value",
+        "trino", .Null, "LINT_LT_005")
+    lt_check_reflow("SELECT * FROM a JOIN b JOIN c JOIN d, e AS destination JOIN g JOIN h, baz AS buzz;",
+        "SELECT *\nFROM a\nJOIN b\nJOIN c\nJOIN d\n, e AS destination\nJOIN g\nJOIN h\n, baz AS buzz;",
+        "ansi", config, "LINT_LT_005")
+}
+
+test "LT05 uses separate margins for T-SQL control statements and declarations" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":54}}}"#)?
+    let source = "IF NOT EXISTS(SELECT * FROM sys.indexes WHERE name='idx_something_long') SELECT 1"
+    // With LT02 active, let it settle the condition's margin before
+    // reflowing the subquery. LT05 alone can break the whole line.
+    let edits = lt_test_rule(source, "mssql", config, "LINT_LT_005")
+    assert lt_fixed(source, edits) == "IF\n    NOT EXISTS(SELECT * FROM sys.indexes WHERE name='idx_something_long')\n    SELECT 1"
+    let only = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":54}}"#)?
+    lt_check_reflow(source,
+        "IF\n    NOT EXISTS(\n        SELECT *\n        FROM sys.indexes\n        WHERE name='idx_something_long'\n    )\n    SELECT 1",
+        "mssql", only, "LINT_LT_005")
+    let narrow = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":35}}}"#)?
+    lt_check_reflow("DECLARE @x int = 134566 + 14560 * 898466;",
+        "DECLARE\n    @x int\n    = 134566 + 14560 * 898466;", "mssql", narrow, "LINT_LT_005")
+}
+
+test "LT05 keeps DELETE targets with their own dialect header" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":65}}}"#)?
+    lt_check_reflow("DELETE LOW_PRIORITY QUICK IGNORE FROM t1, t2 USING t1 JOIN t2 WHERE t1.x = t2.x;",
+        "DELETE LOW_PRIORITY QUICK IGNORE FROM t1, t2 USING t1\nJOIN t2\nWHERE t1.x = t2.x;",
+        "mysql", cfg, "LINT_LT_005")
+    lt_check_reflow("DELETE FROM core.reg_subject WHERE id_subject IN (SELECT id_subject FROM idm.reg_subject);",
+        "DELETE\nFROM core.reg_subject\nWHERE id_subject IN (SELECT id_subject FROM idm.reg_subject);",
+        "oracle", .Null, "LINT_LT_005")
+    // Nested query layout uses its new margin on the second pass.
+    let source = "DELETE FROM core.reg_subject dst WHERE EXISTS (SELECT 1 FROM idm.reg_subject src WHERE src.id_subject = dst.id_subject);"
+    let config = fix_config(["LINT_LT_005"])
+    let fixed = fix_sql(source, "oracle", config, FixOptions {})
+    assert fixed.sql == "DELETE\nFROM core.reg_subject dst\nWHERE\n    EXISTS (\n        SELECT 1 FROM idm.reg_subject src WHERE src.id_subject = dst.id_subject\n    );"
+    assert fix_sql(fixed.sql, "oracle", config, FixOptions {}).sql == fixed.sql
+}
+
+test "LT05 separates COPY query dedents from later option groups" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":60}}}"#)?
+    lt_check_reflow("COPY (SELECT NOW()) TO 'out.parquet' WITH (FORMAT CSV, HEADER TRUE);",
+        "COPY (SELECT NOW()) TO 'out.parquet' WITH (\n    FORMAT CSV, HEADER TRUE\n);", "duckdb", cfg, "LINT_LT_005")
+    lt_check_reflow("COPY (SELECT x FROM src) TO 'out.parquet' WITH (FORMAT CSV, HEADER TRUE);",
+        "COPY (SELECT x FROM src\n) TO 'out.parquet' WITH (FORMAT CSV, HEADER TRUE);", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("COPY (SELECT x FROM src WHERE id = 1) TO 'out.parquet' WITH (FORMAT CSV, HEADER TRUE);",
+        "COPY (\n    SELECT x FROM src WHERE id = 1\n) TO 'out.parquet' WITH (FORMAT CSV, HEADER TRUE);",
+        "postgres", cfg, "LINT_LT_005")
+}
+
+test "LT05 wraps nested type groups without changing the byte positions of adjacent closers" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":60}}}"#)?
+    lt_check_reflow("CREATE TABLE t (x STRUCT<a: int, b: ARRAY<double precision>, c: UNIONTYPE<string, decimal(10, 2)>>, y STRING)",
+        "CREATE TABLE t (\n    x STRUCT<\n        a: int,\n        b: ARRAY<double precision>,\n        c: UNIONTYPE<string, decimal(10, 2)>\n    >,\n    y STRING\n)",
+        "hive", cfg, "LINT_LT_005")
+}
+
+test "LT05 wraps the body of a dialect clause after its final keyword" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":60}}}"#)?
+    lt_check_reflow("SELECT * FROM staff PREFERRING HIGH salary PRIOR TO LOW cost PARTITION BY location;",
+        "SELECT *\nFROM staff\nPREFERRING HIGH salary PRIOR TO LOW cost PARTITION BY\n    location;",
+        "exasol", cfg, "LINT_LT_005")
+    lt_check_reflow("SELECT * FROM (SELECT [1] AS arr) AS t1 ARRAY JOIN arr AS x, arr2 AS y, arr3 AS z;",
+        "SELECT *\nFROM (SELECT [1] AS arr) AS t1 ARRAY JOIN\n    arr AS x, arr2 AS y, arr3 AS z;",
+        "clickhouse", cfg, "LINT_LT_005")
+}
+
+test "LT05 wraps the last bracket group reachable before the margin" {
+    lt_check_reflow(
+        "CREATE CAST (sch.udt_1 AS sch.udt_2) WITH FUNCTION sch.fname(sch.udt_1, sch.udt_2) FOR sch.udt_3;",
+        "CREATE CAST (sch.udt_1 AS sch.udt_2) WITH FUNCTION sch.fname(\n    sch.udt_1, sch.udt_2\n) FOR sch.udt_3;",
+        "ansi", .Null, "LINT_LT_005")
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":45}}}"#)?
+    lt_check_reflow("CREATE TABLE t (a int, b int) WITH (fillfactor = 80)",
+        "CREATE TABLE t (a int, b int) WITH (\n    fillfactor = 80\n)", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("CREATE TABLE 表 (α int, β int) WITH (fillfactor = 80)",
+        "CREATE TABLE 表 (α int, β int) WITH (\n    fillfactor = 80\n)", "postgres", cfg, "LINT_LT_005")
+}
+
+test "LT05 separates query bodies from statement headers and respects SQL operators" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":45}}}"#)?
+    lt_check_reflow("CREATE OR REPLACE VIEW sales AS SELECT account, amount FROM orders;",
+        "CREATE OR REPLACE VIEW sales AS\nSELECT account, amount\nFROM orders;", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("INSERT INTO sales (account, amount) SELECT id, amount FROM orders;",
+        "INSERT INTO sales (account, amount)\nSELECT id, amount\nFROM orders;", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("DELETE FROM sales WHERE account_id = 1 AND amount > 2",
+        "DELETE FROM sales\nWHERE account_id = 1 AND amount > 2", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("SELECT a IS DISTINCT FROM b AS unequal FROM orders",
+        "SELECT a IS DISTINCT FROM b AS unequal\nFROM orders", "postgres", cfg, "LINT_LT_005")
+}
+
+test "LT05 keeps DDL keywords and client command lines intact" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":40}}}"#)?
+    for sql in [
+        "CREATE USER owner WITH CONNECTION LIMIT 100 PASSWORD 'password'",
+        "CREATE SEQUENCE invoice_id AS INTEGER START WITH 10 INCREMENT BY 2",
+        "REVOKE SELECT ON project.transactions FROM ROLE auditors",
+        "\\copy some_table (some_col, another_col) FROM 'some_path.csv'",
+    ] {
+        let issues = lt_test_rule(sql, "postgres", cfg, "LINT_LT_005")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+}
+
+test "LT05 separates query clauses without splitting temporal qualifiers" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":45}}}"#)?
+    for (dialect, sql, fixed) in [
+        ("duckdb", "FROM customer SELECT customer_key, COUNT(*) GROUP BY customer_key;",
+            "FROM customer\nSELECT customer_key, COUNT(*)\nGROUP BY customer_key;"),
+        ("hive", "SELECT key FROM sales DISTRIBUTE BY key SORT BY key ASC",
+            "SELECT key\nFROM sales\nDISTRIBUTE BY key\nSORT BY key ASC"),
+        ("mssql", "SELECT * FROM t CROSS APPLY some_table_fn(t.a) AS p",
+            "SELECT *\nFROM t\nCROSS APPLY some_table_fn(t.a) AS p"),
+        ("mysql", "SELECT id FROM tbl WHERE id > 5 LIMIT 1 FOR UPDATE SKIP LOCKED;",
+            "SELECT id\nFROM tbl\nWHERE id > 5\nLIMIT 1\nFOR UPDATE SKIP LOCKED;"),
+        ("oracle", "SELECT * FROM t AS OF TIMESTAMP TO_TIMESTAMP('2020-01-01', 'YYYY-MM-DD');",
+            "SELECT *\nFROM\n    t AS OF TIMESTAMP TO_TIMESTAMP(\n        '2020-01-01', 'YYYY-MM-DD'\n    );"),
+    ] {
+        lt_check_reflow(sql, fixed, dialect, cfg, "LINT_LT_005")
+    }
+}
+
+test "LT05 breaks a data change before its values or action" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":45}}}"#)?
+    lt_check_reflow("INSERT INTO t (a, b) VALUES (123, 'a very long field')",
+        "INSERT INTO t (a, b) VALUES\n    (123, 'a very long field')", "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("DELETE LOW_PRIORITY QUICK IGNORE t FROM t WHERE t.id = 1",
+        "DELETE LOW_PRIORITY QUICK IGNORE t\nFROM t\nWHERE t.id = 1", "mysql", cfg, "LINT_LT_005")
+    lt_check_reflow("INSERT INTO tbl VALUES (1, 52), (1, 62) ON CONFLICT DO UPDATE SET j = EXCLUDED.j;",
+        "INSERT INTO tbl VALUES (1, 52), (1, 62) ON CONFLICT DO UPDATE\n    SET j = EXCLUDED.j;",
+        "postgres", .Null, "LINT_LT_005")
+    lt_check_reflow("MERGE INTO dst USING src ON dst.id = src.id WHEN MATCHED THEN UPDATE SET n = src.n;",
+        "MERGE INTO dst USING src ON dst.id = src.id WHEN MATCHED THEN\n    UPDATE SET n = src.n;",
+        "snowflake", .Null, "LINT_LT_005")
+}
+
+test "LT05 breaks expressions inside generated columns and long assignment operands" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":45}}}"#)?
+    lt_check_reflow("CREATE TABLE my_schema.example (a INT GENERATED ALWAYS AS (123 + 456) STORED)",
+        "CREATE TABLE my_schema.example (\n    a INT GENERATED ALWAYS AS (\n        123 + 456\n    ) STORED\n)",
+        "postgres", cfg, "LINT_LT_005")
+    lt_check_reflow("SET a = some_long_function_name(first_col, second_col);",
+        "SET a\n= some_long_function_name(\n    first_col, second_col\n);", "snowflake", cfg, "LINT_LT_005")
+    lt_check_reflow("SELECT the_text_column::tsvector @@ 'cat & dog'::tsquery FROM t",
+        "SELECT\n    the_text_column::tsvector\n    @@ 'cat & dog'::tsquery\nFROM t", "postgres", cfg, "LINT_LT_005")
+}

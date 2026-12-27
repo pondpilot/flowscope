@@ -1,0 +1,122 @@
+namespace flowscope
+
+test "DuckDB qualified stars are single identifiers across stored and ad hoc expressions" {
+    for (sql, kind) in [
+        ("SELECT t.* FROM catalog.main.tbl AS t", "SELECT"),
+        ("SELECT \"catalog.t\".* FROM tbl AS \"catalog.t\"", "SELECT"),
+        ("SELECT COLUMNS(t.* EXCLUDE (a)), count(t.*), f(COLUMNS(t.*)) FROM db.main.tbl t", "SELECT"),
+        ("SELECT t.* RENAME (x AS a), t.* REPLACE (x + 1 AS x), t.* LIKE 'id%' FROM tbl t", "SELECT"),
+        ("SELECT \"left\".*, \"select\".*, CURRENT_TIMESTAMP.*, EXISTS.* FROM t", "SELECT"),
+        ("SELECT t.*+1, t.*::INT, t.*[1], t.*.a, (t.*).b, f(s).a FROM t", "SELECT"),
+        ("SELECT t.* = 1, t.*/*note*/=1, t.*+-1, (t.*)||s FROM t", "SELECT"),
+        ("SELECT *COLUMNS(t.*), COLUMNS(t.*) FROM (SELECT 1 AS id) t", "SELECT"),
+        ("SELECT EXISTS(SELECT 1), EXISTS.func(x), EXISTS.ty 'x' FROM t", "SELECT"),
+        ("CREATE TABLE t(s STRUCT(a INT), y AS (s.*), CHECK (s.*), z INT DEFAULT (s.*))", "CREATE_TABLE"),
+        ("CREATE TABLE t(s INT, y AS (f(\"left\".*)), CHECK (current_date.*))", "CREATE_TABLE"),
+        ("CREATE VIEW v AS SELECT t.* FROM db.main.tbl t", "CREATE_VIEW"),
+        ("UPDATE t SET s = 1 RETURNING t.*", "UPDATE"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT 't'.* FROM t",
+        "SELECT FALSE.* FROM t",
+        "SELECT LEFT.* FROM t",
+        "SELECT unnest(table.*) FROM t",
+        "SELECT t.a.* FROM t",
+        "SELECT count(s.t.*) FROM s.t",
+        "SELECT COLUMNS((t).*) FROM t",
+        "SELECT (t).* FROM t",
+        "SELECT t[1].* FROM t",
+        "SELECT t.*.* FROM t",
+        "SELECT t.*=1 FROM t",
+        "SELECT t.*+~1 FROM t",
+        "SELECT f(t.*||x) FROM t",
+        "CREATE TABLE t (x INT, CHECK (t.*!=1))",
+        "SELECT f().* FROM t",
+        "SELECT EXISTS() FROM t",
+        "SELECT EXISTS.",
+        "SELECT EXISTS(.x) FROM t",
+        "CREATE TABLE t(s INT, y AS (LEFT.*))",
+        "CREATE TABLE t(s INT, y AS (f((s).*)))",
+        "CREATE TABLE t(s INT, CHECK (s.a.*))",
+        "CREATE TABLE t(s INT DEFAULT (s.a.*))",
+        "CREATE VIEW v AS SELECT db.main.t.* FROM db.main.t",
+        "DELETE FROM t RETURNING main.t.*",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB grouped and multipart wildcard qualifiers use the SQLFluff retry" {
+    for sql in [
+        "SELECT a.b.* FROM a.b", "SELECT (t).* FROM t", "SELECT COLUMNS(db.main.t.*) FROM db.main.t",
+        "SELECT t.*=1 FROM t", "SELECT t.*||x FROM t",
+        "SELECT a.b.* EXCLUDE (x) FROM a.b", "SELECT \"db\".\"tbl\".* FROM \"db\".\"tbl\"",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        let _ = parse_sql_input(sql, "duckdb", true)?
+    }
+    check_val_accept("SELECT db.t.* FROM db.t", "postgres")
+    check_val_accept("SELECT db.t.* FROM db.t", "mysql")
+    check_val_accept("SELECT db.t.* FROM db.t", "sparksql")
+}
+
+test "DuckDB distinguishes replacement aliases from outer projection and cast aliases" {
+    for sql in [
+        "SELECT * REPLACE (1 AS a) AS x FROM t",
+        "SELECT t.* REPLACE (x + 1 AS x, y AS z,) AS result FROM t",
+        "SELECT * REPLACE (s.as AS \"as\") AS \"new\" FROM t",
+        "SELECT * REPLACE (s.as) AS x, * REPLACE (n+1)::INT AS n FROM t",
+        "SELECT * REPLACE (x)[1] AS y, * REPLACE (x).a AS b FROM t",
+        "SELECT * REPLACE (x) + 1 AS x, * REPLACE (x AS y) + 1 FROM t",
+        "SELECT * REPLACE (SELECT x AS z FROM src) AS y FROM t",
+        "SELECT * REPLACE ((SELECT 1) AS x) AS alias FROM t",
+        "SELECT CAST(* REPLACE (1 AS a) AS VARCHAR) FROM t",
+        "SELECT CAST(t.* REPLACE (CAST(a AS INT) AS a) AS VARCHAR) FROM t",
+        "CREATE VIEW v AS SELECT * REPLACE (1 AS a) AS result FROM src",
+    ] { check_val_accept(sql, "duckdb") }
+    for sql in [
+        "SELECT * REPLACE (x AS) AS z FROM t",
+        "SELECT * REPLACE (1 AS a) AS FROM t",
+        "SELECT * REPLACE (x)+1 FROM t",
+        "SELECT * REPLACE (x,y AS a) AS z FROM t",
+        "SELECT * REPLACE (x AS a, y) AS z FROM t",
+        "SELECT * REPLACE (x AS a, y AS a) AS z FROM t",
+        "SELECT * REPLACE (x AS a) AS y AS z FROM t",
+        "SELECT CAST(* REPLACE (1 AS a) AS) FROM t",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB wildcard and column patterns share predicate and ESCAPE boundaries" {
+    for lhs in ["*", "t.*", "COLUMNS(*)", "(*)", "name"] {
+        for op in ["LIKE", "NOT ILIKE", "GLOB", "NOT GLOB", "~~", "~~*", "!~~", "!~~*", "~~~"] {
+            check_val_accept("SELECT $lhs $op pat ESCAPE chr(33) FROM t", "duckdb")
+            check_val_accept("SELECT $lhs $op ('x' LIKE pat) FROM t", "duckdb")
+            check_val_accept("SELECT $lhs $op 'x' ESCAPE '!' AND active FROM t", "duckdb")
+            check_val_error("SELECT $lhs $op 'x' ILIKE 'y' FROM t", "duckdb", "Chained predicates")
+            check_val_error("SELECT $lhs $op 'x' ESCAPE '!' IN (1) FROM t", "duckdb", "Chained predicates")
+            assert (try parse_sql_with_dialect("SELECT $lhs $op 'x' ESCAPE", "duckdb")).is_err()
+            assert (try parse_sql_with_dialect("SELECT $lhs $op NOT x FROM t", "duckdb")).is_err()
+            assert (try parse_sql_with_dialect("SELECT $lhs $op ANY(x, y) FROM t", "duckdb")).is_err()
+        }
+        for op in ["SIMILAR TO", "NOT SIMILAR TO", "~", "!~", "~*", "!~*"] {
+            check_val_accept("SELECT $lhs $op x || y FROM t", "duckdb")
+            assert (try parse_sql_with_dialect("SELECT $lhs $op 'x' ESCAPE '!' FROM t", "duckdb")).is_err()
+        }
+    }
+    check_val_accept("SELECT * LIKE x OR y, * NOT IN (1,2), * NOT BETWEEN 1 AND 2 FROM t", "duckdb")
+    check_val_accept("SELECT * LIKE NOT EXISTS(SELECT 1), x GLOB y ESCAPE LEFT(z, 1) FROM t", "duckdb")
+    check_val_accept("SELECT a ~ ANY(x,y), t.* !~* SOME([x,y]), v ~ ALL ((SELECT x),z) FROM t", "duckdb")
+    check_val_accept("CREATE TABLE t(a TEXT, b AS (a GLOB 'b*' ESCAPE '!'), CHECK (a ~~ 'x%'))", "duckdb")
+    check_val_error("SELECT x LIKE * ILIKE 'y' FROM t", "duckdb", "Chained predicates")
+    for sql in [
+        "SELECT a ~ ANY(SELECT x FROM t)",
+        "SELECT * ~* ALL((SELECT x FROM t))",
+        "SELECT a SIMILAR TO 'x' ESCAPE '!'",
+        "SELECT * LIKE 'x' ESCAPE '!' ESCAPE '#'",
+        "SELECT a NOT !~~ b",
+        "CREATE TABLE t(a TEXT, b AS (a LIKE 'x' LIKE 'z'))",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+    check_val_accept("SELECT a LIKE ANY(ARRAY['x','y']) FROM t", "postgres")
+}

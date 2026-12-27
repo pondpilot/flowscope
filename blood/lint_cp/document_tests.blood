@@ -31,18 +31,23 @@ priv fn cp_test_fixed(sql: str, issues: Vec<Issue>, code: str) -> str {
     move fixed
 }
 
-test "capitalisation keyword edits share a document issue with absolute byte ranges" {
+test "capitalisation keyword diagnostics have individual absolute byte ranges" {
     let sql = "SELECT 'é from', t.where, t. group FROM t; select a from t -- where"
     let issues: Vec<Issue> = []
     cp_test_document(cp_test_doc(sql, "generic", "{}")?, mut issues)
-    assert issues.len() == 1
-    assert issues[0].code == "LINT_CP_001"
-    assert issues[0].statement_index == .Some(0)
-    assert issues[0].span.is_none()
-    let .Some(fix) = issues[0].autofix else { fail NotFound {} }
-    assert fix.edits.len() == 2
-    assert fix.applicability == "safe"
-    assert fix.edits[0].span.start == sql.find("select")?
+    assert issues.len() == 2
+    let start = sql.find("select")?
+    for issue in issues {
+        assert issue.code == "LINT_CP_001"
+        assert issue.message == "Keywords must be consistently upper case."
+        assert issue.statement_index == .Some(0)
+        let .Some(fix) = issue.autofix else { fail NotFound {} }
+        assert fix.edits.len() == 1
+        assert fix.applicability == "safe"
+        assert issue.span == .Some(fix.edits[0].span)
+    }
+    assert issues[0].span == .Some(Span { start, end: start + 6 })
+    assert issues[1].span == .Some(Span { start: start + 9, end: start + 13 })
     assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT 'é from', t.where, t. group FROM t; SELECT a FROM t -- where"
 }
 
@@ -53,6 +58,7 @@ test "capitalisation functions skip SQL clauses, qualified calls, type precision
     assert issues.len() == 3
     for issue in issues {
         assert issue.code == "LINT_CP_003"
+        assert issue.message == "Function names must be consistently lower case."
         let .Some(fix) = issue.autofix else { fail NotFound {} }
         assert fix.edits.len() == 1
         assert issue.span == .Some(fix.edits[0].span)
@@ -60,19 +66,19 @@ test "capitalisation functions skip SQL clauses, qualified calls, type precision
     assert cp_test_fixed(sql, issues, "LINT_CP_003") == "SELECT count(*), x.FOO(a), date(ts), a = any(b), current_date FROM t WHERE x IN (1,2) AND EXISTS (SELECT 1)"
 }
 
-test "capitalisation literals use first all-upper or all-lower form, even across statements" {
+test "capitalisation literals can establish capitalised style across statements" {
     let sql = "SELECT True, NULL; SELECT true, false, 'null' -- FALSE"
     let issues: Vec<Issue> = []
     cp_test_document(cp_test_doc(sql, "generic", "{}")?, mut issues)
     assert issues.len() == 3
-    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "SELECT TRUE, NULL; SELECT TRUE, FALSE, 'null' -- FALSE"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "SELECT True, Null; SELECT True, False, 'null' -- FALSE"
 }
 
 test "capitalisation types distinguish precision, casts, constructors and declared types" {
     let sql = "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x INT, y varchar(8), z MOOD); SELECT DATE(x), ARRAY[]::text[], CAST(x AS DATE) FROM t"
     let issues: Vec<Issue> = []
     cp_test_document(cp_test_doc(sql, "postgres", "{}")?, mut issues)
-    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x int, y varchar(8), z mood); SELECT DATE(x), ARRAY[]::text[], CAST(x AS DATE) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE t (x int, y varchar(8), z mood); SELECT DATE(x), ARRAY[]::text[], CAST(x AS date) FROM t"
 }
 
 test "capitalisation report-only extended styles and literal option fallback" {
@@ -82,7 +88,11 @@ test "capitalisation report-only extended styles and literal option fallback" {
     cp_test_document(cp_test_doc(sql, "generic", config)?, mut issues)
     assert issues.len() == 4
     assert issues[0].autofix.is_none()
-    assert issues[3].autofix.is_none()
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "SELECT NULL, TRUE, a::text, COUNT(*) FROM t"
+    let unsafe = "SELECT a::customType FROM t"
+    let extra: Vec<Issue> = []
+    cp_test_document(cp_test_doc(unsafe, "postgres", config)?, mut extra)
+    assert extra.len() == 2 && extra[1].code == "LINT_CP_005" && extra[1].autofix.is_none()
     assert cp_test_fixed(sql, issues, "LINT_CP_003") == "SELECT NULL, TRUE, a::TEXT, cOUNT(*) FROM t"
     assert cp_test_fixed(sql, issues, "LINT_CP_004") == "SELECT null, TRUE, a::TEXT, COUNT(*) FROM t"
 }
@@ -100,4 +110,163 @@ test "capitalisation infers templated function style from rendered SQL and fixes
     issues.clear()
     cp_test_document(doc, mut issues)
     assert issues.is_empty()
+}
+
+test "CP01 and CP02 classify BigQuery date parts by argument including SAFE and chains" {
+    let sql = "SELECT DATE_DIFF(year, month, week(monday)), SAFE.DATE_TRUNC(day, month), (year).DATE_DIFF(day, year), user_fn.DATE_DIFF(year, month, day), EXTRACT(year FROM day), INTERVAL 5 day"
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP02":{"extended_capitalisation_policy":"upper"}}}"#
+    let issues: Vec<Issue> = []
+    lint_cp(cp_test_doc(sql, "bigquery", config)?, mut issues)
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT DATE_DIFF(year, month, WEEK(MONDAY)), SAFE.DATE_TRUNC(day, MONTH), (year).DATE_DIFF(day, YEAR), user_fn.DATE_DIFF(year, month, day), EXTRACT(YEAR FROM day), INTERVAL 5 DAY"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "SELECT DATE_DIFF(YEAR, MONTH, week(monday)), SAFE.DATE_TRUNC(DAY, month), (YEAR).DATE_DIFF(DAY, year), user_fn.DATE_DIFF(YEAR, MONTH, DAY), EXTRACT(year FROM DAY), INTERVAL 5 day"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+}
+
+test "CP01 Snowflake datepart aliases skip quoted, qualified and numeric arguments" {
+    let sql = r#"SELECT DATEADD(dd, day, ts), DATE_PART(dow FROM ts), TRUNC(ts, month), TRUNC(x, scale), TRUNC(x, y + 1), "DATEADD"(dd, x, y), ns.DATEADD(dd, x, y)"#
+    let issues: Vec<Issue> = []
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"}}}"#
+    cp_test_document(cp_test_doc(sql, "snowflake", config)?, mut issues)
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r#"SELECT DATEADD(DD, day, ts), DATE_PART(DOW FROM ts), TRUNC(ts, MONTH), TRUNC(x, scale), TRUNC(x, y + 1), "DATEADD"(dd, x, y), ns.DATEADD(dd, x, y)"#
+}
+
+test "CP01 separates SQL Server keyword functions, Spark DIV and Oracle MULTISET" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP03":{"extended_capitalisation_policy":"upper"}}}"#
+    for (dialect, sql, keywords, functions) in [
+        ("mssql", "SELECT cast(x AS int), coalesce(x, 1), count(*)", "SELECT CAST(x AS int), COALESCE(x, 1), count(*)", "SELECT cast(x AS int), coalesce(x, 1), COUNT(*)"),
+        ("sparksql", "SELECT 15 div 2 AS div", "SELECT 15 DIV 2 AS div", "SELECT 15 div 2 AS div"),
+        ("oracle", "SELECT a multiset except b AS multiset FROM t", "SELECT a MULTISET EXCEPT b AS multiset FROM t", "SELECT a multiset except b AS multiset FROM t"),
+        ("clickhouse", "select 1 format JSONEachRow", "SELECT 1 FORMAT JSONEachRow", "select 1 format JSONEachRow"),
+    ] {
+        let issues: Vec<Issue> = []
+        cp_test_document(cp_test_doc(sql, dialect, config)?, mut issues)
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == keywords
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == functions
+    }
+}
+
+test "CP02 CP03 and CP05 leave ClickHouse case-sensitive spellings intact" {
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"lower"},"CP03":{"extended_capitalisation_policy":"upper"},"CP05":{"extended_capitalisation_policy":"upper"}}}"#
+    let sql = "CREATE TABLE t (accountID String, createdAt DateTime) ENGINE = MergeTree ORDER BY accountID; SELECT toDateTime(createdAt), accountID FROM t"
+    let issues: Vec<Issue> = []
+    lint_cp(cp_test_doc(sql, "clickhouse", config)?, mut issues)
+    assert issues.is_empty()
+}
+
+test "CP05 applies only to type words including multi-word suffixes" {
+    let sql = "SELECT date, text, CAST(x AS timestamp(3) with time zone), y::double precision, t.time FROM t"
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP05":{"extended_capitalisation_policy":"upper"}}}"#
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "postgres", config)?, mut issues)
+    assert issues.len() == 6
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "SELECT date, text, CAST(x AS TIMESTAMP(3) WITH TIME ZONE), y::DOUBLE PRECISION, t.time FROM t"
+}
+
+test "CP01 CP03 CP04 and CP05 never strip delimiters from a quoted name" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP03":{"extended_capitalisation_policy":"upper"},"CP04":{"capitalisation_policy":"upper"},"CP05":{"extended_capitalisation_policy":"upper"}}}"#
+    let sql = r#"SELECT "select", "lower"(a), "false", a::"float" FROM t"#
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "postgres", config)?, mut issues)
+    assert issues.is_empty()
+}
+
+test "CP01 and CP03 separate calls, aliases and window syntax" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP03":{"extended_capitalisation_policy":"upper"}}}"#
+    let sql = "WITH totals(x,y) AS (SELECT left(s, 1), right(s, 2) FROM t) SELECT count(x) filter (where y is not null) AS first FROM totals"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "postgres", config)?, mut issues)
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "WITH totals(x,y) AS (SELECT left(s, 1), right(s, 2) FROM t) SELECT count(x) FILTER (WHERE y IS NOT null) AS first FROM totals"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "WITH totals(x,y) AS (SELECT LEFT(s, 1), RIGHT(s, 2) FROM t) SELECT COUNT(x) filter (where y is not null) AS first FROM totals"
+}
+
+test "CP01 changes only the command word in client directives" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"lower"}}}"#
+    for (dialect, sql, fixed) in [
+        ("mssql", "SELECT 1\nGo  300 /* note */\nSELECT 2\nGO", "select 1\ngo  300 /* note */\nselect 2\ngo"),
+        ("mysql", "SOURCE CaseSensitive.sql ;\nDELIMITER GO\nSELECT 2 GO\nDELIMITER ;\n",
+            "source CaseSensitive.sql ;\ndelimiter GO\nselect 2 GO\ndelimiter ;\n"),
+        ("oracle", "@File.sql\n@@Include.sql\nSELECT 1 FROM dual; /\n", "@File.sql\n@@Include.sql\nselect 1 from dual; /\n"),
+    ] {
+        let issues: Vec<Issue> = []
+        cp_test_document(cp_test_doc(sql, dialect, config)?, mut issues)
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == fixed
+    }
+}
+
+test "CP01 and CP03 distinguish multiword syntax, wildcard modifiers and table functions" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP03":{"extended_capitalisation_policy":"upper"}}}"#
+    for (dialect, sql, keywords, functions) in [
+        ("postgres", "DELETE FROM t WHERE a similar to 'x' returning x at time zone 'UTC'",
+            "DELETE FROM t WHERE a SIMILAR TO 'x' RETURNING x AT TIME ZONE 'UTC'", ""),
+        ("bigquery", "SELECT * except(a) replace(replace(b,'x','y') AS b) FROM t",
+            "SELECT * EXCEPT(a) REPLACE(replace(b,'x','y') AS b) FROM t",
+            "SELECT * except(a) replace(REPLACE(b,'x','y') AS b) FROM t"),
+        ("snowflake", "SELECT * FROM table(flatten(input => t.val)) AS f", "",
+            "SELECT * FROM TABLE(FLATTEN(input => t.val)) AS f"),
+        ("snowflake", "copy into tmp from @myStage/path file_format=(type=csv field_delimiter=',')",
+            "COPY INTO tmp FROM @myStage/path FILE_FORMAT=(TYPE=csv FIELD_DELIMITER=',')", ""),
+        ("mysql", "INSERT INTO t (x) VALUES (1) ON duplicate key UPDATE x=VALUES(x)",
+            "INSERT INTO t (x) VALUES (1) ON DUPLICATE KEY UPDATE x=VALUES(x)", ""),
+        ("ansi", "SELECT last_value(x) ignore nulls OVER (ORDER BY y) FROM t",
+            "SELECT last_value(x) IGNORE NULLS OVER (ORDER BY y) FROM t",
+            "SELECT LAST_VALUE(x) ignore nulls OVER (ORDER BY y) FROM t"),
+        ("postgres", "CREATE type s.color AS enum ('red','green')",
+            "CREATE TYPE s.color AS ENUM ('red','green')", ""),
+    ] {
+        let issues: Vec<Issue> = []
+        cp_test_document(cp_test_doc(sql, dialect, config)?, mut issues)
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == if keywords.is_empty() { sql } else { keywords }
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == if functions.is_empty() { sql } else { functions }
+    }
+}
+
+test "CP03 recognizes dialect bare functions and BigQuery chains without changing qualified calls" {
+    let config = r#"{"ruleConfigs":{"CP03":{"extended_capitalisation_policy":"upper"}}}"#
+    for (dialect, sql, fixed) in [
+        ("postgres", "SELECT current_user, localtime, current_schema FROM t", "SELECT CURRENT_USER, LOCALTIME, CURRENT_SCHEMA FROM t"),
+        ("mssql", "SELECT current_user, system_user, current_timestamp", "SELECT CURRENT_USER, SYSTEM_USER, CURRENT_TIMESTAMP"),
+        ("mssql", "SELECT TOP(1) count(*) FROM t", "SELECT TOP(1) COUNT(*) FROM t"),
+        ("postgres", "SELECT DISTINCT ON (id) coalesce(x,0) FROM tab t(x,y)",
+            "SELECT DISTINCT ON (id) COALESCE(x,0) FROM tab t(x,y)"),
+        ("oracle", "SELECT sysdate, systimestamp FROM dual", "SELECT SYSDATE, SYSTIMESTAMP FROM dual"),
+        ("flink", "SELECT current_user, localtime FROM t", "SELECT CURRENT_USER, LOCALTIME FROM t"),
+        ("exasol", "SELECT current_session, systimestamp FROM t", "SELECT CURRENT_SESSION, SYSTIMESTAMP FROM t"),
+        ("soql", "SELECT Id FROM Account WHERE CreatedDate = today", "SELECT Id FROM Account WHERE CreatedDate = TODAY"),
+        ("bigquery", "SELECT (x).upper(), (d).date_diff(y, DAY), ns.f(x) FROM t",
+            "SELECT (x).UPPER(), (d).DATE_DIFF(y, DAY), ns.f(x) FROM t"),
+    ] {
+        let issues: Vec<Issue> = []
+        cp_test_document(cp_test_doc(sql, dialect, config)?, mut issues)
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == fixed
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == sql
+    }
+}
+
+test "SOQL parameterized relative dates capitalize only the keyword before the count" {
+    let config = r#"{"ruleConfigs":{"CP03":{"extended_capitalisation_policy":"upper"}}}"#
+    let sql = "SELECT Id FROM Account WHERE CreatedDate = last_n_days:90"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "soql", config)?, mut issues)
+    assert issues.len() == 1
+    assert issues[0].code == "LINT_CP_001"
+    assert issues[0].span == .Some(Span { start: 43, end: 54 })
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT Id FROM Account WHERE CreatedDate = LAST_N_DAYS:90"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+}
+
+test "CP01 and CP04 distinguish nullable constraints from default values" {
+    let config = r#"{"ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP04":{"capitalisation_policy":"upper"}}}"#
+    let sql = "CREATE TABLE t (a int not null, b int default null, c boolean default true, d int null)"
+    let issues: Vec<Issue> = []
+    cp_test_document(cp_test_doc(sql, "ansi", config)?, mut issues)
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE t (a int NOT NULL, b int DEFAULT null, c boolean DEFAULT true, d int NULL)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "CREATE TABLE t (a int not null, b int default NULL, c boolean default TRUE, d int null)"
 }

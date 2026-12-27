@@ -1,0 +1,192 @@
+namespace flowscope
+
+test "Trino row expansion and corresponding set operands keep their explicit name lists" {
+    for dialect in ["trino", "athena", "presto", "dune"] {
+        check_val_accept("SELECT (CAST(ROW(1, true) AS ROW(k bigint, v boolean))).* AS (a, b)", dialect)
+        check_val_accept("SELECT (ROW(1, true)).*", dialect)
+        check_val_accept("SELECT t.* AS (alias1, alias2) FROM t", dialect)
+        check_val_accept("SELECT x, y FROM a UNION ALL CORRESPONDING SELECT y, x FROM b", dialect)
+        check_val_accept("SELECT * FROM a INTERSECT CORRESPONDING BY (x) TABLE b", dialect)
+        check_val_accept("TABLE a EXCEPT CORRESPONDING TABLE b", dialect)
+        check_val_error("SELECT t.* AS () FROM t", dialect, "Expected: identifier")
+        check_val_error("SELECT * AS (a,b) FROM t", dialect, "end of statement, found: AS")
+        check_val_error("SELECT (x)+(y).* FROM t", dialect, "end of statement, found: .")
+        check_val_error("TABLE a UNION CORRESPONDING BY () TABLE b", dialect, "Expected: identifier")
+    }
+    check_val_error("SELECT t.* AS (x,y) FROM t", "postgres", "an identifier after AS, found: (")
+}
+
+test "Trino NEAREST contains a relation, optional WHERE, and a single ordering comparison" {
+    check_val_accept("SELECT trades.symbol, quotes.price FROM trades LEFT JOIN NEAREST (FROM quotes WHERE quotes.symbol = trades.symbol MATCH quotes.ts >= trades.ts) ON TRUE", "trino")
+    check_val_accept("SELECT * FROM trades CROSS JOIN NEAREST (FROM prices p MATCH p.ts <= trades.ts)", "trino")
+    check_val_accept("SELECT * FROM t, NEAREST (FROM (SELECT x FROM s) q WHERE q.match = t.k MATCH (q.x < t.x)) n", "trino")
+    check_val_accept("SELECT * FROM t, NEAREST (FROM a JOIN b USING (id) MATCH a.n + 1 > t.k)", "trino")
+    check_val_accept("SELECT * FROM nearest(1) AS n", "trino")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b WHERE x=1)", "trino", "Expected: MATCH in NEAREST")
+    check_val_error("SELECT * FROM a, NEAREST (FROM MATCH x<=y)", "trino", "Expected: a NEAREST source")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b WHERE MATCH x<=y)", "trino", "Expected: an expression")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b MATCH x=y)", "trino", "Expected: a NEAREST inequality")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b MATCH x<=y AND z>0)", "trino", "Expected: )")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b MATCH x<=)", "trino", "Expected: an expression")
+    check_val_error("SELECT * FROM a, NEAREST (FROM b MATCH x<=y)", "postgres", "Expected: an expression, found: FROM")
+}
+
+test "Trino row pattern search mode precedes the pattern" {
+    for mode in ["SEEK", "INITIAL"] {
+        check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x $mode PATTERN (A+) DEFINE A AS x > 1)", "trino")
+    }
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x INITIAL SEEK PATTERN (A+) DEFINE A AS true)", "trino", "Expected: PATTERN")
+}
+
+test "Trino table functions distinguish typed descriptors, table inputs and scalar expressions" {
+    check_val_accept("SELECT * FROM TABLE(system.query(query => 'SELECT 1'))", "trino")
+    check_val_accept("SELECT * FROM TABLE(system.tf(TABLE(SELECT * FROM src UNION ALL SELECT * FROM other) x(a,b) PARTITION BY (a, b) PRUNE WHEN EMPTY ORDER BY (a DESC, b ASC NULLS LAST), schema => DESCRIPTOR(k bigint, v varchar), threshold => 5))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(input => TABLE(catalog.s.t) AS ord(k) PARTITION BY () KEEP WHEN EMPTY ORDER BY k DESC, labels => DESCRIPTOR(x, y varchar), CAST(NULL AS DESCRIPTOR)))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(TABLE(t) PARTITION BY (x)+1 ORDER BY (x)+1, DESCRIPTOR(x+1)))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(TABLE(VALUES 1,2) t(n), descriptor(id int, v DECIMAL(12,2)))) AS result", "trino")
+    check_val_error("SELECT * FROM TABLE(system.tf(TABLE(foo())))", "trino", "Expected: ), found: (")
+    check_val_error("SELECT * FROM TABLE(f(input => TABLE(a JOIN b ON true)))", "trino", "Expected: ), found: JOIN")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) a(x int)))", "trino", "Expected: ), found: int")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) ORDER BY ()))", "trino", "Expected: an expression")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) ORDER BY x PARTITION BY y))", "trino", "Expected: ), found: PARTITION")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) PRUNE WHEN EMPTY KEEP WHEN EMPTY))", "trino", "Expected: ), found: KEEP")
+    check_val_error("SELECT * FROM TABLE(f(ORDER => 1))", "trino", "Expected: identifier")
+    check_val_error("SELECT * FROM TABLE(f(input => ))", "trino", "Expected: an expression")
+    check_val_error("SELECT * FROM TABLE(1)", "trino", "Expected: identifier")
+}
+
+test "Trino copartition groups require at least two tables and unambiguous aliases" {
+    check_val_accept("SELECT * FROM TABLE(f(TABLE(t) PARTITION BY k, TABLE(q) AS other PARTITION BY k COPARTITION(t,other)))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(TABLE(t) COPARTITION(a,s.b)))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(TABLE(t) AS copartition(a,b)))", "trino")
+    check_val_accept("SELECT * FROM TABLE(f(1 COPARTITION(a,b,c),(x,y)))", "trino")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) COPARTITION(a,b)))", "trino", "AS before a COPARTITION alias")
+    check_val_error("SELECT * FROM TABLE(f(TABLE(t) x COPARTITION(x)))", "trino", "Expected: ,, found: )")
+}
+
+test "Trino expands primary row expressions and distinguishes ALL names from quantifiers" {
+    check_val_accept("SELECT j[0].*, b[1][1].* AS (a,b), map_values(x)[1].* FROM t", "trino")
+    check_val_accept("SELECT ALL, SOME, ANY FROM t", "trino")
+    check_val_accept("SELECT ALL FROM t", "trino")
+    check_val_accept("SELECT DISTINCT ALL AS total FROM t", "trino")
+    check_val_accept("SELECT ALL t.* FROM t", "trino")
+    check_val_error("SELECT x + y[1].* FROM t", "trino", "end of statement, found: .")
+    check_val_error("SELECT -x[1].* FROM t", "trino", "end of statement, found: .")
+    check_val_error("SELECT t.* AS (x, NULL) FROM t", "trino", "Expected: identifier")
+}
+
+test "Trino automatic grouping is an element alongside explicit grouping sets" {
+    check_val_accept("SELECT a, sum(x) FROM t GROUP BY AUTO", "trino")
+    check_val_accept("SELECT a, sum(x) FROM t GROUP BY ALL AUTO, ROLLUP((x,y),z)", "trino")
+    check_val_accept("SELECT a, sum(x) FROM t GROUP BY DISTINCT AUTO, CUBE(a)", "trino")
+    check_val_accept("SELECT a, sum(x) FROM t GROUP BY AUTO, GROUPING SETS ((), (k)+1)", "trino")
+    check_val_accept("SELECT ALL, n FROM t GROUP BY ALL, n", "trino")
+    check_val_error("SELECT 1 GROUP BY AUTO(n)", "trino", "end of statement, found: (")
+    check_val_error("SELECT 1 GROUP BY AUTO,", "trino", "Expected: an expression")
+    check_val_error("SELECT 1 GROUP BY GROUPING SETS ()", "trino", "Expected: an expression")
+}
+
+test "Trino accepts right nested joins and keeps one condition per ordinary join" {
+    check_val_accept("SELECT * FROM a JOIN b LEFT JOIN c USING(k) ON a.k=b.k", "trino")
+    check_val_accept("SELECT * FROM a JOIN b CROSS JOIN c ON a.k=b.k", "trino")
+    check_val_accept("SELECT * FROM a ASOF JOIN b ON true", "trino")
+    check_val_accept("SELECT * FROM a NATURAL LEFT JOIN b", "trino")
+    check_val_error("SELECT * FROM a JOIN b", "trino", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a JOIN b JOIN c ON true", "trino", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a JOIN b USING(a.k)", "trino", "Expected: ), found: .")
+    check_val_error("SELECT * FROM a JOIN b USING(select)", "trino", "identifier, found: select")
+    check_val_error("SELECT * FROM a LEFT SEMI JOIN b ON true", "trino", "OUTER or JOIN")
+    check_val_error("SELECT * FROM a CROSS APPLY f(a.i)", "trino", "JOIN after CROSS")
+    check_val_error("SELECT * FROM a OUTER APPLY f(a.i)", "trino", "before OUTER")
+    check_val_error("SELECT * FROM a CROSS JOIN b ON true", "trino", "end of statement, found: ON")
+}
+
+test "Trino relation primaries and each parenthesized relation have independent aliases" {
+    check_val_accept("SELECT * FROM ((t x) y) z", "trino")
+    check_val_accept("SELECT * FROM ((SELECT k FROM t) x) y(k)", "trino")
+    check_val_accept("SELECT * FROM (t x TABLESAMPLE SYSTEM(1)) y TABLESAMPLE BERNOULLI(5)", "trino")
+    check_val_accept("SELECT * FROM LATERAL (SELECT 1) AS q(x)", "trino")
+    check_val_accept("SELECT * FROM lateral", "trino")
+    check_val_accept("SELECT * FROM lateral.q l", "trino")
+    check_val_accept("SELECT * FROM LATERAL s", "trino")
+    check_val_error("SELECT * FROM LATERAL UNNEST(a) t(i)", "trino", "end of statement, found: UNNEST")
+    check_val_error("SELECT * FROM t WITH ORDINALITY", "trino", "end of statement, found: WITH")
+    check_val_error("SELECT * FROM table", "trino", "identifier, found: table")
+    check_val_error("SELECT * FROM q.table", "trino", "identifier, found: table")
+}
+
+test "Trino contextual aliases stay distinct from clause introducers" {
+    check_val_accept("SELECT x limit, y offset, z fetch FROM t window", "trino")
+    check_val_accept("SELECT * FROM t pivot(x,y)", "trino")
+    check_val_accept("SELECT * FROM t match_recognize(x,y)", "trino")
+    check_val_accept("SELECT * FROM t limit LIMIT 1", "trino")
+    check_val_accept("SELECT * FROM t WINDOW w AS ()", "trino")
+    check_val_accept("SELECT top, top(n), j.items[*].* AS (k,v) FROM t", "trino")
+    check_val_accept("SELECT DISTINCT ALL+1 FROM t", "trino")
+    check_val_accept("SELECT ALL OFFSET 1 ROW", "trino")
+    check_val_error("SELECT * FROM t AS table", "trino", "an identifier after AS, found: table")
+    check_val_error("SELECT a AS left FROM t", "trino", "an identifier after AS, found: left")
+    check_val_error("SELECT TOP 1 a FROM t", "trino", "end of statement, found: 1")
+    check_val_error("SELECT DISTINCT ON (x) x FROM t", "trino", "an expression, found: ON")
+    check_val_error("SELECT a INTO t FROM s", "trino", "a SELECT without INTO")
+    check_val_error("SELECT x WHERE true QUALIFY true", "trino", "end of statement, found: QUALIFY")
+    check_val_error("SELECT x FROM t WINDOW SELECT AS ()", "trino", "identifier, found: SELECT")
+}
+
+test "Trino retains SQLFluff and SQLGlot aliases and ordinary table function calls" {
+    check_val_accept("SELECT n.x AS 'x' FROM f(1) AS n(x)", "trino")
+    check_val_accept("SELECT * FROM t AS 't1'", "trino")
+    check_val_error("SELECT 1 'label' FROM t", "trino", "end of statement, found: 'label'")
+    check_val_error("SELECT * FROM TABLE(1)", "trino", "identifier")
+}
+
+test "Trino PIVOT accepts expressions and qualified keys before grouping and sampling" {
+    check_val_accept("SELECT * FROM t PIVOT (sum(amount) FOR (region,month) IN (('NA',1) AS na_jan, ('EU',2) eu_feb) GROUP BY region)", "trino")
+    check_val_accept("SELECT * FROM t PIVOT (sum(a)+grouping(c) AS x FOR t.b IN (1 one) GROUP BY ROLLUP(c)) p TABLESAMPLE SYSTEM(1)", "trino")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS true) p PIVOT (sum(a) FOR k IN (1) GROUP BY AUTO) TABLESAMPLE SYSTEM(.1)", "trino")
+    check_val_accept("SELECT * FROM UNNEST(a) WITH ORDINALITY u(x,i) TABLESAMPLE SYSTEM (1)", "trino")
+    check_val_accept("SELECT * FROM TABLE(sys.f()) f(x) TABLESAMPLE BERNOULLI(.1)", "trino")
+    check_val_error("SELECT * FROM t PIVOT(sum(a) FOR b+1 IN (1))", "trino", "IN, found: +")
+    check_val_error("SELECT * FROM t PIVOT(sum(a) FOR b IN (SELECT x FROM q))", "trino", "an expression, found: SELECT")
+    check_val_error("SELECT * FROM t PIVOT(sum(a) FOR b IN (1)) PIVOT(sum(a) FOR b IN (1))", "trino", "end of statement, found: PIVOT")
+    check_val_error("SELECT * FROM t TABLESAMPLE SYSTEM(1) PIVOT(sum(a) FOR b IN (1))", "trino", "end of statement, found: PIVOT")
+    check_val_error("SELECT * FROM t TABLESAMPLE BERNOULLI(1) REPEATABLE(2)", "trino", "end of statement, found: REPEATABLE")
+}
+
+test "Trino VALUES consumes entire expressions and CORRESPONDING takes identifiers" {
+    check_val_accept("VALUES (1)+2, (SELECT x FROM t)+1, (1,2)[1], ROW()", "trino")
+    check_val_accept("VALUES (1,2) UNION ALL CORRESPONDING BY (a,b) TABLE q", "trino")
+    check_val_error("VALUES ()", "trino", "an expression, found: )")
+    check_val_error("TABLE t UNION CORRESPONDING BY (null) TABLE q", "trino", "identifier, found: null")
+    check_val_error("TABLE t UNION BY NAME TABLE q", "trino", "query body, found: BY")
+}
+
+test "Trino NEAREST disambiguates MATCH predicates and columns named match" {
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q MATCH match>y)", "trino")
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q MATCH x>match+2)", "trino")
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q WHERE j MATCH (SELECT v FROM u) MATCH t.match>match)", "trino")
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q WHERE j MATCH (SELECT v FROM u) MATCH -x>y)", "trino")
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q MATCH match+1>x)", "trino")
+    check_val_accept("SELECT * FROM t CROSS JOIN NEAREST(FROM q MATCH x>CASE WHEN match THEN 1 ELSE 0 END)", "trino")
+    check_val_error("SELECT * FROM t CROSS JOIN NEAREST(FROM q MATCH x>)", "trino", "Expected: an expression")
+}
+
+test "Trino lint treats UNNEST as a call in scalar expressions and inline rows" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT UNNEST(a.x) FROM a", "SELECT f(UNNEST(ARRAY[1,2]))", "SELECT k FROM a WHERE k IN UNNEST(a.x)",
+        "SELECT k FROM a WHERE k NOT IN UNNEST(x,y)", "SELECT 1 FROM VALUES (UNNEST(a.x)) AS x",
+        "SELECT 1 FROM (VALUES (UNNEST(a.x))) AS x", "SELECT 1 FROM VALUES ((SELECT UNNEST(a.x))) AS x",
+        "SELECT 1 FROM UNNEST(SELECT x FROM q) WITH ORDINALITY AS u(x,ord)", "SELECT UNNEST(x) WITH ORDINALITY",
+        "SELECT 1 FROM VALUES (UNNEST(a.x) WITH ORDINALITY) v", "SELECT k IN UNNEST(x) WITH ORDINALITY FROM t"] {
+        check_query_lint_only(sql, "trino")
+    }
+    for sql in ["SELECT * FROM UNNEST(ARRAY[1, 2]) u(x)", "SELECT * FROM a CROSS JOIN UNNEST(a.x, a.y) WITH ORDINALITY u(x,y,n)"] {
+        check_val_accept(sql, "trino")
+    }
+    for sql in ["SELECT UNNEST", "SELECT UNNEST(a.x,) FROM a", "SELECT 1 FROM VALUES (UNNEST(a.x+)) AS x",
+        "SELECT 1 FROM UNNEST(SELECT x FROM) AS x", "SELECT k IN UNNEST(1,)", "SELECT k = ANY UNNEST(x)",
+        "SELECT 1 FROM UNNEST(DELETE FROM t) WITH ORDINALITY AS u(x,ord)", "SELECT UNNEST(x) WITH",
+        "SELECT k IN UNNEST(x) WITH ORDINALITY WITH ORDINALITY", "SELECT UNNEST(x) WITH ORDINALITY (n)"] {
+        assert fix_errors(lint_source(sql, "trino", config, .None), "PARSE_ERROR")
+    }
+}

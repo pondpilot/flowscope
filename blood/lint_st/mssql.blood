@@ -1,0 +1,111 @@
+namespace flowscope
+
+// A mutation can name its target directly after TOP. The optional
+// introducer and the count are separate from the unqualified name
+// that can bind to a CTE or be captured by an extraction.
+priv fn st_mssql_dml_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, sql: "", dialect, lint_extensions: true }
+    if (try val_top(mut p)).is_err() { return end }
+    match t[start].upper {
+        "INSERT" => val_insert_prefix(mut p),
+        "DELETE" => { let _ = val_take(mut p, "FROM") },
+        "MERGE" => { let _ = val_take(mut p, "INTO") },
+        _ => (),
+    }
+    p.i
+}
+
+// Read a count inside the already delimited modifier. A bare expression
+// ends before PERCENT / WITH TIES or a following quantifier.
+priv fn st_mssql_count_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return end }
+    if t[start].text == "(" { return std.num.min(matching_paren(t, start) + 1, end) }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions: true }
+    if (try val_mssql_lint_count(mut p)).is_ok() { p.i } else { start }
+}
+
+// These rowsets contain a table reference of their own. A provider's
+// command text and an inline WITH column schema are opaque to the query.
+priv fn st_mssql_rowset_table(
+    t: Vec<Token>, start: u64, close: u64, end: u64, dialect: str
+) -> Option<Span> {
+    if close >= end || start + 2 >= close || t[start + 1].text != "(" ||
+        dialect_family(dialect) != "mssql" { return .None }
+    match t[start].upper {
+        "CONTAINSTABLE" | "FREETEXTTABLE" => {
+            let first = start + 2
+            let stop = st_qualified_end(t, first, close, dialect)
+            if stop <= first || stop >= close || t[stop].text != "," { return .None }
+            .Some(Span { start: first, end: stop })
+        },
+        "OPENXML" if close + 2 < end && t[close + 1].word("WITH") && t[close + 2].ident() => {
+            .Some(Span { start: close + 2, end: al_rf_schema_end(t, start, close + 1, end, dialect) })
+        },
+        "OPENROWSET" if !t[start + 2].word("BULK") => {
+            let p = ValParser { t: t.view_of()[..close + 1], i: start + 2, dialect, sql: "", lint_extensions: true }
+            let .Ok(path) = try val_open_rowset(mut p) else { return .None }
+            path
+        },
+        _ => .None,
+    }
+}
+
+// A direct T-SQL projection can contain a datatype followed by a
+// literal or parameter. The ordinary expression grammar in function
+// arguments treats the same spelling as a column reference instead.
+priv fn st_mssql_typed_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mssql" { return false }
+    // Only uppercase N is the national string prefix in the lint
+    // grammar. In this position lowercase n is the datatype instead.
+    if end == start + 1 { return t[start].kind == "string" && t[start].text.starts_with("n'") }
+    if !(end == start + 2 || end == start + 4) { return false }
+    let value = end - 1
+    if !st_literal(t, value, end, dialect) && !al_rf_parameter(t[value], dialect) { return false }
+    if start + 1 == value && t[start].word("INTERVAL") { return true }
+    if t[start].text.starts_with("@@") || t[start].text.starts_with("_") ||
+        (!val_lint_literal_name(t.view_of()[..end], start, dialect) && !al_rf_parameter(t[start], dialect)) { return false }
+    if value == start + 1 { return true }
+    t[start + 1].text == "." && t[start].end == t[start + 1].start &&
+        val_lint_literal_name(t.view_of()[..end], start + 2, dialect)
+}
+
+// LANGUAGE introduces a literal code or locale only inside a full-text
+// predicate. Elsewhere a column named language is still a reference.
+priv fn st_mssql_language(t: Vec<Token>, start: u64, at: u64, end: u64) -> bool {
+    if at <= start || at + 1 >= end || t[at - 1].text != "," || !t[at].word("LANGUAGE") { return false }
+    let open = at
+    while open > start && t[open].depth >= t[at].depth { open -= 1 }
+    open > start && t[open].text == "(" && (t[open - 1].upper is "CONTAINS" | "FREETEXT")
+}
+
+// ST11 reads the first and penultimate identifiers of a reference.
+// Parameters are separate segments, and an XML or spatial method's
+// arguments can themselves contain identifiers. ST09 uses only the
+// first direct, ordinary or delimited identifier of the receiver.
+@derive(Copy)
+priv struct StMssqlColumn {
+    first: u64 = std.u64.MAX
+    table: u64 = std.u64.MAX
+    qualifier: u64 = std.u64.MAX
+}
+
+priv fn st_mssql_column(t: Vec<Token>, start: u64, path: u64, end: u64, dialect: str,
+    wildcard: bool = false) -> StMssqlColumn {
+    let column = StMssqlColumn {}
+    let last = std.u64.MAX
+    let stop = if path < end && t[path].text == "(" && al_rf_method(t, start, path, dialect) {
+        (al_rf_accessor(t, start, path, end, dialect) ?? (path, path)).1
+    } else { path }
+    for at in start..stop {
+        if !t[at].ident() || al_rf_parameter(t[at], dialect) { continue }
+        if at + 1 < stop && t[at + 1].text == "(" { continue }
+        if column.first == std.u64.MAX { column.first = at }
+        if at < path && column.qualifier == std.u64.MAX && !t[at].text.starts_with("#") {
+            column.qualifier = at
+        }
+        column.table = last
+        last = at
+    }
+    if wildcard { column.table = last }
+    column
+}

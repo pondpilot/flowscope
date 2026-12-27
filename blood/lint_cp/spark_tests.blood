@@ -1,0 +1,237 @@
+namespace flowscope
+
+test "Spark quoted property names retain their delimiters for case checks and never receive edits" {
+    let sql = "alter view V unset tblproperties (`created`.`by`.`user`)"
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"capitalise"}}}"#
+    assert cp_test_identifiers(cp_test_doc(sql, "databricks", config)?).is_empty()
+    let issues = cp_test_identifiers(cp_test_doc(sql, "databricks", config.replace("capitalise", "upper"))?)
+    assert issues.len() == 3
+    for issue in issues { assert issue.autofix.is_none() }
+}
+
+test "Spark runtime values use complete expressions and leave raw payloads intact" {
+    let sql = "set k=org.test.MyClass; set opt=(true, false); set flag=true /* keep */; select id from src"
+    let issues = cp_object_issues(sql, "sparksql")?
+    let literals = issues.filter { issue => issue.code == "LINT_CP_004" }
+    assert literals.len() == 3
+    let positions = [sql.find("true")?, sql.find("false")?, sql.find("true /*")?]
+    for i in 0..positions.len() {
+        let at = positions[i]
+        let end = at + if i == 1 { 5 } else { 4 }
+        assert literals[i].span == .Some(Span { start: at, end }) && literals[i].autofix.is_none()
+    }
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("id from src", "ID from SRC")
+    for value in ["a/b/*", "s3a://Data/Archive", "true,false", "a 'unfinished", "a ) ( b"] {
+        let raw = "SET k=$value;\r\nSELECT a FROM t;"
+        let found = cp_object_issues(raw, "sparksql")?
+        assert cp_test_fixed(raw, found, "LINT_CP_002") == raw.replace("a FROM t", "A FROM T")
+        assert cp_test_fixed(raw, found, "LINT_CP_004") == raw
+    }
+}
+
+test "Spark SQL functions distinguish parameter declarations from references in the body" {
+    let sql = "create function f(a int, b string) returns string return concat(a,b)"
+    let issues = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("concat(a,b)", "concat(A,B)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create function f(a INT, b STRING) returns STRING return concat(a,b)"
+}
+
+test "Spark runtime settings keep opaque text and class names out of fixes" {
+    for dialect in ["sparksql", "databricks"] {
+        let config = fix_config(["LINT_CP_001", "LINT_CP_002", "LINT_CP_003", "LINT_CP_004", "LINT_CP_005"])
+        for sql in [
+            "SET path=s3a://MyBucket/path-to/Data;",
+            "SET key = Data-Base;",
+            "SET codec = dynamic,STATIC;",
+            "SET colors = true,FALSE;",
+        ] {
+            assert lint_source(sql, dialect, config, .None).is_empty()
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }, .None).changed
+        }
+        let sql = "SET spark.setting=org.test.Lib;"
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find("Lib")?
+        assert issues.len() == 1 && issues[0].code == "LINT_CP_002"
+        assert issues[0].span == .Some(Span { start, end: start + 3 }) && issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }, .None).changed
+        let variable = "set var total = price-amount"
+        assert cp_test_upper(variable, dialect)? == "set var TOTAL = PRICE-AMOUNT"
+        let mixed = "SET VAR result = app.fn(Other) - amount"
+        let names = cp_test_identifiers(cp_test_doc(mixed, dialect, "{}")?)
+        assert cp_test_fixed(mixed, names, "LINT_CP_002") == mixed.replace("Other", "other")
+        let runtime = "SET spark.sql.partitionOverwriteMode=dynamic;"
+        let flagged = cp_test_identifiers(cp_test_doc(runtime, dialect, "{}")?)
+        assert flagged.len() == 1 && flagged[0].autofix.is_none()
+    }
+}
+
+test "Spark property checking exempts only the case-sensitive Change Data Feed key" {
+    let sql = "set spark.databricks.delta.properties.defaults.enableChangeDataFeed = true"
+    for dialect in ["sparksql", "databricks"] {
+        let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}}"#
+        let issues = cp_test_identifiers(cp_test_doc(sql, dialect, config)?)
+        assert issues.len() == 5 && cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+        for issue in issues { assert issue.autofix.is_none() }
+        assert cp_test_upper("show tblproperties t (delta.enableChangeDataFeed.reader)", dialect)? ==
+            "show tblproperties T (DELTA.enableChangeDataFeed.READER)"
+        assert cp_test_upper("show tblproperties t (delta.enablechangedatafeed)", dialect)? ==
+            "show tblproperties T (DELTA.ENABLECHANGEDATAFEED)"
+        let assignment = "set opts = (true, false)"
+        let options = cp_object_issues(assignment, dialect)?
+        options.retain { issue => issue.code == "LINT_CP_004" }
+        assert options.len() == 2
+        let expected: str = if dialect == "sparksql" { assignment } else { "set opts = (TRUE, FALSE)" }
+        assert cp_test_fixed(assignment, options, "LINT_CP_004") == expected
+    }
+}
+
+test "Spark raw configuration values are diagnostic only under every capitalization rule" {
+    let prefix = "SET opts=(true, false);\r\nSET flag=true;\r\nSET expr=trim(cast(field as string));\r\n"
+    let sql = "${prefix}SET VAR result = coalesce(id, false);\r\nSELECT val FROM src;\r\n"
+    let config = std.json.Value.parse(r#"{
+        "enabledRules":["CP01","CP02","CP03","CP04","CP05"],
+        "ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP02":{"extended_capitalisation_policy":"upper"},
+          "CP03":{"extended_capitalisation_policy":"upper"},"CP04":{"capitalisation_policy":"upper"},
+          "CP05":{"extended_capitalisation_policy":"upper"}}
+    }"#)?
+    let issues = lint_source(sql, "sparksql", config, .None)
+    for issue in issues {
+        if issue.span is .Some(s) && s.start < prefix.len() { assert issue.autofix.is_none() }
+    }
+    for (code, text) in [
+        ("LINT_CP_001", "as string"), ("LINT_CP_002", "field"), ("LINT_CP_003", "trim"),
+        ("LINT_CP_004", "true"), ("LINT_CP_005", "string"),
+    ] {
+        let at = prefix.find(text)?
+        assert issues.any { issue => issue.code == code && issue.span is .Some(s) && s.start == at && issue.autofix.is_none() }
+    }
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        let fixed = fix_sql(sql, "sparksql", config, options)
+        assert fixed.sql == "${prefix}SET VAR RESULT = COALESCE(ID, FALSE);\r\nSELECT VAL FROM SRC;\r\n"
+        assert !fix_sql(fixed.sql, "sparksql", config, options).changed
+    }
+}
+
+test "Spark named parameters are diagnostic only and JSON path keys are excluded" {
+    for dialect in ["sparksql", "databricks"] {
+        let query = "select raw:store.Key, doc:items[0].amount, :firstName from tbl where id=:UserId"
+        let issues = cp_object_issues(query, dialect)?
+        assert cp_test_fixed(query, issues, "LINT_CP_002") ==
+            "select RAW:store.Key, DOC:items[0].amount, :firstName from TBL where ID=:UserId"
+        let count: u64 = 0
+        for issue in issues {
+            if issue.code != "LINT_CP_002" || issue.autofix.is_some() { continue }
+            let .Some(span) = issue.span else { fail NotFound {} }
+            assert query[span.start..span.end] is "firstName" | "UserId"
+            count += 1
+        }
+        assert count == 2
+    }
+    assert cp_test_upper(r"select name from ${source_catalog}.db.src", "databricks")? ==
+        r"select NAME from ${source_catalog}.DB.SRC"
+}
+
+test "Databricks handler conditions and loop labels keep their identifier roles" {
+    let sql = "begin declare exit handler for sqlstate '45000', custom_error begin resignal; end; outer_loop: for item as select id from src do iterate outer_loop; end for outer_loop; end"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "BEGIN DECLARE EXIT HANDLER FOR SQLSTATE '45000', custom_error BEGIN RESIGNAL; END; outer_loop: FOR item AS SELECT id FROM src DO ITERATE outer_loop; END FOR outer_loop; END"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "begin declare exit handler for sqlstate '45000', CUSTOM_ERROR begin resignal; end; OUTER_LOOP: for ITEM as select ID from SRC do iterate OUTER_LOOP; end for OUTER_LOOP; end"
+    assert cp_test_upper("begin declare continue handler for not found begin resignal; end; select id from src; end", "databricks")? ==
+        "begin declare continue handler for not found begin resignal; end; select ID from SRC; end"
+}
+
+test "Iceberg transforms and Spark column lists distinguish keywords from names" {
+    let sql = "alter table events replace partition field days(old_time) with date_hour(new_time) as month"
+    let issues = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER TABLE events REPLACE PARTITION FIELD DAYS(old_time) WITH DATE_HOUR(new_time) AS month"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table EVENTS replace partition field days(OLD_TIME) with date_hour(NEW_TIME) as MONTH"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_upper("alter table t write ordered by category asc nulls first, id desc", "sparksql")? ==
+        "alter table T write ordered by CATEGORY asc nulls first, ID desc"
+    assert cp_test_upper("describe query values (1,2) as t(id,name)", "sparksql")? ==
+        "describe query values (1,2) as T(ID,NAME)"
+    assert cp_test_upper("create table identifier('db.tbl') (id int, name string)", "databricks")? ==
+        "create table identifier('db.tbl') (ID int, NAME string)"
+}
+
+test "Spark TRANSFORM scripts and ordinary functions have different grammar" {
+    let sql = "select transform(name,age) row format delimited fields terminated by ',' null defined as 'NULL' using 'cat' as (item string) from src"
+    let issues = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT TRANSFORM(name,age) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' NULL DEFINED AS 'NULL' USING 'cat' AS (item string) FROM src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select transform(NAME,AGE) row format delimited fields terminated by ',' null defined as 'NULL' using 'cat' as (ITEM STRING) from SRC"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    let expr = "select transform(items, x -> x*2) as prices from src"
+    assert cp_test_fixed(expr, cp_object_issues(expr, "sparksql")?, "LINT_CP_003") == expr.replace("transform", "TRANSFORM")
+}
+
+test "Spark distinguishes named struct fields, ordinary calls and casts" {
+    let sql = "select struct(t.*, 1 as c), array(struct(a, b)), cast(a as int) from t"
+    let spark = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, spark, "LINT_CP_001") ==
+        "SELECT STRUCT(t.*, 1 AS c), array(struct(a, b)), cast(a AS int) FROM t"
+    assert cp_test_fixed(sql, spark, "LINT_CP_003") ==
+        "select struct(t.*, 1 as c), ARRAY(STRUCT(a, b)), CAST(a as int) from t"
+    let db = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, db, "LINT_CP_001") ==
+        "SELECT struct(t.*, 1 as c), array(struct(a, b)), cast(a AS int) FROM t"
+    assert cp_test_fixed(sql, db, "LINT_CP_002") ==
+        "select struct(T.*, 1 AS C), array(struct(A, B)), cast(A as int) from T"
+    assert cp_test_fixed(sql, db, "LINT_CP_005") == sql.replace("int", "INT")
+}
+
+test "Spark lateral view names and function segments follow the dialect grammar" {
+    let sql = "select * from orders lateral view explode(items) as item"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        let name = if dialect == "databricks" { "AS" } else { "as" }
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select * from ORDERS lateral view explode(ITEMS) $name ITEM"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("explode", "EXPLODE")
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+        assert cp_test_upper("select * from orders lateral view explode(items) t as item", dialect)? ==
+            "select * from ORDERS lateral view explode(ITEMS) T as ITEM"
+    }
+}
+
+test "Spark distinguishes DESCRIBE targets from commands and table partition names" {
+    let sql = "describe function extended abs"
+    let issues = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "DESCRIBE FUNCTION EXTENDED abs"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("abs", "ABS")
+    assert cp_test_upper("describe history.tbl", "sparksql")? == "describe HISTORY.TBL"
+    assert cp_test_upper("describe history", "sparksql")? == "describe HISTORY"
+    assert cp_test_upper("describe history sales", "sparksql")? == "describe history SALES"
+    assert cp_test_upper("alter table t add if not exists partition (month=2,day=12)", "databricks")? ==
+        "alter table T add if not exists partition (MONTH=2,DAY=12)"
+}
+
+test "Databricks COPY property names never include credential values or paths" {
+    let sql = "copy into t from 's3://MyBucket/in' with (credential (aws_access_key='Key', aws_secret_key='Secret')) fileformat = csv"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "COPY INTO t FROM 's3://MyBucket/in' WITH (CREDENTIAL (aws_access_key='Key', aws_secret_key='Secret')) FILEFORMAT = CSV"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "copy into T from 's3://MyBucket/in' with (credential (AWS_ACCESS_KEY='Key', AWS_SECRET_KEY='Secret')) fileformat = csv"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+}
+
+test "Spark directory storage keywords stop at the source query" {
+    let sql = "insert overwrite directory 's3://MyBucket/Data' using parquet options (compression 'gzip') select a from src"
+    let issues = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "INSERT OVERWRITE DIRECTORY 's3://MyBucket/Data' USING PARQUET OPTIONS (compression 'gzip') SELECT a FROM src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "insert overwrite directory 's3://MyBucket/Data' using parquet options (COMPRESSION 'gzip') select A from SRC"
+    assert cp_test_upper("explain insert into table students values (1)", "sparksql")? ==
+        "explain insert into table STUDENTS values (1)"
+}

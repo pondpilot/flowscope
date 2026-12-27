@@ -1,0 +1,201 @@
+namespace flowscope
+
+test "Projection aliases can spell time units after a value or call" {
+    let sql = "select 1 day, f(1) month, interval '1' hour from t"
+    for dialect in ["ansi", "trino"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "select 1 DAY, f(1) MONTH, interval '1' hour from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT 1 day, f(1) month, INTERVAL '1' HOUR FROM t"
+    }
+    let temporal = "select date '2024-01-01' day, 1 week, f(1) hour from t"
+    for dialect in ["oracle", "vertica"] {
+        assert cp_test_fixed(temporal, cp_object_issues(temporal, dialect)?, "LINT_CP_001") ==
+            "SELECT DATE '2024-01-01' DAY, 1 week, f(1) hour FROM t"
+        assert cp_test_alias_scope(temporal, dialect, "aliases")? ==
+            "select date '2024-01-01' day, 1 WEEK, f(1) HOUR from t"
+    }
+}
+
+test "Hive and Athena allow an omitted interval prefix only on a magnitude" {
+    let sql = "select 1 day, f(1) day, t.all(1) day, not(1) day from t"
+    for dialect in ["hive", "impala", "athena"] {
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT 1 DAY, f(1) day, t.all(1) day, NOT(1) DAY FROM t"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "select 1 day, f(1) DAY, t.all(1) DAY, not(1) day from t"
+    }
+    let units = "select interval(1) millisecond, interval(1) microsecond, interval '1' decade from t"
+    for dialect in ["hive", "impala"] {
+        assert cp_test_fixed(units, cp_object_issues(units, dialect)?, "LINT_CP_001") ==
+            "SELECT INTERVAL(1) MILLISECOND, interval(1) microsecond, INTERVAL '1' decade FROM t"
+        assert cp_test_alias_scope(units, dialect, "aliases")? ==
+            "select interval(1) millisecond, interval(1) MICROSECOND, interval '1' DECADE from t"
+    }
+}
+
+test "DB2 duration units and MySQL interval units have different alias boundaries" {
+    let duration = "select not(1) day, not(1) week, not(1) seconds from t"
+    assert cp_test_fixed(duration, cp_object_issues(duration, "db2")?, "LINT_CP_001") ==
+        "SELECT NOT(1) DAY, not(1) week, NOT(1) SECONDS FROM t"
+    assert cp_test_alias_scope(duration, "db2", "aliases")? == duration.replace("week", "WEEK")
+    let sql = "select interval(1) week, interval(1) years, binary(1) from t"
+    for dialect in ["doris", "starrocks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select interval(1) week, INTERVAL(1) years, BINARY(1) from t"
+        assert cp_test_alias_scope(sql, dialect, "aliases")? == sql.replace("years", "YEARS")
+    }
+}
+
+test "DuckDB distinguishes an interval magnitude from a quoted projection alias" {
+    let sql = r#"select interval "n" day, interval "alias", date "d", text "s" from t"#
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r#"SELECT INTERVAL "n" DAY, interval "alias", date "d", text "s" FROM t"#
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        r#"select interval "n" day, INTERVAL "alias", DATE "d", TEXT "s" from T"#
+    assert cp_test_upper_aliases(sql, "duckdb")?.is_empty()
+}
+
+test "A grouped interval magnitude needs a unit to disambiguate it from a call" {
+    let sql = "select interval (n + 1) day, interval(n), interval(1) + d from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT INTERVAL (n + 1) DAY, interval(n), interval(1) + d FROM t"
+    let duck = "select f(interval x day(2)), f(interval fn(n) hour(2)) from t"
+    assert cp_test_fixed(duck, cp_object_issues(duck, "duckdb")?, "LINT_CP_001") ==
+        "SELECT f(INTERVAL x DAY(2)), f(INTERVAL fn(n) HOUR(2)) FROM t"
+    let alias = "select interval fn(x) from t"
+    assert cp_test_alias_scope(alias, "duckdb", "column_aliases")? == "select interval FN(x) from t"
+}
+
+test "Only a comma reached by the first expression extends a DISTINCT list" {
+    let sql = "select f(distinct interval '1' day to second, x), f(distinct interval '1' day order by y, z) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "oracle")?, "LINT_CP_005") ==
+        "select f(distinct interval '1' day to second, x), f(DISTINCT interval '1' day order by y, z) from t"
+    let duration = "select f(distinct interval '1' day + 3 day, z), f(all interval '1' year month) from t"
+    assert cp_test_upper(duration, "db2")? ==
+        "select f(distinct interval '1' day + 3 day, Z), f(all interval '1' year MONTH) from T"
+}
+
+test "Aggregate arguments distinguish typed date constructors and longer interval expressions" {
+    let sql = "select count(distinct interval '1 day'), count(distinct interval '1' day), f(all interval '1' day) from tbl"
+    for dialect in ["postgres", "duckdb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+            "select count(DISTINCT INTERVAL '1 day'), count(distinct interval '1' day), f(ALL INTERVAL '1' day) from tbl"
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT count(distinct interval '1 day'), count(DISTINCT INTERVAL '1' DAY), f(all interval '1' day) FROM tbl"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select count(distinct interval '1 day'), count(distinct interval '1' day), f(all interval '1' DAY) from TBL"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    let args = "select f(distinct interval '1' day), f(distinct interval '1' day, n) from tbl"
+    for dialect in ["db2", "oracle"] {
+        assert cp_test_fixed(args, cp_object_issues(args, dialect)?, "LINT_CP_005") ==
+            "select f(DISTINCT interval '1' day), f(distinct interval '1' day, n) from tbl"
+    }
+}
+
+test "Unconsumed interval fields in function contents stay out of alias scopes" {
+    let sql = "select f(interval '1' day to second) from tbl"
+    for dialect in ["ansi", "teradata", "trino"] {
+        assert cp_test_upper(sql, dialect)? == "select f(interval '1' day TO SECOND) from TBL"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    assert cp_test_upper(sql, "db2")? == "select f(interval '1' day TO second) from TBL"
+    assert cp_test_upper(sql, "oracle")? == "select f(interval '1' day to second) from TBL"
+    let function = "select f(interval '1' hour(2) to second(3)) from tbl"
+    assert cp_test_fixed(function, cp_object_issues(function, "teradata")?, "LINT_CP_003") ==
+        "select F(interval '1' hour(2) to SECOND(3)) from tbl"
+    let tsql = "select date_add(d, interval 1 day), date_sub(ts, interval '1' day) from tbl"
+    assert cp_test_upper(tsql, "mssql")? ==
+        "select date_add(D, INTERVAL 1 DAY), date_sub(TS, interval '1' DAY) from TBL"
+}
+
+test "Bare interval fields and Boolean typed constants have separate capitalization" {
+    let sql = "select interval day, f(distinct interval day to second) from tbl"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "vertica")?, "LINT_CP_001") ==
+        "SELECT INTERVAL DAY, f(distinct INTERVAL DAY TO SECOND) FROM tbl"
+    let typed = "select interval false, interval null, interval '1' day from tbl"
+    for dialect in ["postgres", "redshift"] {
+        let issues = cp_object_issues(typed, dialect)?
+        assert cp_test_fixed(typed, issues, "LINT_CP_005") ==
+            "select INTERVAL false, INTERVAL null, interval '1' day from tbl"
+        assert cp_test_fixed(typed, issues, "LINT_CP_004") ==
+            "select interval FALSE, interval NULL, interval '1' day from tbl"
+    }
+}
+
+test "An interval expression can fall back to arithmetic on a name and an implicit alias" {
+    let sql = "select ts + interval -'6' /* preserve */ day from t"
+    for dialect in ["trino", "postgres", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT ts + interval -'6' /* preserve */ day FROM t"
+        assert cp_test_upper(sql, dialect)? == "select TS + INTERVAL -'6' /* preserve */ DAY from T"
+        assert cp_test_fixed(sql, cp_test_upper_aliases(sql, dialect)?, "LINT_CP_002") == sql.replace("day", "DAY")
+        let ordinary = "select ts + interval '6' day from t"
+        assert cp_test_upper(ordinary, dialect)? == "select TS + interval '6' day from T"
+        assert cp_test_fixed(ordinary, cp_object_issues(ordinary, dialect)?, "LINT_CP_001") ==
+            "SELECT ts + INTERVAL '6' DAY FROM t"
+    }
+}
+
+test "Dynamic intervals keep names inside the magnitude in the identifier policy" {
+    let sql = "select interval (delta * 2) day from t"
+    for dialect in ["mysql", "mariadb", "bigquery", "duckdb"] {
+        assert cp_test_upper(sql, dialect)? == "select interval (DELTA * 2) day from T"
+        assert cp_test_upper("select interval delta day from t", dialect)? == "select interval DELTA day from T"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT INTERVAL (delta * 2) DAY FROM t"
+    }
+    assert cp_test_fixed(sql, cp_object_issues(sql, "postgres")?, "LINT_CP_003") == sql.replace("interval", "INTERVAL")
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "postgres")?, "LINT_CP_002") == sql.replace("day", "DAY")
+    let ordering = "select sum(x) over (order by interval rows between 1 preceding and current row) from t"
+    assert cp_test_upper(ordering, "postgres")? ==
+        "select sum(X) over (order by INTERVAL rows between 1 preceding and current row) from T"
+}
+
+test "Datetime units follow each dialect's grammar in EXTRACT and DATEADD" {
+    let sql = "select extract(dayofweek from ts), extract(days from ts), extract(day from ts) from t"
+    assert cp_test_upper(sql, "postgres")? ==
+        "select extract(DAYOFWEEK from TS), extract(DAYS from TS), extract(day from TS) from T"
+    assert cp_test_upper(sql, "duckdb")? ==
+        "select extract(DAYOFWEEK from TS), extract(days from TS), extract(day from TS) from T"
+    assert cp_test_upper(sql, "snowflake")? ==
+        "select extract(dayofweek from TS), extract(days from TS), extract(day from TS) from T"
+    assert cp_test_upper("select dateadd(dow_iso, 1, x) from t", "redshift")? ==
+        "select dateadd(DOW_ISO, 1, X) from T"
+}
+
+test "PostgreSQL-derived window clauses and table functions distinguish keywords and names" {
+    let sql = "select sum(x) over (order by y groups between 1 preceding and current row exclude ties) from t"
+    for dialect in ["duckdb", "postgres", "greenplum", "materialize"] {
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT sum(x) OVER (ORDER BY y GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM t"
+        let table = "select ordinality from unnest(xs) with ordinality"
+        assert cp_test_fixed(table, cp_object_issues(table, dialect)?, "LINT_CP_001") ==
+            "SELECT ordinality FROM unnest(xs) WITH ORDINALITY"
+        assert cp_test_upper(table, dialect)? == "select ORDINALITY from unnest(XS) with ordinality"
+    }
+    for dialect in ["postgres", "db2", "duckdb"] {
+        let cast = "select '1'::interval day from t"
+        assert cp_test_fixed(cast, cp_test_upper_aliases(cast, dialect)?, "LINT_CP_002") ==
+            "select '1'::interval DAY from t"
+    }
+}
+
+test "UNKNOWN is a truth literal only where the dialect accepts it" {
+    let sql = "select x is not unknown from t"
+    for dialect in ["duckdb", "postgres", "greenplum", "materialize", "redshift", "exasol"] {
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_004") ==
+            "select x is not UNKNOWN from t"
+        assert cp_test_upper(sql, dialect)? == "select X is not unknown from T"
+    }
+    assert cp_test_upper(sql, "sqlite")? == "select X is not UNKNOWN from T"
+    assert cp_test_upper("select unknown, unknown(x) from t", "duckdb")? == "select UNKNOWN, unknown(X) from T"
+    assert cp_test_upper("select unknown, unknown(x) from t", "exasol")? == "select unknown, unknown(X) from T"
+}

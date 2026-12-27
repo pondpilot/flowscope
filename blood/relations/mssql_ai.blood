@@ -1,0 +1,149 @@
+namespace flowscope
+
+priv struct RelMssqlAi {
+    priv table: Option<Span> = .None
+    priv alias: Option<u64> = .None
+    priv vector: Option<Span> = .None
+    priv set_id: bool = false
+    priv scalars: Vec<Span> = []
+}
+
+// Reuse the grammar to distinguish physical tables, table-valued
+// functions and pass-through commands. The enclosing WITH describes
+// prediction fields or an index option, never an additional source.
+priv fn rel_mssql_ai_call(t: Vec<Token>, first: u64, close: u64, dialect: str) -> Option<RelMssqlAi> {
+    let name = t[first].upper
+    if !(name is "PREDICT" | "VECTOR_SEARCH" | "AI_GENERATE_CHUNKS") || close >= t.len() ||
+        !(dialect == "mssql" || dialect == "fabric" && name == "PREDICT") { return .None }
+    let p = ValParser { t: t.view_of()[..close + 1], i: first + 2, sql: "", dialect }
+    let scalars: Vec<Span> = []
+    let call = RelMssqlAi {}
+    if name == "PREDICT" {
+        let .Ok((table, alias)) = try val_mssql_predict(mut p, { s => scalars.push(s) }) else { return .None }
+        call.table = table
+        call.alias = alias
+    } else if name == "VECTOR_SEARCH" {
+        let parsed = try val_mssql_vector_search(mut p, { s => scalars.push(s) })
+        let .Ok((table, alias, vector)) = parsed else { return .None }
+        call.table = table
+        call.alias = alias
+        call.vector = .Some(vector)
+    } else {
+        let .Ok(flag) = try val_mssql_ai_chunks(mut p, { s => scalars.push(s) }) else { return .None }
+        call.set_id = flag
+    }
+    if p.i != close + 1 { return .None }
+    call.scalars = move scalars
+    .Some(move call)
+}
+
+// The alias inside TABLE or DATA qualifies the input columns. A DATA
+// reference to an existing APPLY range adds an alias for that instance,
+// without adding another copy of its columns to SELECT *.
+priv fn rel_mssql_ai_table(mut ctx: Context, t: Vec<Token>, call: RelMssqlAi, owner: str) -> Option<u64> {
+    let .Some(table) = call.table else {
+        rel_subquery_alias(mut ctx, t, call.alias)
+        return .None
+    }
+    let raw = rel_table_name(t, table.start, table.end, ctx.reg.dialect)
+    let alias = rel_alias_name(t, call.alias, ctx.reg.dialect)
+    let remote = t[table.start - 1].text != "="
+    let depth = ctx.scopes.len() - 1
+    if !remote && call.vector.is_none() && table.end == table.start + 1 &&
+        rel_range_instance(ctx, ctx.scopes[depth], raw) is .Some(i) {
+        let id = ctx.scopes[depth].relations[i].id.clone()
+        column_flow(mut ctx, id, owner, .None, false)
+        if alias is .Some(name) {
+            let input = ctx.scopes[depth].relations[i].clone()
+            input.alias = .Some(name.clone())
+            ctx.scopes[depth].qualified_inputs.push(move input)
+        }
+        return .Some(i)
+    }
+    let occurrence = rel_named_occurrence(t, table.start, table.end, ctx.reg.dialect, remote)
+    rel_source(mut ctx, t, raw, alias, .Some(owner.clone()), occurrence, [], remote)
+    rel_range_instance(ctx, ctx.scopes[depth], alias ?? simple_name(raw))
+}
+
+priv fn rel_mssql_prediction_fields(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<(str, Option<str>)> {
+    let fields: Vec<(str, Option<str>)> = []
+    let i = start + 2
+    while i + 1 < end {
+        let next = projection_item_end(t, i, end - 1, dialect)
+        let p = ValParser { t: t.view_of()[..next], i: i + 1, sql: "", dialect }
+        if (try val_type(mut p)).is_err() { break }
+        let kind = normalize_schema_type(format_sql(t, i + 1, p.i, dialect))
+        fields.push((expr_identifier_name(t, i, dialect), .Some(kind)))
+        i = next + 1
+    }
+    move fields
+}
+
+// Only the outer result alias owns generated fields. Give the result
+// its own projection so a physical distance or score can coexist with
+// the generated column, including through qualified stars.
+priv fn rel_mssql_ai_source(mut ctx: Context, t: Vec<Token>, first: u64, move call: RelMssqlAi,
+                           fields: u64, after: u64, alias: Option<u64>, target: Option<str>) {
+    if ctx.scopes.is_empty() { return }
+    let result = rel_derived_owner(mut ctx, t, first, alias, t[first].upper)
+    let depth = ctx.scopes.len() - 1
+    let inputs: Vec<str> = []
+    let chunk_type: Option<str> = .None
+    // Scalar arguments see the preceding FROM items. The table local
+    // to this rowset must not capture a reference to an outer column.
+    for arg in call.scalars {
+        if !ctx.column_lineage {
+            query_clause_queries(mut ctx, t, QueryRange { start: arg.start, end: arg.end }, .Some(result.id.clone()))
+            continue
+        }
+        let refs = rel_expansion_sources(mut ctx, t, arg.start, arg.end, false)
+        if t[first].word("AI_GENERATE_CHUNKS") && arg == call.scalars[0] {
+            let inferred = infer_expr_type(t, arg.start, arg.end, ctx.reg.dialect)
+            chunk_type = projection_type(mut ctx, refs, false, inferred)
+        }
+        for reference in refs {
+            let .Bound(binding) = column_match(ctx, reference, false) else { continue }
+            let row = column_instance_id(ctx, binding)
+            column_flow(mut ctx, row, result.id, .None, false)
+            let (id, _) = column_bound_source(mut ctx, binding, reference)
+            // TOP_N limits the returned rows. It does not change the
+            // distance between any pair of vectors.
+            if call.vector.is_some() && t[arg.start - 2].word("TOP_N") {
+                column_flow(mut ctx, id, result.id, .None, false)
+            } else { inputs.push(move id) }
+        }
+    }
+    let data = rel_mssql_ai_table(mut ctx, t, call, result.id)
+    if ctx.column_lineage && data is .Some(i) {
+        let source = ctx.scopes[depth].relations[i]
+        if call.vector is .Some(vector) {
+            let reference = rel_column_ref(source, expr_identifier_name(t, vector.end - 1, ctx.reg.dialect))
+            let binding = ColumnBinding { canonical: source.canonical.clone(), position: .Some((depth, i)) }
+            let (id, _) = column_bound_source(mut ctx, binding, reference)
+            inputs.push(move id)
+        } else { inputs.push(source.id.clone()) }
+    }
+    if ctx.column_lineage {
+        let names: Vec<(str, Option<str>)> = []
+        if t[first].word("PREDICT") { names = rel_mssql_prediction_fields(t, fields, after, ctx.reg.dialect) }
+        else if call.vector.is_some() { names.push(("distance", .Some("FLOAT"))) }
+        else {
+            names.push(("chunk", chunk_type))
+            names.push(("chunk_order", .Some("BIGINT")))
+            names.push(("chunk_offset", .Some("BIGINT")))
+            names.push(("chunk_length", .Some("INT")))
+            if call.set_id { names.push(("chunk_set_id", .Some("BIGINT"))) }
+        }
+        let exposed: Vec<RelField> = []
+        for (label, kind) in names {
+            let name = normalize_identifier(ctx.reg, label)
+            let id = column_output_node(mut ctx, .Some(result.id.clone()), name, .None, kind, .None)
+            for source in inputs { column_flow(mut ctx, source, id, .None, false) }
+            exposed.push(RelField { name: name.clone(), source: .Some(name.clone()), data_type: kind.clone() })
+            result.columns.push(OutputColumn { name, node_id: id, data_type: kind.clone() })
+        }
+        result.exposed = .Some(move exposed)
+    }
+    if target is .Some(sink) { column_flow(mut ctx, result.id, sink, .None, false) }
+    rel_register(mut ctx, move result, alias.is_some())
+}

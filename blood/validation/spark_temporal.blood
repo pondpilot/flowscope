@@ -1,0 +1,143 @@
+namespace flowscope
+
+priv fn val_spark_typed_literal(mut p: ValParser, start: u64) fails { ValError } {
+    let kind = p.t[start].upper
+    if !(kind is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "X") { return }
+    let t = p.t[start + 1]
+    let valid = match kind {
+        "TIME" => val_spark_clock(val_spark_literal_text(t).trim(), true),
+        "X" => val_spark_hex(t),
+        _ => val_spark_date(val_spark_literal_text(t).trim(), kind),
+    }
+    if !valid {
+        p.i = start + 1
+        fail val_expected(p, "a valid $kind literal")
+    }
+}
+
+// Each month, day and clock component is one or two decimal digits.
+priv fn val_spark_component(text: str, mut i: u64) -> u64 {
+    let start = i
+    i = lex_digits(text, i, 10, false)
+    if i == start || i > start + 2 { return 100 }
+    std.num.parse_u64(text[start..i]) ?? 100
+}
+
+// Numeric offsets use Java's ±18 hour limit. Regional zone names remain
+// symbolic because the available zone database belongs to the runtime.
+priv fn val_spark_zone(text: str) -> bool {
+    if text.is_empty() || (text is "Z" | "UT" | "UTC" | "GMT") { return true }
+    let i: u64 = 0
+    if text.starts_with("UTC") || text.starts_with("GMT") { i = 3 }
+    else if text.starts_with("UT") { i = 2 }
+    if !(text.byte(i) is '+' | '-') {
+        if i > 0 || text.len() < 3 || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+        for j in 1..text.len() {
+            let b = text.byte(j)
+            if !std.text.is_ascii_alnum(b) && !(b is '_' | '/' | '+' | '-' | '.') { return false }
+        }
+        return true
+    }
+    i += 1
+    let compact = text.len() - i >= 4 && lex_digits(text, i, 10, false) == text.len()
+    let hour = if compact { std.num.parse_u64(text[i..i + 2]) ?? 19 } else { val_spark_component(text, mut i) }
+    if hour > 18 { return false }
+    if compact { i += 2 }
+    for _ in 0..2 {
+        if i == text.len() { return true }
+        if compact {
+            if i + 2 > text.len() { return false }
+        } else {
+            if text.byte(i) != ':' { return false }
+            i += 1
+        }
+        let part = if compact { std.num.parse_u64(text[i..i + 2]) ?? 60 } else { val_spark_component(text, mut i) }
+        if part >= 60 || (hour == 18 && part != 0) { return false }
+        if compact { i += 2 }
+    }
+    i == text.len()
+}
+
+// TIME requires minutes, permits a meridiem, and limits fractional
+// seconds to nine digits. A timestamp can end after its hour, or take
+// an offset or named zone after its seconds.
+priv fn val_spark_clock(text: str, time: bool) -> bool {
+    let i: u64 = if time && text.starts_with("T") { 1 } else { 0 }
+    let hour = val_spark_component(text, mut i)
+    if hour > 23 { return false }
+    if i == text.len() { return !time }
+    if text.byte(i) != ':' { return false }
+    i += 1
+    if val_spark_component(text, mut i) >= 60 { return false }
+    if i < text.len() && text.byte(i) == ':' {
+        i += 1
+        if val_spark_component(text, mut i) >= 60 { return false }
+        if i < text.len() && text.byte(i) == '.' {
+            let fraction = i + 1
+            i = lex_digits(text, fraction, 10, false)
+            if time && i > fraction + 9 { return false }
+        }
+        if !time { return val_spark_zone(text[i..].trim()) }
+    }
+    if i == text.len() { return true }
+    time && hour >= 1 && hour <= 12 && (upper(text[i..].trim()) is "AM" | "PM")
+}
+
+priv fn val_spark_date(text: str, kind: str) -> bool {
+    if text.is_empty() { return false }
+    let date = kind == "DATE"
+    if !date && kind != "TIMESTAMP_NTZ" {
+        if text.starts_with("T") && text.len() > 1 && std.text.is_ascii_digit(text.byte(1)) {
+            return val_spark_clock(text[1..], false)
+        }
+        let hour = lex_digits(text, 0, 10, false)
+        if hour < text.len() && text.byte(hour) == ':' { return val_spark_clock(text, false) }
+    }
+    if std.text.is_ascii_alpha(text.byte(0)) {
+        let i: u64 = 1
+        while i < text.len() && std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+        let word = upper(text[0..i].clone())
+        if word == "NOW" { return i == text.len() }
+        return (word is "TODAY" | "YESTERDAY" | "TOMORROW" | "EPOCH") && val_spark_zone(text[i..].trim())
+    }
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let i = lex_digits(text, start, 10, false)
+    if i < start + 4 || i > start + (if date { 7 } else { 6 }) { return false }
+    let year = std.num.parse_u64(text[start..i]) ?? 10000000
+    let month: u64 = 1
+    let day: u64 = 1
+    if i < text.len() {
+        if text.byte(i) != '-' { return false }
+        i += 1
+        month = val_spark_component(text, mut i)
+        if month < 1 || month > 12 { return false }
+    }
+    if i < text.len() {
+        if text.byte(i) != '-' { return false }
+        i += 1
+        day = val_spark_component(text, mut i)
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let last: u64 = match month {
+            2 => if leap { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+        if day < 1 || day > last { return false }
+    }
+    if i < text.len() && !(text.byte(i) is ' ' | 'T') { return false }
+    if date {
+        // Signed 32-bit epoch days span -5877641-06-23 to 5881580-07-11.
+        // DATE accepts a complete date followed by ignored clock text.
+        let md = month * 100 + day
+        if negative { return year < 5877641 || year == 5877641 && md >= 623 }
+        return year < 5881580 || year == 5881580 && md <= 711
+    }
+    // Signed microseconds span parts of December 21, -290308 and
+    // January 10, 294247. Exact boundary times depend on the session zone.
+    let md = month * 100 + day
+    if negative {
+        if year > 290308 || year == 290308 && md < 1221 { return false }
+    } else if year > 294247 || year == 294247 && md > 110 { return false }
+    i == text.len() || val_spark_clock(text[i + 1..], false)
+}

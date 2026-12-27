@@ -1,5 +1,26 @@
 namespace flowscope
 
+test "anonymous Postgres table functions declare typed output fields" {
+    check_val_accept("SELECT * FROM distributors_2(111) AS (f1 int, f2 text)", "postgres")
+    check_val_accept("SELECT * FROM t, LATERAL json_to_record(t.doc) AS (a int, b text COLLATE \"C\")", "postgres")
+    check_val_accept("SELECT * FROM ROWS FROM (f() AS (n int), g() AS (x varchar(20))) r", "postgres")
+    check_val_error("SELECT * FROM f() AS (x)", "postgres", "a data type")
+    check_val_error("SELECT * FROM f() AS (x int,)", "postgres", "Expected: identifier")
+    check_val_error("SELECT * FROM t AS (x int)", "postgres", "an identifier after AS")
+    check_val_error("SELECT * FROM (SELECT 1) AS (x int)", "postgres", "Expected:")
+    check_val_error("SELECT * FROM f() AS (x int)", "mysql", "an identifier after AS")
+}
+
+test "RisingWave sink options are not table hints" {
+    let sql = "SELECT * FROM t WITH (connector='kafka', topic='my_topic')"
+    let tokens = lex(sql, "risingwave")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "risingwave" }
+    val_query(mut p)?
+    assert val_key(p) == "WITH"
+    check_val_error(sql, "risingwave", "end of statement, found: WITH")
+    check_val_accept("SELECT * FROM t WITH (NOLOCK)", "mssql")
+}
+
 test "table partitions allow an empty list before the alias" {
     for dialect in ["generic", "mysql"] {
         check_val_accept("SELECT * FROM t PARTITION() a LEFT JOIN b PARTITION(p2) ON a.id=b.id", dialect)
@@ -33,6 +54,19 @@ test "samples may contain expressions, buckets, seeds and offsets" {
     check_val_error("SELECT * FROM t SAMPLE 10 SEED('a')", "generic", "Expected: literal number, found: 'a'")
     check_val_error("SELECT * FROM t SAMPLE 10 q", "generic", "end of statement, found: q")
     check_val_error("SELECT * FROM TABLE(f()) SAMPLE 10", "generic", "end of statement, found: SAMPLE")
+}
+
+test "Hive snapshots follow sampling and precede the source alias" {
+    let sample = "TABLESAMPLE (BUCKET 2 OUT OF 10 ON id, hash(region, 2))"
+    check_val_accept("SELECT v.id FROM t $sample FOR SYSTEM_VERSION AS OF 12 AS v", "hive")
+    check_val_accept("SELECT * FROM t FOR SYSTEM_TIME AS OF date_add(current_date, -1) v JOIN u ON u.id=v.id", "hive")
+    check_val_accept("SELECT * FROM t VERSION AS OF date_add(current_date, -1)", "hive")
+    check_val_error("SELECT * FROM t FOR SYSTEM_VERSION AS 1", "hive", "OF, found: 1")
+    check_val_error("SELECT * FROM t FOR SYSTEM_TIME AS OF", "hive", "found: EOF")
+    check_val_error("SELECT * FROM t FOR SYSTEM_TIME AS OF 1 FOR SYSTEM_VERSION AS OF 2", "hive", "SYSTEM_VERSION")
+    check_val_error("SELECT * FROM t FOR SYSTEM_VERSION AS OF 1 $sample", "hive", "TABLESAMPLE")
+    check_val_error("SELECT * FROM t TABLESAMPLE (BUCKET 2 OUT OF 10 ON id,)", "hive", "found: )")
+    check_val_error("SELECT * FROM t FOR SYSTEM_VERSION AS OF 1", "impala", "SYSTEM_VERSION")
 }
 
 test "table hints and JSON table functions follow their own grammars" {
@@ -89,4 +123,193 @@ test "nested joins reuse failed subquery probes without losing their aliases" {
     val_query(mut p)?
     assert p.i == tokens.len() && !p.failed_queries.is_empty()
     check_val_error(broken, "generic", "Expected: ), found: * at Line: 1, Column: 25")
+}
+
+test "PostgreSQL inheritance and ROWS FROM retain their own alias boundaries" {
+    check_val_accept("SELECT * FROM ONLY s.parent AS p JOIN ONLY (s.child) AS c ON p.id=c.id", "postgres")
+    check_val_accept("SELECT * FROM s.parent * AS p", "greenplum")
+    check_val_accept("SELECT * FROM ROWS FROM (f(x) AS (i int, n text), g(y)) WITH ORDINALITY AS x(a,b,c)", "postgres")
+    check_val_accept("SELECT * FROM t, LATERAL ROWS FROM (f(t.id) AS item(v int)) AS items", "postgres")
+    check_val_error("SELECT * FROM ONLY (s.parent) * AS p", "postgres", "end of statement, found: *")
+    check_val_error("SELECT * FROM ROWS FROM (f(x) AS (i))", "postgres", "Expected: a data type name")
+}
+
+test "streaming reads and trailing view comments leave ordinary names usable" {
+    check_val_accept("SELECT * FROM STREAM read_files('path', format => 'csv') s", "databricks")
+    check_val_accept("SELECT * FROM STREAM catalog.db.events AS e", "sparksql")
+    check_val_accept("SELECT * FROM stream AS s JOIN catalog.t ON s.k=t.k", "databricks")
+    check_val_accept("SELECT * FROM stream WHERE id = 1", "databricks")
+    check_val_accept("SELECT * FROM stream(events)", "databricks")
+    check_val_accept("SELECT * FROM t comment", "clickhouse")
+    check_val_error("SELECT * FROM STREAM read_files('path'", "databricks", "Expected: )")
+    let sql = "t COMMENT 'note'"
+    let tokens = lex(sql, "clickhouse")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "clickhouse" }
+    val_tables(mut p)?
+    assert val_key(p) == "COMMENT"
+}
+
+test "derived description queries require a complete relation" {
+    check_val_accept("SELECT * FROM (DESCRIBE main.tbl) s JOIN (SHOW TABLES FROM main) d USING (name)", "duckdb")
+    check_val_accept("SELECT * FROM (SHOW ALL TABLES)", "duckdb")
+    check_val_accept("SELECT * FROM (DESCRIBE SELECT id FROM t)", "duckdb")
+    check_val_accept("SELECT * FROM (DESCRIBE HISTORY my_table LIMIT 1) AS h", "sparksql")
+    check_val_accept("SELECT location FROM (DESCRIBE DETAIL delta.`/data/events`)", "databricks")
+    check_val_error("SELECT * FROM (DESCRIBE HISTORY)", "sparksql", "Expected: identifier")
+    check_val_error("SELECT * FROM (DESCRIBE t)", "postgres", "Expected: joined table")
+}
+
+test "PostgreSQL scalar table functions retain their argument grammar" {
+    check_val_accept("SELECT * FROM substring('Thomas' FROM 2 FOR 3)", "postgres")
+    check_val_accept("SELECT * FROM LATERAL overlay('abcdef' PLACING 'ab' FROM 2 FOR 2) s", "postgres")
+    check_val_accept("SELECT * FROM ROWS FROM (substring('Thomas' FROM 2), trim('x' FROM 'xtx')) AS f(a,b)", "postgres")
+    check_val_error("SELECT * FROM substring('Thomas' FROM 2 FOR)", "postgres", "Expected: an expression")
+}
+
+test "BigQuery numeric final components and source shard patterns preserve boundaries" {
+    check_val_accept("SELECT * FROM x.* AS all_tables JOIN x.events_* AS shards ON true", "bigquery")
+    check_val_accept("SELECT * FROM foo.bar.25x a JOIN foo.bar.25_ b USING (id)", "bigquery")
+    check_val_accept("SELECT * FROM foo.bar.25", "bigquery")
+    check_val_error("SELECT * FROM x.y*bad", "bigquery", "Expected: the end of the wildcard table name")
+    check_val_error("SELECT * FROM x.y *", "bigquery", "end of statement, found: *")
+    check_val_error("SELECT * FROM a JOIN b USING (x.*)", "bigquery", "Expected: identifier")
+    check_val_error("INSERT INTO x.y* SELECT * FROM src", "bigquery", "subquery in the query body")
+    check_val_error("SELECT * FROM x.*", "postgres", "Expected: identifier")
+}
+
+test "relation parameters use the source dialect's syntax" {
+    check_val_accept("SELECT * FROM {df} WHERE id > :foo", "sparksql")
+    check_val_accept("SELECT * FROM {my_dataframe} AS a", "databricks")
+    check_val_accept("SELECT * FROM {table: Identifier}", "clickhouse")
+    check_val_accept("SELECT * FROM cluster('a', view(SELECT k FROM src))", "clickhouse")
+    check_val_accept("SELECT * FROM &table_name", "oracle")
+    check_val_accept("SELECT * FROM &&schema..table_name", "oracle")
+    check_val_error("SELECT * FROM & table_name", "oracle", "Expected: a substitution variable")
+    check_val_error("SELECT * FROM {df: Identifier}", "sparksql", "Expected: }")
+    check_val_error("SELECT * FROM {table: String}", "clickhouse", "Expected: IDENTIFIER")
+    check_val_error("SELECT * FROM cluster('a', view(SELECT k FROM))", "clickhouse", "Expected: identifier")
+}
+
+test "PostgreSQL table sampling accepts extension methods and expression seeds" {
+    check_val_accept("SELECT id FROM t AS a TABLESAMPLE SYSTEM (100.0/11) REPEATABLE (1+2)", "postgres")
+    check_val_accept("SELECT id FROM t TABLESAMPLE BERNOULLI (50) REPEATABLE (NULL) OFFSET 1", "postgres")
+    check_val_accept(r"SELECT id FROM t TABLESAMPLE ext.sample_rows (10, 20) REPEATABLE ($1)", "postgres")
+    check_val_accept("SELECT sample.id FROM t sample", "postgres")
+    check_val_error("SELECT * FROM t TABLESAMPLE SYSTEM ()", "postgres", "an expression")
+    check_val_error("SELECT * FROM t TABLESAMPLE SYSTEM (10 PERCENT)", "postgres", "Expected: ), found: PERCENT")
+    check_val_error("SELECT * FROM t TABLESAMPLE SYSTEM (10) SEED (3)", "postgres", "end of statement, found: SEED")
+    check_val_error("SELECT * FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (1+)", "postgres", "an expression")
+    check_val_error("SELECT * FROM (SELECT id FROM t) s TABLESAMPLE BERNOULLI (10)", "postgres", "end of statement, found: TABLESAMPLE")
+}
+
+test "PostgreSQL range functions accept SQL values, ordered arguments and special calls" {
+    check_val_accept("SELECT * FROM t, LATERAL CURRENT_DATE AS d", "postgres")
+    check_val_accept("SELECT * FROM CURRENT_TIMESTAMP(3) WITH ORDINALITY ts(x,n)", "postgres")
+    check_val_accept("SELECT * FROM CURRENT_SCHEMA(), pg_catalog.current_date, \"current_date\"", "postgres")
+    check_val_accept("SELECT * FROM ROWS FROM (CURRENT_DATE, f(), COLLATION FOR (t.x)) AS r(d,x,c)", "postgres")
+    check_val_accept("SELECT * FROM LATERAL ROWS FROM (CURRENT_USER, CAST(1 AS integer))", "postgres")
+    check_val_accept("SELECT * FROM json_object('key' VALUE 1), xmlparse(CONTENT '<x/>' PRESERVE WHITESPACE)", "postgres")
+    check_val_accept("SELECT * FROM f(x ORDER BY y DESC)", "postgres")
+    check_val_error("SELECT * FROM ONLY user", "postgres", "a relation name")
+    check_val_accept("SELECT * FROM (VALUES (1)) v", "postgres")
+    check_val_error("SELECT * FROM VALUES(1) v", "postgres", "a table function")
+    check_val_error("SELECT * FROM CURRENT_DATE()", "postgres", "a table function")
+    check_val_error("SELECT * FROM CURRENT_TIMESTAMP(1 + 1)", "postgres", "Expected: ), found: +")
+    check_val_error("SELECT * FROM t WITH ORDINALITY", "postgres", "end of statement, found: WITH")
+    check_val_error("SELECT * FROM f(x) OVER (ORDER BY y)", "postgres", "identifier, found: ORDER")
+    check_val_error("SELECT * FROM f(x) FILTER (WHERE y)", "postgres", "identifier, found: WHERE")
+}
+
+test "PostgreSQL record definitions require a type on every field and only follow functions" {
+    check_val_accept("SELECT * FROM t, LATERAL jsonb_to_recordset(t.docs) AS q(id bigint, txt text COLLATE \"C\")", "postgres")
+    check_val_accept("SELECT * FROM f() AS (x text COLLATE \"C\", y int)", "postgres")
+    check_val_accept("SELECT * FROM ROWS FROM (f() AS (id int, v text COLLATE \"C\"), g()) WITH ORDINALITY AS t(i,v,g,n)", "postgres")
+    check_val_accept("SELECT * FROM t AS a(x,y), (SELECT 1) AS b(i)", "postgres")
+    check_val_error("SELECT * FROM f() AS a(x, y text)", "postgres", "Expected: ), found: text")
+    check_val_error("SELECT * FROM f() AS a(x text, y)", "postgres", "a data type name, found: )")
+    check_val_error("SELECT * FROM f() AS a(x text COLLATE)", "postgres", "identifier, found: )")
+    check_val_error("SELECT * FROM f() AS (x int, y)", "postgres", "a data type name, found: )")
+    check_val_error("SELECT * FROM t a (x INT)", "postgres", "Expected: ), found: INT")
+    check_val_error("SELECT * FROM t a (x INT,)", "postgres", "Expected: ), found: INT")
+    check_val_error("SELECT * FROM (SELECT 1) a (x INT)", "postgres", "Expected: ), found: INT")
+}
+
+test "Spark dynamic relations distinguish identifier expressions from function arguments" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT * FROM IDENTIFIER('d.f')(x)", dialect)
+        check_val_accept("SELECT * FROM IDENTIFIER(:cat || '.f')(x, y => 1) AS q", dialect)
+        check_val_accept("SELECT * FROM t, LATERAL IDENTIFIER('d.f')(t.x) AS q(v)", dialect)
+        check_val_accept("SELECT * FROM IDENTIFIER('d.f')()", dialect)
+        check_val_accept("SELECT * FROM IDENTIFIER('d.t') VERSION AS OF 1 AS v", dialect)
+        check_val_accept("SELECT * FROM identifier AS q(a,b)", dialect)
+        check_val_error("SELECT * FROM IDENTIFIER()(x)", dialect, "an expression, found: )")
+        check_val_error("SELECT * FROM IDENTIFIER('d', 'f')(x)", dialect, "), found: ,")
+        check_val_error("SELECT * FROM IDENTIFIER('d.f')(x,)", dialect, "an expression, found: )")
+    }
+    check_val_accept("SELECT * FROM identifier AS identifier(a,b)", "databricks")
+    check_val_error("SELECT * FROM identifier AS identifier(a,b)", "sparksql", "a literal identifier")
+    check_val_accept("SELECT * FROM d.IDENTIFIER(:fn)(x) AS result", "databricks")
+    check_val_accept("TABLE IDENTIFIER('d.t') |> SET IDENTIFIER(:column) = 1", "databricks")
+    check_val_error("TABLE t |> SET IDENTIFIER(:column).x = 1", "databricks", "Expected: =, found: .")
+    check_val_accept("SELECT * FROM IDENTIFIER(:catalog).shared.IDENTIFIER(:fn)(x)", "databricks")
+    check_val_accept("SELECT * FROM STREAM IDENTIFIER(:catalog).db.t", "databricks")
+    check_val_error("SELECT * FROM IDENTIFIER(:cat).db.t", "sparksql", "end of statement, found: .")
+    check_val_error("SELECT * FROM IDENTIFIER('d.f')(x)", "postgres", "end of statement, found: (")
+    check_val_error("SELECT * FROM IDENTIFIER(:cat).", "databricks", "Expected: identifier")
+}
+
+test "Databricks dynamic identifiers can coalesce markers without merging arbitrary expressions" {
+    check_val_accept("SELECT * FROM IDENTIFIER(:catalog '.' :schema '.' :table) AS t", "databricks")
+    check_val_accept("SELECT * FROM IDENTIFIER('db.' 'events')", "databricks")
+    check_val_accept("SELECT * FROM IDENTIFIER(? '.' ?)(x)", "databricks")
+    check_val_accept("SELECT * FROM IDENTIFIER(concat(:catalog, '.events'))", "databricks")
+    check_val_error("SELECT * FROM IDENTIFIER(:db '.' name)", "databricks", "Expected: ), found: '.'")
+    check_val_error("SELECT * FROM IDENTIFIER(:db '.' :table)", "sparksql", "Expected: ), found: '.'")
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["identifier(x,y)", "s.identifier(x,y)", "identifier(SELECT 1)", "IDENTIFIER(:tbl)(x)"] {
+            let tokens = lex(sql, dialect)
+            let p = ValParser { t: tokens.view_of(), sql, dialect }
+            if dialect == "sparksql" && !sql.starts_with("IDENTIFIER(:") {
+                assert (try val_spark_relation_name(mut p, true)).is_err()
+            } else {
+                val_spark_relation_name(mut p, true)?
+                assert val_key(p) == "("
+            }
+        }
+        let sql = "IDENTIFIER('db','t')(x)"
+        let tokens = lex(sql, dialect)
+        let p = ValParser { t: tokens.view_of(), sql, dialect }
+        assert (try val_spark_relation_name(mut p, true)).is_err()
+    }
+}
+
+test "ClickHouse relation and alias parameters require the Identifier type" {
+    for sql in [
+        "SELECT * FROM {db:Identifier}.src",
+        "SELECT * FROM db.{tbl: Identifier} AS t FINAL",
+        "SELECT * FROM {db:Identifier}.{tbl:Identifier} AS {alias:Identifier}",
+        "SELECT k AS {label:Identifier} FROM db.src {alias:Identifier}",
+        "SELECT * FROM {db:Identifier}.src s JOIN dim d ON s.id=d.id",
+    ] { check_val_accept(sql, "clickhouse") }
+    for sql in [
+        "SELECT * FROM d.{tbl:String}", "SELECT * FROM {db:identifier}.t",
+        "SELECT * FROM {db:IDENTIFIER}.t", "SELECT * FROM {db:Identifier}.",
+        "SELECT * FROM d.{fn:Identifier}(1)", "SELECT * FROM {db:Identifier}.f()",
+        "SELECT * FROM d.{tbl:Identifier}.extra", "SELECT id AS {name:String} FROM src",
+        "SELECT * FROM {db:Identifier}.{tbl:Identifier} AS {alias:UInt8}",
+    ] { assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err() }
+    check_val_error("SELECT * FROM {db:Identifier}.src", "sparksql", "Expected: }")
+}
+
+test "Oracle LOG ERRORS belongs to an enclosing INSERT after either projection or source" {
+    for sql in ["INSERT INTO dst SELECT x FROM src LOG ERRORS INTO sc.errlog ('load') REJECT LIMIT UNLIMITED",
+        "INSERT INTO dst SELECT x FROM src WHERE x>0 LOG ERRORS INTO errlog ('load') REJECT LIMIT 10",
+        "INSERT INTO dst SELECT 1 LOG ERRORS INTO errlog", "INSERT INTO dst SELECT x FROM src LOG ERRORS",
+        "SELECT x log FROM src log", "SELECT log, errors FROM src AS log"] {
+        check_val_accept(sql, "oracle")
+    }
+    check_val_error("SELECT x FROM src LOG ERRORS", "oracle", "end of statement, found: LOG")
+    check_val_error("INSERT INTO dst SELECT x FROM src LOG ERRORS INTO", "oracle", "Expected: identifier")
+    check_val_error("INSERT INTO dst SELECT x FROM src LOG ERRORS REJECT LIMIT", "oracle", "literal int")
+    check_val_error("SELECT x FROM src LOG ERRORS", "postgres", "end of statement, found: ERRORS")
 }

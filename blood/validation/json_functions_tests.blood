@@ -1,0 +1,154 @@
+namespace flowscope
+
+test "T-SQL JSON functions keep path, array wrapper and returning syntax distinct" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("SELECT JSON_QUERY(doc), JSON_QUERY(doc, '$.a[*]' WITH ARRAY WRAPPER) FROM t", dialect)
+        check_val_accept("SELECT JSON_VALUE(doc, '$.price' RETURNING DECIMAL(9,2)), JSON_ARRAY('a', 1, NULL, 2, NULL ON NULL) FROM t", dialect)
+        check_val_accept("SELECT JSON_OBJECT('id':t.id, 'label':t.name ABSENT ON NULL), JSON_OBJECTAGG(t.k:t.v RETURNING JSON) FROM t", dialect)
+        check_val_error("SELECT JSON_QUERY(doc, '$' WITH WRAPPER)", dialect, "Expected: ARRAY, found: WRAPPER")
+        check_val_error("SELECT JSON_ARRAY(1 RETURNING VARCHAR)", dialect, "Expected: JSON, found: VARCHAR")
+        check_val_error("SELECT JSON_OBJECT('id' VALUE id)", dialect, "Expected: :, found: VALUE")
+    }
+}
+
+test "PostgreSQL JSON conversion functions take one value and their own options" {
+    check_val_accept("SELECT JSON(doc::bytea FORMAT JSON ENCODING UTF8 WITH UNIQUE KEYS), JSON(doc WITHOUT UNIQUE), JSON_SCALAR(n), JSON_SERIALIZE(doc FORMAT JSON RETURNING bytea) FROM t", "postgres")
+    check_val_accept("SELECT JSON_SERIALIZE(JSON(doc) RETURNING text FORMAT JSON ENCODING UTF8), app.json(), app.json_scalar(x, y) FROM t", "postgres")
+    for name in ["JSON", "JSON_SCALAR", "JSON_SERIALIZE"] {
+        check_val_error("SELECT $name()", "postgres", "Expected: an expression, found: )")
+        check_val_error("SELECT $name(x,y)", "postgres", "Expected: ), found: ,")
+    }
+    check_val_error("SELECT JSON(doc WITH KEYS)", "postgres", "Expected: UNIQUE, found: KEYS")
+    check_val_error("SELECT JSON(doc UNIQUE KEYS)", "postgres", "Expected: ), found: UNIQUE")
+    check_val_error("SELECT JSON_SCALAR(n FORMAT JSON)", "postgres", "Expected: ), found: FORMAT")
+    check_val_error("SELECT JSON_SERIALIZE(doc RETURNING)", "postgres", "a data type name, found: )")
+    check_val_accept("SELECT JSON(), JSON_SCALAR(x, y), JSON_SERIALIZE()", "generic")
+}
+
+test "PostgreSQL JSON_TABLE and XMLTABLE require table positions" {
+    check_val_error("SELECT JSON_TABLE('[]', '$')", "postgres", "JSON_TABLE is a table expression")
+    check_val_error("SELECT XMLTABLE(doc)", "postgres", "XMLTABLE is a table expression")
+    check_val_accept("SELECT app.xmltable(x), app.json_table(y) FROM t", "postgres")
+}
+
+test "SQL JSON predicates preserve the outer condition and enforce unique key syntax" {
+    check_val_accept("SELECT payload IS NOT JSON ARRAY WITH UNIQUE KEYS AS ok FROM events", "postgres")
+    check_val_accept("SELECT doc IS JSON SCALAR, doc IS NOT JSON VALUE, doc IS JSON OBJECT WITHOUT UNIQUE KEYS FROM t", "postgres")
+    check_val_accept("SELECT * FROM t WHERE a IS JSON AND b IS NOT JSON OBJECT", "postgres")
+    check_val_error("SELECT * FROM t WHERE a IS JSON", "trino", "NULL, a truth value or DISTINCT FROM, found: JSON")
+    check_val_error("SELECT doc IS JSON WITH KEYS FROM t", "postgres", "Expected: UNIQUE, found: KEYS")
+    check_val_error("SELECT doc IS JSON FROM t", "mysql", "NORMALIZED FROM after IS")
+}
+
+test "SQL JSON lookup clauses validate expressions, encodings, wrappers and handlers" {
+    check_val_accept("SELECT JSON_EXISTS(doc, '$.a' PASSING 2 AS x, y AS z TRUE ON ERROR) FROM t", "postgres")
+    check_val_accept("SELECT JSON_EXISTS(doc FORMAT JSON, '$.a' PASSING n AS x DEFAULT 1 ON ERROR TRUE ON EMPTY) FROM t", "oracle")
+    check_val_accept("SELECT JSON_EXISTS(doc, '$.a' NULL ON EMPTY) FROM t", "oracle")
+    check_val_error("SELECT JSON_EXISTS(doc, '$.a' NULL ON EMPTY FALSE ON EMPTY)", "oracle", "a valid ON EMPTY or ON ERROR clause")
+    check_val_error("SELECT JSON_EXISTS(doc, '$.a' NULL ON EMPTY)", "postgres", "Expected: ), found: NULL")
+    check_val_accept("SELECT JSON_VALUE(doc, '$.a' RETURNING DECIMAL(9,2) DEFAULT price + 1 ON EMPTY NULL ON ERROR) FROM t", "postgres")
+    check_val_accept("SELECT JSON_QUERY(doc FORMAT JSON, '$.a' RETURNING text FORMAT JSON ENCODING UTF8 WITHOUT ARRAY WRAPPER OMIT QUOTES ON SCALAR STRING) FROM t", "postgres")
+    check_val_accept("SELECT JSON_QUERY(doc, '$.a' WITH CONDITIONAL WRAPPER EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR) FROM t", "trino")
+    check_val_accept("SELECT JSON_VALUE(doc, '$.a' RETURNING NUMBER DEFAULT 0 ON ERROR NULL ON EMPTY) FROM t", "oracle")
+    check_val_accept("SELECT JSON_VALUE(doc, '$.a' RETURNING CHAR(20) CHARACTER SET utf8mb4 NULL ON EMPTY ERROR ON ERROR) FROM t", "mysql")
+    check_val_error("SELECT JSON_QUERY(doc FORMAT JSON ENCODING LATIN1, '$')", "postgres", "UTF8, UTF16 or UTF32")
+    check_val_error("SELECT JSON_EXISTS(doc, '$' PASSING value)", "postgres", "Expected: AS, found: )")
+    check_val_error("SELECT JSON_QUERY(doc, '$' WITH ARRAY)", "trino", "Expected: WRAPPER, found: )")
+    check_val_error("SELECT JSON_VALUE(doc, '$' NULL ON ERROR ERROR ON ERROR)", "postgres", "a valid ON EMPTY or ON ERROR clause")
+    check_val_error("SELECT JSON_VALUE(doc, '$' DEFAULT 0 ON)", "mysql", "a valid ON EMPTY or ON ERROR clause")
+    check_val_error("SELECT JSON_QUERY(doc, '$' WITH ARRAY WRAPPER)", "sqlite", "Expected: ), found: WITH")
+}
+
+test "JSON construction clauses are separate from the argument expressions" {
+    check_val_accept("SELECT JSON_OBJECT('id': t.id, 'x': t.x ABSENT ON NULL WITH UNIQUE KEYS) FROM t", "generic")
+    check_val_accept("SELECT JSON_OBJECT('id', t.id, 'x', t.x) FROM t", "generic")
+    check_val_error("SELECT JSON_OBJECT('x':, 'y': 1)", "generic", "an expression, found: ,")
+    check_val_accept("SELECT JSON_OBJECT('id': id, 'data': doc NULL ON NULL RETURNING varchar FORMAT JSON ENCODING UTF8) FROM t", "trino")
+    check_val_accept("SELECT JSON_ARRAYAGG(doc FORMAT JSON ORDER BY seq ABSENT ON NULL RETURNING CLOB STRICT) FROM t", "oracle")
+    check_val_accept("SELECT JSON_OBJECT(KEY 'x' VALUE t.id, KEY 'doc' IS t.doc FORMAT JSON), JSON_OBJECT(t.*) FROM t", "oracle")
+    check_val_accept("SELECT JSON_OBJECTAGG(k: v FORMAT JSON WITHOUT UNIQUE KEYS RETURNING bytea FORMAT JSON ENCODING UTF8) FROM t", "postgres")
+    check_val_error("SELECT JSON_OBJECT(KEY 'a' id) FROM t", "oracle", "Expected: VALUE or :, found: id")
+    check_val_error("SELECT JSON_OBJECT('a': )", "trino", "Expected: an expression, found: )")
+    check_val_error("SELECT JSON_ARRAY(x ABSENT ON ERROR)", "trino", "Expected: NULL, found: ERROR")
+}
+
+test "PostgreSQL SQL/XML clauses require their own names, modes and expressions" {
+    check_val_accept("SELECT XML '<foo/>' IS DOCUMENT, XML 'abc' IS NOT DOCUMENT", "postgres")
+    check_val_accept("SELECT XMLPARSE(CONTENT doc STRIP WHITESPACE), XMLPARSE(DOCUMENT raw PRESERVE WHITESPACE) FROM t", "postgres")
+    check_val_accept("SELECT XMLSERIALIZE(CONTENT doc AS CHARACTER VARYING(20) NO INDENT), XMLSERIALIZE(DOCUMENT XML '<a/>' AS text INDENT) FROM t", "postgres")
+    check_val_accept("SELECT XMLPI(NAME \"xml-stylesheet\", t.style), XMLPI(NAME foo), XMLROOT(doc, VERSION '1.0', STANDALONE NO VALUE) FROM t", "postgres")
+    check_val_accept("SELECT XMLROOT(x, VERSION NO VALUE, STANDALONE YES), XMLEXISTS(path PASSING BY VALUE x BY REF), XMLEXISTS('/node' PASSING x) FROM t", "postgres")
+    check_val_accept("SELECT app.xmlparse(x), app.xmlroot(x, y), app.xmlpi(x) FROM t", "postgres")
+    check_val_error("SELECT XMLPARSE(doc)", "postgres", "Expected: DOCUMENT or CONTENT, found: doc")
+    check_val_error("SELECT XMLPARSE(DOCUMENT x STRIP)", "postgres", "Expected: WHITESPACE, found: )")
+    check_val_error("SELECT XMLSERIALIZE(CONTENT x AS text NO)", "postgres", "Expected: INDENT, found: )")
+    check_val_error("SELECT XMLPI(NAME 'bad')", "postgres", "Expected: a processing instruction name, found: 'bad'")
+    check_val_error("SELECT XMLROOT(doc, VERSION NO VALUE, STANDALONE MAYBE)", "postgres", "Expected: YES, found: MAYBE")
+    check_val_error("SELECT XMLEXISTS(path PASSING BY UNKNOWN x)", "postgres", "Expected: REF or VALUE, found: UNKNOWN")
+    check_val_error("SELECT XMLEXISTS(path PASSING)", "postgres", "Expected: an expression, found: )")
+    check_val_error("SELECT x IS DOCUMENT", "mysql", "NORMALIZED FROM after IS")
+}
+
+test "XML field names can be explicit or evaluated in Oracle" {
+    check_val_accept("SELECT XMLELEMENT(NAME event, XMLATTRIBUTES(t.id AS id), t.value) FROM t", "postgres")
+    check_val_accept("SELECT XMLELEMENT(EVALNAME t.name, XMLATTRIBUTES(t.x AS EVALNAME 'attr_' || t.id)) FROM t", "oracle")
+    check_val_error("SELECT XMLELEMENT(NAME )", "postgres", "Expected: identifier, found: )")
+    check_val_error("SELECT XMLATTRIBUTES(x AS )", "oracle", "Expected: identifier, found: )")
+}
+
+test "Oracle XML constructors distinguish names, content, passing and serialization options" {
+    check_val_accept("SELECT XMLPI(NAME stylesheet, t.s), XMLPI(EVALNAME t.n, t.s) FROM t", "oracle")
+    check_val_accept("SELECT XMLELEMENT(NOENTITYESCAPING NAME rec, XMLATTRIBUTES(ENTITYESCAPING NOSCHEMACHECK t.k AS id), t.v AS val) FROM t", "oracle")
+    check_val_accept("SELECT XMLFOREST(t.k AS EVALNAME t.n, t.v AS val), XMLPARSE(CONTENT t.s WELLFORMED) FROM t", "oracle")
+    check_val_accept("SELECT XMLSERIALIZE(DOCUMENT t.x AS BLOB ENCODING 'UTF-8' VERSION '1.0' INDENT SIZE = 2 SHOW DEFAULTS) FROM t", "oracle")
+    check_val_accept("SELECT XMLSERIALIZE(CONTENT t.x NO INDENT), XMLSERIALIZE(DOCUMENT doc AS CLOB) FROM t", "oracle")
+    check_val_accept("SELECT 1 FROM t WHERE XMLEXISTS('/r' PASSING BY VALUE t.x, t.y AS \"v\")", "oracle")
+    for dialect in ["postgres", "oracle"] {
+        check_val_accept("SELECT app.xmlelement(t.x), app.xmlparse(t.doc), app.xmlpi(x), \"XMLELEMENT\"(x) FROM t", dialect)
+    }
+    check_val_error("SELECT XMLPI(EVALNAME )", "oracle", "Expected: an expression")
+    check_val_error("SELECT XMLELEMENT(NAME 'item')", "postgres", "Expected: identifier")
+    check_val_error("SELECT XMLEXISTS('/x' PASSING a, BY VALUE b)", "oracle", "Expected: )")
+    check_val_error("SELECT XMLSERIALIZE(CONTENT doc INDENT SIZE 3)", "oracle", "Expected: =")
+    check_val_error("SELECT XMLPARSE(doc)", "oracle", "Expected: DOCUMENT or CONTENT")
+    check_val_error("SELECT XMLPARSE(CONTENT x STRIP WHITESPACE)", "oracle", "Expected: ), found: STRIP")
+    check_val_error("SELECT XMLPARSE(CONTENT x WELLFORMED)", "postgres", "Expected: ), found: WELLFORMED")
+    check_val_error("SELECT XMLPI(EVALNAME x)", "postgres", "Expected: NAME")
+}
+
+test "Trino JSON names, path aliases, encodings and wildcard subscripts" {
+    check_val_accept("SELECT JSON_OBJECT('a':b), JSON(x) OVER (), JSON(a,b), j[*].x, ARRAY['x'][*] FROM t", "trino")
+    check_val_accept("SELECT JSON_VALUE(j, 'lax $.x' AS path_name PASSING t.a AS p RETURNING bigint)", "trino")
+    check_val_accept("SELECT JSON_SERIALIZE(x FORMAT JSON ENCODING UTF8 RETURNING varchar NULL ON ERROR)", "trino")
+    check_val_error("SELECT a:b", "trino", "end of statement, found: :")
+    check_val_error("SELECT JSON_SERIALIZE(x FORMAT JSON ENCODING UTF7)", "trino", "UTF8, UTF16 or UTF32")
+    check_val_error("SELECT JSON_VALUE(j,'$.x' AS)", "trino", "identifier, found: )")
+    check_val_error("SELECT JSON_SERIALIZE(x ERROR ON EMPTY)", "trino", "ERROR, found: EMPTY")
+    check_val_error("SELECT j[* + 1] FROM t", "trino", "Expected: ], found: +")
+    check_val_error("SELECT j[1:2] FROM t", "trino", "Expected: ], found: :")
+}
+
+test "Trino JSON paths and PASSING names use the same identifier rules in scalar and table calls" {
+    check_val_accept(r#"SELECT JSON_QUERY(j, 'lax $.k' AS "select" PASSING x FORMAT JSON AS item)"#, "trino")
+    check_val_accept(r#"SELECT * FROM JSON_TABLE('{}', 'lax $' PASSING 1 AS "select" COLUMNS (v varchar PATH 'lax $.v'))"#, "trino")
+    check_val_error("SELECT JSON_VALUE(j, 'lax $.k' AS select)", "trino", "identifier, found: select")
+    check_val_error("SELECT JSON_EXISTS(doc, 'lax $.a' PASSING 1 AS select)", "trino", "identifier, found: select")
+    check_val_error("SELECT JSON_VALUE(doc, 'lax $.a' PASSING 1 AS x, 2 AS table)", "trino", "identifier, found: table")
+    check_val_error("SELECT JSON_QUERY(doc, 'lax $.a' PASSING 1 AS 'test')", "trino", "identifier, found: 'test'")
+    check_val_error("SELECT * FROM JSON_TABLE('{}', 'lax $' PASSING 1 AS select COLUMNS (v varchar PATH 'lax $.v'))", "trino", "identifier, found: select")
+    check_val_error("SELECT JSON_QUERY(doc, t.path)", "trino", "a string literal, found: t")
+}
+
+test "Trino SQL JSON separates constructor inputs and ordered result handlers" {
+    check_val_accept("SELECT JSON_ARRAY(returning, absent), JSON_OBJECT(x = y : z), JSON_ARRAYAGG(ORDER BY x) FROM t", "trino")
+    check_val_accept("SELECT JSON_ARRAY(RETURNING varchar FORMAT JSON), JSON_OBJECT(absent:x) FROM t", "trino")
+    check_val_accept("SELECT JSON_VALUE(j, '$' RETURNING bigint DEFAULT t.a ON EMPTY NULL ON ERROR) FROM t", "trino")
+    check_val_error("SELECT JSON_VALUE(j, '$' RETURNING varchar FORMAT JSON)", "trino", "Expected: ), found: FORMAT")
+    check_val_error("SELECT JSON_QUERY(j, '$' WITHOUT CONDITIONAL WRAPPER)", "trino", "WRAPPER, found: CONDITIONAL")
+    check_val_error("SELECT JSON_QUERY(j, '$' EMPTY ON EMPTY)", "trino", "ARRAY or OBJECT")
+    check_val_error("SELECT JSON_QUERY(j, '$' DEFAULT 0 ON ERROR)", "trino", "Expected: ), found: DEFAULT")
+    check_val_error("SELECT JSON_VALUE(j, '$' NULL ON ERROR ERROR ON EMPTY)", "trino", "a valid ON EMPTY or ON ERROR clause")
+    check_val_error("SELECT JSON_OBJECTAGG('k': v)", "trino", "Expected: ), found: :")
+    check_val_error("SELECT JSON_ARRAYAGG(ORDER BY x ABSENT ON NULL)", "trino", "Expected: ), found: ABSENT")
+    check_val_error("SELECT JSON_ARRAY(SELECT 1)", "trino", "an expression, found: SELECT")
+}

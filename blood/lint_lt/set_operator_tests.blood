@@ -1,0 +1,236 @@
+namespace flowscope
+
+test "LT11 fixes nested set operators together with the indentation their line breaks expose" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT02","LT11"]}"#)?
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT11"]}"#)?
+    for (dialect, prefix, suffix) in [
+        ("ansi", "SELECT * FROM (", ") AS q;"),
+        ("ansi", "SELECT x FROM t WHERE EXISTS (", ");"),
+        ("bigquery", "SELECT ARRAY(", ");"),
+        ("postgres", "SELECT array(", ");"),
+    ] {
+        let sql = "${prefix}SELECT id FROM a UNION ALL SELECT id FROM b$suffix"
+        let separated = "${prefix}SELECT id FROM a\nUNION ALL\nSELECT id FROM b$suffix"
+        let expected = "$prefix\n    SELECT id FROM a\n    UNION ALL\n    SELECT id FROM b\n$suffix"
+        assert fix_sql(sql, dialect, only, FixOptions {}).sql == separated
+        let result = fix_sql(sql, dialect, both, FixOptions {})
+        assert result.changed && !result.skipped_due_to_regression && result.sql == expected
+        assert lint_source(result.sql, dialect, both, .None).is_empty()
+        assert !fix_sql(result.sql, dialect, both, FixOptions {}).changed
+    }
+}
+
+test "LT11 indentation retry refuses a candidate with a new parse error" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT11"]}"#)?
+    let sql = "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS q;"
+    let before = fix_state(sql, "ansi", config, .None)
+    let rules: Set<str> = ["LINT_LT_011"]
+    let separated = sql.replace(" UNION ALL ", "\nUNION ALL\n")
+    let valid = fix_state(separated, "ansi", config, .None)
+    assert fix_decrease(before, valid, "LINT_LT_011") == 1
+    assert fix_decrease(valid, before, "LINT_LT_002") > 1
+    assert fix_indent_trial(separated, "ansi", before, valid, rules).is_some()
+    let malformed = separated.replace("FROM b)", "FROM)")
+    let invalid = fix_state(malformed, "ansi", config, .None)
+    assert fix_decrease(before, invalid, "LINT_LT_011") == 1
+    assert fix_decrease(invalid, before, "LINT_LT_002") > 1
+    assert fix_decrease(invalid, before, "PARSE_ERROR") > 0
+    assert fix_indent_trial(malformed, "ansi", before, invalid, rules).is_none()
+}
+
+test "LT11 applies layout positions to the whole set operator and keeps inline comments" {
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT11"]}"#)?
+    let sql = "SELECT 1 /* lhs */ union /* modifier */ all /* rhs */ SELECT 2"
+    let fixed = "SELECT 1 /* lhs */\nunion /* modifier */ all\n/* rhs */ SELECT 2"
+    let issues = lt_test_rule(sql, "ansi", only, "LINT_LT_011")
+    assert issues.len() == 1 && issues[0].span ==
+        .Some(Span { start: sql.find("union")?, end: sql.find(" /* rhs")? })
+    assert lt_fixed(sql, issues) == fixed
+    assert fix_sql(sql, "ansi", only, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "ansi", only, FixOptions {}).changed
+    let loose = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "set_operator":{"line_position":"alone"}
+    }}}}"#)?
+    assert lt_test_rule(sql, "ansi", loose, "LINT_LT_011").is_empty()
+    lt_check_reflow("SELECT 1 EXCEPT\r\nSELECT 2", "SELECT 1\r\nEXCEPT\r\nSELECT 2", "ansi", loose, "LINT_LT_011")
+    lt_check_reflow("SELECT 1 UNION -- note\n    ALL SELECT 2", "SELECT 1\nUNION -- note\n    ALL\n    SELECT 2",
+        "ansi", .Null, "LINT_LT_011")
+    lt_check_reflow("SELECT 1 /* start\nend */ UNION ALL SELECT 2", "SELECT 1 /* start\nend */\n UNION ALL\n SELECT 2",
+        "ansi", .Null, "LINT_LT_011")
+    for (dialect, marker) in [("mysql", "#"), ("snowflake", "//"), ("ansi", "--")] {
+        let with_comment = "SELECT 1 UNION ALL $marker note\nSELECT 2"
+        let expected = "SELECT 1\nUNION ALL $marker note\nSELECT 2"
+        assert fix_sql(with_comment, dialect, only, FixOptions {}).sql == expected
+    }
+    assert lint_source("SELECT 1 UNION ALL SELECT 2 -- noqa: LT11", "ansi", only, .None).is_empty()
+    assert lt_test_rule("SELECT * EXCEPT (id) FROM t", "bigquery", only, "LINT_LT_011").is_empty()
+    assert lt_test_rule("SELECT a MULTISET UNION ALL b FROM t", "oracle", only, "LINT_LT_011").is_empty()
+}
+
+test "LT11 attached placement retains blank lines and distinct line comments" {
+    let leading = std.json.Value.parse(r#"{"enabledRules":["LT11"],"ruleConfigs":{"layout.keyword_newline":{
+        "set_operator":{"line_position":"leading:attached:strict"}
+    }}}"#)?
+    let trailing = std.json.Value.parse(r#"{"enabledRules":["LT11"],"ruleConfigs":{"layout":{"type":{
+        "set_operator":{"line_position":"trailing:attached"}
+    }}}}"#)?
+    let sql = "SELECT 1\n\n   UNION ALL\n    SELECT 2"
+    let found = lt_test_rule(sql, "ansi", leading, "LINT_LT_011")
+    assert found.len() == 1 && found[0].message ==
+        "Found standalone set operator. Expected leading and attached to the following token."
+    assert lt_fixed(sql, found) == "SELECT 1\n\n    UNION ALL SELECT 2"
+    lt_check_reflow(sql, "SELECT 1 UNION ALL\n\n   SELECT 2", "ansi", trailing, "LINT_LT_011")
+    lt_check_reflow("SELECT 1 UNION ALL SELECT 2", "SELECT 1\nUNION ALL SELECT 2", "ansi", leading, "LINT_LT_011")
+    lt_check_reflow("SELECT 1 -- one\nUNION ALL SELECT 2", "SELECT 1 UNION ALL -- one\nSELECT 2",
+        "ansi", trailing, "LINT_LT_011")
+    let comments = "SELECT 1 -- one\n    UNION ALL -- two\n    SELECT 2"
+    let fixed = "SELECT 1 -- one\n    -- two\n    UNION ALL SELECT 2"
+    assert lt_fixed(comments, lt_test_rule(comments, "ansi", leading, "LINT_LT_011")) == fixed
+    assert fix_sql(comments, "ansi", leading, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "ansi", leading, FixOptions {}).changed
+    let conflict = "SELECT 1 UNION /* inner */ ALL -- outer\nSELECT 2"
+    let blocked = lt_test_rule(conflict, "ansi", leading, "LINT_LT_011")
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    assert !fix_sql(conflict, "ansi", leading, FixOptions {}).changed
+    assert lt_test_rule("SELECT 1 UNION SELECT 2", "ansi", trailing, "LINT_LT_011").is_empty()
+}
+
+test "LT11 skips newlines generated by a template and fixes the literal gaps around expressions" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT11"]}"#)?
+    let template = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    for query in ["SELECT 1 {{ '\\n' }} UNION ALL SELECT 2", "SELECT 1 UNION ALL {{ '\\n' }} SELECT 2"] {
+        assert lint_source(query, "ansi", cfg, .Some(template.clone())).is_empty()
+    }
+    let sql = "SELECT {{ 1 }} UNION ALL SELECT {{ 2 }}"
+    let fixed = fix_sql(sql, "ansi", cfg, FixOptions {}, .Some(template))
+    assert fixed.sql == "SELECT {{ 1 }}\nUNION ALL\nSELECT {{ 2 }}"
+}
+
+test "LT03 and LT04 share attached and standalone separator rules" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "comma":{"line_position":"trailing:attached"},
+        "binary_operator":{"line_position":"leading:attached"},
+        "comparison_operator":{"line_position":"alone:strict"}
+    }}}}"#)?
+    lt_check_reflow("SELECT a\n   ,\n    b", "SELECT a,\n   b", "ansi", cfg, "LINT_LT_004")
+    lt_check_reflow("SELECT a\n  , -- b\n  b", "SELECT a,\n  -- b\n  b", "ansi", cfg, "LINT_LT_004")
+    lt_check_reflow("SELECT a\n    + -- add\n    b", "SELECT a -- add\n    + b", "ansi", cfg, "LINT_LT_003")
+    let eq = lt_test_rule("SELECT a = b", "ansi", cfg, "LINT_LT_003")
+    assert eq.len() == 1 && eq[0].message == "Comparison operators should always have a line break both before and after."
+    assert lt_fixed("SELECT a = b", eq) == "SELECT a\n=\nb"
+    let commas = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"comma":{"line_position":"alone:strict"}}}}}"#)?
+    lt_check_reflow("SELECT a,b", "SELECT a\n,\nb", "ansi", commas, "LINT_LT_004")
+}
+
+test "LT03 LT04 and LT11 respace the joined side of a moved separator" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT03","LT04","LT11"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:attached","spacing_after":"touch"},
+        "comparison_operator":{"line_position":"trailing","spacing_before":"any"},
+        "comma":{"line_position":"trailing","spacing_before":"single"},
+        "set_operator":{"line_position":"leading","spacing_after":"any"}
+    }}}}"#)?
+    for (input, fixed) in [
+        ("SELECT x +  \n    y FROM t", "SELECT x\n    +y FROM t"),
+        ("SELECT x + /* keep */\n    y FROM t", "SELECT x /* keep */\n    +y FROM t"),
+        ("SELECT x\n  +\n    y FROM t", "SELECT x\n    +y FROM t"),
+        ("SELECT a -\n    -b FROM t", "SELECT a\n    - -b FROM t"),
+        ("SELECT a AND\nb FROM t", "SELECT a\nAND b FROM t"),
+        ("SELECT a\n   = b FROM t", "SELECT a   =\n   b FROM t"),
+        ("SELECT a\r\n\t>= b FROM t", "SELECT a\t>=\r\n\tb FROM t"),
+        ("SELECT a   \n    , b FROM t", "SELECT a ,\n    b FROM t"),
+        ("SELECT a -- note\n   , b FROM t", "SELECT a , -- note\n   b FROM t"),
+        ("SELECT 1 UNION ALL\n   SELECT 2", "SELECT 1\n   UNION ALL   SELECT 2"),
+        ("SELECT 1 UNION ALL\nSELECT 2", "SELECT 1\nUNION ALL SELECT 2")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, "ansi", cfg, options).sql == fixed
+            assert !fix_sql(fixed, "ansi", cfg, options).changed
+        }
+        assert lint_source(fixed, "ansi", cfg, .None).is_empty()
+    }
+}
+
+test "LT03 and LT04 keep dialect line comments intact when moving a separator" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT03","LT04"],"ruleConfigs":{"layout":{"type":{
+        "comma":{"line_position":"leading","spacing_after":"touch"}
+    }}}}"#)?
+    for (dialect, comment) in [
+        ("clickhouse", "// keep"), ("dremio", "// keep"), ("snowflake", "// keep"),
+        ("clickhouse", "# keep"), ("hive", "# keep"), ("snowflake", "# keep"), ("mysql", "# keep")
+    ] {
+        let sql = "SELECT a + $comment\n   b, $comment\n   c FROM t"
+        let fixed = "SELECT a $comment\n   + b $comment\n   ,c FROM t"
+        assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == fixed
+        assert lint_source(fixed, dialect, cfg, .None).is_empty()
+    }
+    let divide = "SELECT a // b,\n   c FROM t"
+    assert fix_sql(divide, "duckdb", cfg, FixOptions {}).sql == "SELECT a // b\n   ,c FROM t"
+}
+
+test "LT03 and LT04 combine neighboring styles and avoid turning minus signs into comments" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT03","LT04"],"ruleConfigs":{"layout":{"type":{
+        "comma":{"line_position":"leading"},
+        "binary_operator":{"spacing_after":"single"},
+        "numeric_literal":{"spacing_before":"touch"},
+        "sign_indicator":{"spacing_before":"touch"},
+        "raw_comparison_operator":{"spacing_after":"any"},
+        "function_name":{"spacing_before":"any"}
+    }}}}"#)?
+    for (input, fixed) in [
+        ("SELECT x +\n   2 FROM t", "SELECT x\n   +2 FROM t"),
+        ("SELECT x +\n   -y FROM t", "SELECT x\n   +-y FROM t"),
+        ("SELECT x -\n   -y FROM t", "SELECT x\n   -\n   -y FROM t"),
+        ("SELECT x -\n\n   -y FROM t", "SELECT x\n\n   - -y FROM t"),
+        ("SELECT x - -- keep\n   -y FROM t", "SELECT x -- keep\n   - -y FROM t"),
+        ("SELECT x >=\n   2 FROM t", "SELECT x\n   >=   2 FROM t"),
+        ("SELECT x,\n   abs(y) FROM t", "SELECT x\n   ,   abs(y) FROM t")
+    ] {
+        assert fix_sql(input, "ansi", cfg, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "ansi", cfg, FixOptions {}).changed
+        assert lint_source(fixed, "ansi", cfg, .None).is_empty()
+    }
+}
+
+test "LT11 pipe stage breaks remain stable without hiding a standalone LT03 finding" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT03","LT11"]}"#)?
+    let pipe = std.json.Value.parse(r#"{"enabledRules":["LT03"]}"#)?
+    for op in ["UNION ALL", "INTERSECT DISTINCT", "EXCEPT DISTINCT BY NAME"] {
+        let joined = "SELECT a FROM foo\n|> $op\n    (SELECT 1);"
+        let separated = "SELECT a FROM foo\n|>\n$op\n    (SELECT 1);"
+        let issues = lint_source(separated, "bigquery", both, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_LT_003" && issues[0].autofix.is_none()
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(joined, "bigquery", both, options).sql == separated
+            assert !fix_sql(separated, "bigquery", both, options).changed
+            assert fix_sql(separated, "bigquery", pipe, options).sql == joined
+        }
+    }
+    assert fix_sql("FROM foo\n|>\nSELECT *", "bigquery", both, FixOptions {}).sql == "FROM foo\n|> SELECT *"
+}
+
+test "BigQuery pipe spacing and set operands converge with competing line positions" {
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let combined = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03","LT11"]}"#)?
+    let pipe = "FROM foo|>  SELECT a"
+    let issues = lint_source(pipe, "bigquery", only, .None)
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between naked identifier and pipe operator '|>'."
+    assert issues[1].message == "Expected only single space before 'SELECT' keyword. Found '  '."
+    assert fix_sql(pipe, "bigquery", only, FixOptions {}).sql == "FROM foo |> SELECT a"
+    let stage = lint_source("FROM foo |>  AGGREGATE SUM(a) AS b", "bigquery", only, .None)
+    assert stage.len() == 1 && stage[0].message == "Expected only single space before 'AGGREGATE' keyword. Found '  '."
+    let sql = "FROM foo\n|>  UNION ALL (FROM t1), (FROM t2);"
+    let split = "FROM foo\n|>\nUNION ALL\n(FROM t1), (FROM t2);"
+    let aligned = "(SELECT a FROM x) UNION ALL BY NAME ON (a) (SELECT a FROM y);"
+    let fixed = "(SELECT a FROM x)\nUNION ALL BY NAME ON (a)\n(SELECT a FROM y);"
+    for unsafe in [false, true] {
+        let opts = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(sql, "bigquery", combined, opts).sql == split
+        assert !fix_sql(split, "bigquery", combined, opts).changed
+        assert fix_sql(aligned, "bigquery", combined, opts).sql == fixed
+        assert !fix_sql(fixed, "bigquery", combined, opts).changed
+    }
+    assert lint_source(fixed, "bigquery", combined, .None).is_empty()
+}

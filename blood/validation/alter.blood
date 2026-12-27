@@ -2,31 +2,83 @@ namespace flowscope
 
 priv fn val_alter(mut p: ValParser) fails { ValError } {
     p.i += 1
-    if val_take(mut p, "TABLE") || val_pair(mut p, "ICEBERG", "TABLE") {
-        let _ = val_pair(mut p, "IF", "EXISTS")
-        let _ = val_take(mut p, "ONLY")
+    if p.dialect == "sqlite" { val_sqlite_alter(mut p)?; return }
+    if p.dialect == "duckdb" && val_duck_alter_object(mut p)? { return }
+    if p.dialect == "materialize" && val_materialize_alter(mut p)? { return }
+    if p.dialect == "vertica" && val_vertica_alter(mut p)? { return }
+    if p.dialect == "exasol" && val_exasol_alter(mut p)? { return }
+    if p.dialect == "oracle" && val_oracle_alter(mut p)? { return }
+    if p.dialect == "db2" && val_db2_alter(mut p)? { return }
+    let family = dialect_family(p.dialect).to_owned()
+    if family == "clickhouse" { val_clickhouse_alter(mut p)?; return }
+    if p.dialect == "databricks" && val_databricks_object(mut p, "ALTER")? { return }
+    if (family is "postgres" | "redshift") && val_pair(mut p, "DEFAULT", "PRIVILEGES") {
+        val_alter_default_privileges(mut p)?
+        return
+    }
+    if family == "redshift" && val_redshift_alter(mut p)? { return }
+    if family == "bigquery" { val_bigquery_alter(mut p)?; return }
+    if (family is "ansi" | "generic") && val_take(mut p, "SEQUENCE") {
         val_name(mut p)?
+        val_flexible_sequence(mut p, true)?
+        return
+    }
+    if family == "flink" && val_flink_alter(mut p)? { return }
+    if family == "mysql" && val_mysql_alter_object(mut p)? { return }
+    if family == "postgres" && (val_pg_alter_standalone(mut p)? || val_pg_alter(mut p)?) { return }
+    if family == "snowflake" && val_snow_alter(mut p)? { return }
+    if family == "mssql" && val_mssql_alter_object(mut p)? { return }
+    if family == "mssql" && val_take(mut p, "TABLE") {
+        val_mssql_object_name(mut p)?
+        val_alter_op(mut p)?
+        return
+    }
+    if (family is "hive" | "databricks") && ((val_key(p) is "DATABASE" | "SCHEMA" | "VIEW") ||
+        (family == "databricks" && (val_key(p) is "MATERIALIZED" | "VOLUME" | "CATALOG" | "NAMESPACE"))) {
+        val_spark_alter_object(mut p)?
+        return
+    }
+    if family == "mssql" && (val_take(mut p, "PROCEDURE") || val_take(mut p, "PROC")) {
+        val_mssql_procedure(mut p)?
+        return
+    }
+    let foreign = family == "postgres" && val_pair(mut p, "FOREIGN", "TABLE")
+    let iceberg = family == "snowflake" && val_matches(p, "ICEBERG")
+    if foreign || val_take(mut p, "TABLE") || (p.dialect != "postgres" && val_pair(mut p, "ICEBERG", "TABLE")) ||
+        (family == "databricks" && val_pair(mut p, "STREAMING", "TABLE")) {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if p.dialect == "postgres" {
+            val_pg_ddl_relation(mut p)?
+            val_pg_table_commands(mut p, foreign)?
+            return
+        }
+        let only = val_take(mut p, "ONLY")
+        if family == "databricks" { val_spark_object(mut p)? }
+        else { val_ddl_name(mut p, true)? }
+        if family == "postgres" && !only { let _ = val_take(mut p, "*") }
         if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+        if iceberg && val_snow_iceberg_action(mut p)? { return }
         loop {
-            val_alter_op(mut p)?
+            if foreign && val_take(mut p, "OPTIONS") { val_pg_foreign_options(mut p, true)? }
+            else { val_alter_op(mut p, foreign)? }
             if !val_take(mut p, ",") { break }
         }
-        if val_take(mut p, "LOCATION") || val_pair(mut p, "SET", "LOCATION") { val_ident(mut p)? }
+        if family != "databricks" && (val_take(mut p, "LOCATION") || val_pair(mut p, "SET", "LOCATION")) {
+            val_ident(mut p)?
+        }
     } else if p.dialect == "snowflake" && val_take(mut p, "SESSION") {
         val_session(mut p)?
-    } else if p.dialect == "snowflake" && val_pair(mut p, "DYNAMIC", "TABLE") {
-        val_name(mut p)?
-        if !val_take(mut p, "REFRESH") && !val_take(mut p, "SUSPEND") && !val_take(mut p, "RESUME") {
-            fail val_expected(p, "REFRESH, SUSPEND, or RESUME after ALTER DYNAMIC TABLE")
-        }
-    } else if p.dialect == "snowflake" && val_pair(mut p, "EXTERNAL", "TABLE") {
-        let _ = val_pair(mut p, "IF", "EXISTS")
-        val_name(mut p)?
-        if !val_take(mut p, "REFRESH") { fail val_expected(p, "REFRESH after ALTER EXTERNAL TABLE") }
-        if val_kind(p, "string") { p.i += 1 }
+    } else if p.dialect == "snowflake" && val_pair(mut p, "FILE", "FORMAT") {
+        val_snow_file_format(mut p, true)?
+    } else if p.dialect == "oracle" && val_take(mut p, "SESSION") {
+        val_oracle_session(mut p)?
     } else if val_take(mut p, "VIEW") {
         val_name(mut p)?
-        if val_key(p) == "(" { val_names(mut p)? }
+        if family == "trino" && val_pair(mut p, "RENAME", "TO") {
+            val_name(mut p)?
+            return
+        }
+        if val_matches(p, "(") { val_names(mut p)? }
         if val_take(mut p, "WITH") { val_sql_options(mut p)? }
         val_need(mut p, "AS")?
         val_query(mut p)?
@@ -47,7 +99,7 @@ priv fn val_alter(mut p: ValParser) fails { ValError } {
         val_name(mut p)?
     } else if val_take(mut p, "POLICY") {
         val_ddl_policy(mut p, false)?
-    } else if val_take(mut p, "CONNECTOR") {
+    } else if p.dialect != "postgres" && val_take(mut p, "CONNECTOR") {
         val_ident(mut p)?
         val_need(mut p, "SET")?
         if val_take(mut p, "DCPROPERTIES") { val_sql_options(mut p, false)? }
@@ -57,7 +109,8 @@ priv fn val_alter(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_alter_type(mut p: ValParser) fails { ValError } {
-    val_name(mut p)?
+    val_ddl_name(mut p)?
+    if val_in_family(p, "postgres") && val_pg_type_action(mut p)? { return }
     if val_pair(mut p, "RENAME", "TO") {
         val_ident(mut p)?
     } else if val_pair(mut p, "ADD", "VALUE") {
@@ -72,18 +125,20 @@ priv fn val_alter_type(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_alter_schema(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mssql") { val_mssql_transfer(mut p)?; return }
     let _ = val_pair(mut p, "IF", "EXISTS")
     val_name(mut p)?
-    if val_pair(mut p, "SET", "OPTIONS") {
+    if p.dialect == "redshift" && val_take(mut p, "QUOTA") { val_redshift_quota(mut p)? }
+    else if val_pair(mut p, "SET", "OPTIONS") {
         val_sql_options(mut p)?
-    } else if val_key(p) == "SET" && val_next(p) == "DEFAULT" && val_at(p.t, p.i + 2) == "COLLATE" {
+    } else if val_has_pair(p, "SET", "DEFAULT") && val_at(p.t, p.i + 2) == "COLLATE" {
         p.i += 3
         val_expr(mut p)?
     } else if val_pair(mut p, "ADD", "REPLICA") {
-        val_ident(mut p)?
+        val_ddl_ident(mut p)?
         if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
     } else if val_pair(mut p, "DROP", "REPLICA") {
-        val_ident(mut p)?
+        val_ddl_ident(mut p)?
     } else if val_pair(mut p, "OWNER", "TO") {
         val_ddl_owner(mut p)?
     } else if val_pair(mut p, "RENAME", "TO") {
@@ -91,21 +146,40 @@ priv fn val_alter_schema(mut p: ValParser) fails { ValError } {
     } else { fail val_expected(p, "ALTER SCHEMA operation") }
 }
 
-priv fn val_alter_op(mut p: ValParser) fails { ValError } {
+priv fn val_alter_op(mut p: ValParser, foreign: bool = false) fails { ValError } {
     let clickhouse = p.dialect is "clickhouse" | "generic"
+    let family = dialect_family(p.dialect).to_owned()
+    if family == "exasol" && val_exasol_table_action(mut p)? { return }
+    if family == "mssql" && val_mssql_table_action(mut p)? { return }
+    if family == "postgres" && p.dialect != "postgres" && val_pg_table_action(mut p)? { return }
+    if family == "redshift" && val_redshift_action(mut p)? { return }
+    if family == "snowflake" && val_snow_table_action(mut p)? { return }
+    if val_hive_storage(p.dialect) && val_spark_action(mut p)? { return }
+    if family == "trino" && val_trino_table_action(mut p)? { return }
+    if (p.dialect is "doris" | "starrocks") && val_olap_alter(mut p)? { return }
+    if family == "mysql" && val_mysql_table_action(mut p)? { return }
+    if family == "oracle" && (val_key(p) is "ADD" | "MODIFY" | "DROP") && val_next_is(p, "(") {
+        val_oracle_alter_columns(mut p)?
+        return
+    }
     if val_take(mut p, "ADD") {
         val_alter_add(mut p, clickhouse)?
     } else if val_take(mut p, "RENAME") {
-        if val_take(mut p, "TO") || val_take(mut p, "AS") {
-            val_name(mut p)?
+        if val_take(mut p, "TO") || (p.dialect != "postgres" && val_take(mut p, "AS")) {
+            if p.dialect == "postgres" { val_pg_colid(mut p)? }
+            else { val_name(mut p)? }
         } else {
-            if p.dialect != "postgres" || !val_take(mut p, "CONSTRAINT") { let _ = val_take(mut p, "COLUMN") }
-            val_ident(mut p)?
+            if !(family is "postgres" | "oracle" | "snowflake") || !val_take(mut p, "CONSTRAINT") { let _ = val_take(mut p, "COLUMN") }
+            if (family is "clickhouse" | "trino" | "generic") || p.dialect == "mariadb" { let _ = val_pair(mut p, "IF", "EXISTS") }
+            val_ddl_ident(mut p)?
             val_need(mut p, "TO")?
-            val_ident(mut p)?
+            val_ddl_ident(mut p)?
         }
     } else if val_take(mut p, "DROP") {
         val_alter_drop(mut p, clickhouse)?
+    } else if p.dialect == "generic" && val_take(mut p, "DELETE") {
+        val_need(mut p, "WHERE")?
+        val_expr(mut p)?
     } else if val_take(mut p, "PARTITION") {
         val_ddl_exprs(mut p)?
         val_need(mut p, "RENAME")?
@@ -113,9 +187,9 @@ priv fn val_alter_op(mut p: ValParser) fails { ValError } {
         val_need(mut p, "PARTITION")?
         val_ddl_exprs(mut p)?
     } else if val_take(mut p, "ALTER") {
-        val_alter_column(mut p)?
-    } else if val_key(p) == "MODIFY" || val_key(p) == "CHANGE" {
-        let rename = val_key(p) == "CHANGE"
+        val_alter_column(mut p, foreign)?
+    } else if val_matches(p, "MODIFY") || val_matches(p, "CHANGE") {
+        let rename = val_matches(p, "CHANGE")
         p.i += 1
         let _ = val_take(mut p, "COLUMN")
         if rename { val_ident(mut p)? }
@@ -126,27 +200,27 @@ priv fn val_alter_op(mut p: ValParser) fails { ValError } {
     } else if val_take(mut p, "SWAP") {
         val_need(mut p, "WITH")?
         val_name(mut p)?
-    } else if (p.dialect is "postgres" | "generic") && val_pair(mut p, "OWNER", "TO") {
+    } else if (family is "postgres" | "generic" | "redshift") && val_pair(mut p, "OWNER", "TO") {
         val_ddl_owner(mut p)?
     } else if val_pair(mut p, "CLUSTER", "BY") {
         val_ddl_exprs(mut p)?
     } else if val_pair(mut p, "SUSPEND", "RECLUSTER") || val_pair(mut p, "RESUME", "RECLUSTER") {
         return
-    } else if val_key(p) == "ALGORITHM" || val_key(p) == "LOCK" {
+    } else if val_matches(p, "ALGORITHM") || val_matches(p, "LOCK") {
         val_alter_index_option(mut p)?
     } else if val_take(mut p, "AUTO_INCREMENT") {
         let _ = val_take(mut p, "=")
         val_ddl_number(mut p, false)?
     } else if val_pair(mut p, "REPLICA", "IDENTITY") {
-        if val_pair(mut p, "USING", "INDEX") { val_ident(mut p)? }
+        if val_pair(mut p, "USING", "INDEX") { val_ddl_ident(mut p)? }
         else if !val_take(mut p, "NOTHING") && !val_take(mut p, "FULL") && !val_take(mut p, "DEFAULT") {
             fail val_expected(p, "NOTHING, FULL, DEFAULT, or USING INDEX index_name after REPLICA IDENTITY")
         }
     } else if val_pair(mut p, "VALIDATE", "CONSTRAINT") {
-        val_ident(mut p)?
-    } else if val_key(p) == "ENABLE" || val_key(p) == "DISABLE" {
+        val_ddl_ident(mut p)?
+    } else if val_matches(p, "ENABLE") || val_matches(p, "DISABLE") {
         val_alter_enable(mut p)?
-    } else if val_key(p) == "FORCE" || val_key(p) == "NO" {
+    } else if val_matches(p, "FORCE") || val_matches(p, "NO") {
         let start = p.i
         let _ = val_take(mut p, "NO")
         if val_take(mut p, "FORCE") && val_pair(mut p, "ROW", "LEVEL") && val_take(mut p, "SECURITY") { return }
@@ -180,8 +254,18 @@ priv fn val_alter_expected(p: ValParser) -> ValError {
 }
 
 priv fn val_alter_add(mut p: ValParser, clickhouse: bool) fails { ValError } {
-    if val_table_constraint(mut p)? {
-        let _ = val_pair(mut p, "NOT", "VALID")
+    if val_table_constraint(mut p, true)? {
+        // PostgreSQL consumes NOT VALID among the constraint attributes.
+        if !val_in_family(p, "postgres") && !(p.dialect is "mysql" | "mariadb") {
+            let _ = val_pair(mut p, "NOT", "VALID")
+        }
+        return
+    }
+    if p.dialect == "postgres" {
+        let _ = val_take(mut p, "COLUMN")
+        val_if_not_exists(mut p)
+        if val_matches(p, "COLUMN") { fail val_expected(p, "a column name") }
+        val_column(mut p)?
         return
     }
     if clickhouse && val_take(mut p, "PROJECTION") {
@@ -196,25 +280,50 @@ priv fn val_alter_add(mut p: ValParser, clickhouse: bool) fails { ValError } {
         return
     }
     val_if_not_exists(mut p)
-    if val_key(p) == "PARTITION" {
+    if val_matches(p, "PARTITION") {
         while val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
         return
     }
     let _ = val_take(mut p, "COLUMN")
-    if p.dialect is "postgres" | "bigquery" | "duckdb" | "generic" { val_if_not_exists(mut p) }
+    if p.dialect == "snowflake" {
+        loop {
+            val_if_not_exists(mut p)
+            val_column(mut p)?
+            if !val_snow_column_comma(mut p) { break }
+        }
+        return
+    }
+    if dialect_family(p.dialect) is "postgres" | "generic" | "clickhouse" | "trino" | "mysql" { val_if_not_exists(mut p) }
     val_column(mut p)?
     val_column_position(mut p)?
 }
 
 priv fn val_column_position(mut p: ValParser) fails { ValError } {
-    if !(p.dialect is "mysql" | "generic") { return }
-    if val_take(mut p, "AFTER") { val_ident(mut p)? } else { let _ = val_take(mut p, "FIRST") }
+    if !(dialect_family(p.dialect) is "mysql" | "generic" | "clickhouse" | "hive" | "databricks" | "trino" | "flink") { return }
+    if val_in_family(p, "trino") && val_take(mut p, "LAST") { return }
+    if val_take(mut p, "AFTER") {
+        if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
+        else if p.dialect == "clickhouse" { val_clickhouse_column_name(mut p)? }
+        else if p.dialect is "mysql" | "mariadb" { val_mysql_identifier(mut p)? }
+        else { val_ident(mut p)? }
+    } else { let _ = val_take(mut p, "FIRST") }
 }
 
 priv fn val_alter_drop(mut p: ValParser, clickhouse: bool) fails { ValError } {
-    if val_key(p) == "IF" && val_next(p) == "EXISTS" && val_at(p.t, p.i + 2) == "PARTITION" { p.i += 2 }
+    // INDEX and PARTITION are ordinary column names in PostgreSQL.
+    if p.dialect == "postgres" {
+        if !val_take(mut p, "CONSTRAINT") { let _ = val_take(mut p, "COLUMN") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_pg_colid(mut p)?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    }
+    if val_has_pair(p, "IF", "EXISTS") && val_at(p.t, p.i + 2) == "PARTITION" { p.i += 2 }
     if val_take(mut p, "PARTITION") {
         val_ddl_exprs(mut p)?
+        if val_hive_storage(p.dialect) || p.dialect == "generic" {
+            while val_pair(mut p, ",", "PARTITION") { val_ddl_exprs(mut p)? }
+        }
         return
     }
     if val_take(mut p, "INDEX") {
@@ -238,29 +347,64 @@ priv fn val_alter_drop(mut p: ValParser, clickhouse: bool) fails { ValError } {
         val_ident(mut p)?
         // Elsewhere the comma starts the next ALTER TABLE operation.
         if p.dialect == "snowflake" {
-            while val_take(mut p, ",") { val_ident(mut p)? }
+            while val_snow_column_comma(mut p) {
+                let _ = val_pair(mut p, "IF", "EXISTS")
+                val_ident(mut p)?
+            }
         }
     }
     if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
 }
 
-priv fn val_alter_column(mut p: ValParser) fails { ValError } {
+priv fn val_alter_column(mut p: ValParser, foreign: bool = false) fails { ValError } {
     let _ = val_take(mut p, "COLUMN")
-    val_ident(mut p)?
-    let postgres = p.dialect == "postgres"
+    if p.dialect == "clickhouse" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_ddl_ident(mut p)?
+    let postgres = val_in_family(p, "postgres")
+    if val_in_family(p, "mysql") && val_matches(p, "SET") && (val_next(p) is "VISIBLE" | "INVISIBLE") {
+        p.i += 2
+        if !val_pair(mut p, "DROP", "DEFAULT") && val_pair(mut p, "SET", "DEFAULT") {
+            val_expr(mut p)?
+        }
+        return
+    }
+    if p.dialect == "snowflake" && val_snow_column_action(mut p)? { return }
+    if postgres && val_pg_column_action(mut p)? { return }
+    if postgres && (!foreign || p.dialect == "postgres") && val_pg_identity_actions(mut p)? { return }
+    if p.dialect == "redshift" && val_take(mut p, "ENCODE") {
+        val_redshift_encoding(mut p)?
+        return
+    }
+    if (foreign || p.dialect == "postgres") && val_take(mut p, "OPTIONS") {
+        val_pg_foreign_options(mut p, true)?
+        return
+    }
     if val_pair(mut p, "SET", "DEFAULT") {
         val_expr(mut p)?
     } else if val_pair(mut p, "DROP", "DEFAULT") {
         return
-    } else if (val_key(p) == "SET" || val_key(p) == "DROP") && val_next(p) == "NOT" &&
+    } else if (val_matches(p, "SET") || val_matches(p, "DROP")) && val_next_is(p, "NOT") &&
         val_at(p.t, p.i + 2) == "NULL" {
         p.i += 3
-    } else if val_key(p) == "TYPE" || (val_key(p) == "SET" && val_next(p) == "DATA" && val_at(p.t, p.i + 2) == "TYPE") {
-        p.i += if val_key(p) == "TYPE" { 1 } else { 3 }
+    } else if val_matches(p, "TYPE") || (val_has_pair(p, "SET", "DATA") && val_at(p.t, p.i + 2) == "TYPE") {
+        p.i += if val_matches(p, "TYPE") { 1 } else { 3 }
+        let conversion = postgres || p.dialect == "generic"
+        if conversion && (val_key(p) is "COLLATE" | "USING") { fail val_expected(p, "a data type name") }
+        if p.dialect == "postgres" { val_standalone_type(mut p)? }
+        else { val_type(mut p)? }
+        if conversion && val_take(mut p, "COLLATE") {
+            if val_matches(p, "USING") { fail val_expected(p, "collation name") }
+            val_ddl_name(mut p)?
+        }
+        if conversion && val_take(mut p, "USING") { val_expr(mut p)? }
+    } else if p.dialect == "generic" && val_take(mut p, "COMMENT") {
+        val_comment_value(mut p)?
+    } else if p.dialect == "generic" && p.i < p.t.len() && val_builtin_type(p.t, p.i, p.dialect) {
         val_type(mut p)?
-        if postgres && val_take(mut p, "USING") { val_expr(mut p)? }
+        if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
     } else if val_pair(mut p, "ADD", "GENERATED") {
-        if !val_take(mut p, "ALWAYS") { let _ = val_pair(mut p, "BY", "DEFAULT") }
+        if postgres { val_pg_generation_mode(mut p)? }
+        else if !val_take(mut p, "ALWAYS") { let _ = val_pair(mut p, "BY", "DEFAULT") }
         val_need(mut p, "AS")?
         val_need(mut p, "IDENTITY")?
         val_identity_options(mut p)?
@@ -269,32 +413,55 @@ priv fn val_alter_column(mut p: ValParser) fails { ValError } {
     } else { fail val_expected(p, "SET/DROP NOT NULL, SET DEFAULT, or SET DATA TYPE after ALTER COLUMN") }
 }
 
+priv fn val_mysql_alter_charset(mut p: ValParser) -> bool fails { ValError } {
+    let convert = val_pair(mut p, "CONVERT", "TO")
+    let marked = !convert && val_take(mut p, "DEFAULT")
+    if val_pair(mut p, "CHARACTER", "SET") || val_take(mut p, "CHARSET") {
+        if !convert { let _ = val_take(mut p, "=") }
+        val_ident(mut p)?
+        if !val_matches(p, "COLLATE") { return true }
+    } else if convert || (marked && !val_matches(p, "COLLATE")) { fail val_expected(p, "CHARACTER SET or CHARSET") }
+    if !val_take(mut p, "COLLATE") { return false }
+    let _ = val_take(mut p, "=")
+    val_ident(mut p)?
+    true
+}
+
 priv fn val_alter_enable(mut p: ValParser) fails { ValError } {
-    let enable = val_key(p) == "ENABLE"
+    let enable = val_matches(p, "ENABLE")
     p.i += 1
-    if val_key(p) == "ROW" && val_next(p) == "LEVEL" && val_at(p.t, p.i + 2) == "SECURITY" {
+    if val_has_pair(p, "ROW", "LEVEL") && val_at(p.t, p.i + 2) == "SECURITY" {
         p.i += 3
         return
     }
-    if enable && (val_key(p) == "ALWAYS" || val_key(p) == "REPLICA") &&
-        (val_next(p) == "RULE" || val_next(p) == "TRIGGER") { p.i += 1 }
-    if val_take(mut p, "RULE") || val_take(mut p, "TRIGGER") { val_ident(mut p)? }
+    let mode = enable && (val_key(p) is "ALWAYS" | "REPLICA") && (val_next(p) is "RULE" | "TRIGGER")
+    if mode { p.i += 1 }
+    let trigger = val_take(mut p, "TRIGGER")
+    if trigger || val_take(mut p, "RULE") {
+        if p.dialect != "postgres" { val_ident(mut p)? }
+        else if trigger && !mode && (val_key(p) is "ALL" | "USER") { p.i += 1 }
+        else { val_pg_colid(mut p)? }
+    }
     else if enable { fail val_expected(p, "ALWAYS, REPLICA, ROW LEVEL SECURITY, RULE, or TRIGGER after ENABLE") }
     else { fail val_expected(p, "ROW LEVEL SECURITY, RULE, or TRIGGER after DISABLE") }
 }
 
 priv fn val_alter_index_option(mut p: ValParser) fails { ValError } {
-    if val_take(mut p, "LOCK") {
-        let _ = val_take(mut p, "=")
-        match val_key(p) {
+    let lock = val_take(mut p, "LOCK")
+    if !lock { val_need(mut p, "ALGORITHM")? }
+    val_mysql_equal(mut p)
+    let quoted = (p.dialect is "mysql" | "mariadb") && val_kind(p, "quoted") && val_mysql_identifier_at(p)
+    let key = if quoted { unquote(p.t[p.i].upper) } else { val_key(p).to_owned() }
+    if quoted && p.dialect == "mysql" && key == "DEFAULT" { fail val_expected(p, "unquoted DEFAULT") }
+    if lock {
+        match key {
             "DEFAULT" | "EXCLUSIVE" | "NONE" | "SHARED" => p.i += 1,
             _ => fail val_expected(p, "DEFAULT, EXCLUSIVE, NONE or SHARED after LOCK [=]"),
         }
     } else {
-        val_need(mut p, "ALGORITHM")?
-        let _ = val_take(mut p, "=")
-        match val_key(p) {
+        match key {
             "DEFAULT" | "INSTANT" | "INPLACE" | "COPY" => p.i += 1,
+            "NOCOPY" if val_in_family(p, "mysql") && (p.dialect != "mysql" || p.lint_extensions) => p.i += 1,
             _ => fail val_expected(p, "DEFAULT, INSTANT, INPLACE, or COPY after ALGORITHM [=]"),
         }
     }

@@ -1,0 +1,29 @@
+namespace flowscope
+
+test "BigQuery query definitions forbid row locks at every nesting level" {
+    for sql in [
+        "CREATE TABLE t AS SELECT * FROM s FOR UPDATE",
+        "CREATE TABLE t AS WITH q AS (SELECT * FROM s FOR UPDATE) SELECT * FROM q",
+        "CREATE TABLE t AS SELECT 1 WHERE EXISTS (SELECT * FROM s FOR UPDATE)",
+        "CREATE TABLE t AS SELECT x FROM s WHERE x IN (SELECT x FROM s FOR UPDATE)",
+        "CREATE VIEW v AS (SELECT * FROM src FOR UPDATE)",
+        "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM src FOR UPDATE)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT * FROM (SELECT * FROM src FOR UPDATE)",
+        "CREATE TABLE t AS SELECT (SELECT x FROM s FOR UPDATE)",
+        "CREATE OR REPLACE TABLE FUNCTION f() AS SELECT * FROM src FOR UPDATE",
+        "CREATE FUNCTION f() AS ((SELECT x FROM t FOR UPDATE))",
+        "CREATE AGGREGATE FUNCTION f(x INT64) AS (sum(x)+(SELECT x FROM t FOR UPDATE))",
+        "CREATE MODEL m OPTIONS(model_type='linear_reg') AS SELECT * FROM src FOR UPDATE",
+    ] {
+        check_val_error(sql, "bigquery", "a definition without a lock mode, found: FOR")
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery model inputs, defaults and procedure statements keep their own lock scope" {
+    check_utility("CREATE PROCEDURE p() BEGIN SELECT * FROM t FOR UPDATE; END", "bigquery")?
+    check_utility("CREATE FUNCTION f(x INT64 DEFAULT (SELECT x FROM t FOR UPDATE)) AS (x)", "bigquery")?
+    check_utility("CREATE MODEL m OPTIONS(model_type='ARIMA_PLUS') AS (training_data AS (SELECT * FROM t FOR UPDATE), custom_holiday AS (SELECT * FROM dates))", "bigquery")?
+    check_val_accept("CREATE TABLE t (x INT64 DEFAULT (SELECT x FROM t FOR UPDATE))", "bigquery")
+    check_val_accept("CREATE VIEW v AS SELECT * FROM src; SELECT * FROM other FOR UPDATE", "bigquery")
+}

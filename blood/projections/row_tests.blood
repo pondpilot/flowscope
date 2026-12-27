@@ -1,0 +1,85 @@
+namespace flowscope
+
+test "Trino row field aliases bind individual constructor expressions" {
+    for receiver in ["ROW(t.a, coalesce(f.b, 1))", "(ROW(t.a, coalesce(f.b, 1)))",
+                     "(t.a, coalesce(f.b, 1))", "((t.a, coalesce(f.b, 1)))"] {
+        let sql = "SELECT $receiver.* AS (k,v), t.id FROM t JOIN f ON t.id=f.id"
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["t", "f"]
+        let ctx = query_test_context("trino")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["k", "v", "id"]
+        assert query_source_flow(ctx, "t", "a", "k") && !query_source_flow(ctx, "t", "a", "v")
+        assert query_source_flow(ctx, "f", "b", "v") && !query_source_flow(ctx, "f", "b", "k")
+        assert projection_test_node(ctx, columns[0])?.expression.is_none()
+        assert projection_test_node(ctx, columns[1])?.expression.is_some()
+        assert ctx.issues.is_empty()
+    }
+    let ctx = query_test_context("trino")
+    let sql = "SELECT ROW(t.a, (SELECT max(v) FROM x)).* AS (k,v) FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["t"]
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["k", "v"]
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "x"]
+    let input = column_id(.Some(node_id("table", "x")), "v")
+    assert ctx.edges.any { e => e.source == input && ctx.edge_ids.contains(edge_id(e.target, fields[1].node_id)) }
+}
+
+test "Trino expanded rows align before CORRESPONDING emits output edges" {
+    for suffix in ["", " BY (k)"] {
+        let sql = "SELECT (ROW(a,b)).* AS (k,v) FROM t UNION ALL CORRESPONDING$suffix SELECT k FROM s"
+        let ctx = query_test_context("trino")
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["t", "s"]
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["k", "k"]
+        assert query_source_flow(ctx, "t", "a", "k") && query_source_flow(ctx, "s", "k", "k")
+        assert !ctx.nodes.any { n => n.node_type == "column" && n.label is "b" | "v" }
+    }
+}
+
+test "Trino opaque row expressions keep receivers and computed indexes without invented fields" {
+    for receiver in ["j[1]", "t.j[t.i]", "t.j"] {
+        let sql = "SELECT $receiver.* AS (k,v) FROM src t"
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+        let ctx = query_test_context("trino")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["k", "v"]
+        for field in fields {
+            assert query_source_flow(ctx, "src", "j", field.name)
+            assert query_source_flow(ctx, "src", "i", field.name) == (receiver == "t.j[t.i]")
+            assert field.data_type.is_none()
+            assert !ctx.node_index.contains(column_id(.Some(node_id("table", "src")), field.name))
+        }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Trino table expansion renames declared fields in order and keeps unknown rows approximate" {
+    let sql = "SELECT t.* AS (x,y) FROM src t"
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "src", columns: [
+        ColumnSchema { name: "a", data_type: .Some("BIGINT") },
+        ColumnSchema { name: "b", data_type: .Some("VARCHAR") },
+    ] }] }
+    let known = query_test_context("trino")
+    known.reg = schema_new(.Some(schema), "trino", mut known.issues)
+    let fields = query_test_sql(mut known, sql)
+    assert fields.map { c => c.name.clone() } == ["x", "y"]
+    assert fields[0].data_type == .Some("INTEGER") && fields[1].data_type == .Some("TEXT")
+    assert query_source_flow(known, "src", "a", "x") && !query_source_flow(known, "src", "b", "x")
+    assert query_source_flow(known, "src", "b", "y") && !query_source_flow(known, "src", "a", "y")
+    let derived = query_test_context("trino")
+    let cols = query_test_sql(mut derived, "WITH t AS (SELECT a,b FROM src) SELECT t.* AS (x,y) FROM t")
+    let owner = scoped_id("cte", 3, "t")
+    assert cols.map { c => c.name.clone() } == ["x", "y"]
+    assert derived.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), "a"), cols[0].node_id))
+    assert derived.edge_ids.contains(edge_id(column_id(.Some(owner), "b"), cols[1].node_id))
+    let unknown = query_test_context("trino")
+    let outputs = query_test_sql(mut unknown, "SELECT t.* AS (x,y) FROM a JOIN src t ON a.id=t.id")
+    assert outputs.map { c => c.name.clone() } == ["x", "y"]
+    for output in outputs {
+        assert unknown.edges.any { e => e.source == node_id("table", "src") &&
+            e.target == output.node_id && e.approximate == .Some(true) }
+        assert !query_source_flow(unknown, "src", output.name, output.name)
+        assert !unknown.edge_ids.contains(edge_id(node_id("table", "a"), output.node_id))
+    }
+}

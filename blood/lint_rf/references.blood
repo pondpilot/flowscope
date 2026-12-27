@@ -1,9 +1,15 @@
 namespace flowscope
 
 priv struct RfStyleCheck {
-    priv qualified: bool = false
-    priv unqualified: bool = false
+    priv qualified: Option<Span> = .None
+    priv unqualified: Option<Span> = .None
+    priv qualified_exempt: bool = false
+    priv unqualified_exempt: bool = false
     priv correlated: bool = false
+    priv wildcard: Option<u64> = .None
+    priv bare_star: Option<Span> = .None
+    priv preserve_qualifiers: bool = false
+    priv blocked: Vec<Span> = []
     priv edits: Vec<IssuePatchEdit> = []
 }
 
@@ -13,59 +19,277 @@ priv struct RfWalk {
     priv multi: bool = true
     priv style: bool = true
     priv identifiers: bool = true
+    priv aliased: bool = false
+    priv editable: bool = true
+    priv direct_only: bool = false
 }
 
 priv fn rf_walk(scope: RfScope, role: RfRole, rules: RfOptions) -> RfWalk {
-    if role == .Expressions {
+    if role is .Expressions | .InputValue {
         return RfWalk { source: false, multi: false, style: false, identifiers: scope.names != .None }
     }
     RfWalk {
-        source: rules.check_sources && scope.check_from && role != .Candidates,
+        source: rules.check_sources && scope.check_from && role != .Candidates && role != .SearchColumn,
         multi: rules.check_qualification && scope.check_qualification && role != .Dml && role != .Candidates,
-        style: rules.style != .Disabled && scope.check_style && role != .Order && role != .TableArg,
-        identifiers: scope.names != .None && role != .NestedJoin && role != .TableArg,
+        style: rules.style != .Disabled && scope.check_style && role != .TableArg,
+        // PIVOT, UNPIVOT and MATCH_RECOGNIZE can hide the input
+        // relation. Its original name is not a safe output qualifier.
+        editable: !scope.unsafe_alias && !(role is .PageCount | .SearchColumn | .TableInput | .MutationFilter | .IndexReference) &&
+            (!scope.transformed || rules.style == .Unqualified),
+        identifiers: scope.names != .None && (role != .NestedJoin || rules.dialect != "generic") && role != .TableArg,
     }
 }
 
 priv fn rf_unqualified(
-    name: str, pos: u64, role: RfRole, scope: RfScope, rules: RfOptions
+    token: Token, pos: u64, role: RfRole, scope: RfScope, rules: RfOptions
 ) -> bool {
-    let key = upper(name)
-    if scope.aliases.lookup(key) is .Some(alias) && (role != .Projection || alias < pos) { return false }
-    !scope.values.contains(key) && !rules.declared.contains(key) && !name.starts_with("@") &&
-        !rf_ignored(rules.qualification, name, true)
+    let key = rf_key(token, rules.dialect)
+    if scope.aliases.lookup(rf_alias_spelling(token, rules.dialect)) is .Some(item) && (role != .Projection || item.end <= pos ||
+        rules.dialect != "generic" && pos < item.start) { return false }
+    if al_rf_whole_row(rules.dialect) && scope.rows.contains(key) { return false }
+    !scope.using_columns.contains(key) && !scope.values.contains(key) &&
+        !rules.declared.contains(key) && (role == .IndexReference || !token.text.starts_with("@")) &&
+        !rf_ignored(rules.qualification, token.text)
+}
+
+priv fn rf_select_reference(role: RfRole, scope: RfScope, rules: RfOptions) -> bool {
+    !scope.standalone && ((role is .Projection | .Where | .Condition | .Group | .Join | .SearchColumn | .TableInput |
+        .IndexReference | .MutationFilter | .PageCount) ||
+        (role == .Order && rules.dialect != "generic"))
+}
+
+priv fn rf_record_style(span: Span, qualified: bool, exempt: bool, mut check: RfStyleCheck) {
+    // The expression worklist is LIFO. Use source order, including
+    // references inside functions, to locate the first style transition.
+    if qualified {
+        if check.qualified.is_none() || (check.qualified is .Some(previous) && previous.start > span.start) {
+            check.qualified = .Some(span)
+            check.qualified_exempt = exempt
+        }
+    } else if check.unqualified.is_none() || (check.unqualified is .Some(previous) && previous.start > span.start) {
+        check.unqualified = .Some(span)
+        check.unqualified_exempt = exempt
+    }
 }
 
 priv fn rf_style_reference(
-    doc: LintInput, rules: RfOptions, scope: RfScope, start: u64, end: u64, mut check: RfStyleCheck
+    doc: LintInput, rules: RfOptions, scope: RfScope, start: u64, end: u64, wildcard: bool,
+    editable: bool, mut check: RfStyleCheck, index: bool = false
 ) {
-    let first = upper(unquote(doc.tokens[start].text))
-    if first.starts_with("@") { return }
-    let qualified = end > start + 1
-    if !qualified {
-        if scope.aliases.contains(first) { return }
-    } else if !scope.local.contains(first) {
-        if scope.ancestors.contains(first) {
-            check.correlated = true
-            return
+    let tokens = doc.tokens
+    let first = rf_key(tokens[start], rules.dialect)
+    if !index && tokens[start].text.starts_with("@") { return }
+    // A standalone name participates in SQLFluff's consistency history
+    // but can never itself trigger a transition or receive an edit.
+    let exempt = scope.values.contains(first)
+    if !exempt && !scope.values.is_empty() && end >= start + 3 {
+        if rules.dialect == "bigquery" {
+            exempt = rf_bigquery_target(rf_parts(tokens, start, end, rules.dialect), scope.values, wildcard)
+        } else if rules.dialect != "generic" {
+            let at = if wildcard { end - 1 } else { end - 3 }
+            exempt = scope.values.contains(rf_key(tokens[at], rules.dialect))
         }
-        if rf_object_dialect(rules.dialect) { qualified = false }
     }
-    if qualified { check.qualified = true } else { check.unqualified = true }
-    if scope.prefix.is_empty() || qualified != (rules.style == .Unqualified) { return }
-    // Deliberate exception to Rust parity: after partial parse recovery the
-    // Rust offset fallback can apply statement-relative line numbers to the
-    // full source, overwriting unrelated SQL. Tokens retain absolute offsets.
-    let span = Span { start: doc.tokens[start].start, end: doc.tokens[end - 1].end }
-    let original = doc.sql[span.start..span.end]
-    let replacement = if qualified {
-        let dot = original.find(".") ?? return
-        if dot + 1 >= original.len() { return }
-        original[dot + 1..].clone()
+    if exempt && (rules.dialect == "generic" || rules.style != .Consistent) { return }
+    let qualified = wildcard || end > start + 1
+    let safe = editable && !scope.stage
+    // Redshift can fold even quoted output names, depending on
+    // enable_case_sensitive_identifier. Protect both resolutions.
+    if !scope.mapped_columns.is_empty() && (wildcard || scope.mapped_columns.contains(unicode_lower(first)) ||
+        end >= start + 3 && scope.mapped_columns.contains(unicode_lower(unquote(tokens[start + 2].text)))) {
+        safe = false
+    }
+    if !qualified {
+        // Only the placeholder templater renders a bind variable as a
+        // bare identifier. Jinja and Python can render genuine columns.
+        if doc.source_map.parameters && !lint_is_literal(doc, tokens[start].span()) &&
+            tmpl_lint_templater(doc.config) == "placeholder" { return }
+        // Output labels contribute to the order in which the styles
+        // first appear, but never cause a transition or an edit.
+        if scope.aliases.contains(rf_alias_spelling(tokens[start], rules.dialect)) {
+            if rules.dialect == "generic" || rules.style != .Consistent { return }
+            exempt = true
+        }
+        // RF03 compares unquoted spelling, unlike RF01's dialect-aware
+        // name lookup. A case-only difference can still denote a whole
+        // row, so report it without inserting a second copy of the name.
+        if rules.dialect == "generic" {
+            if scope.local.exact.contains(first) { return }
+        } else if unquote(tokens[start].text) == unquote(scope.prefix) { return }
+        if scope.local.exact.contains(first) { safe = false }
     } else {
-        "${scope.prefix}.$original"
+        let stop = if wildcard { end } else { end - 2 }
+        let parts = rf_parts(tokens, start, stop, rules.dialect)
+        if rf_outer_reference(parts, scope) {
+            check.correlated = true
+            if rules.dialect == "generic" { return }
+        }
+        if rf_object_dialect(rules.dialect) && unquote(tokens[start].text) != unquote(scope.prefix) {
+            qualified = false
+            // A dotted struct field can be qualified. A case variant
+            // or a schema-qualified occurrence of this table cannot.
+            let path = ""
+            for i in 0..std.num.min(4, parts.len()) {
+                if i > 0 { path.push("\0") }
+                path.push(parts[i])
+                if scope.local.exact.contains(path) { safe = false; break }
+            }
+        }
     }
-    check.edits.push(IssuePatchEdit { span, replacement })
+    let last = if wildcard { end + 1 } else { end - 1 }
+    let span = Span { start: tokens[start].start, end: tokens[last].end }
+    rf_record_style(span, qualified, exempt, mut check)
+    if exempt || qualified != (rules.style == .Unqualified) { return }
+    // A bound value or function input must not be rebound to the
+    // output relation while qualifying a SELECT.
+    if !safe || rules.duck_named_inputs.contains(span.start) ||
+        (scope.prefix_token is .Some(at) && !al_rf_binding_visible(doc, tokens[at].span(), span)) {
+        check.blocked.push(span)
+        return
+    }
+    // Removing a qualifier requires an adjacent dot. A comment or
+    // whitespace before it splits the deletion and may expose syntax.
+    if qualified && rules.dialect != "generic" && tokens[start].end != tokens[start + 1].start {
+        check.preserve_qualifiers = true
+        check.blocked.push(span)
+        return
+    }
+    if rf_style_edit(doc, rules, scope, start, last, span, qualified) is .Some(edit) {
+        if wildcard { check.wildcard = .Some(span.start) }
+        check.edits.push(move edit)
+    } else if rules.dialect != "generic" {
+        // The grammar allows a keyword after a dot that cannot begin
+        // an unqualified expression. Literals and bare functions still
+        // parse, so retain their qualifier without blocking other edits.
+        if qualified && !wildcard && start + 2 <= last && rf_keyword_component(tokens, start, start + 2, rules) {
+            let word = tokens[start + 2].upper
+            if !(word is "TRUE" | "FALSE" | "NULL") &&
+                (rf_keyword_mask(RF_FUNCTION_SYNTAX, word) & rules.dialect_bit) == 0 {
+                check.preserve_qualifiers = true
+            }
+        }
+        check.blocked.push(span)
+    }
+}
+
+priv fn rf_style_edit(doc: LintInput, rules: RfOptions, scope: RfScope, start: u64, last: u64,
+                      span: Span, qualified: bool) -> Option<IssuePatchEdit> {
+    let tokens = doc.tokens
+    if !lint_is_literal(doc, span) { return .None }
+    for i in start..=last {
+        if al_rf_string_name(tokens[i], rules.dialect) || !lint_matches_literal_token(doc, tokens[i]) { return .None }
+    }
+    if qualified {
+        // A schema-qualified table can have more than one qualifier.
+        // Keep field access on a struct column intact and never remove
+        // comments or anything belonging to a nested query.
+        let keep = start + 2
+        if rules.dialect != "generic" && last > keep {
+            let parts = rf_parts(tokens, start, last - 1, rules.dialect)
+            if scope.local.exact.contains(std.text.join(parts, "\0")) {
+                // Removing the schema first would expose a reserved
+                // table name as the head of a column expression.
+                let head = tokens[start + 2]
+                if head.kind == "word" && (rf_keyword_mask(RF_KEYWORDS, head.upper) & (rules.dialect_bit << 32)) != 0 {
+                    return .None
+                }
+                keep = last
+            }
+        }
+        if keep > last { return .None }
+        if rules.dialect != "generic" {
+            // A field reference such as payload.id may have no table
+            // qualifier at all. This also protects the remainder after
+            // a previous pass has shortened t.payload.id to payload.id.
+            // In an isolated ANSI SELECT, an ordinary two-part name
+            // has a table qualifier even when it is stale. A CTE does
+            // not inherit the aliases of the SELECT that consumes it.
+            let plain = rules.dialect == "ansi" && !scope.outer_visible && keep == last && tokens[keep].ident()
+            if !plain && keep == start + 2 && !scope.local.exact.contains(rf_key(tokens[start], rules.dialect)) {
+                return .None
+            }
+            let name = tokens[keep]
+            // A value table does not count towards RF03's table count
+            // but can expose a column with the same name as this one.
+            if !scope.values.is_empty() && scope.values.contains(rf_key(name, rules.dialect)) { return .None }
+            // The same word can be a column after a period and a
+            // literal or bare function once the qualifier is removed.
+            if name.kind == "word" && (rf_syntax(tokens, keep, rules.dialect, true) ||
+                (rf_keyword_mask(RF_FUNCTION_SYNTAX, name.upper) & rules.dialect_bit) != 0 ||
+                (rf_keyword_mask(RF_KEYWORDS, name.upper) & (rules.dialect_bit << 32)) != 0) { return .None }
+        }
+        // Preserve the original gap *after* the removed dot. This can
+        // include a comment, line ending or indentation before a star.
+        let cut = if rules.dialect == "generic" { keep } else { keep - 1 }
+        for i in start..cut {
+            if !doc.sql[tokens[i].end..tokens[i + 1].start].trim().is_empty() { return .None }
+        }
+        let from = if cut == keep { tokens[keep].start } else { tokens[cut].end }
+        let text = doc.sql[from..span.end].clone()
+        return .Some(IssuePatchEdit { span, replacement: al_rf_separate(doc, span, move text) })
+    }
+    if scope.outer_visible && rules.dialect != "generic" { return .None }
+    if scope.prefix_token is .Some(at) {
+        let name = tokens[at]
+        if !lint_matches_literal_token(doc, name) || al_rf_parameter(name, rules.dialect) { return .None }
+        // A computed final component has no literal table qualifier.
+        if rules.dialect == "databricks" && name.text == ")" { return .None }
+        if rules.dialect == "snowflake" && name.kind == "string" { return .None }
+        // A legal table reference need not be legal before a period
+        // in a column expression, e.g. a T-SQL temporary table.
+        if rules.dialect != "generic" && name.kind == "word" &&
+            ((dialect_family(rules.dialect) == "mssql" && name.text.starts_with("#")) ||
+             at > 0 && tokens[at - 1].text == "." &&
+             (rf_keyword_mask(RF_KEYWORDS, name.upper) & (rules.dialect_bit << 32)) != 0) { return .None }
+        // A remote link name cannot serve as a local table qualifier.
+        if rules.dialect == "oracle" && name.kind == "word" && name.text.contains("@") { return .None }
+        if rules.dialect == "exasol" && name.text.starts_with("[") { return .None }
+        // Some engines derive a different name for a quoted path, e.g.
+        // DuckDB scanning "people.parquet" exposes a table named people.
+        if rules.dialect != "generic" && name.kind == "quoted" && scope.prefix.contains(".") {
+            return .None
+        }
+        // A string alias or a component extracted from a quoted BigQuery
+        // path must turn into one legal identifier. Dots, hyphens and
+        // reserved words change its meaning when copied without quotes.
+        if name.kind == "string" || (dialect_family(doc.dialect) == "mysql" && name.text.starts_with("\"")) ||
+            (rules.dialect == "bigquery" && !scope.prefix.starts_with("`")) {
+            let mask = rf_keyword_mask(RF_KEYWORDS, upper(scope.prefix))
+            if lex_split_number(scope.prefix, rules.dialect) || !rf_naked_name(scope.prefix, rules.dialect) ||
+                (mask & (rules.dialect_bit << 32)) != 0 {
+                return .None
+            }
+        }
+    }
+    let original = doc.sql[span.start..span.end]
+    .Some(IssuePatchEdit { span, replacement: al_rf_separate(doc, span, "${scope.prefix}.$original") })
+}
+
+// Field access does not introduce a new table qualifier. Athena parses
+// each field as a column reference in its own right, while Spark and
+// Snowflake use dedicated path tokens for unquoted members.
+priv fn rf_fields(
+    doc: LintInput, rules: RfOptions, scope: RfScope, role: RfRole,
+    dot: u64, end: u64, walk: RfWalk, mut check: RfStyleCheck, mut out: RfFindings
+) {
+    if rules.dialect == "snowflake" { return }
+    let t = doc.tokens
+    let spark = dialect_family(rules.dialect) == "databricks"
+    let i = dot + 1
+    while i < end {
+        if rules.dialect == "athena" {
+            let stop = al_rf_reference_end(t, i, end, rules.dialect)
+            let field = walk
+            field.editable = false
+            rf_reference(doc, rules, scope, role, i, stop, false, field, mut check, mut out)
+            i = stop + 1
+        } else {
+            if walk.identifiers && (!spark || t[i].kind == "quoted") && !rf_keyword_component(t, dot, i, rules) {
+                rf_candidate(t[i], .Other, rules, mut out, walk.aliased)
+            }
+            i += 2
+        }
+    }
 }
 
 priv fn rf_reference(
@@ -73,33 +297,62 @@ priv fn rf_reference(
     start: u64, end: u64, wildcard: bool, walk: RfWalk, mut check: RfStyleCheck, mut out: RfFindings
 ) {
     let compound = end > start + 1
-    if walk.source && (compound || wildcard) {
-        let stop = if wildcard { end } else { end - 2 }
-        let parts = rf_parts(doc.tokens, start, stop)
-        if !rf_resolves(parts, scope.sources, role, rules) {
-            // The Rust visitor sees a top-level ON expression both in the
-            // SELECT expression walk and again while walking table factors.
-            out.unresolved += if role == .Join { scope.visits * 2 } else { scope.visits }
-        }
+    let first = doc.tokens[start]
+    if role != .IndexReference && dialect_family(rules.dialect) == "mssql" &&
+        rf_mssql_parameter_path(doc, start, end, wildcard, role, scope, rules, walk, mut check, mut out) { return }
+    if role != .IndexReference && al_rf_parameter(first, rules.dialect) { return }
+    let variable = !scope.variables.is_empty() && scope.variables.contains(rf_key(first, rules.dialect))
+    // BigQuery WITH bindings remain visible inside a scalar subquery.
+    // Their names are still identifiers, including path components.
+    let local = variable && rules.dialect == "bigquery"
+    if !local && walk.source && !scope.mutation && !scope.standalone && (compound || wildcard || rules.dialect == "bigquery") &&
+        !rf_resolves(doc.tokens, start, end, wildcard, scope, role, rules) {
+        let visits = rf_visits(scope, role, rules)
+        // RF01 anchors the table part. BigQuery's first possible
+        // schema/table pair is at the front of a longer struct path.
+        let at = if rules.dialect == "generic" && wildcard || !compound { start }
+            else if wildcard { end - 1 }
+            else if rules.dialect != "bigquery" { end - 3 }
+            else if start + 4 < end && !first.text.contains(".") { start + 2 }
+            else { start }
+        let last = if wildcard { end + 1 } else { end - 1 }
+        let raw = Span { start: first.start, end: doc.tokens[last].end }
+        for _ in 0..visits { out.unresolved.push((doc.tokens[at].span(), raw)) }
     }
-    let select = role == .Projection || role == .Condition || role == .Join
-    let style = select && walk.style && !scope.skip_style && scope.factors == 1
-    if wildcard {
-        if style && role == .Projection { check.qualified = true }
-        return
-    }
-    if walk.identifiers {
+    let select = rf_select_reference(role, scope, rules)
+    let style = select && walk.style && !scope.skip_style && scope.normal == 1 &&
+        (!scope.prefix.is_empty() || scope.stage)
+    if (!wildcard || rules.dialect != "generic") && walk.identifiers {
         let i = start
         while i < end {
-            rf_candidate(doc.tokens[i], .Other, rules, mut out)
+            if al_rf_string_name(doc.tokens[i], rules.dialect) {
+                // Preserve ambiguous literal spellings even when RF06
+                // reports an unnecessary quoted identifier.
+                rf_candidate(doc.tokens[i], .LiteralName, rules, mut out, walk.aliased)
+            } else if doc.tokens[i].ident() && !rf_keyword_component(doc.tokens, start, i, rules) {
+                rf_candidate(doc.tokens[i], .Other, rules, mut out, walk.aliased)
+            }
             i += 2
         }
     }
-    if select && walk.multi && scope.normal + scope.external > 1 && !compound &&
-        rf_unqualified(unquote(doc.tokens[start].text), start, role, scope, rules) {
-        out.unqualified += scope.visits
+    if local { return }
+    if select && walk.multi && scope.normal + scope.external > 1 && !compound && !wildcard &&
+        rf_unqualified(first, start, role, scope, rules) {
+        for _ in 0..scope.visits { out.unqualified.push(first.span()) }
     }
-    if style { rf_style_reference(doc, rules, scope, start, end, mut check) }
+    if style {
+        // ORDER BY resolves output labels before input columns. Either
+        // adding or removing a qualifier can change that binding, even
+        // when the alias has a different spelling. The defining SELECT
+        // item can still safely qualify its own input.
+        let shadowed = false
+        if !wildcard && !scope.output_names.is_empty() &&
+            scope.output_names.lookup(rf_output_name(doc.tokens[end - 1], rules.dialect)) is .Some(item) {
+            shadowed = role == .Order || !compound && (role != .Projection || start < item.start || start >= item.end)
+        }
+        rf_style_reference(doc, rules, scope, start, end, wildcard, walk.editable && !shadowed && !variable,
+            mut check, role == .IndexReference)
+    }
 }
 
 // sqlparser bounds a SELECT by the union of its child spans. Group delimiters,
@@ -138,62 +391,118 @@ priv fn rf_select_span_end(tokens: Vec<Token>, start: u64, end: u64, dialect: st
     stop
 }
 
-// A qualified projection wildcard counts for RF03, but has no expression
-// span. The unqualified style falls back to a single SELECT-level edit.
-priv fn rf_strip_prefix(
-    doc: LintInput, start: u64, limit: u64, prefix: str, mut edits: Vec<IssuePatchEdit>
-) {
-    if start >= limit || prefix.is_empty() { return }
-    let tokens = doc.tokens
-    let end = rf_select_span_end(tokens, start, limit, doc.dialect)
-    let span = Span { start: tokens[start].start, end: tokens[end - 1].end }
-    let replacement = ""
-    let cursor = span.start
-    // Deliberate exception to Rust parity: copy unchanged UTF-8 slices. The
-    // Rust fallback converts individual bytes to characters, corrupting text
-    // outside the qualifier, including the contents of SQL string literals.
-    for i in start + 1..end {
-        if tokens[i].text != "." || tokens[i - 1].kind != "word" || tokens[i - 1].end != tokens[i].start ||
-            !std.text.eq_ignore_ascii_case(tokens[i - 1].text, prefix) { continue }
-        replacement.push(doc.sql[cursor..tokens[i - 1].start])
-        cursor = tokens[i].end
-    }
-    if cursor > span.start {
-        replacement.push(doc.sql[cursor..span.end])
-        edits.push(IssuePatchEdit { span, replacement })
-    }
-}
-
 priv fn rf_visit_block(
     doc: LintInput, rules: RfOptions, start: u64, end: u64, block: RfBlock, mut out: RfFindings
 ) {
     let check = RfStyleCheck {}
-    // UPDATE and DELETE register their tables for RF01, but do not recurse
-    // into table arguments or derived queries when checking qualifiers.
-    let register_only = doc.tokens[start].word("UPDATE") || doc.tokens[start].word("DELETE")
+    // The legacy generic walk checks references in the mutation itself.
+    // SQLFluff only checks the SELECTs nested inside it.
+    let register_only = rules.dialect == "generic" && (doc.tokens[start].upper is "UPDATE" | "DELETE")
     for expr in block.expressions {
         let walk = rf_walk(block.scope, expr.role, rules)
+        walk.aliased = expr.aliased
+        // A typed output list can also be an aggregate's native
+        // argument list. Never turn its function into a table path.
+        if expr.aliased && expr.role == .Projection && expr.end < end && doc.tokens[expr.end].text == "(" &&
+            qualified_end(doc.tokens, expr.start) == expr.end { walk.editable = false }
         let derived = expr.role is .Derived | .Wrapped | .Lateral
         if register_only && (derived || expr.role == .TableArg) { walk.source = false }
         if derived {
-            let scope = rf_child(block.scope, expr.role, rules, walk)
+            let owner = if expr.owner is .Some(token) { rf_key(doc.tokens[token], rules.dialect) } else { "" }
+            let scope = rf_child(block.scope, expr.role, rules, walk, owner)
+            if !block.scope.standalone && al_select(doc.tokens[start], rules.dialect) {
+                if expr.role == .Derived || expr.role == .Lateral && expr.start >= 2 &&
+                    doc.tokens[expr.start - 2].word("LATERAL") && al_rf_lateral_call(rules.dialect) {
+                    scope.derived_siblings = block.scope.normal > 1 || block.scope.derived_siblings
+                }
+                if rules.dialect != "generic" {
+                    let inputs = RfBlock {}
+                    rf_set_rows(doc, expr.start, expr.end, mut inputs)
+                    if !inputs.expressions.is_empty() {
+                        // The set visitor owns identifier checks and nested
+                        // SELECTs. Only direct column references also belong
+                        // to the surrounding SELECT's reference list.
+                        let flags = rf_walk(block.scope, .TableInput, rules)
+                        flags.identifiers = false
+                        flags.direct_only = true
+                        for item in inputs.expressions {
+                            rf_expression(doc, rules, block.scope, item, flags, mut check, mut out)
+                        }
+                    }
+                }
+            }
             out.pending.push(RfTask { start: expr.start, end: expr.end, scope })
         } else {
             if block.scope.names == .Declarations { walk.identifiers = false }
-            rf_expression(doc, rules, block.scope, expr, walk, mut check, mut out)
+            if expr.role == .IndexReference {
+                rf_reference(doc, rules, block.scope, expr.role, expr.start, expr.end, false, walk, mut check, mut out)
+            } else { rf_expression(doc, rules, block.scope, expr, walk, mut check, mut out) }
         }
     }
+    // A bare star counts as an unqualified reference for subsequent
+    // consistency checks, but can never receive a qualifier or be the
+    // transition itself. A later bare column then has a precedent.
+    if rules.style == .Consistent && check.bare_star is .Some(star) && check.qualified is .Some(first) &&
+        (check.unqualified.is_none() || (check.unqualified is .Some(u) && star.start < u.start)) {
+        if first.start < star.start { return }
+        check.unqualified = .Some(star)
+        check.unqualified_exempt = true
+    }
+    if rules.style == .Consistent && check.qualified is .Some(q) && check.unqualified is .Some(u) &&
+        (if q.start > u.start { check.qualified_exempt } else { check.unqualified_exempt }) { return }
     let violation = match rules.style {
-        .Consistent => check.qualified && check.unqualified,
-        .Qualified => check.unqualified,
-        .Unqualified => check.qualified && !check.correlated,
+        .Consistent => check.qualified.is_some() && check.unqualified.is_some(),
+        .Qualified => check.unqualified.is_some(),
+        .Unqualified => check.qualified.is_some() && !check.correlated &&
+            (!block.scope.outer_named || rules.dialect == "generic"),
         .Disabled => false,
     }
     if !violation { return }
-    out.inconsistent += block.scope.visits
-    if check.edits.is_empty() && rules.style == .Unqualified {
+    if rules.dialect == "generic" && check.wildcard is .Some(at) && check.edits.len() == 1 {
+        // Preserve the SELECT-level diagnostic while keeping the edit
+        // local to the wildcard itself.
         let limit = if block.table_suffix is .Some(tail) && tail.end == end { tail.start } else { end }
-        rf_strip_prefix(doc, start, limit, block.scope.prefix, mut out.style_edits)
+        let stop = rf_select_span_end(doc.tokens, start, limit, doc.dialect)
+        out.reference_anchors.insert(at, Span { start: doc.tokens[start].start, end: doc.tokens[stop - 1].end })
+    }
+    if rules.dialect == "generic" {
+        let conditional = !doc.executable.is_empty() && !check.blocked.is_empty()
+        if conditional {
+            for span in check.blocked {
+                out.inconsistent.push(RfStyleFinding { span: .Some(span), qualified: rules.style == .Unqualified })
+            }
+        }
+        if rules.style == .Consistent || (check.edits.is_empty() && !conditional) {
+            for _ in 0..block.scope.visits { out.inconsistent.push(RfStyleFinding {}) }
+        }
+    } else {
+        // SQLFluff visits a plain derived SELECT as both a subquery and
+        // a FROM source. With other tables in the enclosing FROM list the
+        // former reports a diagnostic without a fix. Only the isolated
+        // source visit can safely add a qualifier.
+        if check.correlated {
+            // A bare column can belong to the referenced outer query,
+            // even if we only discover that qualifier later in the item.
+            for edit in check.edits { check.blocked.push(edit.span) }
+            check.edits = []
+        }
+        if block.scope.derived_siblings && rules.style != .Unqualified && !check.correlated {
+            for edit in check.edits { out.inconsistent.push(RfStyleFinding { span: .Some(edit.span) }) }
+        }
+        // Preserve a query's qualifiers together if shortening the
+        // path could introduce a syntax error or an ambiguous name.
+        if rules.style == .Unqualified && (check.preserve_qualifiers ||
+            rules.dialect == "bigquery" && !check.blocked.is_empty()) {
+            for edit in check.edits { check.blocked.push(edit.span) }
+            check.edits = []
+        }
+        for span in check.blocked {
+            out.inconsistent.push(RfStyleFinding { span: .Some(span), qualified: rules.style == .Unqualified })
+        }
+        if rules.style == .Consistent && check.qualified is .Some(q) && check.unqualified is .Some(u) {
+            let anchor = if q.start > u.start { q } else { u }
+            out.inconsistent.push(RfStyleFinding { span: .Some(anchor), qualified: q.start > u.start, transition: true })
+        }
     }
     for edit in move check.edits { out.style_edits.push(edit) }
 }

@@ -1,0 +1,230 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValRowset { Json, Xml, Bulk, Predict }
+
+// SQL Server's WITH schemas share a column/type prefix. The remaining
+// field can be a path, an ordinal or a constraint depending on the source.
+// Consume through the closing parenthesis, leaving the table alias intact.
+priv fn val_rowset_columns(mut p: ValParser, source: ValRowset) fails { ValError } {
+    let mssql = val_in_family(p, "mssql")
+    loop {
+        if mssql && !p.lint_extensions { val_mssql_source_ident(mut p)? }
+        else { val_ident(mut p)? }
+        val_type(mut p)?
+        if mssql && val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+        if source == .Predict {
+            if val_take(mut p, "NOT") { val_need(mut p, "NULL")? }
+            else if !val_take(mut p, "NULL") {
+                if val_kind(p, "string") { val_mssql_literal_string(mut p, "a prediction column mapping")? }
+                if val_take(mut p, "AS") { val_need(mut p, "PREDICT")? }
+            }
+        } else if source == .Bulk && val_kind(p, "number") { val_mssql_integer(mut p)? }
+        else if source == .Xml && val_key(p).starts_with("@") { p.i += 1 }
+        else if val_kind(p, "string") {
+            if mssql { val_mssql_literal_string(mut p, "a column path")? }
+            else { p.i += 1 }
+        }
+        if source == .Json && val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_rowset(mut p: ValParser, mut info: ValFactorInfo, pending: bool) fails { ValError } {
+    let source = p.i
+    let columns = val_matches(p, "CHANGETABLE") || val_matches(p, "OPENROWSET") && val_at(p.t, p.i + 2) == "BULK"
+    if val_take(mut p, "::") {
+        val_mssql_source_ident(mut p)?
+        val_table_arguments(mut p, false)?
+    } else if val_take(mut p, "OPENJSON") { val_open_json(mut p)? }
+    else {
+        p.i += 2
+        val_mssql_rowset_body(mut p, source)?
+    }
+    let start = p.i
+    let _ = val_take(mut p, "AS")
+    if p.t[source].word("CHANGETABLE") { val_mssql_source_ident(mut p)? }
+    else {
+        let using_name = if columns { val_mssql_using_result(p, pending) } else { val_mssql_using_alias(p, source) }
+        val_alias_label(mut p, start != p.i || using_name, true)?
+    }
+    let named = p.i != start
+    if columns && val_matches(p, "(") { val_mssql_alias_columns(mut p)? }
+    else if named && p.lint_extensions { val_alias_columns(mut p)? }
+    if named { info.alias = .Some(Span { start, end: p.i }) }
+}
+
+priv fn val_mssql_rowset_body(mut p: ValParser, source: u64) fails { ValError } {
+    // SQLFluff also parses these names as ordinary positional calls.
+    // A named argument still commits to the complete rowset grammar.
+    if p.lint_extensions && (p.t[source].upper is "AI_GENERATE_CHUNKS" | "VECTOR_SEARCH" | "PREDICT") &&
+        !val_next_is(p, "=") {
+        val_mssql_table_arguments(mut p, { _ => () })?
+        return
+    }
+    match p.t[source].upper {
+        "CHANGETABLE" => { let _ = val_mssql_change_table(mut p, { _ => () })? },
+        "CONTAINSTABLE" | "FREETEXTTABLE" | "SEMANTICKEYPHRASETABLE" | "SEMANTICSIMILARITYTABLE" |
+            "SEMANTICSIMILARITYDETAILSTABLE" => { let _ = val_mssql_fulltext_table(mut p)? },
+        "OPENROWSET" => { let _ = val_open_rowset(mut p)? },
+        "OPENXML" => {
+            if !val_key(p).starts_with("@") { fail val_expected(p, "an XML document handle") }
+            p.i += 1
+            val_need(mut p, ",")?
+            if val_key(p).starts_with("@") { p.i += 1 }
+            else { val_mssql_literal_string(mut p, "an XML row pattern")? }
+            if val_take(mut p, ",") {
+                if val_key(p).starts_with("@") { p.i += 1 }
+                else { val_mssql_integer(mut p)? }
+            }
+            val_need(mut p, ")")?
+            if val_take(mut p, "WITH") {
+                if val_take(mut p, "(") { val_rowset_columns(mut p, .Xml)? }
+                else { val_mssql_object_name(mut p)? }
+            }
+        },
+        "VECTOR_SEARCH" => { let _ = val_mssql_vector_search(mut p, { _ => () })? },
+        "AI_GENERATE_CHUNKS" => { let _ = val_mssql_ai_chunks(mut p, { _ => () })? },
+        _ => {
+            let _ = val_mssql_predict(mut p, { _ => () })?
+            val_need(mut p, "WITH")?
+            val_need(mut p, "(")?
+            val_rowset_columns(mut p, .Predict)?
+        },
+    }
+}
+
+// Start after OPENROWSET(. Only the provider's physical table
+// argument is a relation. Connection strings, SQL text and BULK
+// paths stay opaque. Leave a following alias for the table parser.
+priv fn val_open_rowset(mut p: ValParser) -> Option<Span> fails { ValError } {
+    let source: Option<Span> = .None
+    if val_take(mut p, "BULK") { val_mssql_bulk_source(mut p)? }
+    else if val_kind(p, "string") {
+        // The server is followed by optional user and password strings.
+        // Both separators are required even if either field is empty.
+        val_mssql_literal_string(mut p, "a provider name")?
+        val_need(mut p, ",")?
+        val_mssql_literal_string(mut p, "a connection string")?
+        if val_take(mut p, ";") {
+            if val_kind(p, "string") { val_mssql_literal_string(mut p, "a user name")? }
+            val_need(mut p, ";")?
+            if val_kind(p, "string") { val_mssql_literal_string(mut p, "a password")? }
+        }
+        val_need(mut p, ",")?
+        if val_kind(p, "string") { val_mssql_literal_string(mut p, "a remote query")? }
+        else {
+            let start = p.i
+            val_mssql_source_name(mut p, true)?
+            source = .Some(Span { start, end: p.i })
+        }
+    } else if val_next_is(p, "=") { val_mssql_cosmos_options(mut p)? }
+    else {
+        // Internal rowsets take an unqualified identifier and constants.
+        // They have no external schema declaration.
+        val_mssql_source_ident(mut p)?
+        while val_take(mut p, ",") { val_mssql_constant(mut p)? }
+        val_need(mut p, ")")?
+        return .None
+    }
+    val_need(mut p, ")")?
+    if val_pair(mut p, "WITH", "(") { val_rowset_columns(mut p, .Bulk)? }
+    source
+}
+
+priv fn val_mssql_cosmos_options(mut p: ValParser) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        if !(val_key(p) is "PROVIDER" | "CONNECTION" | "OBJECT" | "CREDENTIAL" | "SERVER_CREDENTIAL") {
+            fail val_expected(p, "a Cosmos DB option")
+        }
+        if !seen.insert(val_key(p).to_owned()) { fail val_error(p, "Duplicate Cosmos DB option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        if val_key(p) is "''" | "N''" { fail val_expected(p, "a nonempty string") }
+        val_mssql_literal_string(mut p, "a nonempty string")?
+        if !val_take(mut p, ",") { break }
+    }
+    if !seen.contains("PROVIDER") || !seen.contains("CONNECTION") || !seen.contains("OBJECT") {
+        fail val_expected(p, "PROVIDER, CONNECTION and OBJECT")
+    }
+    if seen.contains("CREDENTIAL") && seen.contains("SERVER_CREDENTIAL") {
+        fail val_expected(p, "only one credential")
+    }
+}
+
+// OPENQUERY is a source or mutation target. Only its linked-server
+// identifier and string literal belong to the provider call.
+priv fn val_mssql_openquery(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "OPENQUERY")?
+    val_need(mut p, "(")?
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, ",")?
+    val_mssql_literal_string(mut p, "a string literal")?
+    val_need(mut p, ")")?
+}
+
+// An ad hoc provider takes the server position in a multipart object
+// name. Omitted database and schema components still count toward its
+// three remaining positions. EXECUTE permits a complete four-part
+// procedure name after the provider. A literal remote command is opaque.
+priv fn val_mssql_data_source(mut p: ValParser, procedure: bool = false) -> Option<Span> fails { ValError } {
+    val_need(mut p, "OPENDATASOURCE")?
+    val_need(mut p, "(")?
+    val_mssql_literal_string(mut p, "a string literal")?
+    val_need(mut p, ",")?
+    val_mssql_literal_string(mut p, "a string literal")?
+    val_need(mut p, ")")?
+    val_need(mut p, ".")?
+    if !procedure && val_kind(p, "string") {
+        val_mssql_literal_string(mut p, "a remote command")?
+        return .None
+    }
+    let start = p.i
+    if procedure { val_mssql_object_name(mut p, 4)? }
+    else { val_mssql_source_name(mut p, true)? }
+    .Some(Span { start, end: p.i })
+}
+
+// A missing owner still occupies a slot in server.database.schema.name.
+// The object itself is mandatory. A variable can be a standalone table
+// or the receiver of a rowset method, but never a catalog or owner.
+priv fn val_mssql_source_name(mut p: ValParser, remote: bool) fails { ValError } {
+    if !remote && val_key(p).starts_with("@") {
+        val_ident(mut p)?
+        if val_take(mut p, ".") {
+            val_mssql_source_ident(mut p)?
+            if !val_matches(p, "(") { fail val_expected(p, "a variable method call") }
+        }
+        return
+    }
+    if remote { val_mssql_object_name(mut p)? }
+    else { val_mssql_object_name(mut p, 4, true)? }
+}
+
+// PUBLIC is a common imported schema name. Keep that source qualifier
+// without making a bare PUBLIC, or another reserved word, an object.
+// SQLFluff also recognizes unquoted keyword names in source positions.
+priv fn val_mssql_object_name(mut p: ValParser, slots: u64 = 3, source: bool = false) fails { ValError } {
+    for i in 0..slots {
+        if i + 1 < slots && val_take(mut p, ".") { continue }
+        // The legacy UPDATE statistics[.t] SET spelling is an ordinary
+        // mutation. Keep STATISTICS reserved in every other source slot.
+        if source && i == 0 && val_matches(p, "STATISTICS") && p.i > 0 && p.t[p.i - 1].word("UPDATE") &&
+            !val_mssql_update_statistics(p.t, p.i - 1, p.dialect) { p.i += 1 }
+        else if source && val_has_pair(p, "PUBLIC", ".") { p.i += 1 }
+        else if !source || !p.lint_extensions { val_mssql_source_ident(mut p, val_choice(source, "identifier", "an identifier"))? }
+        else {
+            // SQL Server reserves the rowset introducers even after a
+            // dot. Delimited names remain ordinary path components.
+            if (val_key(p) is "OPENQUERY" | "OPENROWSET" | "OPENDATASOURCE" | "OPENXML") ||
+                val_key(p).starts_with("@") || val_kind(p, "quoted") && p.t[p.i].text.len() == 2 {
+                fail val_expected(p, "identifier")
+            }
+            val_ident(mut p)?
+        }
+        if i + 1 == slots || !val_take(mut p, ".") { return }
+    }
+}

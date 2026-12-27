@@ -1,0 +1,115 @@
+namespace flowscope
+
+// Each parenthesized group in ON contributes one expression to each
+// VALUE output, in order. The NAME output is generated from the labels.
+priv fn query_duck_unpivot(mut ctx: Context, tokens: Vec<Token>, mut p: ValParser, sink: Option<str>) -> bool {
+    if !val_take(mut p, "ON") { return false }
+    let first = p.i
+    if (try val_pivot_values(mut p, true)).is_err() { return false }
+    let stop = p.i
+    let label = "name"
+    let values: Vec<str> = []
+    if val_pair(mut p, "INTO", "NAME") && p.i < p.t.len() {
+        label = projection_alias_name(tokens[p.i], "duckdb")
+        p.i += 1
+        if !val_take(mut p, "VALUE") && !val_take(mut p, "VALUES") { return false }
+        let _ = val_take(mut p, "(")
+        while p.i < p.t.len() && val_key(p) != ")" {
+            values.push(projection_alias_name(tokens[p.i], "duckdb"))
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+    } else { values.push("value") }
+    query_unpivot_outputs(mut ctx, tokens, first, stop, label, values, sink)
+}
+
+priv fn query_standard_unpivot(mut ctx: Context, tokens: Vec<Token>, first: u64, end: u64,
+                               sink: Option<str>) -> bool {
+    let key = dml_find(tokens, first + 1, end, "FOR")
+    if key + 4 >= end { return false }
+    let spark = ctx.reg.dialect == "sparksql"
+    let keyword = if spark { expr_identifier_end(tokens, key + 1, end, "sparksql", true) } else { key + 2 }
+    if keyword + 2 >= end || !tokens[keyword].word("IN") || tokens[keyword + 1].text != "(" { return false }
+    let values: Vec<str> = []
+    if spark {
+        let list = if tokens[first].text == "(" { Span { start: first + 1, end: key - 1 } }
+            else { Span { start: first, end: key } }
+        values = projection_spark_labels(tokens, list)
+        if (values.any { v => v.is_empty() }) { return false }
+    } else {
+        for i in first..key {
+            if rel_name_part(tokens[i]) { values.push(projection_alias_name(tokens[i], ctx.reg.dialect)) }
+        }
+    }
+    let label = if spark { projection_spark_label(tokens, key + 1) }
+        else { projection_alias_name(tokens[key + 1], ctx.reg.dialect) }
+    let stop = matching_paren(tokens, keyword + 1)
+    if stop >= end || values.is_empty() || spark && label.is_empty() { return false }
+    query_unpivot_outputs(mut ctx, tokens, keyword + 2, stop, label, values, sink)
+}
+
+priv fn query_unpivot_outputs(mut ctx: Context, tokens: Vec<Token>, first: u64, stop: u64, label: str,
+                              values: Vec<str>, sink: Option<str>) -> bool {
+    let sources: Vec<Vec<ColumnRef>> = []
+    for _ in values { sources.push([]) }
+    let exclude: Set<str> = []
+    let retained: Vec<ColumnRef> = []
+    let complete = true
+    let i = first
+    while i < stop {
+        let next = projection_item_end(tokens, i, stop, ctx.reg.dialect)
+        // The label after AS can be a string, number, or in Oracle a
+        // full expression. Only the preceding list contributes values.
+        let as_at = dml_find(tokens, i, next, "AS")
+        let item = projection_item(tokens, i, as_at, ctx.reg.dialect)
+        if ctx.reg.dialect == "duckdb" && (item.wildcard ||
+            tokens[i].word("COLUMNS") && i + 1 < next && tokens[i + 1].text == "(") {
+            if values.len() != 1 { return false }
+            if query_unpivot_columns(ctx, tokens, i, as_at, mut retained) is .Some(inputs) {
+                for input in inputs { let _ = exclude.insert(normalize_identifier(ctx.reg, input.column)) }
+                sources[0].append_move(move inputs)
+            } else { complete = false }
+            i = next + 1
+            continue
+        }
+        let grouped = tokens[item.start].text == "(" && matching_paren(tokens, item.start) + 1 == item.end
+        let begin = if grouped { item.start + 1 } else { item.start }
+        let end = if grouped { item.end - 1 } else { item.end }
+        let parts = dml_list(tokens, begin, end)
+        if parts.len() != values.len() { return false }
+        for n in 0..parts.len() {
+            let (a, b) = parts[n]
+            let refs: Vec<ColumnRef> = if ctx.reg.dialect == "sparksql" {
+                // The grammar requires a multipart column here. In
+                // expressions t.IDENTIFIER('a') would instead call a UDF.
+                let .Some(field) = rel_spark_column(tokens, Span { start: a, end: b }) else { return false }
+                [move field]
+            } else { column_refs_with_warning(mut ctx, tokens, a, b) }
+            for reference in refs { let _ = exclude.insert(normalize_identifier(ctx.reg, reference.column)) }
+            sources[n].append_move(move refs)
+        }
+        i = next + 1
+    }
+    if complete {
+        let outputs = projection_filtered_star(mut ctx, tokens, .None, exclude, false, sink)
+        ctx.query_columns.append_move(move outputs)
+    } else {
+        for ref in retained {
+            if !exclude.insert(normalize_identifier(ctx.reg, ref.column)) { continue }
+            if add_output(mut ctx, sink, ref.column, [ref.clone()], .None, .None, .None, false) is .Some(column) {
+                ctx.query_columns.push(move column)
+            }
+        }
+    }
+    let expression: Option<str> = .Some("UNPIVOT")
+    let data_type: Option<str> = if ctx.reg.dialect == "duckdb" { .Some("VARCHAR") } else { .None }
+    if add_output(mut ctx, sink, label, [], expression, data_type, .None, false) is .Some(column) {
+        ctx.query_columns.push(move column)
+    }
+    for j in 0..values.len() {
+        if add_output(mut ctx, sink, values[j], sources[j], expression, .None, .None, !complete) is .Some(column) {
+            ctx.query_columns.push(move column)
+        }
+    }
+    complete
+}

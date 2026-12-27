@@ -1,0 +1,99 @@
+namespace flowscope
+
+test "T-SQL USE distinguishes one database name from a federation selector" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "USE master", "USE [db.one]", "USE FEDERATION", "USE FEDERATION ROOT WITH RESET",
+            "USE FEDERATION f1 (d1 = 20) WITH FILTERING = ON, RESET",
+            "USE FEDERATION root ([select]=CAST(@v+1 AS INT)) WITH FILTERING=OFF, RESET"
+        ] { check_utility(sql, dialect)? }
+        assert parse_sql_with_dialect("USE FEDERATION PRINT 1", dialect)?.len() == 2
+        let batch = "SELECT 0;\nGO\n;; USE FEDERATION ROOT WITH RESET;\nGO\nSELECT 1"
+        assert parse_sql_with_dialect(batch, dialect)?.len() == 3
+        for sql in [
+            "USE @db", "USE []", "USE 'db'", "USE db.dbo", "USE SELECT",
+            "USE FEDERATION ROOT", "USE FEDERATION f1 (k=@a=1) WITH FILTERING=ON, RESET",
+            "USE FEDERATION ROOT WITH RESET SELECT 1", "USE FEDERATION ROOT WITH RESET; USE x",
+            "PRINT 1; USE FEDERATION f1 (k=1) WITH FILTERING=ON, RESET",
+            "USE FEDERATION f1 (k=1) WITH FILTERING=ON", "USE FEDERATION f1 (k=1) WITH RESET",
+            "USE FEDERATION f1 (k=?) WITH FILTERING=ON, RESET"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL DBCC preserves argument arity and separates JOIN from comma options" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "DBCC TRACESTATUS ()", "DBCC CHECKDB () WITH NO_INFOMSGS",
+            "DBCC TRACESTATUS (x=1, y=NULL, z=-1)", "DBCC FREEPROCCACHE (0x0123)",
+            "DBCC SHOW_STATISTICS ('dbo.t', idx) WITH STAT_HEADER JOIN DENSITY_VECTOR",
+            "DBCC SHOW_STATISTICS (t,c) WITH HISTOGRAM_STEPS"
+        ] { check_utility(sql, dialect)? }
+        assert parse_sql_with_dialect("DBCC TRACESTATUS (SELECT 1)", dialect)?.len() == 2
+        for sql in [
+            "DBCC INPUTBUFFER ()", "DBCC USEROPTIONS (1)", "DBCC CHECKDB (db,)",
+            "DBCC CHECKDB (dbo.t)", "DBCC CHECKDB (@x=1)", "DBCC TRACESTATUS (x=)",
+            "DBCC CHECKDB WITH MAXDOP = 2147483648", "DBCC SHOW_STATISTICS (t,c) WITH STAT_HEADER JOIN",
+            "DBCC SHOW_STATISTICS (t,c) WITH HISTOGRAM JOIN STAT_HEADER",
+            "DBCC SHOW_STATISTICS (t,c) WITH STAT_HEADER JOIN DENSITY_VECTOR, HISTOGRAM"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "SQLFluff permits broader T-SQL cursor, USE and DBCC arguments" {
+    for sql in ["FETCH NEXT c INTO @a", "FETCH ABSOLUTE +1 FROM c", "USE @db", "USE db.dbo", "DBCC HELP (?)"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL key commands do not consume ordinary cursor names" {
+    check_utility("OPEN SYMMETRIC KEY [k] DECRYPTION BY CERTIFICATE [c] WITH PASSWORD='pw'; CLOSE SYMMETRIC KEY [k]", "mssql")?
+    check_utility("OPEN MASTER KEY DECRYPTION BY PASSWORD=@pw; CLOSE MASTER KEY; CLOSE ALL SYMMETRIC KEYS", "mssql")?
+    check_utility("OPEN cur; CLOSE cur", "mssql")?
+    check_val_error("OPEN SYMMETRIC KEY k DECRYPTION BY ASYMMETRIC KEY", "mssql", "identifier, found: EOF")
+    check_val_error("CLOSE ALL SYMMETRIC", "mssql", "KEYS, found: EOF")
+}
+
+test "T-SQL UPDATE STATISTICS is distinct from modifying a table called statistics" {
+    check_utility("UPDATE STATISTICS dbo.Population (Stats_Facility, Stats_Population) WITH FULLSCAN, MAXDOP = 4", "mssql")?
+    check_utility("UPDATE STATISTICS t ix WITH SAMPLE 10 PERCENT, PERSIST_SAMPLE_PERCENT=ON, NORECOMPUTE", "fabric")?
+    check_utility("UPDATE STATISTICS t WITH RESAMPLE ON PARTITIONS (1, 3 TO 5); UPDATE STATISTICS t WITH COLUMNS", "mssql")?
+    check_utility("UPDATE statistics SET n=1 WHERE id=4", "mssql")?
+    for dialect in ["mssql", "fabric"] {
+        let batch = parse_sql_with_dialect("UPDATE statistics.t SET x=1; UPDATE statistics SET n=2", dialect)?
+        assert batch.len() == 2 && batch[0].kind == "UPDATE" && batch[1].kind == "UPDATE"
+        for sql in ["SELECT * FROM statistics", "SELECT * FROM statistics.t", "UPDATE dbo.statistics SET n=1",
+            "UPDATE t SET n=1 FROM statistics", "DELETE FROM statistics", "INSERT statistics VALUES (1)"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_val_error("UPDATE STATISTICS dbo.t ()", "mssql", "identifier, found: )")
+    check_val_error("UPDATE STATISTICS dbo.t WITH SAMPLE 20", "mssql", "PERCENT, found: EOF")
+    check_val_error("UPDATE STATISTICS t WITH RESAMPLE, FULLSCAN", "mssql", "one sampling method, found: FULLSCAN")
+    check_val_error("UPDATE STATISTICS t WITH MAXDOP=wrong", "mssql", "literal int, found: wrong")
+    check_val_error("UPDATE STATISTICS t WITH RESAMPLE", "postgres", "SET")
+}
+
+test "T-SQL maintenance and DBCC commands preserve option and argument boundaries" {
+    check_utility("DBCC CHECKDB (db) WITH NO_INFOMSGS, MAXDOP=8; DBCC TRACEON (3205,-1); DBCC CHECKTABLE ('t', @i) WITH PHYSICAL_ONLY", "mssql")?
+    check_utility("DBCC SHOW_STATISTICS ('dbo.t', idx) WITH HISTOGRAM; DBCC OPENTRAN WITH TABLERESULTS", "mssql")?
+    check_utility("LINENO 10\nCHECKPOINT 30\nRECONFIGURE WITH OVERRIDE; DISABLE TRIGGER dbo.a,dbo.b ON t; ENABLE TRIGGER ALL ON ALL SERVER", "mssql")?
+    check_utility("RENAME OBJECT dbo.old_table TO new_table", "fabric")?
+    check_val_error("DBCC INVALID ('t')", "mssql", "DBCC command, found: INVALID")
+    check_val_error("DBCC INPUTBUFFER", "mssql", "(, found: EOF")
+    check_val_error("DBCC SHOW_STATISTICS ('t')", "mssql", "another DBCC argument, found: )")
+    check_val_error("DBCC CHECKDB (db) WITH HISTOGRAM", "mssql", "DBCC option, found: HISTOGRAM")
+    check_val_error("ENABLE TRIGGER ALL", "mssql", "ON, found: EOF")
+    check_val_error("DBCC CHECKDB (db)", "postgres", "an SQL statement, found: DBCC")
+}
+
+test "T-SQL END CONVERSATION is a command and implicit execution is batch scoped" {
+    check_utility("BEGIN END CONVERSATION @handle WITH ERROR=123 DESCRIPTION=N'bad'; SELECT 1; END", "mssql")?
+    check_utility("END CONVERSATION @handle\nSELECT 1\nGO\ndbo.get_managers @id=6", "mssql")?
+    check_utility("SET @a+=1,@b-=2,@c*=3,@d=4", "mssql")?
+    check_val_error("END CONVERSATION @handle WITH ERROR = 42", "mssql", "DESCRIPTION, found: EOF")
+    check_val_error("BEGIN END CONVERSATION @handle WITH CLEANUP;", "mssql", "END, found: EOF")
+    check_val_error("SELECT 1; dbo.get_managers @id=6", "mssql", "an SQL statement, found: dbo")
+    check_val_error("SET @a+=1, 2", "mssql", "local variable, found: 2")
+}

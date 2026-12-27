@@ -1,0 +1,36 @@
+namespace flowscope
+
+test "MySQL and MariaDB split variable and hostname prefixes even after an adjacent word" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT@é,@@session.x,1@v,1foo@h,0xFF@h"
+        let t = lex(sql, dialect)
+        assert t[0].text == "SELECT" && t[1].text == "@é" && t[0].end == t[1].start
+        assert sql[t[1].start..t[1].end] == "@é"
+        assert t[3].text == "@@session" && t[4].text == "." && t[5].text == "x"
+        assert t[7].kind == "number" && t[8].text == "@v"
+        assert t[10].text == "1foo" && t[10].kind == "word" && t[11].text == "@h"
+        assert t[13].kind == "number" && t[14].text == "@h"
+        let account = lex("u@127.0.0.1,svc@`host`,u@", dialect)
+        assert account.len() == 9 && account[0].text == "u" && account[1].text == "@127.0.0.1"
+        assert account[3].text == "svc" && account[4].text == "@" && account[5].text == "`host`"
+        assert account[7].text == "u" && account[8].text == "@"
+    }
+    for dialect in ["generic", "oracle", "mssql", "singlestore", "doris", "starrocks"] {
+        let t = lex("user@host", dialect)
+        assert t.len() == 1 && t[0].text == "user@host"
+    }
+}
+
+test "MySQL variable prefixes preserve quoted names, punctuation and delimiters" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT @a..b, @@session.sql_mode, @@`sql_mode`, @'x;y', @é; SELECT 1"
+        let t = lex(sql, dialect)
+        assert t[1].text == "@a..b" && t[1].kind == "word"
+        assert t[3].text == "@@session" && t[4].text == "." && t[5].text == "sql_mode"
+        assert t[7].text == "@@" && t[8].text == "`sql_mode`" && t[8].kind == "quoted"
+        assert t[10].text == "@" && t[11].text == "'x;y'" && t[13].text == "@é"
+        assert sql[t[13].start..t[13].end] == "@é"
+        lex_assert_split(sql, dialect, ["SELECT @a..b, @@session.sql_mode, @@`sql_mode`, @'x;y', @é", "SELECT 1"])
+        lex_assert_split("SELECT @@; SELECT @; SELECT 1", dialect, ["SELECT @@", "SELECT @", "SELECT 1"])
+    }
+}

@@ -1,0 +1,317 @@
+namespace flowscope
+
+// Table engines and codecs take expressions, including nested functions
+// and quoted strings. A bare engine or codec name is also valid.
+priv fn val_clickhouse_call(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "function name") }
+    let join = val_matches(p, "JOIN")
+    p.i += 1
+    // In the Join engine these are join modes, never set quantifiers.
+    if join && val_matches(p, "(") && (val_next(p) is "ALL" | "ANY") &&
+        (val_at(p.t, p.i + 2) is "," | ")") {
+        p.i += 2
+        val_arguments_tail(mut p)?
+        return
+    }
+    if val_matches(p, "(") { let _ = val_invocation(mut p, p.i - 1)? }
+}
+
+priv fn val_clickhouse_codec(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_clickhouse_call(mut p)?
+    while val_take(mut p, ",") { val_clickhouse_call(mut p)? }
+    val_need(mut p, ")")?
+}
+
+// Sort keys and predicates forbid an alias on the expression
+// itself, even if parenthesized. A tuple can have named elements.
+priv fn val_clickhouse_root_alias(t: [Token], start: u64, end: u64) -> bool {
+    let first = start
+    let stop = end
+    while first + 2 < stop && t[first].text == "(" && t[stop - 1].text == ")" {
+        first += 1
+        stop -= 1
+    }
+    if first + 2 >= stop || (t[first].upper is "SELECT" | "WITH" | "FROM") ||
+        !t[stop - 2].word("AS") || t[stop - 2].depth != t[first].depth { return false }
+    for i in first..stop - 2 {
+        if t[i].depth < t[first].depth || t[i].depth == t[first].depth && t[i].text == "," { return false }
+    }
+    true
+}
+
+priv fn val_clickhouse_key(mut p: ValParser, order: bool) fails { ValError } {
+    if val_pair(mut p, "(", ")") { return }
+    let start = p.i
+    let named_tuple = order && val_has_pair(p, "TUPLE", "(")
+    if named_tuple { p.i += 1 }
+    if order && val_take(mut p, "(") {
+        if named_tuple && val_take(mut p, ")") { return }
+        loop {
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_clickhouse_ident(mut p)? }
+            if val_key(p) is "ASC" | "DESC" | "ASCENDING" | "DESCENDING" { p.i += 1 }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        let _ = val_infix(mut p, 0)?
+        if !named_tuple && val_clickhouse_root_alias(p.t, start, p.i) {
+            fail val_expected(p, "an unaliased sort key")
+        }
+    } else { val_expr(mut p)? }
+    if order && (val_key(p) is "ASC" | "DESC" | "ASCENDING" | "DESCENDING") { p.i += 1 }
+}
+
+// A comma following GROUP BY ... SET can introduce either another
+// assignment or the next TTL expression. Only an assignment starts
+// with a column followed by an equals sign.
+priv fn val_clickhouse_ttl_group(mut p: ValParser) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        if val_take(mut p, "AS") { val_clickhouse_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if !val_take(mut p, "SET") { return }
+    loop {
+        val_clickhouse_column_name(mut p)?
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        if !val_matches(p, ",") { break }
+        let next = p.i + 1
+        while val_at(p.t, next + 1) == "." { next += 2 }
+        if val_at(p.t, next + 1) != "=" { break }
+        p.i += 1
+    }
+}
+
+priv fn val_clickhouse_ttl(mut p: ValParser) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        if val_take(mut p, "TO") {
+            if !val_take(mut p, "DISK") { val_need(mut p, "VOLUME")? }
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_comment_value(mut p)?
+        } else if val_take(mut p, "RECOMPRESS") {
+            val_need(mut p, "CODEC")?
+            val_clickhouse_codec(mut p)?
+        } else if val_pair(mut p, "GROUP", "BY") {
+            val_clickhouse_ttl_group(mut p)?
+        } else {
+            let _ = val_take(mut p, "DELETE")
+            if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// CREATE DATABASE and EXPLAIN TABLE OVERRIDE admit COLUMNS alongside
+// the storage keys. UNIQUE KEY is only available on the table itself.
+priv fn val_clickhouse_keys(mut p: ValParser, overrides: bool = false, schema_primary: bool = false) fails { ValError } {
+    let columns = false
+    let partition = false
+    let primary = schema_primary
+    let unique = false
+    let order = false
+    let sample = false
+    let ttl = false
+    loop {
+        if overrides && !columns && val_take(mut p, "COLUMNS") {
+            columns = true
+            if val_has_pair(p, "(", ")") { fail val_expected(p, "non-empty override columns") }
+            val_columns(mut p)?
+        } else if !partition && val_pair(mut p, "PARTITION", "BY") {
+            partition = true
+            val_clickhouse_key(mut p, false)?
+        } else if !primary && val_pair(mut p, "PRIMARY", "KEY") {
+            primary = true
+            val_clickhouse_key(mut p, false)?
+        } else if !overrides && !unique && val_pair(mut p, "UNIQUE", "KEY") {
+            unique = true
+            val_clickhouse_key(mut p, false)?
+        } else if !order && val_pair(mut p, "ORDER", "BY") {
+            order = true
+            val_clickhouse_key(mut p, true)?
+        } else if !sample && val_pair(mut p, "SAMPLE", "BY") {
+            sample = true
+            val_expr(mut p)?
+        } else if !ttl && val_take(mut p, "TTL") {
+            ttl = true
+            val_clickhouse_ttl(mut p)?
+        } else { break }
+    }
+}
+
+priv fn val_clickhouse_layout(mut p: ValParser, database: bool = false, primary: bool = false) fails { ValError } {
+    if val_take(mut p, "ENGINE") {
+        let _ = val_take(mut p, "=")
+        let series = !database && val_matches(p, "TIMESERIES")
+        val_clickhouse_call(mut p)?
+        if series {
+            let _ = val_settings(mut p)?
+            val_clickhouse_time_series(mut p, { _ => () })?
+            return
+        }
+    }
+    val_clickhouse_keys(mut p, false, primary)?
+    let _ = val_settings(mut p)?
+    if database {
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        while val_pair(mut p, "TABLE", "OVERRIDE") {
+            // The SQLFluff grammar accepts a final override marker
+            // with an optional table name. Do not skip a partial list.
+            if p.lint_extensions && (val_key(p) is "" | ";") { break }
+            val_ident(mut p)?
+            if p.lint_extensions && (val_key(p) is "" | ";") { break }
+            if val_matches(p, "(") && (val_next(p) is "COLUMNS" | "PARTITION" | "PRIMARY" | "ORDER" | "SAMPLE" | "TTL" | ")") {
+                p.i += 1
+                val_clickhouse_keys(mut p, true)?
+                val_need(mut p, ")")?
+            } else {
+                // SQLFluff's direct column list requires a definition
+                // after every comma, unlike ClickHouse's COLUMNS (...).
+                let _ = val_clickhouse_columns(mut p, false)?
+            }
+            if val_take(mut p, ",") && !(val_has_pair(p, "TABLE", "OVERRIDE")) {
+                fail val_expected(p, "TABLE OVERRIDE")
+            }
+        }
+        val_click_output(mut p)?
+    }
+}
+
+// Classification needs the exact same header as validation, but leaves
+// the query unread. A copied schema or a table function is not a CTAS.
+priv fn val_clickhouse_table(mut p: ValParser, attach: bool = false, head_only: bool = false) -> bool fails { ValError } {
+    let temporary = p.i >= 2 && p.t[p.i - 2].word("TEMPORARY")
+    val_if_not_exists(mut p)
+    val_click_table(mut p)?
+    if val_take(mut p, "UUID") { val_clickhouse_uuid(mut p, attach)? }
+    let path = attach && val_take(mut p, "FROM")
+    if path { val_comment_value(mut p)? }
+    let replicated = attach && !path && val_take(mut p, "AS")
+    if replicated { val_clickhouse_replication(mut p)? }
+    val_click_cluster(mut p)?
+    let columns = val_matches(p, "(")
+    let primary = columns && val_clickhouse_columns(mut p)?
+    let begin_layout = p.i
+    val_clickhouse_layout(mut p, false, primary)?
+    let storage = p.i != begin_layout
+    let copy = val_take(mut p, "EMPTY") || val_take(mut p, "CLONE")
+    let security = val_key(p) is "SQL" | "DEFINER"
+    if security { val_clickhouse_security(mut p)? }
+    let comment = val_take(mut p, "COMMENT")
+    if comment { val_comment_value(mut p)? }
+    if copy || val_take(mut p, "EMPTY") || val_take(mut p, "CLONE") { val_need(mut p, "AS")? }
+    else if !val_take(mut p, "AS") { val_click_output(mut p)?; return false }
+    if attach && !copy && !replicated && !columns && (!storage || (val_key(p) is "NOT" | "REPLICATED")) {
+        val_clickhouse_replication(mut p)?
+        return false
+    }
+    // Native VALUES queries must be grouped. After AS, values(...)
+    // is a table function and values can name a source table. SQLFluff
+    // also accepts rows as a query with TEMPORARY or an explicit ENGINE.
+    let rows = (val_key(p) is "VALUE" | "VALUES") && val_next_is(p, "(") && val_at(p.t, p.i + 2) != ")"
+    let query = (val_key(p) is "SELECT" | "WITH" | "FROM" | "(") ||
+        p.lint_extensions && rows && !copy && !security && (temporary || p.t[begin_layout].word("ENGINE"))
+    if query {
+        if columns && !storage && !temporary { fail val_expected(p, "a table function after AS") }
+        if head_only { return true }
+        val_query(mut p, .ReadOnly)?
+    } else {
+        if security || (columns && (storage || temporary)) { fail val_expected(p, "a query after AS") }
+        val_click_table(mut p)?
+        if val_matches(p, "(") {
+            if storage || primary { fail val_expected(p, "a table function without storage or primary key") }
+            // A VALUES call outside a selectable position cannot use
+            // the SQLFluff bare SELECT argument extension.
+            let lint = p.lint_extensions
+            if rows { p.lint_extensions = false }
+            defer { p.lint_extensions = lint }
+            val_table_arguments(mut p, true)?
+        } else {
+            if columns { fail val_expected(p, "a table function after AS") }
+            if !storage { val_clickhouse_layout(mut p)? }
+        }
+    }
+    if !comment && val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    val_click_output(mut p)?
+    query
+}
+
+priv fn val_clickhouse_index(mut p: ValParser) fails { ValError } {
+    val_expr(mut p)?
+    val_need(mut p, "TYPE")?
+    val_clickhouse_call(mut p)?
+    if val_take(mut p, "GRANULARITY") { val_uint(mut p)? }
+}
+
+priv fn val_clickhouse_projection(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INDEX") {
+        loop {
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_clickhouse_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, "TYPE")?
+        val_clickhouse_call(mut p)?
+    }
+    else {
+        val_need(mut p, "(")?
+        if !(val_key(p) is "SELECT" | "WITH") { fail val_expected(p, "projection query") }
+        val_query(mut p)?
+        val_need(mut p, ")")?
+    }
+    if val_pair(mut p, "WITH", "SETTINGS") {
+        val_need(mut p, "(")?
+        val_click_setting_list(mut p, true)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_clickhouse_definer(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    if val_key(p) is "SQL" | "AS" | "DEFINER" { fail val_expected(p, "definer name") }
+    val_ident(mut p)?
+}
+
+// The user name can precede SQL SECURITY or follow its DEFINER mode.
+priv fn val_clickhouse_security(mut p: ValParser) fails { ValError } {
+    let defined = val_take(mut p, "DEFINER")
+    if defined { val_clickhouse_definer(mut p)? }
+    if !val_take(mut p, "SQL") { return }
+    val_need(mut p, "SECURITY")?
+    if val_take(mut p, "DEFINER") {
+        if !defined && val_take(mut p, "DEFINER") { val_clickhouse_definer(mut p)? }
+    } else if !val_take(mut p, "INVOKER") && !val_take(mut p, "NONE") {
+        fail val_expected(p, "DEFINER, INVOKER or NONE")
+    }
+}
+
+priv fn val_clickhouse_duration(mut p: ValParser) fails { ValError } {
+    loop {
+        val_uint(mut p)?
+        if !(val_key(p) is "YEAR" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE" | "SECOND") {
+            fail val_expected(p, "refresh interval unit")
+        }
+        p.i += 1
+        if !val_kind(p, "number") { break }
+    }
+}
+
+priv fn val_clickhouse_refresh(mut p: ValParser) fails { ValError } {
+    let periodic = val_take(mut p, "EVERY")
+    if periodic || val_take(mut p, "AFTER") {
+        val_clickhouse_duration(mut p)?
+        if periodic && val_take(mut p, "OFFSET") { val_clickhouse_duration(mut p)? }
+        if val_take(mut p, "RANDOMIZE") {
+            val_need(mut p, "FOR")?
+            val_clickhouse_duration(mut p)?
+        }
+    } else if !val_matches(p, "DEPENDS") { fail val_expected(p, "EVERY, AFTER or DEPENDS ON") }
+    if val_take(mut p, "DEPENDS") {
+        val_need(mut p, "ON")?
+        val_ddl_name_list(mut p)?
+    }
+    let _ = val_settings(mut p)?
+    if val_take(mut p, "APPEND") { let _ = val_take(mut p, "INCREMENTAL") }
+}

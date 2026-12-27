@@ -1,0 +1,262 @@
+namespace flowscope
+
+/// Use complete identifier components and the active statement body for
+/// private scope resolution. The public cursor token keeps its exact text.
+priv fn completion_local_tokens(mut tokens: Vec<Token>, cursor: u64, dialect: str) {
+    tokens.retain { t => t.kind != "comment" }
+    if dialect == "oracle" && completion_oracle_cursor_start(tokens.view_of(), cursor) is .Some(first) {
+        let offset = tokens[first].start
+        tokens.retain { t => t.start >= offset }
+    }
+    // Collapse split bind names in the private stream so FROM, SELECT,
+    // UNION and other names cannot start a new clause or scope. The
+    // public cursor token and the underlying source spans stay untouched.
+    if dialect == "duckdb" && (tokens.any { t => t.text == "$" }) {
+        let skip: u64 = 0
+        for i in 0..tokens.len() {
+            if !val_duck_named_marker(tokens.view_of(), i) { continue }
+            let name = tokens[i + 1].text.clone()
+            tokens[i].text.push(name)
+            tokens[i].upper = upper(tokens[i].text)
+            tokens[i].end = tokens[i + 1].end
+        }
+        tokens.retain { t =>
+            if t.start < skip { false } else { skip = t.end; true }
+        }
+    }
+    if dialect_family(dialect) is "postgres" | "trino" && (tokens.any { t => t.word("UESCAPE") }) {
+        // Name lookup uses the decoded component. Keep its original range,
+        // including the custom escape clause, in this private token stream.
+        let skip: u64 = 0
+        for i in 0..tokens.len() {
+            if tokens[i].kind != "quoted" { continue }
+            let end = expr_identifier_end(tokens, i, tokens.len(), dialect)
+            if end <= i + 1 { continue }
+            let name = expr_identifier_name(tokens, i, dialect).replace("\"", "\"\"")
+            tokens[i].text = "\"$name\""
+            tokens[i].upper = upper(tokens[i].text)
+            tokens[i].end = tokens[end - 1].end
+        }
+        tokens.retain { t =>
+            if t.start < skip { false } else { skip = t.end; true }
+        }
+    }
+    // A data-modifying PostgreSQL CTE can be incomplete. Expose its body and
+    // prior siblings as a WITH statement, keeping the original byte offsets.
+    if tokens.is_empty() || !tokens[0].word("WITH") || dialect_family(dialect) != "postgres" { return }
+    let prior: u64 = 0
+    for i in 1..tokens.len() {
+        if tokens[i].start >= cursor { break }
+        if tokens[i].depth != 0 { continue }
+        if tokens[i].text == "," { prior = tokens[i].start }
+        if tokens[i].text != "(" || !(tokens[i - 1].upper is "AS" | "MATERIALIZED") ||
+            i + 1 >= tokens.len() || !(tokens[i + 1].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") { continue }
+        let close = matching_paren(tokens, i)
+        if close < tokens.len() && tokens[close].start < cursor { continue }
+        let first = tokens[i].end
+        let last = if close < tokens.len() { tokens[close].start } else { tokens[tokens.len() - 1].end }
+        tokens.retain { t => t.start < prior || (t.start >= first && t.start < last) }
+        for t in mut tokens {
+            if t.start >= first { t.depth = t.depth.saturating_sub(1) }
+        }
+        return
+    }
+}
+
+// The active statement is already bounded by semicolons. Strip only
+// a static PL/SQL cursor header so the query's WITH scope starts at
+// the same token as a standalone query. The public token stays intact.
+priv fn completion_oracle_cursor_start(t: [Token], cursor: u64) -> Option<u64> {
+    for i in 0..t.len() {
+        if t[i].start >= cursor { break }
+        if t[i].depth != 0 || !(t[i].upper is "OPEN" | "CURSOR") { continue }
+        let p = ValParser { t, i: i + 1, sql: "", dialect: "oracle", editing: true }
+        if t[i].word("OPEN") {
+            if i > 0 && !(t[i - 1].upper is "BEGIN" | "THEN" | "ELSE" | "LOOP") { continue }
+            if (try val_oracle_open_name(mut p)).is_err() || !val_take(mut p, "FOR") { continue }
+        } else {
+            if i > 0 && !(t[i - 1].upper is "DECLARE" | "IS" | "AS") { continue }
+            if !(val_oracle_cursor_header(mut p) ?? false) { continue }
+        }
+        if p.i >= t.len() || t[p.i].start >= cursor { return .None }
+        let query = p.i
+        while val_take(mut p, "(") {}
+        if val_key(p) is "WITH" | "SELECT" { return .Some(query) }
+    }
+    .None
+}
+
+/// Indices into the current statement. A source can occur after the caret
+/// (UPDATE ... SET ... FROM). Do not require the assignment or ON predicate
+/// to parse before making the target and its source available.
+@derive(Copy)
+priv enum CompletionCommand { Insert, Update, Delete, Merge, Alter, Drop, Truncate, Index }
+
+@derive(Copy)
+priv enum WriteScope { Both, Target, Source, Neither }
+
+@derive(Copy)
+priv struct CompletionWrite {
+    priv command: CompletionCommand
+    priv head: u64
+    priv target: u64
+    priv source: Option<u64> = .None
+    priv in_query: bool = false
+    priv merge_returning: bool = false
+    priv scope: WriteScope = .Both
+}
+
+priv fn completion_write(tokens: Vec<Token>, cursor: u64, dialect: str) -> Option<CompletionWrite> {
+    if tokens.is_empty() { return .None }
+    let head: u64 = 0
+    let family = dialect_family(dialect)
+    if tokens[0].word("WITH") {
+        head = for i in 1..tokens.len() {
+            if tokens[i].start >= cursor { return .None }
+            if tokens[i].depth != 0 || tokens[i - 1].text != ")" { continue }
+            if tokens[i].upper is "UPDATE" | "INSERT" | "DELETE" | "MERGE" { break i }
+            if tokens[i].word("SELECT") { return .None }
+        } else { return .None }
+    } else if tokens[0].word("FROM") && family is "hive" | "databricks" {
+        // FROM-first multi-inserts share a read, but the destination is
+        // determined independently for the branch containing the cursor.
+        for i in 1..tokens.len() {
+            if tokens[i].start >= cursor { break }
+            if tokens[i].depth == 0 && tokens[i].word("INSERT") { head = i }
+        }
+    } else if tokens.len() > 1 && tokens[1].word("INSERT") &&
+        ((family == "mssql" && tokens[0].word("BULK")) || (dialect == "flink" && tokens[0].word("EXECUTE"))) {
+        head = 1
+    }
+    let command: CompletionCommand = match tokens[head].upper {
+        "INSERT" => .Insert,
+        "REPLACE" if dialect_family(dialect) is "mysql" | "generic" | "sqlite" => .Insert,
+        "UPDATE" => .Update,
+        "DELETE" => .Delete,
+        "MERGE" => .Merge,
+        "ALTER" => .Alter,
+        "DROP" => .Drop,
+        "TRUNCATE" => .Truncate,
+        "CREATE" => .Index,
+        "INS" if dialect == "teradata" => .Insert,
+        "UPD" if dialect == "teradata" => .Update,
+        "DEL" if dialect == "teradata" => .Delete,
+        _ => return .None,
+    }
+    let p = ValParser { t: tokens.view_of(), i: head + 1, sql: "", dialect }
+    if family == "mssql" && (try val_top(mut p)).is_err() { return .None }
+    match command {
+        .Insert => {
+            val_insert_prefix(mut p)
+            if val_key(p) == "DIRECTORY" { return .None }
+            if (dialect is "oracle" | "snowflake") && (val_key(p) is "ALL" | "FIRST" | "WHEN") {
+                for i in p.i..tokens.len() {
+                    if tokens[i].start >= cursor || tokens[i].word("SELECT") && tokens[i].depth == 0 { break }
+                    if tokens[i].depth == 0 && tokens[i].word("INTO") { p.i = i + 1 }
+                }
+            }
+            let _ = val_take(mut p, "TABLE")
+        },
+        .Update | .Delete => {
+            if command is .Update { val_conflict(mut p) }
+            if family == "mysql" {
+                let _ = val_take(mut p, "LOW_PRIORITY")
+                let _ = val_take(mut p, "QUICK")
+                let _ = val_take(mut p, "IGNORE")
+            }
+            if command is .Delete { let _ = val_take(mut p, "FROM") }
+            let _ = val_take(mut p, "ONLY")
+        },
+        .Merge => {
+            if family == "databricks" { let _ = val_triple(mut p, "WITH", "SCHEMA", "EVOLUTION") }
+            let _ = val_take(mut p, "INTO")
+        },
+        .Alter | .Drop | .Truncate => {
+            if !val_take(mut p, "TABLE") && !(command is .Truncate) { return .None }
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            let _ = val_take(mut p, "ONLY")
+        },
+        .Index => {
+            let _ = val_take(mut p, "UNIQUE")
+            if family == "mssql" {
+                if !val_take(mut p, "CLUSTERED") { let _ = val_take(mut p, "NONCLUSTERED") }
+                let _ = val_take(mut p, "COLUMNSTORE")
+            }
+            if !val_take(mut p, "INDEX") { return .None }
+            while p.i < tokens.len() && !tokens[p.i].word("ON") { p.i += 1 }
+            if !val_take(mut p, "ON") { return .None }
+            if family == "hive" { let _ = val_take(mut p, "TABLE") }
+            if family == "postgres" { let _ = val_take(mut p, "ONLY") }
+        },
+    }
+    let write = CompletionWrite { command, head, target: p.i }
+    if family == "mysql" && command is .Update { write.source = .Some(p.i) }
+    let query: Option<u64> = .None
+    let output = false
+    for i in p.i..tokens.len() {
+        let t = tokens[i]
+        let qualified = tokens[i - 1].text == "." && tokens[i - 1].end == t.start && t.start != cursor
+        if t.start < cursor {
+            if query is .Some(depth) && t.depth < depth { query = .None }
+            if t.word("SELECT") && query.is_none() && !qualified && i != p.i &&
+                !(tokens[i - 1].text == "(" && val_at(p.t, i + 1) is "," | ")") { query = .Some(t.depth) }
+            if t.depth == 0 && (t.word("RETURNING") || (t.word("ON") &&
+                val_at(p.t, i + 1) is "CONFLICT" | "DUPLICATE")) { query = .None }
+            if command is .Merge && t.depth == 0 && !qualified {
+                // NOT MATCHED cannot read the absent row, including in a
+                // correlated subquery. A new arm starts a fresh scope.
+                if t.upper is "RETURNING" | "OUTPUT" { write.scope = .Both }
+                if t.word("RETURNING") && dialect == "postgres" { write.merge_returning = true }
+                if t.word("WHEN") && val_at(p.t, i + 1) == "MATCHED" { write.scope = .Both }
+                if t.word("WHEN") && val_at(p.t, i + 1) == "NOT" && val_at(p.t, i + 2) == "MATCHED" {
+                    write.scope = if val_at(p.t, i + 3) == "BY" && val_at(p.t, i + 4) == "SOURCE" {
+                        .Target
+                    } else { .Source }
+                }
+            }
+            if command is .Alter && t.depth == 0 && !qualified {
+                if t.word("REFERENCES") { write.target = i + 1 }
+                if t.text == "," { write.target = p.i }
+            }
+            if family == "mssql" && t.depth == 0 && !qualified {
+                if t.word("OUTPUT") { output = true }
+                if output && t.word("INTO") {
+                    write.target = i + 1
+                    write.command = .Insert
+                }
+                if output && t.upper is "FROM" | "WHERE" | "VALUES" | "SELECT" {
+                    output = false
+                    write.target = p.i
+                    write.command = command
+                }
+            }
+        }
+        if t.depth != 0 || write.source.is_some() || i == p.i || qualified { continue }
+        if ((command is .Merge | .Delete) && t.word("USING")) ||
+            ((command is .Update | .Delete) && t.word("FROM") && !tokens[i - 1].word("DISTINCT")) {
+            write.source = .Some(i + 1)
+        }
+    }
+    write.in_query = query.is_some()
+    .Some(write)
+}
+
+/// A complete source query can provide every projected name even when a
+/// MERGE is missing its actions, or an UPDATE has an unfinished assignment.
+priv fn completion_write_definitions(
+    tokens: Vec<Token>, write: CompletionWrite, request: CompletionRequest, reg: Registry,
+) -> CompletionDefinitions {
+    let defs = CompletionDefinitions { reg }
+    if write.head > 0 {
+        let (_, declarations) = query_with_ranges(tokens, 0, tokens.len(), request.dialect)
+        for cte in declarations { completion_cte(tokens, cte, request, false, 0, mut defs) }
+    }
+    if write.source is .Some(start) && start < tokens.len() {
+        let p = ValParser { t: tokens.view_of(), i: start, sql: request.sql, dialect: request.dialect }
+        let factors: Vec<Span> = []
+        let visited = try val_visit_tables(mut p) { factor => factors.push(factor) }
+        if visited.is_err() && factors.is_empty() { return move defs }
+        for factor in factors { completion_factor(tokens, factor, request, 1, mut defs) }
+    }
+    move defs
+}

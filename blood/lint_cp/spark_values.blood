@@ -1,0 +1,283 @@
+namespace flowscope
+
+// SQLFluff exempts the case-sensitive Change Data Feed option wherever
+// it occurs in a property name. Other components still participate in CP02.
+priv fn cp_spark_property(t: [Token], mut words: Map<u64, CpWord>, runtime: bool = false) {
+    let role: CpWord = if runtime { .ReadOnlyName } else { .Identifier }
+    for token in t {
+        if !runtime && token.kind == "quoted" && token.text.starts_with("`") {
+            // A quoted property key can refer to a case-sensitive option.
+            words.insert(token.start, .ReadOnlyName)
+        }
+        if token.kind != "word" { continue }
+        words.insert(token.start, if token.text == "enableChangeDataFeed" { .Protected } else { role })
+    }
+}
+
+// The alias on a top-level VALUES statement belongs to that statement.
+// A VALUES relation in a FROM clause uses the usual table alias instead.
+priv fn cp_spark_rows(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let i = cp_values_rows(t, at + 1, mut words)
+    // In FROM VALUES 1 AS t the first name is a row expression only
+    // if it belongs to that expression. Alias detection starts after it.
+    if i == at + 1 && at > 0 && (t[at - 1].upper is "FROM" | "JOIN") && val_at(t, i) != "AS" {
+        let p = ValParser { t, i, sql: "", dialect, lint_extensions: true }
+        loop {
+            let start = p.i
+            if (try val_expr(mut p)).is_err() || p.i <= start { return }
+            if p.i == start + 1 && t[start].word("NULL") { words.insert(t[start].start, .Keyword) }
+            if val_key(p) != "," || val_next(p) == "VALUES" { break }
+            p.i += 1
+        }
+        i = p.i
+    }
+    if i <= at + 1 { return }
+    if val_at(t, i) == "AS" { words.insert(t[i].start, .Keyword); i += 1 }
+    if i < t.len() && t[i].ident() && !(t[i].upper is "WHERE" | "GROUP" | "ORDER" | "LIMIT" |
+        "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "WHEN" | "JOIN" | "ON" | "QUALIFY") {
+        let table = words.lookup(t[i].start) == .Some(CpWord.TableAlias) ||
+            at > 0 && (t[at - 1].upper is "FROM" | "JOIN") ||
+            at > 1 && t[at - 1].text == "(" && (t[at - 2].upper is "FROM" | "JOIN")
+        words.insert(t[i].start, if table { .TableAlias } else { .ColumnAlias })
+        i += 1
+    }
+    if val_at(t, i) == "(" { cp_columns(t, i, dialect, true, mut words) }
+}
+
+// A parenthesized source follows the REPLACE predicate without a
+// separator. Only the final reference can be mistaken for a function.
+priv fn cp_spark_replace_target(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: at, sql: "", dialect, lint_extensions: true }
+    if (try val_spark_replace_condition(mut p)).is_err() || p.i <= at || val_key(p) != "(" { return }
+    let first = p.i - 1
+    if !t[first].ident() || cp_value_word(t[first].upper, dialect) { return }
+    while first >= at + 2 && t[first - 1].text == "." && t[first - 2].ident() { first -= 2 }
+    let _ = cp_object_name(t, first, .Identifier, mut words)
+}
+
+// Databricks allows IDENTIFIER(expr) in place of individual parts of
+// an object name. Static components belong to CP02 unless the whole
+// path names a qualified function. Its arguments have their own roles.
+priv fn cp_spark_dynamic_name(t: [Token], at: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let start = at
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    let p = ValParser { t, i: at, dialect: "databricks", sql: "", lint_extensions: true }
+    if (try val_spark_relation_name(mut p)).is_err() || p.i <= at { return at }
+    // DDL and INSERT preclassify the name before its column list.
+    let call = val_key(p) == "(" && words.lookup(t[start].start) != .Some(CpWord.Identifier) &&
+        words.lookup(t[p.i - 1].start) != .Some(CpWord.Identifier)
+    cp_spark_name_parts(t[start..p.i], "databricks", if call { .Protected } else { .Identifier }, mut words)
+    p.i
+}
+
+// :param introduces a binding in an operand position. A postfix colon
+// instead starts a case-sensitive JSON path. In either case only the
+// original SQL column, never an external name, can be changed by CP02.
+priv fn cp_spark_references(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let dynamic_end: u64 = 0
+    let dynamic_depth: u64 = 0
+    for i in 0..t.len() {
+        if t[i].kind != "word" { continue }
+        if t[i].text.starts_with(r"${") {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if i >= dynamic_end && dialect == "databricks" && t[i].word("IDENTIFIER") &&
+            val_at(t, i + 1) == "(" && words.lookup(t[i].start) == .Some(CpWord.Keyword) {
+            dynamic_end = cp_spark_dynamic_name(t, i, mut words)
+            dynamic_depth = t[i].depth
+        }
+        if i < 2 || i < dynamic_end && t[i].depth == dynamic_depth { continue }
+        let prev = t[i - 2].upper
+        if t[i - 1].text == "." && (prev is ")" | "]") {
+            cp_mark_words(t[i..cp_path_end(t, i)], .Protected, mut words)
+        } else if t[i - 1].text == ":" {
+            let role = words.lookup(t[i].start) ?? CpWord.Ordinary
+            if role is .Type | .Keyword { continue }
+            let marker = !(t[i - 2].ident() || (prev is ")" | "]") || (t[i - 2].kind is "number" | "string")) ||
+                (i >= 3 && t[i - 3].word("USE") && (prev is "CATALOG" | "DATABASE" | "SCHEMA")) ||
+                (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "ON" | "BY" | "HAVING" | "LIMIT" |
+                    "OFFSET" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "NOT" | "BETWEEN" | "LIKE" |
+                    "ILIKE" | "REGEXP" | "RLIKE" | "RETURN")
+            if marker && t[i - 1].end == t[i].start {
+                words.insert(t[i].start, .ReadOnlyName)
+            } else if !(t[i].upper is "FOR" | "LOOP" | "WHILE" | "REPEAT" | "BEGIN") {
+                cp_mark_words(t[i..cp_path_end(t, i)], .Protected, mut words)
+            }
+        }
+    }
+}
+
+// A raw SET value can contain arbitrary data, including an unmatched
+// quote or comment opener. Tokenize just that value with the shared Spark
+// expression lexer. Never let its contents change the following statement.
+priv fn cp_spark_settings(t: [Token]) -> Vec<Token> {
+    let result: Vec<Token> = []
+    for token in t {
+        if token.kind == "config_value" {
+            let part = lex_with_comments(token.text, "databricks")
+            let complete = !lex_failed(part, "databricks")
+            let end = part.len()
+            while end > 0 && part[end - 1].kind == "comment" { end -= 1 }
+            part.truncate(end)
+            let roles: Map<u64, CpWord> = []
+            if complete && !part.is_empty() && !(part.any { item => item.kind is "comment" | "batch" }) &&
+                cp_spark_setting_value(part, "sparksql", mut roles) {
+                for item in mut part {
+                    item.start += token.start
+                    item.end += token.start
+                }
+                result.append_move(move part)
+                continue
+            }
+        }
+        result.push(token.clone())
+    }
+    move result
+}
+
+// Runtime SET interprets one config value through the end of the statement.
+// Only literal values, lists of literals, calls and dotted names have SQL
+// structure. URIs, hyphenated values and comma-separated text are opaque.
+// SET VAR and SET VARIABLE use the expression grammar instead.
+priv fn cp_spark_setting(t: [Token], dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    if val_at(t, 1) == "-" && val_at(t, 2) == "V" {
+        words.insert(t[0].start, .Keyword)
+        words.insert(t[2].start, .Protected)
+        return true
+    }
+    if t.len() < 2 || !t[1].ident() { return false }
+    if (t[1].upper is "VAR" | "VARIABLE") && t.len() > 2 && (t[2].ident() || t[2].text == "(") {
+        cp_spark_variable(t, dialect, mut words)
+        return false
+    }
+    let key_end = cp_path_end(t, 1)
+    while val_at(t, key_end) == "-" && key_end + 1 < t.len() && t[key_end + 1].ident() {
+        key_end = cp_path_end(t, key_end + 1)
+    }
+    if !(val_at(t, key_end) is "=" | "" | ";") { return false }
+    words.insert(t[0].start, .Keyword)
+    cp_spark_property(t[1..key_end], mut words, true)
+    let i = key_end + 1
+    let end = if t[t.len() - 1].upper == ";" { t.len() - 1 } else { t.len() }
+    if i >= end { return true }
+    if !cp_spark_setting_value(t[i..end], dialect, mut words) { cp_mark_words(t[i..end], .Protected, mut words) }
+    true
+}
+
+priv fn cp_spark_setting_value(t: [Token], dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, i: 0, dialect, sql: "" }
+    let list = val_take(mut p, "(")
+    if val_take_value(mut p) {
+        while list && val_take(mut p, ",") {
+            if !val_take_value(mut p) { return false }
+        }
+        if (!list || val_take(mut p, ")")) && p.i == t.len() { return true }
+    }
+    if !t[0].ident() { return false }
+    let after = cp_path_end(t, 0)
+    if after == t.len() && after > 1 {
+        cp_mark_words(t, .ReadOnlyName, mut words)
+        return true
+    }
+    if after == t.len() && cp_bare_function(t[0].upper, dialect) {
+        words.insert(t[0].start, .Function)
+        return true
+    }
+    if val_at(t, after) != "(" || cp_group_end(t, after) != t.len() { return false }
+    p.i = 0
+    if (try val_expr(mut p)).is_err() || p.i != t.len() { return false }
+    let _ = cp_object_name(t, 0, .Function, mut words)
+    cp_expression_names(t, after + 1, t.len(), dialect, mut words)
+    true
+}
+
+// SET VAR uses expressions, including subqueries and qualified calls.
+// The right-hand side participates in the same style as the variable.
+priv fn cp_spark_variable(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    cp_mark_words(t[..2], .Keyword, mut words)
+    if t[2].text == "(" { cp_columns(t, 2, dialect, true, mut words) }
+    else { let _ = cp_object_name(t, 2, .Identifier, mut words) }
+    let i: u64 = 2
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" { continue }
+        if t[at].word("DEFAULT") && (t[at - 1].text is "=" | "(" | ",") {
+            words.insert(t[at].start, if dialect == "databricks" { .Identifier } else { .Keyword })
+        } else if t[at].upper is "SELECT" | "WITH" {
+            let p = ValParser { t, i: at, dialect, sql: "" }
+            if (try val_query(mut p)).is_ok() && p.i > at {
+                cp_query_names(t[at..p.i], dialect, mut words)
+                i = p.i
+            }
+        } else if val_at(t, i) == "." && val_at(t, cp_path_end(t, at)) == "(" {
+            i = cp_object_name(t, at, .Function, mut words)
+        } else if !t[at].word("VALUES") {
+            cp_expression_names(t, at, i, dialect, mut words)
+        }
+    }
+}
+
+// The script form of TRANSFORM uses a ROW FORMAT clause on either side
+// of USING. Its optional output list parses as identifiers. An ordinary
+// higher-order TRANSFORM(array, lambda) remains a function.
+priv fn cp_spark_transform(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, i: at, dialect, sql: "" }
+    if !val_transform_start(p) || (try val_query_transform(mut p)).is_err() { return false }
+    words.insert(t[at].start, .Keyword)
+    let after = cp_group_end(t, at + 1)
+    for i in after..p.i {
+        if t[i].depth != t[at].depth || t[i].kind != "word" { continue }
+        words.insert(t[i].start, .Keyword)
+        if t[i].word("AS") && val_at(t, i + 1) == "(" {
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Identifier, mut words)
+        }
+    }
+    true
+}
+
+priv fn cp_spark_lateral(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let start = at + 1
+    if val_at(t, start) == "VIEW" { start += 1 }
+    if val_at(t, start) == "OUTER" { start += 1 }
+    if start >= t.len() || !t[start].ident() { return }
+    let open = cp_path_end(t, start)
+    if val_at(t, open) != "(" { return }
+    let after = cp_group_end(t, open)
+    if after == open { return }
+    cp_mark_words(t[at..start], .Keyword, mut words)
+    let _ = cp_object_name(t, start, .Function, mut words)
+    cp_expression_names(t, open + 1, after, dialect, mut words)
+    let p = ValParser { t, i: after, dialect, sql: "" }
+    // In Databricks AS is unreserved and can itself fill the table
+    // name slot when no explicit name precedes the list of columns.
+    if val_ident_at(p) && ((dialect == "databricks" && val_key(p) == "AS") ||
+        (val_key(p) != "AS" && !val_reserved(p, true))) {
+        words.insert(t[p.i].start, .Identifier)
+        p.i += 1
+    }
+    let explicit = val_take(mut p, "AS")
+    if explicit { words.insert(t[p.i - 1].start, .Keyword) }
+    if val_ident_at(p) && (explicit || !val_reserved(p, true) ||
+        (val_key(p) == "LATERAL" && val_next(p) != "VIEW")) {
+        let _ = cp_name_list(t, p.i, mut words)
+    }
+}
+
+// Iceberg partition transforms introduce a column argument after an
+// optional width. An identity transform is just a column reference.
+priv fn cp_spark_partition_field(t: [Token], i: u64, mut words: Map<u64, CpWord>) -> u64 {
+    if i >= t.len() || !t[i].ident() { return i }
+    if val_at(t, i + 1) != "(" { return cp_object_name(t, i, .Identifier, mut words) }
+    let end = cp_group_end(t, i + 1)
+    if end <= i + 1 { return i }
+    let width = t[i].upper is "BUCKET" | "TRUNCATE"
+    if !width && !(t[i].upper is "YEARS" | "MONTHS" | "DAYS" | "DATE" | "HOURS" | "DATE_HOUR") { return end }
+    let column = if width { i + 4 } else { i + 2 }
+    if column < end - 1 && t[column].ident() && cp_path_end(t, column) == end - 1 {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_object_name(t, column, .Identifier, mut words)
+    }
+    end
+}

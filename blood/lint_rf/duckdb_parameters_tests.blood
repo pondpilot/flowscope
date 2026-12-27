@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "DuckDB parameter names and indices stay outside reference and alias edits" {
+    let code = "LINT_RF_003"
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for marker in [r#"$name"#, "$ name", "$ /*gap*/ \"value\"", "$ FROM", "$ AS", "?1", "? 1", "$ 2", "? /*gap*/ 2"] {
+        let sql = "SELECT $marker, x FROM tbl"
+        let refs = lint_test_findings(sql, "duckdb", code, style)?
+        assert refs.len() == 1 && rf_test_fix(sql, refs, code) == "SELECT $marker, tbl.x FROM tbl"
+        assert lint_test_findings(sql, "duckdb", "LINT_AL_002")?.is_empty()
+        let named = "SELECT $marker z, x FROM tbl"
+        let labels = lint_test_findings(named, "duckdb", "LINT_AL_002")?
+        assert labels.len() == 1 && al_test_fix(named, labels[0]) == "SELECT $marker AS z, x FROM tbl"
+        let named_refs = lint_test_findings(named, "duckdb", code, style)?
+        assert rf_test_fix(named, named_refs, code) == "SELECT $marker z, tbl.x FROM tbl"
+    }
+    let quoted = "SELECT $ /*c*/ \"value\" AS z FROM tbl"
+    assert lint_test_findings(quoted, "duckdb", "LINT_RF_006")?.is_empty()
+    for sql in ["PREPARE p AS SELECT $ name, x FROM tbl", "SELECT $ name, SUM(x) OVER (ORDER BY $ y) FROM tbl"] {
+        let issues = lint_test_findings(sql, "duckdb", code, style)?
+        assert issues.len() == 1 && rf_test_fix(sql, issues, code) == sql.replace("x", "tbl.x")
+    }
+}
+
+test "DuckDB quoted labels after type names remain labels while interval magnitudes remain expressions" {
+    let code = "LINT_RF_003"
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT INTERVAL (n) DAY, INTERVAL \"hi\", DATE \"y\", TEXT \"s\" FROM t"
+    let refs = lint_test_findings(sql, "duckdb", code, style)?
+    assert rf_test_fix(sql, refs, code) == "SELECT INTERVAL (t.n) DAY, t.INTERVAL \"hi\", t.DATE \"y\", t.TEXT \"s\" FROM t"
+    let labels = lint_test_findings(sql, "duckdb", "LINT_AL_002")?
+    assert rf_test_fix(sql, labels, "LINT_AL_002") == sql.replace(" \"", " AS \"")
+    for value in ["DATE '2026-01-01'", "INTERVAL '3 days'", "TEXT 'label'"] {
+        let literal = "SELECT $value FROM t"
+        assert lint_test_findings(literal, "duckdb", code, style)?.is_empty()
+        assert lint_test_findings(literal, "duckdb", "LINT_AL_002")?.is_empty()
+    }
+}
+
+test "DuckDB normalization keeps shared input immutable and preserves byte spans across comments and templates" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"RF03":{"force_enable":true,"single_table_references":"qualified"}}}"#)?
+    let tmpl = std.json.Value.parse(r#"{"mode":"jinja","context":{"key":"from","table":"tbl"}}"#)?
+    let raw = "SELECT $ /*🌲*/ {{ key }}, x FROM tbl"
+    let errors: Vec<Issue> = []
+    let map = TemplateSourceMap { track: true }
+    let sql = tmpl_render(raw, tmpl, mut errors, mut map)
+    assert errors.is_empty() && sql == "SELECT $ /*🌲*/ from, x FROM tbl"
+    let doc = LintInput { sql: sql.clone(), dialect: "duckdb", tokens: lex(sql, "duckdb"),
+                          spans: statement_spans(sql, "duckdb"), config, source_map: map, is_templated: true }
+    let .Some(parsed) = al_rf_duck_parameters(doc) else { assert false }
+    assert doc.tokens[1].text == "$" && doc.tokens[2].word("FROM")
+    assert parsed.tokens[1].text == "$ /*🌲*/ from" && parsed.tokens[1].end == doc.tokens[2].end
+    assert parsed.tokens[3].span() == doc.tokens[4].span()
+    assert al_rf_duck_parameters(parsed).is_none()
+    let issues: Vec<Issue> = []
+    lint_rf(parsed, mut issues)
+    assert rf_test_count(issues, "LINT_RF_003") == 1
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace(", x", ", tbl.x")
+}

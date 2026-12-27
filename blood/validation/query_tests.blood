@@ -1,26 +1,80 @@
 namespace flowscope
 
+test "DB2 scalar VALUES can continue after a parenthesized expression" {
+    check_val_accept("VALUES NOW - 1 DAY, (NOW - 1 DAY) - 2 HOURS, NOW - (2 * 3) DAY", "db2")
+    check_val_accept("VALUES (1,2), (3,4)", "db2")
+    check_val_error("VALUES (NOW - 1 DAY) -", "db2", "Expected: an expression")
+    check_val_error("VALUES (1,)", "db2", "Expected: an expression")
+    check_val_error("VALUES (1) - 2", "postgres", "end of statement, found: -")
+}
+
+test "TABLE operands stop at set operators and row limits" {
+    for dialect in ["generic", "redshift", "postgres", "trino", "duckdb"] {
+        check_val_accept("SELECT * FROM (TABLE q UNION ALL SELECT 1) AS s", dialect)
+        check_val_accept("(TABLE q ORDER BY k LIMIT 1) UNION ALL TABLE other", dialect)
+        check_val_error("SELECT 1 UNION TABLE q garbage tokens", dialect, "end of statement, found: garbage")
+    }
+    check_val_error("SELECT 1 UNION TABLE SELECT", "generic", "Expected: Table name")
+    check_val_error("SELECT 1 UNION TABLE q *", "generic", "end of statement, found: *")
+}
+
+test "generic SQL templates accept complete relation, alias and query placeholders" {
+    check_val_accept("SELECT ? AS ? FROM x WHERE b BETWEEN ? AND ? GROUP BY ?, 1 LIMIT ?", "generic")
+    check_val_accept("SELECT a AS :out FROM :tbl1 JOIN :tbl2 ON :col1 = :str1 WHERE :col2 > :int1", "generic")
+    check_val_accept("SELECT * FROM ? JOIN ? ON ? = ? WHERE ? = 'bla'", "generic")
+    check_val_accept("SELECT * FROM (SELECT :col1 FROM ?) WHERE :col2 > ?", "generic")
+    check_val_accept("SELECT * FROM (:src) AS s", "generic")
+    check_val_accept("SELECT * FROM :src AS :alias(k)", "generic")
+    check_val_error("SELECT * FROM (t AS :alias) s", "generic", "duplicate alias AS :alias")
+    check_val_accept("WITH a AS (:q) SELECT * FROM a", "generic")
+    check_val_accept("SELECT * FROM t WHERE EXISTS (:q)", "generic")
+    assert extract_tables(parse_sql("SELECT * FROM :tbl JOIN dim USING (id) JOIN ? ON true")?) == ["dim"]
+    check_val_error("SELECT * FROM : name", "generic", "Expected: identifier")
+    check_val_error("SELECT * FROM :1", "generic", "Expected: identifier")
+    check_val_error("SELECT x AS : FROM s", "generic", "Expected: an identifier after AS")
+    check_val_error("SELECT * FROM ?", "postgres", "Expected: identifier")
+    check_val_error("SELECT * FROM :tbl", "oracle", "Expected: identifier")
+    check_val_error("SELECT x AS ? FROM s", "sqlite", "Expected: an identifier after AS")
+}
+
+test "generic set operands can name an explicitly parenthesized query" {
+    check_val_accept("SELECT * FROM ((SELECT 1) AS a UNION ALL (SELECT 2) AS b)", "generic")
+    check_val_accept("(SELECT x FROM t) AS a UNION (SELECT x FROM u) AS b", "generic")
+    check_val_error("(SELECT x FROM t) AS", "generic", "Expected: identifier")
+    check_val_error("(SELECT 1) AS a UNION ALL (SELECT 2) AS b", "postgres", "end of statement, found: AS")
+}
+
 test "PIVOT has aggregate functions, bounded keys and one value source" {
     check_val_accept("SELECT * FROM s PIVOT (sum(v) AS n, max(v) AS m FOR (k, j) IN (('a', 1) AS a, ('b', 2) AS b)) p", "databricks")
     check_val_accept("SELECT * FROM s PIVOT (count(*) FOR k IN (ANY ORDER BY k) DEFAULT ON NULL (0))", "snowflake")
     check_val_accept("SELECT * FROM (SELECT * FROM s) t PIVOT (sum(v) FOR k IN (SELECT k FROM ref)) p", "generic")
     check_val_error("SELECT * FROM s PIVOT (sum(v) FOR k, j IN (1, 2))", "databricks", "Expected: IN, found: ,")
-    check_val_error("FROM s PIVOT (sum(v) FOR k IN (1, 2) GROUP BY j)", "duckdb", "Expected: ), found: GROUP")
+    check_val_accept("FROM s PIVOT (sum(v) FOR k IN (1, 2) GROUP BY j)", "duckdb")
+    check_val_error("FROM s PIVOT (sum(v) FOR k IN (1, 2) GROUP BY)", "duckdb", "Expected: identifier")
     check_val_error("SELECT * FROM s PIVOT (v FOR k IN (1, 2))", "generic", "Expected: (, found: FOR")
 }
 
-test "UNPIVOT column aliases are identifiers" {
+test "UNPIVOT accepts dialect-specific column labels and column sets" {
+    check_val_accept("SELECT * FROM sales AS s UNPIVOT ((a,b) FOR k IN ((s.q1,s.q2) AS 'h1',(s.q3,s.q4) 'h2'))", "bigquery")
+    check_val_accept("SELECT * FROM sales UNPIVOT ((a) FOR k IN (q1 1,(q2) 2))", "bigquery")
+    check_val_error("SELECT * FROM s UNPIVOT ((a,b) FOR k IN ((x,y),(z)))", "bigquery", "Expected: one input column")
+    check_val_error("SELECT * FROM s UNPIVOT ((a,b) FOR k IN ((x,y+1)))", "bigquery", "Expected: )")
+    check_val_error("SELECT * FROM s UNPIVOT ((s.a,b) FOR k IN ((x,y)))", "bigquery", "Expected: )")
     check_val_accept("SELECT * FROM s UNPIVOT INCLUDE NULLS ((x, y) FOR t IN ((a, b) AS first, (c, d) AS second)) q", "bigquery")
-    check_val_error("SELECT * FROM s UNPIVOT (x FOR k IN (a AS 1, b AS 2))", "bigquery", "Expected: identifier, found: 1")
+    check_val_accept("SELECT * FROM s UNPIVOT (x FOR k IN (a AS 1, b AS 2))", "bigquery")
+    check_val_error("SELECT * FROM s UNPIVOT (x FOR k IN (a AS 1.5))", "bigquery", "invalid digit found in string")
     check_val_error("SELECT * FROM s UNPIVOT (x FOR k IN a)", "generic", "Expected: a list of columns in parentheses, found: a")
-    check_val_error("FROM s UNPIVOT (x FOR k IN (COLUMNS (* EXCLUDE (a, b))))", "duckdb", "Expected: ), found: EXCLUDE")
+    check_val_accept("FROM s UNPIVOT (x FOR k IN (COLUMNS (* EXCLUDE (a, b))))", "duckdb")
+    check_val_error("FROM s UNPIVOT (x FOR k IN (COLUMNS (* EXCLUDE ())))", "duckdb", "Expected: identifier")
 }
 
 test "MATCH_RECOGNIZE distinguishes pattern symbols, alternatives and repetitions" {
     check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (^ (A+ B{2,3} | C?) PERMUTE(A, B) $) DEFINE A AS true)", "snowflake")
     check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN ({- A -} B{,4} C{1,}) DEFINE A AS true)", "generic")
-    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A {- B+ C+ -} D+) DEFINE A AS true)", "snowflake", "Expected: quantifier range, found: -")
-    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (PERMUTE(A+, B*?)) DEFINE A AS true)", "snowflake", "Expected: ), found: +")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A {- B+ C+ -} D+) DEFINE A AS true)", "snowflake")
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (PERMUTE(A+, B*?)) DEFINE A AS true)", "snowflake")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A {- B+ C+ } D+) DEFINE A AS true)", "snowflake", "Expected: a pattern term")
+    check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (PERMUTE(A+, )) DEFINE A AS true)", "snowflake", "Expected: a pattern term")
     check_val_error("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A{1,4294967296}) DEFINE A AS true)", "snowflake", "as u32: number too large")
 }
 
@@ -29,17 +83,20 @@ test "derived factor aliases participate in the grouped join alternative" {
     check_val_accept("SELECT * FROM (SELECT a FROM t) AS q (b) SAMPLE (10)", "generic")
     check_val_error("SELECT * FROM a NATURAL CROSS JOIN b", "databricks", "Expected: a join type after NATURAL, found: CROSS")
     check_val_accept("SELECT * FROM a NATURAL LEFT JOIN b", "databricks")
-    check_val_accept("SELECT * FROM t CROSS JOIN UNNEST(t.arr) AS item WITH", "generic")
+    check_val_accept("SELECT * FROM t CROSS JOIN UNNEST(t.arr) AS item WITH OFFSET AS n", "generic")
+    check_val_error("SELECT * FROM t CROSS JOIN UNNEST(t.arr) AS item WITH", "generic", "end of statement, found: WITH")
 }
 
 test "query tail leaves the next statement and enforces fetch and limit boundaries" {
     check_val_accept("SELECT id FROM t FOR XML PATH('row'), BINARY BASE64, ROOT('all'), TYPE", "mssql")
     check_val_accept("SELECT id FROM t FOR JSON AUTO, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER", "mssql")
-    check_val_error("SELECT 0 ErrorCode FOR XML PATH('Result'), TYPE SELECT 1", "mssql", "end of statement, found: SELECT")
+    assert parse_sql_with_dialect("SELECT 0 ErrorCode FOR XML PATH('Result'), TYPE SELECT 1", "mssql")?.len() == 2
+    check_val_error("SELECT 0 ErrorCode FOR XML PATH('Result'), BINARY SELECT 1", "mssql", "Expected: BASE64, found: SELECT")
     check_val_error("SELECT a FROM t FOR JSON", "mssql", "Expected FOR JSON [AUTO | PATH ]")
     check_val_error("SELECT * FROM t FETCH FIRST amount ROWS ONLY", "generic", "Expected: a concrete value, found: amount")
     check_val_accept("SELECT * FROM t LIMIT 2 BY id OFFSET 3", "clickhouse")
-    check_val_error("SELECT * FROM t LIMIT 1, 2 BY id", "clickhouse", "end of statement, found: BY")
+    check_val_accept("SELECT * FROM t LIMIT 1, 2 BY id", "clickhouse")
+    check_val_error("SELECT * FROM t LIMIT 1, 2 BY", "clickhouse", "Expected: an expression")
     check_val_error("SELECT * FROM t LIMIT 1, 2 OFFSET 3", "mysql", "end of statement, found: OFFSET")
 }
 
@@ -79,13 +136,20 @@ test "DuckDB permits a trailing comma in CTE and wildcard replacement lists" {
     check_val_error("SELECT * REPLACE (x AS x,) FROM t", "generic", "Expected: an expression, found: )")
 }
 
-test "ORDER BY ALL has one direction and no following sort keys" {
+test "ORDER BY ALL can be a ClickHouse column before another sort key" {
     for dialect in ["duckdb", "clickhouse"] {
         check_val_accept("SELECT * FROM sales ORDER BY ALL DESC NULLS LAST LIMIT 3", dialect)
-        check_val_error("SELECT * FROM sales ORDER BY ALL, n", dialect, "end of statement, found: ,")
-        check_val_accept("SELECT sum(x) OVER (ORDER BY ALL, n) FROM sales", dialect)
     }
+    check_val_accept("SELECT sum(x) OVER (ORDER BY ALL, n) FROM sales", "clickhouse")
+    check_val_accept("SELECT sum(x) OVER (ORDER BY \"ALL\", n) FROM sales", "duckdb")
+    check_val_error("SELECT sum(x) OVER (ORDER BY ALL, n) FROM sales", "duckdb", "ORDER BY ALL")
+    check_val_error("SELECT sum(x) OVER (ORDER BY ALL) FROM sales", "duckdb", "ORDER BY ALL")
     check_val_accept("SELECT * FROM sales ORDER BY ALL, n", "generic")
+    check_val_error("SELECT * FROM sales ORDER BY ALL, n", "duckdb", "end of statement, found: ,")
+    check_val_accept("SELECT * FROM sales ORDER BY ALL, n", "clickhouse")
+    check_val_accept("SELECT * FROM sales ORDER BY ALL DESC, x", "clickhouse")
+    check_val_accept("SELECT * FROM sales ORDER BY ALL ASCENDING NULLS FIRST, n DESCENDING", "clickhouse")
+    check_val_error("SELECT * FROM sales ORDER BY ALL DESC,", "clickhouse", "Expected: an expression")
     check_val_error("SELECT * FROM sales ORDER BY ALL WITH FILL", "clickhouse", "end of statement, found: WITH")
 }
 
@@ -102,4 +166,72 @@ test "Snowflake semantic views and hierarchical clauses have distinct scopes" {
     check_val_error("SELECT * FROM SEMANTIC_VIEW(my_view DIMENSIONS shop.id DIMENSIONS shop.name)", "snowflake", "DIMENSIONS clause can only be specified once")
     check_val_accept("SELECT * FROM t CONNECT BY PRIOR", "snowflake")
     check_val_error("SELECT * FROM t START WITH PRIOR id = pid", "snowflake", "end of statement, found: id")
+}
+
+test "DuckDB simplified pivots are query operands with explicit clause boundaries" {
+    for sql in [
+        "PIVOT cities ON year IN (2000, 2020,) USING sum(population) AS ppl GROUP BY city ORDER BY city",
+        "PIVOT cities ON year",
+        "PIVOT cities USING sum(population)",
+        "PIVOT cities GROUP BY city",
+        "PIVOT_WIDER cities ON year USING sum(population)",
+        "PIVOT_LONGER sales ON jan, feb INTO NAME month VALUE sales",
+        "UNPIVOT sales ON (jan, feb) AS q1, (apr, may) AS q2, INTO NAME quarter VALUE m1, m2,",
+        "UNPIVOT (SELECT 1 AS x, 2 AS y) ON x, y",
+    ] { assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1 }
+    check_val_accept("WITH q AS (PIVOT t ON a || b USING sum(v)::INTEGER) FROM q", "duckdb")
+    check_val_accept("WITH q AS (PIVOT_WIDER t ON year USING sum(v)) FROM q", "duckdb")
+    check_val_accept("FROM (PIVOT_LONGER t ON jan, feb INTO NAME month VALUE sales) u", "duckdb")
+    check_val_error("FROM (PIVOT_WIDER t ON year USING) u", "duckdb", "Expected: a function identifier, found: )")
+    check_val_accept("FROM (UNPIVOT t ON COLUMNS(* EXCLUDE (id)) INTO NAME k VALUE v) u JOIN s USING (id)", "duckdb")
+    check_val_accept("FROM t PIVOT (sum(v) AS total, FOR a IN (1,2) b IN ('x', 'y') GROUP BY id)", "duckdb")
+    check_val_error("PIVOT sales", "duckdb", "Expected: ON, USING or GROUP BY")
+    check_val_error("PIVOT sales ON USING sum(v)", "duckdb", "Expected: a pivot key")
+    check_val_error("PIVOT sales ON year USING v", "duckdb", "Expected: (")
+    check_val_error("UNPIVOT sales ON jan INTO NAME month", "duckdb", "Expected: VALUE")
+    check_val_error("UNPIVOT sales ON INTO NAME month VALUE v", "duckdb", "Expected: an unpivot expression")
+}
+
+test "aggregate expressions, implicit names and unpivot labels follow the dialect" {
+    check_val_accept("SELECT * FROM VALUES (1), (2) AS t(x) PIVOT (sum(x) FOR x IN (1))", "generic")
+    check_val_accept("SELECT * FROM (a CROSS JOIN b) PIVOT (AVG(price), MAX(quality) FOR partname IN ('prop'))", "starrocks")
+    check_val_error("SELECT * FROM (a CROSS JOIN b) PIVOT (price FOR k IN (1))", "starrocks", "Expected: (")
+    check_val_accept("SELECT * FROM VALUES (1), (2) AS t(x) PIVOT (sum(x) FOR x IN (1))", "databricks")
+    check_val_error("SELECT * FROM VALUES (1) AS t(x) PIVOT (sum(x) FOR x IN ())", "databricks", "Expected: an expression")
+    check_val_accept("SELECT * FROM (t) PIVOT (min(ts) / 1e9 AS n FOR id, tag IN ((1,'t') AS c))", "sparksql")
+    check_val_accept("SELECT * FROM s PIVOT (sum(v) total FOR k IN (ANY ORDER BY k))", "snowflake")
+    check_val_accept("SELECT * FROM s UNPIVOT (v FOR k IN (jan AS january, feb february))", "snowflake")
+    check_val_accept("SELECT * FROM s UNPIVOT (v FOR k IN (a AS -1, b AS 2))", "bigquery")
+    check_val_accept("SELECT * FROM s JOIN t ON s.id = t.id PIVOT (sum(v) FOR k IN (1))", "oracle")
+    check_val_accept("SELECT * FROM s UNPIVOT (q, r FOR k IN ((a,b) AS 1, (c,d) AS 2))", "oracle")
+    check_val_error("SELECT * FROM s UNPIVOT (v FOR k IN (a AS 1))", "postgres", "Expected: identifier")
+}
+
+test "SQLite compound queries require a SELECT or VALUES at each operand" {
+    check_val_accept("WITH c AS (VALUES(1)) SELECT * FROM c UNION ALL VALUES(2)", "sqlite")
+    check_val_accept("SELECT * FROM ((SELECT 1 UNION ALL SELECT 2))", "sqlite")
+    check_val_accept("VALUES(1) UNION SELECT 1 INTERSECT SELECT 2 EXCEPT SELECT 3 ORDER BY 1", "sqlite")
+    check_val_accept("SELECT ((SELECT 1)), (VALUES(2))", "sqlite")
+    for right in ["(SELECT 1)", "VALUE (1)", "TABLE t", "WITH c AS (SELECT 1) SELECT * FROM c", "BY NAME SELECT 2"] {
+        check_val_error("SELECT 1 UNION $right", "sqlite", "SELECT or VALUES")
+    }
+    for operator in ["UNION DISTINCT", "INTERSECT ALL", "INTERSECT DISTINCT", "EXCEPT ALL", "EXCEPT DISTINCT"] {
+        check_val_error("SELECT 1 $operator SELECT 2", "sqlite", "SELECT or VALUES")
+    }
+    check_val_error("WITH c AS ((SELECT 1)) SELECT * FROM c", "sqlite", "SELECT or VALUES")
+    check_val_error("WITH c AS (SELECT 1) TABLE c", "sqlite", "SELECT or VALUES")
+    check_val_error("SELECT EXISTS((SELECT 1))", "sqlite", "SELECT or VALUES")
+    check_val_error("SELECT * FROM (SELECT 1 UNION (SELECT 2))", "sqlite", "SELECT or VALUES")
+}
+
+test "SQLite VALUES rows are nonempty, equally wide and have no trailing separators" {
+    check_val_accept("VALUES (1,2), (3,(SELECT 4)), (5,6)", "sqlite")
+    check_val_accept("INSERT INTO t(x,y) VALUES(1,2),(3,4) RETURNING x", "sqlite")
+    check_val_error("VALUES ROW(1)", "sqlite", "Expected: (, found: ROW")
+    check_val_error("VALUES (1),ROW(2)", "sqlite", "Expected: (, found: ROW")
+    check_val_error("VALUES (1,2),(3)", "sqlite", "matching VALUES row widths")
+    check_val_error("INSERT INTO t VALUES (1),(2,3)", "sqlite", "matching VALUES row widths")
+    check_val_error("VALUES (1,)", "sqlite", "an expression, found: )")
+    check_val_error("VALUES (1),", "sqlite", "Expected: (, found: EOF")
+    check_val_accept("VALUES ROW(1,),ROW(2,),", "duckdb")
 }

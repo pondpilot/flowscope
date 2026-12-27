@@ -1,0 +1,90 @@
+namespace flowscope
+
+// BigQuery write targets are paths with at most one alias. A general FROM
+// factor would also admit joins, table functions and alias column lists.
+priv fn val_bigquery_target(mut p: ValParser, merge: bool = false) fails { ValError } {
+    val_bigquery_path(mut p, .Table)?
+    if !merge { let _ = val_bigquery_hint(mut p)? }
+    let version = val_bigquery_at_version(mut p, { _ => () })?
+    val_bigquery_alias(mut p)?
+    if !merge && !version { val_bigquery_with_timestamp(mut p)? }
+    if !merge && val_pair(mut p, "WITH", "OFFSET") { val_bigquery_alias(mut p)? }
+}
+
+// INSERT may instead start a query with a CTE named timestamp.
+priv fn val_bigquery_with_timestamp(mut p: ValParser) fails { ValError } {
+    if val_has_pair(p, "WITH", "TIMESTAMP") &&
+        !(val_at(p.t, p.i + 2) == "AS" && val_at(p.t, p.i + 3) == "(") {
+        p.i += 2
+        if val_take(mut p, "AS") { val_bigquery_identifier(mut p)? }
+    }
+}
+
+priv fn val_bigquery_alias(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "AS") || val_bigquery_identifier_at(p) { val_bigquery_identifier(mut p)? }
+}
+
+priv fn val_bigquery_mutation(mut p: ValParser, update: bool) fails { ValError } {
+    if !update { let _ = val_take(mut p, "FROM") }
+    val_bigquery_target(mut p)?
+    if update {
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+    }
+    if val_take(mut p, val_choice(update, "FROM", "USING")) { val_tables(mut p)? }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+}
+
+// DEFAULT is a complete value. MERGE accepts exactly one VALUES row,
+// whereas a standalone INSERT can append additional parenthesized rows.
+priv fn val_bigquery_values(mut p: ValParser, single: bool = false) fails { ValError } {
+    loop {
+        val_need(mut p, "(")?
+        loop {
+            if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        if single || !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_bigquery_insert_source(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "VALUES") { val_bigquery_values(mut p)? }
+    else if val_take(mut p, "TABLE") { let _ = val_bigquery_table_clause(mut p)? }
+    else {
+        // A bare SELECT can still be parsing a JOIN when it reaches ON.
+        let grouped = val_after_group(p) == "ON"
+        val_query(mut p, .ReadOnly)?
+        if !grouped { return }
+    }
+    if val_pair(mut p, "ON", "CONFLICT") { val_insert_conflict(mut p)? }
+}
+
+// MERGE USING takes a table path, UNNEST or a query. Joins belong inside
+// the query. Its ON clause always belongs to MERGE, never to the source.
+priv fn val_bigquery_merge_source(mut p: ValParser) fails { ValError } {
+    let query = val_take(mut p, "(")
+    if query { val_derived(mut p)? }
+    else if val_matches(p, "UNNEST") { val_bigquery_unnest(mut p)? }
+    else { val_bigquery_path(mut p, .Table)? }
+    if !query {
+        let _ = val_bigquery_hint(mut p)?
+        let _ = val_bigquery_at_version(mut p, { _ => () })?
+    }
+    val_bigquery_source_suffix(mut p, !query)?
+}
+
+priv fn val_bigquery_source_suffix(mut p: ValParser, path: bool) fails { ValError } {
+    let pivot = val_has_pair(p, "PIVOT", "(") ||
+        val_matches(p, "UNPIVOT") && (val_next(p) is "(" | "INCLUDE" | "EXCLUDE")
+    if !pivot { val_bigquery_alias(mut p)? }
+    if path && val_pair(mut p, "WITH", "OFFSET") { val_bigquery_alias(mut p)? }
+    if val_take(mut p, "PIVOT") {
+        val_pivot(mut p)?
+        val_bigquery_alias(mut p)?
+    } else if val_matches(p, "UNPIVOT") {
+        val_unpivot(mut p)?
+        val_bigquery_alias(mut p)?
+    } else if path { val_table_version(mut p)? }
+}

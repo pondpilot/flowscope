@@ -1,0 +1,297 @@
+namespace flowscope
+
+test "LT02 keeps maintenance and policy lists at the statement margin" {
+    for (dialect, prefix, item) in [
+        ("mysql", "ANALYZE LOCAL TABLE sales UPDATE HISTOGRAM ON country,", "region WITH 25 BUCKETS;"),
+        ("mariadb", "ANALYZE NO_WRITE_TO_BINLOG TABLE sales DROP HISTOGRAM ON country,", "region;"),
+        ("redshift", "DETACH RLS POLICY access_policy ON orders FROM ROLE analyst,", "ROLE operator;"),
+        ("redshift", "ATTACH RLS POLICY access_policy ON orders TO ROLE analyst,", "ROLE operator;"),
+    ] {
+        let sql = "$prefix\n    $item"
+        let fixed = "$prefix\n$item"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 1 && lt_fixed(sql, issues) == fixed
+        assert indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 carries the coordinate list margin across inline polygon rings" {
+    let head = "CREATE TABLE geo (\n    shape POLYHEDRALSURFACE"
+    let sql = "$head(((0 0, 0 1, 1 0, 0 0)), ((0 0, 1 0,\n1 1, 0 0)), ((2 2, 2 3, 3 3, 2 2)))\n);"
+    let fixed = "$head(((\n        0 0, 0 1, 1 0, 0 0)), ((\n        0 0, 1 0,\n        1 1, 0 0\n    )), ((2 2, 2 3, 3 3, 2 2\n    )))\n);"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 4 && issues[0].span is .Some(at) && at.start == head.len() + 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+}
+
+test "LT02 reports each BigQuery LOAD DATA argument once across adjacent statements" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let a = "LOAD DATA INTO ds.a FROM FILES(\nformat='CSV'\n)"
+    let b = "LOAD DATA INTO ds.b FROM FILES(\nformat='AVRO'\n)"
+    let c = "LOAD DATA INTO ds.c FROM FILES(\nformat='JSON'\n)"
+    let sql = "$a\n-- deuxième\n$b;\n$c;"
+    let fixed = sql.replace("\nformat", "\n    format")
+    let issues = lint_source(sql, "bigquery", config, .None)
+    issues.retain { issue => issue.code != "UNSUPPORTED_SYNTAX" }
+    let args = ["format='CSV'", "format='AVRO'", "format='JSON'"]
+    assert issues.len() == args.len()
+    for i in 0..args.len() {
+        let at = sql.find(args[i])?
+        assert issues[i].statement_index == .Some(i)
+        assert issues[i].span == .Some(Span { start: at, end: at + 6 })
+        assert issues[i].autofix is .Some(fix) && fix.edits == [lt_edit(at, at, "    ")]
+    }
+    assert lt_fixed(sql, issues) == fixed
+    for issue in lint_source(fixed, "bigquery", config, .None) { assert issue.code == "UNSUPPORTED_SYNTAX" }
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == fixed
+}
+
+test "LT02 BigQuery LOAD DATA indents option and file lists independently" {
+    let head = "LOAD DATA INTO project.t"
+    let lists = "PARTITION BY k\nCLUSTER BY n\nOPTIONS(\n    expiration_timestamp=ts\n)"
+    let files = "FROM FILES(\n    format='CSV',\n    uris=['gs://bucket/data.csv']\n)"
+    let fixed = "$head\n$lists\n$files;"
+    assert indent_run(fixed, "bigquery", .Null).is_empty()
+    indent_check_reflow("$head\n  OPTIONS(\n    description='d'\n  )\n  $files;",
+        "$head\nOPTIONS(\n    description='d'\n)\n$files;", "bigquery")
+}
+
+test "LT02 Snowflake standalone declarations release the margin before a new statement" {
+    let first = "DECLARE\n    r RESULTSET;"
+    assert indent_run("$first\nDECLARE\n    cost NUMBER;\nSELECT 1;", "snowflake", .Null).is_empty()
+    indent_check_reflow("$first\nDECLARE\nx INT;\ny NUMBER;\nBEGIN\nx := y;\nEND;",
+        "$first\nDECLARE\n    x INT;\n    y NUMBER;\nBEGIN\n    x := y;\nEND;", "snowflake")
+}
+
+test "LT02 Snowflake task actions keep their margin up to the matching END" {
+    let head = "CREATE TASK t\nWAREHOUSE = w\nAS"
+    let body = "DECLARE\nx STRING;\nBEGIN\nSELECT 1;\nEND;\nSELECT 2;"
+    indent_check_reflow("$head\n$body",
+        "CREATE TASK t\n    WAREHOUSE = w\nAS\n    DECLARE\n        x STRING;\n    BEGIN\n        SELECT 1;\n    END;\nSELECT 2;",
+        "snowflake")
+    assert indent_run("CREATE TASK t AS BEGIN\n    SELECT 1;\n    SELECT 2;\nEND;\nSELECT 3;", "snowflake", .Null).is_empty()
+    indent_check_reflow("DEFINE TASK t\nWAREHOUSE = w\nSTARTED\nAS\nSELECT 1;",
+        "DEFINE TASK t\n    WAREHOUSE = w\nSTARTED\nAS\n    SELECT 1;", "snowflake")
+}
+
+test "LT02 inline MySQL trigger actions distinguish clause and predicate continuations" {
+    let head = "CREATE TRIGGER tr AFTER DELETE ON src\nFOR EACH ROW"
+    let sql = "$head DELETE FROM dst WHERE k NOT IN\n(SELECT x FROM src);"
+    let fixed = "$head DELETE FROM\n    dst WHERE k NOT IN\n(SELECT x FROM src);"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'dst'."
+        assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        indent_check_reflow("$head DELETE FROM dst\nWHERE k=1;", "$head\n    DELETE FROM dst\n    WHERE k=1;", dialect)
+    }
+}
+
+test "LT02 distinguishes an indented ALTER body from its column list" {
+    let add = "ALTER TABLE tenant.logs ADD KEY by_name (name)\nKEY_BLOCK_SIZE = 8;"
+    let issues = indent_run(add, "mysql", .Null)
+    assert issues.len() == 2
+    assert issues[0].message == "Expected line break and indent of 4 spaces before 'ADD'."
+    assert indent_fixed(add, issues) == "ALTER TABLE tenant.logs\n    ADD KEY by_name (name)\n    KEY_BLOCK_SIZE = 8;"
+    assert indent_run(add, "mariadb", .Null).is_empty()
+    indent_check_reflow("ALTER TABLE tenant.logs\nENGINE = InnoDB\nAUTO_INCREMENT = 5;",
+        "ALTER TABLE tenant.logs\n    ENGINE = InnoDB\n    AUTO_INCREMENT = 5;", "mysql")
+    indent_check_reflow("ALTER TABLE t ADD IF NOT EXISTS PARTITION (\nday = 1\n);",
+        "ALTER TABLE t ADD IF NOT EXISTS PARTITION (\n    day = 1\n);", "sparksql")
+    indent_check_reflow("ALTER TABLE t ADD COLUMNS a STRING,\nb INT",
+        "ALTER TABLE t ADD COLUMNS\n    a STRING,\n    b INT", "sparksql")
+    indent_check_reflow("ALTER TABLE t\nADD COLUMNS\na STRING,\nb INT",
+        "ALTER TABLE t\n    ADD COLUMNS\n        a STRING,\n        b INT", "sparksql")
+    assert indent_run("ALTER TABLE t\n    ALTER COLUMN\n    k SET TAGS ('a'='b');", "databricks", .Null).is_empty()
+    assert indent_run("ALTER TABLE t\n    ALTER COLUMN\n        k SET NOT NULL;", "sparksql", .Null).is_empty()
+}
+
+test "LT02 recognizes query bodies after view modifiers and ends them before restrictions" {
+    let view = "CREATE OR REFRESH MATERIALIZED VIEW totals AS"
+    indent_check_reflow("$view\nSELECT\nid\nFROM src;", "$view\nSELECT\n    id\nFROM src;", "databricks")
+    let checked = "CREATE VIEW limited AS\nSELECT id FROM t\nWHERE id > 0\nWITH CASCADED CHECK OPTION;"
+    assert indent_run(checked, "postgres", .Null).is_empty()
+    let restricted = "SELECT * FROM (\n    SELECT id FROM t\n    WHERE id > 0\n    WITH READ ONLY\n) src;"
+    assert indent_run(restricted, "oracle", .Null).is_empty()
+}
+
+test "LT02 finds the query after dialect-specific object modifiers and options" {
+    for (dialect, header) in [
+        ("oracle", "CREATE OR REPLACE NO FORCE EDITIONABLE EDITIONING VIEW s.v"),
+        ("snowflake", "CREATE HYBRID TABLE t"),
+        ("snowflake", "CREATE DYNAMIC ICEBERG TABLE t TARGET_LAG='1 minute' WAREHOUSE=wh"),
+        ("snowflake", "CREATE CORTEX SEARCH SERVICE s ON k WAREHOUSE=wh TARGET_LAG='3 minutes'"),
+        ("vertica", "CREATE PROJECTION p (k, v)")
+    ] {
+        let sql = "$header AS\nSELECT\nk,\nv\nFROM src;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[0].message == "Expected indent of 4 spaces."
+        indent_check_reflow(sql, "$header AS\nSELECT\n    k,\n    v\nFROM src;", dialect)
+    }
+    let projection = "CREATE PROJECTION p AS SELECT * FROM t\nORDER BY k"
+    assert indent_run("$projection\nSEGMENTED BY hash(k) ALL NODES\nKSAFE 1;", "vertica", .Null).is_empty()
+}
+
+test "LT02 distinguishes returned SQL queries from scalar function expressions" {
+    let header = "CREATE FUNCTION f() RETURNS TABLE (k INT, v INT) LANGUAGE SQL RETURN"
+    for dialect in ["sparksql", "databricks"] {
+        indent_check_reflow("$header SELECT\nk,\nv\nFROM src;",
+            "$header SELECT\n    k,\n    v\nFROM src;", dialect)
+        assert indent_run("CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE SQL RETURN\na * 2;",
+            dialect, .Null).is_empty()
+        let query = "$header SELECT k,\nv FROM src;"
+        let fixed = "CREATE FUNCTION f() RETURNS TABLE (\n    k INT, v INT) LANGUAGE SQL RETURN SELECT\n    k,\n    v\nFROM src;"
+        let issues = indent_run(query, dialect, .Null)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'k'."
+        assert lt_fixed(query, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 separates the PostgreSQL rule event from its command" {
+    let head = "CREATE RULE log_delete AS ON DELETE TO src\nDO ALSO WITH c AS (SELECT 1 AS k)"
+    indent_check_reflow("$head\nINSERT INTO dst SELECT\nold.id,\nc.k\nFROM c;",
+        "$head\nINSERT INTO dst SELECT\n    old.id,\n    c.k\nFROM c;", "postgres")
+    assert indent_run("CREATE RULE r AS ON SELECT TO v\nDO INSTEAD NOTHING;", "postgres", .Null).is_empty()
+}
+
+test "LT02 applies the ON indent to regular T-SQL indexes only when it opens" {
+    indent_check_reflow("CREATE INDEX by_name\nON dbo.docs (name)\nINCLUDE (body);",
+        "CREATE INDEX by_name\n    ON dbo.docs (name)\n    INCLUDE (body);", "mssql")
+    let wrapped = "CREATE INDEX by_name ON dbo.docs (\n    id\n)"
+    assert indent_run("$wrapped\nINCLUDE (body);", "mssql", .Null).is_empty()
+    indent_check_reflow("$wrapped\nGO", "CREATE INDEX by_name\n    ON dbo.docs (\n        id\n    )\nGO", "mssql")
+    for sql in [
+        "CREATE INDEX by_name ON dbo.docs (\n    id\n);",
+        "CREATE FULLTEXT INDEX ON dbo.docs (\n    body LANGUAGE 1033\n) KEY INDEX pk_docs;",
+        "ALTER INDEX by_name ON dbo.docs\nREBUILD;"
+    ] { assert indent_run(sql, "mssql", .Null).is_empty() }
+}
+
+test "LT02 ClickHouse ALTER mutations close the predicate before SETTINGS" {
+    let head = "ALTER TABLE t ON CLUSTER c UPDATE k=1,\nv=2"
+    let tail = "SETTINGS mutations_sync = 1;"
+    assert indent_run("$head\nWHERE k=1 $tail", "clickhouse", .Null).is_empty()
+    indent_check_reflow("$head\nWHERE k=1 AND\nv=2 $tail", "$head\nWHERE\n    k=1 AND\n    v=2\n$tail", "clickhouse")
+    indent_check_reflow("ALTER TABLE t DELETE WHERE\nk=1;", "ALTER TABLE t DELETE WHERE\n    k=1;", "clickhouse")
+}
+
+test "LT02 keeps table declarations and transfer options independent of DML clauses" {
+    assert indent_run("DECLARE GLOBAL TEMPORARY TABLE session.logs\n(\n    id INT\n)\nON COMMIT PRESERVE ROWS;",
+        "db2", .Null).is_empty()
+    assert indent_run("EXPORT logs INTO CSV\nAT 'ftp://example.org/'\nFILE 'logs.txt';", "exasol", .Null).is_empty()
+    indent_check_reflow("DECLARE c CURSOR FOR\nSELECT\nid,\nname\nFROM logs;\nOPEN c;",
+        "DECLARE c CURSOR FOR\nSELECT\n    id,\n    name\nFROM logs;\nOPEN c;", "mssql")
+    indent_check_reflow("CREATE TYPE coords AS OBJECT (\nx NUMBER,\ny NUMBER\n);\n/\nSELECT 1 FROM dual;",
+        "CREATE TYPE coords AS OBJECT (\n    x NUMBER,\n    y NUMBER\n);\n/\nSELECT 1 FROM dual;", "oracle")
+}
+
+test "LT02 scopes stage properties and task conditions independently from SQL bodies" {
+    let stage = "CREATE STAGE IF NOT EXISTS app.raw.files"
+    indent_check_reflow("$stage\nURL='s3://bucket/folder/'\nFILE_FORMAT = (\nTYPE = CSV\n);",
+        "$stage\n    URL='s3://bucket/folder/'\n    FILE_FORMAT = (\n        TYPE = CSV\n    );", "snowflake")
+    let task = "CREATE TASK db.jobs.refresh_data"
+    let predicate = r"SYSTEM$STREAM_HAS_DATA('src')"
+    let sql = "$task\nWAREHOUSE = wh\nEXECUTE AS USER admin_user\nWHEN\n$predicate\nAS\nINSERT INTO dst\nSELECT\nid\nFROM src;"
+    let fixed = "$task\n    WAREHOUSE = wh\n    EXECUTE AS USER admin_user\nWHEN\n    $predicate\nAS\n    INSERT INTO dst\n    SELECT\n        id\n    FROM src;"
+    let issues = indent_run(sql, "snowflake", .Null)
+    assert issues.len() == 7 && issues[5].message == "Expected indent of 8 spaces."
+    indent_check_reflow(sql, fixed, "snowflake")
+    indent_check_reflow("DEFINE PIPE p\nAS\nCOPY INTO dst\nFROM @stage;",
+        "DEFINE PIPE p\n    AS\n    COPY INTO dst\n    FROM @stage;", "snowflake")
+}
+
+test "LT02 restores the script level across handler sections and trigger boundaries" {
+    let handlers = "EXCEPTION\n    WHEN OTHER THEN\n        ROLLBACK;\nEXCEPTION\n    WHEN OTHER THEN\n        RETURN 1;"
+    assert indent_run(handlers, "snowflake", .Null).is_empty()
+    let trigger = "CREATE TRIGGER t AFTER INSERT ON src\nBEGIN"
+    let next = "END;\nSELECT id FROM dst;"
+    indent_check_reflow("$trigger\nUPDATE dst SET id = new.id;\n$next",
+        "$trigger\n    UPDATE dst SET id = new.id;\n$next", "sqlite")
+    assert indent_run("BEGIN IMMEDIATE;\nUPDATE t SET x = 1;\nCOMMIT;", "sqlite", .Null).is_empty()
+}
+
+test "LT02 gives a DuckDB table macro a query margin while a scalar body stays inline" {
+    let table = "CREATE OR REPLACE TEMP MACRO page(n) AS TABLE"
+    indent_check_reflow("$table\nSELECT\nid\nFROM rows\nUNION ALL\nSELECT n;",
+        "$table\n    SELECT\n        id\n    FROM rows\n    UNION ALL\n    SELECT n;", "duckdb")
+    assert indent_run("CREATE MACRO f(x) AS\nx + 2;", "duckdb", .Null).is_empty()
+    assert indent_run("$table (\n    SELECT n\n);", "duckdb", .Null).is_empty()
+}
+
+test "LT02 scopes BigQuery FOR operands and EXCEPTION handlers around the block body" {
+    let sql = "BEGIN\nFOR r IN\n(\nSELECT 1\n)\nDO\nSET\nx = r.x;\nEND FOR;\nEXCEPTION\nWHEN ERROR THEN\nRAISE;\nEND;"
+    let fixed = "BEGIN\n    FOR r IN\n        (\n            SELECT 1\n        )\n    DO\n        SET\n        x = r.x;\n    END FOR;\nEXCEPTION\nWHEN ERROR THEN\n    RAISE;\nEND;"
+    indent_check_reflow(sql, fixed, "bigquery")
+    assert indent_run("REPEAT\n    SET x = x + 1;\n    UNTIL x >= 3\nEND REPEAT;", "bigquery", .Null).is_empty()
+}
+
+test "LT02 keeps a Flink statement set open across separate INSERT statements" {
+    for header in ["BEGIN STATEMENT SET;", "EXECUTE STATEMENT SET\nBEGIN", "EXPLAIN\nEXECUTE STATEMENT SET BEGIN"] {
+        let fixed = "$header\n    INSERT INTO a SELECT 1;\n    INSERT INTO b SELECT 2;\nEND;\nSELECT 3;"
+        indent_check_reflow("$header\nINSERT INTO a SELECT 1;\nINSERT INTO b SELECT 2;\nEND;\nSELECT 3;", fixed, "flink")
+        assert indent_run(fixed, "flink", .Null).is_empty()
+    }
+    assert indent_run("REPLACE TABLE dest (\n    k STRING\n)\nAS\nSELECT\n    *\nFROM src;", "flink", .Null).is_empty()
+}
+
+test "LT02 ends Snowflake alert options before the condition and scopes the THEN action" {
+    let sql = "CREATE ALERT a\nWAREHOUSE = wh\nIF (EXISTS (SELECT 1))\nTHEN\nINSERT INTO log\nSELECT\nid\nFROM src;"
+    let fixed = "CREATE ALERT a\n    WAREHOUSE = wh\nIF (EXISTS (SELECT 1))\nTHEN\n    INSERT INTO log\n    SELECT\n        id\n    FROM src;"
+    indent_check_reflow(sql, fixed, "snowflake")
+    assert indent_run("BEGIN NAME job;\nSET x =\n1;\nCOMMIT;\nSELECT 1;", "snowflake", .Null).is_empty()
+    assert indent_run("CREATE DYNAMIC TABLE dst REFRESH USING (\n    INSERT INTO SELF\n    SELECT\n        id\n    FROM src\n);",
+        "snowflake", .Null).is_empty()
+}
+
+test "LT02 scopes PostgreSQL wrapper options independently of AS VALUES queries" {
+    let wrapper = "CREATE FOREIGN DATA WRAPPER ext"
+    indent_check_reflow("$wrapper\nHANDLER f\nVALIDATOR v;", "$wrapper\n    HANDLER f\n    VALIDATOR v;", "postgres")
+    assert indent_run("ALTER FOREIGN DATA WRAPPER ext\nOWNER TO bob;", "postgres", .Null).is_empty()
+    let values = "CREATE TABLE tmp AS VALUES"
+    indent_check_reflow("$values\n(1),\n(2);", "$values\n    (1),\n    (2);", "postgres")
+    assert indent_run("REPLACE TEMPORARY TABLE t\nAS SELECT\n    x\nFROM src\nSETTINGS n = 1;",
+        "clickhouse", .Null).is_empty()
+}
+
+test "LT02 separates routine declarations, statement terminators and explicitly opened block ends" {
+    let proc = "CREATE PROCEDURE p() RETURNS VARCHAR LANGUAGE SQL\nAS\nDECLARE"
+    indent_check_reflow("$proc\nx VARCHAR;\nBEGIN\nRETURN x;\nEND;",
+        "$proc\n    x VARCHAR;\nBEGIN\n    RETURN x;\nEND;", "snowflake")
+    let atomic = "CREATE PROCEDURE p() LANGUAGE SQL\nBEGIN ATOMIC"
+    indent_check_reflow("$atomic\nSELECT 1\n;\nEND;", "$atomic\n    SELECT 1\n    ;\nEND;", "postgres")
+    let script = "WHENEVER SQLERROR EXIT SQL.SQLCODE\nBEGIN"
+    indent_check_reflow("$script\nLOOP\nNULL;\nEND LOOP;END;\n/",
+        "$script\n    LOOP\n        NULL;\n    END LOOP;\nEND;\n/", "oracle")
+    assert indent_run("BEGIN NULL; END;\n/", "oracle", .Null).is_empty()
+    assert indent_run("BEGIN\n    IF x THEN NULL; END IF;\nEND;\n/", "oracle", .Null).is_empty()
+    assert indent_run("ALTER EVENT ev DO\n    TRUNCATE TABLE t;", "mysql", .Null).is_empty()
+}
+
+test "LT02 Exasol loop actions stay at the function body margin" {
+    let head = "CREATE FUNCTION f(x DECIMAL) RETURN DECIMAL AS\nBEGIN"
+    for (start, stop) in [("FOR k IN 1..10 LOOP", "END LOOP"), ("WHILE x < 10 DO", "END WHILE")] {
+        let fixed = "$head\n    $start\n    x:=x+1;\n    $stop;\n    RETURN x;\nEND f;\n/"
+        indent_check_reflow("$head\n$start\nx:=x+1;\n$stop;\nRETURN x;\nEND f;\n/", fixed, "exasol")
+        assert indent_run(fixed, "exasol", .Null).is_empty()
+    }
+}
+
+test "LT02 honors MySQL client terminators across several statements in a batch" {
+    let sql = "DELIMITER //\nSELECT 1; SELECT\nx//\n   DELIMITER ;\nSELECT 2;"
+    let fixed = "DELIMITER //\nSELECT 1; SELECT\n    x//\nDELIMITER ;\nSELECT 2;"
+    let config = lint_test_selection("LINT_LT_002")?
+    for dialect in ["mysql", "mariadb"] {
+        let issues = lint_test_findings(sql, dialect, "LINT_LT_002")?
+        assert issues.len() == 2 && issues[0].statement_index == .Some(1)
+        assert issues[1].message == "Line should not be indented."
+        assert fix_sql(sql, dialect, config, FixOptions {}, .None).sql == fixed
+        assert lint_test_findings(fixed, dialect, "LINT_LT_002")?.is_empty()
+    }
+}
+
+test "LT02 treats widget choices and table distribution independently from their queries" {
+    let widget = "CREATE WIDGET DROPDOWN state DEFAULT 'CA' CHOICES"
+    let tail = "FROM (VALUES ('CA'), ('IL'));"
+    indent_check_reflow("$widget\nSELECT\n*\n$tail", "$widget\nSELECT\n    *\n$tail", "sparksql")
+    assert indent_run("CREATE TABLE t AS\nSELECT x, y\nDISTRIBUTED RANDOMLY;", "greenplum", .Null).is_empty()
+}

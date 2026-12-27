@@ -1,0 +1,85 @@
+namespace flowscope
+
+// Driver and WebAssembly signatures accept a list of either named
+// parameters or just types, including empty and trailing-comma forms.
+priv fn val_clickhouse_function_args(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    let named = val_named_type_field(p)
+    loop {
+        if named { val_clickhouse_ident(mut p)? }
+        val_type(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_clickhouse_driver_function(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ARGUMENTS") { val_clickhouse_function_args(mut p)? }
+    if val_take(mut p, "RETURNS") { val_type(mut p)? }
+    val_need(mut p, "ENGINE")?
+    let _ = val_take(mut p, "=")
+    val_clickhouse_ident(mut p)?
+    if val_take(mut p, "(") && !val_take(mut p, ")") {
+        loop {
+            val_clickhouse_ident(mut p)?
+            val_need(mut p, "=")?
+            val_click_setting_literal(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "AS")?
+    val_query_string(mut p)?
+}
+
+priv fn val_clickhouse_wasm_function(mut p: ValParser) fails { ValError } {
+    if !val_ident_at(p) || val_kind(p, "string") || unquote(p.t[p.i].text) != "WASM" {
+        fail val_expected(p, "WASM")
+    }
+    p.i += 1
+    let args = false
+    let result = false
+    let source = false
+    let abi = false
+    let hash = false
+    let deterministic = false
+    loop {
+        if !args && val_take(mut p, "ARGUMENTS") {
+            args = true
+            val_clickhouse_function_args(mut p)?
+        } else if !result && val_take(mut p, "RETURNS") {
+            result = true
+            val_type(mut p)?
+        } else if !source && val_take(mut p, "FROM") {
+            source = true
+            val_query_string(mut p)?
+            if val_take(mut p, "::") { val_query_string(mut p)? }
+        } else if !abi && val_take(mut p, "ABI") {
+            abi = true
+            val_clickhouse_ident(mut p)?
+        } else if !hash && val_take(mut p, "SHA256_HASH") {
+            hash = true
+            val_query_string(mut p)?
+        } else if !deterministic && val_take(mut p, "DETERMINISTIC") { deterministic = true }
+        else { break }
+    }
+    if !args { fail val_expected(p, "ARGUMENTS") }
+    if !result { fail val_expected(p, "RETURNS") }
+    if !source { fail val_expected(p, "FROM") }
+    if val_take(mut p, "SETTINGS") { val_click_setting_list(mut p)? }
+}
+
+priv fn val_clickhouse_function(mut p: ValParser, attach: bool = false, replace: bool = false) fails { ValError } {
+    val_clickhouse_entity_name(mut p, !replace)?
+    if !attach && val_take(mut p, "AS") {
+        // ClickHouse parses the complete SQL body as an expression.
+        // Lambda argument validation belongs to function registration.
+        let start = p.i
+        let _ = val_argument_expr(mut p)?
+        if val_matches(p, ",") || (p.t[start].text == "(" && val_ident_at(p) && !val_matches(p, "PARALLEL")) {
+            fail val_expected(p, "->")
+        }
+    } else if !attach && val_take(mut p, "LANGUAGE") { val_clickhouse_wasm_function(mut p)? }
+    else { val_clickhouse_driver_function(mut p)? }
+}

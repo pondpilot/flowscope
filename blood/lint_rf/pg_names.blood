@@ -1,0 +1,130 @@
+namespace flowscope
+
+// SET search_path and ALTER ... SET search_path accept a list of names.
+// A string literal may set the same value but is never an identifier.
+priv fn rf_pg_setting(t: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = first
+    if i < end && (t[i].upper is "LOCAL" | "SESSION") { i += 1 }
+    if i >= end { return }
+    if t[i].upper is "ROLE" | "AUTHORIZATION" {
+        if i + 1 < end && !(t[i + 1].upper is "NONE" | "DEFAULT") {
+            let _ = rf_relation_path(t, i + 1, end, rules, mut out)
+        }
+        return
+    }
+    if !t[i].word("SEARCH_PATH") || i + 1 >= end || !(t[i + 1].upper is "TO" | "=") { return }
+    i += 2
+    while i < end {
+        if t[i].ident() && !t[i].word("DEFAULT") { rf_candidate(t[i], .Other, rules, mut out) }
+        if i + 1 >= end || t[i + 1].text != "," { break }
+        i += 2
+    }
+}
+
+priv fn rf_pg_options(t: Vec<Token>, first: u64, end: u64, alter: bool, rules: RfOptions, mut out: RfFindings) {
+    let p = ValParser { t: t.view_of()[..end], sql: "", dialect: rules.dialect, i: first }
+    if !(try val_pg_foreign_options(mut p, alter)).is_ok() { return }
+    for i in first + 1..p.i - 1 {
+        if t[i].depth != t[first].depth + 1 || !(t[i - 1].text is "(" | ",") { continue }
+        let name = if alter && (t[i].upper is "ADD" | "DROP" | "SET") && t[i + 1].ident() { i + 1 } else { i }
+        rf_candidate(t[name], .Other, rules, mut out)
+    }
+}
+
+priv fn rf_pg_transform(t: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let first = rf_exists_name(t, kind + 1, end)
+    if first + 1 >= end || !t[first].word("FOR") { return }
+    let depth = t[kind].depth
+    let language = rf_next_keyword(t, first + 1, end, depth, "LANGUAGE")
+    rf_function_or_type_path(t, first + 1, language, true, rules, mut out)
+    if language + 1 >= end { return }
+    rf_candidate(t[language + 1], .Other, rules, mut out)
+    for i in language + 2..end {
+        if t[i].depth == depth + 1 && t[i].word("FUNCTION") && t[i - 1].word("WITH") {
+            rf_function_or_type_path(t, i + 1, end, false, rules, mut out)
+        }
+    }
+}
+
+// Check object-specific positions that are outside SELECT and table
+// definitions. In particular SQL text, comments and foreign server
+// option values can contain arbitrary punctuation and quote characters.
+priv fn rf_pg_names(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start + 1 >= end { return }
+    let t = doc.tokens
+    let head = t[start]
+    match head.upper {
+        "LISTEN" | "NOTIFY" | "UNLISTEN" => {
+            if t[start + 1].ident() { rf_candidate(t[start + 1], .Other, rules, mut out) }
+            return
+        },
+        "SET" => { rf_pg_setting(t, start + 1, end, rules, mut out); return },
+        "CREATE" | "ALTER" | "DROP" | "COMMENT" | "IMPORT" => (),
+        _ => return,
+    }
+    let alter = head.word("ALTER")
+    let comment = head.word("COMMENT")
+    let kind = if comment { start + 2 } else { lint_create_kind(doc, start, end) }
+    if kind >= end { return }
+    let foreign = t[kind].word("FOREIGN") || t[kind - 1].word("FOREIGN") ||
+        (t[kind].upper is "SERVER" | "USER")
+    if t[kind].upper is "FOREIGN" | "MATERIALIZED" { kind += 1 }
+    if kind >= end { return }
+    if t[kind].word("TRANSFORM") { rf_pg_transform(t, kind, end, rules, mut out); return }
+    let first = kind + 1
+    if t[kind].word("DATA") && first < end && t[first].word("WRAPPER") { first += 1 }
+    first = rf_exists_name(t, first, end)
+    if first >= end { return }
+    if t[kind].word("EXTENSION") && t[first].ident() {
+        rf_candidate(t[first], .Extension, rules, mut out)
+        if alter && first + 2 < end && (t[first + 1].upper is "ADD" | "DROP") &&
+            (t[first + 2].upper is "TABLE" | "FUNCTION" | "AGGREGATE" | "TYPE" | "VIEW" | "SCHEMA" | "SEQUENCE") {
+            let _ = rf_relation_path(t, first + 3, end, rules, mut out)
+        }
+    } else if foreign && (t[kind].upper is "TABLE" | "SCHEMA") {
+        let _ = rf_relation_path(t, first, end, rules, mut out)
+    } else if t[kind].word("USER") && t[first].word("MAPPING") &&
+        first + 2 < end && t[first + 1].word("FOR") {
+        let _ = rf_relation_path(t, first + 2, end, rules, mut out)
+    } else if t[kind].upper is "COLLATION" | "DOMAIN" | "RULE" | "PUBLICATION" | "SUBSCRIPTION" | "SERVER" | "DATA" {
+        let _ = rf_object_list(t, first, end, rules, mut out)
+    } else if comment && (t[kind].upper is "TABLE" | "COLUMN" | "VIEW" | "INDEX" | "SCHEMA" | "DATABASE" |
+        "FUNCTION" | "PROCEDURE" | "TYPE" | "SEQUENCE" | "ROLE" | "CONSTRAINT") {
+        let _ = rf_relation_path(t, first, end, rules, mut out)
+    }
+    if t[kind].word("RULE") {
+        let on = rf_next_keyword(t, first + 1, end, head.depth, "ON")
+        if on < end {
+            let target = if head.word("CREATE") { rf_next_keyword(t, on + 1, end, head.depth, "TO") } else { on }
+            let _ = rf_relation_path(t, target + 1, end, rules, mut out)
+        }
+    }
+    if comment || head.word("DROP") { return }
+    for i in first + 1..end {
+        if foreign && t[i].word("OPTIONS") && i + 1 < end && t[i + 1].text == "(" {
+            rf_pg_options(t, i + 1, end, alter, rules, mut out)
+        }
+        if t[i].depth != head.depth { continue }
+        if t[i].upper is "SELECT" | "AS" | "BEGIN" { break }
+        if foreign {
+            if t[i].upper is "SERVER" | "WRAPPER" | "INTO" {
+                let _ = rf_relation_path(t, i + 1, end, rules, mut out)
+            } else if head.word("IMPORT") && (t[i].upper is "EXCEPT" | "TO") {
+                let _ = rf_name_list(t, i + 1, end, rules, mut out)
+            }
+        } else if t[kind].word("PUBLICATION") && t[i].word("TABLE") && !t[i - 1].word("ALL") {
+            let _ = rf_object_list(t, i + 1, end, rules, mut out)
+        }
+        if !alter || i + 1 >= end { continue }
+        if ((t[i].upper is "OWNER" | "RENAME") && t[i + 1].word("TO")) ||
+            (t[i].word("SET") && t[i + 1].word("SCHEMA")) {
+            if i + 2 < end && !(t[i + 2].upper is "CURRENT_USER" | "SESSION_USER" | "CURRENT_ROLE") {
+                let _ = rf_relation_path(t, i + 2, end, rules, mut out)
+            }
+        } else if t[i].word("SET") {
+            rf_pg_setting(t, i + 1, end, rules, mut out)
+        } else if t[kind].word("DOMAIN") && t[i].word("CONSTRAINT") && t[i + 1].ident() {
+            rf_candidate(t[i + 1], .Other, rules, mut out)
+        }
+    }
+}

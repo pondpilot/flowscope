@@ -1,0 +1,96 @@
+namespace flowscope
+
+test "BigQuery table hints, AT and all FOR time forms retain the physical source and alias" {
+    for source in [
+        "src @1 @{h=(SELECT x FROM bounds)} AS s",
+        "src @1 AT (branch=>'prod', ts=>(SELECT x FROM bounds)) s",
+        "src s FOR SYSTEM_TIME AS OF (SELECT x FROM bounds)",
+        "src AS s FOR SYSTEM TIME AS OF (SELECT x FROM bounds)",
+        "src s FOR TIMESTAMP AS OF (SELECT x FROM bounds)",
+        "src AS s FOR VERSION AS OF (SELECT x FROM bounds)",
+        "f(TABLE src) @{h=(SELECT x FROM bounds)} AS s",
+    ] {
+        let sql = "SELECT s.* FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a", "b"]
+        let reads = ctx.tracker.consumed.map { r => r.canonical.clone() }
+        assert reads.len() == 2 && reads.contains("src") && reads.contains("bounds")
+        assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "src", "b", "b")
+        assert !query_source_flow(ctx, "bounds", "x", "a")
+    }
+}
+
+test "BigQuery hints on value tables and pipe calls preserve generated aliases and offsets" {
+    for body in ["UNNEST(s.a) @2 AS elem", "UNNEST(s.a AS elem) @{phase=1}", "s.a @1 AS elem"] {
+        let sql = "SELECT elem, pos FROM src s CROSS JOIN $body WITH OFFSET AS pos"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["elem", "pos"]
+        assert query_source_flow(ctx, "src", "a", "elem")
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("src.pos") || n.qualified_name == .Some("src.elem") }
+    }
+    let sql = "FROM src |> CALL f(TABLE side) @{h=(SELECT x FROM bounds)} AS a |> CROSS JOIN a.items AS item"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src","side"]
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","side","bounds"]
+}
+
+test "BigQuery alias completion sees through hints on joins, paths, arrays and CTEs" {
+    for sql in [
+        "SELECT u.| FROM users @1 AT (branch=>'main') AS u",
+        "SELECT u.| FROM orders o LEFT JOIN @{method=1} users @2 AS u ON u.id=o.id",
+        "BEGIN @2 SELECT u.| FROM users @1 u; END;",
+    ] { assert items_scoped_names("bigquery", sql) == ["email","id"] }
+    let names = items_scoped_names("bigquery", "SELECT el| FROM users u, UNNEST(u.id) @1 AS elem WITH OFFSET AS elem_pos")
+    assert names.contains("elem") && names.contains("elem_pos")
+    let sql = "@1 WITH q AS (SELECT @1 id AS answer FROM users) SELECT q.| FROM q"
+    assert items_scoped_names("bigquery", sql) == ["answer"]
+}
+
+test "BigQuery DML source and destination versions are separate from aliases and query columns" {
+    let version = "AT (ts=>(SELECT x FROM bounds))"
+    for (sql, inputs) in [
+        ("UPDATE dst@1 $version d SET x=s.x FROM src @2 AS s WHERE d.id=s.id", ["dst","src"]),
+        ("DELETE FROM dst@1 $version d USING src @2 AS s WHERE d.id=s.id", ["dst","src"]),
+        ("MERGE dst $version d USING src@2 AT (branch=>'main') s ON d.id=s.id WHEN MATCHED THEN DELETE", ["dst","src"]),
+        ("MERGE dst d USING src@2 $version s ON d.id=s.id WHEN MATCHED THEN DELETE", ["dst","src"]),
+        ("INSERT dst@1 $version (x) SELECT a FROM src", ["dst","src"]),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == inputs
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.tracker.produced.contains("dst")
+        assert ctx.tracker.consumed.filter { c => c.canonical == "bounds" }.len() == 1
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "dst")))
+        if parsed[0].kind != "INSERT" {
+            assert ctx.table_aliases.lookup("d") == .Some("dst") && ctx.table_aliases.lookup("s") == .Some("src")
+        }
+    }
+}
+
+test "BigQuery TABLE operands keep version reads outside wildcards and qualified bindings" {
+    for sql in [
+        "TABLE src AT (ts=>(SELECT x FROM bounds))",
+        "TABLE src AT (ts=>(SELECT x FROM bounds)) |> SELECT src.*",
+        "TABLE (src AT (ts=>(SELECT x FROM bounds)) ORDER BY a)",
+        "TABLE f(TABLE src) @{h=(SELECT x FROM bounds)} AS q |> SELECT q.*",
+        "TABLE f(TABLE src AT (ts=>(SELECT x FROM bounds))) AS q |> SELECT q.*",
+        "SELECT q.* FROM f(TABLE g(TABLE src) @{h=(SELECT x FROM bounds)}) AS q",
+        "SELECT q.* FROM f(TABLE g(TABLE src AT (ts=>(SELECT x FROM bounds)))) AS q",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a","b"]
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src","bounds"]
+        assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "src", "b", "b")
+        assert !query_source_flow(ctx, "bounds", "x", "a")
+    }
+    let sql = "TABLE src AT (ts=>(SELECT x FROM bounds)) |> CROSS JOIN src.arr AS item"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+}

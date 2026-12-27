@@ -1,0 +1,168 @@
+namespace flowscope
+
+test "AL02 finds the common source after all multi-table INSERT branches" {
+    let sql = "INSERT ALL INTO t (x) VALUES (a) INTO u (y) VALUES (b) WITH q AS (SELECT 1 a, 2 b FROM dual) SELECT * FROM q"
+    let code = "LINT_AL_002"
+    let issues = lint_test_findings(sql, "oracle", code)?
+    assert issues.len() == 2
+    assert rf_test_fix(sql, issues, code) == sql.replace("1 a, 2 b", "1 AS a, 2 AS b")
+    assert lint_test_findings(sql.replace("1 a, 2 b", "1 AS a, 2 AS b"), "oracle", code)?.is_empty()
+    let shared = "FROM (SELECT * FROM src) in1 INSERT INTO tbl1 SELECT id INSERT INTO tbl2 SELECT id"
+    assert al_test(shared, "hive", code).is_empty()
+    assert al_test(shared, "hive", "LINT_AL_001").len() == 1
+    assert al_test(shared, "hive", "LINT_AL_004").is_empty()
+}
+
+test "Aliases in SQL procedure bodies use the bounds of individual queries" {
+    let cursor = "DECLARE CURSOR c IS SELECT a, b+2 adjusted FROM t; BEGIN OPEN cv FOR SELECT s.a, b FROM s; END;"
+    let aliases = lint_test_findings(cursor, "oracle", "LINT_AL_002")?
+    assert aliases.len() == 1 && al_test_fix(cursor, aliases[0]) == cursor.replace("2 adjusted", "2 AS adjusted")
+    let references = lint_test_findings(cursor, "oracle", "LINT_RF_003")?
+    assert references.len() == 2 && rf_test_fix(cursor, references, "LINT_RF_003") == cursor.replace("s.a, b", "s.a, s.b")
+    let literal = "BEGIN EXECUTE IMMEDIATE 'SELECT a, b+2 adjusted FROM t'; END;"
+    assert lint_test_findings(literal, "oracle", "LINT_AL_002")?.is_empty()
+    let pg = "CREATE PROCEDURE f() LANGUAGE sql BEGIN ATOMIC SELECT x.id FROM t x; SELECT y.id FROM t y; END;"
+    assert lint_test_findings(pg, "postgres", "LINT_AL_001")?.len() == 2
+    let quoted = "CREATE PROCEDURE f() LANGUAGE sql AS $$ SELECT x.id FROM t x; $$"
+    assert lint_test_findings(quoted, "postgres", "LINT_AL_001")?.is_empty()
+}
+
+test "AL03 and RF02 see query scopes inside utility statements" {
+    for (dialect, sql) in [
+        ("redshift", "PREPARE p AS SELECT a*2, a+3 FROM t"),
+        ("athena", "USING EXTERNAL FUNCTION simple(input VARCHAR) RETURNS VARCHAR LAMBDA 'test' SELECT simple(a), simple(b) FROM t"),
+        ("flink", "EXPLAIN PLAN_ADVICE SELECT avg(a), count(b) FROM t"),
+    ] {
+        assert lint_test_findings(sql, dialect, "LINT_AL_003")?.len() == 2
+    }
+    let cursor = "DECLARE mycursor CURSOR FOR SELECT a FROM x, y"
+    assert lint_test_findings(cursor, "redshift", "LINT_RF_002")?.len() == 1
+}
+
+test "AL04 excludes mutation targets from the aliases inherited by a SELECT" {
+    let code = "LINT_AL_004"
+    let sel = "SELECT id FROM items WHERE id IN (SELECT id FROM items)"
+    assert al_test("UPDATE items SET x=1 WHERE id IN (SELECT id FROM items)", "mysql", code).is_empty()
+    assert al_test("UPDATE items SET x=1 WHERE id IN ($sel)", "mysql", code).len() == 1
+    assert al_test("SELECT * FROM VALUES 1, VALUES 2", "sparksql", code).is_empty()
+    let merge = "MERGE INTO a USING (SELECT 1 AS x) AS b USING (x) WHEN MATCHED THEN DELETE"
+    assert al_test(merge, "duckdb", "LINT_AL_001").is_empty()
+    let hints = "MERGE t WITH (ROWLOCK) tgt USING s src ON tgt.id=src.id WHEN MATCHED THEN DELETE;"
+    assert al_test(hints, "mssql", "LINT_AL_001").len() == 2
+}
+
+test "AL01 anchors alias expressions including their output columns without growing the edit" {
+    let code = "LINT_AL_001"
+    let prefix = "SELECT '🐟', * FROM (VALUES (1, 2)) "
+    for (dialect, name) in [("sparksql", "(a, b)"), ("sparksql", "v (a, b)"), ("mssql", "cities(id,name)"),
+        ("postgres", "v /* outputs */ (first_col,\nsecond_col)")] {
+        let sql = "$prefix$name WHERE 1=1"
+        let found = lint_test_findings(sql, dialect, code)?
+        assert found.len() == 1
+        assert found[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + name.len() })
+        assert al_test_fix(sql, found[0]) == "${prefix}AS $name WHERE 1=1"
+    }
+    let explicit = "${prefix}AS v (a, b)"
+    let config = r#"{"aliasing.table":{"aliasing":"implicit"}}"#
+    let found = lint_test_findings(explicit, "sparksql", code, config)?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 2 })
+    assert al_test_fix(explicit, found[0]) == "${prefix}v (a, b)"
+}
+
+test "DuckDB trailing FROM commas and sampling preserve the projection boundary" {
+    for source in ["FROM q, s SELECT a", "FROM q, s, SELECT a"] {
+        assert al_test(source, "duckdb", "LINT_AL_001").is_empty()
+        let issues = rf_test(source, "duckdb", "{}")?
+        assert issues.len() == 1 && issues[0].code == "LINT_RF_002"
+        assert issues[0].span == .Some(Span { start: source.len() - 1, end: source.len() })
+    }
+    let query = "FROM q, s, SELECT q.k, s.v result_name"
+    let columns = al_test(query, "duckdb", "LINT_AL_002")
+    assert columns.len() == 1 && al_test_fix(query, columns[0]) == "FROM q, s, SELECT q.k, s.v AS result_name"
+    let sampled = "SELECT * FROM t TABLESAMPLE reservoir(20%), s WHERE t.i=s.i USING SAMPLE reservoir(20%)"
+    assert al_test(sampled, "duckdb", "LINT_AL_001").is_empty()
+    let checks = rf_test(sampled, "duckdb", "{}")?
+    assert checks.len() == 1 && checks[0].span == .Some(Span { start: 7, end: 8 })
+    assert rf_test("FROM q USING SAMPLE 10% SELECT city, count(*) GROUP BY city", "duckdb", "{}")?.is_empty()
+}
+
+test "AL01 and AL03 visit adjacent T-SQL statements without treating routine headers or strings as queries" {
+    for sql in [
+        "CREATE PROCEDURE p AS BEGIN SELECT a.id FROM t a; SELECT b.id FROM u b; END",
+        "CREATE PROCEDURE p AS IF @x = 1 BEGIN SELECT a.id FROM t a END ELSE BEGIN SELECT b.id FROM u b END",
+        "CREATE PROCEDURE p AS SELECT a.id FROM t a SELECT b.id FROM u b",
+    ] {
+        let refs = lint_test_findings(sql, "mssql", "LINT_AL_001")?
+        assert refs.len() == 2
+        assert rf_test_fix(sql, refs, "LINT_AL_001") == sql.replace("t a", "t AS a").replace("u b", "u AS b")
+    }
+    let proc = "CREATE PROCEDURE p @id AS INT WITH EXECUTE AS OWNER AS BEGIN SET @b = (SELECT x.val FROM t x); IF @id IS NULL BEGIN SELECT @one, @two; END; END"
+    assert al_test(proc, "mssql", "LINT_AL_001").len() == 1
+    assert al_test(proc, "mssql", "LINT_AL_003").len() == 2
+    let inline = "CREATE FUNCTION f() RETURNS TABLE AS RETURN (SELECT x.a, 1 c FROM t x)"
+    assert al_test(inline, "mssql", "LINT_AL_002").len() == 1
+    let scalar = "CREATE FUNCTION f() RETURNS INT AS BEGIN DECLARE @n INT = 1 SELECT @n = SUM(x.a) FROM t x RETURN @n END"
+    assert al_test(scalar, "mssql", "LINT_AL_001").len() == 1
+    let branch = "IF NOT EXISTS (SELECT 1 FROM [#has snow]) THROW 51000, 'Missing table', 1"
+    assert lint_test_findings(branch, "mssql", "LINT_RF_005")?.len() == 1
+    let message = "CREATE PROCEDURE p AS BEGIN PRINT 'SELECT 1, 2 FROM t x'; END"
+    assert al_test(message, "mssql", "LINT_AL_003").is_empty()
+}
+
+test "AL03 and RF04 follow BigQuery blocks and Spark query return values" {
+    for (dialect, sql) in [
+        ("bigquery", "BEGIN INSERT INTO t SELECT 1, CASE WHEN n=1 THEN 1 END; END"),
+        ("sparksql", "SET VAR (a,b) = (SELECT 1,2)"),
+        ("sparksql", "CREATE FUNCTION f() RETURNS TABLE (k INT, v INT) RETURN SELECT 1,2"),
+    ] {
+        assert al_test(sql, dialect, "LINT_AL_003").len() == 2
+    }
+    let f = "CREATE FUNCTION f() RETURNS TIMESTAMP LANGUAGE SQL RETURN SELECT MAX(time) AS time FROM my_table"
+    assert lint_test_findings(f, "databricks", "LINT_RF_004")?.len() == 1
+    let dynamic = "BEGIN EXECUTE IMMEDIATE 'SELECT 1, 2'; END;"
+    assert al_test(dynamic, "bigquery", "LINT_AL_003").is_empty()
+}
+
+test "AL03 and RF06 see Snowflake pipe transformations and leave locations and file formats alone" {
+    for head in ["CREATE", "DEFINE"] {
+        let body = r#"PIPE "P" AS COPY INTO "T" FROM (SELECT "ID", CURRENT_TIMESTAMP FROM @mystage/events) FILE_FORMAT=(FORMAT_NAME='FILE.FORMAT')"#
+        let sql = "$head $body"
+        let refs = lint_test_findings(sql, "snowflake", "LINT_RF_006")?
+        assert refs.len() == 3 && rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+        assert al_test(sql, "snowflake", "LINT_AL_003").len() == 1
+    }
+    let refresh = "CREATE DYNAMIC TABLE dt (id NUMBER) REFRESH USING (MERGE INTO SELF AS target USING (SELECT id FROM s) AS origin ON target.id=origin.id WHEN MATCHED THEN DELETE)"
+    assert lint_test_findings(refresh, "snowflake", "LINT_RF_004")?.len() == 1
+}
+
+test "psql buffer commands keep the following alias in document coordinates" {
+    let sql = "SELECT 1 \\gset result_\nSELECT x.a FROM t x \\gset prefix"
+    let refs = lint_test_findings(sql, "postgres", "LINT_AL_001")?
+    let start = "SELECT 1 \\gset result_\nSELECT x.a FROM t ".len()
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start, end: start + 1 })
+    let fixed = fix_sql(sql, "postgres", lint_test_selection("LINT_AL_001")?, FixOptions {})
+    assert fixed.sql == sql.replace("t x", "t AS x")
+}
+
+test "Implicit aliases in embedded and scalar queries stay within the query body" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL02":{"aliasing":"implicit"}}}"#)?
+    for (dialect, sql) in [
+        ("ansi", "INSERT INTO dst ((SELECT x AS label FROM src))"),
+        ("clickhouse", "WITH (SELECT 1 AS label) AS score SELECT score"),
+        ("duckdb", "COPY (SELECT 42 AS label) TO 'out.csv' (HEADER)"),
+        ("duckdb", "SET VARIABLE files = (SELECT list(path) AS label FROM paths)"),
+        ("duckdb", "CREATE MACRO increment(x) AS (WITH q AS (SELECT x AS label) SELECT label + 1 FROM q)"),
+        ("duckdb", "UNPIVOT (SELECT 1 AS label) ON label"),
+        ("snowflake", "CREATE TASK load WAREHOUSE = wh AS INSERT INTO dst SELECT x AS label FROM src"),
+        ("snowflake", "DEFINE DYNAMIC TABLE dt TARGET_LAG = '1 DAY' WAREHOUSE = wh AS SELECT x AS label FROM src"),
+        ("sparksql", "DESCRIBE QUERY SELECT x AS label FROM src"),
+        ("bigquery", "ASSERT EXISTS (SELECT 1 AS label FROM t) AS 'assertion message'"),
+        ("bigquery", "CREATE TEMP FUNCTION f() AS ((SELECT 1 AS label))"),
+    ] {
+        let issues = al_test_config(sql, dialect, conf)
+        assert rf_test_count(issues, "LINT_AL_002") == 1
+        assert rf_test_fix(sql, issues, "LINT_AL_002") == sql.replace(" AS label", " label")
+    }
+    let message = "ASSERT TRUE AS 'SELECT 1 AS label FROM t'"
+    assert al_test_config(message, "bigquery", conf).is_empty()
+}

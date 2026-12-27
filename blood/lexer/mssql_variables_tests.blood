@@ -1,0 +1,56 @@
+namespace flowscope
+
+test "T-SQL variable prefixes stop before operators and statement separators" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT @,@@,@ü+1; SELECT (@@),@; SELECT 3"
+        let t = lex(sql, dialect)
+        assert t[1].text == "@" && t[2].text == "," && t[3].text == "@@" && t[4].text == ","
+        assert t[5].text == "@ü" && sql[t[5].start..t[5].end] == "@ü" && t[6].text == "+"
+        assert t[11].text == "@@" && t[12].text == ")" && t[14].text == "@" && t[15].text == ";"
+        lex_assert_split(sql, dialect, ["SELECT @,@@,@ü+1", "SELECT (@@),@", "SELECT 3"])
+        let op = lex("SET @v||=N'x'", dialect)
+        assert op[1].text == "@v" && op[2].text == "||=" && op[3].text == "N'x'"
+    }
+}
+
+test "T-SQL numbers stop before aliases and preserve binary line continuations" {
+    for dialect in ["mssql", "fabric"] {
+        let t = lex("1L, 1.5L, .4E-2L", dialect)
+        assert t.len() == 8 && t[0].text == "1" && t[3].text == "1.5" && t[6].text == ".4E-2"
+        for i in [1u64, 4u64, 7u64] { assert t[i].word("L") && t[i].start == t[i - 1].end }
+        check_val_accept("SELECT 1L, 1.5L, .4E-2L", dialect)
+        for (literal, alias) in [("0x5f", "_41"), ("0XAB", "XYZ"), ("0x", "gg"), ("0x", "_123")] {
+            let raw = "$literal$alias"
+            let binary = lex(raw, dialect)
+            assert binary.len() == 2 && binary[0].text == literal && binary[0].kind == "number"
+            assert binary[1].text == alias && binary[1].start == literal.len()
+            check_val_accept("SELECT $raw, a.xyz FROM src a", dialect)
+            assert (try parse_sql_with_dialect("SELECT ($raw)", dialect)).is_err()
+            assert (try parse_sql_with_dialect("SELECT $raw AS v", dialect)).is_err()
+        }
+        for sql in ["SELECT 1L AS x", "PRINT 1L", "SELECT f(1L)", "REVERT WITH COOKIE = 1L"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+        for value in ["1E", "1.e+", ".1e-", r"$1e", "£1e-", "0xA\\\nB", "0X\\\r\n01\\\rff"] {
+            let parts = lex(value, dialect)
+            assert parts.len() == 1 && parts[0].kind == "number" && parts[0].text == value
+            check_val_accept("SELECT f($value) AS v", dialect)
+        }
+        assert (try parse_sql_with_dialect("SELECT 0x1\\ \n2", dialect)).is_err()
+    }
+}
+
+test "T-SQL money preserves spaces before the sign and the complete exponent" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = r"SELECT $  -1.05e-3, € 1, £ +4.56E5, $2e6"
+        let t = lex(sql, dialect)
+        assert t.len() == 8
+        assert t[1].text == r"$  -1.05e-3" && t[3].text == "€ 1"
+        assert t[5].text == "£ +4.56E5" && t[7].text == r"$2e6"
+        for i in [1u64, 3u64, 5u64, 7u64] {
+            assert t[i].kind == "number" && sql[t[i].start..t[i].end] == t[i].text
+        }
+        check_val_accept(sql, dialect)
+        assert (try parse_sql_with_dialect(r"SELECT $ + 1", dialect)).is_err()
+    }
+}

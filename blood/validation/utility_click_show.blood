@@ -1,0 +1,152 @@
+namespace flowscope
+
+priv fn val_click_show_filter(mut p: ValParser, where_clause: bool) fails { ValError } {
+    let negate = val_take(mut p, "NOT")
+    if negate || (val_key(p) is "LIKE" | "ILIKE") {
+        if !val_take(mut p, "ILIKE") { val_need(mut p, "LIKE")? }
+        val_query_string(mut p)?
+    } else if where_clause && val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "LIMIT") { val_expr(mut p)? }
+}
+
+priv fn val_click_show_columns(mut p: ValParser, columns: bool) fails { ValError } {
+    p.i += 1
+    if !val_take(mut p, "IN") { val_need(mut p, "FROM")? }
+    val_click_identifier(mut p)?
+    if val_take(mut p, ".") { val_click_identifier(mut p)? }
+    else if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_click_identifier(mut p)? }
+    if columns { val_click_show_filter(mut p, true)? }
+    else if val_take(mut p, "WHERE") { val_expr(mut p)? }
+}
+
+priv fn val_click_show_tail(p: ValParser) -> bool {
+    (val_key(p) is "" | ";" | ")" | "FORMAT" | "SETTINGS") ||
+        (val_has_pair(p, "INTO", "OUTFILE")) ||
+        (val_has_pair(p, "PARALLEL", "WITH"))
+}
+
+priv fn val_click_show_grants(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FOR") { val_click_principals(mut p, true, false)? }
+    let final = val_take(mut p, "FINAL")
+    let _ = val_pair(mut p, "WITH", "IMPLICIT")
+    if !final { let _ = val_take(mut p, "FINAL") }
+}
+
+priv fn val_click_show_policy(mut p: ValParser, create: bool) fails { ValError } {
+    let masking = val_matches(p, "MASKING")
+    let bare = val_matches(p, "POLICY")
+    if val_key(p) is "ROW" | "MASKING" { p.i += 1 }
+    let singular = create && val_take(mut p, "POLICY")
+    if !singular { val_need(mut p, "POLICIES")? }
+    let name = !val_click_show_tail(p) && !val_matches(p, "ON")
+    if name { val_clickhouse_access_name(mut p)? }
+    if name && !create { return }
+    let multiple = name && !masking && val_matches(p, ",")
+    if multiple {
+        while val_take(mut p, ",") { val_clickhouse_access_name(mut p)? }
+        val_need(mut p, "ON")?
+    } else if !val_take(mut p, "ON") {
+        if singular && !name && !bare { fail val_expected(p, "a policy name or ON") }
+        return
+    }
+    val_click_scope(mut p, false, false)?
+    if !create || !name || masking || multiple { return }
+    // The list may vary its targets or repeat name ON target pairs.
+    let pairs = val_at(p.t, p.i + 2) == "ON"
+    while val_take(mut p, ",") {
+        if pairs { val_clickhouse_access_name(mut p)?; val_need(mut p, "ON")? }
+        val_click_scope(mut p, false, false)?
+    }
+}
+
+priv fn val_click_show_names(mut p: ValParser) fails { ValError } {
+    val_clickhouse_access_name(mut p)?
+    while val_take(mut p, ",") { val_clickhouse_access_name(mut p)? }
+}
+
+priv fn val_click_show_create(mut p: ValParser) fails { ValError } {
+    if (val_key(p) is "ROW" | "MASKING") && (val_next(p) is "POLICY" | "POLICIES") ||
+        (val_key(p) is "POLICY" | "POLICIES") {
+        val_click_show_policy(mut p, true)?
+        return
+    }
+    if val_matches(p, "SETTINGS") && (val_next(p) is "PROFILE" | "PROFILES") {
+        p.i += 1
+        let single = val_take(mut p, "PROFILE")
+        if !single { p.i += 1 }
+        if single || !val_click_show_tail(p) { val_click_show_names(mut p)? }
+        return
+    }
+    if val_key(p) is "USER" | "USERS" | "ROLE" | "ROLES" | "PROFILE" | "PROFILES" | "QUOTA" | "QUOTAS" {
+        let user = val_key(p) is "USER" | "USERS"
+        let role = val_key(p) is "ROLE" | "ROLES"
+        p.i += 1
+        if !val_click_show_tail(p) {
+            if user || role { val_click_principal_list(mut p, user, false)? }
+            else { val_click_show_names(mut p)? }
+        }
+        return
+    }
+    if val_has_pair(p, "TEMPORARY", "DATABASE") { p.i += 1 }
+    val_click_properties(mut p)?
+}
+
+priv fn val_click_show_body(mut p: ValParser) fails { ValError } {
+    let extended = val_take(mut p, "EXTENDED")
+    let full = val_take(mut p, "FULL")
+    if val_key(p) is "COLUMNS" | "FIELDS" { val_click_show_columns(mut p, true)?; return }
+    if !full && (val_key(p) is "INDEX" | "INDEXES" | "INDICES" | "KEYS") {
+        val_click_show_columns(mut p, false)?
+        return
+    }
+    if extended { fail val_expected(p, "columns or indexes") }
+    if val_matches(p, "TEMPORARY") && (val_next(p) is "TABLES" | "DICTIONARIES") { p.i += 1 }
+    if val_key(p) is "TABLES" | "DICTIONARIES" {
+        p.i += 1
+        if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_click_identifier(mut p)? }
+        val_click_show_filter(mut p, true)?
+        return
+    }
+    if val_key(p) is "DATABASES" | "CLUSTERS" | "MERGES" {
+        p.i += 1
+        val_click_show_filter(mut p, false)?
+        return
+    }
+    if val_pair(mut p, "FILESYSTEM", "CACHES") { return }
+    if val_take(mut p, "CLUSTER") { val_clickhouse_access_name(mut p, "a non-empty cluster name")?; return }
+    if !full && val_pair(mut p, "SETTINGS", "PROFILES") { return }
+    if val_key(p) is "CHANGED" | "SETTINGS" {
+        let _ = val_take(mut p, "CHANGED")
+        val_need(mut p, "SETTINGS")?
+        if !val_take(mut p, "ILIKE") { val_need(mut p, "LIKE")? }
+        val_query_string(mut p)?
+        return
+    }
+    if full { fail val_expected(p, "a SHOW FULL object type") }
+    match val_key(p) {
+        "CREATE" => { p.i += 1; val_click_show_create(mut p)? },
+        "TABLE" | "VIEW" | "DICTIONARY" | "DATABASE" | "TEMPORARY" => val_click_properties(mut p)?,
+        "FUNCTIONS" => {
+            p.i += 1
+            if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") { val_query_string(mut p)? }
+        },
+        "SETTING" => {
+            p.i += 1
+            if val_kind(p, "string") { fail val_expected(p, "a setting name") }
+            val_ident(mut p)?
+        },
+        "GRANTS" => { p.i += 1; val_click_show_grants(mut p)? },
+        "ROW" | "MASKING" | "POLICIES" => val_click_show_policy(mut p, false)?,
+        "CURRENT" | "ENABLED" => {
+            if !val_pair(mut p, "CURRENT", "QUOTA") { p.i += 1; val_need(mut p, "ROLES")? }
+        },
+        "PROCESSLIST" | "ACCESS" | "PRIVILEGES" | "USERS" | "ROLES" | "QUOTA" | "QUOTAS" | "PROFILES" => p.i += 1,
+        _ => fail val_expected(p, "a ClickHouse SHOW object type"),
+    }
+}
+
+priv fn val_click_show(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_click_show_body(mut p)?
+    val_click_output(mut p)?
+}

@@ -1,0 +1,155 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMssqlResource { Pool, External, Group, Classifier }
+
+priv fn val_mssql_resource(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    if verb == "ALTER" && val_pair(mut p, "RESOURCE", "GOVERNOR") {
+        if val_take(mut p, "DISABLE") || val_take(mut p, "RECONFIGURE") || val_pair(mut p, "RESET", "STATISTICS") {
+            return true
+        }
+        val_need(mut p, "WITH")?
+        val_need(mut p, "(")?
+        val_need(mut p, "CLASSIFIER_FUNCTION")?
+        val_need(mut p, "=")?
+        if !val_take(mut p, "NULL") { val_mssql_local_name(mut p)? }
+        val_need(mut p, ")")?
+        return true
+    }
+    let kind: ValMssqlResource = if val_pair(mut p, "RESOURCE", "POOL") { .Pool }
+        else if val_triple(mut p, "EXTERNAL", "RESOURCE", "POOL") { .External }
+        else if val_pair(mut p, "WORKLOAD", "GROUP") { .Group }
+        else if verb != "ALTER" && val_pair(mut p, "WORKLOAD", "CLASSIFIER") { .Classifier }
+        else { return false }
+    val_mssql_source_ident(mut p)?
+    if verb == "DROP" { return true }
+    if kind == .Classifier || val_matches(p, "WITH") {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "(")?
+        let seen = Set.new<str>()
+        loop {
+            // The original RESOURCE POOL list permits repeated settings.
+            if kind != .Pool && !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct resource option") }
+            if kind is .Pool | .External { val_mssql_pool_option(mut p, kind == .External)? }
+            else { val_mssql_workload_option(mut p, kind == .Classifier)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if kind == .Group && val_take(mut p, "USING") {
+        let external = val_take(mut p, "EXTERNAL")
+        val_mssql_source_ident(mut p)?
+        if val_take(mut p, ",") {
+            if !external { val_need(mut p, "EXTERNAL")? }
+            val_mssql_source_ident(mut p)?
+        }
+    }
+    true
+}
+
+// Resource pools group the ranges. PROCESS AFFINITY takes the same
+// integer ranges directly, and AUTO never applies to NUMANODE.
+priv fn val_mssql_affinity(mut p: ValParser, kind: view str, grouped: bool) fails { ValError } {
+    let numa = val_take(mut p, "NUMANODE")
+    if !numa { val_need(mut p, kind)? }
+    val_need(mut p, "=")?
+    if !numa && val_take(mut p, "AUTO") { return }
+    val_mssql_ranges(mut p, true, grouped)?
+}
+
+priv fn val_mssql_pool_option(mut p: ValParser, external: bool) fails { ValError } {
+    if val_matches(p, "AFFINITY") && !val_next_is(p, "=") {
+        p.i += 1
+        val_mssql_affinity(mut p, val_choice(external, "CPU", "SCHEDULER"), true)?
+        return
+    }
+    let key = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "resource pool option") }
+    p.i += 1
+    val_need(mut p, "=")?
+    match p.t[key].upper {
+        "MIN_CPU_PERCENT" | "MIN_MEMORY_PERCENT" | "MIN_IO_PERCENT" if !external => {
+            let _ = val_mssql_bounded_integer(mut p, 0, 100)?
+        },
+        "MAX_CPU_PERCENT" | "MAX_MEMORY_PERCENT" => { let _ = val_mssql_bounded_integer(mut p, 1, 100)? },
+        "CAP_CPU_PERCENT" | "CAP_IO_PERCENT" | "MAX_IO_PERCENT" | "TARGET_MEMORY_PERCENT" if !external => {
+            let _ = val_mssql_bounded_integer(mut p, 1, 100)?
+        },
+        "AFFINITY" => val_mssql_integer(mut p)?,
+        "MIN_IOPS_PER_VOLUME" | "MAX_IOPS_PER_VOLUME" if !external => val_mssql_integer(mut p)?,
+        "MAX_PROCESSES" if external => val_mssql_integer(mut p)?,
+        _ => {
+            p.i = key
+            fail val_expected(p, "resource pool option")
+        },
+    }
+}
+
+priv fn val_mssql_workload_option(mut p: ValParser, classifier: bool) fails { ValError } {
+    let key = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "workload option") }
+    p.i += 1
+    val_need(mut p, "=")?
+    match p.t[key].upper {
+        "IMPORTANCE" => {
+            if !(val_key(p) is "LOW" | "BELOW_NORMAL" | "NORMAL" | "MEDIUM" | "ABOVE_NORMAL" | "HIGH") {
+                fail val_expected(p, "an importance level")
+            }
+            p.i += 1
+        },
+        "WORKLOAD_GROUP" | "MEMBERNAME" | "WLM_CONTEXT" | "WLM_LABEL" if classifier => val_mssql_text(mut p)?,
+        "START_TIME" | "END_TIME" if classifier => {
+            let start = p.i
+            val_mssql_text(mut p)?
+            if !val_mssql_workload_time(p.t[start].upper) {
+                p.i = start
+                fail val_expected(p, "an hour and two-digit minute")
+            }
+        },
+        "REQUEST_MAX_CPU_TIME_SEC" | "REQUEST_MEMORY_GRANT_TIMEOUT_SEC" | "GROUP_MAX_REQUESTS" |
+        "QUERY_EXECUTION_TIMEOUT_SEC" | "REQUEST_MAX_MEMORY_GRANT_PERCENT" | "GROUP_MIN_MEMORY_PERCENT" |
+        "MIN_PERCENTAGE_RESOURCE" | "CAP_PERCENTAGE_RESOURCE" | "MAX_DOP" | "REQUEST_MAX_RESOURCE_GRANT_PERCENT" |
+        "REQUEST_MIN_RESOURCE_GRANT_PERCENT" if !classifier => {
+            let start = p.i
+            val_mssql_numeric(mut p, true)?
+            if !val_mssql_workload_number(p.t[key].upper, p.t[start].text) {
+                p.i = start
+                fail val_expected(p, "a workload value in range")
+            }
+        },
+        _ => {
+            p.i = key
+            fail val_expected(p, "workload option")
+        },
+    }
+}
+
+// ScriptDom checks percentage and MAX_DOP bounds on INT literals. It
+// checks fractional grant sizes on decimal and real literals separately.
+priv fn val_mssql_workload_number(key: view str, text: view str) -> bool {
+    let n = std.num.parse_u64(text) ?? 2147483648
+    if n <= 2147483647 {
+        return match key {
+            "MAX_DOP" => n <= 64,
+            "CAP_PERCENTAGE_RESOURCE" => n > 0 && n <= 100,
+            "REQUEST_MAX_MEMORY_GRANT_PERCENT" | "GROUP_MIN_MEMORY_PERCENT" | "MIN_PERCENTAGE_RESOURCE" => n <= 100,
+            _ => true,
+        }
+    }
+    let amount = std.num.parse_f64(text) ?? -1.0
+    if amount < 0.0 || amount > 7.922816251426434e28 { return false }
+    if !(key is "REQUEST_MIN_RESOURCE_GRANT_PERCENT" | "REQUEST_MAX_RESOURCE_GRANT_PERCENT") { return true }
+    if amount < 0.75 || amount > 100.0 { return false }
+    let quarters = amount * 4.0
+    key == "REQUEST_MAX_RESOURCE_GRANT_PERCENT" || quarters == quarters.trunc()
+}
+
+priv fn val_mssql_workload_time(raw: view str) -> bool {
+    let first: u64 = if raw.starts_with("N'") { 2 } else { 1 }
+    if raw.len() < first + 5 || raw.len() > first + 6 { return false }
+    let split = raw.len() - 4
+    if raw.byte(split) != ':' { return false }
+    let hour = std.num.parse_u64(raw[first..split]) ?? 24
+    let minute = std.num.parse_u64(raw[split + 1..raw.len() - 1]) ?? 60
+    hour < 24 && minute < 60
+}

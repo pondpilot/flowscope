@@ -2,43 +2,166 @@ namespace flowscope
 
 priv fn val_create(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "sqlite" { val_sqlite_create(mut p)?; return }
+    if p.dialect == "materialize" && val_materialize_create(mut p)? { return }
+    if (p.dialect is "doris" | "starrocks") && val_pair(mut p, "ROUTINE", "LOAD") {
+        val_olap_routine_load(mut p)?
+        return
+    }
+    if p.dialect == "vertica" && val_vertica_create(mut p)? { return }
+    if p.dialect == "exasol" && val_exasol_create(mut p)? { return }
+    if p.dialect == "oracle" && val_oracle_create(mut p)? { return }
+    if p.dialect == "greenplum" && val_greenplum_create(mut p)? { return }
     if p.dialect == "snowflake" && val_snow_create(mut p)? { return }
+    if p.dialect == "clickhouse" { val_clickhouse_create(mut p)?; return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_create(mut p)?; return }
     // Validation needs the individual prefixes in grammar order. Classification
     // can skip them as a group once the statement has parsed successfully.
     let replace = val_pair(mut p, "OR", "REPLACE")
-    let _ = val_pair(mut p, "OR", "ALTER")
-    let mssql_trigger = p.dialect == "mssql" && !replace && val_key(p) == "TRIGGER"
-    let _ = val_take(mut p, "LOCAL")
-    let _ = val_take(mut p, "GLOBAL")
-    let _ = val_take(mut p, "TRANSIENT")
-    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+    if (dialect_family(p.dialect) is "postgres" | "ansi") && val_create_standalone(mut p, replace)? { return }
+    let modifiers = p.i
+    if val_in_family(p, "mssql") {
+        if replace || (val_key(p) is "TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "TRANSIENT" | "UNLOGGED") {
+            fail val_expected(p, "a SQL Server object type after CREATE")
+        }
+        if val_pair(mut p, "OR", "ALTER") &&
+            !(val_key(p) is "PROC" | "PROCEDURE" | "VIEW" | "FUNCTION" | "TRIGGER") {
+            fail val_expected(p, "a procedure, view, function or trigger after CREATE OR ALTER")
+        }
+    } else if !(p.dialect is "postgres" | "bigquery") { let _ = val_pair(mut p, "OR", "ALTER") }
+    let spark = val_in_family(p, "databricks")
+    if p.dialect == "databricks" && !replace && val_databricks_object(mut p, "CREATE")? { return }
+    let refresh = spark && val_pair(mut p, "OR", "REFRESH")
+    if !replace && val_in_family(p, "mssql") && val_mssql_create_object(mut p)? { return }
+    if ((p.dialect is "teradata" | "generic") && (val_key(p) is "SET" | "MULTISET" | "VOLATILE")) ||
+        (p.dialect == "teradata" && val_has_pair(p, "GLOBAL", "TEMPORARY")) {
+        val_teradata_table_prefix(mut p)?
+        val_create_table(mut p)?
+        return
+    }
+    let temporary = if p.dialect == "postgres" { val_pg_create_prefix(mut p, replace)? }
+        else if p.dialect == "bigquery" { val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY") }
+        else {
+            let _ = val_take(mut p, "LOCAL")
+            let _ = val_take(mut p, "GLOBAL")
+            let _ = val_take(mut p, "TRANSIENT")
+            if p.dialect == "oracle" && val_next_is(p, "TEMPORARY") { let _ = val_take(mut p, "PRIVATE") }
+            val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+        }
+    if p.dialect == "bigquery" { val_bigquery_create(mut p, temporary, replace)?; return }
+    if p.dialect == "flink" && val_flink_create(mut p, temporary)? { return }
+    if spark {
+        let private = val_take(mut p, "PRIVATE")
+        let streaming = val_take(mut p, "STREAMING")
+        let live = val_take(mut p, "LIVE")
+        if (private || streaming || live || refresh) && !(val_key(p) is "TABLE" | "VIEW" | "MATERIALIZED") {
+            fail val_expected(p, "TABLE, VIEW or MATERIALIZED VIEW")
+        }
+    }
     let persistent = p.dialect == "duckdb" && val_take(mut p, "PERSISTENT")
-    val_create_view_params(mut p)?
-    if val_take(mut p, "EXTERNAL") {
+    if p.dialect == "duckdb" && val_duck_create(mut p, replace, modifiers)? { return }
+    let postgres = val_in_family(p, "postgres")
+    if postgres && !replace && !temporary && val_pg_create_object(mut p)? { return }
+    if p.dialect != "postgres" {
+        if postgres && !temporary && (val_next(p) is "TABLE" | "SEQUENCE") { let _ = val_take(mut p, "UNLOGGED") }
+        val_create_view_params(mut p)?
+    }
+    if p.dialect == "db2" && val_db2_alias(mut p, true)? { return }
+    if p.dialect == "redshift" && val_redshift_create(mut p)? { return }
+    if p.dialect == "oracle" {
+        let force = val_take(mut p, "FORCE") || val_pair(mut p, "NO", "FORCE") || val_take(mut p, "NOFORCE")
+        if !val_take(mut p, "NONEDITIONABLE") { let _ = val_take(mut p, "EDITIONABLE") }
+        if val_take(mut p, "EDITIONING") || force {
+            if !val_matches(p, "VIEW") { fail val_expected(p, "VIEW") }
+        }
+    }
+    if spark && val_take(mut p, "FLOW") {
+        val_spark_relation_name(mut p)?
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        val_need(mut p, "AS")?
+        if val_spark_flow(mut p, false)? { val_query(mut p, .ReadOnly)? }
+    } else if spark && val_take(mut p, "WIDGET") {
+        let choices = val_take(mut p, "DROPDOWN") || val_take(mut p, "COMBOBOX") || val_take(mut p, "MULTISELECT")
+        if !choices { val_need(mut p, "TEXT")? }
+        val_ident(mut p)?
+        val_need(mut p, "DEFAULT")?
+        val_ddl_quoted(mut p)?
+        if choices {
+            val_need(mut p, "CHOICES")?
+            val_query(mut p)?
+        }
+    } else if spark && (val_matches(p, "VOLUME") || (val_has_pair(p, "EXTERNAL", "VOLUME"))) {
+        let external = val_take(mut p, "EXTERNAL")
+        val_need(mut p, "VOLUME")?
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        if external {
+            val_need(mut p, "LOCATION")?
+            val_ddl_quoted(mut p)?
+        }
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+    } else if spark && val_take(mut p, "CATALOG") {
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        val_spark_database(mut p)?
+    } else if postgres && val_pair(mut p, "FOREIGN", "TABLE") {
+        val_pg_foreign_table(mut p)?
+    } else if val_take(mut p, "EXTERNAL") {
         val_need(mut p, "TABLE")?
         val_external_table(mut p)?
     } else if val_take(mut p, "TABLE") {
         val_create_table(mut p)?
-    } else if (val_key(p) is "VIEW" | "MATERIALIZED") || (val_key(p) == "SECURE" &&
-        (val_next(p) == "VIEW" || (val_next(p) == "MATERIALIZED" && val_at(p.t, p.i + 2) == "VIEW"))) {
+    } else if (val_key(p) is "VIEW" | "MATERIALIZED") || (postgres && val_matches(p, "RECURSIVE")) ||
+        (val_matches(p, "SECURE") && (val_next_is(p, "VIEW") ||
+            ((val_next(p) is "MATERIALIZED" | "RECURSIVE") && val_at(p.t, p.i + 2) == "VIEW"))) {
         let _ = val_take(mut p, "SECURE")
-        let _ = val_take(mut p, "MATERIALIZED")
+        let recursive = (postgres || p.dialect == "snowflake") && val_take(mut p, "RECURSIVE")
+        let materialized = val_take(mut p, "MATERIALIZED")
         val_need(mut p, "VIEW")?
-        val_create_view(mut p)?
-    } else if val_key(p) == "FUNCTION" || val_key(p) == "MACRO" {
+        val_create_view(mut p, materialized, recursive, temporary)?
+    } else if val_vendor_routine(mut p)? {
+        return
+    } else if val_matches(p, "FUNCTION") || val_matches(p, "MACRO") {
         val_create_function(mut p)?
-    } else if val_key(p) == "TRIGGER" || (val_key(p) == "CONSTRAINT" && val_next(p) == "TRIGGER") {
-        let _ = val_take(mut p, "CONSTRAINT")
-        if !(p.dialect is "generic" | "postgres" | "sqlite" | "mysql" | "mssql") {
+    } else if postgres && val_take(mut p, "AGGREGATE") {
+        val_pg_aggregate(mut p)?
+    } else if postgres && val_take(mut p, "STATISTICS") {
+        if p.dialect == "postgres" { val_pg_create_statistics(mut p)?; return }
+        val_if_not_exists(mut p)
+        if !val_matches(p, "ON") && !val_matches(p, "(") { val_name(mut p)? }
+        if val_matches(p, "(") { val_names(mut p)? }
+        val_need(mut p, "ON")?
+        val_expr_list(mut p)?
+        val_need(mut p, "FROM")?
+        val_name(mut p)?
+    } else if val_in_family(p, "mssql") && val_take(mut p, "STATISTICS") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "ON")?
+        val_mssql_object_name(mut p)?
+        val_mssql_index_keys(mut p, false, true)?
+        if val_take(mut p, "WHERE") { val_mssql_index_filter(mut p)? }
+        val_mssql_statistics_options(mut p, false)?
+    } else if p.dialect == "snowflake" && val_pair(mut p, "FILE", "FORMAT") {
+        val_snow_file_format(mut p, false)?
+    } else if val_matches(p, "TRIGGER") || (val_has_pair(p, "CONSTRAINT", "TRIGGER")) {
+        let constraint = val_take(mut p, "CONSTRAINT")
+        if !(dialect_family(p.dialect) is "generic" | "ansi" | "postgres" | "sqlite" | "mysql" | "mssql") {
             fail val_expected(p, "an object type after CREATE")
         }
         p.i += 1
-        val_create_trigger(mut p, mssql_trigger)?
+        val_create_trigger(mut p, constraint)?
     } else if val_take(mut p, "USER") {
         val_create_user(mut p)?
     } else if val_take(mut p, "POLICY") {
         val_ddl_policy(mut p, true)?
     } else if val_take(mut p, "DOMAIN") {
+        if postgres {
+            val_pg_object(mut p)?
+            let _ = val_take(mut p, "AS")
+            val_standalone_type(mut p)?
+            val_pg_domain_options(mut p)?
+            return
+        }
         val_name(mut p)?
         val_need(mut p, "AS")?
         val_type(mut p)?
@@ -48,22 +171,32 @@ priv fn val_create(mut p: ValParser) fails { ValError } {
     } else if val_take(mut p, "SECRET") {
         val_create_secret(mut p)?
         if temporary && persistent { fail val_expected(p, "TEMPORARY or PERSISTENT") }
+    } else if (p.dialect is "ansi" | "generic") && val_take(mut p, "MODEL") {
+        if !replace { val_if_not_exists(mut p) }
+        val_bigquery_model(mut p)?
+    } else if p.dialect == "generic" && val_take(mut p, "SEQUENCE") {
+        val_create_sequence(mut p)?
     } else if replace {
         fail val_expected(p, "[EXTERNAL] TABLE or [MATERIALIZED] VIEW or FUNCTION after CREATE OR REPLACE")
-    } else if val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX") {
+    } else if val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX") ||
+        (val_in_family(p, "mysql") && (val_pair(mut p, "FULLTEXT", "INDEX") ||
+            val_pair(mut p, "SPATIAL", "INDEX"))) ||
+        (p.dialect == "oracle" && val_pair(mut p, "BITMAP", "INDEX")) {
         val_index(mut p)?
     } else if val_take(mut p, "SEQUENCE") {
         val_create_sequence(mut p)?
-    } else if val_take(mut p, "DATABASE") {
+    } else if val_take(mut p, "DATABASE") || (spark && val_take(mut p, "NAMESPACE")) {
         val_create_database(mut p)?
     } else if val_take(mut p, "ROLE") {
         val_create_role(mut p)?
     } else if val_take(mut p, "PROCEDURE") {
+        if p.dialect == "generic" { val_if_not_exists(mut p) }
         val_name(mut p)?
         if val_take(mut p, "(") { val_procedure_params(mut p)? }
         if val_take(mut p, "LANGUAGE") { val_ident(mut p)? }
         val_need(mut p, "AS")?
-        val_body(mut p)?
+        if p.dialect == "generic" && val_kind(p, "string") { val_comment_value(mut p)? }
+        else { val_body(mut p)? }
     } else if val_take(mut p, "TYPE") {
         val_create_user_type(mut p)?
     } else if val_take(mut p, "VIRTUAL") {
@@ -72,13 +205,14 @@ priv fn val_create(mut p: ValParser) fails { ValError } {
         val_name(mut p)?
         val_need(mut p, "USING")?
         val_ident(mut p)?
-        if val_key(p) == "(" { val_names(mut p)? }
+        if val_matches(p, "(") { val_names(mut p)? }
     } else if val_take(mut p, "EXTENSION") {
         val_if_not_exists(mut p)
-        val_ident(mut p)?
-        if val_take(mut p, "WITH") {
-            if val_take(mut p, "SCHEMA") { val_ident(mut p)? }
+        val_ddl_ident(mut p)?
+        if val_take(mut p, "WITH") || postgres {
+            if val_take(mut p, "SCHEMA") { val_ddl_ident(mut p)? }
             if val_take(mut p, "VERSION") { val_ident(mut p)? }
+            if postgres && val_take(mut p, "FROM") { val_ident(mut p)? }
             let _ = val_take(mut p, "CASCADE")
         }
     } else if val_take(mut p, "SERVER") {
@@ -86,9 +220,15 @@ priv fn val_create(mut p: ValParser) fails { ValError } {
     } else if val_take(mut p, "OPERATOR") {
         val_create_operator(mut p)?
     } else if val_take(mut p, "SCHEMA") {
+        if p.dialect == "postgres" { val_pg_create_schema(mut p)?; return }
+        if val_in_family(p, "mysql") || val_hive_storage(p.dialect) {
+            val_create_database(mut p)?
+            return
+        }
         val_if_not_exists(mut p)
-        if val_key(p) != "AUTHORIZATION" { val_name(mut p)? }
+        if !val_matches(p, "AUTHORIZATION") { val_name(mut p)? }
         if val_take(mut p, "AUTHORIZATION") { val_ident(mut p)? }
+        if p.dialect == "redshift" && val_take(mut p, "QUOTA") { val_redshift_quota(mut p)? }
         if val_pair(mut p, "DEFAULT", "COLLATE") { val_expr(mut p)? }
         if val_take(mut p, "WITH") { val_sql_options(mut p)? }
         if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
@@ -106,61 +246,92 @@ priv fn val_create(mut p: ValParser) fails { ValError } {
     } else { fail val_expected(p, "an object type after CREATE") }
 }
 
-priv fn val_create_trigger(mut p: ValParser, mssql: bool) fails { ValError } {
-    val_name(mut p)?
-    if mssql {
-        val_need(mut p, "ON")?
-        val_name(mut p)?
+priv fn val_create_trigger(mut p: ValParser, constraint: bool) fails { ValError } {
+    if val_in_family(p, "mysql") {
+        val_mysql_trigger(mut p)?
+        return
     }
-    // Only SQL Server requires a period. The optional form rolls an
-    // incomplete INSTEAD OF back to the start of the event list.
-    if val_key(p) == "INSTEAD" && (mssql || val_next(p) == "OF") {
-        p.i += 1
-        val_need(mut p, "OF")?
+    if val_in_family(p, "mssql") {
+        if constraint { fail val_expected(p, "a SQL Server trigger") }
+        val_mssql_trigger_header(mut p)?
+        val_mssql_routine_body(mut p)?
+        return
     }
-    else if !val_take(mut p, "FOR") && !val_take(mut p, "BEFORE") && !val_take(mut p, "AFTER") && mssql {
-        fail val_expected(p, "one of FOR or BEFORE or AFTER or INSTEAD")
+    let postgres = p.dialect == "postgres"
+    if postgres { val_pg_colid(mut p)? }
+    else { val_name(mut p)? }
+    let constraint_row = postgres && constraint && !p.lint_extensions
+    if constraint_row { val_need(mut p, "AFTER")? }
+    else if val_matches(p, "INSTEAD") {
+        let _ = val_pair(mut p, "INSTEAD", "OF")
+    } else if !val_take(mut p, "BEFORE") && !val_take(mut p, "AFTER") {
+        if postgres { fail val_expected(p, "BEFORE, AFTER or INSTEAD OF") }
+        let _ = val_take(mut p, "FOR")
     }
-    let separator = if mssql { "," } else { "OR" }
+    let events: Set<str> = Set.new()
     loop {
+        if postgres && !events.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct trigger event") }
         if val_take(mut p, "UPDATE") {
             if val_take(mut p, "OF") {
-                val_ident(mut p)?
-                while val_take(mut p, ",") { val_ident(mut p)? }
+                if postgres { val_pg_names(mut p, false)? }
+                else {
+                    val_ident(mut p)?
+                    while val_take(mut p, ",") { val_ident(mut p)? }
+                }
             }
         } else if !val_take(mut p, "INSERT") && !val_take(mut p, "DELETE") && !val_take(mut p, "TRUNCATE") {
             fail val_expected(p, "one of INSERT or UPDATE or DELETE or TRUNCATE")
         }
-        if !val_take(mut p, separator) { break }
+        if !val_take(mut p, "OR") { break }
     }
-    if mssql { val_need(mut p, "AS")? }
-    else {
-        val_need(mut p, "ON")?
-        val_name(mut p)?
-        if val_take(mut p, "FROM") { val_ddl_optional_source(mut p)? }
-        val_constraint_flags(mut p)?
-        if val_take(mut p, "REFERENCING") {
-            while val_take(mut p, "OLD") || val_take(mut p, "NEW") {
-                if !val_take(mut p, "TABLE") { break }
-                let _ = val_take(mut p, "AS")
-                val_name(mut p)?
-            }
-        }
-        if val_take(mut p, "FOR") {
-            let _ = val_take(mut p, "EACH")
-            if !val_take(mut p, "ROW") && !val_take(mut p, "STATEMENT") {
-                fail val_expected(p, "one of ROW or STATEMENT")
-            }
-        }
-        if val_take(mut p, "WHEN") { val_expr(mut p)? }
-        if val_take(mut p, "EXECUTE") {
-            if !val_take(mut p, "FUNCTION") && !val_take(mut p, "PROCEDURE") {
-                fail val_expected(p, "one of FUNCTION or PROCEDURE")
-            }
-            val_function_desc(mut p)?
-            return
+    val_need(mut p, "ON")?
+    val_ddl_name(mut p, postgres)?
+    let from = p.i
+    if val_take(mut p, "FROM") {
+        val_ddl_name(mut p, true)?
+        if postgres && !constraint && !p.lint_extensions {
+            p.i = from
+            fail val_expected(p, "FROM only on a constraint trigger")
         }
     }
+    if !postgres || constraint || p.lint_extensions {
+        let flags = p.i
+        val_constraint_flags(mut p, .Trigger)?
+        if postgres && !constraint && p.i == flags + 1 && p.t[flags].word("DEFERRABLE") {
+            fail val_expected(p, "INITIALLY")
+        }
+    }
+    if constraint_row {
+        val_need(mut p, "FOR")?
+        val_need(mut p, "EACH")?
+        val_need(mut p, "ROW")?
+    } else if postgres && val_take(mut p, "REFERENCING") { val_pg_transition_tables(mut p)? }
+    else if val_take(mut p, "REFERENCING") {
+        while val_take(mut p, "OLD") || val_take(mut p, "NEW") {
+            if !val_take(mut p, "TABLE") { break }
+            let _ = val_take(mut p, "AS")
+            val_name(mut p)?
+        }
+    }
+    if !constraint_row && val_take(mut p, "FOR") {
+        let _ = val_take(mut p, "EACH")
+        if !val_take(mut p, "ROW") && !val_take(mut p, "STATEMENT") {
+            fail val_expected(p, "one of ROW or STATEMENT")
+        }
+    }
+    if val_take(mut p, "WHEN") {
+        if postgres { val_check_expr(mut p)? }
+        else { val_expr(mut p)? }
+    }
+    if val_take(mut p, "EXECUTE") {
+        if !val_take(mut p, "FUNCTION") && !val_take(mut p, "PROCEDURE") {
+            fail val_expected(p, "one of FUNCTION or PROCEDURE")
+        }
+        if (dialect_family(p.dialect) is "postgres" | "ansi") { val_pg_trigger_call(mut p, false)? }
+        else { val_function_desc(mut p)? }
+        return
+    }
+    if postgres { fail val_expected(p, "EXECUTE") }
     val_body(mut p)?
 }
 
@@ -181,145 +352,351 @@ priv fn val_has_delimiter(p: ValParser) -> bool {
     found
 }
 
-priv fn val_create_table(mut p: ValParser) fails { ValError } {
-    if val_create_table_head(mut p)? { val_query(mut p)? }
+priv fn val_create_table(mut p: ValParser, require_as: bool = false) fails { ValError } {
+    if !val_create_table_head(mut p)? {
+        if require_as { fail val_expected(p, "AS and a query after CREATE TABLE") }
+        return
+    }
+    let postgres = val_in_family(p, "postgres")
+    if p.dialect == "postgres" && val_matches(p, "EXECUTE") { val_execute(mut p, true)? }
+    else if postgres && val_take(mut p, "EXECUTE") {
+        val_ident(mut p)?
+        if val_matches(p, "(") { val_arguments(mut p)? }
+    } else if p.dialect == "bigquery" { val_bigquery_definition(mut p)? }
+    else if val_in_family(p, "mssql") { val_query(mut p, .MssqlCtas)? }
+    else if postgres || val_in_family(p, "databricks") || (p.dialect is "mysql" | "mariadb" | "oracle" | "redshift") {
+        val_query(mut p, .ReadOnly)?
+    }
+    else { val_query(mut p)? }
+    if p.dialect == "mariadb" { let _ = val_triple(mut p, "WITH", "SYSTEM", "VERSIONING") }
+    if p.dialect == "duckdb" { val_with_data(mut p)?; val_duck_commit(mut p)? }
+    if p.dialect is "teradata" | "generic" { val_teradata_tail(mut p, true)? }
+    else if postgres || (dialect_family(p.dialect) is "trino" | "exasol" | "db2") { val_with_data(mut p)? }
+    if p.dialect == "db2" { val_db2_copy_options(mut p)?; val_db2_table_options(mut p)? }
+    if p.dialect == "greenplum" && val_take(mut p, "DISTRIBUTED") { val_greenplum_distribution(mut p)? }
+    if p.dialect == "vertica" { val_vertica_layout(mut p, true)? }
+    if p.dialect == "exasol" && val_pair(mut p, "COMMENT", "IS") { val_comment_value(mut p)? }
+}
+
+priv fn val_with_data(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WITH") {
+        let _ = val_take(mut p, "NO")
+        val_need(mut p, "DATA")?
+    }
 }
 
 // Start immediately after TABLE. A true result leaves the cursor on the
-// query, after any explicit AS and before an implicit MySQL/Oracle SELECT.
+// query, after any explicit AS and before any implicit query head.
 priv fn val_create_table_head(mut p: ValParser) -> bool fails { ValError } {
+    if val_in_family(p, "mssql") {
+        let external = p.i >= 2 && p.t[p.i - 2].word("EXTERNAL")
+        val_mssql_object_name(mut p)?
+        return val_mssql_table_body(mut p, external)?
+    }
+    if p.dialect == "clickhouse" { return val_clickhouse_table(mut p, false, true)? }
+    if p.dialect is "mysql" | "mariadb" { return val_mysql_create_table(mut p)? }
+    if p.dialect == "sqlite" {
+        let temporary = p.i >= 2 && (p.t[p.i - 2].upper is "TEMP" | "TEMPORARY")
+        val_sqlite_create_name(mut p, temporary)?
+        return val_sqlite_table(mut p)?
+    }
+    if p.dialect == "sparksql" {
+        let prefix = if p.i >= 2 { p.t[p.i - 2].upper.clone() } else { "" }
+        let start = p.i
+        val_if_not_exists(mut p)
+        let conditional = start != p.i
+        val_spark_object(mut p)?
+        if prefix is "LIVE" | "STREAMING" { return val_spark_table(mut p, prefix)? }
+        return val_spark_sql_table(mut p, prefix, conditional)?
+    }
+    let materialized = p.dialect == "flink" && p.i >= 2 && p.t[p.i - 2].word("MATERIALIZED")
+    let external = p.dialect == "redshift" && p.i >= 2 && p.t[p.i - 2].word("EXTERNAL")
+    let oracle_temp = p.dialect == "oracle" && p.i >= 2 && p.t[p.i - 2].word("TEMPORARY")
+    let private = oracle_temp && p.i >= 3 && p.t[p.i - 3].word("PRIVATE")
     val_if_not_exists(mut p)
-    val_table_name(mut p)?
+    if p.dialect == "duckdb" { return val_duck_table(mut p)? }
+    if val_in_family(p, "databricks") { val_spark_object(mut p)? }
+    else { val_ddl_name(mut p, true)? }
+    if p.dialect == "exasol" { return val_exasol_table(mut p)? }
+    if oracle_temp { return val_oracle_temporary_table(mut p, private)? }
+    if p.dialect == "db2" { return val_db2_table(mut p)? }
+    if p.dialect == "bigquery" { return val_bigquery_table(mut p)? }
+    if p.dialect == "teradata" { return val_teradata_table(mut p)? }
+    if p.dialect == "vertica" { return val_vertica_table(mut p)? }
+    if p.dialect == "flink" { return val_flink_table(mut p, materialized)? }
+    if p.dialect == "redshift" { return val_redshift_table(mut p, external)? }
     val_create_table_body(mut p)?
 }
 
-// CLONE and a trigger's FROM probe a table name without rewinding a
-// failed identifier read. Subsequent clauses can still be parsed.
+// Column discovery can run over unvalidated tokens. Keep a following
+// column list visible after a numeric CLONE source in that scanner.
+// The statement grammar requires a table name.
 priv fn val_ddl_optional_source(mut p: ValParser) fails { ValError } {
-    let level = p.level
-    if (try val_table_name(mut p)) is .Err(e) {
-        if e.text == "recursion limit exceeded" { fail e }
-        p.level = level
-        if p.i < p.t.len() { p.i += 1 }
-    }
+    if val_kind(p, "number") { val_uint(mut p)? }
+    else { val_table_name(mut p)? }
 }
 
 priv fn val_create_table_body(mut p: ValParser) -> bool fails { ValError } {
+    let family = dialect_family(p.dialect).to_owned()
+    if p.dialect is "doris" | "starrocks" { return val_olap_table(mut p)? }
+    if p.dialect == "postgres" { return val_pg_table_body(mut p)? }
+    if val_hive_storage(p.dialect) { return val_spark_table(mut p)? }
+    // A quoted table reference copies the schema. Keep its target
+    // classified as CREATE_TABLE even when the source is a keyword.
+    if p.dialect == "generic" && val_matches(p, "AS") && p.i + 1 < p.t.len() &&
+        p.t[p.i + 1].kind == "quoted" {
+        p.i += 1
+        val_table_name(mut p)?
+        val_teradata_tail(mut p, true)?
+        return false
+    }
+    let typed = family == "postgres" && val_take(mut p, "OF")
+    if typed { val_name(mut p)? }
     let partition = val_pair(mut p, "PARTITION", "OF")
     if partition { val_table_name(mut p)? }
     if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
-    if p.dialect == "redshift" && val_pair(mut p, "(", "LIKE") {
-        val_table_name(mut p)?
-        if val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING") { val_need(mut p, "DEFAULTS")? }
-        val_need(mut p, ")")?
-    } else if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") {
+    if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") {
         val_table_name(mut p)?
     }
-    if val_take(mut p, "CLONE") { val_ddl_optional_source(mut p)? }
-    if val_key(p) == "(" { val_columns(mut p)? }
-    if p.dialect == "hive" && val_take(mut p, "COMMENT") { val_table_comment(mut p)? }
+    if val_take(mut p, "CLONE") { val_table_name(mut p)? }
+    let inherited = family == "postgres" && (typed || partition)
+    let aliases = !inherited && (family is "postgres" | "trino" | "oracle" | "vertica" | "db2" |
+        "exasol") && val_ctas_columns(p)
+    if aliases { val_names(mut p)? }
+    else if !inherited && p.dialect == "risingwave" {
+        if val_risingwave_source(mut p, true)? { return false }
+    }
+    else if val_matches(p, "(") { val_columns(mut p, inherited)? }
+    if family == "trino" && val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
     if partition { val_partition_bound(mut p)? }
     let _ = val_pair(mut p, "WITHOUT", "ROWID")
     val_hive_distribution(mut p)?
     val_hive_formats(mut p)?
     val_table_config(mut p)?
-    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_pair(mut p, "PRIMARY", "KEY") {
+    if p.dialect == "generic" && val_pair(mut p, "PRIMARY", "KEY") {
         val_expr(mut p)?
     }
     if val_pair(mut p, "ORDER", "BY") {
         if val_take(mut p, "(") {
-            if val_key(p) != ")" { val_expr_list(mut p)? }
+            if !val_matches(p, ")") { val_expr_list(mut p)? }
             val_need(mut p, ")")?
         } else { val_expr(mut p)? }
     }
     if val_pair(mut p, "ON", "COMMIT") { val_on_commit(mut p)? }
     let _ = val_take(mut p, "STRICT")
-    val_take(mut p, "AS") || (val_key(p) == "SELECT" && (p.dialect is "mysql" | "oracle"))
+    if val_take(mut p, "AS") || (val_matches(p, "SELECT") && (family is "mysql" | "oracle")) { return true }
+    if aliases { fail val_expected(p, "AS after column names") }
+    false
+}
+
+// An untyped list renames the output of a query. Its first item determines
+// the grammar for the entire list, and the caller must require the query.
+priv fn val_ctas_columns(p: ValParser) -> bool {
+    val_matches(p, "(") && (val_at(p.t, p.i + 2) is "," | ")") && p.t[p.i + 1].ident()
+}
+
+priv fn val_comment_string(p: ValParser, dollar: bool = true) -> bool {
+    if !val_kind(p, "string") { return false }
+    let text = p.t[p.i].text
+    if text.starts_with("'") || (p.dialect == "clickhouse" && text.starts_with("‘")) { return true }
+    if text.starts_with("\"") { return dialect_family(p.dialect) is "hive" | "databricks" }
+    dollar && p.dialect != "sqlite" && text.starts_with("$") && text.ends_with("$") && text.len() >= 4
 }
 
 priv fn val_comment_value(mut p: ValParser) fails { ValError } {
-    if !val_kind(p, "string") || (!p.t[p.i].text.starts_with("'") &&
-        !(p.dialect != "sqlite" && p.t[p.i].text.starts_with("$") &&
-          p.t[p.i].text.ends_with("$") && p.t[p.i].text.len() >= 4)) {
-        fail val_expected(p, "string literal")
-    }
+    if !val_comment_string(p) { fail val_expected(p, "string literal") }
     p.i += 1
 }
 
 priv fn val_table_comment(mut p: ValParser) fails { ValError } {
     if p.dialect != "hive" { let _ = val_take(mut p, "=") }
-    if !val_kind(p, "string") || !p.t[p.i].text.starts_with("'") {
+    if !val_comment_string(p, false) {
         if p.dialect == "hive" { fail val_expected(p, "comment") }
         fail ValError { text: "Expected: Token::SingleQuotedString, found: ${val_found(p)}" }
     }
     p.i += 1
 }
 
-priv fn val_create_view(mut p: ValParser) fails { ValError } {
+priv fn val_create_view(mut p: ValParser, materialized: bool = false, recursive: bool = false,
+                        temporary: bool = false) fails { ValError } {
     let start = p.i
-    val_if_not_exists(mut p)
-    let before = p.i > start
-    val_table_name(mut p)?
-    if !before { val_if_not_exists(mut p) }
-    if val_take(mut p, "(") && !val_take(mut p, ")") {
+    let family = dialect_family(p.dialect).to_owned()
+    if family == "mssql" { val_mssql_view(mut p, materialized)?; return }
+    if p.dialect == "postgres" {
+        if materialized { val_if_not_exists(mut p) }
+        val_ddl_name(mut p, true)?
+    } else {
+        val_if_not_exists(mut p)
+        let before = p.i > start
+        if family == "databricks" && materialized { val_spark_object(mut p)? }
+        else if family == "databricks" { val_spark_target(mut p, temporary, true)? }
+        else { val_table_name(mut p)? }
+        if !before { val_if_not_exists(mut p) }
+    }
+    if materialized && (p.dialect is "doris" | "starrocks") {
+        val_olap_view(mut p)?
+        return
+    }
+    if p.dialect == "postgres" && (recursive || val_matches(p, "(")) {
+        val_pg_column_names(mut p)?
+    }
+    else if family == "databricks" && val_matches(p, "(") {
+        if materialized { val_columns(mut p)? }
+        else { val_spark_view_columns(mut p, temporary)? }
+    }
+    else if recursive { val_names(mut p)? }
+    else if val_take(mut p, "(") && !val_take(mut p, ")") {
         loop {
             val_ident(mut p)?
             val_column_options(mut p)?
-            if p.dialect == "clickhouse" { val_type(mut p)? }
             if !val_take(mut p, ",") { break }
-            if p.dialect == "bigquery" && val_key(p) == ")" { break }
         }
         val_need(mut p, ")")?
     }
-    if val_take(mut p, "WITH") { val_sql_options(mut p)? }
-    if val_take(mut p, "CLUSTER") {
+    if family is "databricks" | "hive" {
+        if p.dialect == "sparksql" && !temporary && !materialized && val_matches(p, "USING") {
+            fail val_expected(p, "AS after a permanent view name")
+        }
+        if val_spark_layout(mut p, .View, temporary)? { return }
+        if family == "databricks" && val_pair(mut p, "LANGUAGE", "YAML") {
+            val_need(mut p, "AS")?
+            val_comment_value(mut p)?
+            return
+        }
+    } else if p.dialect == "starrocks" {
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        if val_take(mut p, "SECURITY") && !val_take(mut p, "NONE") { val_need(mut p, "INVOKER")? }
+    } else if family == "redshift" && materialized {
+        val_redshift_layout(mut p, true)?
+    } else if family == "flink" && val_take(mut p, "COMMENT") {
+        val_comment_value(mut p)?
+    } else if family == "trino" {
+        if materialized && val_pair(mut p, "GRACE", "PERIOD") {
+            if !val_matches(p, "INTERVAL") { fail val_expected(p, "INTERVAL") }
+            val_expr(mut p)?
+        }
+        if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+        if !materialized && val_take(mut p, "SECURITY") && !val_take(mut p, "DEFINER") {
+            val_need(mut p, "INVOKER")?
+        }
+        if val_take(mut p, "WITH") { val_sql_options(mut p, false)? }
+    } else if family == "postgres" {
+        if p.dialect == "materialize" && materialized { val_materialize_in_cluster(mut p)? }
+        if materialized && val_take(mut p, "USING") { val_ddl_ident(mut p)? }
+        if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+        if materialized && val_take(mut p, "TABLESPACE") { val_ddl_ident(mut p)? }
+    } else if val_take(mut p, "WITH") { val_sql_options(mut p)? }
+    if p.dialect != "postgres" && val_take(mut p, "CLUSTER") {
         val_need(mut p, "BY")?
-        if val_key(p) == "(" { val_names(mut p)? }
+        if val_matches(p, "(") { val_names(mut p)? }
     }
-    if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "OPTIONS") {
-        val_sql_options(mut p)?
+    if p.dialect == "generic" {
+        // SQLGlot places SQL SECURITY after the view name. The MySQL
+        // spelling has it immediately before VIEW and cannot repeat it.
+        if !materialized && val_has_pair(p, "SQL", "SECURITY") {
+            if start >= 4 && p.t[start - 4].word("SQL") && p.t[start - 3].word("SECURITY") {
+                fail val_expected(p, "a single SQL SECURITY clause")
+            }
+            p.i += 2
+            if !val_take(mut p, "DEFINER") && !val_take(mut p, "INVOKER") {
+                fail val_expected(p, "DEFINER or INVOKER")
+            }
+        }
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        if val_take(mut p, "TO") { val_name(mut p)? }
     }
-    if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "TO") { val_name(mut p)? }
     if (p.dialect == "generic" || p.dialect == "snowflake") && val_take(mut p, "COMMENT") {
         val_need(mut p, "=")?
         val_comment_value(mut p)?
     }
+    if family == "oracle" && val_take(mut p, "BEQUEATH") && !val_take(mut p, "DEFINER") {
+        val_need(mut p, "CURRENT_USER")?
+    }
     val_need(mut p, "AS")?
-    val_query(mut p)?
-    if (p.dialect is "generic" | "redshift") && val_key(p) == "WITH" && val_next(p) == "NO" &&
+    if family is "teradata" | "generic" { val_teradata_locking(mut p)? }
+    if family is "databricks" | "oracle" | "postgres" { val_query(mut p, .ReadOnly)? }
+    else if family == "redshift" { val_redshift_view_query(mut p)? }
+    else { val_query(mut p)? }
+    if (p.dialect is "ansi" | "generic" | "redshift") && val_has_pair(p, "WITH", "NO") &&
         val_at(p.t, p.i + 2) == "SCHEMA" && val_at(p.t, p.i + 3) == "BINDING" {
         p.i += 4
+    } else if family == "postgres" && materialized { val_with_data(mut p)? }
+    else if !(recursive && p.dialect == "postgres") &&
+        (family is "postgres" | "mysql" | "oracle" | "db2" | "ansi") && val_take(mut p, "WITH") {
+        if family == "db2" && (val_take(mut p, "ROW") || val_pair(mut p, "NO", "ROW")) { val_need(mut p, "MOVEMENT")?; return }
+        if family != "oracle" || !val_pair(mut p, "READ", "ONLY") {
+            if !val_take(mut p, "LOCAL") { let _ = val_take(mut p, "CASCADED") }
+            val_need(mut p, "CHECK")?
+            val_need(mut p, "OPTION")?
+        }
+        if family == "oracle" && val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
     }
 }
 
 priv fn val_index(mut p: ValParser) fails { ValError } {
-    let _ = val_take(mut p, "CONCURRENTLY")
+    if p.dialect == "singlestore" {
+        val_mysql_index(mut p)?
+        return
+    }
+    let postgres = val_in_family(p, "postgres")
+    if postgres || p.dialect == "generic" { let _ = val_take(mut p, "CONCURRENTLY") }
     let start = p.i
     val_if_not_exists(mut p)
-    if p.i != start || val_key(p) != "ON" {
-        val_name(mut p)?
-        if val_take(mut p, "USING") { val_ident(mut p)? }
+    if p.i != start || !val_matches(p, "ON") {
+        if p.dialect == "postgres" {
+            if val_key(p) is "ON" | "CONCURRENTLY" { fail val_expected(p, "index name") }
+            val_pg_colid(mut p)?
+        } else {
+            val_name(mut p)?
+            if val_take(mut p, "USING") { val_ident(mut p)? }
+        }
     }
+    if p.dialect == "materialize" { val_materialize_in_cluster(mut p)? }
     val_need(mut p, "ON")?
-    val_name(mut p)?
-    if val_take(mut p, "USING") { val_ident(mut p)? }
+    if p.dialect == "postgres" { val_pg_ddl_relation(mut p)? }
+    else if postgres {
+        let _ = val_take(mut p, "ONLY")
+        val_pg_name(mut p)?
+    } else {
+        if val_in_family(p, "hive") { let _ = val_take(mut p, "TABLE") }
+        val_name(mut p)?
+    }
+    if val_take(mut p, "USING") { val_ddl_ident(mut p)? }
     if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
-    val_order_terms(mut p, true)?
+    if p.dialect == "db2" { val_db2_index(mut p)?; return }
+    if postgres { val_pg_index_terms(mut p, false)? }
+    else { val_order_terms(mut p, true)? }
     val_need(mut p, ")")?
-    if val_take(mut p, "INCLUDE") { val_names(mut p)? }
+    val_index_include(mut p)?
     if val_take(mut p, "NULLS") {
         let _ = val_take(mut p, "NOT")
         val_need(mut p, "DISTINCT")?
     }
-    if (p.dialect is "postgres" | "generic") && val_take(mut p, "WITH") {
+    if postgres {
+        if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+        if val_take(mut p, "TABLESPACE") { val_ddl_ident(mut p)? }
+    } else if p.dialect == "generic" && val_take(mut p, "WITH") {
         val_ddl_exprs(mut p)?
     }
     if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if p.dialect == "postgres" { return }
+    if p.dialect == "oracle" { let _ = val_oracle_physical(mut p, true)? }
     val_index_options(mut p)?
-    while val_key(p) == "ALGORITHM" || val_key(p) == "LOCK" { val_alter_index_option(mut p)? }
+    while val_matches(p, "ALGORITHM") || val_matches(p, "LOCK") { val_alter_index_option(mut p)? }
 }
 
 priv fn val_index_options(mut p: ValParser) fails { ValError } {
+    if p.dialect == "starrocks" {
+        if val_take(mut p, "USING") {
+            if !(val_key(p) is "BITMAP" | "GIN" | "NGRAMBF" | "VECTOR") {
+                fail val_expected(p, "BITMAP, GIN, NGRAMBF or VECTOR")
+            }
+            p.i += 1
+            if val_matches(p, "(") { val_olap_properties(mut p)? }
+        }
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        return
+    }
     loop {
         if val_take(mut p, "USING") { val_ident(mut p)? }
         else if val_take(mut p, "COMMENT") { val_literal_string(mut p)? }
@@ -335,13 +712,70 @@ priv fn val_ddl_exprs(mut p: ValParser) fails { ValError } {
 
 priv fn val_drop(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect is "mysql" | "mariadb" { val_mysql_drop(mut p)?; return }
+    if p.dialect == "sqlite" {
+        if !(val_key(p) is "TABLE" | "INDEX" | "VIEW" | "TRIGGER") { fail val_expected(p, "TABLE, INDEX, VIEW or TRIGGER") }
+        p.i += 1
+        if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+        val_sqlite_name(mut p)?
+        return
+    }
+    if p.dialect == "materialize" && val_materialize_drop(mut p)? { return }
+    if p.dialect == "vertica" && val_vertica_drop(mut p)? { return }
+    if p.dialect == "exasol" && val_exasol_drop(mut p)? { return }
+    if p.dialect == "oracle" && val_oracle_drop(mut p)? { return }
+    if p.dialect == "greenplum" && val_greenplum_drop(mut p)? { return }
+    if p.dialect == "bigquery" { val_bigquery_drop(mut p)?; return }
+    if val_in_family(p, "postgres") && val_pg_drop_object(mut p)? { return }
+    if (dialect_family(p.dialect) is "postgres" | "ansi") && val_drop_standalone(mut p)? { return }
+    if p.dialect == "db2" && val_db2_alias(mut p, false)? { return }
+    if p.dialect == "redshift" && val_redshift_drop(mut p)? { return }
+    if p.dialect == "clickhouse" { val_clickhouse_drop(mut p)?; return }
+    if val_in_family(p, "mysql") && val_take(mut p, "EVENT") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        return
+    }
+    if p.dialect == "flink" && val_flink_drop(mut p)? { return }
+    if p.dialect == "databricks" && val_databricks_object(mut p, "DROP")? { return }
     let conflicting = val_drop_prefix(mut p)
+    if p.dialect == "duckdb" && val_duck_drop(mut p, conflicting)? { return }
+    if p.dialect == "snowflake" && val_snow_drop_object(mut p)? { return }
+    if val_in_family(p, "mssql") && val_mssql_drop_object(mut p)? { return }
+    if val_in_family(p, "databricks") && val_spark_drop(mut p)? { return }
+    if val_in_family(p, "databricks") && val_pair(mut p, "BLOOMFILTER", "INDEX") {
+        val_need(mut p, "ON")?
+        let _ = val_take(mut p, "TABLE")
+        val_name(mut p)?
+        if val_pair(mut p, "FOR", "COLUMNS") { val_names(mut p)? }
+        return
+    }
     let obj = p.i
     match val_key(p) {
+        "STAGE" | "STREAM" | "SECRET" | "CONNECTOR" if p.dialect == "postgres" =>
+            fail val_expected(p, "a PostgreSQL object type after DROP"),
         "TABLE" | "VIEW" | "INDEX" | "ROLE" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "STAGE" |
         "TYPE" | "USER" | "STREAM" => p.i += 1,
-        "MATERIALIZED" if val_next(p) == "VIEW" => p.i += 2,
-        "TRIGGER" if !(p.dialect is "generic" | "postgres" | "sqlite" | "mysql" | "mssql") =>
+        "MATERIALIZED" if !val_in_family(p, "mssql") && val_next_is(p, "VIEW") => p.i += 2,
+        "MODEL" if p.dialect is "ansi" | "generic" => p.i += 1,
+        "NAMESPACE" | "CATALOG" | "VOLUME" if val_in_family(p, "databricks") => p.i += 1,
+        "DYNAMIC" | "ICEBERG" | "EXTERNAL" | "HYBRID" | "INTERACTIVE" | "EVENT"
+            if p.dialect == "snowflake" && val_next_is(p, "TABLE") => p.i += 2,
+        "FOREIGN" if val_in_family(p, "postgres") && val_next_is(p, "TABLE") => p.i += 2,
+        "STATISTICS" if val_in_family(p, "postgres") => p.i += 1,
+        "AGGREGATE" if val_in_family(p, "postgres") => {
+            p.i += 1
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_pg_aggregate_signature(mut p)?
+            while val_take(mut p, ",") { val_pg_aggregate_signature(mut p)? }
+            if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+            return
+        },
+        "ROUTINE" if val_in_family(p, "postgres") => {
+            val_drop_special(mut p, false)?
+            return
+        },
+        "TRIGGER" if !(dialect_family(p.dialect) is "generic" | "ansi" | "postgres" | "sqlite" | "mysql" | "mssql") =>
             fail val_expected(p, "an object type after DROP"),
         "TRIGGER" | "FUNCTION" | "PROCEDURE" | "POLICY" | "CONNECTOR" | "DOMAIN" |
         "SECRET" | "EXTENSION" | "OPERATOR" => {
@@ -350,18 +784,58 @@ priv fn val_drop(mut p: ValParser) fails { ValError } {
         },
         _ => fail val_expected(p, "CONNECTOR, DATABASE, EXTENSION, FUNCTION, INDEX, OPERATOR, POLICY, PROCEDURE, ROLE, SCHEMA, SECRET, SEQUENCE, STAGE, TABLE, TRIGGER, TYPE, VIEW, MATERIALIZED VIEW or USER after DROP"),
     }
+    if p.t[obj].word("INDEX") && val_in_family(p, "postgres") {
+        let _ = val_take(mut p, "CONCURRENTLY")
+        // IF, CASCADE and RESTRICT are unreserved index names. Only
+        // IF EXISTS consumes the first one as a clause.
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        loop {
+            if val_matches(p, "CONCURRENTLY") { fail val_expected(p, "index name") }
+            val_pg_object(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    }
     let _ = val_pair(mut p, "IF", "EXISTS")
-    val_ddl_name_list(mut p)?
-    if val_key(p) == "CASCADE" && val_next(p) == "RESTRICT" {
+    if (p.t[obj].upper is "USER" | "ROLE") && val_in_family(p, "mysql") {
+        val_mysql_accounts(mut p, true)?
+        return
+    }
+    if p.dialect == "postgres" && (p.t[obj].upper is "TABLE" | "VIEW" | "MATERIALIZED" | "FOREIGN" |
+        "SEQUENCE" | "STATISTICS" | "SCHEMA") {
+        val_pg_names(mut p, !p.t[obj].word("SCHEMA"))?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    }
+    if p.dialect == "postgres" && p.t[obj].word("DATABASE") { val_pg_colid(mut p)? }
+    else { val_ddl_name_list(mut p)? }
+    if p.t[obj].word("TABLE") && (p.dialect is "doris" | "starrocks") && val_take(mut p, "FORCE") { return }
+    if p.t[obj].word("DATABASE") && val_in_family(p, "postgres") {
+        if val_take(mut p, "WITH") || val_matches(p, "(") {
+            val_need(mut p, "(")?
+            val_need(mut p, "FORCE")?
+            val_need(mut p, ")")?
+            return
+        }
+        if p.dialect == "postgres" { return }
+    }
+    if val_has_pair(p, "CASCADE", "RESTRICT") {
         fail val_error(p, "Cannot specify both CASCADE and RESTRICT in DROP")
     }
-    if p.t[obj].word("ROLE") && (val_key(p) == "CASCADE" || val_key(p) == "RESTRICT" || val_key(p) == "PURGE") {
+    if p.t[obj].word("ROLE") && (val_matches(p, "CASCADE") || val_matches(p, "RESTRICT") || val_matches(p, "PURGE")) {
         fail val_error(p, "Cannot specify CASCADE, RESTRICT, or PURGE in DROP ROLE")
     }
-    let _ = val_take(mut p, "CASCADE")
-    let _ = val_take(mut p, "RESTRICT")
+    if val_take(mut p, "CASCADE") {
+        if p.dialect == "generic" && p.t[obj].word("TABLE") { let _ = val_take(mut p, "CONSTRAINTS") }
+    } else { let _ = val_take(mut p, "RESTRICT") }
     let _ = val_take(mut p, "PURGE")
-    if val_take(mut p, "ON") { val_name(mut p)? }
+    if val_take(mut p, "ON") {
+        val_name(mut p)?
+        if p.t[obj].word("INDEX") && val_in_family(p, "mysql") {
+            while val_key(p) is "ALGORITHM" | "LOCK" { val_alter_index_option(mut p)? }
+        }
+    }
 }
 
 priv fn val_ddl_name_list(mut p: ValParser) fails { ValError } {
@@ -380,6 +854,11 @@ priv fn val_drop_special(mut p: ValParser, conflicting: bool) fails { ValError }
     let family = p.t[obj].word("OPERATOR") && (val_take(mut p, "FAMILY") || val_take(mut p, "CLASS"))
     let _ = val_pair(mut p, "IF", "EXISTS")
     match p.t[obj].upper {
+        "TRIGGER" | "POLICY" if p.dialect == "postgres" => {
+            val_pg_colid(mut p)?
+            val_need(mut p, "ON")?
+            val_ddl_name(mut p)?
+        },
         "TRIGGER" => {
             val_name(mut p)?
             if val_take(mut p, "ON") { val_name(mut p)? }
@@ -390,6 +869,7 @@ priv fn val_drop_special(mut p: ValParser, conflicting: bool) fails { ValError }
             val_name(mut p)?
         },
         "DOMAIN" => val_name(mut p)?,
+        "EXTENSION" if p.dialect == "postgres" => val_pg_names(mut p, false)?,
         "EXTENSION" => val_ddl_ident_list(mut p)?,
         "CONNECTOR" => {
             val_ident(mut p)?

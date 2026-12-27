@@ -3,67 +3,130 @@ namespace flowscope
 priv struct ItemList {
     priv entries: Vec<CompletionItem> = []
     priv seen: Set<str> = []
+    priv quoted: Set<str> = []
+    priv physical: Set<str> = []
+    priv routines: Vec<ItemRoutine> = []
+}
+
+priv fn ItemList.finish(
+    move list: ItemList, move result: CompletionItemsResult, text: str, expected: Option<str> = .None,
+) -> CompletionItemsResult {
+    items_rank(mut list.entries, result.clause, unicode_lower(text), expected)
+    result.should_show = !list.entries.is_empty()
+    result.items = list.entries
+    result
 }
 
 // First occurrence wins. Functions come before hints to keep their signatures,
 // and clause hints come before the global set to preserve the clause bonus.
 priv fn ItemList.add(mut list: ItemList, move item: CompletionItem) {
-    let key = "${item.category}:${item.label}:${item.insert_text}"
+    let key = if item.category is "operator" | "keyword" | "function" | "aggregate" { "syntax:${item.label}" }
+        else { "${item.category}:${item.label}:${item.insert_text}" }
     if list.seen.insert(key) { list.entries.push(item) }
 }
 
-priv fn ItemList.hint(mut list: ItemList, category: str, move label: str, specific: bool) {
+priv fn ItemList.hint(mut list: ItemList, category: str, move label: str, specific: bool, score: i32 = 0) {
     let aggregate = category == "aggregate"
     let insert_text = if aggregate { "$label(" } else { label.clone() }
     list.add(CompletionItem {
         label, insert_text,
         kind: if aggregate { "function" } else { category.clone() },
-        category: category.clone(), score: 0, clause_specific: specific,
+        category: category.clone(), score, clause_specific: specific,
     })
 }
 
-priv fn ItemList.hints(mut list: ItemList, hints: CompletionKeywordSet, specific: bool) {
-    for word in hints.keywords { list.hint("keyword", upper(word), specific) }
-    for op in hints.operators { list.hint("operator", op.clone(), specific) }
-    for name in hints.aggregates { list.hint("aggregate", upper(name), specific) }
-    for snippet in hints.snippets { list.hint("snippet", snippet.clone(), specific) }
+priv fn ItemList.hints(
+    mut list: ItemList, hints: CompletionKeywordSet, specific: bool, expression: bool, prefix: str, clause: str,
+) {
+    for word in hints.keywords {
+        if !specific && !items_clause_transition(clause, word) { continue }
+        if prefix.len() < 2 || word.starts_with(prefix) { list.hint("keyword", word.clone(), specific) }
+    }
+    if !expression || !specific { return }
+    for op in hints.operators {
+        if prefix.len() < 2 || op.starts_with(prefix) { list.hint("operator", op.clone(), true) }
+    }
+    if prefix.len() < 2 {
+        for name in hints.aggregates { list.hint("aggregate", name.clone(), true) }
+        for snippet in hints.snippets { list.hint("snippet", snippet.clone(), true) }
+    }
 }
 
 priv fn ItemList.functions(
-    mut list: ItemList, request: CompletionRequest, context: CompletionContext, tokens: Vec<Token>, text: str,
+    mut list: ItemList, request: CompletionRequest, context: CompletionContext, tokens: Vec<Token>,
+    range: Span, before: u64, prefix: str, site: ItemFunctionSite = .Clause, namespace_prefix: str = "",
 ) {
-    let grouped = items_has_group_by(tokens)
+    let grouped = items_has_group_by(tokens, range)
     let window = context.clause == "window" || items_in_over(tokens, request.cursor_offset)
-    let prefix = if context.token is .Some(t) && (t.kind is "identifier" | "keyword" | "quotedIdentifier") {
-        upper(text)
-    } else { "" }
-    let functions = completion_functions(request.dialect)
+    let relation = site is .Provider | .Writer | .Generator | .ObjectName ||
+        site is .Clause && (context.clause is "from" | "join")
+    // Retain an existing argument list when completing its function name.
+    let call = before + 1 < tokens.len() && tokens[before].ident() && tokens[before + 1].text == "("
+    // SQLite GLOB and LIKE, for example, can be infix operators or calls.
+    let infix = !call && before > 0 && (context.clause is "where" | "having" | "on") &&
+        !(tokens[before - 1].upper is "WHERE" | "HAVING" | "ON" | "PREWHERE") &&
+        fmt_after_operand(tokens, 0, before, tokens.len())
+    if !infix && namespace_prefix.is_empty() && (site is .Clause | .Scalar | .Pattern) {
+        let local = if request.dialect == "trino" && !relation && before > 2 && tokens[0].word("WITH") {
+            items_inline_functions(request.sql, tokens, before, prefix, call)
+        } else { items_routine_calls(list.routines, relation, site, prefix, call) }
+        for item in move local {
+            // A local declaration can shadow a built-in regardless of case.
+            let key = "syntax:${upper(item.label)}"
+            if list.seen.contains(key) { continue }
+            list.add(item)
+            let _ = list.seen.insert(move key)
+        }
+    }
+    let functions = completion_functions(request.dialect, "$namespace_prefix$prefix", relation)
     for item in move functions {
-        if !item.label.starts_with(prefix) { continue }
+        if !items_function_allowed(site, item) { continue }
+        if infix && context.keyword_hints.clause.keywords.contains(upper(item.label)) { continue }
+        if !namespace_prefix.is_empty() {
+            item.label = item.label[namespace_prefix.len()..].clone()
+            item.insert_text = item.insert_text[namespace_prefix.len()..].clone()
+        }
+        if call { item.insert_text = item.label.clone() }
         item.score = items_function_adjustment(item, context.clause, grouped, window)
         item.clause_specific = item.score > 0
         list.add(item)
     }
 }
 
-priv fn ItemList.columns(mut list: ItemList, move columns: Vec<CompletionColumn>, restricted: bool) {
+priv fn ItemList.columns(mut list: ItemList, move columns: Vec<CompletionColumn>, restricted: bool, dialect: str) {
     for column in move columns {
+        let quoted = list.quoted.contains(column.name) || (column.table is .Some(name) &&
+            list.physical.contains(name) && items_catalog_quoted(column.name, dialect))
+        let insert_text = items_identifier(column.name, dialect, quoted)
         let label = if !restricted && column.is_ambiguous && column.table is .Some(table) {
+            let owner = if list.quoted.contains(table) { items_identifier(table, dialect, true) }
+                else { items_table_path(table, dialect) }
+            insert_text = "$owner.$insert_text"
             "$table.${column.name}"
         } else { column.name.clone() }
         list.add(CompletionItem {
-            insert_text: label.clone(), label, kind: "column", category: "column",
+            insert_text, label, kind: "column", category: "column",
             score: 0, clause_specific: true, detail: column.data_type,
         })
     }
 }
 
-priv fn ItemList.tables(mut list: ItemList, tables: Vec<CompletionTable>) {
-    for table in tables {
-        let label = if table.alias is .Some(alias) { "$alias (${table.name})" } else { table.name.clone() }
+priv fn ItemList.tables(mut list: ItemList, tables: Vec<CompletionTable>, dialect: str, ctes: bool = false) {
+    for i in 0..tables.len() {
+        let table = tables[i]
+        if table.name.is_empty() && table.alias.is_none() { continue }
+        let label = if table.alias is .Some(alias) {
+            if table.name.is_empty() { alias.clone() } else { "$alias (${table.name})" }
+        } else { table.name.clone() }
+        let insert_text = if table.alias is .Some(alias) {
+            items_identifier(alias, dialect, list.quoted.contains(alias))
+        } else if ctes {
+            items_identifier(table.name, dialect, list.quoted.contains(table.name))
+        } else { items_table_path(table.name, dialect) }
         list.add(CompletionItem {
-            label, insert_text: table.alias.clone() ?? table.name.clone(),
-            kind: "table", category: "table", score: 0, clause_specific: true,
+            label, insert_text,
+            kind: "table", category: "table", score: if ctes { 50 - std.num.min(i, 50).to_i32() } else { 0 },
+            clause_specific: true,
             detail: if table.canonical.is_empty() { .None } else { .Some(table.canonical.clone()) },
         })
     }
@@ -74,8 +137,11 @@ priv fn ItemList.schema_tables(
 ) {
     for table in schema.tables {
         let label = table.name.clone()
-        if qualifier is .Namespace(key) {
+        if qualifier is .Namespace { key, catalog: parent } {
+            if parent is .Some(c) && !items_matches(reg, table.catalog, c) { continue }
             if table.schema is .Some(name) && normalize_identifier(reg, name) == key {
+                if parent.is_none() && table.catalog.is_some() && reg.default_catalog is .Some(c) &&
+                    !items_matches(reg, table.catalog, c) { continue }
                 label = "$name.${table.name}"
             } else if table.catalog is .Some(catalog) && normalize_identifier(reg, catalog) == key {
                 label = "$catalog.${table.name}"
@@ -83,32 +149,214 @@ priv fn ItemList.schema_tables(
         } else if table.schema is .Some(name) {
             label = "$name.${table.name}"
         }
-        let insert_text = if qualifier is .Namespace { table.name.clone() } else { label.clone() }
+        let insert_text = items_identifier(table.name, reg.dialect, items_catalog_quoted(table.name, reg.dialect))
+        if !(qualifier is .Namespace) && table.schema is .Some(name) {
+            let parent = items_identifier(name, reg.dialect, items_catalog_quoted(name, reg.dialect))
+            insert_text = "$parent.$insert_text"
+        }
         list.add(CompletionItem { label, insert_text, kind: "schemaTable", category: "schemaTable", score: 0 })
     }
 }
 
+priv fn ItemList.write_tables(
+    mut list: ItemList, source: bool, parts: Vec<str>, tokens: Vec<Token>, request: CompletionRequest, reg: Registry,
+) {
+    if parts.len() > 2 { return }
+    if source && parts.is_empty() {
+        list.tables(items_prior_ctes(tokens, request, reg), request.dialect, true)
+    }
+    let .Some(schema) = request.schema else { return }
+    let qualifier = if parts.is_empty() { ItemQualifier.Unqualified }
+    else {
+        ItemQualifier.Namespace {
+            key: normalize_identifier(reg, parts[parts.len() - 1]),
+            catalog: if parts.len() == 2 { .Some(normalize_identifier(reg, parts[0])) } else { .None },
+        }
+    }
+    list.schema_tables(schema, reg, qualifier)
+}
+
+// Required SQL/XML keywords take over the argument slot. Optional clauses
+// leave ordinary expressions and column completions available as well.
+priv fn items_xml(mut list: ItemList, t: Vec<Token>, end: u64, prefix: str, dialect: str) -> bool {
+    let .Some(open) = items_argument_open(t, end) else { return false }
+    if open == 0 || t[open - 1].kind != "word" || open > 1 && t[open - 2].text == "." { return false }
+    let name = t[open - 1].upper
+    let first = open + 1
+    if end == first {
+        if name is "XMLPARSE" | "XMLSERIALIZE" {
+            for mode in ["DOCUMENT", "CONTENT"] {
+                if mode.starts_with(prefix) { list.hint("keyword", mode.clone(), true) }
+            }
+            return true
+        }
+        if name is "XMLELEMENT" | "XMLPI" {
+            if "NAME".starts_with(prefix) { list.hint("keyword", "NAME", true, 900) }
+            if dialect == "oracle" && "EVALNAME".starts_with(prefix) {
+                list.hint("keyword", "EVALNAME", true, 900)
+            }
+            return dialect == "postgres"
+        }
+        if name != "XMLTABLE" { return false }
+    } else {
+        if name != "XMLELEMENT" || end <= first + 1 || !"XMLATTRIBUTES".starts_with(prefix) { return false }
+        // An Oracle EVALNAME expression can itself contain calls with commas.
+        let p = ValParser { t: t.view_of()[..end - 1], i: first, dialect, sql: "" }
+        if (try val_xml_name(mut p)).is_err() || p.i != end - 1 { return false }
+    }
+    let label = if end == first { "XMLNAMESPACES" } else { "XMLATTRIBUTES" }
+    if !label.starts_with(prefix) { return false }
+    let call = end + 1 < t.len() && t[end].ident() && t[end + 1].text == "("
+    list.add(CompletionItem {
+        label, insert_text: if call { label.clone() } else { "$label(" },
+        kind: "function", category: "function", clause_specific: true, score: 900,
+        detail: .Some(if end == first { "XMLNAMESPACES(uri AS prefix, ...)" } else { "XMLATTRIBUTES(value [AS name], ...)" }),
+    })
+    false
+}
+
+priv fn items_flink(mut list: ItemList, t: Vec<Token>, before: u64, prefix: str, parts: Vec<str>,
+                    request: CompletionRequest, context: CompletionContext, reg: Registry) -> bool {
+    if items_flink_descriptor(t, before) is .Some((_, open)) {
+        let used = items_used_columns(t, open, before, reg)
+        let columns = context.columns_in_scope.clone()
+        columns.retain { column => !used.contains(normalize_identifier(reg, column.name)) }
+        list.columns(move columns, true, "flink")
+        return true
+    }
+    let i = before
+    while i >= 2 && t[i - 1].text == "." && t[i - 2].ident() { i -= 2 }
+    if i > 0 && t[i - 1].word("TABLE") && items_flink_argument(t, i - 1).is_some() {
+        list.write_tables(true, parts, t, request, reg)
+        return true
+    }
+    let .Some(arg) = items_flink_argument(t, before) else { return false }
+    let name = t[arg.name]
+    let window = rel_flink_window_name(name)
+    if arg.index == 0 && name.word("TABLE") {
+        list.functions(request, context, t, items_select_range(t, request.cursor_offset), before, prefix)
+        return true
+    }
+    if arg.index == 0 && (window || name.upper is "ML_PREDICT" | "VECTOR_SEARCH" | "TO_CHANGELOG" | "FROM_CHANGELOG") {
+        if "TABLE".starts_with(prefix) { list.hint("keyword", "TABLE", true) }
+        return true
+    }
+    if arg.input.is_none() { return false }
+    let key = if arg.named { t[before - 2].upper } else { "" }
+    if name.word("ML_PREDICT") && (arg.named && key == "MODEL" || !arg.named && arg.index == 1) {
+        if "MODEL".starts_with(prefix) { list.hint("keyword", "MODEL", true) }
+        return true
+    }
+    if window && (arg.named && key != "TIMECOL" || !arg.named && arg.index > 1) {
+        if "INTERVAL".starts_with(prefix) { list.hint("keyword", "INTERVAL", true) }
+        return true
+    }
+    if !window && (prefix.is_empty() || !"DESCRIPTOR".starts_with(prefix)) &&
+        !(name.word("ML_PREDICT") && (key == "ARGS" || !arg.named && arg.index == 2)) { return false }
+    if "DESCRIPTOR".starts_with(prefix) {
+        let call = before + 1 < t.len() && t[before].ident() && t[before + 1].text == "("
+        list.add(CompletionItem { label: "DESCRIPTOR", insert_text: if call { "DESCRIPTOR" } else { "DESCRIPTOR(" },
+            kind: "function", category: "function", detail: .Some("DESCRIPTOR(column, ...)"), score: 0, clause_specific: true })
+    }
+    true
+}
+
+priv fn items_write_columns(
+    request: CompletionRequest, context: CompletionContext, reg: Registry, qualifier: ItemQualifier,
+    used: Set<str>, tokens: Vec<Token>, write: Option<CompletionWrite>,
+) -> Vec<CompletionColumn> {
+    if context.tables_in_scope.is_empty() { return [] }
+    let table = context.tables_in_scope[0]
+    let owner = normalize_identifier(reg, table.alias ?? table.name.clone())
+    let canonical = table.canonical.clone()
+    if !(qualifier is .Unqualified) {
+        let .ColumnLabel(key) = qualifier else { return [] }
+        let multi = write is .Some(w) && w.command is .Update && dialect_family(reg.dialect) == "mysql"
+        if key != owner || (multi && !table.matched_schema) {
+            if !multi { return [] }
+            canonical = for source in context.tables_in_scope {
+                if source.matched_schema && completion_binding(source, reg) == key { break source.canonical.clone() }
+            } else { return [] }
+        }
+        owner = key.clone()
+    }
+    let columns = context.columns_in_scope.clone()
+    if dialect_family(reg.dialect) == "mssql" && write is .Some(w) && w.head > 0 {
+        let tables = context.tables_in_scope.clone()
+        completion_enrich(request, context, reg, mut tables, mut columns, false, write, tokens)
+        canonical = ""
+    }
+    columns.retain { column =>
+        items_matches(reg, column.table, owner) && !used.contains(normalize_identifier(reg, column.name)) &&
+            (canonical.is_empty() || column.canonical_table.is_none() ||
+                (column.canonical_table is .Some(name) && name == canonical))
+    }
+    columns
+}
+
 priv fn items_visible_columns(
     request: CompletionRequest, context: CompletionContext, reg: Registry,
-    qualifier: ItemQualifier, mut tables: Vec<CompletionTable>,
+    qualifier: ItemQualifier, tokens: Vec<Token>, range: Span, mut tables: Vec<CompletionTable>,
+    write: Option<CompletionWrite>,
 ) -> Vec<CompletionColumn> {
-    if qualifier is .Namespace { return [] }
+    if qualifier is .Namespace | .Ambiguous { return [] }
     if qualifier is .SchemaTable {
         let .Some(schema) = request.schema else { return [] }
         return items_schema_columns(schema, reg, qualifier)
     }
 
-    let columns = if qualifier is .ColumnLabel {
-        completion_columns(tables, reg)
-    } else { context.columns_in_scope.clone() }
-    if columns.is_empty() && context.clause == "select" && request.schema is .Some(schema) {
+    let columns = context.columns_in_scope.clone()
+    let lateral = context.clause == "select" && qualifier is .Unqualified &&
+        projection_supports_lateral(dialect_family(request.dialect))
+    completion_enrich(request, context, reg, mut tables, mut columns, lateral, write, tokens)
+    if request.dialect == "clickhouse" && qualifier is .Unqualified && !(context.clause is "from" | "join") {
+        items_click_scalars(tokens, range, reg, mut columns)
+    }
+    if write.is_none() && tables.is_empty() && columns.is_empty() && context.clause == "select" &&
+        qualifier is .Unqualified && request.schema is .Some(schema) {
         columns = items_schema_columns(schema, reg, qualifier)
     }
-    let lateral = context.clause == "select" && qualifier is .Unqualified &&
-        (request.dialect is "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive" | "snowflake")
-    completion_enrich(request, context, mut tables, mut columns, lateral)
+    if request.sql.contains("(") {
+        items_table_aliases(tokens, range, request, reg, context.tables_in_scope, mut columns, write)
+        if write is .Some(w) && w.command is .Insert && dialect_family(request.dialect) == "mysql" {
+            items_insert_aliases(tokens, request, mut columns)
+        }
+    }
+    columns.retain { column => !column.name.ends_with(".*.*") }
+    if write.is_none() && context.tables_in_scope.len() > 1 {
+        // Most dialects reject duplicate aliases. SQLite and DuckDB can
+        // still resolve names that occur on exactly one of the two inputs.
+        // An outer alias hidden by an inner one is already gone.
+        let seen: Set<str> = []
+        let repeated: Set<str> = []
+        for table in context.tables_in_scope {
+            let key = items_label_key(reg, table.alias ?? table.name.clone())
+            if !seen.insert(key.clone()) { let _ = repeated.insert(key) }
+        }
+        if !repeated.is_empty() {
+            let unique = request.dialect is "sqlite" | "duckdb"
+            columns.retain { column =>
+                (unique && !column.is_ambiguous) ||
+                    !(column.table is .Some(name) && repeated.contains(items_label_key(reg, name)))
+            }
+        }
+    }
     if qualifier is .ColumnLabel(key) {
+        if !(columns.any { column => items_matches(reg, column.table, key) }) {
+            let parts = items_qualifier(tokens, request.cursor_offset)
+            return items_struct_columns(columns, parts, reg)
+        }
         columns.retain { column => items_matches(reg, column.table, key) }
+    } else if tables.len() > 1 {
+        if write.is_none() && range.start < range.end && context.clause != "on" &&
+            (tokens.any { t => t.word("USING") || t.word("NATURAL") }) {
+            let start = if range.start + 1 < range.end && tokens[range.start + 1].word("FROM") {
+                range.start + 1
+            } else { range.start }
+            let source = query_select_parts(tokens, start, range.end, request.dialect).source
+            let merged = completion_join_keys(tokens, source, context.tables_in_scope, reg)
+            completion_ambiguity(mut columns, reg, merged)
+        } else if request.sql.contains("(") { completion_ambiguity(mut columns, reg) }
     }
     columns
 }
@@ -122,42 +370,354 @@ pub fn completion_items_from_context(
         clause: context.clause.clone(), token: context.token.clone(), error: context.error.clone(),
     }
     let cursor = request.cursor_offset
-    if result.error.is_some() { return result }
+    if result.error.is_some() || context.keyword_hints.global.keywords.is_empty() { return result }
+    if context.token is .Some(t) && t.kind == "quotedIdentifier" && cursor == t.span.start { return result }
+    if context.token is .Some(t) && t.kind == "comment" && cursor == t.span.end &&
+        !t.value.starts_with("/*") && !t.value.ends_with("\n") && !t.value.ends_with("\r") { return result }
     let .Some(text) = items_trigger_text(request.sql, cursor, context.token) else { return result }
 
+    let (tokens, routines) = items_statement_input(request, context)
+    let before = items_before_prefix(tokens, cursor)
+    // A split DuckDB bind name is a separate public token inside a
+    // single private parameter. Never offer to replace it with a field.
+    if request.dialect == "duckdb" && before > 0 && context.token is .Some(name) &&
+        tokens[before - 1].text.starts_with("$") && tokens[before - 1].start < name.span.start &&
+        name.span.end <= tokens[before - 1].end { return result }
+    let prefix = if context.token is .Some(t) && (t.kind is "identifier" | "keyword") {
+        upper(text)
+    } else { "" }
+    // The public context retains its statement in the gap after a semicolon.
+    // The next SQL token, however, will start a fresh statement.
+    let end = context.statement_span.end
+    if (end < cursor && end < request.sql.len() && request.sql.byte(end) == ';') || before == 0 {
+        let starters = ItemList {}
+        for word in context.keyword_hints.global.keywords {
+            if !items_clause_transition("unknown", word) || !word.starts_with(prefix) { continue }
+            if word == "FROM" && !hints_from_first(request.dialect) { continue }
+            starters.hint("keyword", word.clone(), word is "SELECT" | "WITH")
+        }
+        items_rank(mut starters.entries, "unknown", lower(prefix), .None)
+        result.items = starters.entries
+        result.should_show = !result.items.is_empty()
+        return result
+    }
+    if items_type_position(tokens, before, request.dialect) {
+        let types = ItemList {}
+        for name in hints_types(request.dialect) {
+            if upper(name).starts_with(prefix) { types.hint("keyword", name.clone(), true) }
+        }
+        return types.finish(result, prefix)
+    }
+    if request.dialect == "clickhouse" && items_clickhouse_storage(tokens, before, prefix) is .Some(site) {
+        let storage = ItemList {}
+        if site is .Value {
+            storage.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, .Scalar)
+        } else {
+            let next = if before < tokens.len() && tokens[before].ident() { before + 1 } else { before }
+            items_clickhouse_choices(mut storage.entries, site, prefix, next < tokens.len() && tokens[next].text == "(")
+        }
+        return storage.finish(result, prefix)
+    }
+    if items_date_parts(tokens, before, request.dialect) is .Some(units) {
+        let parts = ItemList {}
+        for word in move units {
+            if word.starts_with(prefix) { parts.hint("keyword", word, true) }
+        }
+        return parts.finish(result, prefix)
+    }
+    if request.dialect == "bigquery" && items_bigquery_chain(tokens, before) is .Some((grouped, name)) {
+        let methods = ItemList {}
+        let ns = if name.is_empty() || name == "SAFE" { "" } else { "$name." }
+        let site = if name == "SAFE" { ItemFunctionSite.Safe } else { ItemFunctionSite.Chain }
+        methods.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, site, ns)
+        items_bigquery_methods(mut methods.entries, tokens, before, grouped, name)
+        return methods.finish(result, prefix)
+    }
+    let list = ItemList { routines: move routines }
+    if (request.dialect is "postgres" | "oracle") && items_xml(mut list, tokens, before, prefix, request.dialect) {
+        return list.finish(result, prefix)
+    }
     let warnings: Vec<Issue> = []
     let reg = schema_new(request.schema, request.dialect, mut warnings)
-    let tokens = completion_tokens(request, context)
-    let qualifier: ItemQualifier = .Unqualified
-    let tables: Vec<CompletionTable> = []
-    if items_qualifier(request.sql, cursor) is .Some(value) {
-        let end = std.num.max(context.statement_span.end, cursor)
-        tables = completion_scoped_tables(tokens, cursor, end, reg)
-        qualifier = items_resolve_qualifier(value, tables, request.schema, reg)
+    let tables = context.tables_in_scope.clone()
+    let write = completion_write(tokens, cursor, request.dialect)
+    if write is .Some(w) && w.in_query { write = .None }
+    let linked = request.dialect == "oracle" && (tables.any { t => t.name.contains("@") })
+    let parts = items_qualifier(tokens, cursor, linked)
+    let bound = write.is_none() && !tables.is_empty() && !(context.clause is "from" | "join")
+    let qualifier = items_resolve_qualifier(parts, tables, request.schema, reg, bound)
+    // At a relation slot a schema can have the same name as the table
+    // being edited. In SELECT/ON the binding continues to take precedence.
+    if write.is_none() && (context.clause is "from" | "join") && !parts.is_empty() &&
+        parts.len() <= 2 && request.schema is .Some(schema) {
+        let key = normalize_identifier(reg, parts[parts.len() - 1])
+        let catalog: Option<str> = if parts.len() == 2 { .Some(normalize_identifier(reg, parts[0])) } else { .None }
+        if (schema.tables.any { t => items_matches(reg, t.schema, key) &&
+            (catalog.is_none() || (catalog is .Some(c) && items_matches(reg, t.catalog, c))) }) {
+            qualifier = .Namespace { key, catalog }
+        }
     }
     let restricted = !(qualifier is .Unqualified)
-    if !restricted { tables = context.tables_in_scope.clone() }
-    let columns = items_visible_columns(request, context, reg, qualifier, mut tables)
+    // Retain explicit delimiters on projected names and aliases. A dot
+    // inside a quoted alias belongs to one identifier, not a schema path.
+    for token in tokens {
+        if token.kind == "quoted" { let _ = list.quoted.insert(unquote(token.text)) }
+    }
+    if request.dialect == "flink" && items_flink(mut list, tokens, before, prefix, parts, request, context, reg) {
+        return list.finish(result, text)
+    }
+    if dialect_family(request.dialect) == "postgres" {
+        for table in context.tables_in_scope {
+            if table.matched_schema { let _ = list.physical.insert(table.alias.clone() ?? table.name.clone()) }
+        }
+    }
+    let slot = if write is .Some(w) { items_write_slot(tokens, w, before, parts, reg) }
+        else { items_create_column(tokens, before, request.dialect) ?? WriteSlot.Expression(.Both, []) }
+    if write.is_none() && !restricted && items_command_value(tokens, before, request.dialect, context.clause) {
+        if context.clause == "limit" && tokens[before - 1].word("LIMIT") {
+            for word in items_continuations(tokens, before, context.clause, request.dialect) {
+                if word.starts_with(prefix) { list.hint("keyword", word.clone(), true, 900) }
+            }
+        }
+        list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, .Scalar)
+        return list.finish(result, prefix)
+    }
+    if write.is_none() && !restricted && (context.clause is "join" | "from") &&
+        items_lateral_view(tokens, before, request.dialect) {
+        if tokens[before - 1].word("VIEW") && "OUTER".starts_with(prefix) {
+            list.hint("keyword", "OUTER", true)
+        }
+        list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, .Generator)
+        return list.finish(result, prefix)
+    }
+    if write.is_none() && !restricted && context.clause == "unknown" &&
+        items_dynamic_name(tokens, before, request.dialect) {
+        list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, .ObjectName)
+    }
+    if request.dialect == "clickhouse" && context.clause == "with" && !restricted &&
+        (tokens[before - 1].word("WITH") || tokens[before - 1].text == ",") &&
+        !(before + 2 < tokens.len() && tokens[before + 1].word("AS") && tokens[before + 2].text == "(") {
+        list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix)
+    }
+    // Words in the destination path (e.g. ALTER TABLE default.events)
+    // cannot introduce a column default or another definition expression.
+    if !(slot is .Tables) && (context.clause is "unknown" | "with" | "update") &&
+        items_definition_expression(tokens, before, request.dialect) is .Some(scope) {
+        if !restricted {
+            let site = if scope is .Both { ItemFunctionSite.Clause } else { ItemFunctionSite.Scalar }
+            list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, site)
+        }
+        if scope is .Target && write.is_some() {
+            list.columns(items_write_columns(request, context, reg, qualifier, [], tokens, write), true, request.dialect)
+        }
+        return list.finish(result, text)
+    }
+    match slot {
+        .Functions(site) => {
+            if !restricted {
+                list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, site)
+            }
+            return list.finish(result, prefix)
+        },
+        .Words(words) => {
+            for word in words {
+                if upper(word).starts_with(prefix) { list.hint("keyword", word.clone(), true) }
+            }
+            return list.finish(result, text)
+        },
+        .ColumnType => {
+            for name in items_column_types(request.dialect) {
+                let key = upper(name)
+                if !key.starts_with(prefix) { continue }
+                // Prefer common scalar types to specialized types before
+                // the user has supplied a prefix.
+                let common = key is "INT" | "INTEGER" | "INT64" | "INT32" | "FLOAT" | "FLOAT64" |
+                    "NUMBER" | "STRING" | "VARCHAR" | "VARCHAR2" | "DATE" | "TEXT"
+                list.hint("keyword", name.clone(), true, if common && prefix.is_empty() { 50 } else { 0 })
+            }
+            return list.finish(result, text)
+        },
+        .Tables(source, words) => {
+            if parts.is_empty() {
+                for word in words {
+                    if word.starts_with(prefix) { list.hint("keyword", word.clone(), true, 300) }
+                }
+                if write is .Some(w) && before == w.target &&
+                    items_target_function(tokens, w, request.dialect) is .Some(site) {
+                    list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, site)
+                }
+            }
+            list.write_tables(source, parts, tokens, request, reg)
+            return list.finish(result, text)
+        },
+        .Columns(used) => {
+            if !restricted && !prefix.is_empty() && write is .Some(w) &&
+                items_index_expression(tokens, before, w, request.dialect) {
+                list.functions(request, context, tokens, items_select_range(tokens, cursor), before, prefix, .Scalar)
+            }
+            if write is .Some(w) && w.command is .Alter && !parts.is_empty() &&
+                dialect_family(request.dialect) == "databricks" {
+                let selected = items_write_columns(request, context, reg, .Unqualified, used, tokens, write)
+                list.columns(items_struct_columns(selected, parts, reg), true, request.dialect)
+                return list.finish(result, text)
+            }
+            let selected = items_write_columns(request, context, reg, qualifier, used, tokens, write)
+            list.columns(selected, true, request.dialect)
+            return list.finish(result, text)
+        },
+        .Pseudo => {
+            let selected = items_write_columns(request, context, reg, .Unqualified, [], tokens, write)
+            list.columns(selected, true, request.dialect)
+            return list.finish(result, text)
+        },
+        _ => (),
+    }
+    let range = items_select_range(tokens, cursor)
+    if items_pattern_site(tokens, before, request.dialect) is .Some(site) {
+        let variable = parts.len() == 1 && items_pattern_variable(tokens, site, reg,
+            normalize_identifier(reg, tokens[before - 2].text))
+        if variable || !restricted {
+            let inputs = if site.window {
+                items_visible_columns(request, context, reg, .Unqualified, tokens, range, mut tables, write)
+            } else { items_pattern_inputs(tokens, site, range, request, context, reg) }
+            if !variable {
+                let call = before + 1 < tokens.len() && tokens[before].ident() && tokens[before + 1].text == "("
+                for signature in items_pattern_signatures(site, request.dialect) {
+                    if !signature.starts_with(prefix) { continue }
+                    let name = signature[..signature.find("(") ?? signature.len()].clone()
+                    list.add(CompletionItem {
+                        label: name.clone(), insert_text: if call { name.clone() } else { "$name(" },
+                        kind: "function", category: "function", score: 300, clause_specific: true,
+                        detail: .Some(signature.clone()),
+                    })
+                }
+                let site_kind = if request.dialect == "bigquery" && site.define { ItemFunctionSite.Scalar }
+                    else if request.dialect == "snowflake" { ItemFunctionSite.Clause }
+                    else { ItemFunctionSite.Pattern }
+                list.functions(request, context, tokens, range, before, prefix, site_kind)
+            }
+            list.columns(move inputs, true, request.dialect)
+            return list.finish(result, text)
+        }
+    }
+    let columns = items_visible_columns(request, context, reg, qualifier, tokens, range, mut tables, write)
+    if slot is .Using(used) {
+        items_join_keys(context.tables_in_scope, used, reg, mut columns)
+        list.columns(move columns, true, request.dialect)
+        return list.finish(result, text)
+    }
+    if write.is_some() && slot is .Expression(scope, _) {
+        if scope is .Neither || qualifier is .SchemaTable | .Namespace { columns.clear() }
+        if !(scope is .Both) && !context.tables_in_scope.is_empty() {
+            let target = context.tables_in_scope[0]
+            let owner = normalize_identifier(reg, target.alias ?? target.name.clone())
+            columns.retain { column => items_matches(reg, column.table, owner) == (scope is .Target) }
+            completion_ambiguity(mut columns, reg)
+        }
+    }
+    if !restricted {
+        if (context.clause == "join" && items_using(tokens, range, before, reg, mut columns)) ||
+            (context.clause == "select" && items_star_exclusions(tokens, before, reg, mut columns)) {
+            restricted = true
+        } else if !items_in_over(tokens, cursor) {
+            items_projected_aliases(tokens, range, context.clause, reg, mut columns)
+        }
+    }
     let selecting = context.clause == "select"
     let has_columns = !columns.is_empty()
-    if selecting && !restricted && !has_columns && request.schema.is_some() { return result }
+    if selecting && !restricted && !has_columns && request.schema is .Some(schema) && schema.tables.is_empty() { return result }
 
-    let list = ItemList {}
     if !restricted {
-        list.functions(request, context, tokens, text)
-        list.hints(context.keyword_hints.clause, true)
-        list.hints(context.keyword_hints.global, false)
+        let expression = context.clause is "select" | "on" | "where" | "having" | "qualify" |
+            "groupBy" | "orderBy" | "window" | "update" ||
+            (write.is_some() && !(context.clause is "from" | "join"))
+        // The public context describes the clause under the caret. An
+        // existing clause keyword itself continues the preceding clause.
+        let previous = if !prefix.is_empty() && before < tokens.len() && tokens[before].start > 0 &&
+            tokens[before].upper is "SELECT" | "FROM" | "JOIN" | "WHERE" | "GROUP" | "ORDER" |
+                "HAVING" | "QUALIFY" | "WINDOW" | "PREWHERE" | "CONNECT" | "SORT" | "DISTRIBUTE" |
+                "CLUSTER" | "OFFSET" | "FETCH" | "LIMIT" | "WITH" | "ON" {
+            completion_clause(tokens, tokens[before].start - 1, request.dialect)
+        } else { context.clause.clone() }
+        let continuations = items_continuations(tokens, before, previous, request.dialect)
+        if slot is .Expression(_, next) {
+            for word in next { continuations.push(word.clone()) }
+        }
+        for word in continuations {
+            if !word.starts_with(prefix) { continue }
+            list.add(CompletionItem {
+                label: word.clone(), insert_text: word.clone(), kind: "keyword", category: "keyword",
+                score: 900, clause_specific: true,
+            })
+        }
+        if expression || context.clause is "from" | "join" {
+            if expression && write is .Some(w) && w.merge_returning && !w.in_query &&
+                "MERGE_ACTION".starts_with(prefix) {
+                let call = before + 1 < tokens.len() && tokens[before].ident() && tokens[before + 1].text == "("
+                list.add(CompletionItem {
+                    label: "MERGE_ACTION", kind: "function", category: "function", clause_specific: true, score: 100,
+                    insert_text: if call { "MERGE_ACTION" } else { "MERGE_ACTION(" },
+                    detail: .Some("MERGE_ACTION() → text"),
+                })
+            }
+            list.functions(request, context, tokens, range, before, prefix)
+        }
+        if previous != context.clause && previous != "limit" {
+            for word in hints_clause_keywords(request.dialect, previous) {
+                if word.starts_with(prefix) { list.hint("keyword", word.clone(), true) }
+            }
+        } else if context.clause != "limit" || (before >= 2 && tokens[before - 2].word("LIMIT")) {
+            list.hints(context.keyword_hints.clause, true, expression, prefix, context.clause)
+        }
+        list.hints(context.keyword_hints.global, false, expression, prefix, previous)
+        if !expression { columns.clear() }
+        if context.clause is "from" | "join" {
+            // Projection enrichment can visit later CTEs. Only offer those
+            // whose declarations are visible at this particular cursor.
+            if tables.len() > context.tables_in_scope.len() { tables.truncate(context.tables_in_scope.len()) }
+            list.tables(items_prior_ctes(tokens, request, reg), request.dialect, true)
+            // Match the entire name when editing inside a token. A table
+            // function in progress is not a new table for the catalog.
+            if !prefix.is_empty() {
+                let editing = if before < tokens.len() && tokens[before].ident() {
+                    upper(unquote(tokens[before].text))
+                } else { prefix.clone() }
+                tables.retain { table => table.alias.is_some() || table.matched_schema || upper(table.name) != editing }
+            }
+        }
+    } else if request.dialect == "bigquery" && columns.is_empty() && qualifier is .ColumnLabel(key) &&
+        (upper(key) is "AI" | "ML" | "NET" | "HLL_COUNT" | "SAFE") &&
+        !(tables.any { table => completion_binding(table, reg) == key }) {
+        // A real binding wins over a same-named built-in namespace, even
+        // when its schema is unknown.
+        if upper(key) == "SAFE" {
+            if !(context.clause is "from" | "join") && before >= 2 && tokens[before - 2].word("SAFE") {
+                list.functions(request, context, tokens, range, before, prefix, .Safe)
+            }
+        } else {
+            list.functions(request, context, tokens, range, before, prefix, .Clause, "${upper(key)}.")
+        }
     }
-    list.columns(move columns, restricted)
-    let show_tables = !restricted && !(selecting && has_columns)
-    if show_tables { list.tables(tables) }
-    if (show_tables || qualifier is .Namespace) && request.schema is .Some(schema) {
+    if !parts.is_empty() && !list.routines.is_empty() && columns.is_empty() &&
+        !(qualifier is .Ambiguous | .SchemaTable) && (context.clause is "select" | "from" | "join" |
+            "where" | "having" | "groupBy" | "orderBy" | "on" | "qualify" | "window" | "update") {
+        let relation = context.clause is "from" | "join"
+        let owner = normalize_identifier(reg, parts[0])
+        if relation || !(tables.any { table => completion_binding(table, reg) == owner }) {
+            let call = before + 1 < tokens.len() && tokens[before].ident() && tokens[before + 1].text == "("
+            for item in move items_routine_calls(list.routines, relation, .Clause, prefix, call) { list.add(item) }
+        }
+    }
+    list.columns(move columns, restricted, request.dialect)
+    let show_tables = !restricted && (context.clause is "from" | "join" ||
+        (write.is_none() && ((selecting && !has_columns) ||
+        context.clause is "delete" | "insert" | "update" | "with" | "unknown")))
+    if show_tables { list.tables(tables, request.dialect) }
+    if (show_tables || (qualifier is .Namespace && write.is_none())) && request.schema is .Some(schema) {
         list.schema_tables(schema, reg, qualifier)
     }
 
     let expected = items_expected_type(tokens, cursor, context, reg)
-    items_rank(mut list.entries, context.clause, unicode_lower(text), expected)
-    result.items = list.entries
-    result.should_show = true
-    result
+    let match_text = if write.is_some() && context.token is .Some(t) && t.kind == "operator" { "" } else { text }
+    list.finish(result, match_text, expected)
 }

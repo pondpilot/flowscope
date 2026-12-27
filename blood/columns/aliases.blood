@@ -1,0 +1,84 @@
+namespace flowscope
+
+priv fn column_bind_alias(mut ctx: Context, table: Option<str>, name: str, move refs: Vec<ColumnRef>) {
+    if ctx.scopes.is_empty() { return }
+    let last = ctx.scopes.len() - 1
+    let key = normalize_identifier(ctx.reg, name)
+    let qualifier: Option<str> = if table is .Some(q) { .Some(normalize_identifier(ctx.reg, q)) }
+        else { .None }
+    ctx.scopes[last].column_aliases.insert((qualifier, key), move refs)
+}
+
+priv fn column_alias_refs(ctx: Context, reference: ColumnRef) -> Option<view Vec<ColumnRef>> {
+    if reference.pseudocolumn { return .None }
+    let depth = ctx.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        let scope = ctx.scopes[depth]
+        let bound = reference.table is .Some(q) && scope.alias_instances.contains(q)
+        if reference.table.is_none() && depth + 1 < ctx.scopes.len() {
+            if ctx.reg.dialect != "clickhouse" { return .None }
+            // ClickHouse permits correlated aliases, but a column known
+            // to the inner SELECT shadows a label in an outer SELECT.
+            let name = normalize_identifier(ctx.reg, reference.column)
+            if (ctx.scopes[depth + 1].relations.any { r => column_candidate(ctx, r, name, false) }) { return .None }
+        }
+        if scope.column_aliases.is_empty() {
+            if bound { return .None }
+            continue
+        }
+        let name = normalize_identifier(ctx.reg, reference.column)
+        let qualifier: Option<str> = if reference.table is .Some(q) { .Some(rel_generated_key(ctx, scope, q)) }
+            else { .None }
+        if ctx.scopes[depth].column_aliases.get_view((qualifier, name)) is .Some(sources) {
+            return .Some(sources)
+        }
+        if bound { return .None }
+        // A field selected from a BigQuery value table is still supplied by
+        // the array expression, not by a new table named after its alias.
+        if reference.table is .Some(q) {
+            let key = normalize_identifier(ctx.reg, q)
+            // A PartiQL path can continue through an UNNEST record,
+            // e.g. up.product.specs.size. Only named generated fields
+            // may absorb the trailing object keys here.
+            if ctx.reg.dialect == "redshift" && !scope.generated_fields.is_empty() {
+                let parts = split_qualified_identifiers(q)
+                for field in scope.generated_fields {
+                    let .Some(owner) = field.qualifier else { continue }
+                    if parts.len() > 1 && normalize_identifier(ctx.reg, parts[0]) == owner &&
+                        normalize_identifier(ctx.reg, parts[1]) == field.name {
+                        return ctx.scopes[depth].column_aliases.get_view((.Some(owner.clone()), field.name.clone()))
+                    }
+                    if !parts.is_empty() && normalize_identifier(ctx.reg, parts[0]) == field.name {
+                        return ctx.scopes[depth].column_aliases.get_view((.None, field.name.clone()))
+                    }
+                }
+            }
+            if scope.subquery_aliases.contains(q) || scope.subquery_aliases.contains(key) {
+                return ctx.scopes[depth].column_aliases.get_view((.None, key))
+            }
+        }
+    }
+    .None
+}
+
+// Bind expressions once, in declaration order. Re-expanding on lookup would
+// recurse on aliases like "ARRAY JOIN arr AS arr" and repeated USING keys.
+priv fn column_expand_refs(ctx: Context, move refs: Vec<ColumnRef>) -> Vec<ColumnRef> {
+    if refs.is_empty() || !(ctx.scopes.any { scope => !scope.column_aliases.is_empty() }) {
+        return move refs
+    }
+    let result: Vec<ColumnRef> = []
+    let seen: Set<(Option<str>, str)> = []
+    for reference in move refs {
+        if reference.pseudocolumn { result.push(move reference) }
+        else if column_alias_refs(ctx, reference) is .Some(sources) {
+            for source in sources.view_of() {
+                if seen.insert((source.table.clone(), source.column.clone())) { result.push(source.clone()) }
+            }
+        } else if seen.insert((reference.table.clone(), reference.column.clone())) {
+            result.push(move reference)
+        }
+    }
+    result
+}

@@ -1,0 +1,69 @@
+namespace flowscope
+
+// When no options are supplied the engine infers the rowset format
+// from the file extension. Every member of a file list needs a format.
+priv fn val_mssql_bulk_source(mut p: ValParser) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    let inferred = true
+    loop {
+        val_mssql_literal_string(mut p, "a data file path")?
+        let raw = p.t[p.i - 1].upper
+        if !(raw.ends_with(".CSV'") || raw.ends_with(".TSV'") || raw.ends_with(".PARQUET'") ||
+            raw.ends_with(".PARQ'") || raw.ends_with(".JSONL'") || raw.ends_with(".LDJSON'") ||
+            raw.ends_with(".NDJSON'")) { inferred = false }
+        if !grouped || !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+    if inferred && val_matches(p, ")") { return }
+    val_need(mut p, ",")?
+    let seen = Set.new<str>()
+    let parquet = false
+    loop {
+        if !val_kind(p, "word") { fail val_expected(p, "a BULK option") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_error(p, "Duplicate BULK option") }
+        let option = p.i
+        val_bulk_option(mut p)?
+        if p.t[option].word("FORMAT") && (p.t[p.i - 1].upper is "'PARQUET'" | "N'PARQUET'") { parquet = true }
+        if !val_take(mut p, ",") { break }
+    }
+    if seen.contains("FORMAT") && (seen.contains("SINGLE_BLOB") || seen.contains("SINGLE_CLOB") ||
+        seen.contains("SINGLE_NCLOB")) { fail val_expected(p, "a single-file mode without FORMAT") }
+    if parquet && (seen.contains("PARSER_VERSION") || seen.contains("ROWSET_OPTIONS")) {
+        fail val_expected(p, "a PARQUET-compatible option")
+    }
+}
+
+priv fn val_bulk_option(mut p: ValParser) fails { ValError } {
+    let option = p.i
+    match val_key(p) {
+        "FIRSTROW" | "LASTROW" | "MAXERRORS" | "ROWS_PER_BATCH" => val_mssql_bulk_number(mut p)?,
+        "CODEPAGE" if p.i + 2 < p.t.len() && p.t[p.i + 2].kind == "number" => val_mssql_bulk_number(mut p)?,
+        "DATA_SOURCE" | "CODEPAGE" | "DATAFILETYPE" | "FORMAT" | "FORMATFILE" |
+        "FORMATFILE_DATA_SOURCE" | "FIELDTERMINATOR" | "ROWTERMINATOR" | "FIELDQUOTE" |
+        "ESCAPECHAR" | "DATA_COMPRESSION" | "PARSER_VERSION" | "ERRORFILE" | "HEADER_ROW" |
+        "ERRORFILE_DATA_SOURCE" | "ROWSET_OPTIONS" => {
+            p.i += 1
+            val_need(mut p, "=")?
+            if p.t[option].word("FORMAT") && (val_key(p) is "'JSONL'" | "N'JSONL'") { p.i += 1 }
+            else { val_mssql_bulk_value(mut p, option)? }
+        },
+        "ESCAPE_CHAR" | "ERRORFILE_LOCATION" if p.lint_extensions => {
+            p.i += 1
+            val_need(mut p, "=")?
+            val_mssql_literal_string(mut p, "a BULK option string")?
+        },
+        "SINGLE_BLOB" | "SINGLE_CLOB" | "SINGLE_NCLOB" => p.i += 1,
+        "ORDER" => {
+            p.i += 1
+            val_need(mut p, "(")?
+            loop {
+                val_mssql_source_ident(mut p)?
+                if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+            let _ = val_take(mut p, "UNIQUE")
+        },
+        _ => fail val_expected(p, "a BULK option"),
+    }
+}

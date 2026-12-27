@@ -19,15 +19,15 @@ test "lint visits both branches after a parenthesized first set operand" {
     assert actual.any { i => i.code == "LINT_LT_006" }
 }
 
-test "lint distinguishes boolean-looking column names from IS truth tests" {
+test "lint distinguishes boolean literals from UNKNOWN references and IS truth tests" {
     let base = "SELECT p.id FROM p LEFT JOIN t ON p.id = t.id WHERE p.active"
     for dialect in ["oracle", "mssql", "postgres"] {
-        let equal = "$base = TRUE"
-        let value = lint_document(equal, dialect, .Null, statement_spans(equal, dialect), 0, .None)
-        assert value.any { i => i.code == "LINT_ST_011" } == (dialect == "postgres")
-        assert value.any { i => i.code == "LINT_RF_002" } == (dialect != "postgres")
-        assert value.any { i => i.code == "LINT_CP_002" } == (dialect != "postgres")
-        for suffix in ["IS TRUE", "IS NOT FALSE", "IS NOT UNKNOWN"] {
+        let name = "$base = UNKNOWN"
+        let value = lint_document(name, dialect, .Null, statement_spans(name, dialect), 0, .None)
+        assert !value.any { i => i.code == "LINT_ST_011" }
+        assert value.any { i => i.code == "LINT_RF_002" }
+        assert value.any { i => i.code == "LINT_CP_002" }
+        for suffix in ["= TRUE", "= FALSE", "IS TRUE", "IS NOT FALSE", "IS NOT UNKNOWN"] {
             let sql = "$base $suffix"
             let test_issues = lint_document(sql, dialect, .Null, statement_spans(sql, dialect), 0, .None)
             assert test_issues.any { i => i.code == "LINT_ST_011" }
@@ -42,7 +42,9 @@ test "lint distinguishes PostgreSQL absolute value from Redshift named parameter
         let issues = lint_document(sql, dialect, .Null, statement_spans(sql, dialect), 0, .None)
         assert issues.any { i => i.code == "LINT_ST_011" } == (dialect == "redshift")
         assert issues.any { i => i.code == "LINT_RF_002" } == (dialect == "postgres")
-        assert issues.any { i => i.code == "LINT_AL_003" } == (dialect == "postgres")
+        assert !issues.any { i => i.code == "LINT_AL_003" }
+        let strict = lint_test_findings(sql, dialect, "LINT_AL_003", r#"{"AL03":{"allow_scalar":false}}"#)?
+        assert strict.len() == 1 && strict[0].span == .Some(Span { start: 7, end: 11 })
     }
 }
 
@@ -50,22 +52,42 @@ test "semantic lint uses the table-list boundary while preserving lexical spans"
     let sql = "SELECT * FROM (FROM q SELECT a) AS outer_q"
     let nested = lint_document(sql, "duckdb", .Null, statement_spans(sql, "duckdb"), 0, .None)
     assert !nested.any { i => i.code is "LINT_AL_001" | "LINT_AL_004" | "LINT_AL_005" | "LINT_CP_002" }
-    let source = "FROM q, s, SELECT a"
-    let tables = lint_document(source, "duckdb", .Null, statement_spans(source, "duckdb"), 0, .None)
-    assert !tables.any { i => i.code == "LINT_RF_002" }
-    assert tables.any { i => i.code == "LINT_AL_001" && i.span == .Some(Span { start: 18, end: 19 }) }
+    // A trailing comma ends the FROM list. SELECT is never a third
+    // relation, and the projection still needs a qualifier.
+    for prefix in ["FROM q, s, SELECT ", "FROM q, s SELECT "] {
+        let source = "${prefix}a"
+        let tables = lint_document(source, "duckdb", .Null, statement_spans(source, "duckdb"), 0, .None)
+        let refs = tables.filter { i => i.code == "LINT_RF_002" }
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: prefix.len(), end: source.len() })
+        assert !tables.any { i => i.code == "LINT_AL_001" }
+        let named = "${prefix}q.a"
+        let explicit = lint_document(named, "duckdb", .Null, statement_spans(named, "duckdb"), 0, .None)
+        assert !explicit.any { i => i.code is "LINT_RF_002" | "LINT_AL_001" }
+    }
 }
 
-test "a comma before FROM can be either valid DuckDB syntax or a parser retry" {
-    let sql = "WITH q AS (SELECT a, b FROM t), FROM q SELECT q.a, s.b"
-    let duck = lint_document(sql, "duckdb", .Null, statement_spans(sql, "duckdb"), 0, .None)
-    assert !duck.any { i => i.code is "LINT_ST_003" | "LINT_CP_002" | "LINT_AM_004" }
-    assert (duck.filter { i => i.code == "LINT_RF_001" }).len() == 1
-    for dialect in ["generic", "clickhouse"] {
-        let retry = lint_document(sql, dialect, .Null, statement_spans(sql, dialect), 0, .None)
-        assert retry.any { i => i.code == "LINT_ST_003" && i.lint_fallback_source == .Some("parser_fallback") }
-        assert !retry.any { i => i.code is "LINT_CP_002" | "LINT_AM_004" }
-        assert (retry.filter { i => i.code == "LINT_RF_001" }).len() == 2
+test "FROM-first queries retain the CTE and qualifier offsets across parser retries" {
+    let cte = "WITH q AS (SELECT a, b FROM t), FROM q SELECT q.a, s.b"
+    // ClickHouse permits a trailing WITH comma before SELECT only.
+    let clickhouse = cte.replace("),", ") ")
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"RF01":{"force_enable":true}}}"#)?
+    for dialect in ["duckdb", "clickhouse", "generic"] {
+        let sql = if dialect == "clickhouse" { clickhouse } else { cte }
+        let issues = lint_document(sql, dialect, config, statement_spans(sql, dialect), 0, .None)
+        // The generic retry removes the comma but leaves FROM q intact.
+        // Only s.b remains unresolved. Generic RF01 uses a statement-wide
+        // warning, while dialect-specific findings identify the qualifier.
+        let provenance: Option<str> = if dialect == "generic" { .Some("parser_fallback") } else { .None }
+        assert !issues.any { i => i.code is "LINT_ST_003" | "LINT_CP_002" | "LINT_AM_004" }
+        let refs = issues.filter { i => i.code == "LINT_RF_001" }
+        assert refs.len() == 1
+        if dialect == "generic" { assert refs[0].span.is_none() }
+        else { assert refs[0].span == .Some(Span { start: 51, end: 52 }) }
+        assert refs[0].lint_fallback_source == provenance
+        let unused = sql.replace("FROM q", "FROM s")
+        let extra = lint_document(unused, dialect, config, statement_spans(unused, dialect), 0, .None)
+        assert extra.any { i => i.code == "LINT_ST_003" && i.lint_fallback_source == provenance &&
+            i.span == .Some(Span { start: 5, end: 6 }) }
     }
 }
 
@@ -73,22 +95,24 @@ test "semantic lint visitors share the DuckDB WITH boundary" {
     let sql = "WITH q AS (SELECT amount FROM sales), SELECT q.amount a, count(*) FROM q GROUP BY 1"
     let issues = lint_document(sql, "duckdb", .Null, statement_spans(sql, "duckdb"), 0, .None)
     assert issues.any { i => i.code == "LINT_AL_002" && i.span == .Some(Span { start: 54, end: 55 }) }
-    assert issues.any { i => i.code == "LINT_AL_003" && i.message.contains("count(*)") }
+    assert issues.any { i => i.code == "LINT_AL_003" && i.span == .Some(Span { start: 57, end: 65 }) }
     assert !issues.any { i => i.code is "LINT_AM_004" | "LINT_RF_004" | "LINT_ST_003" }
 }
 
 test "semantic lint distinguishes a consumed aggregate FILTER from a column alias" {
+    let strict = std.json.Value.parse(r#"{"ruleConfigs":{"AL03":{"allow_scalar":false}}}"#)?
     for sql in ["SELECT count(*) FILTER", "SELECT count(*) FILTER ( FROM tab t"] {
-        let issues = lint_document(sql, "postgres", .Null, statement_spans(sql, "postgres"), 0, .None)
+        let issues = lint_document(sql, "postgres", strict, statement_spans(sql, "postgres"), 0, .None)
         assert issues.any { i => i.code == "LINT_AL_003" &&
-            i.message == "Expression 'count(*)' has no explicit alias. Add AS <name>." }
+            i.span == .Some(Span { start: 7, end: 15 }) &&
+            i.message == "Column expression without alias. Use explicit `AS` clause." }
         assert !issues.any { i => i.code is "LINT_AL_002" | "LINT_RF_004" | "LINT_CP_002" }
         if sql.contains("FROM") {
             assert issues.any { i => i.code == "LINT_AL_001" && i.span == .Some(Span { start: 34, end: 35 }) }
         }
     }
     for (sql, dialect) in [("SELECT (x) FILTER FROM t", "postgres"), ("SELECT count(*) FILTER", "mysql")] {
-        let issues = lint_document(sql, dialect, .Null, statement_spans(sql, dialect), 0, .None)
+        let issues = lint_document(sql, dialect, strict, statement_spans(sql, dialect), 0, .None)
         assert issues.any { i => i.code == "LINT_AL_002" }
         assert !issues.any { i => i.code == "LINT_AL_003" }
     }
@@ -162,8 +186,13 @@ test "terminator fixes require a complete token stream even after statement reco
     assert broken.len() == 1 && broken[0].code == "LINT_LT_001"
     assert broken[0].lint_fallback_source == .Some("tokenizer_fallback")
     let parsed = lint_document("SELECT 1 ; SELECT * FROM", "generic", .Null, spans, 0, .None)
-    assert parsed.len() == 2 && parsed[1].code == "LINT_CV_006"
-    assert parsed[1].span == .Some(Span { start: 8, end: 10 })
+    // CV06 anchors to the end of the statement. Its edit also consumes
+    // the gap and semicolon. LT01 anchors to just the gap.
+    assert parsed.len() == 2 && parsed[0].code == "LINT_CV_006"
+    assert parsed[0].span == .Some(Span { start: 8, end: 8 })
+    let .Some(fix) = parsed[0].autofix else { fail NotFound {} }
+    assert fix.edits == [IssuePatchEdit { span: Span { start: 8, end: 10 }, replacement: ";" }]
+    assert parsed[1].code == "LINT_LT_001" && parsed[1].span == .Some(Span { start: 8, end: 9 })
 }
 
 test "lint annotates both semantic and document findings after parser recovery" {
@@ -178,7 +207,7 @@ test "lint annotates both semantic and document findings after parser recovery" 
     }
 }
 
-test "lint preserves lexical gaps and recovered aliases in the same document" {
+test "lint uses recovered name boundaries for semantic and lexical rules" {
     for (dialect, sql) in [
         ("bigquery", r#"SELECT `\`a`.col1
 FROM tab1 as `\`A`"#),
@@ -186,25 +215,280 @@ FROM tab1 as `\`A`"#),
 FROM tab1 as `"\`a``"`"#),
     ] {
         let issues = lint_document(sql, dialect, .Null, [Span { start: 0, end: sql.len() }], 0, .None)
-        assert issues.len() == 4
-        assert issues[0].code == "LINT_LT_001" && issues[1].code == "LINT_LT_001"
-        assert issues[0].autofix.is_none() && issues[1].autofix.is_none()
-        assert issues[2].code == "LINT_LT_012" && issues[2].autofix.is_some()
-        assert issues[3].code == "LINT_RF_006" && issues[3].autofix.is_none()
+        let keyword = if dialect == "clickhouse" { 2u64 } else { 1u64 }
+        assert issues.len() == keyword + 3
+        assert issues[0].code == "LINT_RF_005" && issues[keyword + 1].code == "LINT_RF_005"
+        assert issues[0].span == .Some(Span { start: 7, end: sql.find(".col1")? })
+        assert issues[keyword + 1].span == .Some(Span { start: sql.find(" as ")? + 4, end: sql.len() })
+        assert issues[0].autofix.is_none() && issues[keyword + 1].autofix.is_none()
+        if dialect == "clickhouse" {
+            assert issues[1].code == "LINT_CV_003"
+            assert al_test_fix(sql, issues[1]) == sql.replace(",\n", "\n")
+        }
+        assert issues[keyword].code == "LINT_CP_001"
+        assert al_test_fix(sql, issues[keyword]) == sql.replace(" as ", " AS ")
+        let eof = issues[keyword + 2]
+        assert eof.code == "LINT_LT_012" && al_test_fix(sql, eof) == "$sql\n"
         for issue in issues { assert issue.lint_fallback_source == .Some("parser_fallback") }
         let implicit = sql.replace(" as ", " ")
         let fixes = lint_document(implicit, dialect, .Null, [Span { start: 0, end: implicit.len() }], 0, .None)
-        assert fixes.len() == 5 && fixes[2].code == "LINT_AL_001"
-        assert al_test_fix(implicit, fixes[2]) == sql.replace(" as ", " AS ")
+        assert fixes.len() == issues.len() && fixes[keyword].code == "LINT_AL_001"
+        assert al_test_fix(implicit, fixes[keyword]) == sql.replace(" as ", " AS ")
     }
 }
 
+test "lint dispatch keeps apparent SQL inside escaped identifiers out of edits" {
+    let config = lint_test_selection("LINT_CV_005")?
+    for (dialect, name) in [
+        ("clickhouse", r#"`π\` = NULL --`"#),
+        ("clickhouse", r#""π\" = NULL --""#),
+        ("bigquery", r#"`π\` = NULL --`"#),
+    ] {
+        let sql = "SELECT $name AS x, 2 = NULL FROM t"
+        let issues = lint_document(sql, dialect, config, statement_spans(sql, dialect), 0, .None)
+        let at = sql.find("2 =")? + 2
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_005"
+        assert issues[0].span == .Some(Span { start: at, end: at + 1 })
+        let expected = sql.replace("2 = NULL", "2 IS NULL")
+        assert al_test_fix(sql, issues[0]) == expected
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        let quiet = "$sql -- noqa: CV05"
+        assert lint_document(quiet, dialect, config, statement_spans(quiet, dialect), 0, .None).is_empty()
+    }
+}
+
+test "lint dispatch rejects a partial name edit in any patch including relative alias edits" {
+    let names: Vec<Span> = [Span { start: 20, end: 29 }]
+    let issue = Issue { severity: "info", code: "LINT_CV_005", message: "" }
+    issue.autofix = al_safe([al_patch(3, 4, "IS"), al_patch(21, 22, "IS")])
+    assert lint_splits_any_name(names, 38, issue)
+    issue.autofix = al_safe([al_patch(20, 20, "("), al_patch(20, 29, "x"), al_patch(29, 29, ")")])
+    assert !lint_splits_any_name(names, 38, issue)
+    issue.code = "LINT_AL_001"
+    issue.span = .Some(names[0])
+    issue.autofix = al_safe([al_patch(7, 7, "AS ")])
+    assert !lint_splits_any_name(names, 38, issue)
+    issue.autofix = al_safe([al_patch(7, 7, "AS "), al_patch(8, 8, " ")])
+    assert lint_splits_any_name(names, 38, issue)
+}
+
+test "lint dispatch keeps MySQL version comments and unrelated string literals distinct" {
+    let config = lint_test_selection("LINT_CV_005")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for dialect in ["mysql", "mariadb", "generic", "doris", "starrocks", "singlestore"] {
+        for mode in [template.clone(), .None] {
+            let prefix = if mode.is_some() { "{{ 'π🐟' }}" } else { "π🐟" }
+            let sql = "SELECT '/*! $prefix */', /*!50110 'π🐟' = NULL */;"
+            let issues = lint_source(sql, dialect, config, mode)
+            let at = sql.find("=")?
+            assert issues.len() == 1 && issues[0].code == "LINT_CV_005"
+            assert issues[0].span == .Some(Span { start: at, end: at + 1 })
+            let expected = sql.replace("= NULL", "IS NULL")
+            assert al_test_fix(sql, issues[0]) == expected
+            assert fix_sql(sql, dialect, config, FixOptions {}, mode).sql == expected
+        }
+    }
+}
+
+test "lint dispatch prevents moving targets across MySQL version comments" {
+    let config = lint_test_selection("LINT_ST_006")?
+    for sql in [
+        "SELECT /*!50120 x+1, */ y FROM t",
+        "SELECT x+1, /*!50120 y, */ z FROM t",
+        "SELECT /*!50120 x+1, */ /*!50130 y, */ z FROM t",
+    ] {
+        let issues = lint_source(sql, "mysql", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_ST_006"
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, "mysql", config, FixOptions {}).changed
+    }
+}
+
+test "lint dispatch preserves executable comments across compound patches" {
+    let sql = "SELECT /*!50110 1, */ /*!50120 2, */ 3"
+    let blocks: Vec<Span> = []
+    let _ = lint_source_stream(sql, "mysql") { span => blocks.push(span) }
+    assert blocks.len() == 2
+    let issue = Issue { severity: "info", code: "LINT_ST_006", message: "" }
+    let one = sql.find("1,")?
+    let two = sql.find("2,")?
+    for bad in [
+        al_patch(blocks[0].start, one, ""),
+        al_patch(one - 1, one, ""),
+        al_patch(one - 1, one - 1, "9"),
+        al_patch(one, blocks[0].end - 1, ""),
+        al_patch(one, two + 1, "3"),
+    ] {
+        issue.autofix = al_safe([bad.clone()])
+        assert lint_executable_patch(sql, blocks, issue, "mysql")
+    }
+    issue.autofix = al_safe([al_patch(one, one + 1, "2"), al_patch(two, two + 1, "1")])
+    assert lint_executable_patch(sql, blocks, issue, "mysql")
+    issue.autofix = al_safe([al_patch(one, one + 1, "3"), al_patch(sql.len() - 1, sql.len(), "1")])
+    assert lint_executable_patch(sql, blocks, issue, "mysql")
+    issue.autofix = al_safe([al_patch(one, one + 1, "2"), al_patch(one + 1, one + 1, " AS v")])
+    assert !lint_executable_patch(sql, blocks, issue, "mysql")
+    issue.autofix = al_safe([al_patch(blocks[0].start, blocks[0].start, "\n"),
+        al_patch(blocks[1].end, blocks[1].end, "\n")])
+    assert !lint_executable_patch(sql, blocks, issue, "mysql")
+}
+
+test "lint preserves the MariaDB executable marker and all version digits" {
+    let sql = "SELECT /*M!110414 1 */"
+    let blocks: Vec<Span> = []
+    let _ = lint_source_stream(sql, "mariadb") { span => blocks.push(span) }
+    assert blocks.len() == 1
+    let issue = Issue { severity: "info", code: "LINT_ST_006", message: "" }
+    let body = sql.find(" 1 */")?
+    for pos in blocks[0].start..body {
+        issue.autofix = al_safe([al_patch(pos, pos + 1, " ")])
+        assert lint_executable_patch(sql, blocks, issue, "mariadb")
+    }
+    issue.autofix = al_safe([al_patch(body + 1, body + 2, "2")])
+    assert !lint_executable_patch(sql, blocks, issue, "mariadb")
+}
+
 test "lint recognizes national strings after ANSI recovery without treating N as an identifier" {
-    let sql = "SELECT 1; SELECT a + N 'b' + N 'c' FROM tbl;"
-    let issues = lint_document(sql, "ansi", .Null, statement_spans(sql, "ansi"), 0, .None)
-    assert issues.len() == 1
+    let sql = "SELECT a; SELECT a + N 'b' + N 'c' FROM tbl;"
+    let strict = std.json.Value.parse(r#"{"ruleConfigs":{"AL03":{"allow_scalar":false}}}"#)?
+    let issues = lint_document(sql, "ansi", strict, statement_spans(sql, "ansi"), 0, .None)
+    assert issues.len() == 2
     assert issues[0].code == "LINT_AL_003"
-    assert issues[0].message == "Expression 'a + N'b' + N'c'' has no explicit alias. Add AS <name>."
+    assert issues[0].message == "Column expression without alias. Use explicit `AS` clause."
+    assert issues[0].span == .Some(Span { start: 17, end: 34 })
     assert issues[0].statement_index == .Some(1)
     assert issues[0].lint_fallback_source == .Some("parser_fallback")
+    assert issues[1].code == "LINT_LT_012"
+    assert issues[1].message == "Files must end with a single trailing newline."
+    assert issues[1].span == .Some(Span { start: 43, end: 44 })
+    assert issues[1].statement_index == .Some(1)
+    assert issues[1].lint_fallback_source == .Some("parser_fallback")
+    let .Some(fix) = issues[1].autofix else { fail NotFound {} }
+    assert fix.applicability == "safe"
+    assert fix.edits == [IssuePatchEdit { span: Span { start: 44, end: 44 }, replacement: "\n" }]
+}
+
+priv fn lint_test_selection(code: str, options: str = "{}") -> std.json.Value fails { std.json.Bad } {
+    let config = std.json.object()
+    config.push("enabled", .Bool(true))
+    config.push("disabledRules", fix_config([code.clone()]).get("disabledRules") ?? .Null)
+    config.push("ruleConfigs", std.json.Value.parse(options)?)
+    config.finish()
+}
+
+priv fn lint_test_findings(sql: str, dialect: str, code: str, options: str = "{}") -> Vec<Issue> fails { std.json.Bad } {
+    let config = lint_test_selection(code, options)?
+    let issues = lint_source(sql, dialect, config, .None)
+    issues.retain { issue => issue.code == code }
+    move issues
+}
+
+test "lint dispatch leaves opt-in SQLFluff rules off until explicitly enabled" {
+    for (dialect, code, sql) in [
+        ("ansi", "CV13", "WITH c AS (SELECT 1 AS id) SELECT id FROM c"),
+        ("ansi", "RF07", "SELECT a.x AS id, sum(y) OVER (ORDER BY id) FROM a JOIN b ON a.x=b.x"),
+        ("bigquery", "BQ01", "SELECT WITH(x AS 1, x)"),
+        ("postgres", "PG01", "CREATE INDEX idx ON t(x)"),
+        ("postgres", "PG02", "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES b (id)"),
+        ("mssql", "TQ04", "SELECT name = 'abc'"),
+        ("mssql", "TQ05", "IF @x = 1 SELECT 1;"),
+    ] {
+        let key = canonicalize_rule_code(code) ?? ""
+        assert !key.is_empty()
+        assert lint_test_findings(sql, dialect, key)?.is_empty()
+        let option = if code == "BQ01" { "forbid_with_expressions" } else { "force_enable" }
+        let options = "{\"$code\":{\"$option\":true}}"
+        assert lint_test_findings(sql, dialect, key, options)?.len() == 1
+        let disabled = std.json.Value.parse("{\"disabledRules\":[\"$code\"],\"ruleConfigs\":$options}")?
+        let issues = lint_document(sql, dialect, disabled, statement_spans(sql, dialect), 0, .None)
+        assert !issues.any { issue => issue.code == key }
+    }
+}
+
+test "lint dispatch routes LT15 to template source and retains the original statement number" {
+    let raw = "SELECT {{ 100 }};\n\n\nSELECT 2"
+    let sql = "SELECT 100;\n\n\nSELECT 2"
+    let mapped: Vec<Option<Span>> = [
+        .Some(Span { start: 0, end: raw.find(";")? }),
+        .Some(Span { start: raw.find("SELECT 2")?, end: raw.len() }),
+    ]
+    let config = lint_test_selection("LINT_LT_015", r#"{"LT15":{"maximum_empty_lines_between_statements":1}}"#)?
+    let issues = lint_template_document(sql, "ansi", config, statement_spans(sql, "ansi"), 0, .None, raw, mapped)
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert al_test_fix(raw, issues[0]) == "SELECT {{ 100 }};\n\nSELECT 2"
+}
+
+test "lint dispatch ignores template-generated SQLFluff anchors while checking literal segments" {
+    let template = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    for (dialect, code, sql) in [
+        ("ansi", "AL10", "SELECT * FROM (SELECT {{ 1 }})"),
+        ("ansi", "CV13", "WITH t AS (SELECT 1 AS a) SELECT {{ \"a\" }} FROM t"),
+        ("ansi", "RF07", "SELECT a.id AS col, SUM(b.x) OVER (ORDER BY co{{ \"l\" }}) FROM a, b"),
+        ("bigquery", "BQ01", "SELECT WITH(a AS {{ 1 }}, a)"),
+        ("postgres", "PG01", "CREATE INDEX idx ON {{ \"t\" }}(a)"),
+        ("postgres", "PG02", "ALTER TABLE t ADD FOREIGN KEY (x) REFERENCES {{ \"u\" }}(id)"),
+        ("mssql", "TQ01", "CREATE PROC sp_{{ \"foo\" }} AS SELECT 1;"),
+        ("mssql", "TQ05", "IF @x=1 SELECT {{ 1 }};"),
+    ] {
+        let key = canonicalize_rule_code(code) ?? ""
+        let option = if code == "BQ01" { "forbid_with_expressions" } else { "force_enable" }
+        let settings = "\"$code\":{\"$option\":true}"
+        let config = lint_test_selection(key, "{$settings}")?
+        let ignored = lint_source(sql, dialect, config, .Some(template.clone()))
+        // IF statements can also carry an independent lineage warning.
+        assert !ignored.any { issue => issue.code.starts_with("LINT_") || issue.severity == "error" }
+        let include = lint_test_selection(key, "{$settings,\"core\":{\"ignore_templated_areas\":false}}")?
+        let issues = lint_source(sql, dialect, include, .Some(template.clone()))
+        issues.retain { issue => issue.code.starts_with("LINT_") || issue.severity == "error" }
+        assert issues.len() == 1 && issues[0].code == key && issues[0].autofix.is_none()
+    }
+    let sql = "WITH x AS (SELECT {{ 1 }} AS a) SELECT a FROM x"
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let issues = lint_source(sql, "ansi", config, .Some(template))
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: sql.find("SELECT a")?, end: sql.find(" FROM x")? })
+}
+
+test "DuckDB name rules share split parameters while layout and capitalization retain the source" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["AL02","RF03","LT01","CP01"],
+        "ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    let sql = r"SELECT $ /* λ */ from col,  x from tbl"
+    let issues = lint_document(sql, "duckdb", config, statement_spans(sql, "duckdb"), 0, .None)
+    assert issues.len() == 4
+    for (code, token) in [("LINT_AL_002", "col"), ("LINT_RF_003", "x"), ("LINT_LT_001", "  "), ("LINT_CP_001", "from tbl")] {
+        let start = sql.find(token)?
+        let end = start + if code == "LINT_CP_001" { 4 } else { token.len() }
+        assert issues.any { i => i.code == code && i.span == .Some(Span { start, end }) }
+    }
+    let source = "SELECT 42;\r\n$sql"
+    let fixed = fix_sql(source, "duckdb", config, FixOptions {})
+    assert fixed.sql == "SELECT 42;\r\nSELECT $ /* λ */ from AS col, tbl.x FROM tbl"
+    assert !fix_sql(fixed.sql, "duckdb", config, FixOptions {}).changed
+    let comment = "SELECT $ -- λ\r\n from col, x FROM tbl -- noqa: RF03"
+    let suppressed = lint_source(comment, "duckdb", config, .None)
+    assert suppressed.len() == 1 && suppressed[0].code == "LINT_AL_002"
+    assert fix_sql(comment, "duckdb", config, FixOptions {}).sql == comment.replace("from col", "from AS col")
+}
+
+test "DuckDB split parameter fixes use literal Jinja and dbt source ranges" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["AL02","RF03"],
+        "ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    for (mode, sql) in [
+        ("jinja", r"SELECT $ {# keep #} {{ 'from' }} col, x FROM tbl"),
+        ("dbt", r"SELECT $ /* λ */ from col, x FROM {{ ref('orders') }} AS tbl"),
+    ] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let issues = lint_source(sql, "duckdb", config, template)
+        assert issues.len() == 2
+        let col = sql.find("col")?
+        let x = sql.find("x FROM")?
+        assert issues.any { i => i.code == "LINT_AL_002" && i.span == .Some(Span { start: col, end: col + 3 }) }
+        assert issues.any { i => i.code == "LINT_RF_003" && i.span == .Some(Span { start: x, end: x + 1 }) }
+        let fixed = fix_sql(sql, "duckdb", config, FixOptions {}, template)
+        assert fixed.sql == sql.replace("col, x", "AS col, tbl.x")
+        assert !fix_sql(fixed.sql, "duckdb", config, FixOptions {}, template).changed
+    }
+    let generated = r"SELECT $ /* λ */ from {{ 'col' }}, x FROM tbl"
+    let fixed = fix_sql(generated, "duckdb", config, FixOptions {}, .Some(tmpl_mode_config("jinja")))
+    assert fixed.sql == generated.replace("x FROM", "tbl.x FROM")
 }

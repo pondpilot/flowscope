@@ -1,0 +1,26 @@
+namespace flowscope
+
+// GO is also a legal name. Only consider SQLFluff's inline separators
+// after both normal parses failed. The whole script must parse with
+// every separator outside a statement. Keep the original source spans.
+priv fn val_mssql_inline_batches(sql: str, t: [Token]) -> Vec<Token> {
+    let result: Vec<Token> = []
+    let i: u64 = 1
+    while i < t.len() {
+        if !t[i].word("GO") || t[i].depth != 0 { i += 1; continue }
+        let start = i
+        i += 1
+        while i < t.len() && t[i].word("GO") && !val_client_newline(sql, t[i - 1].end, t[i].start) { i += 1 }
+        if (t[start - 1].upper is "AS" | "." | "," | "GO") ||
+            val_client_newline(sql, t[start - 1].end, t[start].start) ||
+            (i < t.len() && t[i].upper != ";" && !val_client_newline(sql, t[i - 1].end, t[i].start)) { continue }
+        if result.is_empty() {
+            for token in t { result.push(token.clone()) }
+        }
+        for at in start..i {
+            result[at].kind = "batch"
+            result[at].upper = ";"
+        }
+    }
+    move result
+}

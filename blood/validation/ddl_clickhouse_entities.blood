@@ -1,0 +1,83 @@
+namespace flowscope
+
+priv fn val_clickhouse_entity_name(mut p: ValParser, allow_if_not_exists: bool) fails { ValError } {
+    if allow_if_not_exists { val_if_not_exists(mut p) }
+    val_clickhouse_ident(mut p)?
+    val_click_cluster(mut p)?
+}
+
+priv fn val_clickhouse_workload(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IN") { val_clickhouse_ident(mut p)? }
+    if !val_take(mut p, "SETTINGS") { return }
+    loop {
+        val_clickhouse_ident(mut p)?
+        val_need(mut p, "=")?
+        val_click_setting_literal(mut p)?
+        if val_take(mut p, "FOR") { val_clickhouse_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// A resource measures one cost unit. Disk reads and writes may share a
+// resource, as may master and worker threads.
+priv fn val_clickhouse_resource(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let unit = ""
+    loop {
+        let next = if val_take(mut p, "READ") || val_take(mut p, "WRITE") {
+            let any = val_take(mut p, "ANY")
+            val_need(mut p, "DISK")?
+            if !any { val_clickhouse_ident(mut p)? }
+            "disk"
+        } else if val_pair(mut p, "MASTER", "THREAD") || val_pair(mut p, "WORKER", "THREAD") { "thread" }
+        else if val_pair(mut p, "MEMORY", "RESERVATION") { "memory" }
+        else if val_take(mut p, "QUERY") { "query" }
+        else { fail val_expected(p, "a resource operation") }
+        if unit != "" && next != unit { fail val_expected(p, "resource operations with the same cost unit") }
+        unit = next
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_clickhouse_collection(mut p: ValParser, alter: bool, replace: bool = false) fails { ValError } {
+    if alter { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_clickhouse_entity_name(mut p, !alter && !replace)?
+    if !alter { val_need(mut p, "AS")? }
+    if !alter || val_take(mut p, "SET") { val_click_setting_list(mut p, false, true)? }
+    if alter && val_take(mut p, "DELETE") {
+        val_clickhouse_ident(mut p)?
+        while val_take(mut p, ",") { val_clickhouse_ident(mut p)? }
+    }
+}
+
+priv fn val_clickhouse_handler(mut p: ValParser, alter: bool) fails { ValError } {
+    val_clickhouse_entity_name(mut p, !alter)?
+    if val_take(mut p, "PROTOCOL") { val_clickhouse_ident(mut p)? }
+    if val_take(mut p, "URL") {
+        if !val_take(mut p, "PREFIX") { let _ = val_take(mut p, "REGEXP") }
+        val_query_string(mut p)?
+    } else if !alter { fail val_expected(p, "URL") }
+    if val_take(mut p, "METHODS") {
+        val_need(mut p, "(")?
+        loop {
+            if !val_ident_at(p) || val_kind(p, "string") ||
+                !(upper(unquote(p.t[p.i].text)) is "GET" | "POST" | "PUT" | "DELETE") {
+                fail val_expected(p, "GET, POST, PUT or DELETE")
+            }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "TYPE") { val_clickhouse_ident(mut p)? }
+    val_clickhouse_security(mut p)?
+    if val_take(mut p, "AS") {
+        // Keep parentheses on query operands so a trailing set operation
+        // is parsed. Other statements may have a single pair of wrappers.
+        let wrapped = val_matches(p, "(") && !val_query_statement(val_next(p), p.dialect)
+        if wrapped { p.i += 1 }
+        val_statement(mut p)?
+        if wrapped { val_need(mut p, ")")? }
+    }
+}

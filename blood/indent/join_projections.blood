@@ -1,0 +1,200 @@
+namespace flowscope
+
+// Opening the target list in a later pass adds one level to
+// each of its children. Keep their original diagnostic margins.
+priv fn indent_expose_projection(mut plan: IndentLayout, body: u64, close: u64, trigger: u64) {
+    if plan.points[body].mode == .Split || indent_broken(plan, body) { return }
+    indent_line_break(mut plan, body, .Split)
+    if plan.points[body].mode != .Split { return }
+    for k in body..close {
+        let level = plan.points[k].level
+        // Two forced closes on one line already share a source
+        // margin. Keep that margin relative to the projection.
+        if trigger == body && k > body && plan.t[k - 1].text == ")" && plan.t[k].text == ")" &&
+            plan.points[k - 1].mode == .Split && plan.points[k].mode == .Split &&
+            plan.source.lookup(k) is .Some(source) && source.visible {
+            plan.source.insert(k, IndentSource { level: source.level + 1, trigger: source.trigger })
+        } else if k > body && trigger != body && !plan.source.contains(k) &&
+            (indent_broken(plan, k) || plan.points[k].mode == .Split) {
+            plan.source.insert(k, IndentSource { level, trigger })
+        }
+        plan.points[k].level += 1
+    }
+    if trigger == body { indent_child_breaks(mut plan, body, close) }
+    else { plan.source.insert(body, IndentSource { level: 0, trigger, visible: false }) }
+}
+
+priv fn indent_projection_close(plan: IndentLayout, body: u64, start: u64, close: u64) -> u64 {
+    let i = start
+    while i < close && plan.t[i].depth > plan.t[body].depth { i += 1 }
+    i
+}
+
+// An implicit condition can share one argument indent through an
+// inline FROM and JOIN. A nested call or window must return to the
+// query margin first. Removing the condition break has the same
+// effect, but only the original break belongs in the diagnostic.
+priv fn indent_join_continuation(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64) {
+    if j + 2 >= parts.len() || parts[j].kind != .From || parts[j + 1].kind != .Join ||
+        parts[j + 2].kind != .On { return }
+    let body = parts[j - 1].body
+    let close = parts[j].first
+    let join = parts[j + 1].first
+    let on = parts[j + 2]
+    let stop = if j + 3 < parts.len() { parts[j + 3].first } else { end }
+    if body >= close || on.body >= stop || indent_broken(plan, close) ||
+        plan.points[body].row == plan.points[close].row { return }
+    let start = indent_operand_start(plan, body, close)
+    let bracket = indent_projection_close(plan, body, start, close)
+    if bracket >= close || plan.t[bracket].text != ")" { return }
+    let open = lt_group_start(plan.t, bracket)
+    if open <= body || open >= bracket { return }
+    let window = indent_window_call(plan, body, open)
+    if !window && !indent_call_alias(plan, body, open, bracket + 1, close) { return }
+    let deep = start < bracket && (window || plan.t[start].depth > plan.t[body].depth + 1)
+    if !(plan.opts.implicit is .Forbid) && (indent_broken(plan, join) || plan.points[join].mode == .Split) {
+        // An explicit JOIN closes the previous relation. A table
+        // on its own line already supplies a margin. An inline one
+        // needs to release the projection before the next table.
+        let relation = parts[j].body
+        if relation >= join || (indent_broken(plan, relation) && plan.points[relation].mode != .Join) { return }
+        let trigger = if plan.points[relation].mode == .Join { relation }
+        else if plan.points[join].mode == .Split { join } else { body }
+        let alias = indent_relation_alias(plan, relation, join)
+        if alias < join && (indent_broken(plan, alias) || indent_alias_tail(plan, alias, join) < join) &&
+            !(deep && plan.t[relation].text == "(") {
+            indent_expose_projection(mut plan, body, close, trigger)
+            if trigger == body && plan.points[body].mode == .Split {
+                indent_source_margin(mut plan, alias, join, trigger, true, true)
+            }
+            if !deep && plan.points[bracket].mode == .Split && indent_broken(plan, open + 1) {
+                plan.points[bracket].mode = .Keep
+            }
+            return
+        }
+        if indent_broken(plan, body) { return }
+        indent_line_break(mut plan, close, .Split)
+        if plan.points[close].mode == .Split {
+            indent_expose_projection(mut plan, body, close, trigger)
+            if trigger != body { plan.source.insert(close, IndentSource { level: 0, trigger, visible: false }) }
+        }
+        return
+    }
+    if indent_broken(plan, body) || indent_broken(plan, join) ||
+        plan.points[on.first].row == plan.points[stop - 1].row { return }
+    let joined = plan.points[on.body].mode == .Join && plan.points[on.body].row == plan.points[stop - 1].row
+    let row = plan.points[close].row
+    // An additional JOIN or relation indent can absorb a second
+    // closing level as long as the condition stays on this line.
+    if plan.opts.implicit is .Forbid && deep {
+        if stop != end || row != plan.points[on.first].row { return }
+        let at = bracket
+        let trigger = bracket
+        while at > start && plan.t[at].text == ")" && plan.points[at].mode == .Split {
+            plan.points[at].mode = .Keep
+            let key = lt_group_start(plan.t, at)
+            if key < at && plan.points[key + 1].mode == .Split { trigger = key + 1 }
+            at -= 1
+        }
+        if plan.points[on.body].mode == .Split { indent_share_list(mut plan, on.body, end, trigger) }
+        return
+    }
+    if (deep || (joined && row == plan.points[on.first].row)) && row == plan.points[join].row {
+        indent_line_break(mut plan, join, .Split)
+        indent_line_break(mut plan, close, .Split)
+        if plan.points[join].mode != .Split || plan.points[close].mode != .Split { return }
+        let trigger = if deep { join } else { on.body }
+        let source = IndentSource { level: 0, trigger, visible: false }
+        indent_expose_projection(mut plan, body, close, trigger)
+        if plan.points[body].mode != .Split { return }
+        plan.source.insert(close, source)
+        if !deep {
+            plan.source.insert(join, source)
+            if plan.points[bracket].mode == .Split { plan.source.insert(bracket, source) }
+        } else if !window && indent_relation_alias(plan, parts[j].body, join) == join {
+            plan.source.insert(join, IndentSource { level: plan.points[join].level + 1, trigger: join })
+        }
+    } else if !deep && start < bracket && !joined && stop == end && !indent_broken(plan, on.first) &&
+        plan.points[on.first].mode != .Split && !indent_broken(plan, parts[j + 1].body) {
+        if plan.points[bracket].mode == .Split { plan.points[bracket].mode = .Keep }
+        if plan.points[body].mode == .Split && plan.source.lookup(body) is .Some(src) && !src.visible &&
+            src.trigger == close {
+            plan.points[close].mode = .Keep
+            if plan.points[join].mode == .Split && row == plan.points[join].row { plan.points[join].mode = .Keep }
+            indent_share_projection(mut plan, body, start, close)
+            if plan.points[open + 1].mode == .Split { indent_source_margin(mut plan, close, end, open + 1, true) }
+        }
+    }
+}
+
+// An inline join condition can end at the same structural depth
+// as a projected argument or alias. In that case the condition uses
+// the opening on the projection line, ahead of the relation alias.
+priv fn indent_join_projection(mut plan: IndentLayout, select: IndentPart, close: u64, join: u64,
+                               aliased: bool) -> Option<u64> {
+    let body = select.body
+    if body >= close || indent_broken(plan, close) ||
+        plan.points[close].row == plan.points[select.first].row { return .None }
+    let start = indent_operand_start(plan, body, close)
+    let inside = plan.t[start].depth > plan.t[body].depth
+    let deferred = plan.source.lookup(body) is .Some(source) && !source.visible && source.trigger == close
+    let name = plan.t[start].word("AS") || (start > body && (plan.t[start - 1].word("AS") ||
+        (plan.t[start - 1].text == ")" && indent_implicit_alias(plan, start))))
+    let window = plan.t[start].word("OVER") && start > body && plan.t[start - 1].text == ")"
+    let i = indent_projection_close(plan, body, start, close)
+    let anchor = if plan.points[body].mode == .Split && !deferred { body } else { close }
+    if i < close && plan.t[i].text == ")" {
+        let open = lt_group_start(plan.t, i)
+        window = open < i && indent_window_call(plan, body, open)
+        if inside && !window && plan.points[i].mode == .Split && plan.t[start].depth == plan.t[body].depth + 1 {
+            plan.points[i].mode = .Keep
+            if open < i && plan.points[open + 1].mode == .Split { anchor = open + 1 }
+        }
+    }
+    let deep = inside && (window || plan.t[start].depth > plan.t[body].depth + 1)
+    if deferred && indent_releases_window(plan, body, close) { return .None }
+    if deep && !deferred {
+        if indent_broken(plan, body) { return .None }
+        if plan.points[close].mode == .Split {
+            indent_line_break(mut plan, join, .Split)
+            return .None
+        }
+    }
+    // A nested call that closes on its own line leaves the target
+    // alias as the first possible opening for the final predicate.
+    let target = !window && i + 1 < close && plan.t[i].text == ")" &&
+        (indent_broken(plan, i) || plan.points[i].mode == .Split) &&
+        (plan.t[i + 1].word("AS") || indent_implicit_alias(plan, i + 1))
+    if target {
+        indent_line_break(mut plan, i + 1, .Split)
+        if plan.points[i + 1].mode != .Split { return .None }
+        indent_alias_margin(mut plan, i + 1, close, plan.points[body].level)
+        if plan.points[i].mode == .Split {
+            plan.source.insert(i + 1, IndentSource { level: 0, trigger: i, visible: false })
+        }
+        anchor = i + 1
+    } else if deep && !window && i < close && plan.points[i].mode == .Split { return .None }
+    let shared = target || inside || window || name
+    if !shared && !aliased { return .None }
+    if plan.points[close].mode == .Split { plan.points[close].mode = .Keep }
+    if deferred && plan.points[body].mode == .Split { indent_share_projection(mut plan, body, start, close) }
+    if !shared { return .None }
+    if name && start > body && plan.points[start - 1].mode == .Split { anchor = start - 1 }
+    .Some(anchor)
+}
+
+priv fn indent_share_projection(mut plan: IndentLayout, body: u64, start: u64, close: u64) {
+    indent_share_list(mut plan, body, close, close)
+    // An argument break can carry the name across AS once the
+    // projection is no longer separated from SELECT.
+    if start > body + 1 && plan.t[start - 1].word("AS") && plan.points[start - 1].mode == .Split {
+        let first = indent_operand_start(plan, body, start - 1)
+        let key = if plan.t[first].text == ")" { first } else { start - 1 }
+        if plan.source.lookup(key) is .Some(opening) && (key == first || !opening.visible) &&
+            opening.trigger > body && opening.trigger < start {
+            plan.points[start - 1].mode = .Keep
+            plan.points[start].level = plan.points[body].level
+            if indent_broken(plan, opening.trigger) { let _ = plan.source.remove(start) }
+        }
+    }
+}

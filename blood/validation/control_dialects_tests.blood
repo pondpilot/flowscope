@@ -1,0 +1,162 @@
+namespace flowscope
+
+test "SQL Server query hints validate each operator and value" {
+    check_utility("SELECT * FROM t OPTION (RECOMPILE, MAXDOP 4, USE HINT ('DISABLE_PARAMETER_SNIFFING'))", "mssql")?
+    check_utility("SELECT 1 OPTION (MERGE JOIN, OPTIMIZE FOR (@city = 'Seattle', @zip UNKNOWN))", "mssql")?
+    check_utility("SELECT * FROM t OPTION (DISABLE_OPTIMIZED_PLAN_FORCING, DISABLE EXTERNALPUSHDOWN, KEEPFIXED PLAN)", "mssql")?
+    check_utility("UPDATE t SET x=1 OPTION (DISABLE SCALEOUTEXECUTION)", "fabric")?
+    check_val_error("SELECT 1 OPTION (DISABLE ORDER)", "mssql", "SCALEOUTEXECUTION, found: ORDER")
+    check_val_error("SELECT 1 OPTION (KEEPFIXED)", "mssql", "PLAN, found: )")
+    check_val_error("SELECT 1 OPTION (MAXRECURSION)", "mssql", "literal int, found: )")
+    check_val_error("SELECT 1 OPTION (LOOP GROUP)", "mssql", "query hint for JOIN, UNION or GROUP")
+    check_val_error("SELECT 1 OPTION (USE HINT ('x',))", "mssql", "query hint string, found: )")
+}
+
+test "SQL Server labels end before the next executable statement" {
+    let sql = "IF @x=1 label: RETURN;"
+    let ranges: Vec<Span> = []
+    val_parse_attempt(sql, lex(sql, "mssql"), "mssql", mut ranges)?
+    assert ranges.len() == 2 && ranges[0].end == 6 && ranges[1].start == 6
+    let body = "label: RETURN;"
+    let tokens = lex(body, "mssql")
+    let p = ValParser { t: tokens, sql: body, dialect: "mssql" }
+    val_statement(mut p)?
+    assert p.i == 2 && val_key(p) == "RETURN"
+    check_utility("CREATE PROC p AS label: RETURN;", "mssql")?
+    check_val_error("IF @x=1 label: nonsense", "mssql", "end of statement, found: nonsense")
+}
+
+test "SQL Server conditional chains and loops own a single body and preserve their neighbours" {
+    let sql = "IF @a=1 SELECT 1; -- keep\nELSE IF @a=2 PRINT 'β' ELSE BEGIN SELECT 3; END\nWHILE @i < 3 SET @i = @i + 1; SELECT 4"
+    let issues: Vec<Issue> = []
+    let (items, recovered) = parse_document(sql, "mssql", .None, mut issues)
+    assert !recovered && issues.is_empty() && items.len() == 3
+    assert sql[items[0].span.start..items[0].span.end].ends_with("SELECT 3; END")
+    assert sql[items[1].span.start..items[1].span.end] == "WHILE @i < 3 SET @i = @i + 1"
+    assert sql[items[2].span.start..items[2].span.end] == "SELECT 4"
+    check_utility("IF x IF y RETURN ELSE PRINT 'n' ELSE PRINT 'm'", "mssql")?
+    check_utility("CREATE PROCEDURE dbo.p AS BEGIN IF @y=1 PRINT 'y' ELSE PRINT 'n' END", "mssql")?
+    check_utility("WHILE 1=1 BEGIN IF @flag=1 BREAK; SET @i=@i+1; CONTINUE END", "mssql")?
+    check_utility("IF @x=1 GOTO done;\ndone: RETURN;", "mssql")?
+    assert parse_sql_with_dialect("IF @x=1\n    RETURN\nPRINT 1", "mssql")?.len() == 2
+    check_val_error("IF BEGIN PRINT 'missing' END", "mssql", "condition, found: BEGIN")
+    check_val_error("IF @x=1 GOTO ;", "mssql", "identifier, found: ;")
+    check_val_error("IF x BEGIN PRINT 1; ELSE SELECT 2 END", "mssql", "an SQL statement, found: ELSE")
+    check_val_error("IF x SELECT 1; ELSE", "mssql", "an SQL statement, found: EOF")
+    check_val_error("WHILE @i < 2", "mssql", "an SQL statement, found: EOF")
+    check_val_error("IF x BEGIN SELECT 1;", "mssql", "END, found: EOF")
+    check_val_error("SELECT 1 END SELECT 2", "mssql", "end of statement, found: END")
+    check_val_error("SELECT 1 SELECT 2", "postgres", "end of statement, found: SELECT")
+}
+
+test "SQL Server cursor declarations and dynamic execution preserve argument boundaries" {
+    check_utility("DECLARE @ids TABLE (id int NOT NULL, name varchar(20)); SET @i+=1; SET @i -= 1", "mssql")?
+    check_utility("DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT id FROM t; OPEN c; FETCH NEXT FROM c INTO @i; CLOSE c", "mssql")?
+    check_utility("BEGIN TRY EXEC @status = dbo.p @a=DEFAULT, @b=@result OUTPUT END TRY BEGIN CATCH THROW; END CATCH", "mssql")?
+    check_utility("EXECUTE ('select ' + @col) AT rem; EXEC p WITH RESULT SETS ((x INT, y INT)); WAITFOR DELAY '00:01'", "mssql")?
+    check_utility("EXECUTE AS USER = 'alice' WITH COOKIE INTO @cookie; REVERT WITH COOKIE = @cookie", "mssql")?
+    check_val_error("DECLARE c CURSOR FAST_FORWARD SELECT 1", "mssql", "FOR, found: SELECT")
+    check_val_error("SET @i += ;", "mssql", "an expression, found: ;")
+    check_val_error("EXEC @rc = dbo.p @a =", "mssql", "an expression, found: EOF")
+    check_val_error("EXECUTE (@sql + )", "mssql", "an expression, found: )")
+}
+
+test "Oracle blocks own declarations, nested loops and exception handlers" {
+    check_utility("BEGIN FOR i IN REVERSE 1..3 LOOP NULL; END LOOP; END;\n/\nSELECT 1 FROM DUAL", "oracle")?
+    check_val_error("BEGIN FOR i IN REVERSE 1 LOOP NULL; END LOOP; END", "oracle", ".., found: LOOP")
+    check_utility("DECLARE x t.c%TYPE; y t%ROWTYPE; BEGIN WHILE x > 0 LOOP x := x - 1; END LOOP; EXCEPTION WHEN OTHERS THEN RAISE; END", "oracle")?
+    check_utility("DECLARE TYPE rec IS RECORD (id NUMBER, txt VARCHAR2(10)); TYPE rows_t IS TABLE OF rec INDEX BY PLS_INTEGER; r rows_t; BEGIN r(1).id := 1; END", "oracle")?
+    check_utility("DECLARE PROCEDURE p(n IN NUMBER) IS BEGIN DBMS_OUTPUT.PUT_LINE(n); END p; BEGIN p(1); END", "oracle")?
+    check_utility("FUNCTION j(s IN VARCHAR2) RETURN RAW AS LANGUAGE JAVA NAME 'C.f(java.lang.String) return byte[]'", "oracle")?
+    check_utility("FUNCTION f(i IN NUMBER) RETURN db.t.c%TYPE; FUNCTION g RETURN t%ROWTYPE;", "oracle")?
+    check_val_error("FUNCTION f RETURN RAW AS LANGUAGE JAVA", "oracle", "NAME, found: EOF")
+    check_val_error("FUNCTION f(n NUMBER) RETURN", "oracle", "data type name, found: EOF")
+    check_utility("BEGIN IF flag THEN NULL; ELSIF x > 0 THEN run_task(x); ELSE RETURN; END IF; END", "oracle")?
+    check_val_error("DECLARE x t%ROW; BEGIN NULL; END", "oracle", "ROWTYPE, found: ROW")
+    check_val_error("BEGIN WHILE flag LOOP NULL; END WHILE; END", "oracle", "LOOP, found: WHILE")
+    check_val_error("BEGIN NULL; EXCEPTION WHEN OTHERS THEN END", "oracle", "a statement in exception handler")
+    check_val_error("BEGIN x := ; END", "oracle", "an expression, found: ;")
+    check_val_error("BEGIN mystery nonsense; END", "oracle", "an SQL statement, found: mystery")
+}
+
+test "script loop terminators, assignments and condition handlers follow the selected dialect" {
+    check_utility(r#"DELIMITER $$
+BEGIN DECLARE a INT; SET a=1; END$$
+DELIMITER ;
+SELECT 1;"#, "mysql")?
+    check_utility("BEGIN LET n NUMBER := 0; FOR i IN 1 TO 4 DO n := n+i; END FOR; RETURN n; END", "snowflake")?
+    check_utility("BEGIN LET x := 0; REPEAT x := x+1; UNTIL x>1 END REPEAT; EXCEPTION WHEN OTHER THEN RETURN 0; END", "snowflake")?
+    check_utility("FOR row IN (SELECT x FROM t) DO SET y = row.x; END FOR", "bigquery")?
+    check_utility("outer_loop: WHILE x > 0 DO SET x=x-1; IF x=1 THEN LEAVE outer_loop; END IF; END WHILE outer_loop", "mariadb")?
+    check_utility("BEGIN DECLARE a,b INT DEFAULT 0; DECLARE c CURSOR FOR SELECT x FROM t; DECLARE CONTINUE HANDLER FOR NOT FOUND SET a=1; FETCH c INTO b; END", "mysql")?
+    check_utility("GET STACKED DIAGNOSTICS CONDITION 1 @msg = MESSAGE_TEXT; RESIGNAL SET MYSQL_ERRNO = 1234", "mysql")?
+    check_val_error("LET n NUMBER", "snowflake", "DEFAULT or :=")
+    check_val_error("WHILE x DO SELECT 1; END LOOP", "bigquery", "WHILE, found: LOOP")
+    check_val_error("a: LOOP LEAVE a; END LOOP b", "mysql", "matching label, found: b")
+    check_val_error("DECLARE CONTINUE HANDLER FOR NOT FOUND", "mysql", "an SQL statement, found: EOF")
+    check_val_error("SIGNAL SQLSTATE '45000' SET BAD_FIELD=1", "mysql", "condition information item")
+}
+
+test "standalone Snowflake EXCEPTION sections validate handlers like nested blocks" {
+    check_utility("EXCEPTION WHEN OTHER THEN ROLLBACK; RAISE;", "snowflake")?
+    check_utility("EXCEPTION WHEN e1 OR e2 CONTINUE THEN RETURN 1; WHEN OTHER EXIT THEN RETURN 0", "snowflake")?
+    check_val_error("EXCEPTION WHEN OTHER THEN", "snowflake", "a statement in exception handler")
+    check_val_error("EXCEPTION WHEN OTHER THEN ROLLBACK; WHEN bad THEN ;", "snowflake", "a statement in exception handler")
+    check_val_error("EXCEPTION WHEN OTHER THEN RAISE;", "oracle", "an SQL statement, found: EXCEPTION")
+    check_val_error("BEGIN RETURN 1; EXCEPTION WHEN OTHER THEN RAISE", "snowflake", ";, found: EOF")
+}
+
+test "Oracle PL/SQL record inserts stay scoped to a procedural statement" {
+    check_utility("BEGIN INSERT INTO t VALUES rec; END", "oracle")?
+    check_utility("BEGIN FORALL j IN 1..n INSERT INTO t VALUES rows(j); END", "oracle")?
+    check_val_error("BEGIN FORALL j IN 1..n INSERT INTO t VALUES rows(); END", "oracle", "an expression, found: )")
+    check_val_error("BEGIN INSERT INTO t VALUES 1; END", "oracle", "PL/SQL record, found: 1")
+    check_val_error("INSERT INTO t VALUES rec", "oracle", "(, found: rec")
+    check_val_error("INSERT INTO t VALUES rec", "postgres", "(, found: rec")
+}
+
+test "SQL Server TRY and CATCH form a single statement and require paired terminators" {
+    check_utility("OPEN master; CLOSE master; OPEN symmetric; CLOSE symmetric", "mssql")?
+    let sql = "IF @flag=1 BEGIN TRY EXEC p; END TRY BEGIN CATCH THROW; END CATCH; SELECT 2"
+    let stmts = parse_sql_with_dialect(sql, "mssql")?
+    assert stmts.len() == 2 && stmts[1].kind == "SELECT"
+    assert sql[stmts[0].span.start..stmts[0].span.end].ends_with("END CATCH")
+    check_utility("BEGIN TRY BEGIN TRAN; COMMIT TRAN; END TRY BEGIN CATCH ROLLBACK; THROW 50000, N'error', 1 END CATCH", "mssql")?
+    check_val_error("BEGIN TRY SELECT 1; END TRY", "mssql", "BEGIN, found: EOF")
+    check_val_error("BEGIN TRY SELECT 1; END CATCH", "mssql", "TRY, found: CATCH")
+    check_val_error("BEGIN TRY SELECT 1; END TRY BEGIN CATCH THROW; END", "mssql", "CATCH, found: EOF")
+    check_val_error("BEGIN CATCH THROW; END CATCH", "mssql", "an SQL statement, found: CATCH")
+    check_val_error("THROW 50000, 'error'", "mssql", "Expected: ,, found: EOF")
+}
+
+test "PostgreSQL maintenance options and targets have distinct grammars" {
+    check_utility("REINDEX (TABLESPACE fast, VERBOSE ON) INDEX CONCURRENTLY app.idx", "postgres")?
+    check_utility("REINDEX (CONCURRENTLY FALSE) SYSTEM mydb; REINDEX SCHEMA public", "greenplum")?
+    check_utility("REFRESH MATERIALIZED VIEW CONCURRENTLY app.summary; REFRESH MATERIALIZED VIEW mv WITH NO DATA", "postgres")?
+    check_utility("ANALYSE (SKIP_LOCKED, BUFFER_USAGE_LIMIT '1MB') ONLY t1(a, b), t2 *", "postgres")?
+    check_utility("VACUUM (ANALYZE, PARALLEL 2, INDEX_CLEANUP AUTO, PROCESS_MAIN FALSE) t", "postgres")?
+    check_utility("LOCK TABLE ONLY a, b * IN SHARE UPDATE EXCLUSIVE MODE NOWAIT", "postgres")?
+    check_utility("REINDEX; REINDEX main.idx", "sqlite")?
+    check_val_error("REINDEX TABLE CONCURRENTLY", "postgres", "identifier, found: EOF")
+    check_val_error("REINDEX (TABLESPACE) INDEX idx", "postgres", "identifier, found: )")
+    check_val_error("REINDEX (VERBOSE 2) TABLE t", "postgres", "), found: 2")
+    check_val_error("REINDEX (FULL) TABLE t", "postgres", "maintenance option, found: FULL")
+    check_val_error("REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA", "postgres", "DATA, found: NO")
+    check_val_error("REFRESH MATERIALIZED VIEW WITH DATA", "postgres", "materialized view name, found: WITH")
+    check_val_error("LOCK TABLE t IN ACCESS MODE", "postgres", "EXCLUSIVE, found: MODE")
+    check_val_error("REINDEX INDEX x", "mysql", "an SQL statement, found: REINDEX")
+}
+
+test "dialect query shortcuts use query classification and SUMMARIZE validates its source" {
+    for head in ["PIVOT", "UNPIVOT", "TABLE"] {
+        assert val_statement_type(lex("$head t", "duckdb"), "duckdb") == "SELECT"
+    }
+    assert val_statement_type(lex("SEL a FROM t", "teradata"), "teradata") == "SELECT"
+    assert val_statement_type(lex("TABLE t", "greenplum"), "greenplum") == "SELECT"
+    check_utility("SUMMARIZE TABLE 'a.csv'; SUMMARIZE SELECT * FROM t; SUMMARIZE main.tbl", "duckdb")?
+    check_val_error("SUMMARIZE TABLE", "duckdb", "identifier, found: EOF")
+    check_val_error("SUMMARIZE SELECT * FROM", "duckdb", "identifier, found: EOF")
+    check_val_error("PIVOT t ON city", "postgres", "an SQL statement, found: PIVOT")
+    check_val_error("SEL 1", "mysql", "an SQL statement, found: SEL")
+    check_val_error("TABLE t", "mssql", "an SQL statement, found: TABLE")
+}

@@ -1,0 +1,52 @@
+namespace flowscope
+
+test "Spark scripts distinguish variable declarations, handler conditions and cursors" {
+    check_utility("BEGIN ATOMIC INSERT INTO t VALUES (1); UPDATE t SET n=2; END", "databricks")?
+    check_utility("BEGIN DECLARE x, y STRING; DECLARE err CONDITION FOR SQLSTATE '45000'; DECLARE EXIT HANDLER FOR err BEGIN VALUES (0); END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION, NOT FOUND BEGIN END; END", "databricks")?
+    check_utility("DECLARE var INT DEFAULT 5; DECLARE var DEFAULT 1; DECLARE var = 4; DECLARE OR REPLACE VARIABLE x DOUBLE; SET var=3", "databricks")?
+    check_utility("BEGIN NOT ATOMIC DECLARE c ASENSITIVE CURSOR FOR SELECT id FROM t FOR READ ONLY; OPEN c; FETCH NEXT FROM c INTO session.x; CLOSE c; END", "sparksql")?
+    check_val_error("DECLARE VARIABLE x", "databricks", "a data type name, found: EOF")
+    check_val_error("DECLARE err CONDITION FOR SQLSTATE 11", "databricks", "SQLSTATE string, found: 11")
+    check_val_error("DECLARE CONTINUE HANDLER FOR NOT FOUND", "databricks", "an SQL statement, found: EOF")
+    check_val_error("BEGIN ATOMIC INSERT INTO t VALUES (1) END", "databricks", ";, found: END")
+}
+
+test "Databricks scripting labels, loops and branches validate their matching terminators" {
+    check_utility("BEGIN DECLARE x INT DEFAULT 3; IF x < 2 THEN VALUES (1); ELSEIF x = 3 THEN VALUES (2); ELSE VALUES (0); END IF; END", "databricks")?
+    check_utility("BEGIN CASE x WHEN 1 THEN VALUES (1); ELSE VALUES (2); END CASE; CASE WHEN y > 1 THEN SET y=0; END CASE; END", "databricks")?
+    check_utility("BEGIN FOR row AS SELECT n FROM t DO SET total=total+row.n; END FOR; FOR SELECT 1 DO VALUES (1); END FOR; END", "databricks")?
+    check_utility("outer_loop: LOOP IF n > 10 THEN LEAVE outer_loop; END IF; ITERATE outer_loop; END LOOP outer_loop", "sparksql")?
+    check_utility("BEGIN a: WHILE n < 5 DO SET n=n+1; END WHILE a; b: REPEAT SET n=n-1; UNTIL n = 0 END REPEAT b; END", "databricks")?
+    check_val_error("a: LOOP LEAVE a; END LOOP b", "databricks", "matching label, found: b")
+    check_val_error("FOR r AS SELECT 1 DO SET x = 1; END LOOP", "databricks", "FOR, found: LOOP")
+    check_val_error("IF x THEN END IF", "databricks", "a statement in conditional branch")
+    check_val_error("LOOP END LOOP", "databricks", "a statement in loop")
+    check_val_error("LEAVE", "sparksql", "identifier, found: EOF")
+    let deep = ""
+    for _ in 0..55 { deep.push("BEGIN ") }
+    for _ in 0..55 { deep.push("END;") }
+    check_val_error(deep, "databricks", "recursion limit exceeded")
+}
+
+test "Spark dynamic SQL validates result targets, parameters and condition information" {
+    check_utility("EXECUTE IMMEDIATE sqlStr INTO a, session.v1, system.session.v2 USING ('a' AS first, arg AS second)", "sparksql")?
+    check_utility("EXECUTE IMMEDIATE 'SELECT ' || expr USING 1 + 3 n, length('abc') AS len", "databricks")?
+    check_utility("BEGIN GET DIAGNOSTICS count=ROW_COUNT; GET DIAGNOSTICS CONDITION 1 msg=MESSAGE_TEXT, code=RETURNED_SQLSTATE; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg; END", "databricks")?
+    check_utility("BEGIN DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN RESIGNAL; END; SIGNAL USER_RAISED_EXCEPTION; END", "databricks")?
+    check_val_error("EXECUTE IMMEDIATE sqlStr INTO session.", "sparksql", "identifier, found: EOF")
+    check_val_error("EXECUTE IMMEDIATE sqlStr USING (1 AS a,)", "sparksql", "an expression, found: )")
+    check_val_error("SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1", "databricks", "MESSAGE_TEXT, found: MYSQL_ERRNO")
+    check_val_error("GET DIAGNOSTICS CONDITION 1 x=ROW_COUNT", "databricks", "condition information item")
+    check_val_error("GET DIAGNOSTICS x=MESSAGE_TEXT", "databricks", "ROW_COUNT or TRANSACTION_ACTIVE")
+}
+
+test "Spark Delta conversion, cache and manifest commands enforce the object grammar" {
+    check_utility("CACHE SELECT width, length FROM boxes WHERE height=3; CLEAR CACHE; REMOVE WIDGET state", "databricks")?
+    check_utility("CACHE LAZY TABLE t OPTIONS ('storageLevel' 'DISK_ONLY') SELECT x FROM s", "sparksql")?
+    check_utility("CONVERT TO DELTA db.events NO STATISTICS PARTITIONED BY (part INT, part2 INT); GENERATE symlink_format_manifest FOR TABLE '/data/events/'", "sparksql")?
+    check_val_error("CACHE SELECT * FROM boxes", "sparksql", "TABLE, found: SELECT")
+    check_val_error("CACHE SELECT *", "databricks", "FROM, found: EOF")
+    check_val_error("CLEAR CACHE", "hive", "an SQL statement, found: CLEAR")
+    check_val_error("CONVERT TO DELTA db.events NO", "sparksql", "STATISTICS, found: EOF")
+    check_val_error("GENERATE symlink_format_manifest FOR t", "databricks", "TABLE, found: t")
+}

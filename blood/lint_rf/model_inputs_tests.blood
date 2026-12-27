@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "Model and search definitions bind their query separately from the object metadata" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (dialect, sql, names) in [
+        ("ansi", "CREATE MODEL m AS SELECT k FROM src t", "m k src t"),
+        ("bigquery", "CREATE MODEL ds.m OPTIONS (MODEL_TYPE='linear_reg') AS SELECT k FROM src t", "ds m k src t"),
+        ("flink", "CREATE MODEL m AS SELECT k FROM src t", "m k src t"),
+        ("redshift", "CREATE MODEL m FROM (SELECT k FROM src t) TARGET k FUNCTION fn IAM_ROLE 'role'", "m k src t k fn"),
+        ("snowflake", "CREATE CORTEX SEARCH SERVICE svc ON k ATTRIBUTES id, sku WAREHOUSE = wh TARGET_LAG='1 day' AS SELECT k FROM src t", "svc k id sku wh k src t"),
+        ("databricks", "CREATE PRIVATE MATERIALIZED VIEW v AS SELECT k FROM src t", "v k src t"),
+        ("databricks", "CREATE PRIVATE STREAMING TABLE tbl AS SELECT k FROM src t", "tbl k src t"),
+    ] {
+        rf_write_names(sql, dialect, names)?
+        let findings = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, findings, "LINT_RF_003") == sql.replace("SELECT k", "SELECT t.k")
+        let aliases = lint_test_findings(sql, dialect, "LINT_AL_001")?
+        assert aliases.len() == 1 && al_test_fix(sql, aliases[0]) == sql.replace("src t", "src AS t")
+    }
+    rf_write_names("CREATE MODEL test.m FROM sales FUNCTION fn IAM_ROLE 'role' AUTO OFF MODEL_TYPE KMEANS",
+        "redshift", "test m sales fn")?
+    rf_write_names("CREATE MODEL m FROM 'training-job' FUNCTION f(varchar) RETURNS int IAM_ROLE 'role'",
+        "redshift", "m f")?
+}
+
+test "ML table expressions expose their model and a separate optional query" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT * FROM ML.PREDICT(MODEL ds.m, (SELECT k FROM src))"
+    for dialect in ["bigquery", "flink"] {
+        rf_write_names(sql, dialect, "PREDICT ds m k src")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT k", "SELECT src.k")
+    }
+    rf_write_names("SELECT * FROM ML.WEIGHTS(MODEL `project.dataset.m`)", "bigquery", "WEIGHTS")?
+    rf_write_names("SELECT * FROM ML.PREDICT(MODEL ds.m, TABLE ds.src) AS p",
+        "bigquery", "ML MODEL ds m TABLE ds src p")?
+    rf_write_names("SELECT * FROM ML.PREDICT(MODEL ds.m, TABLE ds.src) AS p",
+        "flink", "ML ds m ds src p")?
+}
+
+test "Flink takes table and model paths as resources and temporal bounds as expressions" {
+    let sql = "SELECT * FROM my_ptf(input => TABLE app.events PARTITION BY user_id ORDER BY ts, on_time => DESCRIPTOR(ts))"
+    rf_write_names(sql, "flink", "input app events user_id ts on_time ts")?
+    let query = "SELECT o.id FROM orders AS o JOIN products FOR SYSTEM_TIME AS OF o.proc_time AS p ON o.id = p.id"
+    rf_write_names(query, "flink", "o id orders o products o proc_time p o id p id")?
+    rf_write_names("SELECT * FROM TABLE(TUMBLE(TABLE db.events, DESCRIPTOR(ts), INTERVAL '1' MINUTE))",
+        "flink", "db events ts")?
+    rf_write_names("SELECT model, fn(model) FROM events", "flink", "model model events")?
+    assert lint_test_findings(sql, "flink", "LINT_RF_001")?.is_empty()
+}
+
+test "AL04 hides the result alias while visiting a table-function argument" {
+    for dialect in ["postgres", "duckdb", "flink"] {
+        let sql = "SELECT k FROM fn((SELECT id FROM tab t)) t"
+        assert lint_test_findings(sql, dialect, "LINT_AL_004")?.is_empty()
+        assert lint_test_findings(sql, dialect, "LINT_AL_001")?.len() == 2
+    }
+    let positive = "SELECT k FROM src t, LATERAL fn((SELECT id FROM tab t)) u"
+    let issues = lint_test_findings(positive, "postgres", "LINT_AL_004")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 18, end: 19 })
+}

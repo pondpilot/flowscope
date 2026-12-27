@@ -1,0 +1,35 @@
+namespace flowscope
+
+test "BigQuery parameters distinguish the marker, the name and the field path" {
+    for expr in [
+        "?", "@name", "@SELECT", "@ NULL", "@/*gap*/`select`", "@`x.y`._field", "@x.123",
+        "@@error.message", "@@ `system.name` . `select`", "@@/*gap*/select.from", "@@x ._name",
+        "@s.(pkg.ext)", "@`a\\`b`[OFFSET(i)].x", "@x.*", "@@x.123a",
+    ] {
+        let sql = "SELECT $expr FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+    }
+    check_val_accept("CREATE TABLE t(x STRING COLLATE @@`x.y`)", "bigquery")
+    check_val_accept("CREATE TABLE t(x STRING COLLATE @/* name */`collation`)", "bigquery")
+}
+
+test "BigQuery rejects incomplete and foreign parameter spellings" {
+    for expr in [
+        "@", "@@", "@@@x", "@ @x", "@1", "@@1", "@é", "@?", "@@?", "@'name'", "@\"name\"",
+        "@``", "@@``", "@@x.", "@x.@y", "@@x.@y", "@@x.*", "@@x.(ext)", "@s.(x + y)",
+        "@x(1)", "@@x(y)", "@@x.y()", "?1", ":p", r"$1",
+    ] {
+        let sql = "SELECT $expr"
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+}
+
+test "BigQuery parameter fields introduce no source columns and indexes still read their inputs" {
+    for expr in ["@n", "@t.id", "@@error.message", "@@`x`.`y`", "@ /*gap*/ `n`", "?"] {
+        let t = lex(expr, "bigquery")
+        assert column_refs(t, 0, t.len(), "bigquery").is_empty()
+        assert derive_column_name(t, 0, t.len(), 0, "bigquery") == "col_0"
+    }
+    assert expr_test_refs("@x[OFFSET(i)].field + @@error.message + t.price", "bigquery") == ["i", "t.price"]
+    assert expr_test_refs("`@n` + t.`@x`", "bigquery") == ["@n", "t.@x"]
+}

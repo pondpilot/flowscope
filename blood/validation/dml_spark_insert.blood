@@ -1,0 +1,141 @@
+namespace flowscope
+
+// TABLE is optional. A second keyword can name the target when it
+// has its own columns and a following query. Otherwise VALUES (id)
+// already supplies the rows for a table literally named TABLE.
+priv fn val_spark_insert_table_prefix(p: ValParser) -> bool {
+    let name = val_next(p)
+    if name is "." | "(" | "" { return false }
+    if !val_query_statement(name, p.dialect) && !(name is "PARTITION" | "BY" | "REPLACE") { return true }
+    let after = val_at(p.t, p.i + 2)
+    if after != "(" {
+        if val_query_statement(after, p.dialect) { return !(val_at(p.t, p.i + 3) is "." | "" | ";" | ")") }
+        return after is "." | "PARTITION" | "BY" | "REPLACE" | "AS"
+    }
+    let columns = ValParser { t: p.t, i: p.i + 2, sql: p.sql, dialect: p.dialect, level: p.level }
+    if val_query_statement(val_next(columns), p.dialect) && !(val_at(p.t, columns.i + 2) is ")" | ",") {
+        return name != "FROM" || !val_query_statement(val_after_group(columns), p.dialect)
+    }
+    if (try val_spark_identifier_list(mut columns)).is_err() { return false }
+    val_key(columns) == "REPLACE" || val_query_statement(val_key(columns), p.dialect) &&
+        !(val_next(columns) is "." | "" | ";" | ")")
+}
+
+// In a REPLACE predicate, a trailing name before (SELECT ...) is a
+// reference, even when it looks like the name of a function. Bound only
+// the final grouped source. Earlier scalar subqueries stay in the predicate.
+priv fn val_spark_replace_condition(mut p: ValParser) fails { ValError } {
+    let depth = p.t[p.i - 1].depth
+    let end = p.t.len()
+    for i in p.i..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth != depth { continue }
+        let key = val_at(p.t, i)
+        if key is ";" | "INSERT" { break }
+        if key == "(" {
+            let first = i + 1
+            while val_at(p.t, first) == "(" { first += 1 }
+            if !val_query_statement(val_at(p.t, first), p.dialect) || (val_at(p.t, first + 1) is "," | ")") { continue }
+            end = i
+            // In f((SELECT ...)) alias, the extra group can supply a
+            // scalar argument. Let the expression parser resolve the call.
+            if first > i + 1 {
+                let group = ValParser { t: p.t, i, sql: p.sql, dialect: p.dialect }
+                if (try val_group(mut group)).is_ok() && group.i < p.t.len() && p.t[group.i].ident() &&
+                    !(val_key(group) is "UNION" | "INTERSECT" | "MINUS" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET") {
+                    end = p.t.len()
+                }
+            }
+        } else if end < p.t.len() && (key is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { break }
+        else if val_query_statement(key, p.dialect) { end = p.t.len() }
+    }
+    if end == p.t.len() { val_expr(mut p)?; return }
+    let predicate = ValParser { t: p.t[..end], i: p.i, sql: p.sql, dialect: p.dialect,
+        level: p.level, lint_extensions: p.lint_extensions }
+    val_expr(mut predicate)?
+    p.i = predicate.i
+}
+
+// An unadorned INSERT has no target alias. A REPLACE ON or USING
+// target may have one directly before the write options.
+priv fn val_spark_insert_alias(p: ValParser) -> bool {
+    if val_matches(p, "AS") { return true }
+    if p.i >= p.t.len() || !p.t[p.i].ident() || !(val_next(p) is "REPLACE" | "BY" | "WITH" | "(") { return false }
+    // Even PARTITION can be an alias in PARTITION (k) REPLACE USING.
+    // Look ahead to REPLACE without consuming any ordinary INSERT options.
+    let probe = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if val_matches(p, "IDENTIFIER") && val_key(probe) == "(" && (try val_group(mut probe)).is_err() { return false }
+    if val_key(probe) == "(" && (try val_spark_identifier_list(mut probe)).is_err() { return false }
+    if val_take(mut probe, "WITH") && (try val_group(mut probe)).is_err() { return false }
+    let _ = val_pair(mut probe, "BY", "NAME")
+    val_key(probe) == "REPLACE" && (val_next(probe) is "ON" | "USING" | "WHERE")
+}
+
+// Leave the cursor at the input query for validation, lineage and
+// completion. Only REPLACE ON forbids column aliases on a grouped input.
+priv fn val_spark_insert_target(mut p: ValParser) -> bool fails { ValError } {
+    let overwrite = p.i > 0 && p.t[p.i - 1].word("OVERWRITE")
+    if val_insert_table_prefix(p) { p.i += 1 }
+    val_spark_relation_name(mut p, true)?
+    let alias = !overwrite && val_spark_insert_alias(p)
+    let alias_columns = false
+    if alias {
+        let _ = val_take(mut p, "AS")
+        val_spark_dml_alias(mut p)?
+        alias_columns = val_matches(p, "(")
+        if alias_columns { val_spark_identifier_list(mut p)? }
+    }
+    val_spark_write_options(mut p)?
+    let partition = !alias && val_take(mut p, "PARTITION")
+    if partition {
+        let dynamic = false
+        if p.dialect == "sparksql" { dynamic = val_spark_partitions(mut p, true)? }
+        else { val_ddl_exprs(mut p)? }
+        if overwrite && val_take(mut p, "IF") {
+            if dynamic { fail val_error(p, "IF NOT EXISTS requires a static partition") }
+            val_need(mut p, "NOT")?
+            val_need(mut p, "EXISTS")?
+        }
+    }
+    let columns = false
+    if val_take(mut p, "BY") { val_need(mut p, "NAME")? }
+    else {
+        let start = p.i
+        val_insert_columns(mut p)?
+        columns = p.i > start
+    }
+    if overwrite || partition { return false }
+    if !alias && !val_matches(p, "REPLACE") { return false }
+    val_need(mut p, "REPLACE")?
+    if !columns && val_take(mut p, "USING") {
+        val_spark_identifier_list(mut p)?
+        return false
+    }
+    let on = !columns && !alias_columns && val_take(mut p, "ON")
+    if !on {
+        if alias { fail val_expected(p, "ON or USING") }
+        val_need(mut p, "WHERE")?
+    }
+    val_spark_replace_condition(mut p)?
+    on
+}
+
+priv fn val_spark_insert_directory(mut p: ValParser) fails { ValError } {
+    let local = p.i >= 2 && p.t[p.i - 2].word("LOCAL")
+    let path = false
+    while p.i < p.t.len() && val_spark_string(p.t[p.i]) {
+        if !val_spark_literal_text(p.t[p.i]).is_empty() { path = true }
+        p.i += 1
+    }
+    if local && !path { fail val_expected(p, "a local directory path") }
+    if val_take(mut p, "USING") {
+        if val_key(p) is "OPTIONS" | "SELECT" | "WITH" { fail val_expected(p, "data source") }
+        val_spark_raw_identifier(mut p)?
+        while val_take(mut p, ".") { val_spark_raw_identifier(mut p)? }
+        if val_take(mut p, "OPTIONS") { val_spark_property_list(mut p, false, .Some(path))? }
+        else if !path { fail val_expected(p, "directory path") }
+    } else {
+        if !path { fail val_expected(p, "literal string") }
+        val_hive_formats(mut p)?
+    }
+}

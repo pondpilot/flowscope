@@ -1,0 +1,209 @@
+namespace flowscope
+
+test "layout reports repeated Jinja statements once per physical gap without enabling source edits" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let prefix = "SELECT 0;\r\n{% for x in [1,2,3] %}"
+    let suffix = "\r\n{% endfor %}\r\nSELECT 4;\r\n"
+    for (code, body) in [
+        ("LINT_LT_001", "SELECT  value FROM t;"),
+        ("LINT_LT_003", "SELECT a +\r\n    b FROM t;"),
+        ("LINT_LT_004", "SELECT a\r\n, b FROM t;"),
+        ("LINT_LT_006", "SELECT COUNT (x) FROM t;"),
+        ("LINT_LT_007", "WITH a AS (\r\n    SELECT 1) SELECT * FROM a;"),
+        ("LINT_LT_008", "WITH a AS (SELECT 1) SELECT * FROM a;"),
+        ("LINT_LT_009", "SELECT a, b FROM t;"),
+        ("LINT_LT_010", "SELECT\r\nDISTINCT a FROM t;"),
+        ("LINT_LT_011", "SELECT a FROM t UNION ALL SELECT b FROM t;"),
+        ("LINT_LT_014", "SELECT a FROM t WHERE x = {{ x }};"),
+    ] {
+        let config = lint_test_selection(code)?
+        let raw = "$prefix$body$suffix"
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == 1 && reports[0].code == code
+        assert reports[0].span is .Some(at) && at.start >= prefix.len() && at.end <= prefix.len() + body.len()
+        assert reports[0].statement_index == .Some(1) && reports[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: unsafe }, template).changed
+        }
+    }
+}
+
+test "layout retains different source destinations for repeated clause and operator breaks" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let head = "SELECT 0;\n{% for x in [1,2,3] %}SELECT "
+    let operand = "{% if loop.first %}a{% else %}b{% endif %}"
+    let suffix = "\n{% endfor %}\nSELECT 4;\n"
+    for (code, body, count) in [
+        ("LINT_LT_003", "$operand +\n    c FROM t;", 2u64),
+        ("LINT_LT_003", "c +\n    $operand FROM t;", 1u64),
+        ("LINT_LT_004", "$operand\n, c FROM t;", 2u64),
+        ("LINT_LT_011", "a FROM $operand UNION ALL SELECT b FROM t;", 2u64),
+        ("LINT_LT_011", "a FROM $operand\nUNION ALL SELECT b FROM t;", 1u64),
+        ("LINT_LT_014", "a FROM $operand WHERE x = 1;", 2u64),
+        ("LINT_LT_014", "a FROM $operand AS t WHERE x = 1;", 1u64),
+    ] {
+        let config = lint_test_selection(code, r#"{"core":{"render_variant_limit":1}}"#)?
+        let raw = "$head$body$suffix"
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == count
+        for issue in reports {
+            assert issue.code == code && issue.span == reports[0].span && issue.autofix.is_none()
+        }
+        assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "layout keeps separate repeated physical clauses and respects source line suppression" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_014")?
+    let prefix = "{% for y in [1,2] %}{% for x in [1,2] %}SELECT 'λ' FROM t "
+    let body = "WHERE x = 1; SELECT b FROM u "
+    let suffix = "\n{% endfor %}{% endfor %}"
+    let last = "WHERE y = 2;"
+    let raw = "$prefix$body$last"
+    let reports = lint_source("$raw$suffix", "ansi", config, template)
+    assert reports.len() == 2
+    assert reports[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 5 })
+    let second = prefix.len() + body.len()
+    assert reports[1].span == .Some(Span { start: second, end: second + 5 })
+    assert lint_source("$raw -- noqa: LT14$suffix", "ansi", config, template).is_empty()
+}
+
+test "LT01 projects mixed whitespace using each print occurrence and its original gap" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let head = "SELECT 0;\n{% for x in [1,2,3] %}SELECT"
+    let suffix = "\n{% endfor %}\nSELECT 4;\n"
+    for ignore in ["true", "false"] {
+        let config = lint_test_selection("LINT_LT_001", "{\"core\":{\"ignore_templated_areas\":$ignore}}")?
+        let extra: u64 = if ignore == "true" { 0 } else { 1 }
+        for body in [" {{ '  ' }}x FROM t;", " /* c */ {{ ' ' }}x FROM t;", "\n    {{ '  ' }}x FROM t;"] {
+            let reports = lint_source("$head$body$suffix", "ansi", config, template)
+            assert reports.len() == extra
+            if extra > 0 { assert reports[0].message == "Removing duplicate whitespace." && reports[0].autofix.is_none() }
+        }
+        let raw = "$head  {{ '  ' if loop.first else ' ' }}{{ x }} FROM t;$suffix"
+        let issues = lint_source(raw, "ansi", config, template)
+        assert issues.len() == 1 + extra
+        assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + 2 })
+        assert issues[0].message == "Expected only single space before numeric literal. Found '  '."
+        for issue in issues { assert issue.autofix.is_none() }
+        assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+        let call = "$head COUNT {{ '  ' }}\n(x) FROM t;$suffix"
+        let call_issues = lint_source(call, "ansi", config, template)
+        assert call_issues.len() == 2 + extra
+        assert call_issues[0].message == "Unexpected whitespace before start bracket '('."
+        assert call_issues[1 + extra].message == "Unexpected line break."
+    }
+}
+
+test "LT01 keeps changing token roles and edit boundaries at the same source gap" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_001")?
+    let head = "{% for x in [1, 2] %}SELECT"
+    let tail = " FROM t;\n{% endfor %}"
+    for (second, count) in [("id", 2u64), (" 7", 2u64), ("7", 1u64)] {
+        let raw = "$head  {{ '3' if loop.first else '$second' }}$tail"
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == count
+        for issue in reports {
+            assert issue.span == .Some(Span { start: head.len(), end: head.len() + 2 })
+            assert issue.autofix.is_none()
+        }
+        if second == "id" {
+            assert reports[0].message == "Expected only single space before numeric literal. Found '  '."
+            assert reports[1].message == "Expected only single space before naked identifier. Found '  '."
+        }
+        assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+    let prefix = "$head MAX {{ ' ' }}{% if loop.first %}  {% endif %}"
+    let breaks = lint_source("$prefix\n(x)$tail", "ansi", config, template)
+    assert breaks.len() == 2
+    for issue in breaks {
+        assert issue.message == "Unexpected line break." && issue.autofix.is_none()
+        assert issue.span == .Some(Span { start: prefix.len(), end: prefix.len() + 1 })
+    }
+}
+
+test "LT01 treats trim between adjacent prints as one diagnostic extent with no source edit" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    for gap in ["{{ ' ' -}}  {{ ' ' }}", "{{ '  ' }}\t{{- ' ' }}", "{{ ' ' -}}\r\n   {{- '  ' }}"] {
+        let raw = "SELECT COUNT$gap(x) FROM t;"
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == 1 && reports[0].span == .Some(Span { start: 12, end: 12 + gap.len() })
+        assert reports[0].message == "Unexpected whitespace before start bracket '('." && reports[0].autofix.is_none()
+        let split = "SELECT COUNT $gap(x) FROM t;"
+        let findings = lint_source(split, "ansi", config, template)
+        assert findings.len() == 2 && findings[0].span == .Some(Span { start: 12, end: 13 })
+        assert findings[1].message == "Removing duplicate whitespace."
+        assert findings[1].span == .Some(Span { start: 13, end: 13 + gap.len() })
+        for issue in findings { assert issue.autofix.is_none() }
+        let trailing = "SELECT x $gap\nFROM t;"
+        let ends = lint_source(trailing, "ansi", config, template)
+        assert ends.len() == 2
+        for issue in ends { assert issue.message == "Unnecessary trailing whitespace." && issue.autofix.is_none() }
+        for sql in [raw, split, trailing] {
+            for unsafe in [false, true] {
+                assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: unsafe }, template).changed
+            }
+        }
+    }
+    let sql = "SELECT 1;  {{ ' ' }}{# note #}  \nSELECT 2;"
+    let kept = lint_source(sql, "ansi", config, template)
+    assert kept.len() == 1 && kept[0].message == "Unnecessary trailing whitespace." && kept[0].autofix.is_none()
+}
+
+test "LT01 never removes the suffix of whitespace split by an erased tag before a terminator" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_001")?
+    for marker in ["{{ '' }}", "{# note #}", "{% set x = 1 %}", "{% if false %}x{% endif %}"] {
+        let stmt = "SELECT x  $marker  ;"
+        for raw in [stmt, "SELECT 0;\n$stmt\nSELECT 2;", "{% for x in [1,2] %}$stmt\n{% endfor %}"] {
+            assert lint_source(raw, "ansi", config, template).is_empty()
+            assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+        }
+    }
+    let prefix = "SELECT x  {{ '' }}"
+    let trailing = "$prefix  \nFROM t;"
+    let reports = lint_source(trailing, "ansi", config, template)
+    assert reports.len() == 1 && reports[0].message == "Unnecessary trailing whitespace."
+    assert reports[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 2 })
+    assert reports[0].autofix.is_none()
+    assert !fix_sql(trailing, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    let sql = "SELECT x {{ 'alias_name' }}  ;"
+    let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == "SELECT x {{ 'alias_name' }};"
+    assert lint_source(fixed.sql, "ansi", config, template).is_empty()
+}
+
+test "LT01 keeps shared breaks when alternate function names disagree about a template boundary" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let primary = lint_test_selection("LINT_LT_001", r#"{"core":{"render_variant_limit":1}}"#)?
+    let all = lint_test_selection("LINT_LT_001")?
+    let head = "SELECT fn{%- if false -%}hidden{% endif %}"
+    let raw = "$head\n\n(x) FROM t"
+    let fixed = "$head\n(x) FROM t"
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(raw, "ansi", primary, options, template).sql == fixed
+        assert !fix_sql(fixed, "ansi", primary, options, template).changed
+        assert !fix_sql(raw, "ansi", all, options, template).changed
+    }
+}
+
+test "LT01 distinguishes a loop's split leading padding from later whole gaps in the same statement" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_001")?
+    for (before, count) in [("  ", 2u64), ("SELECT 0; ", 2u64), ("SELECT 0;\r\n", 1u64), ("", 1u64)] {
+        let head = "$before{% for x in [1,2,3] %}"
+        let raw = "$head  \r\nSELECT 2;\r\n{% endfor %}"
+        let findings = lint_source(raw, "ansi", config, template)
+        assert findings.len() == count
+        for issue in findings {
+            assert issue.message == "Unnecessary trailing whitespace."
+            assert issue.span == .Some(Span { start: head.len(), end: head.len() + 2 })
+            assert issue.autofix.is_none()
+        }
+        assert !fix_sql(raw, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}

@@ -1,0 +1,514 @@
+namespace flowscope
+
+test "ST06 moves typed expressions, special registers and parameters as complete targets" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, expr) in [
+        ("postgres", "N'name' AS title"), ("ansi", "X'FF' AS b"), ("clickhouse", "B'010' AS bits"),
+        ("bigquery", "@param"), ("athena", "?"), ("bigquery", "NUMERIC '2.3' AS value"),
+        ("db2", "current_user"), ("db2", "CURRENT DATE"), ("flink", "PROCTIME"),
+        ("exasol", "CURRENT_SESSION"), ("vertica", "timestamp"), ("soql", "TODAY"),
+        ("postgres", "DATE '2020-05-06'::DATE"), ("duckdb", "INTERVAL '2 day'::INTERVAL"),
+        ("postgres", "CURRENT_TIMESTAMP::date"), ("mysql", "1_000"), ("trino", "U&'ab'"),
+        ("bigquery", "DATE \"2020-05-06\""),
+        ("postgres", ":user::INT"), ("duckdb", ":name::INT"), ("snowflake", ":user::INT"),
+        ("mssql", "COUNT(*) 'n'"), ("mssql", "SUM(x) AS 'total'"), ("mssql", "COUNT(DISTINCT n) 'n'"),
+        ("snowflake", "t.current_date"), ("sparksql", "t.current_timestamp"),
+        ("ansi", "CAST(1) 'amount'"), ("oracle", "CAST(5,2) 'amount'"), ("teradata", "CAST(x) 'amount'"),
+        ("sparksql", "ARRAY 'items'"), ("databricks", "STRUCT 'items'"), ("athena", "STRUCT 'items'"),
+    ] {
+        let sql = "SELECT $expr, y FROM t"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT y, $expr FROM t"
+        assert lint_source(fixed.sql, dialect, config, .None).is_empty()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST06 keeps dialect literals, simple casts and quoted aliases in the column band" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, expr) in [
+        ("mysql", "N'name' AS title"), ("sqlite", "X'FF' AS b"), ("postgres", "X'FF'::INT"),
+        ("mssql", "N'name' AS title"), ("postgres", "B'010' AS bits"), ("duckdb", "U&'ab'"),
+        ("athena", "localtimestamp"), ("ansi", "user"), ("trino", "foo 'alias'"),
+        ("bigquery", "TIMESTAMPTZ 'value'"), ("sparksql", "TIMESTAMP_NTZ '2001-02-03'"),
+        ("postgres", "CAST(SUM(x) AS int)::bigint"), ("vertica", "INTERVAL '1' DAY"),
+        ("mssql", "INTERVAL 2 HOUR"), ("snowflake", "@x"),
+        ("mssql", "SUM(n) 'total'"), ("mssql", "dbo.f(1 * 2) 'n'"), ("oracle", "CAST(n AS INT) 'n'"),
+        ("duckdb", "ROW 'items'"), ("sparksql", "MAP 'items'"), ("teradata", "CAST(x AS INT) 'amount'"),
+        ("snowflake", "t.\"current_date\""), ("snowflake", "v:city::string"),
+    ] {
+        let sql = "SELECT $expr, y FROM t"
+        assert lint_source(sql, dialect, config, .None).is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST06 keeps quoted output labels attached to their expressions" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, expr) in [
+        ("ansi", "CAST(t.n AS INT)"), ("oracle", "1"), ("bigquery", "t.n"),
+        ("sparksql", "t.n"), ("sqlite", "t.n"), ("mssql", "t.n"), ("ansi", "s.t.n"),
+    ] {
+        let target = "$expr 'value'"
+        let sql = "SELECT COUNT(*), $target FROM t"
+        let expected = "SELECT $target, COUNT(*) FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+        assert lint_test_findings("SELECT $target, k FROM t", dialect, "LINT_ST_006")?.is_empty()
+    }
+    for (dialect, expr) in [
+        ("ansi", "t.n"), ("postgres", "t.n"), ("postgres", "t. n"), ("bigquery", "INT64"),
+        ("mssql", "COALESCE(1,2)"), ("mssql", "NULLIF(1,2)"),
+    ] {
+        let sql = "SELECT $expr 'value', y FROM t"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "SELECT y, $expr 'value' FROM t"
+    }
+}
+
+test "ST05 and ST11 keep qualified type names separate from quoted column labels" {
+    let config = fix_config(["LINT_ST_005"])
+    let head = "SELECT * FROM tab AS u JOIN"
+    for (dialect, value) in [
+        ("ansi", "TRUE"), ("oracle", "1"), ("mssql", "@p"),
+        ("postgres", "E'v'"), ("duckdb", "X'01'"),
+    ] {
+        let sql = "$head (SELECT u.n $value FROM t) AS a ON TRUE"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len() + 1, end: head.len() + 2 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for dialect in ["ansi", "postgres", "oracle", "mssql"] {
+        let sql = "$head (SELECT u.n 'value' FROM t) AS a ON TRUE"
+        let hit = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert hit.len() == 1 && hit[0].span == .Some(Span { start: head.len() + 1, end: head.len() + 2 })
+        assert hit[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        let joined = "SELECT t.x, u.n 'value' FROM t LEFT JOIN u ON u.id=t.id"
+        assert lint_test_findings(joined, dialect, "LINT_ST_011")?.len() == 1
+    }
+    for dialect in ["bigquery", "sparksql", "sqlite"] {
+        let sql = "$head (SELECT u.n 'value' FROM t) AS a ON TRUE"
+        assert lint_test_findings(sql, dialect, "LINT_ST_005")?.is_empty()
+        let joined = "SELECT t.x, u.n 'value' FROM t LEFT JOIN u ON u.id=t.id"
+        assert lint_test_findings(joined, dialect, "LINT_ST_011")?.is_empty()
+    }
+    let unknown = "SELECT t.x, TIMESTAMPTZ 'value' FROM t LEFT JOIN u ON u.id=t.id"
+    for dialect in ["bigquery", "trino", "sparksql"] {
+        assert lint_test_findings(unknown, dialect, "LINT_ST_011")?.is_empty()
+    }
+    let explicit = "SELECT t.x, u.n AS 'value' FROM t LEFT JOIN u ON u.id=t.id"
+    for dialect in ["mssql", "ansi", "oracle"] {
+        assert lint_test_findings(explicit, dialect, "LINT_ST_011")?.is_empty()
+    }
+}
+
+test "ST02 and ST11 distinguish dialect expressions from column references" {
+    for (dialect, expr) in [
+        ("db2", "CURRENT_SCHEMA"), ("flink", "PROCTIME"), ("exasol", "CURRENT_SESSION"), ("vertica", "DATE"),
+    ] {
+        let sql = "SELECT CASE WHEN $expr IS NOT NULL THEN $expr END FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_ST_002")?.is_empty()
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_002"]), FixOptions {}).changed
+        let join = "SELECT a.x, $expr FROM a LEFT JOIN b ON a.id=b.id"
+        let hits = lint_test_findings(join, dialect, "LINT_ST_011")?
+        let b = join.find("b ON")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: b, end: b + 1 })
+    }
+    let column = "SELECT CASE WHEN localtime IS NOT NULL THEN localtime END FROM t"
+    assert lint_test_findings(column, "athena", "LINT_ST_002")?.len() == 1
+    let table = "SELECT a.x FROM a JOIN DATE ON DATE.id=a.id"
+    assert lint_test_findings(table, "vertica", "LINT_ST_009")?.len() == 1
+}
+
+test "ST09 and ST11 recognize contextual join words after unaliased tables" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, op) in [
+        ("bigquery", "NATURAL"), ("mssql", "NATURAL"), ("postgres", "GLOBAL"), ("ansi", "GLOBAL"),
+    ] {
+        let head = "SELECT a.x FROM a $op LEFT JOIN b"
+        let sql = "$head ON b.id=a.id"
+        assert lint_test_findings(sql, dialect, "LINT_ST_009")?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 2 && unused[0].span == .Some(Span { start: 16, end: sql.find(" LEFT")? })
+        let strict = if op == "NATURAL" { head } else { sql }
+        check_utility(strict, dialect)?
+        let actual = lint_test_findings(strict, dialect, "LINT_ST_011")?
+        assert actual.len() == 2 && actual[0].span == unused[0].span && actual[1].span == unused[1].span
+    }
+    let sql = "SELECT a.x FROM a ASOF JOIN b ON b.id=a.id"
+    assert lint_test_findings(sql, "postgres", "LINT_ST_009")?.is_empty()
+    assert fix_sql(sql, "duckdb", config, FixOptions {}).sql == sql.replace("b.id=a.id", "a.id=b.id")
+}
+
+test "ST09 and ST11 distinguish a physical table called lateral from a relation prefix" {
+    let sql = "SELECT t.id FROM t LEFT JOIN lateral ON lateral.id=t.id"
+    for dialect in ["clickhouse", "sqlite", "trino"] {
+        check_utility(sql, dialect)?
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 29, end: 36 })
+        let fixed = fix_sql(sql, dialect, fix_config(["LINT_ST_009"]), FixOptions {})
+        assert fixed.sql == sql.replace("lateral.id=t.id", "t.id=lateral.id")
+    }
+}
+
+test "ST09 and ST11 keep USING inside a T-SQL table name or alias" {
+    let prefix = "SELECT t.id FROM t LEFT JOIN "
+    for name in ["u AS using", "s.using", "u using", "u USING (id)", "(SELECT id FROM u) AS using"] {
+        let sql = "$prefix$name ON using.id=t.id"
+        let unused = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + name.len() })
+        assert lint_test_findings(sql, "mssql", "LINT_ST_007")?.is_empty()
+        assert lint_test_findings(sql, "mssql", "LINT_ST_009")?.len() == 1
+        let config = fix_config(["LINT_ST_009"])
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "$prefix$name ON t.id=using.id"
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+    let explicit = "${prefix}u AS using USING (id)"
+    let hits = lint_test_findings(explicit, "mssql", "LINT_ST_007")?
+    let at = explicit.find("USING")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 5 })
+}
+
+test "ST11 distinguishes contextual identifiers from frame syntax and typed literals" {
+    for (dialect, expr) in [
+        ("ansi", "current"), ("postgres", "interval"), ("sqlite", "coalesce(time, t.id)"),
+        ("mssql", "time + 1"), ("snowflake", "t.current_date"), ("sparksql", "t.current_timestamp"),
+    ] {
+        let sql = "SELECT t.id, $expr FROM t LEFT JOIN u ON u.id=t.id"
+        assert lint_test_findings(sql, dialect, "LINT_ST_011")?.is_empty()
+    }
+    for expr in ["TIME '12:00:00'", "CURRENT_TIMESTAMP", "INTERVAL '1 day'", "INTERVAL '1' DAY",
+        "CAST(t.n AS DOUBLE PRECISION)", "TRIM(BOTH ' ' FROM t.n)", "t.n::timestamp with time zone",
+        "sum(t.n) OVER (ORDER BY t.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"] {
+        let sql = "SELECT t.id, $expr FROM t LEFT JOIN u ON u.id=t.id"
+        assert lint_test_findings(sql, "postgres", "LINT_ST_011")?.len() == 1
+    }
+}
+
+test "ST11 distinguishes a direct typed projection from an argument or a full-text language" {
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for (dialect, expr) in [
+        ("ansi", "custom 1"), ("postgres", "F(custom TRUE)"), ("sqlite", "F(custom NULL)"),
+        ("mssql", "LANGUAGE 1"), ("mssql", "u.type @p"), ("mssql", "varchar(max) 1"),
+        ("mssql", "F(DATE '2021-03-04')"), ("vertica", "INTERVAL '2' DAY"),
+        ("postgres", "SUBSTRING(t.k FROM 1 FOR 2)"),
+        ("mssql", "time @p"), ("mssql", "result = @p TRUE"), ("mssql", "n'v'"),
+        ("snowflake", r"date $p"), ("bigquery", "int @p"), ("oracle", "int :p"),
+        ("duckdb", "F(int U&'v')"), ("redshift", "B'01'"),
+    ] {
+        let sql = "SELECT $expr, t.y $tail"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        let start = sql.find("u ON")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    }
+    for (dialect, expr) in [
+        ("mssql", "F(t.k, 'q', LANGUAGE 'English')"), ("mssql", "F(time TRUE)"),
+        ("mssql", "F(int N'en')"), ("mssql", "F(u.n '3')"), ("mssql", "SUM(x) 'label'"),
+        ("mssql", "F(time @p)"), ("mssql", "result = @@SPID TRUE"), ("mssql", "F(n'v')"),
+        ("snowflake", r"F(date $p)"), ("postgres", "F(t.x :p)"),
+    ] {
+        let sql = "SELECT $expr, t.y $tail"
+        assert lint_source(sql, dialect, fix_config(["LINT_ST_011"]), .None).is_empty()
+    }
+    let query = "SELECT t.x $tail WHERE CONTAINS(t.k, 'q', LANGUAGE 1033)"
+    assert lint_test_findings(query, "mssql", "LINT_ST_011")?.len() == 1
+    assert lint_test_findings(query.replace("CONTAINS", "F"), "mssql", "LINT_ST_011")?.is_empty()
+}
+
+test "ST11 retains the magnitude but excludes the syntax of dynamic intervals" {
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for (dialect, expr) in [
+        ("mysql", "INTERVAL t.k DAY + t.k"), ("duckdb", "INTERVAL -1 DAY"),
+        ("bigquery", "F(INTERVAL (1) DAY)"), ("mssql", "t.k + INTERVAL '1 day'"),
+        ("snowflake", "INTERVAL '1 day'"), ("mssql", "INTERVAL 1"),
+    ] {
+        let sql = "SELECT $expr, t.y $tail"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        let start = sql.find("u ON")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    }
+    for (dialect, expr) in [
+        ("mysql", "INTERVAL u.k DAY + t.k"), ("duckdb", "INTERVAL (n) DAY"),
+        ("mssql", "F(INTERVAL 1)"), ("sqlite", "F(INTERVAL '1' DAY)"),
+        ("trino", "F(INTERVAL '1 day')"), ("ansi", "F(INTERVAL '1' YEAR TO MONTH)"),
+    ] {
+        let sql = "SELECT $expr, t.y $tail"
+        assert lint_source(sql, dialect, fix_config(["LINT_ST_011"]), .None).is_empty()
+    }
+}
+
+test "ST06 distinguishes a repeated hierarchy prefix from a column alias" {
+    let config = fix_config(["LINT_ST_006"])
+    for expr in ["PRIOR x", "PRIOR PRIOR x", "NOT TRUE"] {
+        let sql = "SELECT $expr, t.k FROM t"
+        let expected = "SELECT t.k, $expr FROM t"
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, "ansi", config, FixOptions {}).changed
+    }
+    for (dialect, expr) in [("ansi", "PRIOR prior"), ("snowflake", "PRIOR TRUE"),
+        ("snowflake", "CONNECT_BY_ROOT t.k"), ("mssql", "INTERVAL 1")] {
+        let sql = "SELECT $expr, t.k FROM t"
+        assert lint_source(sql, dialect, config, .None).is_empty()
+    }
+}
+
+test "ST06 orders a typed parameter with calculations and keeps simple literal targets intact" {
+    let config = fix_config(["LINT_ST_006"])
+    for expr in ["NOT TRUE", "NOT NULL"] {
+        let sql = "SELECT $expr, x FROM t"
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == "SELECT x, $expr FROM t"
+    }
+    for expr in ["int @p", "u.type @p", "varchar(max) @p"] {
+        let sql = "SELECT $expr, t.y FROM t"
+        let expected = "SELECT t.y, $expr FROM t"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        assert fix_sql(sql, "mssql", config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, "mssql", config, FixOptions {}).changed
+    }
+    for (dialect, expr) in [
+        ("mssql", "x 0x409"), ("mssql", "decimal(9,2) 1"), ("mssql", "nvarchar(10) TRUE"),
+        ("sqlite", "t.id TRUE"), ("snowflake", "custom FALSE"), ("mysql", "DATE 1"), ("trino", "int 0x409"),
+    ] {
+        let sql = "SELECT $expr, t.y FROM t LEFT JOIN u ON u.k=t.k"
+        assert lint_test_findings(sql, dialect, "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST11 checks contextual columns in predicates and ordered lists" {
+    let head = "SELECT t.id FROM t LEFT JOIN u ON u.id=t.id"
+    for tail in ["WHERE time > 0", "WHERE t.id = first AND t.n > 1", "GROUP BY user",
+        "GROUP BY t.id HAVING last IS NOT NULL", "ORDER BY time DESC", "ORDER BY user NULLS FIRST"] {
+        assert lint_test_findings("$head $tail", "postgres", "LINT_ST_011")?.is_empty()
+    }
+    for tail in ["ORDER BY t.id DESC NULLS LAST", "ORDER BY CURRENT_DATE", "WHERE t.n > -1",
+        "WHERE NOT -1 > 0", "WHERE NOT t.n > 0", "GROUP BY t.id HAVING NOT t.id = 1"] {
+        assert lint_test_findings("$head $tail", "postgres", "LINT_ST_011")?.len() == 1
+    }
+    let field = "SELECT t.select, t.id FROM t LEFT JOIN u ON u.id=t.id"
+    assert lint_test_findings(field, "snowflake", "LINT_ST_011")?.is_empty()
+    assert lint_test_findings(field, "snowflake", "LINT_ST_009")?.len() == 1
+}
+
+test "ST11 distinguishes dialect expression syntax from unqualified column names" {
+    let source = "FROM t LEFT JOIN u ON u.id=t.id"
+    for (dialect, expr) in [
+        ("trino", "prior + 1"), ("sqlite", "prior - 1"), ("sparksql", "prior + t.n"), ("postgres", "prior"),
+        ("bigquery", "TRIM(BOTH ' ' FROM t.n)"), ("snowflake", "TRIM(LEADING 'x' FROM t.n)"),
+        ("mssql", "TRIM(BOTH ' ' FROM t.n)"), ("hive", "TRIM(TRAILING 'x' FROM t.n)"),
+        ("clickhouse", "CAST(t.n AS DOUBLE PRECISION)"), ("trino", "CAST(t.n AS DOUBLE PRECISION)"),
+        ("sqlite", "CAST(t.n AS TIMESTAMP WITH TIME ZONE)"), ("mssql", "u.n AS 'name'"),
+    ] {
+        assert lint_test_findings("SELECT t.id, $expr $source", dialect, "LINT_ST_011")?.is_empty()
+    }
+    for (dialect, expr) in [
+        ("postgres", "prior + 1"), ("ansi", "prior - t.n"), ("sqlite", "TRIM(BOTH ' ' FROM t.n)"),
+        ("trino", "CAST(t.n AS DOUBLE)"), ("sqlite", "CAST(t.n AS TIMESTAMP)"),
+        ("mssql", "TIME '12:00:00'"), ("mssql", "TIMESTAMP '2019-01-01 00:00:00'"),
+        ("mssql", "u.n 'name'"),
+    ] {
+        assert lint_test_findings("SELECT t.id, $expr $source", dialect, "LINT_ST_011")?.len() == 1
+    }
+}
+
+test "ST02 and ST09 require an entire column rather than a reserved field accessor" {
+    for dialect in ["snowflake", "sparksql"] {
+        let sql = "SELECT CASE WHEN t.current_date IS NOT NULL THEN t.current_date END FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_ST_002")?.is_empty()
+        let join = "SELECT t.id FROM t JOIN u ON u.current_date=t.id"
+        assert lint_test_findings(join, dialect, "LINT_ST_009")?.is_empty()
+        assert !fix_sql(join, dialect, fix_config(["LINT_ST_009"]), FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST01 and ST02 do not use qualified names as CASE branch markers" {
+    for (dialect, rule, expr, expected) in [
+        ("sparksql", "LINT_ST_001", "CASE WHEN t.end IS NOT NULL THEN t.end ELSE NULL END",
+            "CASE WHEN t.end IS NOT NULL THEN t.end END"),
+        ("clickhouse", "LINT_ST_002", "CASE WHEN t.when THEN TRUE ELSE FALSE END", "coalesce(t.when, false)"),
+        ("ansi", "LINT_ST_002", "CASE WHEN t.then IS NOT NULL THEN t.then END", "t.then"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        let config = fix_config([rule.clone()])
+        assert lint_test_findings(sql, dialect, rule)?.len() == 1
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $expected FROM t"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST01 and ST02 distinguish column names from accessors and trailing-dot references" {
+    for dialect in ["snowflake", "databricks", "sparksql"] {
+        for field in ["end", "else"] {
+            let sql = "SELECT CASE WHEN t.$field IS NOT NULL THEN t.$field END FROM t"
+            assert lint_test_findings(sql, dialect, "LINT_ST_002")?.is_empty()
+            assert !fix_sql(sql, dialect, fix_config(["LINT_ST_002"]), FixOptions {}).changed
+        }
+    }
+    let quoted = "SELECT CASE WHEN t.\"end\" IS NOT NULL THEN t.\"end\" END FROM t"
+    assert fix_sql(quoted, "snowflake", fix_config(["LINT_ST_002"]), FixOptions {}).sql == "SELECT t.\"end\" FROM t"
+    for field in ["else", "and", "like"] {
+        let sql = "SELECT CASE WHEN t.x THEN t.$field ELSE NULL END FROM t"
+        assert lint_test_findings(sql, "oracle", "LINT_ST_001")?.is_empty()
+    }
+    let then = "SELECT CASE WHEN t.then THEN TRUE ELSE FALSE END FROM t"
+    assert lint_test_findings(then, "oracle", "LINT_ST_002")?.is_empty()
+    let named = "SELECT CASE WHEN t.x THEN t.owner ELSE NULL END FROM t"
+    assert lint_test_findings(named, "oracle", "LINT_ST_001")?.len() == 1
+}
+
+test "ST09 identifies qualified join words and contextual aliases before swapping columns" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, name, reference) in [
+        ("postgres", "db.apply AS u", "u.id"), ("postgres", "db.join AS u", "u.id"),
+        ("ansi", "u AS when", "when.id"), ("ansi", "u AS where", "where.id"),
+        ("clickhouse", "u AS with", "with.id"), ("sqlite", "u AS any", "any.id"),
+        ("sqlite", "u AS some", "some.id"), ("ansi", "u AS all", "all.id"),
+    ] {
+        let prefix = "SELECT t.x FROM t LEFT JOIN "
+        let sql = "$prefix$name ON $reference=t.id"
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + name.len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "$prefix$name ON t.id=$reference"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST07 and ST11 distinguish a Databricks table alias from a subsequent join operator" {
+    let sql = "SELECT t.id FROM t LEFT JOIN u AS join USING (id)"
+    let unused = lint_test_findings(sql, "databricks", "LINT_ST_011")?
+    assert unused.len() == 1 && unused[0].span == .Some(Span { start: sql.find("u AS")?, end: sql.find(" join")? })
+    assert lint_test_findings(sql, "databricks", "LINT_ST_007")?.is_empty()
+    let quoted = sql.replace("AS join", "AS `join`")
+    let config = fix_config(["LINT_ST_007"])
+    assert fix_sql(quoted, "databricks", config, FixOptions {}).sql == quoted.replace("USING (id)", "ON t.id = `join`.id")
+    let side = "SELECT t.id FROM t AS left JOIN u USING (id)"
+    assert lint_test_findings(side, "databricks", "LINT_ST_011")?.len() == 2
+    assert !fix_sql(side, "databricks", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "ST04 preserves dotted CASE keywords when splitting nested branches" {
+    let sql = "SELECT CASE WHEN a THEN x ELSE CASE WHEN t.when THEN t.else ELSE y END END FROM t"
+    let expected = "SELECT CASE WHEN a THEN x\n        WHEN t.when THEN t.else\n        ELSE y END FROM t"
+    for dialect in ["snowflake", "databricks"] {
+        let config = fix_config(["LINT_ST_004"])
+        let opts = FixOptions { include_unsafe: true }
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert fix_sql(sql, dialect, config, opts).sql == expected
+        assert !fix_sql(expected, dialect, config, opts).changed
+    }
+}
+
+test "ST06 preserves the lexical boundary between SELECT and moved literal prefixes" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, expr) in [
+        ("postgres", "E'abc'"), ("postgres", "X'FF'"), ("postgres", "U&'abc'"), ("postgres", r"$1"),
+        ("bigquery", "B'abc'"), ("mssql", "N'abc'"),
+    ] {
+        let sql = "SELECT(x), $expr AS payload FROM t"
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $expr AS payload, (x) FROM t"
+        check_utility(fixed.sql, dialect)?
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST06 preserves positional binding order when columns move" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, expr) in [
+        ("sqlite", "CAST(? AS INTEGER)"), ("bigquery", "CAST(? AS INT64)"), ("duckdb", "?"),
+    ] {
+        let sql = "SELECT ? + 1 AS raised, $expr AS raw, x FROM t"
+        check_utility(sql, dialect)?
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        let movable = "SELECT ? + 1 AS raised, y, ? + 2 AS other FROM t"
+        let fixed = fix_sql(movable, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT y, ? + 1 AS raised, ? + 2 AS other FROM t"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST06 preserves an earlier alias used by a target that would cross it" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, targets) in [
+        ("duckdb", "x + 1 AS k, k"), ("duckdb", "x + 1 k, K"),
+        ("duckdb", "k: x + 1, k"), ("duckdb", "x + 1 AS \"K\", k::INT"),
+        ("sparksql", "x + 1 AS k, CAST(k AS INT) AS copied"),
+        ("redshift", "x + 1 AS k, k AS copied"), ("snowflake", "x + 1 AS k, k AS copied"),
+    ] {
+        let sql = "SELECT $targets FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        assert found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (targets, expected) in [
+        ("x + 1 AS k, t.k", "t.k, x + 1 AS k"),
+        ("x + 1 AS k, z, abs(k)", "z, x + 1 AS k, abs(k)"),
+        ("k: x + 1, y", "y, k: x + 1"),
+    ] {
+        let fixed = fix_sql("SELECT $targets FROM t", "duckdb", config, FixOptions {})
+        assert fixed.sql == "SELECT $expected FROM t"
+        assert !fix_sql(fixed.sql, "duckdb", config, FixOptions {}).changed
+    }
+    assert lint_test_findings("SELECT k: x, y FROM t", "duckdb", "LINT_ST_006")?.is_empty()
+    assert fix_sql("SELECT x + 1 AS k, k FROM t", "postgres", config, FixOptions {}).sql ==
+        "SELECT k, x + 1 AS k FROM t"
+    let forward = "SELECT tuple(1,2,3) AS arr, arr.1 AS first_value"
+    assert fix_sql(forward, "clickhouse", config, FixOptions {}).sql ==
+        "SELECT arr.1 AS first_value, tuple(1,2,3) AS arr"
+}
+
+test "ST06 separates ClickHouse tuple paths from spaced decimal literals" {
+    for target in ["arr.1", "arr.1.2", "TOP.2 v", "t.arr.2 AS n"] {
+        assert lint_test_findings("SELECT $target, y FROM t", "clickhouse", "LINT_ST_006")?.is_empty()
+    }
+    for target in ["arr .1", "arr.1 .2", "TOP .2 v", "DISTINCT TOP .2 v", "t.arr .2 AS n"] {
+        let sql = "SELECT $target, y FROM t"
+        let hits = lint_test_findings(sql, "clickhouse", "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+    }
+}
+
+test "ST06 preserves output positions through sort modifiers and grouping lists" {
+    let config = fix_config(["LINT_ST_006"])
+    let projection = "SELECT count(*) AS n, x"
+    for (dialect, clause) in [
+        ("postgres", "ORDER BY 1 USING >"), ("mysql", "GROUP BY 2 WITH ROLLUP"),
+        ("postgres", "GROUP BY DISTINCT 2"), ("postgres", "GROUP BY ALL 2"),
+        ("postgres", "GROUP BY DISTINCT ROLLUP(2)"), ("trino", "GROUP BY ALL 2"),
+        ("sparksql", "GROUP BY 2 GROUPING SETS ((2), ())"),
+        ("sparksql", "GROUP BY 2 WITH CUBE"), ("duckdb", "GROUP BY ROLLUP(2)"),
+        ("postgres", "GROUP BY GROUPING SETS ((2), ())"), ("duckdb", "GROUP BY (2)"),
+        ("duckdb", "ORDER BY ALL DESC"), ("clickhouse", "ORDER BY ALL DESC"),
+        ("sqlite", "ORDER BY +1"), ("sqlite", "ORDER BY (1) COLLATE nocase"),
+        ("sqlite", "ORDER BY x, ((1)) DESC LIMIT 5"),
+    ] {
+        let sql = "$projection FROM t $clause"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 0, end: projection.len() })
+        assert found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, clause) in [
+        ("postgres", "ORDER BY abs(1), (1,2)"), ("duckdb", "GROUP BY ROLLUP(x)"),
+        ("postgres", "GROUP BY DISTINCT x"), ("sparksql", "GROUP BY x GROUPING SETS ((x), ())"),
+        ("sqlite", "ORDER BY (1 + 2)"), ("sqlite", "ORDER BY x + 1 DESC"),
+        ("clickhouse", "ORDER BY ALL, x"),
+    ] {
+        let fixed = fix_sql("$projection FROM t $clause", dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT x, count(*) AS n FROM t $clause"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}

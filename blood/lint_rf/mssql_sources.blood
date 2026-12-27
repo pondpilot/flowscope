@@ -1,0 +1,141 @@
+namespace flowscope
+
+// INDEX and FORCESEEK take an index reference. The nested FORCESEEK
+// list contains identifier names, not additional index references.
+// In a SELECT the reference checks visit hints before the alias only.
+// Qualifying an index with the table alias would change its meaning.
+priv fn rf_mssql_hint_names(
+    t: Vec<Token>, hints: Span, rules: RfOptions, mut out: RfFindings, candidates: bool = true, input: bool = false
+) -> Vec<Span> {
+    let paths: Vec<Span> = []
+    if hints.start >= hints.end || (!input && !candidates) { return [] }
+    let depth = t[hints.start].depth + 1
+    for i in hints.start..hints.end {
+        if t[i].depth != depth || !(t[i].upper is "INDEX" | "FORCESEEK") || i + 1 >= hints.end { continue }
+        let seek = t[i].word("FORCESEEK")
+        let first = i + 1
+        if t[first].text == "=" { first += 1 }
+        let grouped = first < hints.end && t[first].text == "("
+        if !grouped && seek { continue }
+        if grouped { first += 1 }
+        while first < hints.end {
+            let p = ValParser { t: t.view_of()[..hints.end], i: first, sql: "", dialect: rules.dialect, lint_extensions: true }
+            if (try val_mssql_hint_index(mut p)).is_err() { break }
+            if t[first].ident() {
+                if input { paths.push(Span { start: first, end: p.i }) }
+                else { rf_relation_parts(t, first, p.i, rules, mut out, .Other) }
+            }
+            if seek && candidates && val_key(p) == "(" {
+                rf_column_aliases(t, p.i + 1, rf_close(t, p.i, hints.end), false, rules, mut out)
+            }
+            if !grouped || seek || val_key(p) != "," { break }
+            first = p.i + 1
+        }
+    }
+    move paths
+}
+
+// Provider calls take opaque SQL strings or a remote table reference.
+// In OPENQUERY the linked server is itself an identifier.
+priv fn rf_mssql_provider(
+    t: Vec<Token>, source: u64, open: u64, close: u64, rules: RfOptions, mut out: RfFindings
+) {
+    if open + 1 >= close || t[open + 1].word("BULK") { return }
+    if t[source].word("OPENQUERY") {
+        let _ = rf_relation_path(t, open + 1, close, rules, mut out)
+        return
+    }
+    let p = ValParser {
+        t: t.view_of()[..std.num.min(close + 1, t.len())], i: open + 1, sql: "", dialect: rules.dialect, lint_extensions: true,
+    }
+    if (try val_open_rowset(mut p)) is .Ok(.Some(path)) {
+        rf_relation_parts(t, path.start, path.end, rules, mut out)
+    }
+}
+
+// Use the same parameter boundaries as lineage. The relation and its
+// alias are identifiers, while only scalar arguments can use columns
+// from the preceding FROM items.
+priv fn rf_mssql_rowset_inputs(
+    t: Vec<Token>, first: u64, hidden: Span, call: RelMssqlAi, candidates: bool, rules: RfOptions,
+    mut block: RfBlock, mut out: RfFindings
+) {
+    // The result alias does not own the input columns. RF03 cannot
+    // safely add or remove a qualifier without knowing their origin.
+    block.scope.unsafe_alias = true
+    if al_rf_rowset_input(t, call, rules.dialect) is .Some(at) {
+        let name = rf_key(t[at], rules.dialect)
+        block.scope.sources.rowsets.push(AlRfRowsetBinding { name: name.clone(), token: at, hidden })
+        rf_register_parts(mut block.scope.local, [name])
+    }
+    for arg in call.scalars { rf_add(mut block, arg.start, arg.end, .TableInput) }
+    if !candidates { return }
+    if call.table is .Some(path) {
+        rf_relation_parts(t, path.start, path.end, rules, mut out)
+    } else {
+        // TABLE = source or MODEL = expression, DATA = source.
+        let source = if call.vector.is_some() { first + 4 } else { call.scalars[0].end + 3 }
+        if t[source].word("OPENQUERY") {
+            rf_mssql_provider(t, source, source + 1, rf_close(t, source + 1, hidden.end), rules, mut out)
+        } else if !(t[source].upper is "OPENROWSET" | "OPENDATASOURCE") {
+            let stop = al_object_end(t, source, hidden.end, rules.dialect)
+            rf_function_or_type_path(t, source, stop, false, rules, mut out)
+        }
+    }
+    if call.alias is .Some(alias) { rf_candidate(t[alias], .Other, rules, mut out) }
+    if call.vector is .Some(column) { rf_relation_parts(t, column.start, column.end, rules, mut out, .Other) }
+}
+
+// Search paths, index hints and provider strings have distinct roles.
+priv fn rf_mssql_inputs(
+    t: Vec<Token>, source: u64, open: u64, close: u64, candidates: bool, rules: RfOptions,
+    mut block: RfBlock, mut out: RfFindings
+) -> bool {
+    // In FROM the receiver of a datatype method is a table
+    // reference. Only the arguments can refer to input columns.
+    if al_rf_method(t, source, open, rules.dialect) {
+        rf_add(mut block, open + 1, close, .TableInput)
+        return true
+    }
+    let depth = t[open].depth + 1
+    match t[source].upper {
+        "CONTAINSTABLE" | "FREETEXTTABLE" => {
+            let comma = rf_next_keyword(t, open + 1, close, depth, ",")
+            if candidates { rf_relation_parts(t, open + 1, comma, rules, mut out) }
+            if comma >= close { return true }
+            let first = comma + 1
+            let stop = rf_next_keyword(t, first, close, depth, ",")
+            if first < stop && t[first].text == "(" && rf_close(t, first, stop) + 1 == stop {
+                rf_add(mut block, first + 1, stop - 1, .SearchColumn)
+            } else { rf_add(mut block, first, stop, .SearchColumn) }
+        },
+        "OPENROWSET" if open + 1 < close && t[open + 1].word("BULK") => {
+            // ORDER lists input fields in the file. They are never
+            // qualified with the rowset's result alias.
+            let at = rf_next_keyword(t, open + 2, close, depth, "ORDER") + 1
+            if at < close && t[at].text == "(" {
+                rf_add(mut block, at + 1, rf_close(t, at, close), .TableInput)
+            } else if at < close {
+                rf_add(mut block, at, std.num.min(qualified_end(t, at), close), .TableInput)
+            }
+        },
+        "OPENROWSET" => { if candidates { rf_mssql_provider(t, source, open, close, rules, mut out) } },
+        _ => return false,
+    }
+    true
+}
+
+priv fn rf_mssql_rowset_columns(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start >= end { return }
+    if t[start].text != "(" {
+        rf_relation_parts(t, start, end, rules, mut out)
+        return
+    }
+    for (col, stop) in ddl_items(t, start, rules.dialect) {
+        if col >= stop || stop > end || !t[col].ident() { continue }
+        rf_candidate(t[col], .Other, rules, mut out)
+        rf_function_or_type_path(t, col + 1, stop, true, rules, mut out)
+        let collate = rf_next_keyword(t, col + 1, stop, t[col].depth, "COLLATE")
+        if collate + 1 < stop { let _ = rf_relation_path(t, collate + 1, stop, rules, mut out, .Other) }
+    }
+}

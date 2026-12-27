@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "String-delimited column paths bind aliases without converting standalone literals into identifiers" {
+    let forbid = r#"{"AL07":{"force_enable":true}}"#
+    let unqualify = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = r#"SELECT "col name".id FROM t AS "col name""#
+    for d in ["hive", "impala", "sparksql", "databricks"] {
+        let special = lint_test_findings(sql, d, "LINT_RF_005")?
+        assert special.len() == 2
+        assert special[0].span == .Some(Span { start: 7, end: 17 })
+        assert special[1].span == .Some(Span { start: 31, end: 41 })
+        assert lint_test_findings(sql, d, "LINT_AL_005")?.is_empty()
+        let alias = lint_test_findings(sql, d, "LINT_AL_007", forbid)?
+        assert alias.len() == 1 && alias[0].autofix.is_none()
+        let path = lint_test_findings(sql, d, "LINT_RF_003", unqualify)?
+        assert path.len() == 1 && path[0].autofix.is_none()
+        assert lint_test_findings(r#"SELECT "col name" FROM t AS src"#, d, "LINT_RF_005")?.is_empty()
+    }
+}
+
+test "RF06 leaves matching string aliases intact while unquoting an independent name" {
+    let sql = r#"SELECT "abc".id FROM t AS "abc" JOIN z AS `foo` ON foo.id = "abc".id"#
+    let code = "LINT_RF_006"
+    let options = r#"{"RF06":{"case_sensitive":false}}"#
+    let issues = lint_test_findings(sql, "sparksql", code, options)?
+    assert issues.len() == 4
+    assert rf_test_fix(sql, issues, code) == sql.replace("`foo`", "foo")
+}
+
+test "AL05 checks string alias case without deleting a possible table binding" {
+    let rule = "LINT_AL_005"
+    let same = "SELECT 'abc'.id FROM t AS 'abc'"
+    let bare = "SELECT abc.id FROM t AS 'abc'"
+    for d in ["sparksql", "databricks", "sqlite"] {
+        assert lint_test_findings(same, d, rule)?.is_empty()
+        let aliases = lint_test_findings(bare, d, rule)?
+        if d == "sqlite" { assert aliases.is_empty() }
+        else { assert aliases.len() == 1 && aliases[0].autofix.is_none() }
+    }
+    let self_alias = "SELECT 'abc'.id AS id FROM t AS 'abc'"
+    let issues = lint_test_findings(self_alias, "sqlite", "LINT_AL_009")?
+    assert issues.len() == 1 && al_test_fix(self_alias, issues[0]) == same
+    let duplicated = "SELECT 'abc'.id, x.id FROM t AS 'abc'"
+    assert lint_test_findings(duplicated, "sqlite", "LINT_AL_003")?.is_empty()
+    let names = lint_test_findings(duplicated, "sqlite", "LINT_AL_008")?
+    assert names.len() == 1 && names[0].span == .Some(Span { start: 19, end: 21 })
+    let other = "SELECT x.'abc' FROM t AS 'abc'"
+    assert lint_test_findings(other, "sqlite", "LINT_RF_001")?.len() == 1
+    let unqualify = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let path = lint_test_findings(other, "sqlite", "LINT_RF_003", unqualify)?
+    assert path.len() == 1 && path[0].autofix.is_none()
+}
+
+test "RF03 edits only the input to grouped and subscripted field accesses" {
+    let qualify = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    let sql = "SELECT (c).id, arr[1].x FROM t"
+    for d in ["postgres", "trino", "bigquery", "athena", "sparksql"] {
+        rf_write_names(sql, d, if d == "sparksql" { "c arr t" } else { "c id arr x t" })?
+        let issues = lint_test_findings(sql, d, rule, qualify)?
+        assert issues.len() == (if d == "athena" { 4 } else { 2 })
+        assert rf_test_fix(sql, issues, rule) == "SELECT (t.c).id, t.arr[1].x FROM t"
+    }
+    let literal = lint_test_findings("SELECT 'abc'.id FROM t", "athena", rule, qualify)?
+    assert literal.len() == 1 && literal[0].span == .Some(Span { start: 13, end: 15 }) && literal[0].autofix.is_none()
+    let chain = "SELECT arr[1].x .y FROM t"
+    let fields = lint_test_findings(chain, "athena", rule, qualify)?
+    assert fields.len() == 3 && rf_test_fix(chain, fields, rule) == "SELECT t.arr[1].x .y FROM t"
+}

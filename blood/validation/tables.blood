@@ -5,6 +5,7 @@ priv struct ValFactorInfo {
     priv joined: bool = false
     priv wrapped: bool = false
     priv derived: bool = false
+    priv row_label: bool = false
     priv alias: Option<Span> = .None
 }
 
@@ -25,10 +26,45 @@ priv fn val_visit_sources(mut p: ValParser, visit: Span -> ()) fails { ValError 
 }
 
 priv fn val_walk_tables(mut p: ValParser, visit: (Span, bool) -> ()) fails { ValError } {
+    val_walk_table_pivots(mut p, visit, { _, _ => () })?
+}
+
+priv fn val_walk_table_pivots(mut p: ValParser, visit: (Span, bool) -> (), pivot: (u64, Span) -> ()) fails { ValError } {
+    let after_comma = false
+    let sqlite_rows = false
     loop {
-        let _ = val_walk_joins(mut p, visit)?
+        let start = p.i
+        let _ = val_walk_join_pivots(mut p, visit, after_comma, false, pivot)?
         if !val_take(mut p, ",") { break }
+        let rows = p.lint_extensions && val_lint_values_start(p.t, start, p.dialect)
+        if p.lint_extensions && p.dialect == "sqlite" && val_sqlite_inline_rows(p.t, start, p.i - 1) {
+            sqlite_rows = true
+        }
+        // A comma after a SQLFluff inline table separates FROM items.
+        // SQLite's optional ON for comma joins does not apply here.
+        after_comma = !sqlite_rows
+        if rows && val_matches(p, "ROW") && !val_next_is(p, "(") &&
+            (p.dialect is "exasol" | "hive" | "doris" | "flink" | "impala" | "materialize" | "oracle" | "snowflake") {
+            fail val_expected(p, "a parenthesized ROW constructor")
+        }
+        if rows && p.dialect == "snowflake" && val_snow_table_end(p) {
+            fail val_expected(p, "a VALUES row or table expression")
+        }
         if p.dialect == "snowflake" && val_snow_table_end(p) { break }
+        if p.dialect == "duckdb" && val_duck_from_end(p) { break }
+    }
+}
+
+// LATERAL can open another source after a comma. The final comma of
+// a FROM-first query can also be followed directly by SELECT.
+priv fn val_duck_from_end(p: ValParser) -> bool {
+    match val_key(p) {
+        "" | ";" | ")" | "SELECT" | "WHERE" | "HAVING" | "QUALIFY" | "LIMIT" |
+        "OFFSET" | "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" | "RETURNING" => true,
+        "GROUP" | "ORDER" => val_next_is(p, "BY"),
+        "WINDOW" => val_at(p.t, p.i + 2) == "AS",
+        "USING" => val_next_is(p, "SAMPLE"),
+        _ => false,
     }
 }
 
@@ -41,158 +77,549 @@ priv fn val_visit_joins(mut p: ValParser, visit: Span -> ()) -> bool fails { Val
     info.joined
 }
 
-priv fn val_walk_joins(mut p: ValParser, visit: (Span, bool) -> ()) -> ValFactorInfo fails { ValError } {
+priv fn val_walk_joins(mut p: ValParser, visit: (Span, bool) -> (), after_comma: bool = false,
+                       grouped: bool = false) -> ValFactorInfo fails { ValError } {
+    val_walk_join_pivots(mut p, visit, after_comma, grouped, { _, _ => () })?
+}
+
+// A source-level pivot is part of the factor's span. After a complete
+// join, report the left input and suffix separately so consumers can
+// build the transformed columns before visiting any subsequent join.
+priv fn val_walk_join_pivots(mut p: ValParser, visit: (Span, bool) -> (), after_comma: bool,
+                             grouped: bool, pivot: (u64, Span) -> ()) -> ValFactorInfo fails { ValError } {
     let first = p.i
     let info = val_factor(mut p)?
     visit(Span { start: first, end: p.i }, info.wrapped)
-    if val_join_tail(mut p, visit)? > 0 { info.joined = true }
+    // A MariaDB or T-SQL ODBC escape is an entire FROM item.
+    let mssql = val_in_family(p, "mssql")
+    if (p.dialect == "mariadb" || mssql) && p.t[first].text == "{" { return info }
+    if mssql && !p.lint_extensions {
+        val_mssql_join_tail(mut p, visit, mut info, if grouped { .Group } else { .Source }, first, pivot)?
+        return info
+    }
+    let to_one = p.dialect == "oracle" && val_has_pair(p, "JOIN", "TO") &&
+        val_at(p.t, p.i + 2) == "ONE"
+    if to_one {
+        if after_comma || grouped || info.wrapped || info.derived {
+            fail val_expected(p, "a single named left table for JOIN TO ONE")
+        }
+        val_oracle_join_left(p, first, info)?
+        val_oracle_join_to_one(mut p, { _, factor, _ => visit(factor, false) })?
+        info.joined = true
+    }
+    // SQLite's comma operator takes the same optional constraint as JOIN.
+    if after_comma && p.dialect == "sqlite" { let _ = val_join_constraint(mut p)? }
+    if val_join_tail(mut p, visit, after_comma)? > 0 {
+        // A Spark relation extends a complete join, with its ON or
+        // USING attached. Another join may follow any transformation.
+        if p.dialect == "sparksql" {
+            while val_spark_relation_extension(p) {
+                info = val_spark_extension(mut p)?
+                let _ = val_join_tail(mut p, visit, after_comma)?
+            }
+        }
+        let chained = val_join_pivot(p)
+        if chained || p.dialect == "oracle" {
+            while val_key(p) is "PIVOT" | "UNPIVOT" {
+                let suffix = p.i
+                info = val_pivot_factor(mut p)?
+                pivot(first, Span { start: suffix, end: p.i })
+                if chained { let _ = val_join_tail(mut p, visit, after_comma)? }
+            }
+        }
+        if p.dialect != "trino" || p.lint_extensions { val_match_suffix(mut p, mut info)? }
+        info.joined = true
+    }
+    if to_one && val_matches(p, ",") { fail val_expected(p, "an explicit join after JOIN TO ONE") }
     info
 }
 
 // A normal FROM list accepts a chain of joins. Each JOIN in a pipe must
 // instead be its own operator, so also report how many were parsed.
-priv fn val_join_tail(mut p: ValParser, visit: (Span, bool) -> ()) -> u64 fails { ValError } {
+priv fn val_join_tail(mut p: ValParser, visit: (Span, bool) -> (), after_comma: bool = false) -> u64 fails { ValError } {
     let count: u64 = 0
     let pending: u64 = 0
+    let first = p.i
+    let optional = p.lint_extensions && !p.duck_stored_query && (p.dialect is "postgres" | "trino" | "duckdb")
+    // BigQuery permits right nesting until a comma cross join. A
+    // parenthesized source creates a new sequence with its own rules.
+    let deferred = (dialect_family(p.dialect) is "generic" | "snowflake" | "mssql" |
+        "ansi" | "postgres" | "mysql" | "trino") || p.dialect == "bigquery" && !after_comma
+    // DuckDB requires every regular and ASOF join to close. Retain
+    // the introducer for NEAREST's type check, even in a nested join.
+    let owners: Vec<u64> = []
     loop {
-        let _ = val_take(mut p, "GLOBAL")
-        let natural = val_take(mut p, "NATURAL")
-        let asof = val_key(p) == "ASOF"
-        let constrained = !natural
-        match val_key(p) {
-            "CROSS" | "ASOF" if natural => fail val_expected(p, "a join type after NATURAL"),
-            "OUTER" if natural => fail val_expected(p, "LEFT, RIGHT, or FULL"),
-            "CROSS" => {
-                p.i += 1
-                if val_take(mut p, "JOIN") {
-                    constrained = p.dialect == "mysql"
-                } else if val_take(mut p, "APPLY") {
-                    constrained = false
-                } else { fail val_expected(p, "JOIN or APPLY after CROSS") }
-            },
-            "OUTER" => {
-                p.i += 1
-                val_need(mut p, "APPLY")?
-                constrained = false
-            },
-            "LEFT" | "RIGHT" => {
-                let side = p.i
-                p.i += 1
-                match val_key(p) {
-                    "OUTER" | "SEMI" | "ANTI" => p.i += 1,
-                    "JOIN" => (),
-                    _ => fail ValError { text: "expected OUTER, SEMI, ANTI or JOIN after ${p.t[side].upper}" },
-                }
-                val_need(mut p, "JOIN")?
-            },
-            "INNER" | "ASOF" | "FULL" | "SEMI" | "ANTI" => {
-                let full = val_key(p) == "FULL"
-                p.i += 1
-                if full { let _ = val_take(mut p, "OUTER") }
-                val_need(mut p, "JOIN")?
-            },
-            "JOIN" | "STRAIGHT_JOIN" => p.i += 1,
-            _ if natural => fail val_expected(p, "a join type after NATURAL"),
-            _ => break,
+        let partitioned = p.dialect == "oracle" && val_oracle_join_partition(mut p)?.is_some()
+        let head = p.i
+        let .Some(join) = val_join_head(mut p, after_comma)? else {
+            if partitioned { fail val_expected(p, "an outer join after PARTITION BY") }
+            break
+        }
+        if p.dialect == "oracle" && val_has_pair(p, "TO", "ONE") {
+            fail val_expected(p, "JOIN TO ONE directly after the first named table")
         }
         count += 1
-        let start = p.i
-        let right = val_factor(mut p)?
-        visit(Span { start, end: p.i }, right.wrapped)
-        if asof {
-            val_need(mut p, "MATCH_CONDITION")?
-            val_need(mut p, "(")?
-            val_expr(mut p)?
-            val_need(mut p, ")")?
-        }
-        // Snowflake groups a JOIN b JOIN c from the right. Track each
-        // omitted constraint until the nested join finishes, without
-        // recursing once per join in a long chain.
-        if constrained && !asof && p.dialect == "snowflake" &&
-            (val_key(p) is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL") {
-            pending += 1
+        if join == .Array {
+            val_array_join(mut p)?
             continue
         }
-        if constrained { let _ = val_join_constraint(mut p)? }
-        while pending > 0 && val_join_constraint(mut p)? { pending -= 1 }
+        if p.dialect == "bigquery" { let _ = val_bigquery_hint(mut p)? }
+        // USING can name a T-SQL table or CTE. An ordinary JOIN still
+        // needs its ON clause to distinguish it from a missing source.
+        let cross = join == .Unconstrained && (p.t[head].word("CROSS") || p.t[p.i - 1].word("APPLY"))
+        let using_name = (join == .Ordinary || cross) && val_in_family(p, "mssql") &&
+            val_matches(p, "USING") && !(val_next(p) is "(" | ".")
+        if !using_name && (val_key(p) is "ON" | "USING") && !(val_next(p) is "(" | ".") {
+            fail val_expected(p, "a relation after JOIN")
+        }
+        let start = p.i
+        // An isolated ON or USING cannot act as the missing right
+        // input when checking a conditionless join for AM08.
+        if optional && (!val_lint_join_input(p.t, start) || p.dialect == "duckdb" &&
+            (p.t[head].upper is "LEFT" | "RIGHT") && (val_at(p.t, head + 1) is "SEMI" | "ANTI")) { optional = false }
+        if p.dialect == "mysql" && join == .Unconstrained && val_matches(p, "{") {
+            fail val_expected(p, "a table factor after NATURAL JOIN")
+        }
+        let snow_asof = join == .Match && p.dialect == "snowflake" && !p.lint_extensions
+        if snow_asof && val_matches(p, "LATERAL") { fail val_expected(p, "a non-lateral ASOF input") }
+        let right = val_factor(mut p, true)?
+        if using_name && !cross && !val_matches(p, "ON") {
+            p.i = start
+            fail val_expected(p, "a relation after JOIN")
+        }
+        visit(Span { start, end: p.i }, right.wrapped)
+        if p.dialect == "oracle" {
+            let partition = val_oracle_join_partition(mut p)?
+            if partitioned && partition.is_some() { fail val_expected(p, "PARTITION BY on only one side of the join") }
+            if partitioned || partition.is_some() {
+                val_oracle_partitioned_join(mut p, head, start)?
+                continue
+            }
+        }
+        if p.dialect == "clickhouse" {
+            let lateral = val_lateral_prefix(p.t, start, p.dialect)
+            if lateral && start >= 2 && p.t[start - 2].word("CROSS") && !val_click_lint_lateral(p, start) {
+                fail val_expected(p, "a CROSS JOIN without LATERAL")
+            }
+            // SQLGlot also parses conditionless ANY and ASOF joins.
+            // Lint needs to see other missing predicates to report AM08.
+            if join != .Unconstrained && !val_join_constraint(mut p)? &&
+                (lateral || join == .Ordinary && !p.lint_extensions) {
+                fail val_expected(p, "ON or USING after JOIN")
+            }
+            continue
+        }
+        if p.dialect == "sparksql" {
+            let lateral = p.t[start].word("LATERAL")
+            let supported = p.t[head].word("JOIN") || p.t[head].word("INNER") ||
+                p.t[head].word("LEFT") && !(val_at(p.t, head + 1) is "SEMI" | "ANTI")
+            if lateral {
+                if join != .Ordinary || !supported && !p.t[head].word("CROSS") {
+                    fail val_expected(p, "an INNER, CROSS or LEFT JOIN with LATERAL")
+                }
+                if val_matches(p, "USING") { fail val_expected(p, "ON with LATERAL") }
+            }
+            if val_nearest_start(p) {
+                if lateral || !supported || join != .Ordinary {
+                    fail val_expected(p, "an INNER or LEFT JOIN before NEAREST")
+                }
+                val_nearest_join(mut p)?
+                continue
+            }
+        }
+        let omit_match = p.dialect == "snowflake" && p.lint_extensions && !val_matches(p, "MATCH_CONDITION") &&
+            val_lint_join_input(p.t, start)
+        if join == .Match && !omit_match {
+            val_need(mut p, "MATCH_CONDITION")?
+            val_need(mut p, "(")?
+            if snow_asof { val_snow_asof(mut p, true)? }
+            else if p.dialect == "sparksql" { val_match_inequality(mut p)? }
+            else { val_expr(mut p)? }
+            val_need(mut p, ")")?
+        }
+        // In a right-nested join each ordinary JOIN opens one possible
+        // ON or USING clause. A NATURAL or CROSS join opens none, even
+        // if it completes the right operand of an earlier join.
+        if p.dialect == "duckdb" {
+            if join is .Ordinary | .AsOf { owners.push(head) }
+            while !owners.is_empty() {
+                let owner = owners[owners.len() - 1]
+                if val_duck_nearest_start(p) {
+                    if !(p.t[owner].upper is "INNER" | "JOIN" | "LEFT") || val_at(p.t, owner + 1) == "BY" {
+                        fail val_expected(p, "an INNER or LEFT JOIN before NEAREST")
+                    }
+                    val_nearest_join(mut p)?
+                } else if !val_join_constraint(mut p)? { break }
+                owners.truncate(owners.len() - 1)
+            }
+        } else if p.dialect is "mysql" | "mariadb" {
+            val_mysql_join_conditions(mut p, mut owners, head, join)?
+        } else if snow_asof && val_take(mut p, "ON") {
+            val_snow_asof(mut p, false)?
+        } else if cross && pending == 0 && p.lint_extensions && val_lint_join_input(p.t, start) &&
+            p.t[head].word("CROSS") &&
+            val_at(p.t, head + 1) == "JOIN" && (p.dialect is "trino" | "athena" | "exasol" |
+                "snowflake" | "impala" | "hive" | "vertica") {
+            // A predicate on a nested CROSS JOIN belongs to the
+            // pending ordinary join. Only recover a free predicate.
+            let _ = val_join_constraint(mut p)?
+        } else if deferred && join == .Ordinary {
+            if p.dialect == "snowflake" { owners.push(head) }
+            pending += 1
+        } else if join != .Unconstrained && !val_join_constraint(mut p, snow_asof)? && join == .AsOf {
+            fail val_expected(p, "ON or USING after ASOF JOIN")
+        }
+        while pending > 0 && val_join_constraint(mut p)? {
+            pending -= 1
+            // A deferred ON or USING can belong to an earlier directed
+            // join. Only the owner of the predicate can take a read order.
+            if p.dialect == "snowflake" {
+                let owner = owners.pop() ?? head
+                if (val_key(p) is "FIRST" | "LAST") &&
+                    (p.t[owner].upper is "LEFT" | "RIGHT" | "FULL" | "INNER") &&
+                    (val_at(p.t, owner + 1) == "DIRECTED" ||
+                    val_at(p.t, owner + 1) == "OUTER" && val_at(p.t, owner + 2) == "DIRECTED") {
+                    let _ = val_snow_join_order(mut p)?
+                }
+            }
+        }
+    }
+    if pending > 0 && (p.dialect is "trino" | "postgres") {
+        if !optional || pending != 1 || !val_lint_join_end(p, first) {
+            fail val_expected(p, "ON or USING after JOIN")
+        }
+    }
+    if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions {
+        for at in owners {
+            if p.t[at].upper is "LEFT" | "RIGHT" { fail val_expected(p, "ON or USING after an outer JOIN") }
+        }
+    } else if p.dialect == "duckdb" && !owners.is_empty() &&
+        !(optional && owners.len() == 1 && val_lint_join_end(p, first)) {
+        let owner = owners[owners.len() - 1]
+        if p.t[owner].word("ASOF") { fail val_expected(p, "ON or USING after ASOF JOIN") }
+        fail val_expected(p, "a JOIN condition")
     }
     count
 }
 
-priv fn val_join_constraint(mut p: ValParser) -> bool fails { ValError } {
-    if val_take(mut p, "ON") { val_expr(mut p)? }
-    else if val_take(mut p, "USING") {
-        if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
-        val_table_name(mut p)?
-        while val_take(mut p, ",") {
-            if p.dialect == "duckdb" && val_list_end(p) { break }
-            val_table_name(mut p)?
+// ON conflict(id) can be a join predicate. It belongs to INSERT only
+// when the target list leads to the DO action, possibly after a filter.
+priv fn val_join_upsert(p: ValParser) -> bool {
+    if val_next_is(p, "DUPLICATE") { return val_at(p.t, p.i + 2) == "KEY" }
+    if !val_next_is(p, "CONFLICT") { return false }
+    let target = p.i + 2
+    if val_at(p.t, target) == "ON" { return val_at(p.t, target + 1) == "CONSTRAINT" }
+    if val_at(p.t, target) != "(" { return val_at(p.t, target) == "DO" }
+    let i = target + 1
+    while i < p.t.len() && p.t[i].depth > p.t[target].depth { i += 1 }
+    if val_at(p.t, i) != ")" { return false }
+    if val_at(p.t, i + 1) != "WHERE" { return val_at(p.t, i + 1) == "DO" }
+    for j in i + 2..p.t.len() {
+        if p.t[j].depth < p.t[target].depth || p.t[j].text == ";" { break }
+        if p.t[j].depth == p.t[target].depth && p.t[j].word("DO") &&
+            (val_at(p.t, j + 1) is "UPDATE" | "NOTHING") { return true }
+    }
+    false
+}
+
+priv fn val_join_constraint(mut p: ValParser, snow_asof: bool = false) -> bool fails { ValError } {
+    if val_matches(p, "ON") && val_join_upsert(p) { return false }
+    if val_take(mut p, "ON") {
+        if (val_key(p) is "ON" | "USING") && !(val_next(p) is "(" | ".") {
+            fail val_expected(p, "an expression after ON")
         }
-        val_need(mut p, ")")?
+        val_join_condition(mut p)?
+    }
+    else if p.dialect == "duckdb" && val_has_pair(p, "USING", "SAMPLE") { return false }
+    else if val_take(mut p, "USING") {
+        let grouped = val_take(mut p, "(")
+        if !grouped && p.dialect != "clickhouse" {
+            fail val_expected(p, "a list of columns in parentheses")
+        }
+        loop {
+            if p.dialect == "duckdb" {
+                if val_duck_colid_reserved(p) { fail val_expected(p, "a join column") }
+                val_ident(mut p)?
+            } else if p.dialect == "clickhouse" {
+                if val_key(p) is "" | ";" | ")" { fail val_expected(p, "identifier") }
+                let _ = val_click_aliased(mut p)?
+            } else if p.dialect == "postgres" { val_pg_colid(mut p)? }
+            else if snow_asof { val_snow_source_ident(mut p)? }
+            else if p.dialect == "trino" { val_trino_ident(mut p)? }
+            else if p.dialect == "sqlite" { val_sqlite_ident(mut p)? }
+            else if p.dialect is "mysql" | "mariadb" { val_mysql_label(mut p)? }
+            else if p.dialect == "sparksql" { val_spark_static_identifier(mut p)? }
+            else if p.dialect == "bigquery" {
+                val_bigquery_identifier(mut p)?
+                if val_matches(p, ".") { fail val_expected(p, "identifier without a qualifier") }
+            }
+            else { val_table_name(mut p)? }
+            if !val_take(mut p, ",") { break }
+            if p.dialect == "duckdb" && val_list_end(p) { break }
+        }
+        if grouped { val_need(mut p, ")")? }
+        if val_in_family(p, "postgres") && val_take(mut p, "AS") {
+            if p.dialect == "postgres" { val_pg_colid(mut p)? } else { val_ident(mut p)? }
+        }
     } else { return false }
     true
 }
 
-priv fn val_derived(mut p: ValParser) fails { ValError } {
-    val_query(mut p)?
+priv fn val_derived(mut p: ValParser, mssql_source: bool = false) fails { ValError } {
+    val_query(mut p, if mssql_source { .MssqlDerived } else { .Ordinary })?
     val_need(mut p, ")")?
 }
 
 priv fn val_derived_factor(mut p: ValParser, lateral: bool) -> ValFactorInfo fails { ValError } {
-    if lateral { val_derived(mut p)? } else { val_query_alternative(mut p, true)? }
+    let body = p.i
+    let values = p.dialect == "sparksql" && val_matches(p, "VALUES")
+    let mssql = val_in_family(p, "mssql") && !p.lint_extensions
+    if mssql && (val_key(p) is "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+        val_query(mut p, .MssqlDerived)?
+        val_need(mut p, ")")?
+    } else if lateral { val_derived(mut p)? }
+    else { val_query_alternative(mut p, true, mssql && p.mssql_output == .Available)? }
     let info = ValFactorInfo { derived: true }
-    val_factor_alias(mut p, mut info)?
-    val_table_sample(mut p)?
+    if val_in_family(p, "mssql") && !(p.t[body].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+        val_mssql_for_path(mut p)?
+    }
+    if mssql {
+        let alias = p.i
+        let _ = val_take(mut p, "AS")
+        val_mssql_source_ident(mut p)?
+        val_mssql_alias_columns(mut p)?
+        info.alias = .Some(Span { start: alias, end: p.i })
+        return info
+    }
+    if p.dialect == "sparksql" {
+        val_spark_source_suffix(mut p, false, false, true)?
+        val_factor_alias(mut p, mut info, false, values)?
+        return info
+    }
+    if p.dialect is "mysql" | "mariadb" {
+        if p.dialect == "mariadb" { val_table_version(mut p)? }
+        val_mysql_factor_alias(mut p, mut info, true)?
+        return info
+    }
+    let sample_first = p.dialect == "databricks" && val_matches(p, "TABLESAMPLE")
+    if sample_first { val_table_sample(mut p)? }
+    if body > 0 && val_mssql_using_alias(p, body - 1) { val_mssql_using_columns(mut p, mut info)? }
+    else { val_factor_alias(mut p, mut info, false, values)? }
+    if p.dialect == "snowflake" && (val_key(p) is "SAMPLE" | "TABLESAMPLE") {
+        val_snow_sample(mut p, true)?
+    } else if !sample_first && !(p.dialect is "postgres" | "sqlite" | "trino" | "clickhouse" | "bigquery") &&
+        !(lateral && p.dialect == "duckdb") {
+        val_table_sample(mut p)?
+    }
     info
 }
 
 priv fn val_nested_table(mut p: ValParser) -> ValFactorInfo fails { ValError } {
     // The same parentheses may start a derived table or a grouped join. Try
     // the query first, rewinding the cursor if it doesn't consume the group.
-    if val_query_start(p) {
+    if val_query_start(p) && !(p.lint_extensions && val_lint_values_function(p.t, p.i, p.dialect)) {
         let start = p.i
         let level = p.level
         let connect_by = p.connect_by
         let filters = p.partial_filters.len()
+        let windows = p.duck_windows.len()
         match try val_derived_factor(mut p, false) {
             .Ok(info) => return info,
-            .Err(e) => { if e.text == "recursion limit exceeded" { fail e } },
+            .Err(e) => {
+                // A failed query probe rewinds to start. Once the query
+                // has closed, preserve an error in its outer alias.
+                if (p.dialect is "sparksql" | "mysql" | "mariadb" | "snowflake" | "redshift") && p.i > start { fail e }
+                // These two-word relation introductions cannot be a table
+                // name followed by an implicit alias. Keep the inner error.
+                if e.text == "recursion limit exceeded" ||
+                    val_in_family(p, "mssql") && !p.lint_extensions &&
+                    (p.i > start || (p.t[start].upper is "SELECT" | "VALUES" | "WITH")) ||
+                    p.dialect == "bigquery" && (p.t[start].upper is "SELECT" | "FROM" | "WITH") ||
+                    p.dialect == "duckdb" && (p.t[start].upper is "SHOW" | "DESCRIBE" | "DESC" |
+                        "SUMMARIZE" | "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" | "WITH") ||
+                    p.t[start].word("SELECT") && (val_at(p.t, start + 1) == ")" ||
+                        (p.dialect is "postgres" | "duckdb" | "trino" | "sqlite")) ||
+                    val_in_family(p, "databricks") &&
+                    (p.t[start].upper is "DESCRIBE" | "DESC") ||
+                    p.dialect == "clickhouse" && p.t[start].word("EXPLAIN") || p.dialect == "exasol" &&
+                    (p.t[start].upper is "IMPORT" | "EXPLAIN") { fail e }
+            },
         }
         p.i = start
         p.level = level
         p.connect_by = connect_by
         p.partial_filters.truncate(filters)
+        p.duck_windows.truncate(windows)
     }
-    let nested = val_walk_joins(mut p, { _, _ => () })?
-    if !nested.joined && p.dialect != "generic" && p.dialect != "snowflake" {
+    let first = p.i
+    if p.dialect == "mariadb" && val_matches(p, "{") { fail val_expected(p, "a table reference") }
+    let nested = val_walk_joins(mut p, { _, _ => () }, false, true)?
+    if p.dialect == "generic" && nested.joined { val_lateral_views(mut p)? }
+    if dialect_family(p.dialect) is "generic" | "mysql" | "sqlite" | "clickhouse" {
+        if p.lint_extensions && val_matches(p, ",") && (val_lint_values_start(p.t, first, p.dialect) ||
+            p.dialect == "sqlite" && val_sqlite_inline_rows(p.t, first, p.i)) {
+            fail val_expected(p, "a join after VALUES")
+        }
+        while val_take(mut p, ",") {
+            if p.dialect == "mariadb" && val_matches(p, "{") { fail val_expected(p, "a table reference") }
+            let _ = val_walk_joins(mut p, { _, _ => () }, true)?
+            nested.joined = true
+        }
+    }
+    if p.dialect is "mysql" | "mariadb" {
+        // SQLFluff permits extra parentheses around an already aliased
+        // derived source. MySQL requires a join inside those parentheses.
+        if !nested.joined && (p.t[first].text == "{" ||
+            p.dialect == "mysql" && nested.derived && !val_mysql_lint_derived_group(p, first) ||
+            p.t[first].word("JSON_TABLE") && val_at(p.t, first + 1) == "(") {
+            fail val_expected(p, "a joined table")
+        }
+        val_need(mut p, ")")?
+        return ValFactorInfo { joined: nested.joined }
+    }
+    // T-SQL requires a join inside a parenthesized source. SQLFluff
+    // also groups one table or a derived source with its own alias.
+    if val_in_family(p, "mssql") {
+        if !nested.joined && !p.lint_extensions { fail val_expected(p, "joined table") }
+        nested.alias = .None
+    } else if !nested.joined && !nested.wrapped && !val_lint_table_group(p, first) &&
+        !(p.dialect is "generic" | "ansi" | "redshift" | "snowflake" | "sparksql" | "sqlite" | "trino") {
         fail val_expected(p, "joined table")
     }
     val_need(mut p, ")")?
+    if p.dialect == "sparksql" { val_spark_source_suffix(mut p, false, false, true)? }
     nested.derived = false
-    // A pair of parentheses around a single relation preserves its alias.
-    // The aliases of individual members of a join stay inside that join.
+    // These dialects let each parenthesized relation introduce a
+    // separate alias, including a group containing only one table.
+    if p.lint_extensions && p.t[first].word("VALUES") && val_lint_dual_values(p.dialect) &&
+        !val_lint_values_function(p.t, first, p.dialect) {
+        // (VALUES (1) x) can still take a table label. An inner table
+        // label, as in (VALUES (1) x y), has already filled that slot.
+        if !nested.joined && nested.row_label {
+            let end = val_lint_outer_label(p, p.i)
+            if end > p.i {
+                nested.alias = .Some(Span { start: p.i, end })
+                p.i = end
+            }
+            nested.row_label = false
+        } else if !nested.joined && nested.alias.is_some() && !val_lint_outer_end(p) {
+            fail val_expected(p, "a clause after the VALUES table alias")
+        }
+    } else if p.dialect is "sqlite" | "trino" | "sparksql" { nested.alias = .None }
     if nested.joined { ValFactorInfo { joined: true } } else { nested }
 }
 
+// SQLFluff also groups a single table expression. Check the verified
+// factor's head so a failed query or statement cannot become a table
+// and implicit alias on the retry (for example, FROM (UPDATE t)).
+priv fn val_lint_table_group(p: ValParser, first: u64) -> bool {
+    if !p.lint_extensions || first >= p.i { return false }
+    if p.t[first].text == "(" { return true }
+    p.t[first].ident() && !(p.t[first].upper is "SELECT" | "WITH" | "FROM" | "AS" | "WHERE" | "GROUP" |
+        "JOIN" | "ON" | "USING" | "ORDER" | "HAVING" | "LIMIT" | "UNION" | "EXCEPT" | "INTERSECT" |
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "EXPLAIN" | "COPY")
+}
+
 priv fn val_query_start(p: ValParser) -> bool {
+    if p.dialect == "sqlite" { return (val_key(p) is "SELECT" | "VALUES" | "WITH") || val_sqlite_grouped_query(p) }
     match val_key(p) {
         "WITH" | "SELECT" | "VALUE" | "VALUES" | "TABLE" | "(" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" => true,
-        "FROM" => p.dialect == "duckdb" || p.dialect == "clickhouse" || p.dialect == "generic",
+        "FROM" => val_from_first(p.dialect),
+        "MAP" | "REDUCE" => p.dialect == "sparksql" && val_spark_script_start(p.t, p.i),
+        "SEL" => p.dialect == "teradata",
+        "IMPORT" => p.dialect == "exasol" && (val_next(p) is "INTO" | "FROM"),
+        "EXPLAIN" => p.dialect == "exasol" && val_next_is(p, "VIRTUAL") ||
+            p.dialect == "clickhouse" && val_click_explain_start(p.t, p.i),
+        "SUMMARIZE" | "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" | "SHOW" => p.dialect == "duckdb",
+        "DESC" | "DESCRIBE" => p.dialect == "duckdb" || val_in_family(p, "databricks") &&
+            (val_next(p) is "HISTORY" | "DETAIL"),
         _ => false,
     }
 }
 
-priv fn val_table_name(mut p: ValParser) fails { ValError } {
+// The lexer can absorb both the leading dot and adjacent path
+// components into a number. Exponents like .2e3 are names. A sign
+// inside the token, as in .2e-3, cannot be part of a path.
+priv fn val_bigquery_number_part(mut p: ValParser) -> bool fails { ValError } {
+    let text = p.t[p.i].text
+    if text.contains("-") || text.contains("+") { fail val_expected(p, "a numeric path component") }
+    p.i += 1
+    if text.ends_with(".") { return true }
+    if val_kind(p, "word") && p.t[p.i - 1].end == p.t[p.i].start {
+        val_bigquery_identifier(mut p, true)?
+    }
+    false
+}
+
+// A path can continue with a separate dot or a numeric token
+// containing the dot. Require a component after a trailing period.
+priv fn val_bigquery_fields(mut p: ValParser) fails { ValError } {
+    let period = false
+    loop {
+        if period || val_take(mut p, ".") {
+            if val_kind(p, "number") && !val_key(p).starts_with(".") {
+                period = val_bigquery_number_part(mut p)?
+            } else {
+                val_bigquery_identifier(mut p, true)?
+                period = false
+            }
+        } else if val_kind(p, "number") && val_key(p).starts_with(".") {
+            period = val_bigquery_number_part(mut p)?
+        } else { break }
+    }
+}
+
+// Only a BigQuery FROM source may end in a wildcard shard pattern.
+priv fn val_table_name(mut p: ValParser, source: bool = false) fails { ValError } {
+    if source && (p.dialect is "mysql" | "mariadb") { val_mysql_source_name(mut p)?; return }
+    if source && p.dialect == "clickhouse" { val_click_relation_name(mut p)?; return }
+    if source && val_in_family(p, "databricks") {
+        val_spark_relation_name(mut p, false, true)?
+        return
+    }
     if p.dialect != "bigquery" {
+        if p.dialect == "ansi" && val_next_is(p, ".") && val_at(p.t, p.i + 2) == "." {
+            val_ident(mut p)?
+            p.i += 2
+            val_ident(mut p)?
+            return
+        }
+        if val_in_family(p, "mssql") {
+            if source { val_mssql_source_name(mut p, false)?; return }
+            for _ in 0..3 {
+                if !val_take(mut p, ".") { break }
+            }
+        }
         val_name(mut p)?
         return
     }
+    val_bigquery_path(mut p, if source { .Source } else { .DdlTable })?
+}
+
+@derive(Copy, Eq)
+priv enum BigQueryPath { Identifier, Table, DdlTable, Source }
+
+// Objects such as routines and connections require identifier paths.
+// Table references may have dashed project IDs. Retain SQLGlot's dashed
+// dataset and table names in CREATE TABLE and FROM, including shards.
+priv fn val_bigquery_path(mut p: ValParser, kind: BigQueryPath = .Identifier) fails { ValError } {
+    if kind == .Identifier {
+        val_bigquery_identifier(mut p)?
+        val_bigquery_fields(mut p)?
+        return
+    }
+    let qualified = false
     loop {
-        let unquoted = val_kind(p, "word")
-        val_ident(mut p)?
+        let dashed = val_kind(p, "word") && (!qualified ||
+            (kind != .Table || p.lint_extensions) && !std.text.is_ascii_digit(p.t[p.i].text.byte(0)))
         let period = false
-        let numeric = false
-        while unquoted && val_key(p) == "-" && p.t[p.i - 1].end == p.t[p.i].start {
+        if qualified && val_kind(p, "number") && !val_key(p).starts_with(".") {
+            period = val_bigquery_number_part(mut p)?
+        } else if p.lint_extensions && kind == .Source && !qualified && val_matches(p, "QUALIFY") &&
+            (val_next(p) is "" | ";" | ")" | "." | "AS" | "," | "JOIN" | "WHERE") {
+            p.i += 1
+        } else { val_bigquery_identifier(mut p, qualified)? }
+        while dashed && val_matches(p, "-") && p.t[p.i - 1].end == p.t[p.i].start {
             let after = p.t[p.i].end
             p.i += 1
             if p.i < p.t.len() && after < p.t[p.i].start && after < p.sql.len() {
@@ -202,109 +629,472 @@ priv fn val_table_name(mut p: ValParser) fails { ValError } {
                     offset: .Some(after)
                 }
             }
-            numeric = val_kind(p, "number")
-            if numeric {
+            if val_kind(p, "number") {
                 // BigQuery accepts numeric project suffixes. A decimal
                 // token may already contain the separating dot in p-1.ds.
-                period = p.t[p.i].text.ends_with(".")
+                let suffix = p.t[p.i].text
+                period = suffix.ends_with(".")
+                if !period && !suffix.starts_with("0x") && !val_number_suffix(suffix, "") {
+                    fail val_expected(p, "an integer in a hyphenated identifier")
+                }
                 p.i += 1
                 if period { break }
-            } else if val_kind(p, "word") { p.i += 1 }
+                // Adjacent letters belong to the dash component only in
+                // SQLFluff. A spaced alias is legal in both grammars.
+                if val_ident_at(p) && p.t[p.i - 1].end == p.t[p.i].start {
+                    if !p.lint_extensions || !val_kind(p, "word") {
+                        fail val_expected(p, "whitespace following hyphenated identifier")
+                    }
+                    val_bigquery_identifier(mut p, true)?
+                }
+            } else if val_kind(p, "word") { val_bigquery_identifier(mut p, qualified || p.lint_extensions)? }
             else { fail val_expected(p, "continuation of hyphenated identifier") }
         }
-        if numeric && !period && p.i < p.t.len() && val_key(p) != "." {
-            fail val_expected(p, "whitespace following hyphenated identifier")
+        while !period && val_kind(p, "number") && val_key(p).starts_with(".") {
+            period = val_bigquery_number_part(mut p)?
+            qualified = true
         }
-        if !val_take(mut p, ".") && !period { break }
+        let dot = period || val_take(mut p, ".")
+        if kind == .Source && (qualified || dot) && val_matches(p, "*") && p.t[p.i - 1].end == p.t[p.i].start {
+            p.i += 1
+            if p.i < p.t.len() && p.t[p.i - 1].end == p.t[p.i].start &&
+                (val_ident_at(p) || val_kind(p, "number") || val_matches(p, "(")) {
+                fail val_expected(p, "the end of the wildcard table name")
+            }
+            break
+        }
+        if !dot { break }
+        qualified = true
     }
 }
 
-priv fn val_factor(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+// Databricks STREAM is a prefix before a source, but can itself name a
+// table or function. Do not consume a following clause as the source.
+priv fn val_stream_source(p: ValParser) -> bool {
+    if !val_in_family(p, "databricks") || !val_matches(p, "STREAM") ||
+        p.i + 1 >= p.t.len() || !p.t[p.i + 1].ident() { return false }
+    // Spark resolves STREAM AS s to a streaming table named AS.
+    if val_next_is(p, "AS") { return p.dialect == "sparksql" }
+    let source = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+    if p.dialect == "sparksql" {
+        // STREAM itself can name a batch source with a temporal clause.
+        if val_spark_temporal_start(source) || val_spark_watermark_start(source) ||
+            val_key(source) == "CHANGES" && val_next(source) == "FROM" { return false }
+        if val_key(source) == "WITH" && val_next(source) == "(" { return true }
+    }
+    !val_reserved(source, true)
+}
+
+// ONLY and the descendant marker belong to relations, not to function
+// calls or aliases. Report whether either modifier was present.
+priv fn val_relation_name(mut p: ValParser) -> bool fails { ValError } {
+    let postgres = val_in_family(p, "postgres")
+    let only = postgres && val_take(mut p, "ONLY")
+    let grouped = only && val_take(mut p, "(")
+    if p.dialect == "postgres" { val_pg_source_name(mut p, only)? }
+    else if p.dialect == "trino" { val_trino_name(mut p)? }
+    else {
+        if val_reserved_relation(p, !only && val_next_is(p, "(")) { fail val_expected(p, "a relation name") }
+        val_table_name(mut p, true)?
+    }
+    if grouped { val_need(mut p, ")")? }
+    only || (postgres || p.dialect == "redshift") && val_take(mut p, "*")
+}
+
+// Only a ClickHouse JOIN can introduce a LATERAL subquery. A physical
+// table or a table function named lateral is still an ordinary source.
+priv fn val_lateral_prefix(t: [Token], i: u64, dialect: str) -> bool {
+    if dialect == "sqlite" || val_at(t, i) != "LATERAL" { return false }
+    if dialect is "trino" | "mysql" | "mariadb" { return val_at(t, i + 1) == "(" }
+    if dialect != "clickhouse" { return true }
+    if i == 0 || !(t[i - 1].upper is "JOIN" | ",") || val_at(t, i + 1) != "(" { return false }
+    let first = i + 2
+    while val_at(t, first) == "(" { first += 1 }
+    if (val_at(t, first) is "SELECT" | "FROM" | "WITH" | "EXPLAIN") &&
+        !(val_at(t, first + 1) is ")" | ",") { return true }
+    // A parenthesized joined table is a derived source as well.
+    if first >= t.len() || !t[first].ident() { return false }
+    for j in first + 1..t.len() {
+        if t[j].depth < t[first].depth { break }
+        if t[j].depth == t[first].depth && t[j].word("JOIN") { return true }
+    }
+    val_at(t, first + 1) == "," && first + 2 < t.len() && t[first + 2].ident()
+}
+
+priv fn val_factor(mut p: ValParser, join_rhs: bool = false, attach_pivot: bool = true) -> ValFactorInfo fails { ValError } {
     val_enter(mut p)?
+    if p.dialect is "sqlite" | "mysql" | "mariadb" {
+        let info = if p.dialect == "sqlite" { val_sqlite_factor(mut p)? } else { val_mysql_table_factor(mut p, join_rhs)? }
+        if p.dialect != "sqlite" && p.lint_extensions && val_matches(p, "TABLESAMPLE") {
+            val_lint_ansi_sample(mut p)?
+        }
+        p.level -= 1
+        return info
+    }
     let info = ValFactorInfo {}
-    let lateral = val_take(mut p, "LATERAL")
+    let prefix = val_prefix_alias(p, true)
+    let alias = p.i
+    if prefix {
+        p.i += 2
+        if val_reserved(p, true) || val_matches(p, "AS") { fail val_expected(p, "a relation after ':'") }
+    }
+    let lateral = val_lateral_prefix(p.t, p.i, p.dialect)
+    if lateral {
+        if p.dialect == "clickhouse" && p.t[p.i - 1].text == "," && !val_click_lint_lateral(p, p.i) {
+            fail val_expected(p, "a comma join without LATERAL")
+        }
+        p.i += 1
+    }
     let ordinary = false
-    let unnest = !lateral && val_key(p) == "UNNEST" &&
-        (p.dialect == "generic" || p.dialect == "bigquery" || p.dialect == "postgres")
+    let versioned = false
+    let table_call = false
+    let function = false
+    let record = false
+    let values = false
+    let width: Option<u64> = .None
+    let unnest = val_has_pair(p, "UNNEST", "(") &&
+        ((dialect_family(p.dialect) is "generic" | "bigquery" | "postgres" | "trino" | "flink" | "duckdb" | "ansi") ||
+        val_in_family(p, "databricks") && val_at(p.t, p.i + 2) != ")")
+    if val_in_family(p, "mssql") && val_take(mut p, "{") {
+        val_mssql_odbc_join(mut p)?
+        p.level -= 1
+        return info
+    }
     if val_take(mut p, "(") {
-        info = if lateral { val_derived_factor(mut p, true)? } else { val_nested_table(mut p)? }
-    } else if lateral {
-        val_name(mut p)?
+        info = if lateral && p.dialect != "clickhouse" { val_derived_factor(mut p, true)? }
+            else { val_nested_table(mut p)? }
+        if val_in_family(p, "mssql") && !p.lint_extensions {
+            if attach_pivot { val_pivot_suffix(mut p, mut info)? }
+            p.level -= 1
+            return info
+        }
+    } else if p.dialect == "bigquery" && (lateral || val_has_pair(p, "IF", "(")) {
+        if !val_take(mut p, "IF") { val_bigquery_path(mut p)? }
+        val_bigquery_arguments(mut p)?
+        ordinary = true
+        function = true
+    } else if p.dialect == "bigquery" && val_has_pair(p, "GROUP", "ROWS") {
+        // A synthetic input to a grouped query, with no path or TVF.
+        p.i += 2
+    } else if p.dialect == "sparksql" && (val_stream_source(p) || val_spark_wrapped_stream(p)) {
+        val_spark_stream(mut p)?
+        ordinary = true
+    } else if val_in_family(p, "postgres") && val_pair(mut p, "ROWS", "FROM") {
+        val_rows_from(mut p)?
+        record = p.dialect == "postgres"
+    } else if val_pg_special_source(mut p)? {
+        record = true
+        let _ = val_pair(mut p, "WITH", "ORDINALITY")
+    } else if lateral && !unnest && !val_matches(p, "JSON_TABLE") &&
+        !(val_has_pair(p, "XMLTABLE", "(") && (dialect_family(p.dialect) is "postgres" | "oracle")) {
+        if p.dialect == "postgres" { val_pg_source_name(mut p)? }
+        else if val_in_family(p, "databricks") { val_spark_relation_name(mut p, false, true)? }
+        else { val_name(mut p)? }
         val_table_arguments(mut p, false)?
-    } else if val_take(mut p, "TABLE") {
-        val_need(mut p, "(")?
-        val_expr(mut p)?
+        if p.dialect == "sparksql" { val_spark_source_suffix(mut p, false, true, false)? }
+        if val_in_family(p, "postgres") {
+            let ordinal = val_pair(mut p, "WITH", "ORDINALITY")
+            record = p.dialect == "postgres" || !ordinal
+        }
+        else if p.dialect == "duckdb" { let _ = val_pair(mut p, "WITH", "ORDINALITY") }
+    } else if val_nearest_source(mut p)?.is_some() {
+        ordinary = true
+    } else if p.dialect == "bigquery" && val_pair(mut p, "TABLE", "(") {
+        ordinary = true
+        function = true
+        val_bigquery_table_wrapper(mut p)?
+    } else if !(p.dialect is "postgres" | "duckdb") && val_pair(mut p, "TABLE", "(") {
+        table_call = true
+        if p.dialect == "trino" { val_trino_table_args(mut p, { _, _ => () })? }
+        else { val_expr(mut p)? }
         val_need(mut p, ")")?
-    } else if val_key(p) == "XMLTABLE" && val_next(p) == "(" {
+        if p.dialect == "sparksql" { val_spark_source_suffix(mut p, false, true, false)? }
+    } else if p.dialect == "clickhouse" && (val_key(p) is "VIEW" | "VIEWIFPERMITTED") &&
+        val_next_is(p, "(") && p.i + 2 < p.t.len() && p.t[p.i + 2].ident() &&
+        (val_at(p.t, p.i + 3) is ")" | ",") {
+        // A physical table named view can have an alias list without
+        // an intervening table alias, as in FROM view(col1, col2).
+        p.i += 1
+        val_names(mut p)?
+        info.wrapped = true
+        ordinary = true
+    } else if val_template_name(mut p) {
+        ordinary = true
+    } else if val_matches(p, "{") && (dialect_family(p.dialect) is "clickhouse" | "databricks") {
+        ordinary = true
+        if p.dialect == "clickhouse" { val_click_relation_name(mut p)? }
+        else { val_relation_parameter(mut p)? }
+    } else if p.dialect == "oracle" && (val_key(p) is "&" | "&&") {
+        ordinary = true
+        val_prefix(mut p)?
+        // The first dot terminates a SQL*Plus variable. Two dots leave
+        // the second as the separator before a qualified object name.
+        while val_take(mut p, "..") {
+            if val_key(p) is "&" | "&&" { val_prefix(mut p)? }
+            else {
+                val_name(mut p)?
+                break
+            }
+        }
+        let _ = val_take(mut p, ".")
+    } else if val_has_pair(p, "XMLTABLE", "(") &&
+        (!val_in_family(p, "mssql") || p.lint_extensions) {
         p.i += 1
         val_xml_table(mut p)?
-    } else if val_key(p) == "OPENJSON" && val_next(p) == "(" {
+    } else if val_in_family(p, "mssql") && (val_matches(p, "::") || val_next_is(p, "(") &&
+        ((val_key(p) is "OPENXML" | "OPENJSON" | "OPENROWSET" | "CONTAINSTABLE" | "FREETEXTTABLE" |
+            "PREDICT" | "CHANGETABLE" | "SEMANTICKEYPHRASETABLE" | "SEMANTICSIMILARITYTABLE" |
+            "SEMANTICSIMILARITYDETAILSTABLE") || p.dialect == "mssql" && (val_key(p) is "VECTOR_SEARCH" | "AI_GENERATE_CHUNKS"))) {
+        val_mssql_rowset(mut p, mut info, join_rhs)?
+        if attach_pivot { val_pivot_suffix(mut p, mut info)? }
+        p.level -= 1
+        return info
+    } else if val_has_pair(p, "OPENJSON", "(") {
         p.i += 1
         val_open_json(mut p)?
-    } else if val_pair(mut p, "JSON_TABLE", "(") {
-        val_expr(mut p)?
-        val_need(mut p, ",")?
-        val_value(mut p)?
-        val_json_columns(mut p)?
-        val_need(mut p, ")")?
-    } else if p.dialect == "snowflake" && val_key(p) == "SEMANTIC_VIEW" && val_next(p) == "(" {
+    } else if (!val_in_family(p, "mssql") || p.lint_extensions) && val_pair(mut p, "JSON_TABLE", "(") {
+        val_json_table(mut p)?
+    } else if p.dialect == "snowflake" && (val_matches(p, "@") ||
+        val_kind(p, "string") && p.t[p.i].text.starts_with("'@")) {
+        val_stage_source(mut p)?
+    } else if p.dialect == "snowflake" && p.snow_pipe > 0 && val_kind(p, "string") &&
+        p.t[p.i].text.starts_with("$") {
+        val_snow_pipe_source(mut p)?
+    } else if p.dialect == "snowflake" && val_has_pair(p, "SEMANTIC_VIEW", "(") {
         val_semantic_view(mut p)?
+    } else if unnest && p.dialect == "bigquery" {
+        val_bigquery_unnest(mut p)?
     } else if unnest {
         p.i += 1
-        val_need(mut p, "(")?
-        val_expr_list(mut p)?
-        val_need(mut p, ")")?
-        let _ = val_pair(mut p, "WITH", "ORDINALITY")
-    } else if val_key(p) == "VALUES" && val_next(p) == "(" &&
-        (p.dialect == "generic" || p.dialect == "snowflake" || p.dialect == "databricks") {
+        // SQLFluff also treats UNNEST as an ordinary call. Its table
+        // form still owns WITH ORDINALITY and the following alias.
+        if p.dialect == "trino" && p.lint_extensions { val_arguments(mut p)? }
+        else {
+            val_need(mut p, "(")?
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+        }
+        if !val_pair(mut p, "WITH", "ORDINALITY") && p.dialect == "sparksql" {
+            val_spark_source_suffix(mut p, false, true, false)?
+        }
+        record = p.dialect == "postgres"
+    } else if p.dialect == "exasol" && val_pair(mut p, "VALUES", "BETWEEN") {
+        val_subexpr(mut p, 10)?
+        val_need(mut p, "AND")?
+        val_expr(mut p)?
+        if val_pair(mut p, "WITH", "STEP") { val_expr(mut p)? }
+    } else if p.lint_extensions && val_lint_values_function(p.t, p.i, p.dialect) {
+        p.i += 3
+        function = true
+        record = p.dialect == "postgres"
+    } else if p.lint_extensions && val_lint_values_start(p.t, p.i, p.dialect) {
         p.i += 1
-        val_values(mut p)?
-    } else if !val_ident_at(p) {
+        val_values(mut p, true)?
+        values = true
+        record = p.dialect is "postgres" | "redshift"
+    } else if p.lint_extensions && val_matches(p, "VALUES") && !val_next_is(p, ".") &&
+        ((p.dialect is "snowflake" | "materialize" | "doris" | "hive" | "impala") ||
+            (p.dialect is "athena" | "exasol" | "trino") && val_lint_join_after(p.t, p.i + 1, p.dialect)) {
+        // VALUES in these profiles introduces rows. A following JOIN
+        // cannot supply the missing row or attach a second alias.
+        fail val_expected(p, "a VALUES row")
+    } else if val_matches(p, "VALUES") && (val_in_family(p, "databricks") && val_spark_values_source(p.t, p.i) ||
+        p.dialect == "db2" && p.lint_extensions ||
+        val_next_is(p, "(") && (p.dialect is "generic" | "snowflake" | "duckdb")) {
+        values = true
+        p.i += 1
+        if p.dialect == "sparksql" { width = val_spark_values(mut p, true, { _ => () })? }
+        else { val_values(mut p, true)? }
+    } else if p.dialect == "redshift" && val_has_pair(p, "UNNEST", "(") {
+        info = val_redshift_unnest(mut p)?
+        if p.lint_extensions { val_pivot_suffix(mut p, mut info)? }
+        p.level -= 1
+        return info
+    } else if p.dialect == "redshift" && val_take(mut p, "UNPIVOT") {
+        info = val_redshift_object(mut p)?
+    } else if (p.dialect is "doris" | "starrocks") && val_matches(p, "FROM") ||
+        !val_ident_at(p) && !(val_in_family(p, "mssql") && val_matches(p, ".")) {
         fail val_read_expected(mut p, "identifier")
+    } else if val_in_family(p, "mssql") {
+        val_mssql_named_factor(mut p, mut info, join_rhs)?
+        if attach_pivot { val_pivot_suffix(mut p, mut info)? }
+        p.level -= 1
+        return info
     } else {
         ordinary = true
-        val_table_name(mut p)?
-        if (p.dialect == "redshift" || p.dialect == "snowflake") && val_key(p) == "[" {
+        if p.dialect == "databricks" && val_stream_source(p) { p.i += 1 }
+        let name = p.i
+        // In SQLFluff's DuckDB FROM list, TABLE can be a relation
+        // name. The standalone TABLE operand keeps its own grammar.
+        let inheritance = if p.dialect == "duckdb" && val_matches(p, "TABLE") {
+            if !p.lint_extensions { fail val_expected(p, "a relation name") }
+            val_table_name(mut p, true)?
+            false
+        } else { val_relation_name(mut p)? }
+        if p.dialect == "oracle" && (val_key(p) is "PARTITION" | "SUBPARTITION") &&
+            !val_next_is(p, "BY") && val_oracle_linked(p.t, name, p.i) {
+            fail val_expected(p, "a local table for a partition extension")
+        }
+        if (p.dialect == "redshift" || p.dialect == "snowflake") && val_matches(p, "[") {
             val_json_path(mut p)?
         }
-        if (p.dialect == "mysql" || p.dialect == "generic") && val_take(mut p, "PARTITION") {
+        if (val_in_family(p, "mysql") || val_in_family(p, "generic")) && val_take(mut p, "PARTITION") {
             if !val_pair(mut p, "(", ")") { val_names(mut p)? }
         }
-        if p.dialect is "snowflake" | "bigquery" | "databricks" | "mssql" { val_table_version(mut p)? }
-        if val_key(p) == "(" { val_table_arguments(mut p, true)? }
-        let _ = val_pair(mut p, "WITH", "ORDINALITY")
-        if p.dialect == "hive" { val_table_sample(mut p)? }
+        let start = p.i
+        if p.dialect != "sparksql" && !(p.dialect == "redshift" && inheritance) { val_table_version(mut p)? }
+        versioned = p.i != start
+        if !inheritance && !versioned && val_matches(p, "(") &&
+            !(p.dialect == "clickhouse" && p.t[p.i - 1].text == "}") {
+            val_table_arguments(mut p, true)?
+            if p.dialect == "duckdb" && p.lint_extensions && !p.duck_stored_query {
+                val_lint_duck_table_suffix(mut p)?
+            }
+            function = true
+            record = val_in_family(p, "postgres")
+        }
+        if !(p.dialect is "sparksql" | "clickhouse" | "bigquery") &&
+            (function || !(p.dialect is "duckdb" | "postgres" | "trino")) &&
+            val_pair(mut p, "WITH", "ORDINALITY") {
+            record = p.dialect == "postgres"
+        }
+        if p.dialect == "sparksql" { val_spark_source_suffix(mut p, false, function, false)? }
+        else if (dialect_family(p.dialect) is "hive" | "databricks") && !(p.dialect == "hive" && versioned) {
+            let sample = p.i
+            val_table_sample(mut p)?
+            if p.dialect == "impala" && sample != p.i { versioned = true }
+        }
     }
-    if !info.derived { val_factor_alias(mut p, mut info)? }
-    if ordinary && p.dialect == "mysql" && (val_key(p) is "FORCE" | "IGNORE" | "USE") {
+    if p.dialect == "bigquery" && !versioned && (ordinary || unnest) {
+        let _ = val_bigquery_hint(mut p)?
+        if !function { let _ = val_bigquery_at_version(mut p, { _ => () })? }
+    }
+    if record && val_has_pair(p, "AS", "(") {
+        p.i += 1
+        val_record_columns(mut p)?
+    } else if !info.derived && !val_oracle_nested_start(p) && !(info.joined && p.dialect == "bigquery") &&
+        (!info.wrapped || (p.dialect is "trino" | "sparksql")) &&
+        !(p.dialect == "clickhouse" && !val_matches(p, "AS") && val_click_from_name(p.t, alias, p.i)) {
+        val_factor_alias(mut p, mut info, record, values, width)?
+    }
+    if val_oracle_nested_start(p) {
+        let _ = val_oracle_nested(mut p)?
+        info.alias = .None
+        val_factor_alias(mut p, mut info)?
+    }
+    if p.lint_extensions && val_matches(p, "TABLESAMPLE") {
+        if p.dialect == "oracle" { val_lint_ansi_sample(mut p)? }
+        else if (p.dialect is "hive" | "impala") && !versioned && ordinary && !function && info.alias.is_some() {
+            val_lint_hive_sample(mut p)?
+        }
+    }
+    if p.dialect == "clickhouse" {
+        val_click_table_suffix(mut p)?
+        p.level -= 1
+        return info
+    }
+    if p.dialect == "trino" {
+        // Sampling applies to the result of pattern matching and pivoting.
+        // Each wrapper can introduce an alias before the next operation.
+        val_match_suffix(mut p, mut info)?
+        if val_take(mut p, "PIVOT") {
+            val_trino_pivot(mut p)?
+            info = val_wrapped_factor(mut p)?
+        }
+        val_table_sample(mut p)?
+        p.level -= 1
+        return info
+    }
+    if p.dialect == "bigquery" {
+        if info.alias.is_some() && p.t[p.i - 1].text == ")" {
+            if unnest { fail val_error(p, "UNNEST accepts one range variable without a column list") }
+            if !p.lint_extensions { fail val_error(p, "a table alias cannot declare a column list") }
+        }
+        // SQLFluff also attaches WITH OFFSET to a table-valued call.
+        // Its alias still precedes OFFSET, and it cannot take a version.
+        if !versioned && (unnest || ordinary && (!function || p.lint_extensions && !lateral)) &&
+            val_pair(mut p, "WITH", "OFFSET") { val_alias(mut p, false, true)? }
+        if (unnest || ordinary && !function) && !versioned {
+            let before = p.i
+            val_table_version(mut p)?
+            versioned = p.i != before
+        }
+        // Sampling can follow the output of a transform, a versioned
+        // table or a grouped join. A pipe consumes just one sample.
+        if !versioned && (!info.joined || val_join_pivot(p)) { val_pivot_suffix(mut p, mut info)? }
+        val_match_suffix(mut p, mut info)?
+        while val_matches(p, "TABLESAMPLE") { val_table_sample(mut p)? }
+        p.level -= 1
+        return info
+    }
+    if prefix {
+        if info.alias.is_some() { fail val_error(p, "duplicate alias ${p.t[alias].text}") }
+        info.alias = .Some(Span { start: alias, end: alias + 1 })
+    }
+    if ordinary && !function && p.dialect == "duckdb" && val_pair(mut p, "AT", "(") {
+        if !val_take(mut p, "VERSION") { val_need(mut p, "TIMESTAMP")? }
+        val_need(mut p, "=>")?
+        val_time_value(mut p)?
+        val_need(mut p, ")")?
+    }
+    // PartiQL accepts both path AS v AT i and (path) AS v AT i.
+    if p.dialect == "redshift" && info.alias.is_some() && !versioned && !function &&
+        (ordinary || p.t[alias].text == "(" && !info.joined && !info.derived && !info.wrapped) && val_take(mut p, "AT") {
+        val_redshift_field(mut p)?
+    }
+    if ordinary && val_in_family(p, "mysql") && (val_key(p) is "FORCE" | "IGNORE" | "USE") {
         let start = p.i
         if (try val_index_hints(mut p)).is_err() { p.i = start }
     }
-    if unnest && val_take(mut p, "WITH") && val_take(mut p, "OFFSET") { val_alias(mut p, false, true)? }
-    if ordinary && val_pair(mut p, "WITH", "(") {
+    if unnest && (p.dialect is "ansi" | "generic") &&
+        val_pair(mut p, "WITH", "OFFSET") { val_alias(mut p, false, true)? }
+    if ordinary && !(p.dialect is "risingwave" | "sparksql" | "bigquery") && val_pair(mut p, "WITH", "(") {
         val_expr_list(mut p)?
         val_need(mut p, ")")?
     }
-    if ordinary && p.dialect != "hive" { val_table_sample(mut p)? }
-    if ordinary || (info.derived && !lateral) {
-        while val_key(p) == "PIVOT" || val_key(p) == "UNPIVOT" {
-            if val_take(mut p, "PIVOT") { val_pivot(mut p)? }
-            else { val_unpivot(mut p)? }
-            info = val_wrapped_factor(mut p)?
-        }
+    let duck_source = p.dialect == "duckdb" && !lateral && (values || unnest || info.joined)
+    if ordinary && p.dialect != "sparksql" && !(dialect_family(p.dialect) is "hive" | "oracle") && !record ||
+        table_call && p.dialect == "snowflake" || duck_source {
+        val_table_sample(mut p)?
     }
-    if ordinary && (p.dialect is "generic" | "oracle" | "snowflake") && val_take(mut p, "MATCH_RECOGNIZE") {
-        val_match_recognize(mut p)?
-        info = val_wrapped_factor(mut p)?
+    if p.dialect == "sparksql" {
+        if !join_rhs {
+            while val_spark_relation_extension(p) { info = val_spark_extension(mut p)? }
+        }
+    } else if ordinary || (info.derived && !lateral) || duck_source ||
+        values && (p.dialect is "generic" | "databricks") ||
+        info.joined && (p.dialect == "starrocks" || val_join_pivot(p)) ||
+        p.lint_extensions && val_in_family(p, "mssql") && p.t[alias].text == "(" {
+        val_pivot_suffix(mut p, mut info)?
+    }
+    if ordinary || p.dialect != "generic" { val_match_suffix(mut p, mut info)? }
+    if p.lint_extensions && p.dialect == "duckdb" && info.alias.is_none() { val_lint_duck_source_limit(p)? }
+    // An immediately following QUALIFY is ambiguous with the relation's
+    // alias in Redshift. WHERE, GROUP BY or a join predicate separates it.
+    if p.dialect == "redshift" && !p.lint_extensions && info.alias.is_none() && val_matches(p, "QUALIFY") {
+        fail val_expected(p, "a relation alias before QUALIFY")
     }
     p.level -= 1
     info
 }
 
-priv fn val_factor_alias(mut p: ValParser, mut info: ValFactorInfo) fails { ValError } {
+priv fn val_factor_alias(mut p: ValParser, mut info: ValFactorInfo, record: bool = false,
+                         values: bool = false, width: Option<u64> = .None) fails { ValError } {
     let start = p.i
-    val_alias(mut p, true)?
-    if p.i == start { return }
+    if p.lint_extensions && (val_lint_as_label(p.t, p.i, p.dialect) || val_lint_values_join_label(p, values)) { p.i += 1 }
+    else if values && p.dialect == "sparksql" { val_spark_values_alias(mut p, width)? }
+    else { val_alias(mut p, true, false, record)? }
+    if values && !info.derived && p.lint_extensions && p.i > start && val_lint_dual_values(p.dialect) {
+        let end = val_lint_outer_label(p, p.i)
+        if end > p.i { start = p.i; p.i = end }
+        else { info.row_label = true }
+    }
+    if p.i == start {
+        // ClickHouse permits a column list without a table alias. Keep
+        // the relation's name visible to the source and completion walkers.
+        if p.dialect == "clickhouse" { val_alias_columns(mut p)? }
+        return
+    }
     if info.alias is .Some(previous) {
         fail ValError { text: "duplicate alias ${val_alias_text(p.t, previous, p.dialect)}" }
     }
@@ -323,6 +1113,7 @@ priv fn val_alias_text(t: [Token], alias: Span, dialect: str) -> str {
     let name = alias.start
     let text = ""
     if t[name].word("AS") { text.push("AS "); name += 1 }
+    if dialect == "generic" && t[name].text == ":" && name + 1 < alias.end { text.push(":"); name += 1 }
     text.push(t[name].text)
     if name + 1 == alias.end { return move text }
     let columns: Vec<Token> = []
@@ -345,11 +1136,26 @@ priv fn val_alias_text(t: [Token], alias: Span, dialect: str) -> str {
 
 priv fn val_index_hints(mut p: ValParser) fails { ValError } {
     while val_take(mut p, "USE") || val_take(mut p, "IGNORE") || val_take(mut p, "FORCE") {
+        let use_index = p.t[p.i - 1].word("USE")
+        let ignore = p.t[p.i - 1].word("IGNORE")
         if !val_take(mut p, "INDEX") { val_need(mut p, "KEY")? }
-        if val_take(mut p, "FOR") && !val_take(mut p, "JOIN") {
+        let scoped = val_take(mut p, "FOR")
+        let join = scoped && val_take(mut p, "JOIN")
+        if scoped && !join {
             if !val_take(mut p, "ORDER") { val_need(mut p, "GROUP")? }
             val_need(mut p, "BY")?
         }
-        if !val_pair(mut p, "(", ")") { val_names(mut p)? }
+        if !(p.dialect is "mysql" | "mariadb") {
+            if !val_pair(mut p, "(", ")") { val_names(mut p)? }
+            continue
+        }
+        val_need(mut p, "(")?
+        // Retain the MySQL compatibility spelling IGNORE INDEX FOR JOIN ().
+        if (use_index || p.dialect == "mysql" && join && ignore) && val_take(mut p, ")") { continue }
+        loop {
+            if !val_take(mut p, "PRIMARY") { val_mysql_label(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
     }
 }

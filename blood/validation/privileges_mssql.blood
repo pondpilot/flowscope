@@ -1,0 +1,184 @@
+namespace flowscope
+
+// Database permissions omit ON, including DENY SELECT and other DML
+// permissions. A column list can qualify a permission or its securable.
+priv fn val_mssql_grant(mut p: ValParser, revoke: bool, deny: bool) fails { ValError } {
+    if revoke { let _ = val_triple(mut p, "GRANT", "OPTION", "FOR") }
+    let first = p.i
+    let columns = val_mssql_permissions(mut p)?
+    if val_take(mut p, "ON") {
+        if !val_mssql_securable_class(mut p) && p.t[first].word("USAGE") {
+            // Preserve the existing GRANT USAGE ON SCHEMA name spelling.
+            let _ = val_take(mut p, "SCHEMA")
+        }
+        val_grant_name(mut p)?
+        if !columns && val_matches(p, "(") { val_mssql_name_list(mut p)? }
+    }
+    if !val_take(mut p, "TO") { val_need(mut p, val_choice(revoke, "FROM", "TO"))? }
+    loop {
+        if !val_take(mut p, "PUBLIC") && !val_take(mut p, "NULL") { val_mssql_permission_principal(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if deny || revoke { let _ = val_take(mut p, "CASCADE") }
+    else { let _ = val_triple(mut p, "WITH", "GRANT", "OPTION") }
+    if val_take(mut p, "AS") { val_mssql_permission_principal(mut p)? }
+}
+
+// SQLFluff permits a parameter in a role reference. System variables
+// and a bare @ are not parameter names in that grammar.
+priv fn val_mssql_permission_principal(mut p: ValParser) fails { ValError } {
+    let name = val_key(p)
+    if p.lint_extensions && name.len() > 1 && name.starts_with("@") && !name.starts_with("@@") {
+        p.i += 1
+    } else { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_permissions(mut p: ValParser) -> bool fails { ValError } {
+    let columns = false
+    loop {
+        val_mssql_privilege(mut p)?
+        if val_matches(p, "(") {
+            val_mssql_name_list(mut p)?
+            columns = true
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    columns
+}
+
+// A class qualifier is part of the target only if followed by ::. For
+// example, OBJECT and ROLE can also be unqualified object names.
+priv fn val_mssql_securable_class(mut p: ValParser) -> bool {
+    let start = p.i
+    if val_matches(p, "SERVER") {
+        p.i += 1
+        let _ = val_take(mut p, "ROLE")
+    } else if val_key(p) is "ASSEMBLY" | "CERTIFICATE" | "CONTRACT" | "DATABASE" | "ENDPOINT" |
+        "LOGIN" | "OBJECT" | "ROLE" | "ROUTE" | "SCHEMA" | "SERVICE" | "TYPE" | "USER" { p.i += 1 }
+    else if !val_pair(mut p, "APPLICATION", "ROLE") && !val_pair(mut p, "ASYMMETRIC", "KEY") &&
+        !(p.dialect == "mssql" && val_pair(mut p, "EXTERNAL", "MODEL")) &&
+        !val_pair(mut p, "MESSAGE", "TYPE") && !val_triple(mut p, "REMOTE", "SERVICE", "BINDING") &&
+        !val_pair(mut p, "SYMMETRIC", "KEY") && !val_pair(mut p, "AVAILABILITY", "GROUP") &&
+        !val_pair(mut p, "FULLTEXT", "CATALOG") && !val_pair(mut p, "FULLTEXT", "STOPLIST") &&
+        !val_triple(mut p, "SEARCH", "PROPERTY", "LIST") &&
+        !val_triple(mut p, "XML", "SCHEMA", "COLLECTION") { return false }
+    if val_take(mut p, "::") { return true }
+    p.i = start
+    false
+}
+
+// Objects that can follow ALTER ANY or CREATE in a server or database
+// permission. Each compound name must match completely.
+priv fn val_mssql_permission_object(mut p: ValParser, alter: bool) fails { ValError } {
+    if val_has_pair(p, "DATABASE", "EVENT") &&
+        val_at(p.t, p.i + 2) == "SESSION" { p.i += 1 }
+    if val_pair(mut p, "EVENT", "SESSION") {
+        if !alter { return }
+        if val_take(mut p, "ADD") || val_take(mut p, "DROP") {
+            if !val_take(mut p, "EVENT") { val_need(mut p, "TARGET")? }
+        } else if val_key(p) is "ENABLE" | "DISABLE" | "OPTION" { p.i += 1 }
+        return
+    }
+    if val_take(mut p, "DATABASE") {
+        if val_take(mut p, "DDL") {
+            if !val_take(mut p, "TRIGGER") {
+                val_need(mut p, "EVENT")?
+                val_need(mut p, "NOTIFICATION")?
+            }
+        } else if val_take(mut p, "EVENT") { val_need(mut p, "NOTIFICATION")? }
+        else if val_take(mut p, "SCOPED") {
+            if !val_take(mut p, "CREDENTIAL") { val_need(mut p, "CONFIGURATION")? }
+        } else { let _ = val_take(mut p, "AUDIT") }
+    } else if val_take(mut p, "COLUMN") {
+        let master = val_take(mut p, "MASTER")
+        if !master { val_need(mut p, "ENCRYPTION")? }
+        val_need(mut p, "KEY")?
+        if master { let _ = val_take(mut p, "DEFINITION") }
+    } else if val_take(mut p, "EXTERNAL") {
+        if val_key(p) is "JOB" | "LANGUAGE" | "MODEL" | "STREAM" { p.i += 1 }
+        else if !val_pair(mut p, "DATA", "SOURCE") && !val_pair(mut p, "FILE", "FORMAT") {
+            val_need(mut p, "LIBRARY")?
+        }
+    } else if val_key(p) is "AGGREGATE" | "ASSEMBLY" | "CERTIFICATE" | "CONNECTION" | "CONTRACT" |
+        "CREDENTIAL" | "DATASPACE" | "DEFAULT" | "ENDPOINT" | "FUNCTION" | "LOGIN" | "MASK" | "PROCEDURE" |
+        "QUEUE" | "ROLE" | "ROUTE" | "RULE" | "SCHEMA" | "SEQUENCE" | "SERVICE" | "SYNONYM" |
+        "TABLE" | "TYPE" | "USER" | "VIEW" { p.i += 1 }
+    else if !val_pair(mut p, "APPLICATION", "ROLE") && !val_pair(mut p, "ASYMMETRIC", "KEY") &&
+        !val_pair(mut p, "SYMMETRIC", "KEY") && !val_pair(mut p, "AVAILABILITY", "GROUP") &&
+        !val_pair(mut p, "EVENT", "NOTIFICATION") && !val_pair(mut p, "FULLTEXT", "STOPLIST") &&
+        !val_pair(mut p, "FULLTEXT", "CATALOG") && !val_pair(mut p, "LINKED", "SERVER") &&
+        !val_pair(mut p, "MESSAGE", "TYPE") && !val_pair(mut p, "SECURITY", "POLICY") &&
+        !val_pair(mut p, "SENSITIVITY", "CLASSIFICATION") && !val_pair(mut p, "SERVER", "AUDIT") &&
+        !val_pair(mut p, "SERVER", "ROLE") && !val_triple(mut p, "DDL", "EVENT", "NOTIFICATION") &&
+        !val_triple(mut p, "TRACE", "EVENT", "NOTIFICATION") &&
+        !val_triple(mut p, "REMOTE", "SERVICE", "BINDING") &&
+        !val_triple(mut p, "XML", "SCHEMA", "COLLECTION") { fail val_expected(p, "permission object") }
+}
+
+priv fn val_mssql_privilege(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ALL") { let _ = val_take(mut p, "PRIVILEGES") }
+    else if val_take(mut p, "ALTER") {
+        if val_take(mut p, "ANY") { val_mssql_permission_object(mut p, true)? }
+        else if val_take(mut p, "LEDGER") { let _ = val_take(mut p, "CONFIGURATION") }
+        else if val_key(p) is "RESOURCES" | "SETTINGS" | "TRACE" { p.i += 1 }
+        else { let _ = val_pair(mut p, "SERVER", "STATE") }
+    } else if val_take(mut p, "CREATE") {
+        if val_take(mut p, "ANY") || !(val_key(p) is "ON" | "TO" | "FROM" | "," | "(") {
+            val_mssql_permission_object(mut p, false)?
+        }
+    } else if val_pair(mut p, "DROP", "ANY") {
+        let _ = val_take(mut p, "DATABASE")
+        val_need(mut p, "EVENT")?
+        val_need(mut p, "SESSION")?
+    } else if val_take(mut p, "ADMINISTER") {
+        let _ = val_take(mut p, "DATABASE")
+        val_need(mut p, "BULK")?
+        val_need(mut p, "OPERATIONS")?
+    } else if val_take(mut p, "VIEW") {
+        val_mssql_view_permission(mut p)?
+    } else if val_take(mut p, "EXECUTE") {
+        if val_take(mut p, "ANY") {
+            val_need(mut p, "EXTERNAL")?
+            if !val_take(mut p, "SCRIPT") { val_need(mut p, "ENDPOINT")? }
+        } else { let _ = val_pair(mut p, "EXTERNAL", "SCRIPT") }
+    } else if val_take(mut p, "CONNECT") {
+        if !val_take(mut p, "SQL") && !val_take(mut p, "REPLICATION") { let _ = val_pair(mut p, "ANY", "DATABASE") }
+    } else if val_take(mut p, "AUTHENTICATE") || val_take(mut p, "CONTROL") { let _ = val_take(mut p, "SERVER") }
+    else if val_take(mut p, "IMPERSONATE") { let _ = val_pair(mut p, "ANY", "LOGIN") }
+    else if val_take(mut p, "BACKUP") {
+        if !val_take(mut p, "DATABASE") { val_need(mut p, "LOG")? }
+    } else if val_pair(mut p, "SELECT", "ALL") {
+        val_need(mut p, "USER")?
+        val_need(mut p, "SECURABLES")?
+    } else if val_key(p) is "CHECKPOINT" | "DELETE" | "EXEC" | "INSERT" | "RECEIVE" | "REFERENCES" |
+        "SELECT" | "SEND" | "SHOWPLAN" | "SHUTDOWN" | "UNMASK" | "UPDATE" | "USAGE" { p.i += 1 }
+    else if !val_pair(mut p, "TAKE", "OWNERSHIP") && !val_pair(mut p, "UNSAFE", "ASSEMBLY") &&
+        !val_pair(mut p, "ENABLE", "LEDGER") && !val_triple(mut p, "SUBSCRIBE", "QUERY", "NOTIFICATIONS") &&
+        !val_triple(mut p, "EXTERNAL", "ACCESS", "ASSEMBLY") &&
+        !val_triple(mut p, "KILL", "DATABASE", "CONNECTION") {
+        fail val_expected(p, "a privilege keyword")
+    }
+}
+
+priv fn val_mssql_view_permission(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ANY") {
+        if val_take(mut p, "DATABASE") || val_pair(mut p, "SENSITIVITY", "CLASSIFICATION") ||
+            val_pair(mut p, "ERROR", "LOG") { return }
+        if val_take(mut p, "COLUMN") {
+            if !val_take(mut p, "ENCRYPTION") { val_need(mut p, "MASTER")? }
+            val_need(mut p, "KEY")?
+            val_need(mut p, "DEFINITION")?
+            return
+        }
+    } else if val_take(mut p, "SERVER") || val_take(mut p, "DATABASE") {
+        if val_take(mut p, "SECURITY") {
+            if val_take(mut p, "AUDIT") { return }
+        } else { let _ = val_take(mut p, "PERFORMANCE") }
+        val_need(mut p, "STATE")?
+        return
+    } else if val_pair(mut p, "CHANGE", "TRACKING") || val_pair(mut p, "LEDGER", "CONTENT") { return }
+    if !val_take(mut p, "SECURITY") && !val_take(mut p, "PERFORMANCE") {
+        let _ = val_pair(mut p, "CRYPTOGRAPHICALLY", "SECURED")
+    }
+    val_need(mut p, "DEFINITION")?
+}

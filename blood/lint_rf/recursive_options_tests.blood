@@ -1,0 +1,77 @@
+namespace flowscope
+
+test "Recursive CTE keys and generated names belong to the recursive output" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "WITH RECURSIVE q(id, grp) AS (SELECT id, grp FROM src) SEARCH DEPTH FIRST BY id, grp SET seq CYCLE id SET flag TO 'Y' DEFAULT 'N' USING path SELECT q.id FROM q"
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        rf_write_names(sql, dialect, "q id grp id grp src id grp seq id flag path q id q")?
+        let issues = rf_test(sql, dialect, cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT id, grp", "SELECT src.id, src.grp")
+    }
+    rf_write_names("WITH RECURSIVE q AS (SELECT k FROM src) CYCLE k, v RESTRICT SELECT k FROM q",
+        "mariadb", "q k src k v k q")?
+    rf_write_names("WITH q(k) AS (SELECT k FROM src) SEARCH BREADTH FIRST BY k DESC NULLS LAST SET seq CYCLE k SET flag TO 'Y' DEFAULT 'N' SELECT k FROM q",
+        "oracle", "q k k src k seq k flag k q")?
+    rf_write_names("WITH RECURSIVE q AS (SELECT k FROM src) CYCLE k SET flag USING path, r AS (SELECT k FROM q) SELECT k FROM r",
+        "postgres", "q k src k flag path r k q k r")?
+}
+
+test "DuckDB recursive keys visit identifiers and aggregate arguments without qualifying them" {
+    let sql = "WITH RECURSIVE q(id, grp) USING KEY (id, grp) AS (SELECT id, grp FROM src) SELECT q.id FROM q"
+    rf_write_names(sql, "duckdb", "q id grp id grp id grp src q id q")?
+    rf_write_names("WITH RECURSIVE q USING KEY (id) AS (SELECT id FROM src) SELECT q.id FROM q",
+        "duckdb", "q id id src q id q")?
+    rf_write_names(sql.replace("(id, grp) AS", "(id, sum(grp) AS gs) AS"),
+        "duckdb", "q id grp id grp gs id grp src q id q")?
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let issues = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT id, grp", "SELECT src.id, src.grp")
+}
+
+test "Utility query bodies keep independent SELECT lists after options and parentheses" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (dialect, sql) in [
+        ("postgres", "DECLARE c1 CURSOR FOR (SELECT k FROM src s)"),
+        ("postgres", "EXPLAIN (ANALYZE, BUFFERS) ((SELECT k FROM src s))"),
+        ("duckdb", "PREPARE st1 AS SELECT k FROM src s"),
+        ("athena", "PREPARE stmt FROM INSERT INTO dest(k) SELECT k FROM src s"),
+        ("bigquery", "EXPORT DATA OPTIONS(uri='gs://bucket/*', format='CSV') AS (SELECT k FROM src s)"),
+        ("teradata", "LOCKING TABLE src FOR READ SELECT k FROM src s"),
+        ("sparksql", "CACHE LAZY TABLE cached OPTIONS ('storageLevel'='MEMORY_ONLY') AS SELECT k FROM src s"),
+        ("databricks", "CACHE TABLE cached SELECT k FROM src s"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT k", "SELECT s.k")
+        let aliases = lint_test_findings(sql, dialect, "LINT_AL_001")?
+        assert aliases.len() == 1 && al_test_fix(sql, aliases[0]) == sql.replace("src s", "src AS s")
+    }
+    rf_write_names("DECLARE c1 CURSOR FOR (SELECT id FROM src)", "postgres", "c1 id src")?
+    rf_write_names("PREPARE st1(int) AS SELECT id FROM src WHERE k = $1", "postgres", "st1 id src k")?
+    rf_write_names("LOCKING TABLE db.src FOR READ SEL k FROM src", "teradata", "db src k src")?
+    rf_write_names("CACHE TABLE cached", "sparksql", "cached")?
+    rf_write_names("CACHE LAZY TABLE cached AS SELECT k FROM src", "databricks", "cached k src")?
+    assert lint_test_findings("CACHE SELECT k FROM src", "databricks", "LINT_RF_003", cfg)?.is_empty()
+    assert lint_test_findings("PREPARE s FROM 'SELECT k FROM src'", "mysql", "LINT_RF_003", cfg)?.is_empty()
+}
+
+test "T-SQL TOP visits its scalar expressions independently of projected columns" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["mssql", "fabric"] {
+        let query = "SELECT TOP (n * 2) PERCENT WITH TIES id FROM orders t ORDER BY t.id"
+        rf_write_names(query, dialect, "n id orders t t id")?
+        let issues = lint_test_findings(query, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(query, issues, "LINT_RF_003") ==
+            "SELECT TOP (t.n * 2) PERCENT WITH TIES t.id FROM orders t ORDER BY t.id"
+        let scalar = "SELECT TOP (SELECT max(n) FROM src) id FROM orders t"
+        rf_write_names(scalar, dialect, "n src id orders t")?
+        let nested = rf_test(scalar, dialect, cfg)?
+        assert rf_test_count(nested, "LINT_RF_002") == 1 && rf_test_count(nested, "LINT_RF_003") == 2
+        assert rf_test_fix(scalar, nested, "LINT_RF_003") == scalar.replace(") id", ") t.id")
+        for modifier in ["TOP @n", "TOP @n PERCENT", "TOP 3 DISTINCT", "DISTINCT TOP (2)"] {
+            let star = "SELECT $modifier * FROM t GROUP BY t.n"
+            rf_write_names(star, dialect, "t t n")?
+            assert lint_test_findings(star, dialect, "LINT_AL_002")?.is_empty()
+        }
+    }
+    rf_write_names("SELECT TOP (n) WITH APPROXIMATE * FROM t", "mssql", "n t")?
+}

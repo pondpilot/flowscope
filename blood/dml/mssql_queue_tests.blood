@@ -1,0 +1,47 @@
+namespace flowscope
+
+test "Service Broker RECEIVE binds projected message columns to the queue and optional table variable" {
+    for dialect in ["mssql", "fabric"] {
+        let select = "RECEIVE TOP ((SELECT n FROM limits)) @h=conversation_handle, message_body AS body FROM db..q"
+        let sql = "WAITFOR ($select INTO @items WHERE conversation_group_id=@g), TIMEOUT @ms"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db..q", "@items"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        let queue = node_id("table", "db..q")
+        let target = node_id("table", "@items")
+        assert result.issues.all { i => i.code == "UNSUPPORTED_SYNTAX" }
+        assert !result.nodes.any { n => n.node_type == "output" || n.label is "@g" | "@ms" }
+        assert result.edges.any { e => e.source == queue && e.target == target }
+        assert result.edges.any { e => e.source == node_id("column", "db..q.message_body") &&
+            e.target == column_id(.Some(target.clone()), "body") }
+        assert result.nodes.any { n => n.label == "Subquery" &&
+            result.edges.any { e => e.source == node_id("table", "limits") && e.target == n.id } &&
+            result.edges.any { e => e.source == n.id && e.target == target } }
+        assert result.nodes.any { n => n.qualified_name == .Some("db..q.conversation_handle") }
+        assert !result.nodes.any { n => n.qualified_name == .Some("db..q.@h") ||
+            n.qualified_name == .Some("db..q.conversation_group_id") }
+    }
+}
+
+test "RECEIVE expands the queue schema while GET CONVERSATION GROUP only reads the queue" {
+    for dialect in ["mssql", "fabric"] {
+        for projection in ["*", "q.*"] {
+            let sql = "RECEIVE $projection FROM dbo.q"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dbo.q"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert result.issues.all { i => i.code == "UNSUPPORTED_SYNTAX" }
+            assert result.edges.count { e => e.source == output_id(0) && e.edge_type == "ownership" } == 14
+            for name in ["status", "queuing_order", "message_type_name", "message_body"] {
+                assert result.edges.any { e => e.source == node_id("column", "dbo.q.$name") &&
+                    e.target == column_id(.Some(output_id(0)), name) }
+            }
+        }
+        for sql in ["GET CONVERSATION GROUP @g FROM ..q", "WAITFOR (GET CONVERSATION GROUP @g FROM ..q), TIMEOUT -1"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["..q"]
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert result.nodes.len() == 1 && result.nodes[0].qualified_name == .Some("..q")
+        }
+        let wait = "WAITFOR DELAY '00:00:01'"
+        assert extract_tables(parse_sql_with_dialect(wait, dialect)?).is_empty()
+        assert analyze_at(AnalyzeRequest { sql: wait, dialect: dialect.clone() }, 0).nodes.is_empty()
+    }
+}

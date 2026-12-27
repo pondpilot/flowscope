@@ -1,0 +1,61 @@
+namespace flowscope
+
+// DATA can refer to an earlier table alias. SQLFluff 4.6.1 flags
+// AS d as unused and removes it without updating DATA=d.
+test "AL05 and AL07 retain a PREDICT input bound by APPLY" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    for dialect in ["mssql", "fabric"] {
+        for input in ["d", "d AS x", "[d] AS x"] {
+            let sql = "SELECT p.score FROM dbo.docs AS d CROSS APPLY PREDICT(MODEL=@m, DATA=$input) WITH (score FLOAT) AS p"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_ok()
+            assert lint_test_findings(sql, dialect, "LINT_AL_005")?.is_empty()
+            let issues = lint_test_findings(sql, dialect, "LINT_AL_007", cfg)?
+            assert issues.len() == 1 && issues[0].autofix.is_none()
+        }
+    }
+}
+
+test "PREDICT physical paths are independent of a preceding alias with the same spelling" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    let suffix = "CROSS APPLY PREDICT(MODEL=@m, DATA=d.docs AS x) WITH (score FLOAT) AS p"
+    let unused = "SELECT p.score FROM items AS d $suffix"
+    let issues = lint_test_findings(unused, "mssql", "LINT_AL_005")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 29, end: 30 })
+    let used = "SELECT d.id, p.score FROM items AS d $suffix"
+    let rename = lint_test_findings(used, "mssql", "LINT_AL_007", cfg)?
+    assert rename.len() == 1 && al_test_fix(used, rename[0]) == "SELECT items.id, p.score FROM items $suffix"
+    let tvf = unused.replace("d.docs", "dbo.f(DEFAULT, d.x)")
+    assert (try parse_sql_with_dialect(tvf, "mssql")).is_ok()
+    assert lint_test_findings(tvf, "mssql", "LINT_AL_005")?.is_empty()
+}
+
+test "PREDICT input aliases shadow outer names only after evaluating their model" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    let inner = "SELECT d.id FROM PREDICT(MODEL=@m, DATA=items AS d) WITH (score FLOAT) AS p"
+    let sql = "SELECT ($inner) FROM src AS d"
+    let unused = lint_test_findings(sql, "mssql", "LINT_AL_005")?
+    assert unused.len() == 2
+    let rename = lint_test_findings(sql, "mssql", "LINT_AL_007", cfg)?
+    assert rename.len() == 1 && al_test_fix(sql, rename[0]) == "SELECT ($inner) FROM src"
+    let correlated = sql.replace("@m", "d.model")
+    let issues = lint_test_findings(correlated, "mssql", "LINT_AL_005")?
+    assert issues.len() == 1
+    let .Some(at) = issues[0].span else { assert false }
+    assert correlated[at.start..at.end] == "p"
+    let update = lint_test_findings(correlated, "mssql", "LINT_AL_007", cfg)?
+    assert update.len() == 1 && al_test_fix(correlated, update[0]) ==
+        "SELECT ($inner) FROM src".replace("@m", "src.model")
+}
+
+test "AL05 preserves potentially correlated DATA sources in both projections and filters" {
+    let inner = "SELECT p.score FROM PREDICT(MODEL=@m, DATA=d AS x) WITH (score FLOAT) AS p"
+    for sql in ["SELECT ($inner) FROM docs AS d", "SELECT 1 FROM docs AS d WHERE EXISTS ($inner)"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_ok()
+        let issues = lint_test_findings(sql, "mssql", "LINT_AL_005")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    let later = "SELECT x.id FROM PREDICT(MODEL=@m,DATA=d AS x) WITH (score FLOAT) AS p CROSS JOIN docs AS d"
+    let unused = lint_test_findings(later, "mssql", "LINT_AL_005")?
+    assert unused.len() == 2
+    assert al_test_fix(later, unused[1]) == later.replace("docs AS d", "docs")
+}

@@ -1,0 +1,52 @@
+namespace flowscope
+
+test "T-SQL recovery preserves a failed batch when all its slices are valid" {
+    let config = lint_test_selection("LINT_TQ_003")?
+    for dialect in ["mssql", "fabric"] {
+        for bad in ["USE FEDERATION ROOT WITH RESET; SELECT 1",
+            "SELECT 1; USE FEDERATION f (k=1) WITH FILTERING=ON, RESET",
+            "SELECT 1; dbo.p 3"] {
+            for prefix in ["", "SELECT '🌱';\nGO\n"] {
+                let sql = "$prefix$bad;\nGO\nSELECT 2"
+                let issues: Vec<Issue> = []
+                let (rows, recovered) = parse_document(sql, dialect, .Some("b.sql"), mut issues)
+                assert recovered && rows.len() == (if prefix.is_empty() { 3 } else { 4 })
+                assert issues.len() == 1 && issues[0].code == "PARSE_ERROR" && issues[0].severity == "error"
+                assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + bad.len() })
+                assert issues[0].source_name == .Some("b.sql")
+                assert sql[rows[rows.len() - 1].span.start..] == "SELECT 2"
+            }
+            let analysis = analyze_at(AnalyzeRequest { sql: bad.clone(), dialect: dialect.clone(),
+                options: .Some(AnalysisOptions { lint: .Some(config.clone()) }) }, 0)
+            assert analysis.summary.has_errors && analysis.issues.count { i => i.code == "PARSE_ERROR" } == 1
+            assert analysis.statements.len() == 2
+            assert fix_errors(lint_source(bad, dialect, config, .None), "PARSE_ERROR")
+        }
+        let ok = "USE FEDERATION ROOT WITH RESET;\nGO\ndbo.p 3; SELECT 1"
+        let result = analyze_at(AnalyzeRequest { sql: ok.clone(), dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.statements.len() == 3
+        assert !fix_errors(lint_source(ok, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL recovery uses the requested grammar independently for each batch" {
+    let config = lint_test_selection("LINT_TQ_003")?
+    let sql = "SET DATEFORMAT = dmy;\nGO\nSELECT FROM; SELECT 2 SELECT 3;\nGO\nSET NOCOUNT ON"
+    for dialect in ["mssql", "fabric"] {
+        let analysis = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone(),
+            options: .Some(AnalysisOptions { lint: .Some(config.clone()) }) }, 0)
+        assert analysis.issues.count { i => i.code == "PARSE_ERROR" } == 2
+        let lint = lint_source(sql, dialect, config, .None)
+        assert lint.count { i => i.code == "PARSE_ERROR" } == 1
+        let issues: Vec<Issue> = []
+        let (rows, recovered) = parse_document(sql, dialect, .None, mut issues, true)
+        assert recovered && issues.len() == 1 && rows.len() == 4
+        let .Some(span) = issues[0].span else { assert false }
+        assert sql[span.start..span.end] == "SELECT FROM"
+        let expected = ["SET DATEFORMAT = dmy", "SELECT 2", "SELECT 3", "SET NOCOUNT ON"]
+        for i in 0..rows.len() {
+            assert sql[rows[i].span.start..rows[i].span.end] == expected[i]
+            for token in rows[i].tokens { assert sql[token.start..token.end] == token.text }
+        }
+    }
+}

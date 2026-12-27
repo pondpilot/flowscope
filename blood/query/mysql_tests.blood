@@ -1,0 +1,218 @@
+namespace flowscope
+
+test "MySQL navigation directions never introduce a physical table or disrupt the projection" {
+    for (tail, window) in [
+        ("FIRST OVER ()", ""), ("LAST IGNORE NULLS OVER (ORDER BY t.b)", ""),
+        ("FIRST RESPECT NULLS OVER w", " WINDOW w AS (ORDER BY t.b)"),
+    ] {
+        let sql = "NTH_VALUE(t.a, 2) FROM $tail AS v FROM src t$window"
+        let _ = parse_sql_with_dialect("SELECT $sql", "mysql")?
+        let ctx = query_test_context("mysql")
+        let fields = query_test_sql(mut ctx, "SELECT $sql")
+        assert fields.len() == 1 && fields[0].name == "v"
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+        assert query_source_flow(ctx, "src", "a", "v") && ctx.issues.is_empty()
+        let request = completion_test_request("SELECT t.|, $sql")
+        request.dialect = "mysql"
+        request.schema = .Some(rel_alias_schema())
+        let context = completion_context(request)
+        assert context.tables_in_scope.len() == 1 && context.tables_in_scope[0].name == "src"
+        assert completion_items_from_context(request, context).items.len() == 2
+    }
+    for (suffix, table) in [("first IGNORE INDEX(ix)", "first"), ("last AS t", "last")] {
+        let sql = "SELECT SUM(a) AS total FROM $suffix"
+        assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == [table.clone()]
+        let ctx = query_test_context("mysql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, table, "a", "total")
+    }
+}
+
+test "MariaDB subquery definitions isolate inherited CTEs only while their bodies are read" {
+    let first = "WITH t AS (SELECT x FROM src)"
+    for inner in ["t", "u"] {
+        let sql = "$first SELECT * FROM (WITH $inner AS (SELECT x FROM t) SELECT * FROM $inner) q"
+        let ctx = query_test_context("mariadb")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","t"]
+        let mysql = query_test_context("mysql")
+        let _ = query_test_sql(mut mysql, sql)
+        assert mysql.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+    }
+    for sql in [
+        "$first SELECT * FROM (WITH u AS (SELECT 1) SELECT * FROM t) q",
+        "$first, b AS (WITH u AS (SELECT * FROM t) SELECT * FROM u) SELECT * FROM b",
+        "$first SELECT * FROM (SELECT * FROM t) q"
+    ] {
+        let ctx = query_test_context("mariadb")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+    }
+}
+
+test "MySQL projected alias lists retain position through editor wildcard expansion" {
+    for dialect in ["mysql", "mariadb"] {
+        let intro = if dialect == "mysql" { "AS" } else { "=" }
+        let source = "(SELECT id, email FROM users) $intro q(k, address)"
+        assert items_scoped_names(dialect, "SELECT q.| FROM $source") == ["address","k"]
+        assert items_scoped_names(dialect, "SELECT p.| FROM (SELECT q.* FROM $source) p") == ["address","k"]
+        assert items_scoped_names(dialect, "SELECT q.| FROM (SELECT id, email FROM users) q(k)").is_empty()
+        assert items_scoped_names(dialect, "WITH q(k) AS (SELECT id, email FROM users) SELECT q.| FROM q").is_empty()
+        assert items_scoped_names(dialect, "SELECT q.| FROM (SELECT * FROM unknown_source) q(k)") == ["k"]
+    }
+}
+
+test "MySQL and MariaDB derived and CTE alias lists align the branches of a set" {
+    for dialect in ["mysql", "mariadb"] {
+        let source = "(SELECT a FROM src UNION ALL SELECT x FROM side)"
+        for sql in ["SELECT q.* FROM $source AS q(c)", "WITH q(c) AS $source SELECT * FROM q"] {
+            let _ = parse_sql_with_dialect(sql, dialect)?
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { c => c.name.clone() } == ["c"]
+            let input = column_id(.Some(node_id("table","src")), "a")
+            let other = column_id(.Some(node_id("table","side")), "x")
+            assert ctx.edges.any { e => e.source == input && e.edge_type == "data_flow" &&
+                ctx.edge_ids.contains(edge_id(other, e.target)) &&
+                ctx.edge_ids.contains(edge_id(e.target, fields[0].node_id)) }
+        }
+    }
+}
+
+test "MySQL and MariaDB distinguish forward recursive references from self-reference" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "WITH RECURSIVE e AS (SELECT a FROM f), f AS (SELECT a FROM src) SELECT * FROM e"
+        let forward = query_test_context(dialect)
+        let _ = query_test_sql(mut forward, sql)
+        let names: Vec<str> = if dialect == "mysql" { ["f","src"] } else { ["src"] }
+        assert forward.tracker.consumed.map { r => r.canonical.clone() } == names
+        let recursive = query_test_context(dialect)
+        let _ = query_test_sql(mut recursive, "WITH RECURSIVE t AS (SELECT 1 x UNION ALL SELECT x+1 FROM t WHERE x<2) SELECT * FROM t")
+        assert recursive.tracker.consumed.is_empty()
+        assert !recursive.node_index.contains(node_id("table","t"))
+    }
+}
+
+test "MariaDB omitted schema still resolves a CTE before its underlying database" {
+    let prefix = "WITH t AS (SELECT a FROM src) SELECT q.a FROM"
+    let sql = "$prefix .t AS q"
+    assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == [".t"]
+    let ctx = query_test_context("mariadb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+    let qualified = query_test_context("mariadb")
+    let _ = query_test_sql(mut qualified, "$prefix db.t AS q")
+    assert qualified.tracker.consumed.map { r => r.canonical.clone() } == ["src","db.t"]
+}
+
+test "MariaDB execution wrappers preserve child dependencies and retain the outer statement kind" {
+    let settings = "SET STATEMENT max_statement_time=10, sql_mode='ANSI' FOR"
+    for (prefix, kind) in [(settings.clone(), "SET"), ("ANALYZE", "ANALYZE"),
+        ("ANALYZE FORMAT=JSON", "ANALYZE"), ("$settings ANALYZE FORMAT=JSON", "SET")] {
+        let read = "$prefix SELECT a FROM (SELECT a FROM src) q"
+        assert extract_tables(parse_sql_with_dialect(read, "mariadb")?) == ["src"]
+        let result = analyze_at(AnalyzeRequest { sql: read, dialect: "mariadb" }, 0)
+        assert !result.summary.has_errors && result.statements.len() == 1
+        assert result.statements[0].statement_type == kind && result.summary.table_count == 2
+        assert result.nodes.count { n => n.node_type == "table" } == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("src.a") }
+        let sql = "$prefix INSERT INTO dst SELECT id FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["dst","src"]
+        let write = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+        assert !write.summary.has_errors && write.statements[0].statement_type == kind
+        assert write.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+    }
+    for sql in ["ANALYZE TABLE src", "SET statement=1", "EXPLAIN UPDATE dst SET id=1"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "mariadb" }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+}
+
+test "MariaDB wrapper offsets and data dependencies stay on the executed SQL" {
+    let before = "SET STATEMENT sql_mode='src' FOR INSERT INTO dst SELECT 'π', x FROM "
+    let sql = "${before}src; SELECT x FROM dst"
+    assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["dst","src","dst"]
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+    let span = Span { start: before.len(), end: before.len() + 3 }
+    assert result.nodes.any { n => n.qualified_name == .Some("src") && n.name_spans == [span] }
+    assert result.edges.any { e => e.edge_type == "cross_statement" && e.statement_ids == [0,1] }
+    let scalar = "SET STATEMENT max_statement_time=(SELECT budget FROM config) FOR SELECT id FROM src"
+    assert extract_tables(parse_sql_with_dialect(scalar, "mariadb")?) == ["config","src"]
+    let nested = analyze_at(AnalyzeRequest { sql: scalar, dialect: "mariadb" }, 0)
+    assert !nested.summary.has_errors && nested.summary.table_count == 3
+    assert nested.nodes.count { n => n.node_type == "table" } == 2
+    assert nested.nodes.count { n => n.node_type == "output" } == 1
+}
+
+test "MySQL plans retain only their actual query or metadata inputs" {
+    for (dialect, sql) in [
+        ("mysql","EXPLAIN ANALYZE VERBOSE FORMAT TREE SELECT x FROM db.t"),
+        ("mysql","EXPLAIN FORMAT=JSON INTO @plan FOR DATABASE lib SELECT x FROM db.t"),
+        ("mysql","EXPLAIN TABLE db.t"), ("mysql","DESCRIBE db.t 'col%'"),
+        ("mariadb","EXPLAIN PARTITIONS SELECT x FROM db.t"),
+        ("mariadb","EXPLAIN EXTENDED SELECT x FROM db.t"),
+        ("mariadb","EXPLAIN ANALYZE SELECT x FROM db.t"),
+        ("mariadb","DESCRIBE db.t 'col%'"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db.t"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("db.t") }
+    }
+}
+
+test "MySQL projection modifiers stop at expressions and adjacent qualifiers" {
+    for dialect in ["mysql", "mariadb"] {
+        for projection in ["BINARY(1)", "BINARY (1)", "BINARY(1) AS mark", "BINARY(1) IS NULL"] {
+            let sql = "SELECT $projection FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        }
+    }
+    for (dialect, select) in [
+        ("mysql", "ALL ALL a"), ("mysql", "DISTINCT DISTINCTROW a"),
+        ("mysql", "SQL_CACHE a"), ("mariadb", "UNIQUE a"), ("mariadb", "UNIQUE(a)"),
+        ("mariadb", "DISTINCTROW SQL_NO_CACHE UNIQUE a"),
+    ] {
+        let sql = "SELECT $select FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = rel_alias_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "a")
+    }
+    for name in ["ALL", "DISTINCT", "SQL_CACHE", "SQL_NO_CACHE"] {
+        let sql = "SELECT $name.a FROM src AS `$name`"
+        assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["src"]
+        let ctx = rel_alias_context("mysql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "a")
+    }
+    let column = query_test_context("mysql")
+    let fields = query_test_sql(mut column, "SELECT SQL_CACHE FROM src")
+    assert fields.map { f => f.name.clone() } == ["SQL_CACHE"]
+    assert query_source_flow(column, "src", "SQL_CACHE", "SQL_CACHE")
+}
+
+test "MySQL parenthesized columns retain their field name in analysis and completion" {
+    for dialect in ["mysql", "mariadb"] {
+        let ctx = rel_alias_context(dialect)
+        let fields = query_test_sql(mut ctx, "SELECT ((u.a)), (u.a + 1), (u.a) + (u.b), (u.a) AS chosen FROM src u")
+        assert fields.map { f => f.name.clone() } == ["a","col_1","col_2","chosen"]
+        assert query_source_flow(ctx, "src", "a", "a")
+        let result = items_test_request(dialect, "SELECT d.| FROM (SELECT ((u.email)) FROM users u) d")
+        assert result.error.is_none() && result.items.map { i => i.insert_text.clone() } == ["email"]
+    }
+    for dialect in ["generic", "doris", "starrocks"] {
+        let t = lex("((u.a))", dialect)
+        assert derive_column_name(t, 0, t.len(), 7, dialect) == "col_7"
+    }
+}
+
+test "MariaDB CYCLE keeps a recursive declaration separate from its outer query" {
+    let sql = "WITH RECURSIVE q(x) AS (SELECT a FROM src) CYCLE x RESTRICT SELECT q.x FROM q JOIN other ON q.x=other.id"
+    assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["q","other"]
+    let ctx = query_test_context("mariadb")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["x"]
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","other"]
+}

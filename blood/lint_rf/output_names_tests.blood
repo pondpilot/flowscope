@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "RF02 recognizes SELECT labels by spelling independently from table-name folding" {
+    let code = "LINT_RF_002"
+    for d in ["postgres", "ansi", "duckdb", "vertica"] {
+        let same = "SELECT t.qty AS price FROM t, s ORDER BY price"
+        assert rf_test_count(rf_test(same, d, "{}")?, code) == 0
+        let different = "SELECT t.qty AS PRICE FROM t, s ORDER BY price"
+        assert rf_test_count(rf_test(different, d, "{}")?, code) == 1
+        let quoted = r#"SELECT t.qty AS "price" FROM t, s ORDER BY price"#
+        assert rf_test_count(rf_test(quoted, d, "{}")?, code) == 1
+        let reused = r#"SELECT t.qty AS "price" FROM t, s ORDER BY "price""#
+        assert rf_test_count(rf_test(reused, d, "{}")?, code) == 0
+    }
+}
+
+test "RF03 qualifies the inputs of differently spelled aliases, including string aliases" {
+    let code = "LINT_RF_003"
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (d, label) in [("postgres", "AMOUNT"), ("postgres", "\"amount\""), ("vertica", "'amount'"),
+                       ("duckdb", "AMOUNT"), ("mysql", "`amount`"), ("sparksql", "`AMOUNT`")] {
+        let sql = "SELECT amount+1 AS $label FROM sales"
+        assert rf_test_fix(sql, rf_test(sql, d, q)?, code) == "SELECT sales.amount+1 AS $label FROM sales"
+        let same = "SELECT amount+1 AS amount FROM sales"
+        assert rf_test_count(rf_test(same, d, q)?, code) == 0
+    }
+}
+
+test "RF03 retains an ORDER BY binding through case and quote changes in both directions" {
+    let code = "LINT_RF_003"
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let u = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    for (d, alias) in [("postgres", "PRICE"), ("postgres", "\"price\""), ("mysql", "`Price`"),
+                       ("duckdb", "\"PRICE\""), ("vertica", "'price'")] {
+        let sql = "SELECT qty AS $alias FROM sales AS s ORDER BY price, adjusted"
+        let refs = rf_test(sql, d, q)?
+        assert rf_test_count(refs, code) == 3
+        assert rf_test_fix(sql, refs, code) == "SELECT s.qty AS $alias FROM sales AS s ORDER BY price, s.adjusted"
+        let source = "SELECT qty AS $alias FROM sales AS s ORDER BY s.price, s.adjusted"
+        assert rf_test_fix(source, rf_test(source, d, u)?, code) ==
+            "SELECT qty AS $alias FROM sales AS s ORDER BY s.price, adjusted"
+    }
+    let distinct = r#"SELECT qty AS "PRICE" FROM sales AS s ORDER BY price"#
+    assert rf_test_fix(distinct, rf_test(distinct, "postgres", q)?, code) ==
+        r#"SELECT s.qty AS "PRICE" FROM sales AS s ORDER BY s.price"#
+}

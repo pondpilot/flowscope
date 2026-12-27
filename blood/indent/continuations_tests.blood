@@ -1,0 +1,540 @@
+namespace flowscope
+
+test "LT02 a same-line set or insert target can supply a later projection opening" {
+    for head in ["SELECT x FROM t UNION ALL SELECT", "INSERT INTO x SELECT"] {
+        let sql = "$head a, b,\n  c FROM t"
+        let fixed = if head.starts_with("SELECT") {
+            "SELECT\n    x FROM t UNION ALL SELECT\n    a, b,\n    c\nFROM t"
+        } else { "INSERT INTO\n    x SELECT\n    a, b,\n    c\nFROM t" }
+        let issues = indent_run(sql, "ansi", .Null)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+        assert issues[0].autofix is .Some(fix) && fix.edits.len() == 2
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+        indent_check_reflow("$head a,\nb\nFROM t", "$head\n    a,\n    b\nFROM t", "ansi")
+    }
+    assert indent_run("SELECT x FROM\n    t UNION ALL SELECT a,\nb FROM t", "ansi", .Null).is_empty()
+    indent_check_reflow("INSERT INTO t SELECT a,\nb FROM t",
+        "INSERT INTO t SELECT\n    a,\n    b\nFROM t", "databricks")
+}
+
+test "LT02 a DISTINCT ON key list and projection can open on the same source line" {
+    let sql = "SELECT DISTINCT ON (x) x,\ny FROM t"
+    let fixed = "SELECT DISTINCT ON (\n    x)\n    x,\n    y\nFROM t"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 3 && issues[0].autofix is .Some(fix) && fix.edits.len() == 2
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+}
+
+test "LT02 uses the earliest opening for a final continuation across inline clauses" {
+    let sql = "SELECT * FROM t WHERE x=1\nOR y=2;"
+    let fixed = "SELECT\n    * FROM t WHERE x=1\nOR y=2;"
+    for dialect in ["ansi", "postgres"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before '*'."
+        assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+    let head = "UPDATE t SET x ="
+    let update = "$head\n(\nSELECT v FROM src\n);"
+    let outcome = "UPDATE\n    t SET x =\n(\n    SELECT v FROM src\n);"
+    assert lt_fixed(update, indent_run(update, "postgres", .Null)) == outcome
+    assert indent_run(outcome, "postgres", .Null).is_empty()
+    assert indent_run("SELECT a FROM t WHERE x\n-- attached\nIN (1,2);", "ansi", .Null).is_empty()
+}
+
+test "LT02 a following clause closes its own operand before an earlier inline clause" {
+    let query = "SELECT * FROM t WHERE"
+    indent_check_reflow("$query x=1\nOR y=2\nORDER BY x;", "$query\n    x=1\n    OR y=2\nORDER BY x;", "ansi")
+    let update = "UPDATE t\nSET"
+    indent_check_reflow("$update a = CASE\nWHEN x THEN 1\nELSE 0\nEND\nFROM s;",
+        "$update\n    a = CASE\n        WHEN x THEN 1\n        ELSE 0\n    END\nFROM s;", "ansi")
+    assert indent_run("$update a = CASE\n    WHEN x THEN 1\n    ELSE 0\nEND;", "ansi", .Null).is_empty()
+}
+
+test "LT02 trailing inline clauses can expose the local operand break" {
+    let sql = "SELECT a FROM t WHERE x=1\nAND y=1 ORDER BY a LIMIT 1;"
+    let fixed = "SELECT\n    a FROM t WHERE\n    x=1\n    AND y=1\nORDER BY a\nLIMIT 1;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[2].message == "Expected line break and no indent before 'ORDER'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    assert indent_run("SELECT\n    a FROM t WHERE x=1\nAND y=1 ORDER BY a;", "ansi", .Null).is_empty()
+    let shared = "a FROM t WHERE x=1\nAND y=1 GROUP BY a,\nb ORDER BY a,\nb;"
+    let chain = indent_run("SELECT $shared", "ansi", .Null)
+    assert chain.len() == 4 && chain[3].message == "Expected indent of 4 spaces."
+    assert lt_fixed("SELECT $shared", chain) == "SELECT\n    $shared"
+    assert indent_run("SELECT\n    $shared", "ansi", .Null).is_empty()
+    indent_check_reflow("UPDATE t\nSET x=1,\ny=2 WHERE id=1;",
+        "UPDATE t\nSET\n    x=1,\n    y=2\nWHERE id=1;", "ansi")
+}
+
+test "LT02 distinguishes forced projection breaks and a separately hanging alias" {
+    indent_check_reflow("SELECT x,\ny FROM t WHERE x ORDER BY y;",
+        "SELECT\n    x,\n    y\nFROM t\nWHERE x\nORDER BY y;", "ansi")
+    indent_check_reflow("SELECT\nx,\ny FROM t WHERE x ORDER BY y;",
+        "SELECT\n    x,\n    y\nFROM t WHERE x ORDER BY y;", "ansi")
+    let sql = "SELECT *\nFROM (SELECT f(x)\nAS y FROM t ORDER BY y) s;"
+    let fixed = "SELECT *\nFROM (SELECT\n    f(x)\n        AS y\nFROM t ORDER BY y) s;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 can carry a projection margin through inline clause keywords" {
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        assert indent_run("SELECT\n    x FROM\n    t;", dialect, .Null).is_empty()
+        indent_check_reflow("SELECT\nx FROM\nt WHERE\na=1 ORDER BY\nx;",
+            "SELECT\n    x FROM\n    t WHERE\n    a=1 ORDER BY\n    x;", dialect)
+        let sql = "SELECT x,\ny FROM\nt WHERE\nx;"
+        let fixed = "SELECT\n    x,\n    y FROM\n    t WHERE\n    x;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 4 && issues[2].message == "Expected indent of 8 spaces."
+        assert issues[3].message == "Expected indent of 8 spaces."
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 retains a closing break when a continuation starts inside an expression or alias" {
+    indent_check_reflow("SELECT\nx\nAS z FROM\nt;", "SELECT\n    x\n        AS z\nFROM\n    t;", "ansi")
+    indent_check_reflow("SELECT\nx FROM\nt\nAS a WHERE\na.x=1;",
+        "SELECT\n    x FROM\n    t\n        AS a\nWHERE\n    a.x=1;", "ansi")
+    indent_check_reflow("SELECT\nf(\nx) AS y FROM t WHERE\nq;",
+        "SELECT\n    f(\n        x\n    ) AS y\nFROM t WHERE\n    q;", "ansi")
+    assert indent_run("SELECT\n    f(\n        x\n    ) AS y FROM\n    t;", "ansi", .Null).is_empty()
+    indent_check_reflow("SELECT\ncount(*) OVER (\nPARTITION BY k\n) AS y FROM\nt;",
+        "SELECT\n    count(*) OVER (\n        PARTITION BY k\n    ) AS y\nFROM\n    t;", "ansi")
+}
+
+test "LT02 distinguishes a single leading relation comment from multiple comment segments" {
+    assert indent_run("SELECT\n    x FROM\n    -- one\n    t;", "ansi", .Null).is_empty()
+    indent_check_reflow("SELECT\nx FROM\n-- one\n-- two\nt;",
+        "SELECT\n    x\nFROM\n    -- one\n    -- two\n    t;", "ansi")
+    indent_check_reflow("SELECT\nx FROM\n/* one\n two */\nt;",
+        "SELECT\n    x\nFROM\n    /* one\n    two */\n    t;", "ansi")
+}
+
+test "LT02 remains stable when LT14 moves SELECT, FROM and JOIN to trailing positions" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT14"],"ruleConfigs":{"layout":{"type":{
+        "select_clause":{"keyword_line_position":"trailing"},
+        "from_clause":{"keyword_line_position":"trailing"},
+        "join_clause":{"keyword_line_position":"trailing"},
+        "join_on_condition":{"keyword_line_position":"trailing"}
+    }}}}"#)?
+    let sql = "SELECT x FROM t JOIN (SELECT x FROM u) s ON s.x=t.x"
+    let fixed = "SELECT x FROM\n    t JOIN\n    (\n        SELECT\n            x FROM\n            u\n    ) s\n    ON\n        s.x=t.x"
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "ansi", config, .None).is_empty()
+    assert !fix_sql(fixed, "ansi", config, FixOptions {}).changed
+}
+
+test "LT02 a forced CTE closing line releases the outer query clauses" {
+    let start = "WITH c AS (SELECT a -- preserve\nFROM t)"
+    let reformatted = "WITH c AS (\n    SELECT a -- preserve\n    FROM t\n)"
+    let sql = "$start SELECT * FROM c"
+    let fixed = "$reformatted SELECT *\nFROM c"
+    for dialect in ["ansi", "postgres"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 4 && issues[3].message == "Expected line break and no indent before 'FROM'."
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        indent_check_reflow("$start SELECT a FROM c WHERE a > 0 ORDER BY a;",
+            "$reformatted SELECT a\nFROM c\nWHERE a > 0\nORDER BY a;", dialect)
+        indent_check_reflow("WITH c AS (\n    SELECT a\n    FROM t) SELECT * FROM c",
+            "WITH c AS (\n    SELECT a\n    FROM t\n) SELECT * FROM c", dialect)
+        assert indent_run("$reformatted SELECT * FROM c", dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 adjacent CTEs can share an opening at the same depth" {
+    let sql = "WITH c AS (SELECT a FROM t), d AS (SELECT b\nFROM c) SELECT * FROM d"
+    let fixed = "WITH c AS (\n    SELECT a FROM t), d AS (\n    SELECT b\n    FROM c\n) SELECT *\nFROM d"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[0].span is .Some(at) && at.start == 11
+    assert issues[0].autofix is .Some(open) && open.edits.len() == 2
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a CTE column list and query share the first visible opening" {
+    let sql = "WITH RECURSIVE cte (a) AS (SELECT 1\nUNION ALL\nSELECT a + 1 FROM cte WHERE a < 5)\nSELECT a FROM cte;"
+    let fixed = "WITH RECURSIVE cte (\n    a) AS (\n    SELECT 1\n    UNION ALL\n    SELECT a + 1 FROM cte WHERE a < 5\n)\nSELECT a FROM cte;"
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 4 && issues[0].message == "Expected line break and indent of 4 spaces before 'a'."
+        assert issues[0].autofix is .Some(open) && open.edits.len() == 2
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let separate = "WITH c (a) AS (\n    SELECT 1\n)\nSELECT * FROM c;"
+        assert indent_run(separate, dialect, .Null).is_empty()
+        let hanging = "WITH c (\n    a) AS (SELECT a\nFROM src)\nSELECT * FROM c;"
+        assert indent_run(hanging, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 DuckDB USING KEY remains in the recursive CTE header" {
+    let prefix = "WITH RECURSIVE x (id) AS (SELECT 1), y (k)"
+    let tail = "(SELECT 1) SELECT * FROM y"
+    let fixed = "$prefix\nUSING KEY (k)\nAS\n$tail"
+    assert indent_run(fixed, "duckdb", .Null).is_empty()
+    indent_check_reflow("$prefix\n    USING KEY (k)\n    AS\n    $tail", fixed, "duckdb")
+    let join = "SELECT *\nFROM x\nJOIN y\n    USING (k);"
+    assert indent_run(join, "duckdb", .Null).is_empty()
+    let sql = "WITH RECURSIVE t (a, b) USING KEY (a,\nb) AS (SELECT 1\nFROM src) SELECT * FROM t;"
+    let wrapped = "WITH RECURSIVE t (\n    a, b) USING KEY (a,\nb) AS (\n    SELECT 1\n    FROM src\n) SELECT *\nFROM t;"
+    assert lt_fixed(sql, indent_run(sql, "duckdb", .Null)) == wrapped
+    assert indent_run(wrapped, "duckdb", .Null).is_empty()
+}
+
+test "LT02 CTEs can hand their margin to a continuing outer predicate" {
+    let query = "SELECT * FROM c WHERE"
+    let start = "WITH c AS (SELECT a\nFROM t) $query"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM t) $query"
+    for dialect in ["ansi", "postgres"] {
+        let sql = "$start a\nAND b;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'SELECT'."
+        assert issues[2].message == "Expected indent of 4 spaces." && issues[2].autofix.is_none()
+        assert lt_fixed(sql, issues) == "$changed a\nAND b;"
+        assert indent_run("$changed a\nAND b;", dialect, .Null).is_empty()
+        assert indent_run("$changed\n    a;", dialect, .Null).is_empty()
+        indent_check_reflow("$changed a\nAND b\nORDER BY k;", "$changed\n    a\n    AND b\nORDER BY k;", dialect)
+        let sibling = "SELECT a FROM t), d AS (SELECT b\nFROM c) $query a\nAND b;"
+        let fixed = "WITH c AS (\n    $sibling"
+        let original = "WITH c AS ($sibling"
+        assert lt_fixed(original, indent_run(original, dialect, .Null)) == fixed
+        assert indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 an outer list can open on the closing CTE line" {
+    let start = "WITH c AS (SELECT a\nFROM src) SELECT"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM src) SELECT"
+    let fixed = "$changed\n    a,\n    b\nFROM c;"
+    for dialect in ["ansi", "postgres"] {
+        let sql = "$start a,\nb FROM c;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 4 && issues[3].message == "Expected line break and no indent before 'FROM'."
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        assert indent_run("$changed a,\nb FROM c;", dialect, .Null).is_empty()
+        let source = "$start * FROM\n    c WHERE p;"
+        let clauses = indent_run(source, dialect, .Null)
+        assert clauses.len() == 4 && clauses[2].message == "Expected indent of 8 spaces."
+        assert lt_fixed(source, clauses) == "$changed * FROM\n    c\nWHERE p;"
+    }
+}
+
+test "LT02 sibling CTEs share one margin through a trailing query in a single fix" {
+    let start = "WITH c AS (SELECT a\nFROM src), d AS (SELECT b\nFROM c) SELECT"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM src), d AS (SELECT b\nFROM c) SELECT"
+    for dialect in ["ansi", "postgres"] {
+        let sql = "$start a,\nb FROM d WHERE b=1;"
+        let fixed = "$changed\n    a,\n    b\nFROM d\nWHERE b=1;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 6 && issues[2].message == "Expected indent of 4 spaces."
+        assert issues[2].autofix.is_none() && issues[5].message == "Expected line break and no indent before 'WHERE'."
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let condition = " * FROM d WHERE a\nAND b;"
+        assert lt_fixed("$start$condition", indent_run("$start$condition", dialect, .Null)) == "$changed$condition"
+        assert indent_run("$changed$condition", dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 CTE margin survives intervening inline and wrapped siblings" {
+    let start = "WITH c AS (SELECT a\nFROM t), d AS (SELECT b"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM t), d AS (SELECT b"
+    for gap in [" ", "\n"] {
+        let sql = "$start${gap}FROM c), e AS (SELECT k\nFROM d) SELECT * FROM e;"
+        let fixed = "$changed${gap}FROM c), e AS (\n    SELECT k\n    FROM d\n) SELECT *\nFROM e;"
+        let issues = indent_run(sql, "ansi", .Null)
+        assert issues[0].span is .Some(at) && at.start == 11
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+        let tail = "FROM c), e AS (SELECT k\nFROM d) SELECT * FROM e WHERE a\nAND b;"
+        let condition = "$start$gap$tail"
+        assert lt_fixed(condition, indent_run(condition, "ansi", .Null)) == "$changed$gap$tail"
+        assert indent_run("$changed$gap$tail", "ansi", .Null).is_empty()
+    }
+}
+
+test "LT02 a hanging outer projection can use an inline CTE opening" {
+    let start = "WITH c AS (SELECT * FROM t) SELECT"
+    let changed = "WITH c AS (\n    SELECT * FROM t) SELECT"
+    let list = "$start a,\nb FROM c;"
+    let fixed = "$changed\n    a,\n    b\nFROM c;"
+    let condition = " a,\nb FROM c WHERE a\nAND b;"
+    for dialect in ["ansi", "postgres"] {
+        let issues = indent_run(list, dialect, .Null)
+        assert issues.len() == 3 && issues[0].span is .Some(at) && at.start == 11
+        assert lt_fixed(list, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let continued = indent_run("$start$condition", dialect, .Null)
+        assert continued.len() == 3 && continued[1].autofix.is_none() && continued[2].autofix.is_none()
+        assert lt_fixed("$start$condition", continued) == "$changed$condition"
+        assert indent_run("$changed$condition", dialect, .Null).is_empty()
+        indent_check_reflow("$start a,\nb\nFROM c;", "$start\n    a,\n    b\nFROM c;", dialect)
+        indent_check_reflow("$start * FROM c WHERE a\nAND b\nORDER BY k;",
+            "$start * FROM c WHERE\n    a\n    AND b\nORDER BY k;", dialect)
+    }
+}
+
+test "LT02 a standalone comment can keep the preceding CTE margin" {
+    let start = "WITH c AS (SELECT a\nFROM t) SELECT"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM t) SELECT"
+    for dialect in ["ansi", "postgres"] {
+        let predicate = "$start * FROM c WHERE a\n-- note\nAND b;"
+        let stable = "$changed * FROM c WHERE a\n    -- note\nAND b;"
+        let issues = indent_run(predicate, dialect, .Null)
+        assert issues.len() == 4 && issues[2].message == "Expected indent of 4 spaces."
+        assert lt_fixed(predicate, issues) == stable && indent_run(stable, dialect, .Null).is_empty()
+        let list = "$start a,\n-- note\nb FROM c;"
+        let fixed = "$changed\n    a,\n    -- note\n    b\nFROM c;"
+        let changes = indent_run(list, dialect, .Null)
+        assert changes.len() == 5 && lt_fixed(list, changes) == fixed
+        assert indent_run(fixed, dialect, .Null).is_empty()
+        assert indent_run("$changed a,\n-- note\nb FROM c;", dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 comments inherit separate source and corrected margins from the following operand" {
+    let start = "WITH c AS (SELECT a\nFROM t) SELECT a,"
+    let changed = "WITH c AS (\n    SELECT a\n    FROM t) SELECT\n    a,"
+    let fixed = "$changed\n    -- note\n    b\nFROM c;"
+    for dialect in ["ansi", "postgres"] {
+        let sql = "$start\n-- note\nb\nFROM c;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 5 && issues[3].message == "Expected indent of 8 spaces."
+        assert issues[3].autofix is .Some(patch) && patch.edits[0].replacement == "    "
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let aligned = "$start\n        -- note\nb\nFROM c;"
+        let changes = indent_run(aligned, dialect, .Null)
+        assert changes.len() == 4 && lt_fixed(aligned, changes) == fixed
+        let pair = "$start\n        -- note\n        b\nFROM c;"
+        let together = indent_run(pair, dialect, .Null)
+        let .Some(open) = together[0].autofix else { assert false }
+        assert open.edits.len() == 3 && open.edits[1].span.start < open.edits[2].span.start
+        assert lt_fixed(pair, together) == fixed
+        let block = "$start\n/* note\n next */\nb\nFROM c;"
+        let wrapped = "$changed\n    /* note\n        next */\n    b\nFROM c;"
+        assert lt_fixed(block, indent_run(block, dialect, .Null)) == wrapped
+        assert indent_run(wrapped, dialect, .Null).is_empty()
+        let interrupted = "SELECT a,\n-- note\nb FROM c WHERE a\nAND b;"
+        assert indent_run(interrupted, dialect, .Null).is_empty()
+        assert indent_run("WITH c AS (SELECT a FROM t) $interrupted", dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 a comment on the source margin moves with a shared CTE opening" {
+    let start = "SELECT a FROM t), d AS (SELECT b\nFROM c) SELECT * FROM d WHERE a"
+    let sql = "WITH c AS ($start\n-- note\nAND b;"
+    let fixed = "WITH c AS (\n    $start\n-- note\nAND b;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[2].message == "Expected indent of 4 spaces."
+    assert issues[2].autofix.is_none() && lt_fixed(sql, issues) == fixed
+    let aligned = "WITH c AS ($start\n    -- note\nAND b;"
+    let changes = indent_run(aligned, "ansi", .Null)
+    assert changes.len() == 3 && changes[0].autofix is .Some(open) && open.edits.len() == 2
+    assert lt_fixed(aligned, changes) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    let config = lint_test_selection("LINT_LT_002")?
+    for (dialect, marker) in [("ansi", "--"), ("clickhouse", "//"), ("bigquery", "#")] {
+        let tail = "$start\n    $marker noqa: LT02\nAND b;"
+        let protected = "WITH c AS ($tail"
+        assert fix_sql(protected, dialect, config, FixOptions {}).sql == "WITH c AS (\n    $tail"
+    }
+}
+
+test "LT02 a CTE can release both clauses on a hanging alias line" {
+    let sql = "WITH c AS (SELECT a\nFROM t) SELECT a\nAS m FROM c WHERE y=1 AND\nx=1;"
+    let fixed = "WITH c AS (\n    SELECT a\n    FROM t) SELECT\n    a\n        AS m\nFROM c\nWHERE\n    y=1 AND\n    x=1;"
+    for dialect in ["ansi", "postgres"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 6 && issues[4].message == "Expected line break and no indent before 'WHERE'."
+        assert issues[4].autofix is .Some(where_fix) && where_fix.edits.len() == 2
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 predicates below an alias keep the break that owns the projection" {
+    let start = "SELECT a\nAS m FROM c WHERE"
+    let reformatted = "SELECT\n    a\n        AS m\nFROM\n    c WHERE"
+    let sql = "$start y=1 AND\nx=1;"
+    let fixed = "$reformatted y=1 AND\nx=1;"
+    for dialect in ["ansi", "postgres"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[1].message == "Expected line break and no indent before 'FROM'."
+        assert issues[1].autofix is .Some(from_clause) && from_clause.edits.len() == 3
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let ordered = "$start a=1\nAND b=2 ORDER BY k;"
+        let order_fixed = "$reformatted\n    a=1\n    AND b=2\nORDER BY k;"
+        let changes = indent_run(ordered, dialect, .Null)
+        assert changes.len() == 2 && lt_fixed(ordered, changes) == order_fixed
+        assert indent_run(order_fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 an explicit predicate closure carries a deferred alias and projection together" {
+    let sql = "SELECT a\n    AS m FROM c WHERE x=1 AND\n    y=2\nORDER BY z;"
+    let fixed = "SELECT\n    a\n        AS m\nFROM c WHERE\n    x=1 AND\n    y=2\nORDER BY z;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 1 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+    assert issues[0].autofix is .Some(predicate) && predicate.edits.len() == 4
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 an operation after OVER returns to the expression margin and reports the first symbol" {
+    let window = "OVER (ORDER BY x)"
+    let sql = "SELECT * FROM t\nQUALIFY row_number()\n$window<= 2\n;"
+    let fixed = "SELECT * FROM t\nQUALIFY\n    row_number()\n        $window\n    <= 2\n;"
+    let issues = indent_run(sql, "redshift", .Null)
+    let at = sql.find("<=")?
+    assert issues.len() == 3 && issues[2].span == .Some(Span { start: at, end: at + 1 })
+    assert issues[2].message == "Expected line break and indent of 4 spaces before '<'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "redshift", .Null).is_empty()
+    assert indent_run("SELECT * FROM t\nQUALIFY row_number()\n    $window\n<= 2;", "redshift", .Null).is_empty()
+}
+
+test "LT02 reports removal of an initial document margin once and keeps child margins separate" {
+    let sql = " -- header\n SELECT\n a\n    FROM t;"
+    let fixed = "-- header\nSELECT\n    a\nFROM t;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2 && issues[0].message == "First line should not be indented."
+    assert issues[0].autofix is .Some(fix) && fix.edits.len() == 3
+    assert issues[1].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    let mask = "  SELECT 1;\n  SELECT 2; -- noqa: LT02"
+    let config = lint_test_selection("LINT_LT_002")?
+    assert fix_sql(mask, "ansi", config, FixOptions {}, .None).sql == "SELECT 1;\n  SELECT 2; -- noqa: LT02"
+}
+
+test "LT02 set operators close a wrapped operand unless the new branch takes its margin" {
+    let head = "SELECT x\nFROM\n    src"
+    for op in ["UNION ALL", "EXCEPT", "INTERSECT"] {
+        indent_check_reflow("$head $op\nSELECT x FROM other", "$head\n$op\nSELECT x FROM other", "ansi")
+        assert indent_run("$head $op SELECT x FROM\n    other", "ansi", .Null).is_empty()
+    }
+    let sql = "SELECT x FROM a JOIN b ON\n    a.k=b.k UNION ALL SELECT x FROM c"
+    let fixed = "SELECT x FROM a JOIN b\n    ON\n        a.k=b.k\nUNION ALL SELECT x FROM c"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 1 && issues[0].message == "Expected line break and no indent before 'UNION'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 closes a window predicate before a following multiline order list" {
+    let head = "SELECT x\nFROM t\nQUALIFY"
+    let window = "ROW_NUMBER() OVER (\n    PARTITION BY id ORDER BY z\n)=1"
+    let fixed = "$head\n    ROW_NUMBER() OVER (\n        PARTITION BY id ORDER BY z\n    )=1\nORDER BY id"
+    for dialect in ["bigquery", "snowflake", "duckdb"] {
+        let sql = "$head $window\nORDER BY id"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'ROW_NUMBER'."
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        assert indent_run("$head $window ORDER BY id,\ny", dialect, .Null).is_empty()
+    }
+    let condition = "$head\n    ROW_NUMBER() OVER (PARTITION BY\n        id\n    ORDER BY z)=1"
+    let sql = "$condition ORDER BY id,\ny"
+    let next = "$condition\nORDER BY\n    id,\n    y"
+    let issues = indent_run(sql, "bigquery", .Null)
+    assert issues.len() == 1 && issues[0].message == "Expected line break and no indent before 'ORDER'."
+    assert lt_fixed(sql, issues) == next && indent_run(next, "bigquery", .Null).is_empty()
+}
+
+test "LT02 QUALIFY uses its own implicit indent setting when the dialect allows one" {
+    let required = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"require"}}}"#)?
+    let skip = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"require","skip_implicit_indents_in":"qualify_clause"}}}"#)?
+    let sql = "SELECT x\nFROM t\nQUALIFY\n    x = 1"
+    indent_check_reflow(sql, "SELECT x\nFROM t\nQUALIFY x = 1", "bigquery", required)
+    assert indent_run(sql, "bigquery", skip).is_empty()
+    assert indent_run(sql, "clickhouse", required).is_empty()
+}
+
+test "LT02 preserves the outer ORDER margin when LT14 moves QUALIFY and PARTITION" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT14"],"ruleConfigs":{"layout":{"type":{
+        "from_clause":{"keyword_line_position":"trailing"},
+        "qualify_clause":{"keyword_line_position":"trailing"},
+        "partitionby_clause":{"keyword_line_position":"trailing"},
+        "orderby_clause":{"keyword_line_position":"trailing"}
+    }}}}"#)?
+    let sql = "SELECT x FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY z)=1 ORDER BY id"
+    let fixed = "SELECT x FROM\n    t QUALIFY\n    ROW_NUMBER() OVER (PARTITION BY\n        id\n    ORDER BY z)=1\nORDER BY\n    id"
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "bigquery", config, .None).is_empty()
+    assert !fix_sql(fixed, "bigquery", config, FixOptions {}).changed
+}
+
+test "LT02 the first opening owns the source margin through a predicate's closing line" {
+    let predicate = "SELECT x\nFROM t\nWHERE\n    f(x,\ny)>0"
+    let reformatted = "SELECT x\nFROM t\nWHERE\n    f(\n        x,\n        y\n    )>0"
+    let sql = "$predicate ORDER BY k,\nz LIMIT 1"
+    let fixed = "$reformatted\nORDER BY\n    k,\n    z\nLIMIT 1"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[3].message == "Expected line break and indent of 4 spaces before 'ORDER'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    let closed = "$predicate ORDER BY k,\nz\nLIMIT 1"
+    let reports = indent_run(closed, "ansi", .Null)
+    assert reports.len() == 4 && reports[2].message == "Expected line break and indent of 4 spaces before 'k'."
+    assert reports[3].message == "Expected indent of 8 spaces."
+    assert lt_fixed(closed, reports) == fixed
+}
+
+test "LT02 a split JOIN condition borrows a matching child opening across UNION" {
+    let lhs = "SELECT x FROM a JOIN b ON\n    a.k=b.k UNION ALL"
+    let start = "SELECT x FROM a JOIN b\n    ON\n        a.k=b.k\nUNION ALL"
+    assert indent_run("$lhs SELECT f(\n    x\n) FROM u", "ansi", .Null).is_empty()
+    let bracket = "$lhs (\nSELECT x FROM u\n)"
+    let expected = "$start (\n    SELECT x FROM u\n)"
+    let reports = indent_run(bracket, "ansi", .Null)
+    assert reports.len() == 2 && reports[0].message == "Expected line break and no indent before 'UNION'."
+    assert lt_fixed(bracket, reports) == expected && indent_run(expected, "ansi", .Null).is_empty()
+
+    let list = "$lhs SELECT c,\nd"
+    let fixed = "$start SELECT\n    c,\n    d\nFROM u"
+    let inline = indent_run("$list FROM u", "ansi", .Null)
+    assert inline.len() == 1 && inline[0].message == reports[0].message
+    let closed = indent_run("$list\nFROM u", "ansi", .Null)
+    assert closed.len() == 2 && closed[0].message == "Expected line break and indent of 4 spaces before 'c'."
+    assert lt_fixed("$list FROM u", inline) == fixed && lt_fixed("$list\nFROM u", closed) == fixed
+    assert indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a new JOIN indent and its dependent set break reach a fixed point in one pass" {
+    let sql = "SELECT x FROM a JOIN b ON a.k=b.k\nAND a.z=b.z UNION ALL SELECT c,\nd\nFROM u"
+    let fixed = "SELECT x FROM a JOIN b\n    ON\n        a.k=b.k\n        AND a.z=b.z\nUNION ALL SELECT\n    c,\n    d\nFROM u"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[0].message == "Expected line break and indent of 4 spaces before 'a'."
+    assert issues[3].message == "Expected indent of 8 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+
+    let shared = "SELECT x FROM\n    t UNION ALL SELECT x FROM y WHERE"
+    assert indent_run("$shared a\nOR b", "ansi", .Null).is_empty()
+    assert indent_run("$shared a\n-- day\nOR b", "ansi", .Null).is_empty()
+    indent_check_reflow("$shared a\nOR b\nORDER BY x", "$shared\n    a\n    OR b\nORDER BY x", "ansi")
+}
+
+test "LT02 a set continuation reuses the first opening on the line" {
+    let head = "SELECT x FROM t\nJOIN u\n    ON t.k=u.k"
+    indent_check_reflow("$head UNION ALL\nSELECT x FROM v", "$head\nUNION ALL\nSELECT x FROM v", "ansi")
+    assert indent_run("$head UNION ALL SELECT a,\n-- lead\nb FROM v", "ansi", .Null).is_empty()
+    assert indent_run("$head UNION ALL SELECT a,\nb FROM v", "ansi", .Null).is_empty()
+    let first = "SELECT x FROM t JOIN u ON t.k=u.k INTERSECT"
+    indent_check_reflow("$first\nSELECT a,\nb FROM u", "$first\nSELECT\n    a,\n    b\nFROM u", "ansi")
+    let sql = "SELECT x FROM u UNION ALL SELECT y FROM t WHERE q\nOR p"
+    let fixed = "SELECT\n    x FROM u UNION ALL SELECT y FROM t WHERE q\nOR p"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a hanging argument releases the projection at the following clause" {
+    let sql = "SELECT f(x,\ny) AS name FROM t WHERE x;"
+    let fixed = "SELECT\n    f(\n        x,\n        y\n    ) AS name\nFROM t WHERE x;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 4 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+    assert issues[3].autofix is .Some(patch) && patch.edits.len() == 2
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    indent_check_reflow("SELECT f(\nx) AS name FROM t WHERE x\nOR y;",
+        "SELECT f(\n    x\n) AS name FROM t WHERE x\nOR y;", "ansi")
+}
+
+test "LT02 keeps SELECT and FROM inline when LT14 moves PARTITION before a function" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT02","LT06","LT14"],"ruleConfigs":{"layout":{
+        "type":{"partitionby_clause":{"keyword_line_position":"leading"}}
+    }}}"#)?
+    let sql = "SELECT SUM(a) OVER (PARTITION BY YEAR(created_at) ORDER BY z) AS value FROM t"
+    let fixed = "SELECT SUM(a) OVER (\n    PARTITION BY YEAR(created_at) ORDER BY z\n) AS value FROM t"
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "mssql", config, .None).is_empty()
+    assert !fix_sql(fixed, "mssql", config, FixOptions {}).changed
+}

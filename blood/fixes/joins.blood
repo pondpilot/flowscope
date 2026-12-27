@@ -6,15 +6,16 @@ namespace flowscope
 priv fn fix_right_joins(sql: str, dialect: str, issues: Vec<Issue>, tags: Vec<Span>, mut groups: Vec<Replacement>) {
     let enabled: Set<u64> = Set.new()
     for issue in issues {
-        if issue.code == "LINT_CV_008" { enabled.insert(issue.statement_index ?? 0) }
+        if issue.code != "LINT_CV_008" { continue }
+        if issue.span is .Some(span) { enabled.insert(span.start) }
     }
+    if enabled.is_empty() { return }
     let tokens = lex(sql, dialect)
     let spans = statement_spans(sql, dialect)
     let cursor: u64 = 0
     for index in 0..spans.len() {
-        if !enabled.contains(index) { continue }
         let .Some(stmt) = cv_statement(tokens, spans[index], index, mut cursor) else { continue }
-        for q in cv_selects(tokens, stmt) {
+        for q in cv_selects(tokens, stmt, dialect) {
             if q.from_at >= q.where_at || !cv_table_query(tokens, stmt, q) { continue }
             let first = q.from_at + 1
             let nested = false
@@ -29,10 +30,15 @@ priv fn fix_right_joins(sql: str, dialect: str, issues: Vec<Issue>, tags: Vec<Sp
                 if i <= first || !tokens[i].word("RIGHT") || i + 2 >= q.where_at { continue }
                 let natural = tokens[i - 1].word("NATURAL")
                 let start = if natural { i - 1 } else { i }
-                if start == first { continue }
+                // Only rewrite the diagnosed join. Other joins in the
+                // statement may be suppressed or have dialect modifiers
+                // that cannot be preserved when swapping the operands.
+                if start == first || !enabled.contains(tokens[start].start) ||
+                    (tokens[start - 1].upper is "GLOBAL" | "ASOF") { continue }
+                if dialect == "clickhouse" && val_click_strictness(tokens[start - 1].upper) { continue }
                 let op = if tokens[i + 1].upper is "OUTER" | "SEMI" | "ANTI" { i + 2 } else { i + 1 }
                 if !tokens[op].word("JOIN") || op + 1 >= q.where_at || tokens[op + 1].word("LATERAL") { continue }
-                let .Some(rhs) = cv_relation(tokens, op + 1, q.where_at, true) else { continue }
+                let .Some(rhs) = cv_relation(tokens, op + 1, q.where_at, true, dialect) else { continue }
                 let span = st_span(tokens, first, rhs.next)
                 if fix_blocked(tags, span) || st_comments(sql, tokens, first, rhs.next) { continue }
                 let left = sql[span.start..tokens[start - 1].end]

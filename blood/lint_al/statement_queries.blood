@@ -1,0 +1,249 @@
+namespace flowscope
+
+// Directory exports have no table target. Multi-table INSERTs can
+// have several VALUES expressions before their single source query.
+// In both forms the DML parser isolates the SELECT or WITH body.
+priv fn lint_special_insert(doc: LintInput, first: u64, end: u64) -> Option<DmlInsert> {
+    if first + 1 >= end || !doc.tokens[first].word("INSERT") ||
+        !(dialect_family(doc.dialect) is "databricks" | "hive" | "oracle" | "snowflake") { return .None }
+    let p = ValParser { t: doc.tokens.view_of()[..end], i: first + 1, sql: doc.sql, dialect: doc.dialect }
+    val_insert_prefix(mut p)
+    if !val_insert_directory_start(p) && !val_multi_insert_start(p) { return .None }
+    let .Ok(body) = try dml_insert_ranges(doc.tokens, first + 1, end, doc.dialect) else { return .None }
+    if body.source.start < body.source.end { .Some(move body) } else { .None }
+}
+
+// Isolate the input from the target and any upsert or RETURNING tail.
+// Spark's REPLACE condition can contain a scalar subquery before the
+// actual input, and MySQL permits an alias on the VALUES or TABLE rows.
+// Use the parsed input when possible. SET, DEFAULT VALUES and the
+// lint-only extensions may not supply a native query range.
+priv fn lint_insert_source(doc: LintInput, start: u64, end: u64) -> Span {
+    let t = doc.tokens
+    let dialect = doc.dialect
+    let family = dialect_family(dialect)
+    if dialect != "generic" &&
+        (try dml_insert_ranges(t, start + 1, end, dialect)) is .Ok(body) &&
+        body.source.start < body.source.end { return body.source }
+
+    let first = lint_after_insert_target(t, start, end, dialect)
+    let source = end
+    for i in first..end {
+        if t[i].depth != t[start].depth || t[i - 1].text == "." || t[i - 1].word("AS") { continue }
+        if t[i].word("RETURNING") || (t[i].word("ON") && val_join_upsert(ValParser {
+            t: t.view_of()[..end], sql: doc.sql, dialect, i,
+        })) { return Span { start: std.num.min(source, i), end: i } }
+        if source < end {
+            if family == "mysql" && t[source].word("SET") && t[i].word("AS") { return Span { start: source, end: i } }
+            continue
+        }
+        // The MariaDB lint grammar accepts TABLE src AS incoming.
+        // Native query ranges deliberately exclude this source. Leave
+        // the incoming row alias and its optional list for rf_insert_tail.
+        if dialect == "mariadb" && t[i].word("TABLE") {
+            let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect, i: i + 1, lint_extensions: true }
+            if (try val_mysql_table_name(mut p)).is_ok() && val_key(p) == "AS" {
+                return Span { start: i, end: p.i }
+            }
+        }
+        if dialect == "duckdb" && (t[i].upper is "DESC" | "DESCRIBE") ||
+            family == "mssql" && (t[i].upper is "EXEC" | "EXECUTE") ||
+            rf_query_at(t, i, end, dialect) || t[i].word("SET") ||
+            t[i].text == "(" && (rf_query_at(t, i + 1, end, dialect) ||
+                lint_grouped_query(t, i + 1, rf_close(t, i, end), dialect)) { source = i }
+    }
+    Span { start: source, end }
+}
+
+// Utility statements can carry a standalone query after cursor options,
+// parameter types or function declarations. Restrict the search to the
+// top level so an option value cannot itself open a new query scope.
+priv fn lint_utility_query(doc: LintInput, first: u64, end: u64) -> Option<Span> {
+    let t = doc.tokens
+    let head = t[first]
+    if doc.dialect == "generic" || first + 1 >= end { return .None }
+    let family = dialect_family(doc.dialect)
+    match head.upper {
+        "LOCKING" | "LOCK" if doc.dialect == "teradata" => {
+            let start = query_body_start(t, first, end, doc.dialect)
+            return if start > first && start < end { .Some(Span { start, end }) } else { .None }
+        },
+        "CACHE" if family == "databricks" && (t[first + 1].word("TABLE") ||
+            am_pair(t, first + 1, end, "LAZY", "TABLE")) => (),
+        "EXPORT" if doc.dialect == "bigquery" && t[first + 1].word("DATA") => (),
+        "EXPORT" | "UNLOAD" if (doc.dialect == "exasol" && head.word("EXPORT") ||
+            doc.dialect == "athena" && head.word("UNLOAD")) && t[first + 1].text == "(" => {
+            let close = rf_close(t, first + 1, end)
+            if close + 1 < end && (t[close + 1].upper is "TO" | "INTO") {
+                return .Some(Span { start: first + 2, end: close })
+            }
+            return .None
+        },
+        "EXECUTE" if doc.dialect == "flink" && t[first + 1].word("INSERT") =>
+            return .Some(Span { start: first + 1, end }),
+        "SHOW" if dialect_family(doc.dialect) == "trino" && first + 4 < end && t[first + 1].word("STATS") &&
+            t[first + 2].word("FOR") && t[first + 3].text == "(" && matching_paren(t, first + 3) == end - 1 =>
+            return .Some(Span { start: first + 4, end: end - 1 }),
+        "DESCRIBE" | "DESC" if dialect_family(doc.dialect) == "databricks" && first + 2 < end &&
+            t[first + 1].word("QUERY") && al_query_start(t[first + 2], doc.dialect) =>
+            return .Some(Span { start: first + 2, end }),
+        "DESCRIBE" | "DESC" | "SHOW" | "SUMMARIZE" if doc.dialect == "duckdb" => {
+            if al_query_start(t[first + 1], doc.dialect) { return .Some(Span { start: first + 1, end }) }
+            if first + 2 < end && t[first + 1].text == "(" && matching_paren(t, first + 1) == end - 1 &&
+                al_query_start(t[first + 2], doc.dialect) { return .Some(Span { start: first + 2, end: end - 1 }) }
+            return .None
+        },
+        "EXPLAIN" => (),
+        "DECLARE" if family is "postgres" | "mssql" | "mysql" | "duckdb" | "databricks" | "redshift" => (),
+        "SET" if dialect_family(doc.dialect) == "mssql" && first + 3 < end && t[first + 1].text.starts_with("@") &&
+            t[first + 2].text == "=" && t[first + 3].word("CURSOR") => (),
+        "PREPARE" if family is "postgres" | "trino" | "duckdb" | "redshift" => (),
+        "USING" if doc.dialect == "athena" && t[first + 1].word("EXTERNAL") => (),
+        _ => return .None,
+    }
+    let cursor = false
+    for i in first + 1..end {
+        if t[i].depth != head.depth { continue }
+        if t[i].word("CURSOR") { cursor = true }
+        if (head.upper is "SET" | "DECLARE") && (!cursor || !t[i - 1].word("FOR")) { continue }
+        if head.word("PREPARE") {
+            if !(t[i - 1].upper is "AS" | "FROM") { continue }
+            if doc.dialect == "athena" && t[i].word("UNLOAD") { return lint_utility_query(doc, i, end) }
+        }
+        let write = t[i].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+        if write && !(head.upper is "PREPARE" | "EXPLAIN") { return .None }
+        // An option group (e.g. EXPLAIN (ANALYZE, BUFFERS)) can precede
+        // a bracketed query. Only accept a complete parsed body.
+        if !write && !(t[i].upper is "SELECT" | "WITH" | "(") { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i, lint_extensions: true }
+        let valid = if write { (try val_statement(mut p)).is_ok() } else { (try val_query(mut p)).is_ok() }
+        if valid && p.i == end { return .Some(Span { start: i, end }) }
+        if write { return .None }
+    }
+    .None
+}
+
+priv fn lint_snow_script(t: Vec<Token>, first: u64, end: u64) -> bool {
+    first + 1 < end && ((t[first].upper is "BEGIN" | "LET" | "DECLARE" | "SET" | "IF" | "FOR" | "WHILE" |
+        "LOOP" | "REPEAT" | "RETURN" | "RAISE" | "EXCEPTION" | "CALL") ||
+        t[first].ident() && t[first + 1].text == ":=")
+}
+
+// Compound statements have one source span, but each SQL statement in
+// the body has its own table and column scope. Only descend into parsed
+// SQL, leaving dynamic SQL strings and dollar-quoted bodies opaque.
+priv fn lint_script_queries(doc: LintInput, first: u64, end: u64, aliases: bool) -> Vec<Span> {
+    let t = doc.tokens
+    if first + 1 >= end { return [] }
+    let i = first + 1
+    let ms = dialect_family(doc.dialect) == "mssql"
+    if t[first].word("CREATE") || t[first].word("ALTER") {
+        let kind = lint_create_kind(doc, first, end)
+        if kind >= end { return [] }
+        if aliases && doc.dialect == "duckdb" && (t[kind].upper is "FUNCTION" | "MACRO") {
+            let queries: Vec<Span> = []
+            for part in lint_duck_macros(doc, rf_exists_name(t, kind + 1, end), end) {
+                if part.table || lint_grouped_query(t, part.body.start, part.body.end, doc.dialect) {
+                    queries.push(part.body)
+                }
+            }
+            return queries
+        }
+        let body = match doc.dialect {
+            "oracle" => (t[kind].upper is "PROCEDURE" | "FUNCTION" | "PACKAGE") ||
+                (t[kind].word("TYPE") && kind + 1 < end && t[kind + 1].word("BODY")),
+            "postgres" => (t[kind].upper is "PROCEDURE" | "FUNCTION" | "RULE") ||
+                aliases && (t[kind].upper is "POLICY" | "TRIGGER"),
+            "sqlite" => aliases && t[kind].word("TRIGGER"),
+            "bigquery" => (t[kind].upper is "PROCEDURE" | "FUNCTION") ||
+                am_pair(t, kind, end, "TABLE", "FUNCTION"),
+            "mysql" | "mariadb" => (t[kind].upper is "PROCEDURE" | "FUNCTION" | "EVENT") ||
+                aliases && t[kind].word("TRIGGER"),
+            "databricks" | "sparksql" => t[kind].word("FUNCTION"),
+            "snowflake" => (t[kind].upper is "TASK" | "ALERT") || t[kind].word("TABLE") && t[kind - 1].word("DYNAMIC") ||
+                aliases && t[kind].word("PIPE"),
+            // A trigger's SELECTs see inserted and deleted only when
+            // the query itself includes those transition tables.
+            _ if ms => t[kind].upper is "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER",
+            _ => false,
+        }
+        if !body { return [] }
+        i = kind + 1
+        if ms && (t[kind].upper is "PROC" | "PROCEDURE" | "TRIGGER") {
+            // EXEC[UTE] AS and parameter types belong to the header,
+            // as do the DELETE and UPDATE events of a trigger.
+            let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i, lint_extensions: true }
+            if t[kind].word("TRIGGER") {
+                if (try val_mssql_trigger_header(mut p)).is_err() { return [] }
+            } else if (try val_mssql_procedure_header(mut p)).is_err() { return [] }
+            i = p.i
+        } else if t[kind].word("FUNCTION") && (ms || dialect_family(doc.dialect) == "databricks") {
+            while i < end && (t[i].depth != t[kind].depth || !(t[i].upper is "BEGIN" | "RETURN")) { i += 1 }
+        } else if doc.dialect == "snowflake" && t[kind].word("TABLE") {
+            // Only REFRESH USING (...) contains statements. Column
+            // definitions and other parenthesized options are unrelated.
+            while i + 2 < end && !(t[i].depth == t[kind].depth && t[i].word("REFRESH") &&
+                t[i + 1].word("USING") && t[i + 2].text == "(") { i += 1 }
+            i += 3
+        }
+    } else {
+        let body = match doc.dialect {
+            "oracle" => t[first].upper is "DECLARE" | "BEGIN" | "OPEN",
+            "mysql" | "mariadb" => t[first].upper is "SET" | "DO",
+            _ if ms => (t[first].upper is "IF" | "WHILE" | "BEGIN") ||
+                aliases && (t[first].upper is "SET" | "DECLARE") && t[first + 1].text.starts_with("@"),
+            "bigquery" => (t[first].upper is "BEGIN" | "IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR" | "ASSERT") ||
+                first + 2 < end && t[first + 1].text == ":" && t[first + 2].word("BEGIN"),
+            "databricks" | "sparksql" => t[first].word("BEGIN") ||
+                t[first].word("SET") && (t[first + 1].upper is "VAR" | "VARIABLE"),
+            "duckdb" => t[first].word("SET") && t[first + 1].word("VARIABLE") ||
+                aliases && (t[first].upper is "PIVOT" | "PIVOT_WIDER" | "UNPIVOT" | "PIVOT_LONGER"),
+            "snowflake" => lint_snow_script(t, first, end) ||
+                t[first].word("DEFINE") && am_pair(t, first + 1, end, "DYNAMIC", "TABLE") ||
+                aliases && (t[first].word("COPY") || t[first].word("DEFINE") && t[first + 1].word("PIPE")),
+            _ => false,
+        }
+        if !body { return [] }
+    }
+    lint_script_statements(doc, i, end, false)
+}
+
+priv fn lint_script_body_end(p: ValParser, start: u64, ms: bool) -> bool {
+    p.i > start && (p.i == p.t.len() || (val_key(p) is ";" | ")" | "END" | "LOOP" | "DO") ||
+        ms && (val_key(p) == "ELSE" || val_mssql_statement_start(p)))
+}
+
+// A trigger body can be a single statement or a compound block.
+// In the RF walk its SET and DO statements own their complete input
+// expressions, including subqueries. Other walks need just the queries.
+priv fn lint_script_statements(doc: LintInput, first: u64, end: u64, trigger: bool) -> Vec<Span> {
+    let t = doc.tokens
+    let ms = dialect_family(doc.dialect) == "mssql"
+    let mysql = dialect_family(doc.dialect) == "mysql"
+    let i = first
+    let result: Vec<Span> = []
+    while i < end {
+        let start = i
+        i += 1
+        if !(t[start].upper is "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE") &&
+            !(trigger && mysql && (t[start].upper is "SET" | "DO")) { continue }
+        // T-SQL accepts adjacent complete statements without a delimiter.
+        // Let its parser decide where a query ends before the next verb.
+        if !ms && !(trigger && start == first) &&
+            !(mysql && (t[start - 1].word("ROW") || start >= 2 && (t[start - 2].upper is "FOLLOWS" | "PRECEDES"))) &&
+            !(t[start - 1].upper is "IS" | "AS" | "FOR" | "BEGIN" | "ATOMIC" | ";" | "(" | "THEN" |
+            "ELSE" | "LOOP" | "DO" | "ALSO" | "INSTEAD" | "RETURN") &&
+            !(doc.dialect == "snowflake" && start >= 2 && am_pair(t, start - 2, end, "MODIFY", "ACTION")) { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+        // The native grammar can stop at a valid prefix, for example
+        // before a lint-only AS on a grouped T-SQL UPDATE source.
+        if (try val_statement(mut p)).is_err() || !lint_script_body_end(p, start, ms) {
+            if !ms && !mysql { continue }
+            p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start, lint_extensions: true }
+            if (try val_statement(mut p)).is_err() || !lint_script_body_end(p, start, ms) { continue }
+        }
+        result.push(Span { start, end: p.i })
+        i = p.i
+    }
+    move result
+}

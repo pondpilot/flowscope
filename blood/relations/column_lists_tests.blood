@@ -1,0 +1,509 @@
+namespace flowscope
+
+priv fn rel_alias_schema() -> SchemaMetadata {
+    SchemaMetadata { tables: [SchemaTable { name: "src", columns: [
+        ColumnSchema { name: "a", data_type: .Some("integer") },
+        ColumnSchema { name: "b", data_type: .Some("varchar") },
+    ] }] }
+}
+
+priv fn rel_alias_context(dialect: str) -> Context {
+    let ctx = query_test_context(dialect)
+    ctx.reg = schema_new(.Some(rel_alias_schema()), dialect, mut ctx.issues)
+    ctx
+}
+
+priv fn rel_spark_slot_schema() -> SchemaMetadata {
+    let schema = rel_alias_schema()
+    schema.tables.push(SchemaTable { name: "other", columns: [
+        ColumnSchema { name: "a", data_type: .Some("integer") },
+        ColumnSchema { name: "b", data_type: .Some("integer") },
+    ] })
+    schema
+}
+
+test "PostgreSQL and DuckDB bind duplicate projections through explicit CTE and derived names" {
+    let input = "SELECT a.i,b.j AS i FROM src a CROSS JOIN other b"
+    for dialect in ["postgres", "duckdb"] {
+        for sql in [
+            "SELECT d.* FROM ($input) d(x,y)",
+            "SELECT d.x,d.i AS y FROM ($input) d(x)",
+            "SELECT d.x,d.y FROM ($input UNION ALL $input) d(x,y)",
+            "WITH d(x,y) AS ($input) SELECT * FROM d",
+            "WITH d AS ($input) SELECT s.* FROM d AS s(x,y)",
+            "WITH d AS ($input), p AS (SELECT s.* FROM d s(x,y)) SELECT p.* FROM p",
+            "WITH d(x,y) AS ($input UNION ALL $input) SELECT s.* FROM d s",
+            "SELECT d.\"左\" AS x,d.\"右\" AS y FROM ($input) AS d(\"左\",\"右\")",
+        ] {
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.issues.is_empty() && fields.map { column => column.name.clone() } == ["x","y"]
+            let parents = ctx.nodes.filter { n => n.node_type == "cte" }
+            if sql.contains(", p AS") { assert parents.len() == 2 } else { assert parents.len() == 1 }
+            let slots = ctx.nodes.filter { n => n.label == "i" &&
+                ctx.edge_ids.contains(edge_id(parents[0].id, n.id)) }.map { n => n.id.clone() }
+            assert slots.len() == 2 && slots[0] == column_id(.Some(parents[0].id.clone()), "i") && slots[0] != slots[1]
+            let sources: Vec<(u64, str, str)> = [(0, "src", "i"), (1, "other", "j")]
+            for (i, table, field) in sources {
+                let source = column_id(.Some(node_id("table", table)), field)
+                assert ctx.edge_ids.contains(edge_id(source, slots[i]))
+                assert !ctx.edge_ids.contains(edge_id(source, slots[1 - i]))
+                let target = if parents.len() == 1 { fields[i].node_id.clone() }
+                    else { column_id(.Some(parents[1].id.clone()), fields[i].name) }
+                assert ctx.edge_ids.contains(edge_id(slots[i], target))
+                assert !ctx.edge_ids.contains(edge_id(slots[1 - i], target))
+                if parents.len() > 1 { assert ctx.edge_ids.contains(edge_id(target, fields[i].node_id)) }
+            }
+        }
+        let ctx = query_test_context(dialect)
+        let fields = query_test_sql(mut ctx, "WITH d(x,y) AS ($input) SELECT p.x,s.y FROM d p CROSS JOIN d s")
+        let slots = ctx.nodes.filter { n => n.node_type == "cte" }.map { n => n.id.clone() }
+        assert slots.len() == 2 && fields.len() == 2
+        let first = column_id(.Some(slots[0].clone()), "i")
+        let copy = column_id(.Some(slots[1].clone()), "i")
+        assert ctx.edge_ids.contains(edge_id(first, copy))
+        assert ctx.edge_ids.contains(edge_id(first, fields[0].node_id))
+        assert !ctx.edge_ids.contains(edge_id(copy, fields[1].node_id))
+        assert ctx.edges.any { e => e.source != copy && e.target == fields[1].node_id &&
+            ctx.edge_ids.contains(edge_id(slots[1], e.source)) }
+    }
+}
+
+test "DuckDB suffixes equal names at each query binding and keeps raw SELECT labels" {
+    let pair = "SELECT a.i,b.j AS i FROM src a CROSS JOIN other b"
+    for sql in [
+        "SELECT d.i AS x,d.i_1 AS y FROM ($pair) d",
+        "SELECT i AS x,i_1 AS y FROM ($pair)",
+        "WITH d AS ($pair) SELECT i AS x,i_1 AS y FROM d",
+        "WITH d AS ($pair) SELECT r.x,r.i_1 AS y FROM d AS r(x)",
+        "WITH d(x) AS ($pair) SELECT d.x,d.i AS y FROM d",
+        "WITH d(x,x) AS ($pair) SELECT x,x_1 AS y FROM d",
+        "WITH d AS ($pair) SELECT r.i_1 AS x,r.i_1_1 AS y FROM d AS r(i_1)",
+        "SELECT d.x,d.x_1 AS y FROM ($pair) d(x,x)",
+        "SELECT d.\"Ä\" AS x,d.\"ä\" AS y FROM ($pair) d(\"Ä\",\"ä\")",
+        "SELECT d.\"Ä\" AS x,d.\"ä\" AS y FROM (SELECT a.i AS \"Ä\",b.j AS \"ä\" FROM src a CROSS JOIN other b) d",
+        "SELECT d.\"左\" AS x,d.\"左_1\" AS y FROM ($pair) d(\"左\",\"左\")",
+        "SELECT d.i AS x,d.i_1 AS y FROM ($pair UNION ALL SELECT p,q FROM pair) d",
+    ] {
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && fields.map { c => c.name.clone() } == ["x","y"]
+        let sources = [column_id(.Some(node_id("table", "src")), "i"),
+            column_id(.Some(node_id("table", "other")), "j")]
+        for i in 0..2 {
+            let source = sources[i]
+            assert ctx.edges.any { e => e.source == source && ctx.edge_ids.contains(edge_id(e.target, fields[i].node_id)) }
+            assert !ctx.edges.any { e => e.source == source && ctx.edge_ids.contains(edge_id(e.target, fields[1 - i].node_id)) }
+        }
+    }
+    let ctx = query_test_context("duckdb")
+    let raw = query_test_sql(mut ctx, pair)
+    assert raw.map { c => c.name.clone() } == ["i","i"] && raw[0].node_id == raw[1].node_id
+}
+
+test "DuckDB suffixes stay local to each binding and cannot resolve across two instances" {
+    let source = "WITH d AS (SELECT a.i,b.j AS i FROM src a CROSS JOIN other b)"
+    let ctx = query_test_context("duckdb")
+    let fields = query_test_sql(mut ctx, "$source SELECT l.i_1 AS x,r.i_1 AS y FROM d l CROSS JOIN d r")
+    assert ctx.issues.is_empty() && fields.len() == 2
+    let owners = ctx.nodes.filter { n => n.node_type == "cte" }.map { n => n.id.clone() }
+    assert owners.len() == 2
+    for i in 0..2 {
+        let owner = owners[i]
+        let first = column_id(.Some(owner.clone()), "i")
+        assert ctx.edges.any { e => e.target == fields[i].node_id && e.source != first &&
+            ctx.edge_ids.contains(edge_id(owner, e.source)) }
+        assert !ctx.edge_ids.contains(edge_id(first, fields[i].node_id))
+    }
+    let bad = query_test_context("duckdb")
+    let ambiguous = query_test_sql(mut bad, "$source SELECT i_1 FROM d l CROSS JOIN d r")
+    assert ambiguous.is_empty() && bad.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" }
+    assert !bad.node_index.contains(column_id(bad.sink, "i_1"))
+}
+
+test "DuckDB bare stars retain the left key position before suffixing duplicate non-keys" {
+    for (select, join, expected) in [
+        ("*", "JOIN other y USING(b)", "a b a_1"),
+        ("*", "LEFT JOIN other y USING(b)", "a b a_1"),
+        ("*", "JOIN other y ON x.b=y.b", "a b a_1 b_1"),
+        ("*", "NATURAL JOIN other y", "a b"),
+        ("x.*,y.*", "JOIN other y USING(b)", "a b a_1 b_1"),
+    ] {
+        let ctx = query_test_context("duckdb")
+        ctx.reg = schema_new(.Some(rel_spark_slot_schema()), "duckdb", mut ctx.issues)
+        let sql = "SELECT d.* FROM (SELECT $select FROM src x $join) d"
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && fields.map { c => c.name.clone() } == expected.split(" ")
+        let source = column_id(.Some(node_id("table", "other")), "b")
+        let key = column_id(.Some(scoped_id("derived", 3, "d")), "b")
+        let shared = select == "*" && (join == "JOIN other y USING(b)" || join == "NATURAL JOIN other y")
+        assert ctx.edge_ids.contains(edge_id(source, key)) == shared
+    }
+}
+
+test "DuckDB suffixes skip earlier names including generated names" {
+    let names: Vec<str> = ["i","I","i_1","i_1","i","i_3","i","左","左","Ä","ä"]
+    let used: Map<str, u64> = []
+    let unique = names.map { name => rel_duck_unique(mut used, name) }
+    assert unique == ["i","I_1","i_1_1","i_1_2","i_2","i_3","i_4","左","左_1","Ä","ä"]
+    let sql = "SELECT d.* FROM (SELECT i, i AS i_1, i AS i, i AS i_1 FROM src) d"
+    let ctx = query_test_context("duckdb")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["i","i_1","i_2","i_1_1"]
+}
+
+test "Spark equal intermediate names keep their source positions through a relation list" {
+    let join = "src x JOIN other y USING(a)"
+    let pair = "SELECT x.b,y.b FROM $join"
+    for sql in [
+        "SELECT p.m,p.n FROM (SELECT * FROM $join) p(k,m,n)",
+        "SELECT p.m,p.n FROM ($join) p(k,m,n)",
+        "SELECT p.m,p.n FROM (SELECT x.*,y.* FROM $join) p(j,m,k,n)",
+        "SELECT p.m,p.n FROM (SELECT * EXCEPT(a) FROM $join) p(m,n)",
+        "SELECT * FROM ($pair) p(m,n)",
+        "SELECT p.* FROM ($pair UNION ALL $pair) p(m,n)",
+        "WITH q AS (SELECT * FROM $join) SELECT p.m,p.n FROM q p(k,m,n)",
+        "WITH q(k,m,n) AS (SELECT * FROM $join) SELECT q.m,q.n FROM q",
+        "SELECT `表`.`左` AS m,`表`.`右` AS n FROM ($pair) AS `表`(`左`,`右`)",
+    ] {
+        let _ = parse_sql_with_dialect(sql, "sparksql")?
+        let ctx = query_test_context("sparksql")
+        ctx.reg = schema_new(.Some(rel_spark_slot_schema()), "sparksql", mut ctx.issues)
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && fields.map { f => f.name.clone() } == ["m","n"]
+        let parents = ctx.nodes.filter { n => n.node_type == "cte" }
+        assert parents.len() == 1
+        let parent = parents[0]
+        let ids = ctx.nodes.filter { n => n.node_type == "column" && n.label == "b" &&
+            ctx.edge_ids.contains(edge_id(parent.id, n.id)) }.map { n => n.id.clone() }
+        assert ids.len() == 2 && ids[0] == column_id(.Some(parent.id.clone()), "b") && ids[0] != ids[1]
+        for i in 0..2 {
+            let table = if i == 0 { "src" } else { "other" }
+            let input = column_id(.Some(node_id("table", table)), "b")
+            assert ctx.edge_ids.contains(edge_id(input, ids[i]))
+            assert !ctx.edge_ids.contains(edge_id(input, ids[1 - i]))
+            assert ctx.edge_ids.contains(edge_id(ids[i], fields[i].node_id))
+            assert !ctx.edge_ids.contains(edge_id(ids[i], fields[1 - i].node_id))
+        }
+    }
+}
+
+test "Spark repeated CTE fields propagate by position and remain ambiguous by name" {
+    let prefix = "WITH q AS (SELECT * FROM src x JOIN other y USING(a))"
+    let ctx = query_test_context("sparksql")
+    ctx.reg = schema_new(.Some(rel_spark_slot_schema()), "sparksql", mut ctx.issues)
+    let cols = query_test_sql(mut ctx, "$prefix SELECT p.* FROM (SELECT * FROM q) p(k,m,n)")
+    assert ctx.issues.is_empty() && cols.map { c => c.name.clone() } == ["k","m","n"]
+    let a = column_id(.Some(scoped_id("cte", 3, "q")), "b")
+    let b = column_id(.Some(scoped_id("derived", 3, "p")), "b")
+    assert ctx.edge_ids.contains(edge_id(a, b)) && ctx.edge_ids.contains(edge_id(b, cols[1].node_id))
+    assert !ctx.edge_ids.contains(edge_id(b, cols[2].node_id))
+    let bad = query_test_context("sparksql")
+    bad.reg = schema_new(.Some(rel_spark_slot_schema()), "sparksql", mut bad.issues)
+    let _ = query_test_sql(mut bad, "$prefix SELECT q.b FROM q")
+    assert bad.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" }
+    assert !bad.edge_ids.contains(edge_id(a, column_id(bad.sink, "b")))
+}
+
+test "Spark CTE instances retain duplicate positions across a self-join" {
+    let sql = "WITH q AS (SELECT * FROM src x JOIN other y USING(a)) SELECT p.*,r.* FROM q p(k,m,n) JOIN q r(h,u,v) ON p.k=r.h"
+    let ctx = query_test_context("sparksql")
+    ctx.reg = schema_new(.Some(rel_spark_slot_schema()), "sparksql", mut ctx.issues)
+    let fields = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && fields.map { f => f.name.clone() } == ["k","m","n","h","u","v"]
+    let ids = ctx.nodes.filter { n => n.node_type == "cte" }.map { n => n.id.clone() }
+    assert ids.len() == 2
+    let slots: Vec<str> = []
+    for id in ids {
+        for n in ctx.nodes {
+            if n.label == "b" && ctx.edge_ids.contains(edge_id(id, n.id)) { slots.push(n.id.clone()) }
+        }
+    }
+    assert slots.len() == 4
+    for i in 0..2 {
+        assert ctx.edge_ids.contains(edge_id(slots[i], slots[i + 2]))
+        assert !ctx.edge_ids.contains(edge_id(slots[i], slots[3 - i]))
+        assert ctx.edge_ids.contains(edge_id(slots[i], fields[i + 1].node_id))
+        assert ctx.edge_ids.contains(edge_id(slots[i + 2], fields[i + 4].node_id))
+    }
+}
+
+test "Spark spaces do not change a table function into a physical table with an alias list" {
+    for source in ["src(a,b)", "src (a,b)", "src (a,b) s", "range (id)", "src /*gap*/ (a,b)"] {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?).is_empty()
+        let ctx = rel_alias_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+    for source in ["src", "(src x)", "(SELECT * FROM src)", "STREAM (src)", "VALUES (1,2)", "(VALUES(1,2))"] {
+        for qualifier in ["AS", "`AS`"] {
+            let sql = "SELECT $qualifier.* FROM $source AS (m,n)"
+            let _ = parse_sql_with_dialect(sql, "sparksql")?
+            let ctx = rel_alias_context("sparksql")
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { f => f.name.clone() } == ["m","n"] && ctx.issues.is_empty()
+            if source == "src" {
+                assert query_source_flow(ctx, "src", "a", "m") && query_source_flow(ctx, "src", "b", "n")
+            }
+        }
+        let request = completion_test_request("SELECT `AS`.| FROM $source AS (m,n)")
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = "sparksql"
+        let result = completion_items(request)
+        assert result.items.map { item => item.label.clone() } == ["m","n"]
+    }
+}
+
+test "Spark parenthesized relation aliases retain inner fields and use the outermost explicit list" {
+    for (source, x, y) in [
+        ("(src s) q", "a", "b"),
+        ("(src s(x,y)) q", "x", "y"),
+        ("((src s(x,y)) p) q", "x", "y"),
+        ("((src s(x,y)) p(k,v)) q", "k", "v"),
+        ("(src s(x,y)) q(k,v)", "k", "v"),
+    ] {
+        let sql = "SELECT q.* FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 2 && cols[0].name == x && cols[1].name == y && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "src", "a", x) && query_source_flow(ctx, "src", "b", y)
+    }
+}
+
+test "a table column alias list changes visible names while preserving physical source positions" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        for projection in ["p.x, p.y", "x, y", "*", "p.*"] {
+            let sql = "SELECT $projection FROM src AS p(x,y) WHERE p.x > 0"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = rel_alias_context(dialect)
+            let cols = query_test_sql(mut ctx, sql)
+            assert ctx.issues.is_empty()
+            assert cols.len() == 2 && cols[0].name == "x" && cols[1].name == "y"
+            assert cols[0].data_type == .Some("INTEGER") && cols[1].data_type == .Some("TEXT")
+            assert query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "src", "b", "y")
+            assert !(ctx.nodes.any { n => n.qualified_name == .Some("src.x") || n.qualified_name == .Some("src.y") })
+            assert schema_lookup(ctx.reg, "src") is .Some(t) && t.columns.len() == 2 && t.columns[0].name == "a"
+        }
+        let swapped = rel_alias_context(dialect)
+        let _ = query_test_sql(mut swapped, "SELECT p.* FROM src p(b,a)")
+        assert query_source_flow(swapped, "src", "a", "b") && query_source_flow(swapped, "src", "b", "a")
+    }
+}
+
+test "renamed columns bind to their own relation instance and to the original CTE output" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        let ctx = rel_alias_context(dialect)
+        let sql = "SELECT x, w FROM src AS p(x,y) CROSS JOIN src AS q(z,w)"
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && cols.len() == 2
+        assert query_source_flow(ctx, "src", "a", "x") && !query_source_flow(ctx, "src", "b", "w")
+        assert ctx.nodes.any { n => n.qualified_name == .Some("src.b") &&
+            ctx.edge_ids.contains(edge_id(n.id, cols[1].node_id)) }
+        let cte = rel_alias_context(dialect)
+        let out = query_test_sql(mut cte, "WITH c AS (SELECT a,b FROM src) SELECT p.* FROM c AS p(x,y)")
+        let owner = scoped_id("cte", 3, "c")
+        assert cte.issues.is_empty() && out.len() == 2 && out[0].name == "x" && out[1].name == "y"
+        assert cte.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), "a"), out[0].node_id))
+        assert cte.edge_ids.contains(edge_id(column_id(.Some(owner), "b"), out[1].node_id))
+    }
+}
+
+test "a partial alias list retains the suffix only where the dialect permits it" {
+    for dialect in ["postgres", "duckdb"] {
+        let ctx = rel_alias_context(dialect)
+        let cols = query_test_sql(mut ctx, "SELECT p.* FROM src AS p(x)")
+        assert ctx.issues.is_empty() && cols.len() == 2 && cols[0].name == "x" && cols[1].name == "b"
+        assert query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "src", "b", "b")
+        let hidden = rel_alias_context(dialect)
+        let _ = query_test_sql(mut hidden, "SELECT p.a FROM src AS p(x)")
+        assert hidden.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" }
+        assert !query_source_flow(hidden, "src", "a", "a")
+    }
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        let ctx = rel_alias_context(dialect)
+        let labels = if dialect is "postgres" | "duckdb" { "x,y,z" } else { "x" }
+        let cols = query_test_sql(mut ctx, "SELECT p.* FROM src AS p($labels)")
+        assert ctx.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+        assert cols.is_empty()
+    }
+}
+
+test "a positional alias without known physical order does not manufacture a source column" {
+    let ctx = query_test_context("postgres")
+    let cols = query_test_sql(mut ctx, "SELECT p.x FROM src AS p(x) WHERE p.x > 0")
+    assert cols.len() == 1 && cols[0].name == "x"
+    assert !(ctx.nodes.any { n => n.qualified_name == .Some("src.x") })
+    assert ctx.edges.any { e => e.source == node_id("table", "src") && e.target == cols[0].node_id &&
+        e.approximate == .Some(true) }
+}
+
+test "positional CTE set results expose one width and merge each branch by ordinal" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        let sql = "WITH c AS (SELECT a,b FROM src UNION ALL SELECT u,v FROM alt) SELECT p.* FROM c p(x,y)"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["c"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert !(ctx.issues.any { issue => issue.code == "SCHEMA_CONFLICT" })
+        assert cols.map { c => c.name.clone() } == ["x", "y"]
+        let owner = scoped_id("cte", 3, "c")
+        let mapping: Vec<(u64, str, str)> = [(0, "a", "u"), (1, "b", "v")]
+        for (i, input, other) in mapping {
+            let field = column_id(.Some(owner.clone()), input)
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), input), field))
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "alt")), other), field))
+            assert ctx.edge_ids.contains(edge_id(field, cols[i].node_id))
+            assert !ctx.node_index.contains(column_id(.Some(owner.clone()), other))
+        }
+        let swapped = query_test_context(dialect)
+        let keys = query_test_sql(mut swapped,
+            "SELECT p.x, p.y FROM (SELECT a,b FROM src UNION ALL SELECT b,a FROM alt) p(x,y)")
+        assert keys.map { c => c.name.clone() } == ["x", "y"]
+        let parent = scoped_id("derived", 3, "p")
+        let a = column_id(.Some(parent.clone()), "a")
+        let b = column_id(.Some(parent), "b")
+        let right = node_id("table", "alt")
+        assert swapped.edge_ids.contains(edge_id(column_id(.Some(right.clone()), "b"), a))
+        assert swapped.edge_ids.contains(edge_id(column_id(.Some(right), "a"), b))
+        assert !swapped.edge_ids.contains(edge_id(a, b)) && !swapped.edge_ids.contains(edge_id(b, a))
+    }
+}
+
+test "set alignment preserves branch-local aliases, top-level outputs and name-based operators" {
+    let ctx = query_test_context("duckdb")
+    let sql = "WITH c AS (SELECT a,b FROM src UNION ALL SELECT u AS v, v+1 AS w FROM alt) SELECT c.* FROM c"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["a", "b"]
+    let owner = scoped_id("cte", 3, "c")
+    let source = column_id(.Some(node_id("table", "alt")), "u")
+    for field in ["a", "b"] {
+        assert ctx.edge_ids.contains(edge_id(source, column_id(.Some(owner.clone()), field)))
+    }
+    let root = query_test_context("postgres")
+    let outputs = query_test_sql(mut root, "SELECT a,b FROM src UNION ALL SELECT u,v FROM alt")
+    assert outputs.map { c => c.name.clone() } == ["a", "b", "u", "v"]
+    let names = query_test_context("duckdb")
+    let _ = query_test_sql(mut names, "WITH c AS (SELECT a,b FROM src UNION ALL BY NAME SELECT b,a FROM alt) SELECT * FROM c")
+    let named = column_id(.Some(node_id("table", "alt")), "b")
+    assert names.edge_ids.contains(edge_id(named, column_id(.Some(owner.clone()), "b")))
+    assert !names.edge_ids.contains(edge_id(named, column_id(.Some(owner), "a")))
+    let wildcard = query_test_context("trino")
+    let _ = query_test_sql(mut wildcard, "WITH c AS (SELECT * FROM src UNION ALL SELECT a,b FROM alt) SELECT p.* FROM c p(x,y)")
+    assert !(wildcard.issues.any { issue => issue.code == "SCHEMA_CONFLICT" })
+    let partial = query_test_context("postgres")
+    let _ = query_test_sql(mut partial,
+        "WITH c AS (SELECT a FROM src UNION ALL SELECT a FROM other l CROSS JOIN other r) SELECT * FROM c")
+    assert partial.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" }
+    assert partial.edges.all { e => partial.node_index.contains(e.source) && partial.node_index.contains(e.target) }
+    let valid = column_id(.Some(scoped_id("cte", 3, "c")), "a")
+    assert partial.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), "a"), valid))
+}
+
+test "redundant wrappers around a set keep the result and the operands aligned" {
+    for body in ["(SELECT a,b FROM src UNION ALL SELECT u,v FROM alt)",
+        "(SELECT a,b FROM src) UNION ALL (SELECT u,v FROM alt)",
+        "((SELECT a,b FROM src) UNION ALL (SELECT u,v FROM alt))"] {
+        let sql = "WITH c AS ($body) SELECT p.* FROM c p(x,y)"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["c"]
+        let ctx = query_test_context("postgres")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["x", "y"] && ctx.issues.is_empty()
+        let first = column_id(.Some(scoped_id("cte", 3, "c")), "a")
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "alt")), "u"), first))
+        assert ctx.edge_ids.contains(edge_id(first, cols[0].node_id))
+    }
+}
+
+test "ClickHouse anonymous set result labels preserve inputs and do not expose later names" {
+    let sql = "SELECT * FROM ((SELECT a FROM src) EXCEPT ALL SELECT b FROM alt)(c0)"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src", "alt"]
+    let ctx = query_test_context("clickhouse")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["c0"]
+    let inputs = ctx.edges.filter { e => e.target == cols[0].node_id && e.edge_type == "data_flow" }
+    assert inputs.len() == 1
+    let field = inputs[0]
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), "a"), field.source))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "alt")), "b"), field.source))
+}
+
+test "compound derived relations check aliases against the known set width" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks", "clickhouse"] {
+        let body = "SELECT a,b FROM src UNION ALL SELECT u,v FROM alt"
+        for sql in ["SELECT p.* FROM ($body) AS p(x)", "WITH p(x) AS ($body) SELECT p.* FROM p"] {
+            let ctx = query_test_context(dialect)
+            let columns = query_test_sql(mut ctx, sql)
+            if dialect is "postgres" | "duckdb" {
+                assert ctx.issues.is_empty() && columns.map { c => c.name.clone() } == ["x", "b"]
+            } else {
+                assert ctx.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+                assert columns.is_empty()
+            }
+        }
+    }
+}
+
+test "Spark qualified star expansion preserves aliases and ignores scalar star operands" {
+    for dialect in ["sparksql", "databricks"] {
+        for projection in ["p.* EXCEPT (x)", "* EXCEPT (x)"] {
+            let ctx = rel_alias_context(dialect)
+            let sql = "SELECT $projection FROM src AS p(x,y)"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let cols = query_test_sql(mut ctx, sql)
+            assert cols.len() == 1 && cols[0].name == "y"
+            assert query_source_flow(ctx, "src", "b", "y") && !query_source_flow(ctx, "src", "a", "x")
+        }
+        let ctx = rel_alias_context(dialect)
+        let cols = query_test_sql(mut ctx, "SELECT p.x + * AS total FROM src AS p(x,y)")
+        assert cols.len() == 1 && cols[0].name == "total" && query_source_flow(ctx, "src", "a", "total")
+    }
+    let ctx = rel_alias_context("sparksql")
+    let sql = "SELECT IDENTIFIER('p').* FROM src AS IDENTIFIER('p')(x,y)"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 2 && query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "src", "b", "y")
+}
+
+test "CTE declarations, derived tables and table instances apply alias lists independently" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        let ctx = rel_alias_context(dialect)
+        let sql = "WITH c(k,v) AS (SELECT a,b FROM src) SELECT p.* FROM c AS p(x,y)"
+        let cols = query_test_sql(mut ctx, sql)
+        let owner = scoped_id("cte", 3, "c")
+        assert ctx.issues.is_empty() && cols.len() == 2 && cols[0].name == "x" && cols[1].name == "y"
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), "a"), cols[0].node_id))
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner), "b"), cols[1].node_id))
+        for q in ["WITH c(x) AS (SELECT a,b FROM src) SELECT * FROM c",
+            "SELECT p.* FROM (SELECT a,b FROM src) AS p(x)"] {
+            let applied = rel_alias_context(dialect)
+            let outputs = query_test_sql(mut applied, q)
+            if dialect is "postgres" | "duckdb" {
+                assert applied.issues.is_empty() && outputs.len() == 2 && outputs[0].name == "x" && outputs[1].name == "b"
+            } else {
+                assert applied.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+                assert outputs.is_empty()
+            }
+        }
+    }
+}
+
+test "Trino CORRESPONDING intersects renamed star projections before adding output columns" {
+    let ctx = rel_alias_context("trino")
+    let sql = "SELECT p.* FROM src AS p(x,y) UNION ALL CORRESPONDING SELECT q.* FROM src AS q(y,z)"
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src", "src"]
+    let cols = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && cols.len() == 2 && cols.all { c => c.name == "y" }
+    assert query_source_flow(ctx, "src", "a", "y") && query_source_flow(ctx, "src", "b", "y")
+}
+
+test "a DDL-seeded alias preserves origins and does not mutate the stored schema" {
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "postgres", sql: "CREATE TABLE src (a int, b varchar); SELECT p.* FROM src AS p(x,y); SELECT a FROM src"
+    }, 0)
+    assert result.issues.is_empty() && result.statements.len() == 3
+    let output = column_id(.Some(output_id(1)), "x")
+    assert result.edges.any { e => e.source == node_id("column", "src.a") && e.target == output }
+    assert result.resolved_schema is .Some(schema) && schema.tables.len() == 1 &&
+        schema.tables[0].columns.map { c => c.name.clone() } == ["a", "b"]
+}

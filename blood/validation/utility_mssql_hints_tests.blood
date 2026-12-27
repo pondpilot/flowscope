@@ -1,0 +1,43 @@
+namespace flowscope
+
+test "SQL Server query hints bind the source before the optional table hints" {
+    for dialect in ["mssql", "fabric"] {
+        for hint in [
+            "TABLE HINT(t)", "TABLE HINT(.dbo.t, NOLOCK XLOCK)", "TABLE HINT(...[select], SNAPSHOT)",
+            "TABLE HINT(db..t, INDEX (i1, i2) FORCESEEK), TABLE HINT(#other), RECOMPILE",
+            "TABLE HINT(t, FORCESEEK (ix(a,b)), SPATIAL_WINDOW_MAX_CELLS = 42)",
+            "TABLE HINT([db].[s].[t], INDEX = ix, FORCESCAN), MAXDOP 2"
+        ] { check_val_accept("SELECT * FROM t OPTION ($hint)", dialect) }
+        for hint in [
+            "TABLE HINT", "TABLE HINT()", "TABLE HINT(....x)", "TABLE HINT(db.)", "TABLE HINT(t AS a)",
+            "TABLE HINT(@v)", "TABLE HINT(dbo.select)", "TABLE HINT([])", "TABLE HINT(a.b.c.d.e)",
+            "TABLE HINT(t NOLOCK)", "TABLE HINT(t,)", "TABLE HINT(t,,NOLOCK)", "TABLE HINT(t,1)",
+            "TABLE HINT(t, INDEX (i,))", "TABLE HINT(t, FORCESEEK (ix))", "TABLE HINT(t, BOGUS)",
+            "TABLE HINT(t, NOLOCK,)", "TABLE HINT(t) MAXDOP 2"
+        ] { assert (try parse_sql_with_dialect("SELECT * FROM t OPTION ($hint)", dialect)).is_err() }
+    }
+}
+
+test "Fabric and SQL Server query options require their complete phrases and typed values" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SELECT * FROM t OPTION (FORCE DISTRIBUTED PLAN, FOR TIMESTAMP AS OF N'2024-01-01')",
+            "INSERT t(n) SELECT 1 OPTION (FORCE SINGLE NODE PLAN)",
+            "UPDATE t SET n=1 OPTION (TABLE HINT(t, ROWLOCK), MAXDOP 2)",
+            "DELETE t OPTION (KEEP UNION, OPTIMIZE CORRELATED UNION ALL, BYPASS OPTIMIZER_QUEUE)",
+            "SELECT 1 OPTION (CHECKCONSTRAINTS PLAN, ALTERCOLUMN PLAN, SHRINKDB PLAN, USEPLAN 2)",
+            "SELECT 1 OPTION (CARDINALITY_TUNER_LIMIT 1, MIN_GRANT_PERCENT=.5, MAX_GRANT_PERCENT=1e1)",
+            "SELECT 1 OPTION (OPTIMIZE FOR (@x UNKNOWN, @y = @z, @a = -1.2e3, @b = NULL, @c = 0xFF))",
+            r"SELECT 1 OPTION (OPTIMIZE FOR (@x = -$1.5, @y = {d '2026-01-01'}, @z = {guid N'abc'}))"
+        ] { check_val_accept(sql, dialect) }
+        for hint in [
+            "FORCE SINGLE PLAN", "FORCE DISTRIBUTED", "FOR TIMESTAMP AS OF @x", "FOR TIMESTAMP AS OF 1",
+            "KEEP FIXED PLAN", "CHECKCONSTRAINTS", "OPTIMIZE CORRELATED UNION", "USEPLAN 'abc'",
+            "MAXDOP 2147483648", "MIN_GRANT_PERCENT = ?", r"MAX_GRANT_PERCENT = $10", "MAX_GRANT_PERCENT = 0xFF",
+            "OPTIMIZE FOR (x = 1)", "OPTIMIZE FOR ([@x] = 1)", "OPTIMIZE FOR (@x = DEFAULT)",
+            "OPTIMIZE FOR (@x = 1 + 2)", "OPTIMIZE FOR (@x = +1)", "OPTIMIZE FOR (@x = -0xFF)",
+            "OPTIMIZE FOR (@x = -@v)", "OPTIMIZE FOR (@x = (1))", "OPTIMIZE FOR (@x = GETDATE())",
+            "OPTIMIZE FOR (@x = {d 1})", "OPTIMIZE FOR (@x = 'a',)"
+        ] { assert (try parse_sql_with_dialect("SELECT 1 OPTION ($hint)", dialect)).is_err() }
+    }
+}

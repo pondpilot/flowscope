@@ -1,0 +1,122 @@
+namespace flowscope
+
+// These modifiers apply to the complete table expression, including
+// its optional aliases, for named tables, functions and subqueries alike.
+priv fn val_click_table_suffix(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "FINAL")
+    if val_take(mut p, "SAMPLE") {
+        val_click_ratio(mut p)?
+        if val_take(mut p, "OFFSET") { val_click_ratio(mut p)? }
+    }
+    let _ = val_click_stream(mut p)?
+}
+
+// Sample sizes are decimal literals or fractions of two such literals.
+// An OFFSET after SAMPLE belongs to it, before result-set paging.
+priv fn val_click_ratio(mut p: ValParser) fails { ValError } {
+    // A dot after SAMPLE or OFFSET is tokenized as a name separator.
+    if val_key(p).starts_with(".") { fail val_expected(p, "a decimal sample size") }
+    val_click_decimal(mut p)?
+    if val_take(mut p, "/") { val_click_decimal(mut p)? }
+}
+
+priv fn val_click_decimal(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).starts_with("0B") {
+        fail val_expected(p, "a decimal sample size")
+    }
+    p.i += 1
+}
+
+// A watermark is the only expression in the stream settings. Its source
+// range excludes both the column declaration and the idle timeout.
+priv fn val_click_stream(mut p: ValParser) -> Option<Span> fails { ValError } {
+    if !val_take(mut p, "STREAM") { return .None }
+    let _ = val_take(mut p, "BOUNDED")
+    let _ = val_take(mut p, "UNORDERED")
+    if val_take(mut p, "CURSOR") { val_click_cursor(mut p)? }
+    let watermark: Option<Span> = .None
+    if val_take(mut p, "WATERMARK") {
+        val_need(mut p, "FOR")?
+        val_clickhouse_ident(mut p)?
+        val_need(mut p, "AS")?
+        let start = p.i
+        val_expr(mut p)?
+        watermark = .Some(Span { start, end: p.i })
+        if val_pair(mut p, "IDLE", "TIMEOUT") { val_click_window_interval(mut p)? }
+    }
+    if val_take(mut p, "TUMBLE") { val_click_window_interval(mut p)? }
+    else if val_take(mut p, "HOP") {
+        val_click_window_interval(mut p)?
+        val_need(mut p, "EVERY")?
+        val_click_window_interval(mut p)?
+    }
+    watermark
+}
+
+priv fn val_click_window_interval(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "INTERVAL")?
+    val_uint(mut p)?
+    if val_click_interval_unit(val_key(p)).is_empty() { fail val_expected(p, "an interval unit") }
+    p.i += 1
+}
+
+// CURSOR holds a tree of string keys and nonnegative Int64 positions.
+// Even a cursor made entirely of nested objects consumes the depth budget.
+priv fn val_click_cursor(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "{")?
+    if !val_take(mut p, "}") {
+        loop {
+            val_query_string(mut p)?
+            val_need(mut p, ":")?
+            if val_matches(p, "{") { val_click_cursor(mut p)? }
+            else {
+                if !val_kind(p, "number") || !val_number_suffix(p.t[p.i].text, "") ||
+                    (std.num.parse_i64(p.t[p.i].text) ?? -1) < 0 {
+                    fail val_expected(p, "a nonnegative Int64 cursor position")
+                }
+                p.i += 1
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, "}")?
+    }
+    p.level -= 1
+}
+
+// In a FROM-first query with no SELECT, a final SAMPLE ... OFFSET can
+// mean either a sample offset or a result offset. A following WHERE,
+// GROUP BY or other earlier clause makes the sample reading unambiguous.
+priv fn val_click_from_first(mut p: ValParser) fails { ValError } {
+    let last = Span { start: p.i, end: p.i }
+    val_visit_tables(mut p, { span => last = span })?
+    if (val_key(p) is "SELECT" | "PREWHERE" | "WHERE" | "HAVING" | "WINDOW" | "QUALIFY" | "LIMIT") ||
+        (val_key(p) is "GROUP" | "ORDER") && val_next_is(p, "BY") { return }
+    for i in last.end..p.i {
+        if p.t[i].word("ARRAY") && val_at(p.t, i + 1) == "JOIN" { return }
+    }
+    for i in last.start..last.end {
+        if p.t[i].word("SAMPLE") && p.t[i].depth == p.t[last.start].depth {
+            let offset = i + (if val_at(p.t, i + 2) == "/" { 4 } else { 2 })
+            if offset < last.end && p.t[offset].word("OFFSET") {
+                fail val_expected(p, "SELECT after SAMPLE with OFFSET")
+            }
+        }
+    }
+}
+
+// SQLFluff also accepts LATERAL as a table call with a SELECT
+// argument after a comma or CROSS JOIN. A grouped join or bare
+// identifier cannot use this exception.
+priv fn val_click_lint_lateral(p: ValParser, start: u64) -> bool {
+    if !p.lint_extensions || !(val_at(p.t, start + 2) is "SELECT" | "WITH") { return false }
+    // A UNION can occur inside a subquery, but it cannot join
+    // two direct SELECT arguments in this function-call grammar.
+    let depth = p.t[start + 2].depth
+    for i in start + 3..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth == depth && p.t[i].word("UNION") && p.t[i - 1].text != "." &&
+            (val_at(p.t, i + 1) is "ALL" | "DISTINCT" | "SELECT" | "WITH" | "(") { return false }
+    }
+    true
+}

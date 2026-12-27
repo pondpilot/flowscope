@@ -1,0 +1,98 @@
+namespace flowscope
+
+// The standalone ALL forms are query modifiers in Fabric. A window
+// or a later list item always needs a scalar expression.
+priv fn val_mssql_key_expr(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "ALL") || !p.lint_extensions && val_matches(p, "[]") {
+        fail val_expected(p, "a grouping or ordering expression")
+    }
+    val_mssql_scalar(mut p)?
+}
+
+// WITH (DISTRIBUTED_AGG) follows an individual scalar, unlike WITH
+// CUBE and WITH ROLLUP which follow the complete grouping list.
+priv fn val_mssql_group_expr(mut p: ValParser, hinted: bool = false) -> bool fails { ValError } {
+    val_mssql_key_expr(mut p)?
+    if !val_pair(mut p, "WITH", "(") { return hinted }
+    if hinted { fail val_expected(p, "a single DISTRIBUTED_AGG hint") }
+    val_need(mut p, "DISTRIBUTED_AGG")?
+    val_need(mut p, ")")?
+    true
+}
+
+// Only GROUPING SETS admits the empty set or a CUBE/ROLLUP member.
+// A composite argument of CUBE or ROLLUP is a nonempty scalar list.
+priv fn val_mssql_group_args(mut p: ValParser, sets: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        let tuple = val_matches(p, "(") && !val_next_is(p, "SELECT") && !val_scalar_relation(p.t, p.i, p.dialect)
+        if tuple { p.i += 1 }
+        if !(tuple && sets && val_matches(p, ")")) {
+            let hinted = false
+            loop {
+                if sets && val_next_is(p, "(") && (val_take(mut p, "CUBE") || val_take(mut p, "ROLLUP")) {
+                    val_mssql_group_args(mut p, false)?
+                } else { hinted = val_mssql_group_expr(mut p, !sets && hinted)? }
+                if !tuple || !val_take(mut p, ",") { break }
+            }
+        }
+        if tuple { val_need(mut p, ")")? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_group_by(mut p: ValParser) fails { ValError } {
+    let all = val_take(mut p, "ALL")
+    if all && p.dialect == "fabric" && ((val_key(p) is "" | ";" | ")" | "HAVING" | "ORDER" | "OPTION" |
+        "UNION" | "EXCEPT" | "INTERSECT" | "FOR" | "END" | "ELSE") || val_mssql_statement_start(p) ||
+        val_matches(p, "WINDOW") && val_at(p.t, p.i + 2) == "AS") { return }
+    let advanced = false
+    let hinted = false
+    loop {
+        let sets = val_pair(mut p, "GROUPING", "SETS")
+        if sets || val_next_is(p, "(") && (val_take(mut p, "CUBE") || val_take(mut p, "ROLLUP")) {
+            if all { fail val_expected(p, "a simple GROUP BY ALL key") }
+            advanced = true
+            val_mssql_group_args(mut p, sets)?
+        } else if !val_pair(mut p, "(", ")") { hinted = val_mssql_group_expr(mut p, hinted)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if !all && !advanced && val_matches(p, "WITH") && (val_next(p) is "CUBE" | "ROLLUP") { p.i += 2 }
+}
+
+// WINDOW and OFFSET are nonreserved introducers. Before starting an
+// adjacent statement such as RECEIVE, SQL Server first looks for the
+// identifier of a window definition or the value of an offset.
+priv fn val_mssql_clause_start(p: ValParser, paging: bool) -> bool {
+    if p.lint_extensions || !val_kind(p, "word") || val_mssql_source_reserved(val_key(p)) ||
+        !val_mssql_statement_start(p) { return false }
+    let next = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if !paging {
+        return (val_kind(next, "word") || val_kind(next, "quoted")) && !val_key(next).starts_with("@") &&
+            !val_mssql_source_reserved(val_key(next))
+    }
+    val_kind(next, "number") || val_kind(next, "string") || val_kind(next, "quoted") ||
+        (val_key(next) is "(" | "." | "+" | "-" | "~") || val_kind(next, "word") && !val_mssql_reserved_operand(next)
+}
+
+priv fn val_mssql_window_name(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions && val_key(p).starts_with("@") { p.i += 1 }
+    else { val_mssql_source_ident(mut p, "a window name")? }
+}
+
+// PARTITION, ROWS and RANGE can be reference names. In SQL Server an
+// OVER clause extends its parent inside parentheses, or refers to it
+// by its bare name. Fabric also permits OVER (name) on its own.
+priv fn val_mssql_window_base(mut p: ValParser, definition: bool) fails { ValError } {
+    if !val_ident_at(p) || val_matches(p, "ORDER") || val_has_pair(p, "PARTITION", "BY") { return }
+    if (val_key(p) is "ROWS" | "RANGE" | "GROUPS") &&
+        !(val_next(p) is ")" | "PARTITION" | "ORDER" | "ROWS" | "RANGE" | "GROUPS") {
+        if val_next_is(p, "UNBOUNDED") && !p.lint_extensions { fail val_expected(p, "an ordered or inherited window") }
+        return
+    }
+    val_mssql_window_name(mut p)?
+    if !definition && p.dialect == "mssql" && !p.lint_extensions && val_matches(p, ")") {
+        fail val_expected(p, "a window clause after the referenced window")
+    }
+}

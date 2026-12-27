@@ -1,0 +1,226 @@
+namespace flowscope
+
+// MySQL accounts have a separate quoting grammar for each side of @.
+// RF05 checks the components, but RF06 must never remove their quotes.
+// Stop at the parsed account so password and authentication values remain opaque.
+priv fn rf_mysql_accounts(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start >= end { return }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect: rules.dialect, i: start }
+    if !(try val_mysql_principals(mut p)).is_ok() { return }
+    for i in start..p.i {
+        if tokens[i].kind == "quoted" || tokens[i].kind == "string" && tokens[i].text.starts_with("'") {
+            rf_candidate(tokens[i], .Account, rules, mut out)
+        }
+    }
+}
+
+// SET has a specialized variable grammar on the left. A lone
+// identifier on the right is a variable value too, whereas a call,
+// expression or query has ordinary identifier-bearing children.
+priv fn rf_mysql_inputs(
+    doc: LintInput, start: u64, end: u64, scope: RfScope, rules: RfOptions, mut out: RfFindings
+) -> bool {
+    let t = doc.tokens
+    let block = RfBlock { scope: scope.clone() }
+    if t[start].word("DO") {
+        rf_add(mut block, start + 1, end, .InputValue)
+    } else {
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start + 1, lint_extensions: true }
+        loop {
+            let at = p.i
+            if (try val_mysql_setting(mut p)).is_err() { return false }
+            let op = at
+            while op < p.i && !(t[op].text is "=" | ":=") { op += 1 }
+            if op + 2 < p.i { rf_add(mut block, op + 1, p.i, .InputValue) }
+            if !val_take(mut p, ",") { break }
+        }
+        if p.i != end { return false }
+    }
+    rf_visit_block(doc, rules, start, end, block, mut out)
+    true
+}
+
+priv fn rf_mysql_roles(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let first = start + 1
+    if first < end && tokens[first].word("DEFAULT") { first += 1 }
+    if first >= end || !tokens[first].word("ROLE") { return }
+    first += 1
+    if first + 1 < end && tokens[first].word("ALL") && tokens[first + 1].word("EXCEPT") { first += 2 }
+    rf_mysql_accounts(tokens, first, end, rules, mut out)
+    for i in first..end {
+        if tokens[i].depth == tokens[start].depth && (tokens[i].upper is "TO" | "FOR") {
+            rf_mysql_accounts(tokens, i + 1, end, rules, mut out)
+            break
+        }
+    }
+}
+
+priv fn rf_mysql_alter(tokens: Vec<Token>, action: u64, stop: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> bool {
+    let op = tokens[action].upper
+    let i = action + 1
+    if i >= stop { return false }
+    let key = tokens[i].upper
+    if op == "RENAME" && key == "AS" {
+        let _ = rf_relation_path(tokens, i + 1, stop, rules, mut out)
+        return true
+    }
+    if (op is "DROP" | "TRUNCATE") && key == "PARTITION" {
+        let first = rf_exists_name(tokens, i + 1, stop)
+        if first < stop && !tokens[first].word("ALL") {
+            let _ = rf_object_list(tokens, first, end, rules, mut out)
+        }
+        return true
+    }
+    if (op is "DROP" | "ALTER" | "RENAME") &&
+        ((key is "INDEX" | "KEY" | "CONSTRAINT" | "CHECK") ||
+        (key == "FOREIGN" && i + 1 < stop && tokens[i + 1].word("KEY"))) {
+        i += if key == "FOREIGN" { 2 } else { 1 }
+        let after = rf_relation_path(tokens, rf_exists_name(tokens, i, stop), stop, rules, mut out)
+        if op == "RENAME" && after < stop && tokens[after].word("TO") {
+            let _ = rf_relation_path(tokens, after + 1, stop, rules, mut out)
+        }
+        return true
+    }
+    if (op is "ADD" | "CHANGE" | "MODIFY") && stop >= i + 2 && tokens[stop - 2].word("AFTER") &&
+        tokens[stop - 2].depth == tokens[action].depth && tokens[stop - 1].ident() {
+        rf_candidate(tokens[stop - 1], .Other, rules, mut out)
+    }
+    if op == "CONVERT" && key == "TO" {
+        i += 1
+        if i < stop && tokens[i].word("CHARSET") { i += 1 }
+        else if i + 1 < stop && tokens[i].word("CHARACTER") && tokens[i + 1].word("SET") { i += 2 }
+        else { return false }
+        // A recognized bare charset is syntax. A quoted name is
+        // explicitly an identifier, even if it names the same charset.
+        if i < stop { rf_mysql_charset_name(tokens[i], rules, mut out) }
+        if i + 2 < stop && tokens[i + 1].word("COLLATE") && tokens[i + 2].ident() {
+            rf_candidate(tokens[i + 2], .Other, rules, mut out)
+        }
+        return true
+    }
+    if op == "EXCHANGE" && key == "PARTITION" && i + 4 < stop && am_pair(tokens, i + 2, stop, "WITH", "TABLE") {
+        rf_candidate(tokens[i + 1], .Other, rules, mut out)
+        let _ = rf_relation_path(tokens, i + 4, stop, rules, mut out)
+        return true
+    }
+    // ALTER exposes the storage engine, tablespace and collation as
+    // identifiers. Walk parsed options to avoid treating a column
+    // definition or a partition attribute as a table option.
+    let p = ValParser { t: tokens.view_of()[..stop], i: action, dialect: rules.dialect, sql: "", lint_extensions: true }
+    while p.i < stop {
+        let option = p.i
+        if tokens[option].word("UNION") {
+            p.i = rf_mysql_union(tokens, option, stop, rules, mut out)
+            if p.i <= option { break }
+            continue
+        }
+        if !((try val_mysql_table_option(mut p)) is .Ok(true)) || p.i <= option { break }
+        if tokens[option].word("DEFAULT") { option += 1 }
+        if option < p.i && (tokens[option].upper is "ENGINE" | "TABLESPACE" | "COLLATE") {
+            let value = option + 1
+            if value < p.i && tokens[value].text == "=" { value += 1 }
+            if value < p.i && tokens[value].ident() { rf_candidate(tokens[value], .Other, rules, mut out) }
+        }
+    }
+    false
+}
+
+// The MERGE engine's UNION option names tables, including qualified
+// paths. It is independent of a SELECT following CREATE TABLE.
+priv fn rf_mysql_union(t: Vec<Token>, at: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> u64 {
+    let i = at + 1
+    if i < end && t[i].text == "=" { i += 1 }
+    if i >= end || t[i].text != "(" { return at }
+    let close = rf_close(t, i, end)
+    let _ = rf_object_list(t, i + 1, close, rules, mut out)
+    std.num.min(close + 1, end)
+}
+
+// HASH, RANGE and LIST accept expressions, while KEY and COLUMNS
+// take lists of names. Parenthesized partition definitions expose
+// their own names and bounds. Unbracketed storage options are opaque.
+priv fn rf_mysql_partitions(
+    t: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) -> u64 {
+    let depth = t[first].depth
+    let i = first
+    while i < end && (t[i].upper is "PARTITION" | "SUBPARTITION") && i + 2 < end && t[i + 1].word("BY") {
+        i += 2
+        if t[i].word("SYSTEM_TIME") {
+            while i < end && !(t[i].upper is "(" | "AS" | "SELECT") { i += 1 }
+            break
+        }
+        if t[i].word("LINEAR") { i += 1 }
+        let names = i < end && (t[i].word("KEY") || i + 1 < end && t[i + 1].word("COLUMNS"))
+        while i < end && t[i].text != "(" { i += 1 }
+        if i >= end { return end }
+        let close = rf_close(t, i, end)
+        if names { let _ = rf_object_list(t, i + 1, close, rules, mut out) }
+        else { rf_add(mut block, i + 1, close, .Expressions) }
+        i = std.num.min(close + 1, end)
+        if i + 1 < end && (t[i].upper is "PARTITIONS" | "SUBPARTITIONS") { i += 2 }
+    }
+    if i + 1 >= end || t[i].text != "(" || !t[i + 1].word("PARTITION") { return i }
+    let close = rf_close(t, i, end)
+    i += 1
+    while i + 1 < close {
+        if (t[i].upper is "PARTITION" | "SUBPARTITION") && (t[i - 1].text is "(" | ",") {
+            rf_candidate(t[i + 1], .Other, rules, mut out)
+            i += 2
+        } else if t[i].depth == depth + 1 && t[i].text == "(" && (t[i - 1].upper is "IN" | "THAN") {
+            let stop = rf_close(t, i, close)
+            rf_add(mut block, i + 1, stop, .Expressions)
+            i = stop + 1
+        } else { i += 1 }
+    }
+    std.num.min(close + 1, end)
+}
+
+priv fn rf_mysql_charset_name(token: Token, rules: RfOptions, mut out: RfFindings) {
+    if token.kind != "word" || (rf_keyword_mask(RF_CHARSETS, token.upper) & rules.dialect_bit) == 0 {
+        rf_delimited_name(token, rules, mut out)
+    }
+}
+
+// FLUSH and LOCK list table paths, but only LOCK has aliases, followed
+// by a required read/write mode. RENAME USER has account pairs instead.
+priv fn rf_mysql_utility(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = start + 1
+    if i >= end { return }
+    let depth = t[start].depth
+    match t[start].upper {
+        "OPEN" | "CLOSE" => { let _ = rf_relation_path(t, i, end, rules, mut out) },
+        "INSTALL" | "UNINSTALL" if t[i].word("PLUGIN") => {
+            let _ = rf_relation_path(t, i + 1, end, rules, mut out)
+        },
+        "RENAME" if t[i].word("USER") => {
+            i += 1
+            let first = i
+            for j in i..=end {
+                if j == end || (t[j].depth == depth && (t[j].upper is "TO" | ",")) {
+                    rf_mysql_accounts(t, first, j, rules, mut out)
+                    first = j + 1
+                }
+            }
+        },
+        "FLUSH" => {
+            if t[i].upper is "LOCAL" | "NO_WRITE_TO_BINLOG" { i += 1 }
+            if i + 1 < end && (t[i].upper is "TABLES" | "TABLE") && !t[i + 1].word("WITH") {
+                let _ = rf_object_list(t, i + 1, end, rules, mut out)
+            }
+        },
+        "LOCK" if t[i].upper is "TABLE" | "TABLES" => {
+            i += 1
+            while i < end {
+                let stop = rf_next_keyword(t, i, end, depth, ",")
+                let alias = rf_relation_path(t, i, stop, rules, mut out)
+                if alias < stop && t[alias].word("AS") { alias += 1 }
+                if alias < stop && t[alias].ident() && !(t[alias].upper is "READ" | "WRITE" | "LOW_PRIORITY") {
+                    rf_candidate(t[alias], .TableAlias, rules, mut out)
+                }
+                i = stop + 1
+            }
+        },
+        _ => (),
+    }
+}

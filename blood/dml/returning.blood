@@ -1,0 +1,94 @@
+namespace flowscope
+
+// A data-modifying query writes a physical table and publishes a separate
+// relation with the RETURNING or OUTPUT layout. Its local aliases must
+// not participate in resolution in later CTEs or in the outer SELECT.
+priv fn dml_query(mut ctx: Context, t: Vec<Token>, returning: Option<str>) {
+    let aliases = std.mem.take(mut ctx.table_aliases)
+    let outputs = std.mem.take(mut ctx.query_columns)
+    let sink = std.mem.take(mut ctx.sink)
+    push_scope(mut ctx)
+    dml_statement(mut ctx, t, t[0].upper, returning)
+    pop_scope(mut ctx)
+    outputs.append_move(std.mem.take(mut ctx.query_columns))
+    ctx.query_columns = move outputs
+    ctx.sink = move sink
+    ctx.table_aliases = move aliases
+}
+
+priv fn dml_returning_fields(t: Vec<Token>, after: u64) -> Option<Span> {
+    let first = dml_find(t, after, t.len(), "RETURNING") + 1
+    if first < t.len() { .Some(Span { start: first, end: t.len() }) } else { .None }
+}
+
+// A WITH statement needs the result shape before entering its CTE scope.
+// OUTPUT can also be a table, a field or an alias. Only the grammar can
+// distinguish a returned projection from an OUTPUT INTO destination.
+priv fn dml_mssql_result(t: Vec<Token>, body: u64, dialect: str) -> bool fails { ValError } {
+    if dml_find(t, body + 1, t.len(), "OUTPUT") == t.len() { return false }
+    match t[body].upper {
+        "INSERT" => dml_insert_ranges(t, body + 1, t.len(), dialect)?.result.is_some(),
+        "UPDATE" => dml_update_ranges(t, body + 1, t.len(), dialect)?.result.is_some(),
+        "DELETE" => dml_delete_ranges(t, body + 1, t.len(), dialect)?.result.is_some(),
+        "MERGE" => dml_merge_ranges(t, body + 1, t.len(), dialect)?.result.is_some(),
+        _ => false,
+    }
+}
+
+priv fn dml_returning(mut ctx: Context, t: Vec<Token>, after: u64, target: Option<str>,
+                      returning: Option<str>, result: Option<Span>, alias: Option<str> = .None,
+                      columns: Vec<OutputColumn> = []) {
+    let .Some(sink) = returning else { return }
+    // Expression subqueries in SET and WHERE share the projection buffer.
+    // They are dependencies of the write, never fields returned by it.
+    ctx.query_columns.clear()
+    let .Some(id) = target else { return }
+    let .Some(index) = ctx.node_index.lookup(id) else { return }
+    let .Some(canonical) = ctx.nodes[index].qualified_name else { return }
+    let mssql = dialect_family(ctx.reg.dialect) == "mssql"
+    let projected = if mssql { result } else { dml_returning_fields(t, after) }
+    let .Some(fields) = projected else { return }
+    let first = fields.start
+    column_flow(mut ctx, id, sink, .None, false)
+    if !ctx.column_lineage {
+        query_clause_queries(mut ctx, t, QueryRange { start: first, end: fields.end }, returning)
+        return
+    }
+    let before = if mssql { "deleted" } else { "old" }
+    let updated = if mssql { "inserted" } else { "new" }
+    if !mssql && first + 1 < fields.end && t[first].word("WITH") && t[first + 1].text == "(" {
+        let close = matching_paren(t, first + 1)
+        if close >= t.len() { return }
+        for (start, end) in dml_list(t, first + 2, close) {
+            if start + 3 != end { continue }
+            let name = projection_alias_name(t[start + 2], ctx.reg.dialect)
+            if t[start].word("OLD") { before = move name }
+            else { updated = move name }
+        }
+        first = close + 1
+    }
+    for i in first..fields.end - 1 {
+        if t[i + 1].text != "." || !t[i].ident() { continue }
+        let name = expr_identifier_name(t, i, ctx.reg.dialect)
+        if std.text.eq_ignore_ascii_case(name, before) || std.text.eq_ignore_ascii_case(name, updated) {
+            let _ = ctx.table_aliases.ensure(name.clone(), canonical.clone())
+        }
+    }
+    // Bare fields and * belong to the target. Qualified names can still
+    // reach the FROM or USING relations in the enclosing statement scope.
+    let relation = Relation {
+        id: id.clone(), canonical: canonical.clone(), kind: ctx.nodes[index].node_type.clone()
+        alias: alias.clone(), columns: columns.clone()
+    }
+    if relation.alias.is_none() && !ctx.scopes.is_empty() {
+        for input in ctx.scopes[ctx.scopes.len() - 1].relations {
+            if input.id == id { relation.alias = input.alias.clone(); break }
+        }
+    }
+    push_scope(mut ctx)
+    rel_register(mut ctx, move relation, false)
+    if mssql { column_bind_alias(mut ctx, .None, r"$action", []) }
+    let outputs = analyze_projection_grouped(mut ctx, t, first, fields.end, [], returning)
+    ctx.query_columns.append_move(move outputs)
+    pop_scope(mut ctx)
+}

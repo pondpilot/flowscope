@@ -21,6 +21,23 @@ test "alias edits rebase after multibyte text and leading comments" {
     assert !fix_sql(sql, "generic", fix_config([]), FixOptions {}).changed
 }
 
+test "USING joins resolve qualifiers after the applicable alias removals in their statement" {
+    let config = fix_config(["LINT_AL_005", "LINT_ST_007"])
+    let first = "SELECT f.x FROM foo AS f JOIN bar AS b USING (id)"
+    let second = "SELECT x.id, y.k FROM a AS x JOIN b AS y USING (k)"
+    let sql = "$first; $second"
+    let issues = lint_source(sql, "postgres", config, .None)
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(sql, "postgres", issues, FixOptions {}, mut skipped)
+    let other = "SELECT x.id, y.k FROM a AS x JOIN b AS y ON x.k = y.k"
+    assert fix_apply(sql, groups, .None) == "SELECT f.x FROM foo AS f JOIN bar USING (id); $other"
+    let fixed = fix_sql(sql, "postgres", config, FixOptions {})
+    assert fixed.sql == "SELECT f.x FROM foo AS f JOIN bar ON f.id = bar.id; $other"
+    assert !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+    let both = "SELECT count(*) FROM foo AS f JOIN bar AS b USING (k)"
+    assert fix_sql(both, "postgres", config, FixOptions {}).sql == "SELECT count(*) FROM foo JOIN bar ON foo.k = bar.k"
+}
+
 test "safe edits preserve comments and leave unsafe template changes pending" {
     let sql = "-- lead\nSELECT COUNT(1) AS n /* mid */ FROM t -- trailing\n"
     let result = fix_sql(sql, "generic", fix_config(["LINT_CV_004"]), FixOptions {})
@@ -41,6 +58,51 @@ test "legacy RIGHT JOIN rewrites group an already joined operand" {
     assert result.sql == "SELECT a.id FROM c LEFT OUTER JOIN (a JOIN b ON a.id = b.id) ON b.id = c.id"
     let annotated = "SELECT a.id FROM a /* important */ RIGHT JOIN c ON a.id = c.id"
     assert !fix_sql(annotated, "generic", config, FixOptions { legacy: true }).changed
+    let natural = "SELECT a.id FROM a NATURAL RIGHT JOIN c"
+    assert fix_sql(natural, "generic", config, FixOptions { legacy: true }).sql ==
+        "SELECT a.id FROM c NATURAL LEFT JOIN a"
+}
+
+test "legacy rewrites follow individual join diagnostics across a union" {
+    let sql = "SELECT a.id FROM a RIGHT JOIN b ON a.id = b.id UNION ALL SELECT c.id FROM c RIGHT JOIN d ON c.id = d.id"
+    let config = fix_config(["LINT_CV_008"])
+    let findings = lint_source(sql, "generic", config, .None)
+    assert findings.len() == 2
+    let groups: Vec<Replacement> = []
+    fix_right_joins(sql, "generic", [findings[1].clone()], [], mut groups)
+    assert groups.len() == 1
+    assert fix_apply(sql, groups, .None) ==
+        "SELECT a.id FROM a RIGHT JOIN b ON a.id = b.id UNION ALL SELECT c.id FROM d LEFT JOIN c ON c.id = d.id"
+}
+
+test "fix checkpoint retains unquoting when it unlocks identifier capitalization" {
+    let sql = "DROP TABLE my_table;\nDROP TABLE IF EXISTS \"MY_SCHEMA\".\"MY_TABLE\" CASCADE CONSTRAINTS;\n"
+    let config = fix_config(["LINT_RF_006", "LINT_CP_002"])
+    let result = fix_sql(sql, "exasol", config, FixOptions {})
+    assert result.sql == "DROP TABLE my_table;\nDROP TABLE IF EXISTS my_schema.my_table CASCADE CONSTRAINTS;\n"
+    assert !fix_sql(result.sql, "exasol", config, FixOptions {}).changed
+}
+
+test "equal-cost rule swaps cannot alternate across fix calls" {
+    let fix = IssueAutofix { applicability: "safe", edits: [st_edit(Span { start: 0, end: 1 }, "X")] }
+    let keyword = Issue { code: "LINT_CP_001", severity: "info", message: "keyword", autofix: .Some(fix) }
+    let identifier = Issue { code: "LINT_CP_002", severity: "info", message: "identifier", autofix: keyword.autofix.clone() }
+    let a = FixState { total: 1, issues: [keyword] }
+    let b = FixState { total: 1, issues: [identifier] }
+    a.counts.insert("LINT_CP_001", 1)
+    b.counts.insert("LINT_CP_002", 1)
+    let history = FixHistory {}
+    let initial = FixResult { sql: "SELECT x" }
+    let other = FixResult { sql: "SELECT X", changed: true }
+    fix_checkpoint(mut history, initial, a, b)
+    fix_checkpoint(mut history, other, b, a)
+    let .Some(saved) = history.checkpoint else { assert false; return }
+    assert saved.sql == initial.sql && !saved.changed
+    fix_checkpoint(mut history, other, b, FixState {})
+    assert history.checkpoint.is_none()
+    b.issues[0].autofix = .None
+    fix_checkpoint(mut history, initial, a, b)
+    assert history.checkpoint.is_none()
 }
 
 test "overlapping edits never partially apply a move and invalid UTF-8 offsets are rejected" {
@@ -62,17 +124,40 @@ test "overlapping edits never partially apply a move and invalid UTF-8 offsets a
     assert fix_apply(sql, groups, .None) == "cδef"
 }
 
+test "lint extensions cannot hide a native parse failure introduced by a fix" {
+    let config = fix_config(["LINT_CV_004"])
+    let rules: Set<str> = ["LINT_CV_004"]
+    for (dialect, replacement) in [
+        ("sqlite", "SELECT COUNT(*)::INT"), ("sqlite", "SELECT db.f(1)"),
+        ("trino", "SELECT COUNT(*)::json -> 'n'"), ("postgres", "CREATE TABLE t (user TEXT)"),
+    ] {
+        let sql = "SELECT COUNT(1)"
+        let state = fix_state(sql, dialect, config, .None)
+        assert state.native_errors == 0 && state.total == 1
+        let after = fix_state(replacement, dialect, config, .None)
+        assert after.native_errors == 1 && after.total == 0
+        let report = FixResult { sql: sql.clone() }
+        let history = FixHistory {}
+        let edit = st_edit(Span { start: 0, end: sql.len() }, replacement.clone())
+        let groups: Vec<Replacement> = [Replacement { code: "LINT_CV_004", edits: [edit] }]
+        assert !fix_step(mut report, dialect, config, .None, mut state, groups, .None, rules, mut history, std.u64.MAX)
+        assert !report.changed && report.sql == sql
+    }
+    // Existing extension syntax still permits an unrelated safe edit.
+    assert fix_sql("SELECT COUNT(1)::INT", "sqlite", config, FixOptions {}).sql == "SELECT COUNT(*)::INT"
+}
+
 test "fix validation rejects a new parse error and prevents a comment loss" {
     let config = fix_config(["LINT_CV_004"])
     let sql = "SELECT COUNT(1) /* keep */"
-    let state = fix_state(sql, "generic", config, false)
+    let state = fix_state(sql, "generic", config, .None)
     let report = FixResult { sql: sql.clone() }
-    let seen: Set<str> = []
+    let seen = FixHistory {}
     let rules: Set<str> = ["LINT_CV_004"]
     for replacement in ["SELECT (", "SELECT COUNT(*)"] {
         let edit = st_edit(Span { start: 0, end: sql.len() }, replacement.clone())
         let groups: Vec<Replacement> = [Replacement { code: "LINT_CV_004", edits: [edit] }]
-        assert !fix_step(mut report, "generic", config, false, mut state, groups, .None, rules, mut seen)
+        assert !fix_step(mut report, "generic", config, .None, mut state, groups, .None, rules, mut seen, std.u64.MAX)
         assert report.sql == sql
     }
     assert report.skipped_due_to_comments
@@ -106,4 +191,363 @@ test "structural fixes expand USING and gate CTE extraction on unsafe mode" {
     assert !fix_sql(result.sql, "generic", config, options).changed
     let correlated = "SELECT a.id FROM a JOIN (SELECT id FROM b WHERE b.id = a.id) AS sub ON true"
     assert !fix_sql(correlated, "generic", config, options).changed
+}
+
+test "empty SQL is valid for lint and does not imply an absent analysis request" {
+    for text in ["", "  \n", "\t\r\n"] {
+        assert lint_source(text, "ansi", fix_config(["LINT_CV_006"]), .None).is_empty()
+    }
+    assert analyze_at(AnalyzeRequest { sql: "", dialect: "ansi" }, 0).summary.has_errors
+}
+
+test "template fixes project literals past multibyte substitutions and ignore generated SQL" {
+    let config = fix_config(["LINT_CV_004"])
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"value":"λ","expr":"COUNT(1)"}}"#)?)
+    let sql = "SELECT '{{ value }}', {{ expr }}, COUNT(1) AS n FROM t"
+    let expected = "SELECT '{{ value }}', {{ expr }}, COUNT(*) AS n FROM t"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 1
+    let span = issues[0].span ?? Span { start: 0, end: 0 }
+    assert sql[span.start..span.end] == "COUNT(1)"
+    assert issues[0].autofix is .Some(patch) && patch.edits.len() == 1 &&
+        patch.edits[0].span == Span { start: span.start + "COUNT(".len(), end: span.end - 1 } &&
+        patch.edits[0].replacement == "*"
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        let fixed = fix_sql(sql, "ansi", config, options, template)
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, "ansi", config, options, template).changed
+    }
+}
+
+test "template fixes respect active branches, captures and loops" {
+    let config = fix_config(["LINT_CV_004"])
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"enabled":false}}"#)?)
+    let sql = "{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(1) AS b{% endif %}"
+    let expected = "{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(*) AS b{% endif %}"
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == expected
+    let capture = "{% set expression %}COUNT(1){% endset %}SELECT {{ expression }}, COUNT(1)"
+    let adjusted = "{% set expression %}COUNT(1){% endset %}SELECT {{ expression }}, COUNT(*)"
+    assert fix_sql(capture, "ansi", config, FixOptions {}, template).sql == adjusted
+    let loop_sql = "SELECT {% for c in [1, 2] %}COUNT(1), {% endfor %}0"
+    assert !fix_sql(loop_sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+}
+
+test "template fixes rebase alias edits against the correct source statement" {
+    let sql = "SELECT 'λ'; SELECT {{ col }} id FROM {{ ref('customers') }} base"
+    let expected = "SELECT 'λ'; SELECT {{ col }} AS id FROM {{ ref('customers') }} base"
+    let config = fix_config(["LINT_AL_002"])
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"dbt","context":{"col":"base.customer_id"}}"#)?)
+    let fixed = fix_sql(sql, "oracle", config, FixOptions {}, template)
+    assert fixed.sql == expected
+}
+
+test "template protection allows adjacent edits and complete tag-preserving replacements" {
+    let sql = "a {{ x }} b {{ y }}"
+    let tags = lt_template_spans(sql, 0, sql.len())
+    assert fix_protects_templates(sql, tags, Span { start: 2, end: 2 }, ", ")
+    assert !fix_protects_templates(sql, tags, Span { start: 4, end: 5 }, "a")
+    let whole = Span { start: 0, end: sql.len() }
+    assert fix_protects_templates(sql, tags, whole, "a\n  {{ x }} b\n  {{ y }}")
+    assert !fix_protects_templates(sql, tags, whole, "a {{ y }} b {{ x }}")
+    assert !fix_protects_templates(sql, tags, whole, "a {{ x }} b")
+}
+
+test "LT05, ST05 and CV06 accept equal counts only with fewer actionable findings" {
+    for (code, applicability) in [("LINT_LT_005", "safe"), ("LINT_ST_005", "unsafe"), ("LINT_CV_006", "safe"),
+        ("LINT_CV_004", "safe")] {
+        let fix = IssueAutofix {
+            applicability: applicability.clone(), edits: [st_edit(Span { start: 1, end: 2 }, "x")]
+        }
+        let issue = Issue { code: code.clone(), severity: "warning", message: "test", autofix: .Some(fix) }
+        let before = FixState { total: 1, issues: [issue] }
+        before.counts.insert(code.clone(), 1)
+        let after = before.clone()
+        let rules: Set<str> = [code.clone()]
+        assert fix_progress(before, after, rules) == 0
+        after.issues[0].autofix = .None
+        let expected: u64 = if code == "LINT_CV_004" { 0 } else { 1 }
+        assert fix_progress(before, after, rules) == expected
+        assert fix_progress(after, before, rules) == 0
+        let combined: Set<str> = [code.clone(), "LINT_LT_001"]
+        assert fix_progress(before, after, combined) == 0
+        after.errors = 1
+        assert fix_progress(before, after, rules) == 0
+    }
+}
+
+test "runaway limit rolls back changes without a final stable pass" {
+    let sql = "SELECT COUNT(1) AS n\n"
+    let one = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"runaway_limit":1}}}"#)?
+    let two = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"runaway_limit":2}}}"#)?
+    let limited = fix_sql(sql, "ansi", one, FixOptions {})
+    assert limited.sql == sql && !limited.changed && limited.skipped_due_to_regression
+    assert fix_sql(sql, "ansi", two, FixOptions {}).sql == "SELECT COUNT(*) AS n\n"
+}
+
+test "layout validation rejects changed string contents and quoted names" {
+    assert fix_same_tokens("SELECT 'a  b', c", "SELECT\n    'a  b',\n    c", "ansi")
+    assert !fix_same_tokens("SELECT 'a  b'", "SELECT 'a b'", "ansi")
+    assert !fix_same_tokens("SELECT \"a  b\"", "SELECT \"a\n b\"", "ansi")
+    assert !fix_same_tokens("SELECT a - -b", "SELECT a --b", "ansi")
+    assert fix_same_tokens("SELECT a > = 5", "SELECT a >= 5", "mssql", true)
+    assert !fix_same_tokens("SELECT a > = 5", "SELECT a >= 5", "mssql")
+    assert fix_same_tokens("SELECT N'a b'", "SELECT N 'a b'", "ansi", true)
+    assert !fix_same_tokens("SELECT N'a b'", "SELECT N 'a  b'", "ansi", true)
+    assert !fix_same_tokens("SELECT N'a b'", "SELECT N 'a b'", "mssql", true)
+}
+
+test "LT01 joins only dialect-supported split comparisons" {
+    let config = fix_config(["LINT_LT_001"])
+    for (split, joined) in [("! =", "!="), ("< =", "<="), ("> =", ">=")] {
+        let sql = "SELECT x FROM t WHERE x $split 1"
+        let fixed = "SELECT x FROM t WHERE x $joined 1"
+        assert fix_same_tokens(sql, fixed, "oracle", true)
+        assert !fix_same_tokens(sql, fixed, "oracle")
+        assert fix_sql(sql, "oracle", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "oracle", config, FixOptions {}).changed
+    }
+    assert !fix_same_tokens("SELECT 5! = 120", "SELECT 5 != 120", "duckdb", true)
+    assert !fix_same_tokens("SELECT a < > b", "SELECT a <> b", "oracle", true)
+    assert !fix_sql("SELECT a ! < 1", "oracle", config, FixOptions {}).changed
+}
+
+test "LT01 may split a T-SQL comparison without changing its symbols" {
+    for dialect in ["mssql", "fabric"] {
+        for (joined, split) in [(">=", "> ="), ("<=", "< ="), ("!=", "! ="), ("<>", "< >")] {
+            let sql = "SELECT 1 WHERE a $joined b"
+            let fixed = "SELECT 1 WHERE a $split b"
+            assert fix_same_tokens(sql, fixed, dialect, true)
+            assert fix_same_tokens(fixed, sql, dialect, true)
+            assert !fix_same_tokens(sql, fixed, dialect)
+            check_val_accept(fixed, dialect)
+        }
+        assert !fix_same_tokens("SELECT a >= b", "SELECT a < = b", dialect, true)
+        assert !fix_same_tokens("SELECT a <> b", "SELECT a ! = b", dialect, true)
+        assert !fix_same_tokens("SELECT a >= b", "SELECT a > = c", dialect, true)
+    }
+    for dialect in ["postgres", "oracle", "duckdb"] {
+        assert !fix_same_tokens("SELECT a != b", "SELECT a ! = b", dialect, true)
+    }
+}
+
+test "LT01 may only adjust horizontal whitespace before a MySQL client delimiter" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "DELIMITER  //\nSELECT 1//"
+        let adjusted = "DELIMITER //\nSELECT 1//"
+        assert fix_same_tokens(sql, adjusted, dialect, true)
+        assert !fix_same_tokens(sql, adjusted, dialect)
+        assert fix_same_tokens("\\d\t\t'//'\nSELECT 1//", "\\d '//'\nSELECT 1//", dialect, true)
+        assert !fix_same_tokens(sql, "delimiter //\nSELECT 1//", dialect, true)
+        assert !fix_same_tokens(sql, "DELIMITER !!\nSELECT 1//", dialect, true)
+        assert !fix_same_tokens(sql, "DELIMITER\n//\nSELECT 1//", dialect, true)
+        assert !fix_same_tokens(sql, "DELIMITER //\nSELECT 2//", dialect, true)
+    }
+}
+
+test "rendered names and conditional operators are never copied into source" {
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"table":"orders"}}"#)?)
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let sql = "SELECT t.id FROM {{ table }} AS t\n"
+    let result = fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template)
+    assert !result.sql.contains("orders")
+    let conditional = "select * from foo\nwhere c is not null and -- comment\n    {% if true -%}a >= b and\n    -- comment.\n    {% endif %}\n    true\n"
+    assert !fix_sql(conditional, "ansi", fix_config(["LINT_LT_003"]), FixOptions {}, template).changed
+    let broken = "SELECT COUNT(1) FROM {{ missing }}"
+    assert !fix_sql(broken, "ansi", fix_config(["LINT_CV_004"]), FixOptions {}, template).changed
+}
+
+test "fix comment comparison ignores only trailing horizontal padding on line comments" {
+    let before = "SELECT\n1\n-- detached\n\n;  "
+    let after = "SELECT\n1\n;\n-- detached  "
+    assert fix_comments(before, "ansi") == fix_comments(after, "ansi")
+    assert fix_comments("-- λ   \t\r\nSELECT 1", "ansi") == fix_comments("-- λ\nSELECT 1", "ansi")
+    assert fix_comments("-- λ  1", "ansi") != fix_comments("-- λ 1", "ansi")
+    assert fix_comments("-- λ\nSELECT 1", "ansi") != fix_comments("-- λ SELECT 1", "ansi")
+    assert fix_comments("/* keep  */", "ansi") != fix_comments("/* keep */", "ansi")
+    assert fix_comments("// keep  ", "snowflake") != fix_comments("// lost", "snowflake")
+}
+
+test "MySQL client fixes preserve dash comments without treating subtraction as a comment" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb"] {
+        assert fix_comments("SELECT 1 --; SELECT 2 --", dialect) == ["--", "--"]
+        assert fix_comments("SELECT 1 -- ", dialect) == ["--"]
+        assert fix_comments("SELECT 1--1", dialect).is_empty()
+        assert fix_comments("SELECT 1-- 1", dialect) == ["-- 1"]
+        assert fix_comments_changed("SELECT 1--1", "SELECT 1-- 1", dialect, false)
+        let sql = "SELECT 1--1 -- keep\n"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "SELECT 1 - -1 -- keep\n"
+        assert !fix_sql("SELECT 1-- 1", dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "macro lint fixes preserve generated output and edit only the source literal" {
+    let options = std.json.Value.parse(r#"{"ruleConfigs":{"templater":{"jinja":{"macros":{
+        "columns":"{% macro n() %}COUNT(1){% endmacro %}"
+    }}}}}"#)?
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja"}"#)?)
+    let sql = "SELECT {{ n() }}, COUNT(1) AS num FROM tbl\n"
+    let issues = lint_source(sql, "ansi", options, template)
+    let count: u64 = 0
+    for issue in issues {
+        assert issue.code != "TEMPLATE_ERROR"
+        if issue.code == "LINT_CV_004" {
+            let span = issue.span ?? Span { start: 0, end: 0 }
+            assert span.start == "SELECT {{ n() }}, ".len() && sql[span.start..span.end] == "COUNT(1)"
+            assert issue.autofix is .Some(patch) && patch.edits.len() == 1 &&
+                patch.edits[0].span == Span { start: span.start + "COUNT(".len(), end: span.end - 1 } &&
+                patch.edits[0].replacement == "*"
+            count += 1
+        }
+    }
+    assert count == 1
+    let inline = "{% macro n() %}COUNT(1){% endmacro %}SELECT {{ n() }}, COUNT(1)"
+    let expected = "{% macro n() %}COUNT(1){% endmacro %}SELECT {{ n() }}, COUNT(*)"
+    let fixed = fix_sql(inline, "ansi", fix_config(["LINT_CV_004"]), FixOptions {}, template)
+    assert fixed.sql == expected
+}
+
+test "LT02 may adjust block comment margins but preserves lines, contents and SQL directives" {
+    let sql = "/* plain\r\nmargin text\n*/"
+    let edited = "/* plain\r\n    margin text\n\t*/"
+    assert fix_comments(sql, "ansi") != fix_comments(edited, "ansi")
+    assert fix_comments(sql, "ansi", true) == fix_comments(edited, "ansi", true)
+    for changed in ["/* plain\r\nmargin  text\n*/", "/* plain\nmargin text\n*/", "/* plain\r\nmargin text\n\n*/"] {
+        assert fix_comments(sql, "ansi", true) != fix_comments(changed, "ansi", true)
+    }
+    for start in ["/*+", "/*!", "/*M!"] {
+        assert fix_block_comment("$start\nplan\n*/") != fix_block_comment("$start\n    plan\n*/")
+    }
+}
+
+test "empty replacements are limited to whitespace or delimiter-only batches" {
+    let rules: Set<str> = ["LINT_OR_001"]
+    assert fix_can_empty(" \r\n", "ansi", rules)
+    assert fix_can_empty("/\n/\n", "oracle", rules)
+    assert !fix_can_empty("/\n/\n", "ansi", rules)
+    assert !fix_can_empty("SELECT 1 FROM DUAL;\n/\n", "oracle", rules)
+    assert !fix_can_empty("SELECT 8 / 2 FROM DUAL", "oracle", rules)
+    assert !fix_can_empty("/ /", "oracle", rules)
+    assert !fix_can_empty("/\n-- keep\n/", "oracle", rules)
+    let tsql: Set<str> = ["LINT_TQ_003"]
+    assert fix_can_empty("GO\ngo\n", "mssql", tsql)
+    assert !fix_can_empty("GO\n-- keep\nGO", "mssql", tsql)
+    assert !fix_can_empty("GO GO", "mssql", tsql)
+    assert !fix_can_empty("SELECT GO FROM x", "mssql", tsql)
+    assert !fix_can_empty("GO\nGO", "mssql", rules)
+}
+
+test "only standalone lint treats an unbound Jinja branch name as truthy" {
+    let config = fix_config(["LINT_CV_004"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(1) AS b{% endif %}"
+    let fixed = "{% if enabled %}SELECT COUNT(*) AS a{% else %}SELECT COUNT(1) AS b{% endif %}"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2 && issues[0].code == "LINT_CV_004" && issues[1].code == "LINT_CV_004"
+    assert issues[0].autofix.is_some() && issues[1].autofix.is_none()
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert !fix_sql(fixed, "ansi", config, FixOptions {}, template).changed
+    for invalid in [
+        "SELECT {{ missing }}, COUNT(1)",
+        "{% if missing.name %}SELECT COUNT(1){% endif %}",
+        "{% set enabled = missing %}{% if enabled %}SELECT COUNT(1){% endif %}",
+    ] {
+        assert fix_errors(lint_source(invalid, "ansi", config, template), "TEMPLATE_ERROR")
+        assert !fix_sql(invalid, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+    let request = AnalyzeRequest { sql, dialect: "ansi", template_config: template }
+    assert fix_errors(analyze_at(request, 0).issues, "TEMPLATE_ERROR")
+    request.options = .Some(AnalysisOptions { lint: .Some(config) })
+    assert fix_errors(analyze_at(request, 0).issues, "TEMPLATE_ERROR")
+}
+
+test "the fix planner defers nested TQ05 wrappers while retaining unrelated edit priority" {
+    let sql = "IF @x=1 IF @y=1 PRINT 1;"
+    let outer = Issue {
+        code: "LINT_TQ_005", severity: "warning", message: "outer",
+        autofix: .Some(IssueAutofix { applicability: "safe", edits: [
+            st_edit(Span { start: 8, end: 24 }, "BEGIN\n    IF @y=1 PRINT 1;\nEND"),
+        ] })
+    }
+    let inner = Issue {
+        code: "LINT_TQ_005", severity: "warning", message: "inner",
+        autofix: .Some(IssueAutofix { applicability: "safe", edits: [
+            st_edit(Span { start: 16, end: 23 }, "BEGIN\n    PRINT 1;\nEND"),
+            st_edit(Span { start: 23, end: 24 }, ""),
+        ] })
+    }
+    let other = Issue {
+        code: "LINT_CP_002", severity: "info", message: "case",
+        autofix: .Some(IssueAutofix { applicability: "safe", edits: [
+            st_edit(Span { start: 12, end: 13 }, "Y"),
+        ] })
+    }
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(sql, "mssql", [inner.clone(), outer.clone(), other.clone()], FixOptions {}, mut skipped)
+    assert groups.len() == 2 && skipped.overlap_conflict_blocked == 1 && skipped.blocked_total == 1
+    assert fix_apply(sql, groups, .None) == "IF @x=1 IF @Y=1 BEGIN\n    PRINT 1;\nEND"
+    outer.code = "LINT_ST_004"
+    skipped = SkippedFixes {}
+    let other_first = fix_plan(sql, "mssql", [inner, outer, other], FixOptions {}, mut skipped)
+    assert other_first.len() == 1 && skipped.overlap_conflict_blocked == 2
+    assert fix_apply(sql, other_first, .None) == "IF @x=1 BEGIN\n    IF @y=1 PRINT 1;\nEND"
+}
+
+test "cast rewrites and capitalization share a verified result" {
+    let config = fix_config(["LINT_CV_011", "LINT_CP_001", "LINT_CP_003"])
+    let unsafe = FixOptions { include_unsafe: true }
+    for (source, expected) in [
+        ("SELECT CAST(x AS INT), y::INT FROM t", "SELECT CAST(x AS INT), CAST(y AS INT) FROM t"),
+        ("SELECT Cast(x As Int), y::INT FROM t", "SELECT Cast(x AS Int), Cast(y AS INT) FROM t"),
+        ("SELECT 'λ', CAST(x AS INT);\nSELECT z::INT::TEXT", "SELECT 'λ', CAST(x AS INT);\nSELECT CAST(CAST(z AS INT) AS TEXT)"),
+        ("SELECT CAST(x AS VECTOR(FLOAT, 3)), [1,2,3]::VECTOR(INT, 3)",
+         "SELECT CAST(x AS VECTOR(FLOAT, 3)), CAST([1,2,3] AS VECTOR(INT, 3))"),
+    ] {
+        let result = fix_sql(source, "snowflake", config, unsafe)
+        assert result.changed && result.sql == expected
+        assert lint_source(result.sql, "snowflake", config, .None).is_empty()
+        assert !fix_sql(result.sql, "snowflake", config, unsafe).changed
+        assert fix_sql(source, "snowflake", config, FixOptions {}).sql.contains("::")
+    }
+    let first = "SELECT CAST(x AS INT), y::INT FROM t"
+    let casts = fix_config(["LINT_CV_011"])
+    assert fix_sql(first, "snowflake", casts, unsafe).sql == "SELECT CAST(x AS INT), cast(y as INT) FROM t"
+    let suppressed = "$first -- noqa: CV11"
+    assert !fix_sql(suppressed, "snowflake", config, unsafe).changed
+    let comment = first.replace("y::", "y /* keep */ ::")
+    assert !fix_sql(comment, "snowflake", config, unsafe).changed
+}
+
+test "nested layout fixes validate a line break and its new indentation together" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["layout"]}"#)?
+    let cte = "WITH x AS (SELECT a, b FROM t) SELECT id, name FROM x"
+    let query = "WITH x AS (\n    SELECT\n        a,\n        b\n    FROM t\n)\n\nSELECT\n    id,\n    name\nFROM x\n"
+    let update = "UPDATE t SET\n    t.val\n    = (SELECT val FROM src s WHERE s.id = t.id)\n"
+    let fixed = "UPDATE t SET\n    t.val\n    = (\n        SELECT val FROM src s\n        WHERE s.id = t.id\n    )\n"
+    let nested = "SELECT * FROM (WITH x AS (SELECT a FROM t) SELECT a FROM x) y\n"
+    let separated = "SELECT * FROM (\n    WITH x AS (SELECT a FROM t)\n\n    SELECT a FROM x\n) y\n"
+    for (sql, expected) in [
+        (cte, query), (nested, separated), (update.clone(), fixed.clone()),
+        (update.replace("\n", "\r\n"), fixed.replace("\n", "\r\n")),
+        (update.replace("SELECT val", "SELECT /*+ INDEX(s) */ val"), fixed.replace("SELECT val", "SELECT /*+ INDEX(s) */ val"))
+    ] {
+        let result = fix_sql(sql, "ansi", config, FixOptions {})
+        assert result.sql == expected
+        assert !result.skipped_due_to_regression
+        assert !fix_sql(result.sql, "ansi", config, FixOptions {}).changed
+    }
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"table":"src"}}"#)?)
+    let rendered = fix_sql(update.replace("src", "{{ table }}"), "ansi", config, FixOptions {}, template)
+    assert rendered.sql == fixed.replace("src", "{{ table }}")
+    let single = fix_config(["LINT_LT_014"])
+    let excluded = std.json.Value.parse(r#"{"enabledRules":["layout"],"disabledRules":["LT02"]}"#)?
+    for options in [single, excluded] {
+        assert fix_sql(update, "ansi", options, FixOptions {}).sql == update.replace(" WHERE", "\nWHERE")
+    }
+    let suppressed = "-- noqa: disable=LT02\n$update"
+    assert fix_sql(suppressed, "ansi", config, FixOptions {}).sql == suppressed.replace(" WHERE", "\nWHERE")
+    let limit = std.json.Value.parse(r#"{"enabledRules":["layout"],"ruleConfigs":{"core":{"runaway_limit":1}}}"#)?
+    let rolled_back = fix_sql(update, "ansi", limit, FixOptions {})
+    assert rolled_back.sql == update && !rolled_back.changed && rolled_back.skipped_due_to_regression
 }

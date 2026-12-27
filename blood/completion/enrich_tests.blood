@@ -6,7 +6,9 @@ priv fn completion_test_enrich(marked: str, dialect: str, lateral: bool) -> Comp
     let context = completion_context(request)
     let tables = context.tables_in_scope.clone()
     let columns = context.columns_in_scope.clone()
-    completion_enrich(request, context, mut tables, mut columns, lateral)
+    let warnings: Vec<Issue> = []
+    let reg = schema_new(request.schema, dialect, mut warnings)
+    completion_enrich(request, context, reg, mut tables, mut columns, lateral)
     context.tables_in_scope = tables
     context.columns_in_scope = columns
     context
@@ -46,7 +48,8 @@ test "completion derives names, types and distinct columns for a qualified subqu
     assert q.columns_in_scope[3].name == "col_5" && q.columns_in_scope[3].data_type == .Some("INTEGER")
     assert q.columns_in_scope[4].name == "case_6"
     let dangling = completion_test_enrich("SELECT sub.| FROM (SELECT a, b FROM t) AS sub", "generic", false)
-    assert dangling.columns_in_scope.is_empty()
+    assert dangling.columns_in_scope.len() == 2
+    assert dangling.columns_in_scope[0].name == "a" && dangling.columns_in_scope[1].name == "b"
     let prefix = completion_test_enrich("SELECT sub.a| FROM (SELECT a, b FROM t) AS sub", "generic", false)
     assert prefix.columns_in_scope.len() == 2
 }
@@ -72,21 +75,92 @@ test "completion recovery respects empty projections and partial clause boundari
     let generic = completion_test_enrich("WITH q AS (SELECT 1 AS n) SELECT | FROM q", "generic", false)
     assert generic.columns_in_scope.len() == 1
     let duckdb = completion_test_enrich("WITH q AS (SELECT 1 AS n) SELECT | FROM q", "duckdb", true)
-    assert duckdb.columns_in_scope.is_empty()
+    assert duckdb.columns_in_scope.len() == 1 && duckdb.columns_in_scope[0].name == "n"
     let complete = completion_test_enrich("SELECT x AS total, CASE WHEN a THEN b END | FROM t", "duckdb", true)
     assert complete.columns_in_scope.len() == 1 && complete.columns_in_scope[0].name == "total"
-    for (sql, name) in [
-        ("SELECT id, ROW_NUMBER() OVER (PARTITION BY |) FROM t", "OVE"),
-        ("SELECT CASE WHEN id > 1 THEN | END FROM t", "WHEN"),
-        ("SELECT CASE id WHEN | THEN 1 END FROM t", "id"),
-        ("SELECT 1 GROUP /*comment*/ BY |", "GROU"),
-        ("SELECT 1 UNION SELECT |", "UNIO"),
-        ("SELECT id AS |", "A"),
-        ("SELECT x, b X'01' |", "X"),
+    // Neither the recovered projection nor public editor items should
+    // turn a clipped keyword, CASE operand or literal prefix into a name.
+    for sql in [
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY |) FROM t",
+        "SELECT CASE WHEN id > 1 THEN | END FROM t",
+        "SELECT CASE id WHEN | THEN 1 END FROM t",
+        "SELECT 1 GROUP /*comment*/ BY |",
+        "SELECT 1 UNION SELECT |",
+        "SELECT id AS |",
+        "SELECT x, b X'01' |",
     ] {
         let q = completion_test_enrich(sql, "duckdb", true)
+        assert q.columns_in_scope.is_empty()
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        let result = completion_items(request)
+        assert result.error.is_none()
+        for item in result.items { assert item.kind != "column" }
+    }
+}
+
+test "completion recovers only genuine aliases and keeps sources after a CASE gap" {
+    for sql in [
+        "SELECT 1 AS prev, CASE WHEN |",
+        "SELECT 1 AS prev, CASE WHEN id > 0 THEN |",
+        "SELECT 1 AS prev, CASE id WHEN 1 THEN |",
+        "SELECT 1 AS prev, CASE id + 2 WHEN 1 THEN |",
+        "SELECT 1 AS prev, id AS | FROM t",
+        "SELECT 1 prev, ROW_NUMBER() OVER (PARTITION BY |) FROM t",
+    ] {
+        let q = completion_test_enrich(sql, "duckdb", true)
+        assert q.columns_in_scope == [CompletionColumn { name: "prev", data_type: .Some("lateral alias") }]
+    }
+    for expression in [
+        "CASE WHEN | THEN ident END", "CASE ident WHEN | THEN 1 END",
+        "CASE WHEN ident > 0 THEN | ELSE 0 END", "CASE WHEN true THEN ident ELSE | END",
+        "CASE WHEN | END", "CASE WHEN |", "CASE ident WHEN 1 THEN |", "ident AS |",
+    ] {
+        let request = completion_test_request("SELECT '🚀' AS prev, $expression FROM (SELECT id AS ident FROM users) d")
+        request.dialect = "duckdb"
+        request.schema = .Some(completion_test_schema())
+        let result = completion_items(request)
+        let names = result.items.filter { item => item.kind == "column" }
+        assert names.len() == 2 && names[0].label == "ident" && names[1].label == "prev"
+        assert names[1].detail == .Some("lateral alias")
+    }
+    // The same spelling really can be a name. Do not filter aliases by a
+    // blacklist of fragments that happen to resemble SQL syntax.
+    for name in ["A", "WHE", "WHEN", "GROU", "OVE", "X"] {
+        let q = completion_test_enrich("SELECT id AS \"$name\", | FROM users", "duckdb", true)
         assert q.columns_in_scope == [CompletionColumn { name: name.clone(), data_type: .Some("lateral alias") }]
     }
+}
+
+test "completion limits public lateral aliases to the active SELECT across recovery" {
+    for dialect in ["bigquery", "clickhouse", "databricks", "duckdb", "hive", "snowflake", "sparksql"] {
+        let request = completion_test_request("SELECT 1 AS prev, CASE WHEN |")
+        request.dialect = dialect.clone()
+        let result = completion_items(request)
+        let aliases = result.items.filter { item => item.detail == .Some("lateral alias") }
+        assert aliases.len() == 1 && aliases[0].label == "prev"
+    }
+    for sql in [
+        "WITH q AS (SELECT 1 AS prev, CASE WHEN | THEN 1 END FROM users) SELECT * FROM q",
+        "WITH q AS (SELECT id AS prev, name FROM users) SELECT 1 AS prev, CASE WHEN | THEN 1 END FROM orders",
+    ] {
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        let result = completion_items(request)
+        let columns = result.items.filter { item => item.kind == "column" }
+        assert columns.len() == 1 && columns[0].label == "prev" && columns[0].detail == .Some("lateral alias")
+    }
+    for sql in ["SELECT 1 AS hidden UNION ALL SELECT |", "SELECT 1 AS hidden UNION SELECT 2 AS current_name, |"] {
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        let result = completion_items(request)
+        assert !result.items.any { item => item.label == "hidden" }
+        assert result.items.any { item => item.label == "current_name" } == sql.contains("current_name")
+    }
+    let window = completion_test_request("SELECT ROW_NUMBER() OVER (PARTITION BY |) FROM (SELECT id AS ident FROM users) d")
+    window.dialect = "duckdb"
+    let result = completion_items(window)
+    assert result.items.any { item => item.kind == "column" && item.label == "ident" }
 }
 
 test "completion waits for a complete WITH list and honors PostgreSQL materialization" {
@@ -177,7 +251,9 @@ test "completion traverses parenthesized queries in statements and set branches"
         let context = completion_context(request)
         let tables = completion_test_tables(sql)
         let columns: Vec<CompletionColumn> = []
-        completion_enrich(request, context, mut tables, mut columns, false)
+        let warnings: Vec<Issue> = []
+        let reg = schema_new(request.schema, request.dialect, mut warnings)
+        completion_enrich(request, context, reg, mut tables, mut columns, false)
         assert columns.len() == 1 && columns[0].name == "foo"
     }
     let inner = completion_test_enrich("WITH q AS ((SELECT a AS foo, f| FROM t)) SELECT * FROM q", "duckdb", true)
@@ -391,7 +467,7 @@ test "completion recovery respects comments and does not combine independent rep
     let earlier = completion_test_enrich(
         "WITH q AS (SELECT 1 AS n) SELECT *; SELECT |", "generic", false,
     )
-    assert earlier.columns_in_scope.len() == 1 && earlier.columns_in_scope[0].name == "n"
+    assert earlier.columns_in_scope.is_empty() && earlier.tables_in_scope.is_empty()
 }
 
 test "completion prefix recovery preserves block boundaries and reclassifies cut literals" {
@@ -488,7 +564,9 @@ test "completion enrichment preserves schema columns and skips duplicate aliases
     let context = completion_context(request)
     let columns = context.columns_in_scope.clone()
     let tables = context.tables_in_scope.clone()
-    completion_enrich(request, context, mut tables, mut columns, true)
+    let warnings: Vec<Issue> = []
+    let reg = schema_new(request.schema, request.dialect, mut warnings)
+    completion_enrich(request, context, reg, mut tables, mut columns, true)
     assert columns.len() == 3
     assert columns[0].name == "id" && columns[0].data_type == .Some("int")
     assert columns[2] == CompletionColumn { name: "v", data_type: .Some("lateral alias") }
@@ -498,7 +576,7 @@ test "completion bounds parser recovery and lateral alias growth" {
     let short = completion_test_enrich(
         "SELECT 1 AS prev, CASE WHEN abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw |", "duckdb", true,
     )
-    assert short.columns_in_scope.len() == 2
+    assert short.columns_in_scope == [CompletionColumn { name: "prev", data_type: .Some("lateral alias") }]
     let long = completion_test_enrich(
         "SELECT 1 AS prev, CASE WHEN abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx |", "duckdb", true,
     )
@@ -534,7 +612,7 @@ test "completion honors the AST depth limit across left-associated set operation
     assert outside.columns_in_scope.is_empty()
 }
 
-test "completion decodes escaped aliases and distinguishes dotted functions from fields" {
+test "completion decodes escaped aliases and treats qualified PostgreSQL keywords as fields" {
     let q = completion_test_enrich(
         r#"WITH q AS (SELECT x AS 'it\'s', t.'child\'s' FROM t) SELECT q.| FROM q"#, "mysql", false,
     )
@@ -544,10 +622,15 @@ test "completion decodes escaped aliases and distinguishes dotted functions from
         r#"WITH q AS (SELECT t.USER, t.current_date, t."user", t.NULL, t.user.id FROM t) SELECT q.| FROM q"#,
         "postgres", false,
     )
-    assert p.columns_in_scope.len() == 5
-    assert p.columns_in_scope[0].name == "t.user" && p.columns_in_scope[1].name == "t.current_date"
-    assert p.columns_in_scope[2].name == "user" && p.columns_in_scope[3].name == "col_3"
-    assert p.columns_in_scope[4].name == "col_4"
+    // t.USER and t."user" both project user, so q.user is ambiguous.
+    assert p.columns_in_scope.len() == 3
+    assert p.columns_in_scope[0].name == "current_date" && p.columns_in_scope[1].name == "null"
+    assert p.columns_in_scope[2].name == "id"
+    let distinct = completion_test_enrich(
+        r#"WITH q AS (SELECT t.USER, t.current_date, t."User", t.NULL, t.user.id FROM t) SELECT q.| FROM q"#,
+        "postgres", false,
+    )
+    assert distinct.columns_in_scope.map { c => c.name.clone() } == ["user", "current_date", "User", "null", "id"]
 }
 
 test "set branches retain lateral aliases after VALUES and nested CTEs" {

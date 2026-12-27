@@ -1,0 +1,31 @@
+namespace flowscope
+
+// ADD and DROP accept the same object references. A member is identified
+// by the appropriate signature, never by a nested object definition.
+priv fn val_pg_extension_member(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "AGGREGATE") { val_pg_aggregate_signature(mut p)? }
+    else if val_take(mut p, "CAST") { val_cast_signature(mut p)? }
+    else if val_take(mut p, "TRANSFORM") { val_pg_transform(mut p, false)? }
+    else if val_take(mut p, "FUNCTION") || val_take(mut p, "PROCEDURE") || val_take(mut p, "ROUTINE") {
+        val_pg_conversion_function(mut p)?
+    } else if val_take(mut p, "OPERATOR") {
+        if val_take(mut p, "CLASS") || val_take(mut p, "FAMILY") {
+            val_pg_name(mut p)?
+            val_need(mut p, "USING")?
+            val_pg_ident(mut p)?
+        } else { val_operator_signature(mut p)? }
+    } else if val_pair(mut p, "TEXT", "SEARCH") {
+        val_pg_search_kind(mut p)?
+        val_pg_name(mut p)?
+    } else if val_take(mut p, "TYPE") || val_take(mut p, "DOMAIN") {
+        val_standalone_type(mut p)?
+    } else if val_pair(mut p, "MATERIALIZED", "VIEW") || val_pair(mut p, "FOREIGN", "TABLE") ||
+        val_take(mut p, "TABLE") || val_take(mut p, "VIEW") || val_take(mut p, "SEQUENCE") ||
+        val_take(mut p, "COLLATION") || val_take(mut p, "CONVERSION") {
+        val_pg_name(mut p)?
+    } else if val_pair(mut p, "ACCESS", "METHOD") || val_pair(mut p, "EVENT", "TRIGGER") ||
+        val_triple(mut p, "FOREIGN", "DATA", "WRAPPER") || val_pair(mut p, "PROCEDURAL", "LANGUAGE") ||
+        val_take(mut p, "LANGUAGE") || val_take(mut p, "SCHEMA") || val_take(mut p, "SERVER") {
+        val_pg_ident(mut p)?
+    } else { fail val_expected(p, "extension member") }
+}

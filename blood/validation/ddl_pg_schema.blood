@@ -1,0 +1,110 @@
+namespace flowscope
+
+// RULE, TRANSFORM and LANGUAGE have already consumed OR REPLACE in
+// the standalone grammar. Scope keywords belong to the TEMP clause.
+priv fn val_pg_create_prefix(mut p: ValParser, replace: bool) -> bool fails { ValError } {
+    let scoped = val_take(mut p, "LOCAL") || val_take(mut p, "GLOBAL")
+    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+    let view = val_matches(p, "VIEW") || (val_has_pair(p, "RECURSIVE", "VIEW"))
+    if scoped && !temporary && !(p.lint_extensions && !replace && val_matches(p, "TABLE")) {
+        fail val_expected(p, "TEMP or TEMPORARY")
+    }
+    if temporary && !view && !(val_key(p) is "TABLE" | "SEQUENCE") &&
+        !(p.lint_extensions && !scoped && val_matches(p, "FUNCTION")) {
+        fail val_expected(p, "TABLE, SEQUENCE or VIEW after TEMP")
+    }
+    if replace && !view && !(val_key(p) is "FUNCTION" | "PROCEDURE" | "AGGREGATE" | "TRIGGER") &&
+        !(p.lint_extensions && (val_key(p) is "MATERIALIZED" | "CONSTRAINT")) {
+        fail val_expected(p, "a replaceable object after CREATE OR REPLACE")
+    }
+    if !temporary && val_take(mut p, "UNLOGGED") {
+        if !(val_key(p) is "TABLE" | "SEQUENCE") { fail val_expected(p, "TABLE or SEQUENCE after UNLOGGED") }
+    } else if (val_key(p) is "SECURE" | "EXTERNAL" | "SECRET" | "VIRTUAL" | "CONNECTOR") ||
+        (val_matches(p, "RECURSIVE") && !view) {
+        fail val_expected(p, "an object type after CREATE")
+    }
+    temporary
+}
+
+// PostgreSQL schema elements are a restricted list of statements without
+// semicolons. In particular CREATE TABLE AS and role membership grants
+// are not schema elements. Never recurse through the full CREATE grammar.
+priv fn val_pg_create_schema(mut p: ValParser) fails { ValError } {
+    let conditional = val_triple(mut p, "IF", "NOT", "EXISTS")
+    if !val_matches(p, "AUTHORIZATION") { val_pg_colid(mut p)? }
+    if val_take(mut p, "AUTHORIZATION") { val_pg_role_spec(mut p)? }
+    while val_key(p) is "CREATE" | "GRANT" {
+        if conditional { fail val_expected(p, "end of CREATE SCHEMA IF NOT EXISTS") }
+        if val_take(mut p, "GRANT") {
+            val_privilege_list(mut p)?
+            val_need(mut p, "ON")?
+            val_grant_objects(mut p)?
+            val_need(mut p, "TO")?
+            loop {
+                let _ = val_take(mut p, "GROUP")
+                val_pg_role_spec(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            let _ = val_triple(mut p, "WITH", "GRANT", "OPTION")
+            if val_pair(mut p, "GRANTED", "BY") { val_pg_role_spec(mut p)? }
+        } else {
+            p.i += 1
+            val_pg_schema_element(mut p)?
+        }
+    }
+}
+
+priv fn val_pg_schema_element(mut p: ValParser) fails { ValError } {
+    let replace = val_pair(mut p, "OR", "REPLACE")
+    let _ = val_pg_create_prefix(mut p, replace)?
+    let constraint = val_pair(mut p, "CONSTRAINT", "TRIGGER")
+    if constraint || val_take(mut p, "TRIGGER") {
+        val_create_trigger(mut p, constraint)?
+        return
+    }
+    if !replace && (val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX")) {
+        val_index(mut p)?
+        return
+    }
+    if !replace && val_take(mut p, "TABLE") {
+        val_if_not_exists(mut p)
+        val_ddl_name(mut p, true)?
+        let _ = val_pg_table_body(mut p, true)?
+    } else if !replace && val_take(mut p, "SEQUENCE") {
+        val_if_not_exists(mut p)
+        val_ddl_name(mut p, true)?
+        val_pg_sequence_options(mut p, false)?
+    } else {
+        let recursive = val_take(mut p, "RECURSIVE")
+        if !val_take(mut p, "VIEW") { fail val_expected(p, "a CREATE SCHEMA element") }
+        val_create_view(mut p, false, recursive)?
+    }
+}
+
+// PostgreSQL has three definition forms: a column list (including an
+// empty list), OF a composite type, and PARTITION OF another table.
+// A bare name or untyped aliases instead require an AS query.
+priv fn val_pg_table_body(mut p: ValParser, schema: bool = false) -> bool fails { ValError } {
+    let typed = val_take(mut p, "OF")
+    let partition = !typed && val_pair(mut p, "PARTITION", "OF")
+    let inherited = typed || partition
+    if inherited { val_ddl_name(mut p, partition)? }
+    let aliases = !inherited && val_ctas_columns(p)
+    let definition = inherited || (!aliases && val_matches(p, "("))
+    if schema && !definition { fail val_expected(p, "a table definition") }
+    if aliases { val_pg_column_names(mut p)? }
+    else if val_matches(p, "(") { val_columns(mut p, inherited)? }
+    if partition { val_partition_bound(mut p)? }
+    if !definition && (val_key(p) is "INHERITS" | "PARTITION") {
+        fail val_expected(p, "AS after the table name or aliases")
+    }
+    if inherited && val_matches(p, "INHERITS") { fail val_expected(p, "end of inherited table definition") }
+    val_table_config(mut p)?
+    if definition {
+        if val_matches(p, "AS") { fail val_expected(p, "end of table definition") }
+        return false
+    }
+    if val_take(mut p, "AS") { return true }
+    if aliases { fail val_expected(p, "AS after column names") }
+    fail val_expected(p, "a table definition or AS")
+}

@@ -1,0 +1,122 @@
+namespace flowscope
+
+// PRAGMA names and optional arguments can both be object references.
+// The same enum values work with either parentheses or an equals sign.
+priv fn cp_sqlite_pragma(t: [Token], mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    // SQLite admits both 'schema'.pragma and schema.'pragma'. Only
+    // unquoted components are names, but either form has an argument.
+    let p = ValParser { t, dialect: "sqlite", sql: "", i: 1, lint_extensions: true }
+    if (try val_sqlite_name(mut p)).is_err() { return }
+    let end = p.i
+    cp_mark_words(t[1..end], .Identifier, mut words)
+    if !(val_at(t, end) is "(" | "=" | "==") || end + 1 >= t.len() { return }
+    let value = t[end + 1]
+    if value.kind != "word" { return }
+    match value.upper {
+        "TRUE" | "FALSE" | "NULL" => words.insert(value.start, .Literal),
+        "YES" | "NO" | "ON" | "OFF" | "NONE" | "FULL" | "INCREMENTAL" | "DELETE" | "TRUNCATE" |
+        "PERSIST" | "MEMORY" | "WAL" | "NORMAL" | "EXCLUSIVE" | "FAST" | "EXTRA" | "DEFAULT" |
+        "FILE" | "PASSIVE" | "RESTART" | "RESET" => words.insert(value.start, .Keyword),
+        _ => { let _ = cp_object_name(t, end + 1, .Identifier, mut words) },
+    }
+}
+
+// The module and its arguments are not a function call. UNINDEXED
+// acts as a modifier only after a column, including a quoted column.
+priv fn cp_sqlite_virtual(t: [Token], mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, dialect: "sqlite", sql: "", i: 3 }
+    val_if_not_exists(mut p)
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    let at = cp_object_name(t, p.i, .Identifier, mut words)
+    if val_at(t, at) != "USING" { return }
+    words.insert(t[at].start, .Keyword)
+    let open = cp_object_name(t, at + 1, .Identifier, mut words)
+    if val_at(t, open) != "(" { return }
+    for i in open + 1..cp_group_end(t, open) {
+        if t[i].kind != "word" { continue }
+        let modifier = t[i].word("UNINDEXED") && !(t[i - 1].text is "," | "(" | "=" | ".")
+        words.insert(t[i].start, if modifier { .Keyword } else { .Identifier })
+    }
+}
+
+// Each trigger-body statement owns its target and references. Their
+// casing still participates in the surrounding document's policy.
+priv fn cp_sqlite_trigger(t: [Token], mut words: Map<u64, CpWord>) {
+    let body = false
+    let start: u64 = 0
+    for i in 1..t.len() {
+        if t[i].depth != 0 { continue }
+        if body {
+            if t[i].text == ";" {
+                cp_query_names(t[start..i], "sqlite", mut words)
+                start = i + 1
+            }
+        } else if t[i].word("OF") && t[i - 1].word("UPDATE") {
+            let _ = cp_name_list(t, i + 1, mut words)
+        } else if t[i].word("ON") {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if t[i].word("BEGIN") && (val_at(t, i + 1) is "SELECT" | "WITH" | "VALUES" | "UPDATE" |
+            "INSERT" | "REPLACE" | "DELETE") {
+            body = true
+            start = i + 1
+        }
+    }
+}
+
+priv fn cp_sqlite_statement(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let head = t[0].upper
+    let second = val_at(t, 1)
+    if head == "PRAGMA" { cp_sqlite_pragma(t, mut words); return true }
+    if head == "CREATE" && second == "VIRTUAL" && val_at(t, 2) == "TABLE" {
+        cp_sqlite_virtual(t, mut words)
+        return true
+    }
+    if head == "CREATE" && (second == "TRIGGER" || ((second is "TEMP" | "TEMPORARY") && val_at(t, 2) == "TRIGGER")) {
+        cp_sqlite_trigger(t, mut words)
+    }
+    if (head is "ANALYZE" | "REINDEX") || (head == "VACUUM" && second != "INTO") {
+        let _ = cp_object_name(t, 1, .Identifier, mut words)
+    } else if head == "DETACH" {
+        let _ = cp_object_name(t, if second == "DATABASE" { 2 } else { 1 }, .Identifier, mut words)
+    }
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if head == "ATTACH" && prev == "AS" && t[i].depth == 0 {
+            words.insert(t[i].start, .Identifier)
+        } else if key == "INDEXED" && next == "BY" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if key == "NOT" && prev == "AS" && next == "MATERIALIZED" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if (key is "IGNORE" | "REPLACE" | "ABORT" | "FAIL" | "ROLLBACK") && i >= 2 &&
+            ((prev == "OR" && (t[i - 2].upper is "INSERT" | "UPDATE")) ||
+                (prev == "CONFLICT" && t[i - 2].word("ON")) ||
+                (prev == "(" && t[i - 2].word("RAISE") && (i < 3 || t[i - 3].text != "."))) {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "GROUPS" && t[i].depth > 0 && i + 1 < t.len() &&
+            ((next is "BETWEEN" | "CURRENT" | "UNBOUNDED") || t[i + 1].kind == "number") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "EXCLUDE" && (prev is "PRECEDING" | "FOLLOWING" | "ROW") {
+            if (next == "NO" && val_at(t, i + 2) == "OTHERS") || (next == "CURRENT" && val_at(t, i + 2) == "ROW") {
+                cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            } else if next is "GROUP" | "TIES" { cp_mark_words(t[i..i + 2], .Keyword, mut words) }
+        } else if !words.contains(t[i].start) && cp_fallback_operand(t, i, "sqlite", mut words) {
+            continue
+        } else if key is "MATCH" | "GLOB" | "REGEXP" | "LIKE" {
+            if next == "(" && (cp_expression_boundary(prev) || (prev is "(" | "=")) {
+                words.insert(t[i].start, .Function)
+            } else if !cp_expression_boundary(prev) && !(prev is "(" | "=") && !cp_expression_boundary(next) &&
+                !(next is ")" | "." | "") && !words.contains(t[i].start) {
+                words.insert(t[i].start, .Keyword)
+            }
+        } else if (prev == "IS" || (prev == "NOT" && i >= 2 && t[i - 2].word("IS"))) && next == "(" &&
+            cp_function(t, i, "sqlite") {
+            words.insert(t[i].start, .Function)
+        }
+    }
+    false
+}

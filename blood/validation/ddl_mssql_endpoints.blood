@@ -1,0 +1,100 @@
+namespace flowscope
+
+// CREATE requires a transport and a payload. ALTER can update just the
+// state, transport or payload, leaving the remaining clauses unchanged.
+priv fn val_mssql_endpoint(mut p: ValParser, alter: bool) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    if !alter && val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    if val_key(p) is "STATE" | "AFFINITY" {
+        let seen = Set.new<str>()
+        loop {
+            let key = val_mssql_setting(mut p, mut seen)?
+            if p.t[key].word("STATE") {
+                if !val_take(mut p, "STARTED") && !val_take(mut p, "STOPPED") { val_need(mut p, "DISABLED")? }
+            } else if p.t[key].word("AFFINITY") {
+                if !val_take(mut p, "ADMIN") && !val_take(mut p, "NONE") { val_mssql_integer(mut p)? }
+            } else { fail val_expected(p, "STATE or AFFINITY") }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if !alter || val_matches(p, "AS") {
+        val_need(mut p, "AS")?
+        let tcp = val_take(mut p, "TCP")
+        if !tcp { val_need(mut p, "HTTP")? }
+        val_need(mut p, "(")?
+        let seen = Set.new<str>()
+        loop {
+            let key = val_mssql_setting(mut p, mut seen)?
+            if tcp {
+                if p.t[key].word("LISTENER_IP") { val_mssql_listener_ip(mut p)? }
+                else if p.t[key].word("LISTENER_PORT") { let _ = val_mssql_bounded_integer(mut p, 1024, 32767)? }
+                else { fail val_expected(p, "a TCP listener setting") }
+            } else { val_mssql_http_option(mut p, key)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if !alter || val_matches(p, "FOR") { val_mssql_endpoint_payload(mut p)? }
+}
+
+priv fn val_mssql_enabled(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "ENABLED") { val_need(mut p, "DISABLED")? }
+}
+
+priv fn val_mssql_http_option(mut p: ValParser, key: u64) fails { ValError } {
+    match p.t[key].upper {
+        "PATH" | "SITE" => val_mssql_text(mut p)?,
+        "CLEAR_PORT" | "SSL_PORT" => val_mssql_integer(mut p)?,
+        "AUTH_REALM" | "DEFAULT_LOGON_DOMAIN" => {
+            if val_take(mut p, "NONE") { return }
+            val_mssql_text(mut p, true)?
+        },
+        "COMPRESSION" => val_mssql_enabled(mut p)?,
+        "PORTS" | "AUTHENTICATION" => {
+            let ports = p.t[key].word("PORTS")
+            let seen = Set.new<str>()
+            val_need(mut p, "(")?
+            loop {
+                let allowed = if ports { val_key(p) is "CLEAR" | "SSL" }
+                    else { val_key(p) is "BASIC" | "DIGEST" | "INTEGRATED" | "KERBEROS" | "NTLM" }
+                if !allowed || !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct HTTP setting") }
+                p.i += 1
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        },
+        _ => fail val_expected(p, "an HTTP option"),
+    }
+}
+
+priv fn val_mssql_listener_ip(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ALL") { return }
+    val_need(mut p, "(")?
+    if val_kind(p, "string") { val_mssql_text(mut p)? }
+    else {
+        val_mssql_ipv4(mut p)?
+        if val_take(mut p, ":") { val_mssql_ipv4(mut p)? }
+    }
+    val_need(mut p, ")")?
+}
+
+// Depending on whitespace, 1.2.3.4 can be three decimal tokens or
+// four integers separated by dots. A token boundary cannot split a
+// single integer. ScriptDom checks the shape, leaving the values alone.
+priv fn val_mssql_ipv4(mut p: ValParser) fails { ValError } {
+    let dots: u64 = 0
+    let digits = false
+    while val_kind(p, "number") || val_matches(p, ".") {
+        let raw = p.t[p.i].text
+        for i in 0..raw.len() {
+            if raw.byte(i) == '.' && digits && dots < 3 {
+                dots += 1
+                digits = false
+            } else if std.text.is_ascii_digit(raw.byte(i)) && (i > 0 || !digits) {
+                digits = true
+            } else { fail val_expected(p, "a four-part IPv4 address") }
+        }
+        p.i += 1
+    }
+    if !digits || dots != 3 { fail val_expected(p, "a four-part IPv4 address") }
+}

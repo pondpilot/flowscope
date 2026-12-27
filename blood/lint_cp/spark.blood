@@ -1,0 +1,337 @@
+namespace flowscope
+
+// A stream source can be an ordinary table, a parenthesized table or
+// a table-valued function. A table simply called "stream" is still a name.
+priv fn cp_spark_stream(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let start = at + 1
+    if start >= t.len() || (t[start].upper is "." | "," | ")" | ";" | "AS" | "WHERE" | "JOIN" |
+        "GROUP" | "ORDER" | "LIMIT" | "UNION") { return }
+    if t[start].text == "(" { start += 1 }
+    if start >= t.len() || !t[start].ident() { return }
+    words.insert(t[at].start, .Keyword)
+    let call = val_at(t, cp_path_end(t, start)) == "("
+    let _ = cp_object_name(t, start, if call { .Function } else { .Identifier }, mut words)
+}
+
+// APPLY CHANGES and FLOW share the CDC specification. The target and
+// its keys are names, while WHEN and SEQUENCE BY take SQL expressions.
+priv fn cp_spark_flow(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let i: u64 = 1
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].depth != 0 || t[at].kind != "word" || t[at - 1].text == "." { continue }
+        let key = t[at].upper
+        let prev = t[at - 1].upper
+        if key == "SELECT" { return }
+        if key == "INTO" && (prev is "CHANGES" | "CDC" | "ONCE" | "INSERT") {
+            if prev == "INSERT" && val_at(t, i) == "ONCE" && val_at(t, i + 1) != "BY" { i += 1 }
+            cp_mark_words(t[at..i], .Keyword, mut words)
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if key == "WHEN" || key == "WHERE" || (key == "BY" && prev == "SEQUENCE") {
+            words.insert(t[at].start, .Keyword)
+            let p = ValParser { sql: "", t, i, dialect }
+            if (try val_expr(mut p)).is_ok() {
+                cp_expression_names(t, i, p.i, dialect, mut words)
+                i = p.i
+            }
+        } else if ((key is "EXCEPT" | "KEYS") || (key == "ON" && prev == "HISTORY")) && val_at(t, i) == "(" {
+            words.insert(t[at].start, .Keyword)
+            i = std.num.max(i, cp_constraint_group(t, i, dialect, mut words))
+        } else if key == "NULL" && prev == "IGNORE" && val_at(t, i) == "UPDATES" {
+            words.insert(t[at].start, .Keyword)
+        }
+    }
+}
+
+priv fn cp_spark_show(t: [Token], mut words: Map<u64, CpWord>) {
+    let grants = val_at(t, 1) is "GRANTS" | "GRANT"
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let prev = t[i - 1].upper
+        if grants && prev == "ON" && (t[i].upper is "CATALOG" | "SCHEMA" | "DATABASE" | "TABLE" | "VIEW" |
+            "VOLUME" | "CONNECTION" | "PROCEDURE" | "SHARE" | "CREDENTIAL") && val_at(t, i + 1) != "." {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if prev == "IN" && (t[i].upper is "PROVIDER" | "SHARE") && i + 1 < t.len() && t[i + 1].ident() {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if prev == "GROUP" && i >= 2 && t[i - 2].word("WITH") {
+            let _ = cp_object_name(t, i, .Identifier, mut words)
+        } else if prev is "FROM" | "IN" {
+            let _ = cp_object_name(t, i, .Identifier, mut words)
+        } else if prev == "FUNCTIONS" && !(t[i].upper is "IN" | "FROM" | "LIKE") {
+            let _ = cp_object_name(t, i, .Function, mut words)
+        }
+    }
+}
+
+// HISTORY and DETAIL can be table names. Only take a modifier when
+// followed by a separate object, including a file such as delta.`path`.
+priv fn cp_spark_describe(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: at, sql: "", dialect }
+    if (try val_spark_describe(mut p)).is_err() { return }
+    let i = at + 1
+    let kind = val_at(t, i)
+    let function = false
+    if val_at(t, i + 1) != "." {
+        if (kind is "HISTORY" | "DETAIL") && i + 1 < p.i { i += 1 }
+        else if kind == "QUERY" || val_query_statement(kind, dialect) && kind != "TABLE" {
+            if kind == "QUERY" { i += 1 }
+            cp_mark_words(t[at..i], .Keyword, mut words)
+            cp_query_names(t[i..p.i], dialect, mut words)
+            return
+        }
+        else if kind is "TABLE" | "FUNCTION" | "DATABASE" | "SCHEMA" | "CATALOG" | "PROCEDURE" |
+            "CONNECTION" | "CREDENTIAL" | "PROVIDER" | "RECIPIENT" | "SHARE" | "VOLUME" {
+            function = kind == "FUNCTION"
+            i += 1
+        } else if (kind is "STORAGE" | "SERVICE" | "EXTERNAL") && i + 2 < p.i { i += 2 }
+        else if kind == "POLICY" { return }
+        if val_at(t, i) is "EXTENDED" | "FORMATTED" { i += 1 }
+    }
+    if i >= p.i { return }
+    cp_mark_words(t[at..i], .Keyword, mut words)
+    if words.lookup(t[i].start) == .Some(CpWord.Keyword) { return }
+    i = cp_object_name(t, i, if function { .Function } else { .Identifier }, mut words)
+    if i < p.i && !(t[i].upper is "AS" | "PARTITION" | "LIMIT") { let _ = cp_object_name(t, i, .Identifier, mut words) }
+}
+
+priv fn cp_spark_alter(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if key == "FEATURE" && prev == "DROP" {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+    } else if key == "FILEFORMAT" && prev == "SET" {
+        words.insert(t[i].start, .Keyword)
+        cp_spark_file_format(t, i + 1, mut words)
+    } else if key == "MASK" && (prev is "SET" | "DROP") {
+        words.insert(t[i].start, .Keyword)
+        if prev == "SET" { let _ = cp_object_name(t, i + 1, .Function, mut words) }
+    } else if key == "FILTER" && prev == "ROW" {
+        cp_mark_words(t[i - 1..i + 1], .Keyword, mut words)
+        let after = cp_object_name(t, i + 1, .Identifier, mut words)
+        if val_at(t, after) == "ON" && val_at(t, after + 1) == "(" {
+            words.insert(t[after].start, .Keyword)
+            cp_columns(t, after + 1, "databricks", true, mut words)
+        }
+    } else if key == "PARTITIONED" && next == "BY" { cp_mark_words(t[i..i + 2], .Keyword, mut words) }
+    else if key == "FIELD" && prev == "PARTITION" {
+        cp_mark_words(t[i - 1..i + 1], .Keyword, mut words)
+        let end = cp_spark_partition_field(t, i + 1, mut words)
+        if val_at(t, end) == "WITH" { end = cp_spark_partition_field(t, end + 1, mut words) }
+        if val_at(t, end) == "AS" { let _ = cp_object_name(t, end + 1, .Identifier, mut words) }
+    } else if key == "IDENTIFIER" && next == "FIELDS" && (prev is "SET" | "DROP") {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        let _ = cp_name_list(t, i + 2, mut words)
+    } else if key == "ORDERED" && next == "BY" && (prev is "WRITE" | "LOCALLY") {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        let k = i + 2
+        while k < t.len() && t[k].ident() {
+            k = cp_object_name(t, k, .Identifier, mut words)
+            if val_at(t, k) is "ASC" | "DESC" { k += 1 }
+            if val_at(t, k) == "NULLS" && (val_at(t, k + 1) is "FIRST" | "LAST") { k += 2 }
+            if val_at(t, k) != "," { break }
+            k += 1
+        }
+    } else if key == "DROP" && next == "NOT" && val_at(t, i + 2) == "NULL" {
+        cp_mark_words(t[i..i + 3], .Keyword, mut words)
+    } else if key == "TO" && prev == "RENAME" {
+        cp_mark_words(t[i - 1..i + 1], .Keyword, mut words)
+        let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+    }
+}
+
+priv fn cp_spark_merge(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let i = at + 1
+    if val_at(t, i) == "WITH" && val_at(t, i + 1) == "SCHEMA" && val_at(t, i + 2) == "EVOLUTION" { i += 3 }
+    if val_at(t, i) != "INTO" { return }
+    cp_mark_words(t[at..i + 1], .Keyword, mut words)
+    cp_merge_target(t, i + 1, dialect, mut words)
+    for j in i + 1..t.len() {
+        if t[j].depth != t[at].depth { continue }
+        if t[j].upper is "ON" | ";" { return }
+        if t[j].word("USING") {
+            words.insert(t[j].start, .Keyword)
+            cp_merge_target(t, j + 1, dialect, mut words)
+            return
+        }
+    }
+}
+
+priv fn cp_spark_statement(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    cp_spark_utility(t, dialect, mut words)
+    let alter_table = head == "ALTER" && (val_at(t, 1) == "TABLE" ||
+        (val_at(t, 1) == "STREAMING" && val_at(t, 2) == "TABLE"))
+    let inserting = false
+    let target_end: u64 = 0
+    if head == "SHOW" { cp_spark_show(t, mut words) }
+    if (head is "ADD" | "LIST") && (val_at(t, 1) is "JAR" | "JARS" | "FILE" | "FILES" | "ARCHIVE" | "ARCHIVES") {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        cp_mark_words(t[2..], .Protected, mut words)
+        return
+    }
+    if (head == "APPLY" && val_at(t, 1) == "CHANGES") || (head == "CREATE" &&
+        (val_at(t, 1) == "FLOW" || val_at(t, 3) == "FLOW" || t.any { word => word.word("STREAMING") })) {
+        cp_spark_flow(t, dialect, mut words)
+    }
+    let execute = head == "EXECUTE" && val_at(t, 1) == "IMMEDIATE"
+    if head == "OPTIMIZE" && t.len() > 1 && !words.contains(t[1].start) {
+        let _ = cp_object_name(t, 1, .Identifier, mut words)
+    }
+    let copy = head == "COPY" && val_at(t, 1) == "INTO"
+    if copy {
+        let after = cp_object_name(t, 2, .Identifier, mut words)
+        if val_at(t, after) == "(" { cp_columns(t, after, dialect, true, mut words) }
+    }
+    for i in 0..t.len() {
+        if i < target_end || t[i].kind != "word" { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if (i == 0 && key == "TRUNCATE") || (key == "INSERT" && (i == 0 ||
+            (t[i].depth == t[0].depth && (head is "FROM" | "WITH") && !(prev is "THEN" | ".")))) {
+            target_end = cp_spark_write_target(t, i, dialect, mut words)
+            if target_end > i {
+                inserting = key == "INSERT"
+                continue
+            }
+        }
+        if dialect == "databricks" && key == "IDENTIFIER" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        // FROM still starts a clause after a trailing comma or a name
+        // spelled like AS or FROM.
+        if key == "FROM" && i > 0 && (prev == "," && i + 1 < t.len() && t[i + 1].ident() ||
+            (prev is "AS" | "FROM") && ((words.lookup(t[i - 1].start) ?? CpWord.Ordinary) is .ColumnAlias | .Identifier)) {
+            words.insert(t[i].start, .Keyword)
+        }
+        // The Databricks table reference grammar also accepts TABLE
+        // followed by a column list. The qualifier is part of the name.
+        if dialect == "databricks" && key == "TABLE" && next == "(" &&
+            (prev is "." | "FROM" | "JOIN") && cp_spark_output_list(t, i + 1, dialect) {
+            let start = i
+            while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+            let _ = cp_object_name(t, start, .Identifier, mut words)
+            cp_columns(t, i + 1, dialect, true, mut words)
+        }
+        if prev == "." { continue }
+        if words.lookup(t[i].start) == .Some(CpWord.Function) && key == "OPTIONS" { continue }
+        if alter_table && i > 2 && t[i].depth == 0 { cp_spark_alter(t, i, mut words) }
+        if key == "STREAM" && dialect == "databricks" && (prev is "FROM" | "JOIN") { cp_spark_stream(t, i, mut words) }
+        else if (key is "DESCRIBE" | "DESC") && (i == 0 || prev == "(") {
+            cp_spark_describe(t, i, dialect, mut words)
+        } else if key == "MERGE" && (next is "INTO" | "WITH") { cp_spark_merge(t, i, dialect, mut words) }
+        else if key == "VALUES" && (next == "(" || (prev is "FROM" | "JOIN")) &&
+            words.lookup(t[i].start) != .Some(CpWord.Identifier) &&
+            !(head == "MERGE" && dialect == "databricks") &&
+            (i == 0 || inserting || (head is "MERGE" | "EXPLAIN" | "DESCRIBE" | "DESC") ||
+                (prev is "FROM" | "JOIN" | "QUERY" | "AS" | "(")) {
+            cp_spark_rows(t, i, dialect, mut words)
+        } else if key == "WINDOW" && val_at(t, i + 2) == "AS" && val_at(t, i + 3) == "(" {
+            cp_window_definitions(t, i + 1, dialect, mut words)
+        } else if key == "SELECT" && ((head == "CREATE" && prev == "RETURN") ||
+            (copy && prev == "(" && i > 1 && t[i - 2].word("FROM"))) {
+            let p = ValParser { t, i, sql: "", dialect }
+            if (try val_query(mut p)).is_ok() { cp_query_names(t[i..p.i], dialect, mut words) }
+        } else if key == "BY" && prev == "MATCHED" && (next is "TARGET" | "SOURCE") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if key == "SET" && prev == "UPDATE" {
+            let p = ValParser { t, i: i + 1, dialect, sql: "" }
+            if (try val_assignments(mut p)).is_ok() {
+                for j in i + 1..p.i {
+                    if t[j].depth == t[i].depth && (j == i + 1 || t[j - 1].text == ",") {
+                        let _ = cp_object_name(t, j, .Identifier, mut words)
+                    }
+                }
+            }
+        } else if key == "INSERT" && prev == "THEN" && next == "(" {
+            cp_columns(t, i + 1, dialect, true, mut words)
+        } else if key == "REPLACE" && inserting && (next is "ON" | "WHERE" | "USING") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            if next != "USING" { cp_spark_replace_target(t, i + 2, dialect, mut words) }
+        } else if key == "PARTITION" && next == "(" && (inserting ||
+            (head is "ALTER" | "DESCRIBE" | "DESC" | "SHOW" | "TRUNCATE" | "MSCK")) {
+            words.insert(t[i].start, .Keyword)
+            cp_columns(t, i + 1, dialect, true, mut words)
+        } else if (head is "OPTIMIZE" | "REFRESH" | "REORG") && key == "WHERE" {
+            let p = ValParser { t, i: i + 1, dialect, sql: "" }
+            if (try val_expr(mut p)).is_ok() { cp_expression_names(t, i + 1, p.i, dialect, mut words) }
+        } else if key == "ZORDER" && next == "BY" && val_at(t, i + 2) == "(" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            cp_columns(t, i + 2, dialect, true, mut words)
+        } else if copy && key == "CREDENTIAL" && next != "(" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "COLLATION" && prev == "DEFAULT" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if execute && ((prev is "INTO" | "AS" | "IMMEDIATE") || ((prev is "," | "USING") &&
+            !(next is "(" | ".") && !(key is "NULL" | "TRUE" | "FALSE"))) {
+            let _ = cp_object_name(t, i, .Identifier, mut words)
+        } else if (key is "LEFT" | "RIGHT") && t[i].depth > 0 && !(next is "(" | "JOIN" | "OUTER" | "SEMI" | "ANTI") &&
+            ((prev is "WHEN" | "THEN" | "ELSE" | "->" | "," | "(" | "AND" | "OR") ||
+                (next is "->" | "IS" | "THEN" | "," | ")" | "+" | "-" | "<" | ">" | "=" | ">=" | "<=")) {
+            words.insert(t[i].start, .Identifier)
+        } else if ((key is "OPTIONS" | "TBLPROPERTIES" | "DBPROPERTIES" | "SERDEPROPERTIES") ||
+            (copy && (key is "CREDENTIAL" | "ENCRYPTION" | "COPY_OPTIONS" | "FORMAT_OPTIONS"))) && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            let end = cp_group_end(t, i + 1)
+            for k in i + 2..end {
+                if t[k].ident() && t[k].depth == t[i].depth + 1 && (t[k - 1].text is "(" | ",") {
+                    cp_spark_property(t[k..cp_path_end(t, k)], mut words)
+                }
+            }
+        }
+        if (key is "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ") && i + 1 < t.len() && t[i + 1].kind == "string" {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "CLUSTER" | "CLUSTERED" | "SORTED") && next == "BY" && val_at(t, i + 2) == "(" &&
+            (head is "CREATE" | "REPLACE") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            cp_columns(t, i + 2, dialect, true, mut words)
+        } else if key == "EXPECT" && next == "(" && i >= 2 && t[i - 2].word("CONSTRAINT") {
+            cp_mark_words(t[i - 2..i + 1], .Keyword, mut words)
+            words.insert(t[i - 1].start, .Identifier)
+            let _ = cp_constraint_group(t, i + 1, dialect, mut words)
+        } else if key == "STORED" && next == "AS" && i + 2 < t.len() && t[i + 2].ident() {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if key == "NULL" && next == "DEFINED" && val_at(t, i + 2) == "AS" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if (key is "DISTRIBUTE" | "CLUSTER") && next == "BY" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "TABLESAMPLE" && next == "(" && val_at(t, i + 2) == "BUCKET" &&
+            val_at(t, i + 4) == "OUT" && val_at(t, i + 5) == "OF" {
+            cp_mark_words(t[i..i + 6], .Keyword, mut words)
+        } else if key == "AS" && prev == ")" && head == "SET" &&
+            i + 1 < t.len() && t[i + 1].ident() && val_at(t, i + 2) == "(" {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, .TableAlias)
+            cp_columns(t, i + 2, dialect, true, mut words)
+        } else if key == "NAME" && prev == "BY" && inserting && (next is "VALUES" | "SELECT" | "WITH" | "(") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "ANY" && prev == "(" && i >= 2 && (t[i - 2].upper is "GEOGRAPHY" | "GEOMETRY") &&
+            words.lookup(t[i - 2].start) == .Some(CpWord.Type) {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "REGEXP" | "RLIKE" | "LIKE" | "ILIKE") &&
+            words.lookup(t[i].start) != .Some(CpWord.TableAlias) {
+            cp_pattern(t, i, dialect, false, false, mut words)
+        } else if (key is "TIMESTAMP" | "VERSION" | "SYSTEM_TIME" | "SYSTEM_VERSION") && next == "AS" {
+            cp_spark_temporal(t, i, dialect, mut words)
+        } else if (prev is "LIKE" | "ILIKE") && (key is "ANY" | "SOME" | "ALL") && next == "(" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "MINUS" && (next is "SELECT" | "ALL" | "DISTINCT" | "WITH" | "(") {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "JAR" | "FILE" | "ARCHIVE") && prev == "USING" && head == "CREATE" {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "SHALLOW" | "DEEP") && next == "CLONE" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if key == "ICEBERG" && prev == "USING" && (head is "REPLACE" | "CREATE") {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+}

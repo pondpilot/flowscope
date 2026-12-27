@@ -1,0 +1,79 @@
+namespace flowscope
+
+test "SQL Server distinguishes archive and ledger options from scalar calls" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE history (k INT) WITH (REMOTE_DATA_ARCHIVE = ON (MIGRATION_STATE = PAUSED))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (LEDGER_VIEW=dbo.audit (TRANSACTION_ID_COLUMN_NAME=[txn], SEQUENCE_NUMBER_COLUMN_NAME=n, OPERATION_TYPE_COLUMN_NAME=op, OPERATION_TYPE_DESC_COLUMN_NAME=descr), APPEND_ONLY=OFF))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (APPEND_ONLY=ON, LEDGER_VIEW=audit))",
+            "ALTER TABLE t SET (LOCK_ESCALATION=AUTO, LOCK_ESCALATION=TABLE, FILESTREAM_ON=[PRIMARY])",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=OFF_WITHOUT_DATA_RECOVERY (MIGRATION_STATE=INBOUND, FILTER_PREDICATE=dbo.active(k)))",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=ON (FILTER_PREDICATE=NULL, MIGRATION_STATE=OUTBOUND))",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=OFF (MIGRATION_STATE=PAUSED))",
+        ] { check_val_accept(sql, d) }
+        for sql in [
+            "ALTER TABLE t SET (LOCK_ESCALATION=ON)",
+            "ALTER TABLE t SET (LEDGER=OFF)",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=ON)",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=ON (FILTER_PREDICATE=db.s.f(k)))",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=ON (FILTER_PREDICATE=dbo.f))",
+            "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE=ON (MIGRATION_STATE=INBOUND, MIGRATION_STATE=PAUSED))",
+            "CREATE TABLE t (k INT) WITH (LOCK_ESCALATION=TABLE)",
+            "CREATE TABLE t (k INT) WITH (REMOTE_DATA_ARCHIVE=ON (MIGRATION_STATE=OUT))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=OFF (APPEND_ONLY=ON))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (APPEND_ONLY=ON, APPEND_ONLY=OFF))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (LEDGER_VIEW=.v))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (LEDGER_VIEW=v (TRANSACTION_ID_COLUMN_NAME=a, TRANSACTION_ID_COLUMN_NAME=b)))",
+            "CREATE TABLE t (k INT) WITH (LEDGER=ON (LEDGER_VIEW=v (UNKNOWN_COLUMN_NAME=x)))",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            assert (try parse_sql_input(sql, d, true)).is_err()
+        }
+    }
+}
+
+test "SQL Server checks temporal settings while retaining SQLFluff option spellings for lint" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE t (k INT) WITH (REMOTE_DATA_ARCHIVE=OFF (MIGRATION_STATE=PAUSED), LEDGER=ON (LEDGER_VIEW=dbo.ABC (TRANSACTION_ID_COLUMN_NAME=[ColumnC])))",
+            "CREATE TABLE t (k INT) WITH (REMOTE_DATA_ARCHIVE=ON (FILTER_PREDICATE=NULL, MIGRATION_STATE=OUTBOUND), LEDGER=ON (APPEND_ONLY=ON))",
+            "ALTER TABLE t SET (SYSTEM_VERSIONING=OFF (HISTORY_TABLE=hist, DATA_CONSISTENCY_CHECK=ON))",
+            "ALTER TABLE t SET (DATA_DELETION=ON)",
+            "ALTER TABLE t SET (DATA_DELETION=OFF (FILTER_COLUMN=k, RETENTION_PERIOD=7 YEARS))",
+            "ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+        for option in [
+            "SYSTEM_VERSIONING=ON (HISTORY_TABLE=db.dbo.t)",
+            "SYSTEM_VERSIONING=ON (HISTORY_TABLE=h, HISTORY_TABLE=h2)",
+            "SYSTEM_VERSIONING=ON (HISTORY_RETENTION_PERIOD=0 DAYS)",
+            "DATA_DELETION=ON (RETENTION_PERIOD=INFINITE)",
+            "DATA_DELETION=ON (FILTER_COLUMN=x, RETENTION_PERIOD=2 DAY, FILTER_COLUMN=y)",
+        ] { assert (try parse_sql_with_dialect("ALTER TABLE t SET ($option)", d)).is_err() }
+    }
+}
+
+test "SQL Server table types, distributed tables and external tables own different options" {
+    for d in ["mssql", "fabric"] {
+        check_val_accept("CREATE TABLE t (k INT) WITH (FILETABLE_DIRECTORY=NULL, FILETABLE_COLLATE_FILENAME=database_default, FILETABLE_PRIMARY_KEY_CONSTRAINT_NAME=[pk])", d)
+        check_val_accept("CREATE TABLE t WITH (CLUSTERED COLUMNSTORE INDEX ORDER (k), DISTRIBUTION=HASH(k,b), PARTITION(k RANGE RIGHT FOR VALUES())) AS SELECT k,b FROM u", d)
+        check_val_accept("CREATE TYPE t AS TABLE (k INT) WITH (MEMORY_OPTIMIZED=OFF)", d)
+        check_val_accept("CREATE EXTERNAL TABLE t (k INT) WITH (DATA_SOURCE=ds, LOCATION=N'/data', FILE_FORMAT=parquet, REJECT_TYPE=PERCENTAGE, REJECT_VALUE=0.5, DISTRIBUTION=SHARDED(k))", d)
+        for sql in [
+            "CREATE TABLE t (k INT) WITH (TYPO=1)",
+            "CREATE TABLE t (k INT) WITH (DISTRIBUTION=HASH(k+1))",
+            "CREATE TABLE t (k INT) WITH (FILETABLE_DIRECTORY=dir)",
+            "CREATE TABLE t (k INT) WITH (FILETABLE_COLLATE_FILENAME=[collation])",
+            "CREATE TABLE t (k INT) WITH (FILETABLE_PRIMARY_KEY_CONSTRAINT_NAME=dbo.pk)",
+            "CREATE TYPE t AS TABLE (k INT) WITH (MEMORY_OPTIMIZED=ON, MEMORY_OPTIMIZED=OFF)",
+            "CREATE TYPE t AS TABLE (k INT) WITH (DURABILITY=SCHEMA_ONLY)",
+            "CREATE EXTERNAL TABLE t (k INT) WITH (DISTRIBUTION=HASH(k))",
+            "CREATE EXTERNAL TABLE t (k INT) WITH (LOCATION=dir)",
+            "CREATE EXTERNAL TABLE t (k INT) WITH (REJECT_TYPE=ALL)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+    check_val_accept("CREATE TABLE t WITH (HEAP) AS SELECT 1", "fabric")
+    check_val_error("CREATE TABLE t WITH (HEAP) AS SELECT 1", "mssql", "DISTRIBUTION")
+}

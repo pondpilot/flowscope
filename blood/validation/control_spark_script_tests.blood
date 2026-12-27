@@ -1,0 +1,77 @@
+namespace flowscope
+
+test "Spark BEGIN is a compound statement and only NOT ATOMIC is supported" {
+    check_utility("BEGIN END; BEGIN NOT ATOMIC SELECT 1; END", "sparksql")?
+    check_utility("BEGIN SELECT 1 END; END", "sparksql")?
+    for sql in [
+        "BEGIN", "BEGIN;", "BEGIN WORK", "BEGIN TRANSACTION", "BEGIN; END",
+        "BEGIN SELECT 1 END", "BEGIN ATOMIC SELECT 1; END", "BEGIN BEGIN; END",
+        "COMMIT", "ROLLBACK", "SAVEPOINT s", "RELEASE SAVEPOINT s", "START TRANSACTION",
+        "BEGIN GET DIAGNOSTICS x=ROW_COUNT; END", "BEGIN SIGNAL SQLSTATE '45000'; END", "RESIGNAL",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+    check_utility("BEGIN ATOMIC SELECT 1; END", "databricks")?
+    check_utility("BEGIN TRANSACTION; COMMIT", "postgres")?
+}
+
+test "Spark declarations precede cursors, handlers and executable commands in each list" {
+    for body in [
+        "DECLARE c CONDITION; DECLARE x INT; DECLARE d CONDITION; DECLARE y INT",
+        "DECLARE var CONDITION INT; DECLARE variable CURSOR DEFAULT 3",
+        "DECLARE var CURSOR FOR SELECT 1; DECLARE c INSENSITIVE CURSOR FOR SELECT 2",
+        "DECLARE x INT; DECLARE c CURSOR FOR SELECT 1; DECLARE CONTINUE HANDLER FOR NOT FOUND SET x=1; OPEN c; FETCH c INTO x; CLOSE c",
+        "IF true THEN DECLARE c CURSOR FOR SELECT 1; OPEN c; ELSE DECLARE EXIT HANDLER FOR NOT FOUND SELECT 2; END IF",
+        "CASE WHEN true THEN BEGIN DECLARE e CONDITION; END; END CASE",
+        "LOOP DECLARE c CURSOR FOR SELECT 1; OPEN c; END LOOP",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION DECLARE local INT",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION DECLARE c CURSOR FOR SELECT 1",
+        "DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1 END",
+        "DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO block1: BEGIN LEAVE block1; END block1",
+    ] { check_utility("BEGIN $body; END", "sparksql")? }
+    for body in [
+        "SELECT 1; DECLARE x INT", "SET x=2; DECLARE e CONDITION",
+        "DECLARE c CURSOR FOR SELECT 1; DECLARE x INT",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 1; DECLARE c CURSOR FOR SELECT 1",
+        "SELECT 1; DECLARE c CURSOR FOR SELECT 2", "SELECT 1; DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 2",
+        "IF true THEN DECLARE x INT; END IF", "LOOP DECLARE x CONDITION; END LOOP",
+        "FOR r AS WITH q AS (SELECT 1) INSERT INTO t SELECT 1 DO SELECT 1; END FOR",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION IF true THEN SELECT 1; END IF",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION WHILE true DO SELECT 1; END WHILE",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION r: LOOP LEAVE r; END LOOP",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION DECLARE c CONDITION",
+        "DECLARE EXIT HANDLER FOR SQLEXCEPTION DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1",
+    ] { assert (try check_utility("BEGIN $body; END", "sparksql")).is_err() }
+}
+
+test "Spark SQLSTATE validates decoded literals and excludes reserved prefixes" {
+    for state in ["'22000'", "VALUE '3' 'F000'", "R'23450'", "'02000'", "'abcde'", "'xx123'", "'\\u0041BCDE'"] {
+        check_utility("BEGIN DECLARE err CONDITION FOR SQLSTATE $state; DECLARE EXIT HANDLER FOR err, SQLSTATE $state SET n=1; END", "sparksql")?
+    }
+    for state in ["'00000'", "'01AAA'", "'XX000'", "'ab_00'", "' ' '1234'", "'1234'", "'123456'", "`23000`", "12345", ":code"] {
+        assert (try check_utility("BEGIN DECLARE err CONDITION FOR SQLSTATE $state; END", "sparksql")).is_err()
+        assert (try check_utility("BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE $state SET x=1; END", "sparksql")).is_err()
+    }
+}
+
+test "Spark handler triggers have distinct conditions, SQL states and wildcard pairs" {
+    let prefix = "BEGIN DECLARE err CONDITION; DECLARE EXIT HANDLER FOR"
+    for conditions in [
+        "err", "IDENTIFIER('err'), SQLSTATE '22000'", "SQLSTATE '22000', SQLSTATE '22F00'",
+        "NOT FOUND, SQLEXCEPTION", "SQLEXCEPTION, NOT FOUND", "DIVIDE_BY_ZERO",
+        "UNRESOLVED_COLUMN.WITH_SUGGESTION, UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+    ] { check_utility("$prefix $conditions BEGIN SET x=1; END; END", "sparksql")? }
+    for conditions in [
+        "err, ERR", "err, IDENTIFIER('err')", "SQLSTATE 'abcde', SQLSTATE VALUE 'ABCDE'",
+        "SQLEXCEPTION, SQLEXCEPTION", "NOT FOUND, NOT FOUND",
+        "UNRESOLVED_COLUMN.WITH_SUGGESTION, IDENTIFIER('unresolved_column.with_suggestion')",
+    ] { check_val_error("$prefix $conditions SET x=1; END", "sparksql", "Duplicate handler condition") }
+    for conditions in ["NOT FOUND, err", "SQLEXCEPTION, SQLSTATE '23000'", "SQLSTATE '22000', NOT FOUND", "err, SQLEXCEPTION"] {
+        check_val_error("$prefix $conditions SET x=1; END", "sparksql", "cannot be mixed with other conditions")
+    }
+    for name in ["`a-b`", "`a.b`", "``", "ON", "IDENTIFIER('a.b')", "IDENTIFIER(:name)"] {
+        assert (try check_utility("BEGIN DECLARE $name CONDITION; END", "sparksql")).is_err()
+    }
+    check_utility("BEGIN DECLARE `on` CONDITION; DECLARE EXIT HANDLER FOR `on` SELECT 1; END", "sparksql")?
+    for name in ["qualified.condition.name", "`invalid-name`", "``", "`.class`", "IDENTIFIER('a.b.c')"] {
+        check_val_error("$prefix $name SET x=1; END", "sparksql", "Invalid handler condition name")
+    }
+}

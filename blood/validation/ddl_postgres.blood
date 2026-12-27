@@ -1,0 +1,392 @@
+namespace flowscope
+
+// A domain has no column name. Its nullability, collation, default and
+// named or unnamed checks can appear in any order.
+priv fn val_pg_domain_options(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        else if val_take(mut p, "COLLATE") { val_pg_object(mut p)? }
+        else {
+            let named = val_take(mut p, "CONSTRAINT")
+            if named { val_pg_object(mut p, false)? }
+            if val_take(mut p, "CHECK") { val_check_expr(mut p)? }
+            else if !val_pair(mut p, "NOT", "NULL") && !val_take(mut p, "NULL") {
+                if named { fail val_expected(p, "CHECK, NOT NULL or NULL") }
+                break
+            }
+        }
+    }
+}
+
+// PERIOD is a modifier only before the final column of a temporal key.
+// It is still a valid unquoted identifier, including in single-column keys.
+priv fn val_pg_reference_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_ddl_ident(mut p)?
+    while val_take(mut p, ",") {
+        let period = !(val_next(p) is "," | ")") && val_take(mut p, "PERIOD")
+        val_ddl_ident(mut p)?
+        if period { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// PostgreSQL's def_arg is a single value. In particular, ASC and DESC
+// stand alone here even though they cannot introduce an expression.
+priv fn val_pg_option_value(mut p: ValParser) fails { ValError } {
+    if val_pg_reserved(p) || val_matches(p, "NONE") {
+        p.i += 1
+    } else if val_kind(p, "number") || ((val_key(p) is "+" | "-") &&
+        p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number") {
+        val_ddl_number(mut p)?
+    } else if val_kind(p, "string") && !val_key(p).starts_with("X'") && !val_key(p).starts_with("B'") {
+        val_pg_string(mut p)?
+    } else if val_pg_operator_part(p) || (val_has_pair(p, "OPERATOR", "(")) {
+        val_ddl_operator_reference(mut p)?
+    } else {
+        let _ = val_take(mut p, "SETOF")
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a storage parameter value") }
+        val_standalone_type(mut p)?
+        val_pg_column_type(mut p)?
+    }
+}
+
+// A storage parameter may have one namespace. With no assignment it
+// denotes a flag. Other dialects allow expressions for option values.
+priv fn val_pg_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if p.dialect == "postgres" {
+            val_pg_ident(mut p, true)?
+            if val_take(mut p, ".") { val_pg_ident(mut p, true)? }
+            if val_take(mut p, "=") { val_pg_option_value(mut p)? }
+        } else {
+            val_name(mut p)?
+            if val_take(mut p, "=") { val_expr(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_storage(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "PLAIN" | "EXTERNAL" | "EXTENDED" | "MAIN" | "DEFAULT" => p.i += 1,
+        _ => fail val_expected(p, "PLAIN, EXTERNAL, EXTENDED, MAIN or DEFAULT"),
+    }
+}
+
+// A column's storage and foreign options precede its qualifiers. A
+// CONSTRAINT name can label a qualifier, but cannot label COLLATE.
+priv fn val_pg_column_qualifiers(mut p: ValParser) fails { ValError } {
+    let collated = false
+    let initial = false
+    let nullable = false
+    let required = false
+    loop {
+        let named = val_take(mut p, "CONSTRAINT")
+        if named { val_pg_colid(mut p)? }
+        if !named && val_take(mut p, "COLLATE") {
+            if collated && !p.lint_extensions { fail val_expected(p, "a single column collation") }
+            collated = true
+            val_ddl_name(mut p)?
+            continue
+        }
+        if !(val_key(p) is "NOT" | "NULL" | "UNIQUE" | "PRIMARY" | "REFERENCES" | "CHECK" | "DEFAULT" | "GENERATED") {
+            if named { fail val_expected(p, "constraint details after CONSTRAINT <name>") }
+            return
+        }
+        if !p.lint_extensions {
+            if val_key(p) is "GENERATED" | "DEFAULT" {
+                if initial { fail val_expected(p, "a single default or generation clause") }
+                initial = true
+            } else if val_matches(p, "NULL") { nullable = true }
+            else if val_has_pair(p, "NOT", "NULL") { required = true }
+            if nullable && required { fail val_expected(p, "consistent column nullability") }
+        }
+        if !val_column_option(mut p)? {
+            if named { fail val_expected(p, "constraint details after CONSTRAINT <name>") }
+            return
+        }
+    }
+}
+
+priv fn val_pg_check_flags(mut p: ValParser, check: bool = false, column: bool = false) {
+    if column && p.dialect == "postgres" && !p.lint_extensions {
+        let _ = val_pair(mut p, "NO", "INHERIT")
+        if check && !val_pair(mut p, "NOT", "ENFORCED") { let _ = val_take(mut p, "ENFORCED") }
+        return
+    }
+    let inherit = false
+    let validity = false
+    let enforcement = false
+    let immediate = false
+    let nondeferrable = false
+    loop {
+        if !inherit && val_pair(mut p, "NO", "INHERIT") { inherit = true }
+        else if !validity && val_pair(mut p, "NOT", "VALID") { validity = true }
+        else if !column && p.dialect == "postgres" && !immediate && val_pair(mut p, "INITIALLY", "IMMEDIATE") {
+            immediate = true
+        } else if !column && p.dialect == "postgres" && !nondeferrable && val_pair(mut p, "NOT", "DEFERRABLE") {
+            nondeferrable = true
+        }
+        else if check && !enforcement && (val_pair(mut p, "NOT", "ENFORCED") || val_take(mut p, "ENFORCED")) {
+            enforcement = true
+        } else { break }
+    }
+}
+
+// Index, exclusion, partition and statistics keys accept a column, a
+// windowless call or a parenthesized expression. A qualified name here
+// must be a call. Only statistics disallow an outer COLLATE clause.
+priv fn val_pg_key_expression(mut p: ValParser, collate: bool = true) fails { ValError } {
+    if val_matches(p, "(") { val_check_expr(mut p)? }
+    else if val_pair(mut p, "COLLATION", "FOR") { val_check_expr(mut p)? }
+    else if val_matches(p, "CURRENT_SCHEMA") && !val_next_is(p, "(") { p.i += 1 }
+    else if val_key(p) is "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_ROLE" | "CURRENT_USER" |
+        "SESSION_USER" | "SYSTEM_USER" | "USER" { p.i += 1 }
+    else if val_key(p) is "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" {
+        p.i += 1
+        if val_take(mut p, "(") {
+            val_pg_unsigned_integer(mut p, "time precision")?
+            val_need(mut p, ")")?
+        }
+    } else if val_next(p) is "(" | "." {
+        if val_next_is(p, ".") { val_ddl_name(mut p)? }
+        else {
+            if !val_pg_call_name(p) { fail val_expected(p, "a function name") }
+            val_pg_ident(mut p, true)?
+        }
+        // Index keys use windowless calls. Share the keyword functions'
+        // argument grammar but leave ordinary OVER and FILTER suffixes out.
+        if !val_matches(p, "(") { fail val_expected(p, "(") }
+        let open = p.i
+        let _ = val_special_invocation(mut p, open - 1)?
+        if p.i == open {
+            p.i += 1
+            let _ = val_argument_list(mut p)?
+        }
+    } else { val_pg_colid(mut p)? }
+    if collate && val_take(mut p, "COLLATE") { val_ddl_name(mut p)? }
+}
+
+priv fn val_pg_create_statistics(mut p: ValParser) fails { ValError } {
+    let conditional = val_triple(mut p, "IF", "NOT", "EXISTS")
+    if conditional || !(val_key(p) is "ON" | "(") { val_ddl_name(mut p)? }
+    if val_take(mut p, "(") {
+        val_pg_names(mut p, false)?
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "ON")?
+    val_pg_key_expression(mut p, false)?
+    while val_take(mut p, ",") { val_pg_key_expression(mut p, false)? }
+    val_need(mut p, "FROM")?
+    val_ddl_name(mut p, true)?
+}
+
+// Column defaults use PostgreSQL's restricted b_expr. Stop before the
+// following NOT NULL. Parentheses and function arguments still parse full
+// expressions, including boolean predicates, through the prefix grammar.
+priv fn val_pg_column_default(mut p: ValParser) fails { ValError } {
+    let comparison = false
+    loop {
+        if val_key(p) is "NOT" | "AND" | "OR" | "IN" | "BETWEEN" | "IS" | "DEFAULT" {
+            fail val_expected(p, "a default expression")
+        }
+        val_subexpr(mut p, 20)?
+        if val_take(mut p, "IS") {
+            let _ = val_take(mut p, "NOT")
+            if val_take(mut p, "DOCUMENT") { return }
+            val_need(mut p, "DISTINCT")?
+            val_need(mut p, "FROM")?
+            comparison = false
+        } else if val_pg_operator_part(p) && (val_precedence(p) is 18 | 20) {
+            if val_key(p) is "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" {
+                if comparison { fail val_expected(p, "a parenthesized comparison") }
+                comparison = true
+            }
+            p.i += 1
+        } else { break }
+    }
+}
+
+// Sorting direction and operator class parameters are index-only syntax.
+priv fn val_pg_partition_keys(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_pg_key_expression(mut p)?
+        if val_ident_at(p) && !val_pg_reserved(p) { val_ddl_name(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_like(mut p: ValParser) fails { ValError } {
+    val_ddl_name(mut p)?
+    while val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING") {
+        match val_key(p) {
+            "ALL" | "COMMENTS" | "COMPRESSION" | "CONSTRAINTS" | "DEFAULTS" | "GENERATED" |
+            "IDENTITY" | "INDEXES" | "STATISTICS" | "STORAGE" => p.i += 1,
+            _ => fail val_expected(p, "LIKE option"),
+        }
+    }
+}
+
+// Index and exclusion terms share collation, operator classes and ordering.
+// In EXCLUDE, WITH belongs to the term and must be followed by an operator.
+priv fn val_pg_index_terms(mut p: ValParser, exclude: bool) fails { ValError } {
+    loop {
+        if p.dialect == "postgres" { val_pg_key_expression(mut p)? }
+        else { val_expr(mut p)? }
+        let nulls = val_matches(p, "NULLS") && (val_next(p) is "FIRST" | "LAST")
+        if val_ident_at(p) && !nulls && !(val_key(p) is "ASC" | "DESC" | "WITH" | "WITHOUT") {
+            val_ddl_name(mut p)?
+            if val_matches(p, "(") { val_pg_options(mut p)? }
+        }
+        val_order_options(mut p)
+        if exclude {
+            val_need(mut p, "WITH")?
+            let qualified = val_take(mut p, "OPERATOR")
+            if qualified {
+                val_need(mut p, "(")?
+                while val_next_is(p, ".") {
+                    val_ident(mut p)?
+                    val_need(mut p, ".")?
+                }
+            }
+            if !val_pg_operator_part(p) && !(p.dialect == "postgres" && !qualified &&
+                val_ident_at(p) && val_next_is(p, ".")) { fail val_expected(p, "exclusion operator") }
+            val_ddl_operator_name(mut p)?
+            if qualified { val_need(mut p, ")")? }
+        } else if p.dialect != "postgres" && val_pair(mut p, "WITHOUT", "OVERLAPS") { break }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_index_include(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "INCLUDE") { return }
+    if p.dialect != "postgres" { val_names(mut p)?; return }
+    val_pg_column_names(mut p)?
+}
+
+priv fn val_pg_constraint_index(mut p: ValParser, column: bool = false) fails { ValError } {
+    if !column || p.dialect != "postgres" { val_index_include(mut p)? }
+    if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+    if val_pair(mut p, "USING", "INDEX") {
+        val_need(mut p, "TABLESPACE")?
+        val_ddl_ident(mut p)?
+    }
+}
+
+priv fn val_pg_exclude(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "USING") { val_ddl_ident(mut p)? }
+    val_need(mut p, "(")?
+    val_pg_index_terms(mut p, true)?
+    val_need(mut p, ")")?
+    val_pg_constraint_index(mut p)?
+    if val_take(mut p, "WHERE") { val_check_expr(mut p)? }
+    val_constraint_flags(mut p, .Index)?
+    if p.dialect != "postgres" { val_pg_check_flags(mut p) }
+    else if p.lint_extensions { let _ = val_pair(mut p, "NO", "INHERIT") }
+}
+
+priv fn val_pg_foreign_options(mut p: ValParser, alter: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        // SET, ADD and DROP are option names before a string literal.
+        let action = alter && p.i + 1 < p.t.len() && p.t[p.i + 1].ident()
+        let drop = action && val_take(mut p, "DROP")
+        if action && !drop && !val_take(mut p, "ADD") { let _ = val_take(mut p, "SET") }
+        if !(val_kind(p, "word") || val_kind(p, "quoted")) { fail val_expected(p, "option name") }
+        val_ident(mut p)?
+        if !drop { val_comment_value(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_foreign_table(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_ddl_name(mut p)?
+    if val_pair(mut p, "PARTITION", "OF") {
+        val_ddl_name(mut p)?
+        if val_matches(p, "(") { val_columns(mut p, true)? }
+        val_partition_bound(mut p)?
+    } else {
+        val_columns(mut p)?
+        if val_take(mut p, "INHERITS") {
+            val_need(mut p, "(")?
+            if p.dialect == "postgres" { val_pg_names(mut p)? }
+            else { val_ddl_name_list(mut p)? }
+            val_need(mut p, ")")?
+        }
+    }
+    val_need(mut p, "SERVER")?
+    val_ddl_ident(mut p)?
+    if val_take(mut p, "OPTIONS") { val_pg_foreign_options(mut p, false)? }
+}
+
+priv fn val_pg_config_action(mut p: ValParser, system: bool = false) -> bool fails { ValError } {
+    if val_take(mut p, "RESET") {
+        if !val_take(mut p, "ALL") { val_pg_name(mut p)? }
+    } else if val_take(mut p, "SET") {
+        val_pg_name(mut p)?
+        if !system && val_pair(mut p, "FROM", "CURRENT") { return true }
+        if !val_take(mut p, "=") && !val_take(mut p, "TO") { fail val_expected(p, "= or TO") }
+        if val_take(mut p, "DEFAULT") { return true }
+        // Configuration values can be identifiers, strings or signed
+        // numbers, including a comma-separated search path.
+        loop {
+            if val_take(mut p, "+") || val_take(mut p, "-") {
+                if !val_kind(p, "number") { fail val_expected(p, "number") }
+                p.i += 1
+            } else if val_kind(p, "number") || val_kind(p, "string") || (val_key(p) is "TRUE" | "FALSE" | "ON") {
+                if !val_take(mut p, "ON") { val_value(mut p)? }
+            } else if val_ident_at(p) && !val_pg_reserved(p) {
+                val_pg_ident(mut p)?
+            } else { fail val_expected(p, "configuration value") }
+            if !val_take(mut p, ",") { break }
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_pg_database_options(mut p: ValParser, alter: bool) fails { ValError } {
+    let required = val_take(mut p, "WITH")
+    let start = p.i
+    loop {
+        let key = p.i
+        match val_key(p) {
+            "CONNECTION" => {
+                p.i += 1
+                val_need(mut p, "LIMIT")?
+            },
+            "CONNECTION_LIMIT" if p.dialect == "postgres" => p.i += 1,
+            "ALLOW_CONNECTIONS" | "IS_TEMPLATE" => p.i += 1,
+            _ if alter => break,
+            "TEMPLATE" | "OWNER" | "TABLESPACE" | "ENCODING" | "LOCALE" | "LC_COLLATE" | "LC_CTYPE" |
+            "LOCALE_PROVIDER" | "STRATEGY" | "ICU_LOCALE" | "ICU_RULES" | "BUILTIN_LOCALE" |
+            "COLLATION_VERSION" | "OID" => p.i += 1,
+            _ => break,
+        }
+        let _ = val_take(mut p, "=")
+        match p.t[key].upper {
+            "CONNECTION" | "CONNECTION_LIMIT" => val_ddl_number(mut p)?,
+            "OID" => val_uint(mut p)?,
+            "ENCODING" if val_kind(p, "number") => val_uint(mut p)?,
+            "STRATEGY" => {
+                if !val_take(mut p, "WAL_LOG") && !val_take(mut p, "FILE_COPY") {
+                    fail val_expected(p, "WAL_LOG or FILE_COPY")
+                }
+            },
+            "ALLOW_CONNECTIONS" | "IS_TEMPLATE" => {
+                if !(val_key(p) is "TRUE" | "FALSE" | "ON" | "OFF" | "0" | "1" | "YES" | "NO") {
+                    fail val_expected(p, "boolean value")
+                }
+                p.i += 1
+            },
+            _ => val_ident(mut p)?,
+        }
+    }
+    if required && start == p.i { fail val_expected(p, "database option") }
+}

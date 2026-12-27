@@ -1,0 +1,226 @@
+namespace flowscope
+
+test "CV13 checks just the final WITH, anchoring set expressions and SELECT clauses separately" {
+    let options = r#"{"convention.last_select_star":{"force_enable":true}}"#
+    let code = "LINT_CV_013"
+    let cte = "WITH c AS (SELECT id FROM t)"
+    for tail in ["SELECT * FROM c", "SELECT c.* FROM c", "SELECT id FROM c; SELECT id FROM t"] {
+        assert lint_test_findings("$cte $tail", "ansi", code, options)?.is_empty()
+    }
+    for tail in ["SELECT id FROM c", "SELECT DISTINCT * FROM c", "SELECT * FROM c ORDER BY id", "SELECT *, id FROM c"] {
+        let sql = "SELECT 'λ'; $cte $tail;"
+        let issues = lint_test_findings(sql, "ansi", code, options)?
+        let start = sql.find(tail)?
+        assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+        assert issues[0].span == .Some(Span { start, end: start + tail.find(" FROM")? })
+        assert issues[0].autofix.is_none()
+    }
+    let set_sql = "$cte SELECT * FROM c UNION SELECT * FROM other"
+    let set_issues = lint_test_findings("$set_sql;", "ansi", code, options)?
+    assert set_issues.len() == 1 && set_issues[0].span == .Some(Span { start: 0, end: set_sql.len() })
+    let into = "$cte SELECT * INTO report FROM c"
+    let flagged = lint_test_findings(into, "postgres", code, options)?
+    assert flagged.len() == 1
+    assert flagged[0].span == .Some(Span { start: into.find("SELECT *")?, end: into.find(" INTO")? })
+    for dialect in ["oracle", "mssql"] {
+        assert lint_test_findings("$cte SELECT id FROM c", dialect, code, options)?.is_empty()
+    }
+}
+
+test "CV13 distinguishes trailing hash comments from a later statement" {
+    let sql = "WITH c AS (SELECT 1 AS x) SELECT x FROM c;"
+    let code = "LINT_CV_013"
+    let options = r#"{"CV13":{"force_enable":true}}"#
+    let last = lint_test_findings("$sql # last statement\n# footer\n", "ansi", code, options)?
+    assert last.len() == 1
+    assert last[0].span == .Some(Span { start: sql.find("SELECT x")?, end: sql.find(" FROM")? })
+    assert lint_test_findings("$sql SELECT 1;", "ansi", code, options)?.is_empty()
+}
+
+test "CV13 includes an implicit INTO label in the projection" {
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let cte = "WITH c AS (SELECT x FROM t)"
+    for dialect in ["ansi", "databricks", "db2", "soql", "teradata"] {
+        for item in ["x into", "x, y into, z", "c.* into"] {
+            let sql = "$cte SELECT $item FROM c"
+            let issues = lint_source(sql, dialect, config, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+            assert issues[0].span == .Some(Span { start: cte.len() + 1, end: sql.rfind(" FROM")? })
+        }
+    }
+}
+
+test "CV13 uses the dialect WITH grammar for optional AS, scalar bindings and locking modifiers" {
+    let code = "LINT_CV_013"
+    let options = r#"{"CV13":{"force_enable":true}}"#
+    for (dialect, prefix, keyword) in [
+        ("ansi", "WITH c (SELECT a FROM t)", "SELECT"),
+        ("clickhouse", "WITH 1 AS x", "SELECT"),
+        ("teradata", "LOCKING VIEW v FOR EXCLUSIVE WITH c AS (SELECT a FROM v)", "SELECT"),
+        ("teradata", "LOCK ROW FOR ACCESS WITH c AS (SELECT a FROM v)", "SEL"),
+    ] {
+        let sql = "$prefix $keyword a FROM c"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1
+        assert issues[0].span == .Some(Span { start: prefix.len() + 1, end: sql.rfind(" FROM")? })
+        assert lint_test_findings("$prefix $keyword * FROM c", dialect, code, options)?.is_empty()
+    }
+    let compound = "LOCKING VIEW v FOR EXCLUSIVE WITH c AS (SELECT a FROM v) SELECT a FROM c UNION SELECT a FROM c"
+    let issues = lint_test_findings(compound, "teradata", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: compound.len() })
+}
+
+test "CV13 distinguishes source modifiers from statements that transform or redirect results" {
+    let code = "LINT_CV_013"
+    let options = r#"{"CV13":{"force_enable":true}}"#
+    let cte = "WITH c AS (SELECT x FROM t)"
+    for (dialect, tail) in [
+        ("bigquery", "SELECT * FROM c FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP()"),
+        ("trino", "SELECT * FROM c FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 00:00:00'"),
+        ("sparksql", "SELECT * FROM c LATERAL VIEW explode(x) t AS id"),
+        ("duckdb", "SELECT * FROM c USING SAMPLE 0.5"),
+        ("duckdb", "FROM c SELECT *"),
+    ] {
+        assert lint_test_findings("$cte $tail", dialect, code, options)?.is_empty()
+    }
+    for (dialect, tail, anchor) in [
+        ("duckdb", "FROM c SELECT x", "SELECT x"),
+        ("duckdb", "FROM c SELECT * WHERE x>1", "SELECT *"),
+        ("duckdb", "FROM c", "FROM c"),
+        ("mysql", "SELECT * FROM c INTO OUTFILE 'report'", "SELECT *"),
+        ("clickhouse", "SELECT * FROM c FORMAT JSON", "SELECT *"),
+        ("clickhouse", "SELECT * FROM c SETTINGS max_threads=2", "SELECT *"),
+        ("postgres", "SELECT * FROM c FOR UPDATE", "SELECT *"),
+    ] {
+        let sql = "$cte $tail"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind(anchor)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + anchor.len() })
+    }
+}
+
+test "CV13 keeps split DuckDB parameter names inside the SELECT clause" {
+    let options = r#"{"CV13":{"force_enable":true}}"#
+    let code = "LINT_CV_013"
+    let cte = "WITH c AS (SELECT 1 AS x)"
+    for item in [r"$ /* λ */ into AS id", r"$ distinct", r"$ /* keep */ from + x", "? 1 AS id"] {
+        let sql = "$cte SELECT $item FROM c"
+        assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+        let issues = lint_test_findings(sql, "duckdb", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: cte.len() + 1, end: sql.rfind(" FROM")? })
+        assert lint_test_findings("$sql -- noqa: CV13", "duckdb", code, options)?.is_empty()
+    }
+    let sql = "$cte SELECT x, FROM c"
+    let issues = lint_test_findings(sql, "ansi", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: cte.len() + 1, end: sql.find(",")? + 1 })
+}
+
+test "CV13 finds the DuckDB projection after table functions and distinguishes MINUS from an alias" {
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let cte = "WITH c AS (SELECT x FROM t)"
+    for source in [
+        "c sort", "c AS minus", "VALUES(1) minus", "f(SELECT x FROM t)", "f(SELECT 1), VALUES(1) minus",
+        "c sort, d AS minus", "c sort, d.minus", "c sort, VALUES(1) minus", "VALUES (1) AS x(id) AS y(k)",
+        "VALUES(1) t AS minus", "c JOIN d ON c.x=d.x, VALUES(1) t sort",
+        "c sort, f(SELECT 1)", "f(1) over", "f(1) over(k)", "c, SUM(c.x) OVER (ORDER BY x)",
+    ] {
+        assert lint_source("$cte FROM $source SELECT *", "duckdb", config, .None).is_empty()
+    }
+    let named = "$cte FROM c sort, SUM(c.x) OVER w SELECT * WINDOW w AS (ORDER BY x)"
+    assert lint_source(named, "duckdb", config, .None).is_empty()
+    for source in ["c", "(VALUES(1))", "f(SELECT x FROM t)"] {
+        let sql = "$cte FROM $source MINUS SELECT *"
+        let issues = lint_source(sql, "duckdb", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start: 0, end: sql.len() })
+    }
+    let from = "FROM c, f(SELECT x FROM t)"
+    for (tail, anchor) in [
+        (from.clone(), from.clone()), ("$from SELECT x", "SELECT x"), ("$from SELECT * ORDER BY x", "SELECT *"),
+        ("FROM VALUES(1) t AS minus SELECT x", "SELECT x"),
+        ("FROM VALUES (1) AS x(id) AS y(k) SELECT * LIMIT 1", "SELECT *"),
+        ("FROM c, SUM(c.x) OVER w SELECT x WINDOW w AS (ORDER BY x)", "SELECT x"),
+    ] {
+        let sql = "$cte $tail"
+        let issues = lint_source(sql, "duckdb", config, .None)
+        let start = sql.rfind(anchor)?
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start, end: start + anchor.len() })
+    }
+}
+
+test "CV13 separates a DuckDB clause argument from a surrounding set" {
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let cte = "WITH c AS (SELECT x FROM t)"
+    for tail in [
+        "SELECT * FROM c QUALIFY FROM t SELECT 1 UNION ALL SELECT 2",
+        "FROM c QUALIFY FROM t UNION SELECT *",
+        "FROM c SELECT * QUALIFY SELECT x MINUS SELECT *",
+    ] {
+        let sql = "$cte $tail"
+        let issues = lint_source(sql, "duckdb", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start: 0, end: sql.len() })
+    }
+    for (tail, anchor) in [
+        ("SELECT * FROM c LIMIT SELECT *", "SELECT *"),
+        ("SELECT * FROM c OFFSET SELECT *", "SELECT *"),
+        ("FROM c LIMIT SELECT *", "FROM c LIMIT SELECT *"),
+        ("FROM c QUALIFY SELECT *", "FROM c QUALIFY SELECT *"),
+    ] {
+        let issues = lint_source("$cte $tail", "duckdb", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start: cte.len() + 1, end: cte.len() + 1 + anchor.len() })
+    }
+}
+
+test "CV13 distinguishes a wildcard target from a whole-row expression or a label" {
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let cte = "WITH c AS (SELECT x, y FROM t)"
+    for (dialect, item) in [
+        ("ansi", "c.* + x"), ("postgres", "c.*::int"), ("duckdb", "c.* AS z"),
+        ("sparksql", "c.* AS (a,b)"), ("duckdb", "* COLUMNS('x')"), ("ansi", "x AS into"),
+        ("exasol", "x WITH INVALID PRIMARY KEY (x)"),
+    ] {
+        let sql = "$cte SELECT $item FROM c"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start: cte.len() + 1, end: sql.rfind(" FROM")? })
+    }
+    for (dialect, item) in [
+        ("bigquery", "c.* EXCEPT (x)"), ("duckdb", "c.* EXCLUDE (x)"),
+        ("snowflake", "* REPLACE (1 AS x)"), ("sparksql", "c.* EXCEPT (x)"),
+        ("exasol", "* WITH INVALID UNIQUE (x, y)"),
+    ] {
+        assert lint_source("$cte SELECT $item FROM c", dialect, config, .None).is_empty()
+    }
+}
+
+test "CV13 recognizes lint-only table sources and scopes ordering on inline VALUES" {
+    let config = lint_test_selection("LINT_CV_013", r#"{"CV13":{"force_enable":true}}"#)?
+    let cte = "WITH c AS (SELECT x FROM t)"
+    for (dialect, source) in [
+        ("mysql", "(SELECT 1)"), ("mariadb", "c JOIN (SELECT 1) ON 1=1"),
+        ("bigquery", "VALUE (1) AS v(x)"), ("postgres", "VALUES (1) AS x ORDER BY x"),
+        ("sparksql", "VALUES (1) AS x LIMIT 2"), ("databricks", "VALUES x,y ORDER BY x"), ("snowflake", "c WINDOW w AS (ORDER BY x)"),
+        ("ansi", "(SELECT x FROM c) prewhere"), ("db2", "VALUES (1) ORDER BY 1"), ("db2", "VALUES (1) LIMIT 1"),
+        ("db2", "VALUES (1) ORDER BY x OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"), ("db2", "VALUES LIMIT 2"),
+        ("db2", "VALUES WHERE 1=1"), ("db2", "VALUES WITH UR"),
+    ] {
+        assert lint_source("$cte SELECT * FROM $source", dialect, config, .None).is_empty()
+    }
+    for (dialect, source) in [
+        ("mysql", "(SELECT 1) ORDER BY x"), ("postgres", "(VALUES (1)) AS x(k) ORDER BY x"),
+        ("postgres", "VALUES (1),c ORDER BY x"), ("ansi", "VALUES (1) AS x LIMIT 2"), ("postgres", "VALUES (1) AS x WHERE x > 0"),
+        ("db2", "VALUES (1) x LIMIT 1"), ("db2", "VALUES ORDER BY x"),
+        ("db2", "VALUES (1) AS x FETCH FIRST 1 ROW ONLY"), ("exasol", "VALUES (1) LIMIT 1"),
+        ("postgres", "VALUES (1) x y LIMIT 1"), ("redshift", "VALUES (1) AS x(id) AS y(k) ORDER BY k"),
+        ("sparksql", "VALUES (1) x AS y ORDER BY 1"),
+        ("duckdb", "c LIMIT FROM d SELECT id"), ("snowflake", "c WINDOW w AS (ORDER BY x) ORDER BY x"),
+    ] {
+        let sql = "$cte SELECT * FROM $source"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_013"
+        assert issues[0].span == .Some(Span { start: cte.len() + 1, end: cte.len() + 9 })
+    }
+}

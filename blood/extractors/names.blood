@@ -13,9 +13,14 @@ priv fn extract_delimited(s: ParsedStatement, i: u64) -> str {
 priv fn extract_object(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) -> u64 {
     let t = s.tokens
     // Follow the grammar through hyphenated names and omitted schemas.
-    let p = extract_cursor(s, start, end)
-    if (try val_table_name(mut p)).is_err() { return start }
-    let next = p.i
+    let p = extract_cursor(s, start, rel_name_limit(t, start, end, s.dialect))
+    if (try val_table_name(mut p, true)).is_err() { return start }
+    let next = if s.dialect == "oracle" { rel_oracle_link_end(t, p.i, end) } else { p.i }
+    if s.dialect == "clickhouse" && rel_click_parameter(t, start, next) { return next }
+    if dialect_family(s.dialect) == "databricks" {
+        if rel_spark_name(t, start, next, s.dialect) is .Some(name) { tables.push(move name) }
+        return next
+    }
     let name = ""
     let i = start
     while i < next {
@@ -24,6 +29,11 @@ priv fn extract_object(s: ParsedStatement, start: u64, end: u64, mut tables: Vec
             let after = extract_after_group(t, i, next)
             name.push(format_sql(t, i, after, s.dialect))
             i = after
+            continue
+        }
+        if t[i].kind == "quoted" && val_unicode_token(t[i], s.dialect) {
+            name.push(rel_unicode_identifier(t, i, s.dialect))
+            i = expr_identifier_end(t, i, next, s.dialect)
             continue
         }
         if t[i].kind is "quoted" | "string" {

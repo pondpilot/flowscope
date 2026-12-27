@@ -1,0 +1,123 @@
+namespace flowscope
+
+// Qualified functions, columns, wildcards and tables have different
+// spacing policies. Reuse identifier roles only when configured, so
+// ordinary spacing needs no additional name-resolution pass.
+priv fn lt_reference_roles(t: [Token], dialect: str, styles: Map<str, LtStyle>) -> Vec<CpRole> {
+    if !t.is_empty() && dialect != "generic" {
+        for key in styles.keys_view() {
+            if key is "dot" | "function_name" | "object_reference" | "column_reference" |
+                "table_reference" | "view_reference" | "wildcard_identifier" | "semi_structured_expression" {
+                return cp_identifier_roles(t, dialect)
+            }
+        }
+    }
+    []
+}
+
+// A new name and a reference can have the same capitalization policy.
+// Layout distinguishes the INSERT target from its column list, and
+// column declarations from constraint references in CREATE TABLE.
+priv fn lt_reference_kind(t: [Token], i: u64, dialect: str, ctx: LtNameContext, role: CpRole) -> view str {
+    if role == .Reference { return "column_reference" }
+    if !ctx.query && ctx.open > 0 && (t[i - 1].text is "(" | ",") {
+        if role == .Name && t[ctx.open].depth == 0 && (t[0].upper is "INSERT" | "REPLACE" | "WITH") {
+            return "column_reference"
+        }
+        if lt_create_subject(t) == "TABLE" {
+            let owner = t[ctx.open - 1].upper
+            if owner == "KEY" && ctx.open >= 2 && t[ctx.open - 2].word("FOREIGN") { return "column_reference" }
+            if dialect_family(dialect) != "mssql" && (owner == "UNIQUE" ||
+                (owner == "KEY" && ctx.open >= 2 && t[ctx.open - 2].word("PRIMARY"))) { return "column_reference" }
+            if t[ctx.open].depth == 0 && (role is .Name | .ColumnAlias) {
+                if dialect is "duckdb" | "sparksql" | "databricks" | "redshift" | "teradata" | "greenplum" {
+                    return "column_reference"
+                }
+                return ""
+            }
+        }
+    }
+    if role != .Name { return "" }
+    if t[i - 1].word("VIEW") {
+        if dialect_family(dialect) == "mssql" { return "object_reference" }
+        if dialect == "exasol" { return "view_reference" }
+    }
+    if (dialect is "mysql" | "mariadb") && t[i - 1].word("REFERENCES") { return "column_reference" }
+    "table_reference"
+}
+
+@derive(Copy)
+priv struct LtReference {
+    priv end: u64 = 0
+    priv accessor: u64 = 0
+    priv style: LtStyle = LtStyle {}
+}
+
+// With a detached period, e.g. "a.b . c.d", these dialects parse
+// "a.b" as a column and ". c.d" as a separate field accessor. The
+// break before the first period is outside both spacing_within policies.
+priv fn lt_reference_accessor(t: [Token], start: u64, end: u64, dialect: str) -> u64 {
+    if !(dialect is "postgres" | "greenplum" | "redshift" | "duckdb" | "sparksql" | "databricks" |
+        "trino" | "bigquery" | "snowflake") { return end }
+    let dot = start + 1
+    while dot + 1 < end {
+        if t[dot - 1].end < t[dot].start || t[dot].end < t[dot + 1].start { return dot }
+        dot += 2
+    }
+    end
+}
+
+priv fn lt_reference_at(t: [Token], i: u64, dialect: str, ctx: LtNameContext, role: CpRole,
+                        styles: Map<str, LtStyle>) -> LtReference {
+    let star = t[i].text == "*" && t[i - 1].text != "(" && !lt_infix_operator(t, i)
+    if !star && !t[i].ident() { return LtReference {} }
+    let end = cp_path_end(t, i)
+    let kind: view str = if star { "wildcard_identifier" }
+        else if end + 1 < t.len() && t[end].text == "." && t[end + 1].text == "*" {
+            // Oracle parses a detached star as an expression. The dot
+            // still touches on each side but the gap need not be inline.
+            if dialect == "oracle" && t[end].end < t[end + 1].start {
+                return LtReference {
+                    end: end + 2, accessor: end + 2, style: LtStyle { within: .Some(.Single) }
+                }
+            }
+            end += 2
+            "wildcard_identifier"
+        } else if end < t.len() && t[end].text == "(" && lt_detached_name(t, end - 1, dialect, ctx) {
+            if dialect == "oracle" { "object_reference" } else { "column_reference" }
+        } else if end < t.len() && t[end].text == "(" && lt_bracket_role(t, end - 1, dialect, ctx) == .Call {
+            "function_name"
+        } else { lt_reference_kind(t, i, dialect, ctx, role) }
+    if kind.is_empty() { return LtReference { end, accessor: end } }
+    let style = styles.lookup(kind) ?? LtStyle {}
+    if kind != "function_name" && styles.lookup("object_reference") is .Some(parent) {
+        if style.before.is_none() { style.before = parent.before }
+        if style.after.is_none() { style.after = parent.after }
+        if style.within.is_none() { style.within = parent.within }
+    }
+    let accessor = if kind == "column_reference" { lt_reference_accessor(t, i, end, dialect) } else { end }
+    LtReference { end, accessor, style }
+}
+
+// Scan each dotted chain once. Return only the sides that actually
+// meet at this gap. A function's first qualifier owns spacing_before,
+// its last name owns spacing_after, and the periods are internal.
+priv fn lt_reference_gap(t: [Token], i: u64, dialect: str, ctx: LtNameContext, role: CpRole,
+                         styles: Map<str, LtStyle>, mut current: LtReference) -> LtStyle {
+    let gap = LtStyle {}
+    if i == current.accessor { gap.after = current.style.after }
+    if i >= current.end {
+        if i == current.end && current.accessor < i {
+            gap.after = (styles.lookup("semi_structured_expression") ?? LtStyle {}).after
+        }
+        current = lt_reference_at(t, i, dialect, ctx, role, styles)
+        gap.before = current.style.before
+    } else if i == current.accessor {
+        gap.within = .Some(.Single)
+    } else if i > current.accessor {
+        gap.within = .Some((styles.lookup("semi_structured_expression") ?? LtStyle {}).within ?? .Join)
+    } else {
+        gap.within = .Some(current.style.within ?? .Join)
+    }
+    gap
+}

@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "T-SQL procedure numbers use the same whitespace during splitting and validation" {
+    for dialect in ["mssql", "fabric"] {
+        for gap in ["\u{0}", "\u{1f}", "\u{200b}", "\t\u{200b} "] {
+            let sql = "EXEC db..p;${gap}2 @v; SELECT 1"
+            let parts = parse_sql_with_dialect(sql, dialect)?
+            assert parts.len() == 2 && statement_spans(sql, dialect) == [parts[0].span, parts[1].span]
+            assert parse_sql_with_dialect("CREATE PROC dbo.p;${gap}2 AS SELECT 1", dialect)?.len() == 1
+            assert (try parse_sql_with_dialect("EXEC p;${gap}\n2", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL procedure numbers, arguments and result sets have independent boundaries" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "EXEC dbo.ProcTestDefaults;1 DEFAULT, 'I', @p3=DEFAULT",
+            "EXECUTE @rc = db..p; 2 @x, @y = @out OUTPUT WITH RECOMPILE, RESULT SETS UNDEFINED",
+            "EXECUTE OPENDATASOURCE('P','C').server1.db.dbo.proc1 @a = 1, @b = @result OUT",
+            "EXEC ..p @v=0xFF, @s=N'abc', @n=-2.5, @d={d '2026-01-01'}",
+            "EXEC p WITH RESULT SETS (AS OBJECT server1.db.dbo.t, (c1 INT NULL), AS FOR XML, AS TYPE dbo.t)",
+            "EXEC p WITH RESULT SETS NONE, RECOMPILE",
+            "EXEC p WITH RESULT SETS ((a NVARCHAR(50) COLLATE Latin1_General_BIN2 NOT NULL))",
+            "EXEC ('SELECT ' + @col, 5, @v OUTPUT) AS LOGIN",
+            "EXECUTE (@sql + N' WHERE id=?', @id) AS USER='alice' AT server1 WITH RESULT SETS NONE",
+            "EXEC AS CALLER WITH NO REVERT", "EXEC AS USER = @v WITH COOKIE INTO @cookie",
+            "DECLARE @t1 AS INT = -10 + 1, @t2 AS VARCHAR(12) = 'aaa', @t3 AS CURSOR = 'bbb'",
+            "sp_grantdbaccess 'domain_name'", "db..p;2 DEFAULT", "...p -1", "@p 2",
+            "dbo.p {d '2000-01-01'}"
+        ] {
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1
+        }
+        let batch = "DECLARE @c CURSOR, @i INT; SET @c = CURSOR LOCAL FOR SELECT x FROM src"
+        let parts = parse_sql_with_dialect(batch, dialect)?
+        assert parts.len() == 2 && parts[1].kind == "SET"
+        for sql in [
+            "SELECT 1; sp_do_it 2", "EXEC AS USER = DEFAULT", "EXEC OPENDATASOURCE('P','C').'query'",
+            "EXEC p;1.5", "EXEC p;1E", "EXEC p;2147483648", "EXEC p;/*gap*/1", "EXEC @proc;2", "EXEC p;\n1",
+            "EXEC p @x=1, 2", "EXEC p 1+2", "EXEC p 1 OUTPUT", "EXEC p @x = DEFAULT OUT", "EXEC p GETDATE()",
+            "EXEC (@sql + 1)", "EXEC ('abc', 1 OUTPUT)", "EXEC (@s) AS LOGIN = @user",
+            "EXEC p WITH RESULT SETS NONE, RESULT SETS NONE", "EXEC p WITH RECOMPILE, RECOMPILE",
+            "EXEC p WITH RESULT SETS (AS FOR JSON)", "EXEC p WITH RESULT SETS ((a INT DEFAULT 1))",
+            "EXEC p WITH RESULT SETS ((TIMESTAMP))",
+            "EXEC p WITH RESULT SETS ((a VARCHAR(8) COLLATE [foo]))",
+            "INSERT BULK t (a CHAR(4) COLLATE [foo])",
+            "EXEC p WITH RESULT SETS (AS TYPE)", "EXEC p WITH RESULT SETS (AS OBJECT a.b.c.d.e)",
+            "EXECUTE AS USER = 'u' WITH COOKIE INTO x", "DECLARE @c CURSOR FOR SELECT 1"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL lint accepts SQLFluff cursor declarations and procedure arguments" {
+    for sql in [
+        "EXECUTE test @in1 = 100, @in2",
+        "EXEC p @a = GETDATE(), @flag = CASE WHEN b=b THEN 1 ELSE 0 END",
+        "EXEC (@sql, 1+2, 5 OUTPUT)",
+        "EXEC p (SELECT x FROM t), @x", "EXEC p (1+2) OUTPUT", "EXEC p @a 2",
+        "DECLARE @db_cursor CURSOR LOCAL FORWARD_ONLY FAST_FORWARD TYPE_WARNING FOR SELECT i FROM t",
+        "DECLARE @contact_cursor SCROLL CURSOR FOR SELECT name FROM contacts"
+    ] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+    for sql in ["EXEC test @in1 = 100,", "EXEC p @x =", "EXEC (@sql, )", "EXEC p @x = ?", "EXEC p ()"] {
+        assert fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}

@@ -1,0 +1,75 @@
+namespace flowscope
+
+// Every connection option has a typed value. A reference to another
+// connection or secret is an object name, never a string to interpret.
+priv fn val_materialize_secret_value(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "=")
+    if val_take(mut p, "SECRET") {
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "secret name") }
+        val_name(mut p)?
+    } else { val_comment_value(mut p)? }
+}
+
+priv fn val_materialize_route(mut p: ValParser) -> bool fails { ValError } {
+    if !val_pair(mut p, "AWS", "PRIVATELINK") && !val_pair(mut p, "SSH", "TUNNEL") { return false }
+    let _ = val_take(mut p, "=")
+    val_name(mut p)?
+    true
+}
+
+priv fn val_materialize_broker(mut p: ValParser) fails { ValError } {
+    val_comment_value(mut p)?
+    if val_take(mut p, "USING") && !val_materialize_route(mut p)? {
+        fail val_expected(p, "AWS PRIVATELINK or SSH TUNNEL")
+    }
+}
+
+priv fn val_materialize_connection(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_need(mut p, "TO")?
+    let kind = val_key(p).to_owned()
+    if !val_pair(mut p, "AWS", "PRIVATELINK") && !val_triple(mut p, "CONFLUENT", "SCHEMA", "REGISTRY") &&
+        !val_pair(mut p, "SSH", "TUNNEL") && !val_take(mut p, "KAFKA") && !val_take(mut p, "POSTGRES") &&
+        !val_take(mut p, "MYSQL") { fail val_expected(p, "connection type") }
+    val_need(mut p, "(")?
+    loop {
+        if kind == "AWS" && val_pair(mut p, "SERVICE", "NAME") {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else if kind == "AWS" && val_pair(mut p, "AVAILABILITY", "ZONES") {
+            let _ = val_take(mut p, "=")
+            val_materialize_strings(mut p)?
+        } else if kind == "KAFKA" && val_take(mut p, "BROKERS") {
+            let _ = val_take(mut p, "=")
+            val_need(mut p, "(")?
+            val_materialize_broker(mut p)?
+            while val_take(mut p, ",") { val_materialize_broker(mut p)? }
+            val_need(mut p, ")")?
+        } else if kind == "KAFKA" && val_take(mut p, "BROKER") {
+            let _ = val_take(mut p, "=")
+            val_materialize_broker(mut p)?
+        } else if kind == "KAFKA" && val_take(mut p, "SASL") {
+            if !(val_key(p) is "MECHANISMS" | "USERNAME" | "PASSWORD") { fail val_expected(p, "SASL option") }
+            p.i += 1
+            val_materialize_secret_value(mut p)?
+        } else if kind == "KAFKA" && (val_pair(mut p, "SECURITY", "PROTOCOL") || val_pair(mut p, "PROGRESS", "TOPIC")) {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else if (kind is "POSTGRES" | "MYSQL" | "SSH") && val_take(mut p, "PORT") {
+            let _ = val_take(mut p, "=")
+            val_uint(mut p)?
+        } else if (kind is "POSTGRES" | "MYSQL" | "SSH") && (val_take(mut p, "HOST") ||
+            val_take(mut p, "USER") || val_take(mut p, "DATABASE")) { val_materialize_secret_value(mut p)? }
+        else if kind == "CONFLUENT" && (val_take(mut p, "URL") || val_take(mut p, "USERNAME")) {
+            val_materialize_secret_value(mut p)?
+        } else if kind != "AWS" && val_take(mut p, "PASSWORD") { val_materialize_secret_value(mut p)? }
+        else if kind != "AWS" && val_take(mut p, "SSL") {
+            if val_take(mut p, "CERTIFICATE") { let _ = val_take(mut p, "AUTHORITY") }
+            else if !val_take(mut p, "KEY") { val_need(mut p, "MODE")? }
+            val_materialize_secret_value(mut p)?
+        } else if kind == "AWS" || !val_materialize_route(mut p)? { fail val_expected(p, "connection option") }
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}

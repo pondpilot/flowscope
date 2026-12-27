@@ -1,0 +1,178 @@
+namespace flowscope
+
+// A pipe reads the preceding result as $1, the one before that as $2,
+// and so on. A fresh query cursor keeps those bindings and any failed
+// subquery probes local to the current stage of this statement.
+priv fn val_snow_result_chain(mut p: ValParser) fails { ValError } {
+    let results: u64 = 0
+    while val_take(mut p, "->>") {
+        if !(val_key(p) is "SELECT" | "WITH") { fail val_expected(p, "query after ->>") }
+        results += 1
+        let query = ValParser {
+            t: p.t, sql: p.sql, dialect: p.dialect, i: p.i, level: p.level, snow_pipe: results
+        }
+        val_query(mut query)?
+        p.i = query.i
+    }
+}
+
+priv fn val_snow_pipe_source(mut p: ValParser) fails { ValError } {
+    let text = p.t[p.i].text
+    let index: Option<u64> = try std.num.parse_u64(text[1..])
+    let n = index ?? 0
+    if n == 0 || n > p.snow_pipe { fail val_expected(p, "a prior pipe result") }
+    p.i += 1
+}
+
+// DCM resources reuse the object definitions and query bodies of CREATE.
+priv fn val_snow_define(p: ValParser) -> bool {
+    let kind = val_next(p)
+    let next = val_at(p.t, p.i + 2)
+    match kind {
+        "APPLICATION" => next == "ROLE",
+        "AUTHENTICATION" => next == "POLICY",
+        "DYNAMIC" => next == "TABLE",
+        "FILE" => next == "FORMAT",
+        "SECURE" => next is "PROCEDURE" | "FUNCTION" | "VIEW",
+        "DATABASE" | "FUNCTION" | "PIPE" | "PROCEDURE" | "ROLE" | "SCHEMA" | "STAGE" | "STREAM" |
+        "TABLE" | "TAG" | "TASK" | "VIEW" | "WAREHOUSE" => true,
+        _ => false,
+    }
+}
+
+priv fn val_snow_undrop(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let snapshot = val_take(mut p, "SNAPSHOT")
+    if !snapshot {
+        if val_key(p) is "ACCOUNT" | "DATABASE" | "SCHEMA" | "TABLE" | "NOTEBOOK" | "STREAMLIT" | "TAG" |
+            "TYPE" { p.i += 1 }
+        else if !val_pair(mut p, "DYNAMIC", "TABLE") && !val_pair(mut p, "ICEBERG", "TABLE") &&
+            !val_pair(mut p, "EXTERNAL", "VOLUME") { fail val_expected(p, "UNDROP object type") }
+    }
+    val_name(mut p)?
+    if snapshot && val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+}
+
+priv fn val_snow_attach_metric(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    val_need(mut p, "METRIC")?
+    val_need(mut p, "FUNCTION")?
+    val_name(mut p)?
+    val_need(mut p, "TO")?
+    if !val_take(mut p, "VIEW") {
+        let _ = val_take(mut p, "DYNAMIC")
+        val_need(mut p, "TABLE")?
+    }
+    val_name(mut p)?
+    val_snow_metric_inputs(mut p)?
+    if val_matches(p, "EXPECTATION") { val_snow_metric_expectations(mut p, false)? }
+    if val_triple(mut p, "EXECUTE", "AS", "ROLE") { val_ident(mut p)? }
+}
+
+priv fn val_snow_describe(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    p.i += 1
+    if val_take(mut p, "RESULT") {
+        if val_take(mut p, "LAST_QUERY_ID") {
+            val_need(mut p, "(")?
+            if !val_matches(p, ")") { val_ddl_number(mut p)? }
+            val_need(mut p, ")")?
+        } else { val_snow_string_parameter(mut p)? }
+        return true
+    }
+    let routine = val_take(mut p, "FUNCTION") || val_take(mut p, "PROCEDURE")
+    let table = !routine && (val_take(mut p, "TABLE") || val_pair(mut p, "EXTERNAL", "TABLE") ||
+        val_pair(mut p, "EVENT", "TABLE") || val_pair(mut p, "ICEBERG", "TABLE") ||
+        val_pair(mut p, "DYNAMIC", "TABLE") || val_pair(mut p, "HYBRID", "TABLE"))
+    if !routine && !table && !val_snow_object_reference_kind(mut p) && !val_pair(mut p, "APPLICATION", "PACKAGE") &&
+        !val_pair(mut p, "MATERIALIZED", "VIEW") && !val_pair(mut p, "SEMANTIC", "VIEW") {
+        if !(val_key(p) is "USER" | "DATABASE" | "SCHEMA" | "VIEW" | "SEQUENCE" | "STAGE" | "MODEL" | "TYPE") {
+            p.i = start
+            return false
+        }
+        p.i += 1
+    }
+    val_name(mut p)?
+    if routine { val_grant_signature(mut p)? }
+    if table && val_take(mut p, "TYPE") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "COLUMNS") { val_need(mut p, "STAGE")? }
+    }
+    true
+}
+
+priv fn val_snow_dbt_project(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+    if val_take(mut p, "FROM") { val_need(mut p, "WORKSPACE")? }
+    if val_next_is(p, "=") { fail val_expected(p, "project name") }
+    val_name(mut p)?
+    let seen = Set.new<str>()
+    while val_key(p) is "ARGS" | "DBT_VERSION" | "EXTERNAL_ACCESS_INTEGRATIONS" | "ENVIRONMENT" |
+        "WRITEBACK" | "ENV_VARS" | "IMPORTS" | "PROJECT_ROOT" {
+        let option = val_key(p).to_owned()
+        if !seen.insert(option.clone()) { fail val_expected(p, "distinct project option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        match option {
+            "WRITEBACK" => val_snow_boolean(mut p)?,
+            "EXTERNAL_ACCESS_INTEGRATIONS" => val_names(mut p)?,
+            "ENV_VARS" | "IMPORTS" => {
+                val_need(mut p, "(")?
+                loop {
+                    if option == "ENV_VARS" {
+                        val_comment_value(mut p)?
+                        val_need(mut p, "=")?
+                    } else {
+                        if val_kind(p, "word") && val_key(p).starts_with("SYSTEM$") && val_next_is(p, "(") {
+                            p.i += 1
+                            val_arguments(mut p)?
+                        } else { val_snow_string_parameter(mut p)? }
+                        val_need(mut p, "AS")?
+                    }
+                    val_snow_string_parameter(mut p)?
+                    if !val_take(mut p, ",") { break }
+                }
+                val_need(mut p, ")")?
+            },
+            _ => val_snow_string_parameter(mut p)?,
+        }
+    }
+}
+
+priv fn val_snow_local_file(mut p: ValParser) fails { ValError } {
+    let raw = val_key(p)
+    if !val_kind(p, "string") || !((raw.starts_with("FILE://") && raw.len() > 7) ||
+        (raw.starts_with("'FILE://") && raw.len() > 9)) { fail val_expected(p, "file:// location") }
+    p.i += 1
+}
+
+priv fn val_snow_transfer(mut p: ValParser) fails { ValError } {
+    let put = val_matches(p, "PUT")
+    p.i += 1
+    if put { val_snow_local_file(mut p)? }
+    if val_matches(p, "@") { val_stage(mut p)? }
+    else if val_kind(p, "string") && val_key(p).starts_with("'@") && val_key(p).len() > 3 { p.i += 1 }
+    else { fail val_expected(p, "stage location") }
+    if !put { val_snow_local_file(mut p)? }
+    let seen = Set.new<str>()
+    while p.i < p.t.len() && !val_matches(p, ";") {
+        let option = val_key(p).to_owned()
+        if !seen.insert(option.clone()) { fail val_expected(p, "distinct transfer option") }
+        if !(option == "PARALLEL" || (!put && option == "PATTERN") || (put &&
+            (option is "AUTO_COMPRESS" | "OVERWRITE" | "SOURCE_COMPRESSION"))) {
+            fail val_expected(p, "transfer option")
+        }
+        p.i += 1
+        val_need(mut p, "=")?
+        match option {
+            "PATTERN" => val_snow_string_parameter(mut p)?,
+            "PARALLEL" => val_uint(mut p)?,
+            "SOURCE_COMPRESSION" => {
+                if !(unquote(val_key(p).to_owned()) is "AUTO_DETECT" | "GZIP" | "BZ2" | "BROTLI" |
+                    "ZSTD" | "DEFLATE" | "RAW_DEFLATE" | "NONE") { fail val_expected(p, "compression type") }
+                p.i += 1
+            },
+            _ => val_snow_boolean(mut p)?,
+        }
+    }
+}

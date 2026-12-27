@@ -1,0 +1,190 @@
+namespace flowscope
+
+priv fn val_teradata_table_prefix(mut p: ValParser) fails { ValError } {
+    let temporary = val_take(mut p, "VOLATILE") || val_pair(mut p, "GLOBAL", "TEMPORARY")
+    if !val_take(mut p, "SET") { let _ = val_take(mut p, "MULTISET") }
+    if !temporary && !val_take(mut p, "VOLATILE") { let _ = val_pair(mut p, "GLOBAL", "TEMPORARY") }
+    val_need(mut p, "TABLE")?
+}
+
+priv fn val_teradata_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "FORMAT") || val_take(mut p, "TITLE") { val_comment_value(mut p)? }
+    else if val_pair(mut p, "INLINE", "LENGTH") { val_uint(mut p)? }
+    else if (val_key(p) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC") ||
+        (val_matches(p, "NOT") && (val_next(p) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC")) {
+        val_teradata_character(mut p)?
+    }
+    else if val_take(mut p, "COMPRESS") {
+        if val_matches(p, "(") { val_ddl_exprs(mut p)? }
+        else if val_kind(p, "number") || val_kind(p, "string") || (val_key(p) is "+" | "-" | "NULL" | "DATE") {
+            val_subexpr(mut p, 20)?
+        }
+    } else { return false }
+    true
+}
+
+// Physical attributes occur before the column list. Each one has a leading
+// comma, including the first attribute immediately after the table name.
+priv fn val_teradata_attribute(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "FALLBACK") || val_matches(p, "LOG") ||
+        (val_matches(p, "NO") && (val_next(p) is "FALLBACK" | "LOG")) {
+        let _ = val_take(mut p, "NO")
+        if val_take(mut p, "FALLBACK") { let _ = val_take(mut p, "PROTECTION") }
+        else { val_need(mut p, "LOG")? }
+    } else if val_pair(mut p, "NO", "MERGEBLOCKRATIO") || val_pair(mut p, "DEFAULT", "MERGEBLOCKRATIO") {
+        return
+    } else if val_key(p) is "DEFAULT" | "MINIMUM" | "MAXIMUM" {
+        p.i += 1
+        val_need(mut p, "DATABLOCKSIZE")?
+    } else if val_take(mut p, "DATABLOCKSIZE") {
+        val_need(mut p, "=")?
+        val_uint(mut p)?
+        if val_key(p) is "BYTES" | "KBYTES" | "KILOBYTES" { p.i += 1 }
+    } else if val_take(mut p, "WITH") {
+        if val_pair(mut p, "JOURNAL", "TABLE") {
+            val_need(mut p, "=")?
+            val_name(mut p)?
+        } else {
+            let _ = val_take(mut p, "NO")
+            let _ = val_take(mut p, "CONCURRENT")
+            val_need(mut p, "ISOLATED")?
+            val_need(mut p, "LOADING")?
+            if val_take(mut p, "FOR") {
+                if !(val_key(p) is "ALL" | "INSERT" | "NONE") { fail val_expected(p, "ALL, INSERT or NONE") }
+                p.i += 1
+            }
+        }
+    } else if val_take(mut p, "CHECKSUM") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "ON") && !val_take(mut p, "OFF") { val_need(mut p, "DEFAULT")? }
+    } else if val_take(mut p, "MAP") {
+        val_need(mut p, "=")?
+        val_name(mut p)?
+    } else if val_take(mut p, "MERGEBLOCKRATIO") || val_take(mut p, "FREESPACE") {
+        val_need(mut p, "=")?
+        val_uint(mut p)?
+        let _ = val_take(mut p, "PERCENT")
+    } else if val_take(mut p, "BLOCKCOMPRESSION") {
+        val_need(mut p, "=")?
+        if !(val_key(p) is "ALWAYS" | "NEVER" | "DEFAULT" | "MANUAL" | "AUTOTEMP") {
+            fail val_expected(p, "block compression mode")
+        }
+        p.i += 1
+        // An AUTOTEMP schema precedes another table attribute or the table
+        // column list. A lone group is the table definition itself.
+        if p.t[p.i - 1].word("AUTOTEMP") && val_matches(p, "(") {
+            let end = p.i + 1
+            while end < p.t.len() && p.t[end].depth > p.t[p.i].depth { end += 1 }
+            if val_at(p.t, end + 1) is "(" | "," { val_columns(mut p)? }
+        }
+    } else if val_key(p) is "NO" | "DUAL" | "LOCAL" | "NOT" | "BEFORE" | "AFTER" | "JOURNAL" {
+        if val_key(p) is "NO" | "DUAL" | "LOCAL" { p.i += 1 }
+        else { let _ = val_pair(mut p, "NOT", "LOCAL") }
+        if !val_take(mut p, "BEFORE") { let _ = val_take(mut p, "AFTER") }
+        val_need(mut p, "JOURNAL")?
+    } else { fail val_expected(p, "Teradata table attribute") }
+}
+
+priv fn val_teradata_table(mut p: ValParser) -> bool fails { ValError } {
+    while val_take(mut p, ",") { val_teradata_attribute(mut p)? }
+    let aliases = val_ctas_columns(p)
+    if aliases { val_names(mut p)? }
+    else if val_matches(p, "(") { val_columns(mut p)? }
+    if val_take(mut p, "AS") {
+        if val_query_start(p) { return true }
+        val_table_name(mut p)?
+        if !val_matches(p, "WITH") { fail val_expected(p, "WITH [NO] DATA") }
+        val_teradata_tail(mut p, true)?
+        return false
+    }
+    if aliases { fail val_expected(p, "AS after column names") }
+    if val_take(mut p, "LIKE") { val_table_name(mut p)? }
+    if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    val_teradata_tail(mut p, false)?
+    false
+}
+
+// RANGE_N has its own BETWEEN grammar. The commas can introduce further
+// boundaries or the terminal NO RANGE and UNKNOWN buckets.
+priv fn val_teradata_partition(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "RANGE_N", "(") {
+        val_subexpr(mut p, 20)?
+        val_need(mut p, "BETWEEN")?
+        let upper = false
+        loop {
+            if !val_take(mut p, "*") { val_subexpr(mut p, 20)? }
+            if val_take(mut p, "AND") {
+                if !val_take(mut p, "*") { val_subexpr(mut p, 20)? }
+                if val_take(mut p, "EACH") { val_expr(mut p)? }
+                upper = true
+            }
+            if !val_take(mut p, ",") { break }
+            if val_pair(mut p, "NO", "RANGE") {
+                if val_take(mut p, "OR") || val_take(mut p, ",") { val_need(mut p, "UNKNOWN")? }
+                break
+            }
+            if val_take(mut p, "UNKNOWN") { break }
+        }
+        if !upper { fail val_expected(p, "AND and upper bound") }
+        val_need(mut p, ")")?
+    } else if val_pair(mut p, "CASE_N", "(") {
+        val_expr(mut p)?
+        while val_take(mut p, ",") {
+            if val_pair(mut p, "NO", "CASE") {
+                if val_take(mut p, "OR") || val_take(mut p, ",") { val_need(mut p, "UNKNOWN")? }
+                break
+            }
+            if val_take(mut p, "UNKNOWN") { break }
+            val_expr(mut p)?
+        }
+        val_need(mut p, ")")?
+    } else { val_expr(mut p)? }
+}
+
+priv fn val_teradata_tail(mut p: ValParser, as_table: bool) fails { ValError } {
+    if as_table && val_matches(p, "WITH") {
+        val_with_data(mut p)?
+        if val_take(mut p, "AND") {
+            let _ = val_take(mut p, "NO")
+            if !val_take(mut p, "STATS") && !val_take(mut p, "STAT") { val_need(mut p, "STATISTICS")? }
+        }
+    }
+    let primary = false
+    let partition = false
+    let comma = false
+    loop {
+        if !primary && val_triple(mut p, "NO", "PRIMARY", "INDEX") { primary = true }
+        else if !partition && val_pair(mut p, "PARTITION", "BY") {
+            partition = true
+            let group = val_take(mut p, "(")
+            val_teradata_partition(mut p)?
+            if group {
+                while val_take(mut p, ",") { val_teradata_partition(mut p)? }
+                val_need(mut p, ")")?
+            }
+        } else if val_key(p) is "PRIMARY" | "UNIQUE" | "INDEX" {
+            let _ = val_take(mut p, "UNIQUE")
+            let first = val_take(mut p, "PRIMARY")
+            if first {
+                if primary { fail val_expected(p, "secondary index") }
+                primary = true
+                let _ = val_take(mut p, "AMP")
+            }
+            val_need(mut p, "INDEX")?
+            if !val_matches(p, "(") && !val_matches(p, "ALL") {
+                val_ident(mut p)?
+                if first && !val_matches(p, "(") { comma = val_take(mut p, ","); continue }
+            }
+            if !first { let _ = val_take(mut p, "ALL") }
+            val_names(mut p)?
+        } else {
+            if comma { fail val_expected(p, "Teradata index or partition") }
+            break
+        }
+        comma = val_take(mut p, ",")
+    }
+    if val_pair(mut p, "ON", "COMMIT") {
+        if p.dialect == "teradata" && val_matches(p, "DROP") { fail val_expected(p, "DELETE ROWS or PRESERVE ROWS") }
+        val_on_commit(mut p)?
+    }
+}

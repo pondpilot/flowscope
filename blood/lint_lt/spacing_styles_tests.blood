@@ -1,0 +1,199 @@
+namespace flowscope
+
+test "LT01 applies keyword spacing at clause edges, CTE headers and dialect type names" {
+    let before = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "keyword":{"spacing_before":"any"}
+    }}}}"#)?
+    let after = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "keyword":{"spacing_after":"any"}
+    }}}}"#)?
+    let code = "LINT_LT_001"
+    let sql = "SELECT  a,  b  AS  x,  f(  x  )  FROM  tbl  AS  t  WHERE  a=1 AND b>2"
+    let leading = "SELECT a, b  AS x, f(x)  FROM tbl  AS t  WHERE a = 1 AND b > 2"
+    lt_check_reflow(sql, leading, "ansi", before, code)
+    assert fix_sql(sql, "ansi", before, FixOptions {}).sql == leading
+    assert !fix_sql(leading, "ansi", before, FixOptions {}).changed
+    lt_check_reflow(sql, "SELECT  a, b AS  x, f(x) FROM  tbl AS  t WHERE  a = 1 AND b > 2", "ansi", after, code)
+    lt_check_reflow("WITH  c  AS  ( SELECT  1 AS  x ) SELECT  *  FROM c",
+        "WITH  c AS  (SELECT  1 AS  x) SELECT  * FROM c", "ansi", after, code)
+    let cast = "SELECT  CAST( x  AS  INT )  AS  n FROM t"
+    lt_check_reflow(cast, "SELECT CAST(x  AS INT)  AS n FROM t", "ansi", before, code)
+    lt_check_reflow(cast, "SELECT CAST(x  AS  INT)  AS n FROM t", "postgres", before, code)
+    lt_check_reflow("SELECT a FROM t  LEFT  JOIN  u ON  u.id=t.id",
+        "SELECT a FROM t  LEFT  JOIN u ON u.id = t.id", "postgres", before, code)
+    lt_check_reflow("SELECT  a,  \"FROM\",  'SELECT' FROM t WHERE a  AND  b",
+        "SELECT a, \"FROM\", 'SELECT' FROM t WHERE a AND b", "ansi", before, code)
+}
+
+test "LT01 cannot use a keyword policy to join a wildcard to FROM" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "keyword":{"spacing_before":"touch"}
+    }}}}"#)?
+    let sql = "WITH c AS (SELECT 1 AS x) SELECT * FROM c"
+    let issues = lint_source(sql, "ansi", config, .None)
+    assert !issues.is_empty() && issues.all { issue => issue.autofix.is_none() }
+    assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }).changed
+    lt_check_reflow("SELECT COUNT(*) AS n FROM t", "SELECT COUNT(*)AS n FROM t", "ansi", config, "LINT_LT_001")
+}
+
+test "LT01 merges independent policies for commas, operators and aliases" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "comma":{"spacing_before":"single","spacing_after":"touch"},
+        "binary_operator":{"spacing_before":"touch","spacing_after":"touch"},
+        "comparison_operator":{"spacing_before":"any","spacing_after":"any"}
+    }}}}"#)?
+    let sql = "SELECT a + b, c - -1, COUNT(*), 'x, y' FROM t WHERE a=1 AND b  =  3"
+    let fixed = "SELECT a+b ,c- -1 ,COUNT(*) ,'x, y' FROM t WHERE a=1 AND b  =  3"
+    lt_check_reflow(sql, fixed, "ansi", config, code)
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    let alias = std.json.Value.parse(r#"{"ruleConfigs":{"layout.keyword_newline":{
+        "alias_expression":{"spacing_before":"any"}
+    }}}"#)?
+    lt_check_reflow("SELECT   CAST(x  AS INT)   AS n, f(x)  other FROM   t   src",
+        "SELECT CAST(x AS INT)   AS n, f(x)  other FROM t   src", "ansi", alias, code)
+}
+
+test "LT01 respects bracket, slice, cast and argument roles in nested expressions" {
+    let code = "LINT_LT_001"
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "slice":{"spacing_before":"single","spacing_after":"single"},
+        "bracketed_arguments":{"spacing_before":"single"}
+    }}}}"#)?
+    let sql = "SELECT a[1:2], a[:3], a[4:], CAST(x AS CHAR(3)), z::decimal(6, 1), f(x) FROM t"
+    let fixed = "SELECT a[1 : 2], a[: 3], a[4 :], CAST(x AS CHAR (3)), z::decimal (6, 1), f(x) FROM t"
+    lt_check_reflow(sql, fixed, "postgres", cfg, code)
+    let issues = lt_test_rule(sql, "postgres", cfg, code)
+    assert issues[0].message == "Expected single whitespace between numeric literal and slice ':'."
+    assert issues[1].message == "Expected single whitespace between slice ':' and numeric literal."
+    assert lt_test_rule("SELECT :p, :x, a[1:2] FROM t", "postgres", .Null, code).is_empty()
+    lt_check_reflow("SELECT arr[1 : 2] FROM t", "SELECT arr[1:2] FROM t", "ansi", .Null, code)
+    let nested = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "start_bracket":{"spacing_after":"single:inline"},"end_bracket":{"spacing_before":"single:inline"}
+    }}}}"#)?
+    lt_check_reflow("SELECT f(), h((x)), c(\n) FROM t", "SELECT f( ), h( ( x ) ), c( ) FROM t", "ansi", nested, code)
+}
+
+test "LT01 inline policies normalize the first padding run and retain comment boundaries" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "statement_terminator":{"spacing_before":"single:inline","spacing_after":"single:inline"}
+    }}}}"#)?
+    let sql = "SELECT 1\r\n \r\n ;\r\n  SELECT 2  \r\n;\r\n"
+    let issues = lt_test_rule(sql, "ansi", config, "LINT_LT_001")
+    assert issues.len() == 8
+    assert issues[0].span == .Some(Span { start: 8, end: 10 })
+    assert issues[2].message == "Removing duplicate whitespace."
+    assert issues[5].message == "Expected only single space before statement terminator ';'. Found '  '."
+    assert lt_fixed(sql, issues) == "SELECT 1 ; SELECT 2 ;"
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == "SELECT 1 ; SELECT 2 ;"
+    let comment = "SELECT 1 ;\n-- rationale\nSELECT 2 ; -- end\n"
+    assert lt_test_rule(comment, "ansi", config, "LINT_LT_001").is_empty()
+}
+
+test "LT01 preserves lexical boundaries and reports unsafe configured joins without editing them" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_before":"touch:inline","spacing_after":"touch:inline"},
+        "comparison_operator":{"spacing_before":"touch:inline","spacing_after":"touch:inline"}
+    }}}}"#)?
+    let sql = "SELECT x - -5, x -\n-1, x * - - 3 FROM t WHERE x != -5 AND y != +1 AND z >= -4"
+    let expected = "SELECT x- -5, x-\n-1, x*- -3 FROM t WHERE x!= -5 AND y!= +1 AND z>=-4"
+    let issues = lt_test_rule(sql, "postgres", config, "LINT_LT_001")
+    assert lt_fixed(sql, issues) == expected
+    let remaining = lt_test_rule(expected, "postgres", config, "LINT_LT_001")
+    assert remaining.len() == 2
+    assert remaining[0].message == "Unexpected whitespace before sign indicator '-'."
+    assert remaining[0].autofix.is_none() && remaining[1].autofix.is_none()
+    let result = fix_sql(sql, "postgres", config, FixOptions {})
+    assert result.changed && result.sql == expected
+    assert !fix_sql(result.sql, "postgres", config, FixOptions {}).changed
+    let any_inline = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_before":"any:inline","spacing_after":"any:inline"}
+    }}}}"#)?
+    let words = "SELECT  a\nAND\nb FROM t"
+    assert lt_fixed(words, lt_test_rule(words, "postgres", any_inline, "LINT_LT_001")) == "SELECT a\nAND\nb FROM t"
+}
+
+test "LT01 explicit spacing can separate only dialect-supported compound comparisons" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "comparison_operator":{"spacing_within":"single"},"binary_operator":{"spacing_within":"single"}
+    }}}}"#)?
+    let sql = "SELECT 1 WHERE a >= b AND b <= c AND c != d AND d <> e AND x !< y AND z !> w"
+    let fixed = "SELECT 1 WHERE a > = b AND b < = c AND c ! = d AND d < > e AND x ! < y AND z ! > w"
+    for dialect in ["mssql", "fabric"] {
+        lt_check_reflow(sql, fixed, dialect, config, "LINT_LT_001")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+    }
+    let atomic = "SELECT a >= b, x || y FROM t"
+    let issues = lt_test_rule(atomic, "postgres", config, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between raw comparison operator '>' and raw comparison operator '='."
+    assert issues[0].span == .Some(Span { start: 10, end: 11 })
+    assert issues[1].message == "Expected single whitespace between pipe '|' and pipe '|'."
+    assert issues[0].autofix.is_none() && issues[1].autofix.is_none()
+    assert !fix_sql(atomic, "postgres", config, FixOptions {}).changed
+}
+
+test "LT01 sign settings keep numeric and expression operands distinct" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "sign_indicator":{"spacing_after":"any"},"tilde":{"spacing_after":"single:inline"}
+    }}}}"#)?
+    lt_check_reflow("SELECT -  5, -\n  2, -\n  x, - (4), ~x, ~\n  (a) FROM t",
+        "SELECT -  5, -  2, -\n  x, - (4), ~ x, ~ (a) FROM t", "ansi", config, "LINT_LT_001")
+    let bit = lt_test_rule("SELECT ~5", "ansi", config, "LINT_LT_001")
+    assert bit[0].message == "Expected single whitespace between tilde '~' and numeric literal."
+}
+
+test "LT01 and LT06 agree on quantified comparisons while preserving the T-SQL grammar" {
+    for quantifier in ["ANY", "SOME", "ALL"] {
+        let sql = "SELECT 1 WHERE x = $quantifier (SELECT y FROM u)"
+        let fixed = sql.replace(" (", "(")
+        for code in ["LINT_LT_001", "LINT_LT_006"] {
+            for dialect in ["ansi", "postgres", "duckdb", "sparksql", "mysql"] {
+                lt_check_reflow(sql, fixed, dialect, .Null, code)
+            }
+            assert lt_test_rule(sql, "mssql", .Null, code).is_empty()
+            assert lt_test_rule("SELECT ALL (x) FROM u", "ansi", .Null, code).is_empty()
+        }
+    }
+}
+
+test "LT01 prefers selected LT06 and LT12 over conflicting inline layout edits" {
+    let solo = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "function_contents":{"spacing_before":"single"},"statement_terminator":{"spacing_after":"touch:inline"}
+    }}}}"#)?
+    let together = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06","LT12"],"ruleConfigs":{"layout":{"type":{
+        "function_contents":{"spacing_before":"single"},"statement_terminator":{"spacing_after":"touch:inline"}
+    }}}}"#)?
+    let sql = "SELECT SUM (x), COUNT(*), MAX (k) FROM t;\n"
+    assert fix_sql(sql, "ansi", solo, FixOptions {}).sql == "SELECT SUM (x), COUNT (*), MAX (k) FROM t;"
+    let fixed = fix_sql(sql, "ansi", together, FixOptions {})
+    assert fixed.changed && fixed.sql == "SELECT SUM(x), COUNT(*), MAX(k) FROM t;\n"
+    assert !fix_sql(fixed.sql, "ansi", together, FixOptions {}).changed
+    let issues = lt_test_rule(fixed.sql, "ansi", together, "LINT_LT_001")
+    assert issues.len() == 4
+    for issue in issues { assert issue.autofix.is_none() }
+}
+
+test "LT01 treats hyphenated Flink settings as data and arithmetic in other statements as SQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (sql, count) in [
+        ("SET execution.runtime-mode=streaming;", 4u64),
+        ("RESET table.local-time-zone;", 4u64),
+        ("SET deployment.target = yarn-session;", 2u64),
+    ] {
+        let issues = lt_test_rule(sql, "flink", config, "LINT_LT_001")
+        assert issues.len() == count
+        for issue in issues { assert issue.autofix.is_none() }
+        assert !fix_sql(sql, "flink", config, FixOptions {}).changed
+    }
+    for (sql, fixed) in [
+        ("SET pipeline.name='x-y';", "SET pipeline.name = 'x-y';"),
+        ("SET timeout=5s;", "SET timeout = 5s;"),
+        ("SET timeout = 5  s;", "SET timeout = 5 s;"),
+        ("UPDATE t SET x=a-b;", "UPDATE t SET x = a - b;"),
+        ("RESET app.job-name; SELECT a-b;", "RESET app.job-name; SELECT a - b;"),
+    ] {
+        assert fix_sql(sql, "flink", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "flink", config, FixOptions {}).changed
+    }
+}

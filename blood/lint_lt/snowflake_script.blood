@@ -1,0 +1,36 @@
+namespace flowscope
+
+priv fn lt_snow_script(t: [Token]) -> bool {
+    (t[0].upper is "DECLARE" | "BEGIN" | "LET" | "CALL") || lt_create_subject(t) == "TASK"
+}
+
+// The same RESULTSET can be a type or a keyword. Share capitalization's
+// clause check so that ASYNC has the same role in both visitors, including
+// when an initializer contains a nested SELECT.
+priv fn lt_snow_resultset(t: [Token], i: u64) -> bool {
+    if i < 2 || !(t[i - 2].upper is "DECLARE" | ";") || !t[i].word("RESULTSET") { return false }
+    let end = i + 1
+    while end < t.len() && t[end].text != ";" { end += 1 }
+    cp_snow_resultset(t, i + 1, end)
+}
+
+priv fn lt_snow_script_name(t: [Token], i: u64, declaring: bool) -> Option<str> {
+    let word = t[i].upper
+    let text = t[i].text
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    let start = prev is "" | ";" | "BEGIN" | "THEN" | "ELSE" | "DO"
+    if (start && (word is "BEGIN" | "DECLARE" | "LET" | "CALL" | "RETURN" | "RAISE" | "IF")) ||
+        (word == "IF" && prev == "END") || (word == "FOR" && prev == "CURSOR") ||
+        (word == "DEFAULT" && prev != ".") { return .Some("'$text' keyword") }
+    if (prev is "DECLARE" | "LET") || (prev == ";" && declaring) || (start && next == ":=") ||
+        (prev == "FOR" && i >= 2 && t[i - 2].word("CURSOR") && (next is ";" | "")) {
+        return .Some("variable")
+    }
+    if i < 2 || !t[i - 1].ident() { return .None }
+    let lead = t[i - 2].upper
+    if !(lead is "DECLARE" | "LET") && !(lead == ";" && declaring) { return .None }
+    if (word == "CURSOR" && next == "FOR") || (word == "EXCEPTION" && next == "(" && lead != "LET") ||
+        (word == "RESULTSET" && lt_snow_resultset(t, i)) { return .Some("'$text' keyword") }
+    .Some(lt_type_label(t[i], "snowflake"))
+}

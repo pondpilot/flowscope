@@ -2,19 +2,16 @@ namespace flowscope
 
 /// Case-insensitive dialects use lowercase as the canonical comparison form.
 pub fn schema_default_case(dialect: str) -> str {
-    match dialect {
-        "ansi" | "oracle" | "snowflake" => "upper",
+    if dialect == "fabric" { return "exact" }
+    match dialect_family(dialect) {
+        "ansi" | "db2" | "exasol" | "oracle" | "snowflake" => "upper",
         "clickhouse" | "mysql" => "exact",
         _ => "lower",
     }
 }
 
 priv fn schema_quoted(s: str) -> bool {
-    if s.len() < 2 { return false }
-    let first = s.byte(0)
-    let last = s.byte(s.len() - 1)
-    if first == '[' { return last == ']' }
-    first == last && (first == '"' || first == '\'' || first == '`')
+    lex_quote_width(s) == 1
 }
 
 /// SQL metadata can include Unicode whitespace around a quoted component.
@@ -39,8 +36,9 @@ priv fn schema_trim(s: str) -> view str {
 /// unescaping happens separately, when extracting a parsed identifier value.
 pub fn normalize_identifier(reg: Registry, name: str) -> str {
     let trimmed = schema_trim(name)
-    if schema_quoted(trimmed) {
-        let inner: view str = trimmed[1..trimmed.len() - 1]
+    let width = lex_quote_width(trimmed)
+    if width == 1 || width == 3 && reg.dialect == "clickhouse" {
+        let inner: view str = trimmed[width..trimmed.len() - width]
         return inner.to_owned()
     }
     match reg.case_sensitivity {
@@ -50,8 +48,66 @@ pub fn normalize_identifier(reg: Registry, name: str) -> str {
     }
 }
 
+// Oracle qualifies a remote object with @link. Both components can be
+// delimited, and an @ inside a quoted identifier is ordinary name text.
+priv fn schema_oracle_object(name: str) -> view str {
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '"' { i = lex_quoted(name, i, false).end }
+        else if name.byte(i) == '@' { return name[..i] }
+        else { i += 1 }
+    }
+    name[0..name.len()]
+}
+
+// Derived schemas and completion parse canonical paths again. Retain
+// delimiters that protect an embedded dot, quote or surrounding whitespace.
+// Metadata may already be SQL-quoted, or supply a decoded field separately.
+priv fn schema_table_part(reg: Registry, part: str) -> str {
+    if reg.dialect == "oracle" && (part.contains("@") || part.contains(".") && schema_quoted(part)) {
+        let object = schema_oracle_object(part)
+        if object.len() == part.len() { return part.clone() }
+        let base = if object.contains("@") || object.contains(".") { object.to_owned() }
+            else { normalize_identifier(reg, object.to_owned()) }
+        let link = normalize_identifier(reg, part[object.len() + 1..].clone())
+        return "$base@$link"
+    }
+    if dialect_family(reg.dialect) == "mssql" && part.contains(".") {
+        if schema_quoted(part) { return part.clone() }
+        let escaped = part.replace("]", "]]")
+        return "[$escaped]"
+    }
+    if dialect_family(reg.dialect) == "databricks" {
+        let quoted = schema_quoted(part)
+        let inner: view str = if quoted { part[1..part.len() - 1] } else { part[0..part.len()] }
+        if inner.contains(".") || inner.contains("`") || inner.contains("'") || inner.contains("\"") ||
+            inner.contains("[") || schema_trim(inner).len() != inner.len() {
+            if quoted && part.starts_with("`") { return part.clone() }
+            if !quoted {
+                let escaped = part.replace("`", "``")
+                return "`$escaped`"
+            }
+        }
+    }
+    normalize_identifier(reg, part)
+}
+
+// Database-link components never add schema levels. Keep the entire
+// suffix on the last object when applying search paths and recording
+// implied schema, including for an already canonical table key.
+priv fn schema_table_parts(reg: Registry, name: str) -> Vec<str> {
+    if reg.dialect == "oracle" && name.contains("@") {
+        let object = schema_oracle_object(name)
+        let parts = split_qualified_identifiers(object.to_owned())
+        if parts.is_empty() { return [name.clone()] }
+        parts[parts.len() - 1].push(name[object.len()..])
+        return move parts
+    }
+    split_qualified_identifiers(name, dialect_family(reg.dialect) == "mssql")
+}
+
 priv fn schema_normalized_parts(reg: Registry, name: str) -> Vec<str> {
-    split_qualified_identifiers(name).map { part => normalize_identifier(reg, part) }
+    schema_table_parts(reg, name).map { part => schema_table_part(reg, part) }
 }
 
 pub fn normalize_table(reg: Registry, name: str) -> str {
@@ -73,6 +129,14 @@ priv fn schema_qualified(catalog: Option<str>, schema: Option<str>, name: str) -
 }
 
 pub fn schema_table_key(reg: Registry, table: SchemaTable) -> str {
+    if dialect_family(reg.dialect) == "mssql" && (table.schema.is_some() || table.catalog.is_some()) {
+        let schema = schema_optional_name(reg, table.schema) ?? ""
+        return schema_qualified(schema_optional_name(reg, table.catalog), .Some(schema), schema_table_part(reg, table.name))
+    }
+    if dialect_family(reg.dialect) == "databricks" && (table.schema.is_some() || table.catalog.is_some()) {
+        return schema_qualified(schema_optional_name(reg, table.catalog), schema_optional_name(reg, table.schema),
+            schema_table_part(reg, table.name))
+    }
     normalize_table(reg, schema_qualified(table.catalog, table.schema, table.name))
 }
 
@@ -90,6 +154,20 @@ pub fn resolve_table(reg: Registry, name: str) -> TableResolution {
     if parts.is_empty() { return TableResolution { canonical, matched: false } }
     if schema_is_known(reg, canonical) {
         return TableResolution { canonical, matched: true }
+    }
+    // In T-SQL the slot immediately before the table is the schema, and
+    // the next one to the left is the catalog, regardless of server prefix.
+    if dialect_family(reg.dialect) == "mssql" && parts.len() >= 2 && (parts.any { part => part.is_empty() }) {
+        let schema = parts.len() - 2
+        if parts[schema].is_empty() && reg.default_schema is .Some(value) { parts[schema] = value.clone() }
+        if schema > 0 && parts[schema - 1].is_empty() && reg.default_catalog is .Some(value) {
+            parts[schema - 1] = value.clone()
+        }
+        let key = std.text.join(parts, ".")
+        if schema == 0 && reg.default_catalog is .Some(catalog) && !schema_is_known(reg, key) {
+            key = "$catalog.$key"
+        }
+        return TableResolution { canonical: key, matched: schema_is_known(reg, key) }
     }
     if parts.len() == 2 {
         if reg.default_catalog is .Some(catalog) {

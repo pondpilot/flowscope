@@ -1,0 +1,118 @@
+namespace flowscope
+
+priv fn val_snow_copy_files(mut p: ValParser) fails { ValError } {
+    val_copy_stage_or_uri(mut p)?
+    val_need(mut p, "FROM")?
+    if val_take(mut p, "(") { val_derived(mut p)? } else { val_copy_stage_or_uri(mut p)? }
+    if val_take(mut p, "FILES") {
+        val_need(mut p, "=")?
+        val_snow_strings(mut p)?
+    }
+    if val_take(mut p, "PATTERN") {
+        val_need(mut p, "=")?
+        val_snow_string_parameter(mut p)?
+    }
+    if val_take(mut p, "DETAILED_OUTPUT") {
+        val_need(mut p, "=")?
+        val_snow_boolean(mut p)?
+    }
+}
+
+priv fn val_copy_stage_or_uri(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "@") { val_stage(mut p)? }
+    else if val_kind(p, "string") && (p.t[p.i].text.starts_with("'@") || p.t[p.i].text.contains("://")) { p.i += 1 }
+    else { fail val_expected(p, "stage or URI") }
+}
+
+priv fn val_databricks_copy(mut p: ValParser) fails { ValError } {
+    val_spark_identifier(mut p)?
+    if val_matches(p, "(") { val_names(mut p)? }
+    else { let _ = val_pair(mut p, "BY", "POSITION") }
+    val_need(mut p, "FROM")?
+    if val_take(mut p, "(") { val_derived(mut p)? }
+    else {
+        if !val_kind(p, "string") && !val_kind(p, "quoted") { fail val_expected(p, "file location") }
+        p.i += 1
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "(")?
+            let credential = val_take(mut p, "CREDENTIAL")
+            if credential {
+                if val_matches(p, "(") { val_spark_properties(mut p)? }
+                else { val_name(mut p)? }
+            }
+            if val_take(mut p, "ENCRYPTION") { val_spark_properties(mut p)? }
+            else if !credential { fail val_expected(p, "CREDENTIAL or ENCRYPTION") }
+            val_need(mut p, ")")?
+        }
+    }
+    val_need(mut p, "FILEFORMAT")?
+    val_need(mut p, "=")?
+    if !(val_key(p) is "AVRO" | "BINARYFILE" | "CSV" | "JSON" | "ORC" | "PARQUET" | "TEXT" | "XML") {
+        fail val_expected(p, "file format")
+    }
+    p.i += 1
+    if val_take(mut p, "VALIDATE") {
+        let assigned = val_take(mut p, "=")
+        if !val_take(mut p, "ALL") && (assigned || val_kind(p, "number")) {
+            val_uint(mut p)?
+            val_need(mut p, "ROWS")?
+        }
+    }
+    if val_take(mut p, "FILES") {
+        val_need(mut p, "=")?
+        val_need(mut p, "(")?
+        val_comment_value(mut p)?
+        while val_take(mut p, ",") { val_comment_value(mut p)? }
+        val_need(mut p, ")")?
+    } else if val_take(mut p, "PATTERN") {
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+    }
+    if val_take(mut p, "FORMAT_OPTIONS") { val_spark_properties(mut p)? }
+    if val_take(mut p, "COPY_OPTIONS") { val_spark_properties(mut p)? }
+}
+
+priv fn val_mssql_copy(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            val_ident(mut p)?
+            if val_take(mut p, "DEFAULT") { val_value(mut p)? }
+            if val_kind(p, "number") { val_uint(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "FROM")?
+    val_comment_value(mut p)?
+    while val_take(mut p, ",") { val_comment_value(mut p)? }
+    if !val_take(mut p, "WITH") { return }
+    val_need(mut p, "(")?
+    loop {
+        let key = p.i
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        match p.t[key].upper {
+            "FILE_FORMAT" | "FORMAT_NAME" => val_name(mut p)?,
+            "CREDENTIAL" | "ERRORFILE_CREDENTIAL" => {
+                val_need(mut p, "(")?
+                val_need(mut p, "IDENTITY")?
+                val_need(mut p, "=")?
+                val_comment_value(mut p)?
+                if val_take(mut p, ",") {
+                    val_need(mut p, "SECRET")?
+                    val_need(mut p, "=")?
+                    val_comment_value(mut p)?
+                }
+                val_need(mut p, ")")?
+            },
+            "MAXERRORS" | "FIRSTROW" => val_uint(mut p)?,
+            "FILE_TYPE" | "FIELDQUOTE" | "FIELDTERMINATOR" | "ROWTERMINATOR" | "ENCODING" |
+            "DATEFORMAT" | "ERRORFILE" | "IDENTITY_INSERT" | "AUTO_CREATE_TABLE" | "COMPRESSION" |
+            "PARSER_VERSION" | "MATCH_COLUMN_COUNT" => val_comment_value(mut p)?,
+            _ => { p.i = key; fail val_expected(p, "COPY option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

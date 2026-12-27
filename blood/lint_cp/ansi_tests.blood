@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "ANSI model options are not column names in the training query" {
+    let sql = "create model mymodel options (model_type='logistic_reg', auto_class_weights=true) as select a from src"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create model MYMODEL options (model_type='logistic_reg', auto_class_weights=true) as select A from SRC"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE MODEL mymodel OPTIONS (model_type='logistic_reg', auto_class_weights=true) AS SELECT a FROM src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE")
+}
+
+test "ANSI casts distinguish methods, signature types and the FOR object name" {
+    let sql = "create cast (src as dst) with instance method convert_row(src, dst) for schema_name.row_type as assignment"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE CAST (src AS dst) WITH INSTANCE METHOD convert_row(src, dst) FOR schema_name.row_type AS ASSIGNMENT"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("schema_name.row_type", "SCHEMA_NAME.ROW_TYPE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("convert_row", "CONVERT_ROW")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("src", "SRC").replace("dst", "DST")
+    let qualified = "create cast (src as dst) with routine lib.convert_row(src)"
+    assert cp_test_fixed(qualified, cp_object_issues(qualified, "ansi")?, "LINT_CP_003") == qualified
+    assert cp_test_upper("drop type if exists schema_name.row_type cascade", "ansi")? ==
+        "drop type if exists SCHEMA_NAME.ROW_TYPE cascade"
+}
+
+test "ANSI trigger predicates and calls retain their expression roles" {
+    let sql = "create trigger audit after update of name, other on event when (id is null) execute procedure log_event(name)"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create trigger AUDIT after update of NAME, OTHER on EVENT when (ID is null) execute procedure log_event(NAME)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("log_event", "LOG_EVENT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("null", "NULL")
+    let function = "create function f(x int) returns int as 'select x' language sql"
+    assert cp_test_upper(function, "ansi")? == function.replace("language sql", "language SQL")
+}
+
+test "ANSI grammar distinguishes named checks from keys and short DROP from DROP COLUMN" {
+    let sql = "create table t (id int, constraint chk check (id > 0), constraint pk primary key(id))"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("id int", "id INT").replace("chk", "CHK")
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "ansi")?, "LINT_CP_002") ==
+        "create table t (ID int, CONSTRAINT chk check (id > 0), constraint pk primary key(id))"
+    let drop = "alter table t drop x; alter table t drop column y"
+    assert cp_test_fixed(drop, cp_object_issues(drop, "ansi")?, "LINT_CP_001") ==
+        "ALTER TABLE t drop x; ALTER TABLE t DROP COLUMN y"
+    let add = "alter table orders add column status int"
+    assert cp_test_fixed(add, cp_test_upper_aliases(add, "ansi")?, "LINT_CP_002") == add.replace("status", "STATUS")
+}
+
+test "ANSI date units and trim directions are contextual" {
+    let sql = "select dateadd(x, day, month), dateadd(year, day + month), datediff(day, a, b), trim(both from name) from t"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT dateadd(x, DAY, MONTH), dateadd(YEAR, day + month), datediff(day, a, b), trim(BOTH FROM name) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select dateadd(X, day, month), dateadd(year, DAY + MONTH), datediff(DAY, A, B), trim(both from NAME) from T"
+}
+
+test "ANSI offset and merge aliases remain visible after an earlier clause" {
+    let sql = "select id, name from unnest([1,2]) id with offset a, unnest(['a','b']) name with offset b"
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "ansi")?, "LINT_CP_002") ==
+        "select id, name from unnest([1,2]) ID with offset A, unnest(['a','b']) NAME with offset B"
+    let merge = "with source as (select * from orders) merge into target t using source as s on t.id=s.id when matched then delete"
+    assert cp_test_fixed(merge, cp_test_upper_aliases(merge, "ansi")?, "LINT_CP_002") ==
+        merge.replace("target t", "target T").replace("as s on", "as S on")
+    assert cp_test_upper("grant select on table event to group admin", "ansi")? ==
+        "grant select on table EVENT to group ADMIN"
+}

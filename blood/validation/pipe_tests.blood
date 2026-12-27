@@ -1,0 +1,77 @@
+namespace flowscope
+
+test "BigQuery pipe SELECT and EXTEND scope their own output modifiers and windows" {
+    check_val_accept("FROM t |> SELECT AS STRUCT x, y", "bigquery")
+    check_val_accept("FROM t |> SELECT DISTINCT AS STRUCT x, y, |> LIMIT 10", "bigquery")
+    check_val_accept("FROM t |> SELECT AS VALUE item |> WHERE item > 0", "bigquery")
+    check_val_accept("FROM t |> SELECT k, sum(v) OVER w AS total WINDOW w AS (PARTITION BY k) |> ORDER BY k", "bigquery")
+    check_val_accept("FROM t |> EXTEND row_number() OVER w AS n WINDOW w AS (ORDER BY k) |> WHERE n=1", "bigquery")
+    check_val_error("FROM t |> SELECT AS ROW x", "bigquery", "Expected: VALUE or STRUCT")
+    check_val_error("FROM t |> SELECT AS VALUE |> LIMIT 1", "bigquery", "Expected: an expression")
+    check_val_error("FROM t |> EXTEND x AS y WINDOW w AS () WINDOW w2 AS ()", "bigquery", "end of statement, found: WINDOW")
+    check_val_error("FROM t |> SELECT x WINDOW w AS (ORDER BY)", "bigquery", "Expected: an expression")
+    check_val_error("FROM t |> SELECT AS STRUCT x, y", "generic", "end of statement, found: x")
+}
+
+test "BigQuery pipe groups allow simple aliases or structured grouping specifications" {
+    check_val_accept("FROM t |> AGGREGATE COUNT(*) AS n GROUP BY GROUPING SETS ((x, y), (x), ())", "bigquery")
+    check_val_accept("FROM t |> AGGREGATE SUM(n) GROUP BY ROLLUP(x, y), z + 1 AS k |> ORDER BY x", "bigquery")
+    check_val_accept("FROM t |> AGGREGATE GROUP BY CUBE(x, y)", "bigquery")
+    check_val_accept("FROM t |> AGGREGATE COUNT(*) AS n GROUP BY () |> SELECT n", "bigquery")
+    check_val_error("FROM t |> AGGREGATE COUNT(*) GROUP BY GROUPING SETS ()", "bigquery", "Expected: an expression")
+    check_val_error("FROM t |> AGGREGATE COUNT(*) GROUP BY ALL", "bigquery", "Expected: a grouping expression")
+    check_val_error("FROM t |> AGGREGATE COUNT(*) GROUP BY (), k", "bigquery", "end of statement, found: ,")
+    check_val_error("FROM t |> AGGREGATE COUNT(*) GROUP BY k, ()", "bigquery", "Expected: a grouping expression")
+    check_val_error("FROM t |> AGGREGATE GROUP BY ROLLUP(k) AS key", "bigquery", "end of statement, found: AS")
+    check_val_error("FROM t |> AGGREGATE GROUP AND ORDER BY CUBE(k)", "bigquery", "Expected: a standalone grouping expression")
+}
+
+test "BigQuery pipe pivots use standard key expressions and multi-column input labels" {
+    check_val_accept("FROM sales |> PIVOT (sum(v) FOR EXTRACT(QUARTER FROM dt) IN (1, 2)) p", "bigquery")
+    check_val_accept("FROM sales |> UNPIVOT INCLUDE NULLS (v FOR k IN (a AS 'q1', b AS 'q2')) u |> ORDER BY k", "bigquery")
+    check_val_accept("FROM sales |> UNPIVOT ((x,y) FOR k IN ((a,b) AS 1, (c,d) AS 2))", "bigquery")
+    check_val_error("FROM t |> UNPIVOT ((a,b) FOR k IN ((x,y),(z)))", "bigquery", "Expected: one input column")
+    check_val_error("FROM t |> UNPIVOT EXCLUDE (v FOR k IN (x,y))", "bigquery", "Expected: NULLS")
+    check_val_error("FROM t |> PIVOT (sum(v) FOR k IN ())", "bigquery", "Expected: an expression")
+}
+
+test "BigQuery pipe row pattern matching keeps the next pipe separate" {
+    check_val_accept("FROM t |> MATCH_RECOGNIZE (ORDER BY x MEASURES COUNT(*) AS n PATTERN (low | high) DEFINE low AS x <= 2, high AS x > 2) |> SELECT n", "bigquery")
+    check_val_error("FROM t |> MATCH_RECOGNIZE (PATTERN (A |) DEFINE A AS x > 2)", "bigquery", "Expected: a pattern term")
+    check_val_error("FROM t |> MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS true)", "generic", "Expected: one of SELECT")
+}
+
+test "ClickHouse pipes compose FROM, projection, join, aggregate and order stages" {
+    for sql in [
+        "FROM orders |> WHERE cancelled=0 |> AGGREGATE sum(amount) AS total GROUP BY customer |> ORDER BY total DESC |> LIMIT 3",
+        "FROM events |> SELECT DISTINCT id, value, |> EXTEND value * 10 AS big |> ORDER BY ALL |> OFFSET 1",
+        "FROM events |> EXTEND value * 10, |> AGGREGATE sum(value), |> SELECT *",
+        "FROM t |> SET n = n+1 |> DROP retired |> AS x |> SELECT x.n",
+        "FROM orders |> AGGREGATE count() AS c, sum(amount) AS total GROUP BY customer |> WHERE total > 5",
+        "FROM customers |> AS c |> LEFT JOIN orders AS o ON c.name=o.customer |> ARRAY JOIN tags",
+        "FROM a |> ANY LEFT JOIN b USING (k) INNER JOIN c ON b.z=c.z",
+        "FROM a |> AS x |> , b",
+        "FROM points |> ORDER BY x WITH FILL FROM 1 TO 10 INTERPOLATE (y AS y+1)",
+        "WITH 10 AS threshold FROM t |> WHERE x > threshold |> LIMIT 1 SETTINGS max_threads=1",
+        "SELECT * FROM (FROM t |> LIMIT 1 SETTINGS max_threads=1) r",
+        "SELECT 1 UNION ALL SELECT 2 |> AGGREGATE count()",
+        "FROM a |> UNION ALL (FROM b |> SELECT name) |> DISTINCT",
+        "FROM a |> INTERSECT ALL (FROM b), (FROM c) |> EXCEPT SELECT * FROM d",
+    ] { check_val_accept(sql, "clickhouse") }
+    check_val_error("FROM a |> SELECT x |> RENAME x AS y", "clickhouse", "a ClickHouse pipe operator")
+    check_val_error("FROM a |> UNION SELECT x FROM b |> LIMIT 2", "clickhouse", "parentheses around a pipe set operand")
+    check_val_error("FROM a |> WHERE x > 1 UNION SELECT * FROM b", "clickhouse", "end of statement, found: UNION")
+    check_val_error("FROM a |> ARRAY JOIN", "clickhouse", "Expected: an expression")
+    check_val_error("FROM a |> AGGREGATE GROUP BY x", "clickhouse", "an aggregate expression")
+    check_val_error("FROM events |> SELECT DISTINCT id, value, |> EXTEND value * 10 AS big, |> ORDER BY ALL |> OFFSET 1",
+        "clickhouse", "an expression, found: |>")
+    check_val_error("FROM events |> AGGREGATE sum(value) AS total, |> SELECT total", "clickhouse", "an expression, found: |>")
+    check_val_error("FROM events |> AGGREGATE sum(value) GROUP BY id, |> SELECT id", "clickhouse", "an expression, found: |>")
+    check_val_error("FROM orders |> AGGREGATE count() AS c, sum(amount) AS total, GROUP BY customer |> WHERE total > 5",
+        "clickhouse", "end of statement, found: customer")
+    check_val_accept("FROM a |> LIMIT 2 SETTINGS max_threads", "clickhouse")
+    check_val_error("FROM a |> LIMIT 2 SETTINGS max_threads =", "clickhouse", "a setting value, found: EOF")
+    check_val_error("FROM a |> LIMIT 2 SETTINGS", "clickhouse", "a setting name, found: EOF")
+    check_val_error("FROM a |> WHERE x > 1 |>", "clickhouse", "a ClickHouse pipe operator")
+    check_val_error("FROM a |> ARRAY JOIN items", "bigquery", "Expected: one of SELECT")
+}

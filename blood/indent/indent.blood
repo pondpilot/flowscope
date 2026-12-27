@@ -5,13 +5,16 @@ namespace flowscope
 pub fn lint_indent(doc: LintInput, mut issues: Vec<Issue>) {
     if doc.sql.trim_view().is_empty() { return }
     let options = indent_options(doc)
+    // A single pass through the source keeps indentation scopes alive
+    // across statement terminators inside a compound routine.
+    if options.unit > 1024 || options.tab_size > 1024 { return }
+    if indent_reflow(doc, options, mut issues) { return }
     let projection = indent_projection(doc)
-    // The shared stream excludes comments. Re-lex only documents that may
-    // contain them or need lexical fallback after tokenization failed.
-    let rescan = !projection.active && (doc.tokens.is_empty() || doc.sql.contains("--") ||
-        doc.sql.contains("/*") || doc.sql.contains("#") ||
-        (doc.dialect == "snowflake" && doc.sql.contains("//")))
-    let full: Vec<Token> = if rescan { lex_primary(doc.sql, doc.dialect) } else { [] }
+    // The shared stream excludes comments. Keep physical byte offsets
+    // in executable comments and recovered quoted identifiers on a rescan.
+    let rescan = !projection.active && (doc.tokens.is_empty() || doc.tokenizer_fallback || doc.sql.contains("--") ||
+        doc.sql.contains("/*") || doc.sql.contains("#") || doc.sql.contains("//"))
+    let full: Vec<Token> = if rescan { lint_source_tokens(doc.sql, doc.dialect) } else { [] }
     let tokens = if rescan { full.view_of() } else { doc.tokens.view_of() }
     if doc.spans.is_empty() {
         let whole = Span { start: 0, end: doc.sql.len() }
@@ -33,7 +36,7 @@ pub fn lint_indent(doc: LintInput, mut issues: Vec<Issue>) {
             // One failed token elsewhere in the document must not disable
             // structural checks for a statement the parser recovered.
             let failed = doc.tokenizer_fallback &&
-                lex_failed(lex_primary(doc.sql[span.start..span.end], doc.dialect), doc.dialect)
+                lex_failed(lint_source_tokens(doc.sql[span.start..span.end], doc.dialect), doc.dialect)
             indent_statement(doc, span, i, tokens[begin..cursor], failed, options, mut projection, mut issues)
         }
     }
@@ -43,7 +46,7 @@ priv fn indent_statement(
     doc: LintInput, span: Span, index: u64, tokens: [Token], failed: bool, options: IndentOptions,
     mut projection: IndentProjection, mut issues: Vec<Issue>,
 ) {
-    let lines = indent_scan(doc.sql, span, tokens, failed, options)
+    let lines = indent_scan(doc.sql, span, tokens, failed, options, doc.dialect)
     if lines.is_empty() { return }
     if projection.active { indent_map_lines(mut projection, mut lines, span.end) }
     let has_marker = indent_marker(doc.sql[span.start..span.end])
@@ -61,7 +64,9 @@ priv fn indent_statement(
     let tsql = !normalize && doc.dialect == "mssql" && index == 0 && span.end < doc.sql.len() &&
         indent_tsql_chain(doc.sql, options)
     let postgres = doc.dialect == "postgres"
-    let plan = if postgres { indent_postgres(lines, options) } else { IndentPgPlan {} }
+    let plan = if postgres && !(lines.any { line => line.inside_quote }) {
+        indent_postgres(lines, options)
+    } else { IndentPgPlan {} }
     if !normalize && !detected && !tsql && plan.edits.is_empty() { return }
     // PostgreSQL clause shaping wins over width normalization, which takes
     // precedence over generic structural edits at the same byte offset.
@@ -72,7 +77,7 @@ priv fn indent_statement(
     let edits = indent_collapse(move plan.edits)
     if postgres {
         if !edits.is_empty() || !plan.extra.is_empty() {
-            indent_pg_report(doc.sql, span, index, move edits, move plan.extra, mut issues)
+            indent_pg_report(doc.sql, span, index, tokens, move edits, move plan.extra, mut issues)
             return
         }
         if detected && !normalize { return }
@@ -80,12 +85,34 @@ priv fn indent_statement(
     issues.push(indent_issue(index, .None, move edits))
 }
 
-priv fn indent_pg_report(sql: str, span: Span, index: u64, move edits: Vec<IssuePatchEdit>, move extra: Vec<u64>, mut issues: Vec<Issue>) {
+// PostgreSQL lexes a Unicode literal or quoted name and its optional
+// UESCAPE specification as one segment unless comments intervene.
+priv fn indent_token_end(sql: str, tokens: [Token], i: u64, dialect: str) -> u64 {
+    // The parser treats compound comparison operators as one token,
+    // while the first SQLFluff source segment is a single symbol.
+    if tokens[i].text is "<=" | ">=" | "<>" | "!=" { return tokens[i].start + 1 }
+    if i + 2 < tokens.len() && tokens[i + 1].word("UESCAPE") && val_unicode_token(tokens[i], dialect) &&
+        dialect_family(dialect) == "postgres" && tokens[i + 2].kind == "string" && tokens[i + 2].text.starts_with("'") &&
+        lt_whitespace(sql[tokens[i].end..tokens[i + 1].start]) &&
+        lt_whitespace(sql[tokens[i + 1].end..tokens[i + 2].start]) { return tokens[i + 2].end }
+    tokens[i].end
+}
+
+priv fn indent_pg_report(sql: str, span: Span, index: u64, tokens: [Token], move edits: Vec<IssuePatchEdit>,
+                         move extra: Vec<u64>, mut issues: Vec<Issue>) {
     let covered: Set<u64> = []
+    let token: u64 = 0
     for edit in move edits {
         let location = edit.span
+        token = lint_seek(tokens, location.end, token)
+        if location.start == location.end {
+            if token < tokens.len() && tokens[token].start == location.start {
+                location.end = indent_token_end(sql, tokens, token, "postgres")
+            }
+        }
         let _ = covered.insert(location.start)
-        issues.push(indent_issue(index, .Some(location), [move edit]))
+        let message = indent_message(sql, edit, tokens, token, "postgres")
+        issues.push(indent_issue(index, .Some(location), [move edit], message))
     }
     extra.sort()
     extra.dedup()
@@ -127,9 +154,43 @@ priv fn indent_collapse(move edits: Vec<IssuePatchEdit>) -> Vec<IssuePatchEdit> 
     move edits
 }
 
-priv fn indent_issue(index: u64, span: Option<Span>, move edits: Vec<IssuePatchEdit>) -> Issue {
+priv fn indent_message(sql: str, edit: IssuePatchEdit, tokens: [Token], i: u64, dialect: str) -> str {
+    let span = edit.span
+    let text = edit.replacement
+    if text.is_empty() {
+        return if span.start == 0 { "First line should not be indented." } else { "Line should not be indented." }
+    }
+    if text == " " && lt_newline(sql[span.start..span.end]) {
+        return "Removed line break in favor of implicit indentation."
+    }
+    let line = if std.bytes.rfind_byte(text, '\n') is .Some(at) { at + 1 } else { 0 }
+    let indent = text[line..]
+    let description = if indent.is_empty() { "no indent" }
+        else if indent.contains("\t") && indent.contains(" ") { "mixed indent" }
+        else if indent.contains("\t") { "indent of ${indent.len()} tabs" }
+        else { "indent of ${indent.len()} spaces" }
+    if line == 0 { return "Expected $description." }
+    // Use only short, literal source tokens as labels. Never echo
+    // generated values or string literal contents in a diagnostic.
+    let next = if i < tokens.len() && tokens[i].start == span.end && tokens[i].text.len() <= 80 &&
+        tokens[i].kind != "comment" &&
+        (tokens[i].kind != "string" || (dialect == "mssql" &&
+            std.text.eq_ignore_ascii_case(tokens[i].text, r"$action"))) &&
+        tokens[i].text == sql[span.end..tokens[i].end] { tokens[i].text } else { "" }
+    // Before a control preceded by source whitespace the rendered
+    // segment is empty. Keep the tag expression out of diagnostics.
+    if next.is_empty() && span.start < span.end && sql.matches_at(span.end, "{%") {
+        return "Expected line break and $description before ''."
+    }
+    if next.is_empty() { return "Expected line break and $description." }
+    let label = if next is "<=" | ">=" | "<>" | "!=" { next[..1] } else { next }
+    "Expected line break and $description before '$label'."
+}
+
+priv fn indent_issue(index: u64, span: Option<Span>, move edits: Vec<IssuePatchEdit>,
+                     message: str = "Indentation appears inconsistent.") -> Issue {
     let issue = Issue {
-        severity: "info", code: "LINT_LT_002", message: "Indentation appears inconsistent.",
+        severity: "info", code: "LINT_LT_002", message: message.clone(),
         statement_index: .Some(index), span,
     }
     if !edits.is_empty() {

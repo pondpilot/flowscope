@@ -1,0 +1,72 @@
+namespace flowscope
+
+test "LT01 highlights the next raw segment and inserts in the empty gap" {
+    let sql = "SELECT x<=-42,'π'::text||a FROM t"
+    let issues = lt_test_rule(sql, "postgres", .Null, "LINT_LT_001")
+    assert issues.len() == 5
+    for (i, start, end) in [(0u64, 8u64, 9u64), (1u64, 10u64, 11u64), (2u64, 14u64, 18u64),
+            (3u64, 24u64, 25u64), (4u64, 26u64, 27u64)] {
+        assert issues[i].span == .Some(Span { start, end })
+        assert issues[i].autofix is .Some(patch) && patch.edits[0].span == Span { start, end: start }
+    }
+    assert lt_fixed(sql, issues) == "SELECT x <= -42, 'π'::text || a FROM t"
+}
+
+test "LT05 and LT06 anchor at the first segment even when a line includes comments" {
+    let short = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":8}}}"#)?
+    let sql = "    SELECT alpha\n    FROM data\n-- long comment\n"
+    let lines = lt_test_rule(sql, "ansi", short, "LINT_LT_005")
+    assert lines.len() == 3
+    assert lines[0].span == .Some(Span { start: 0, end: 4 })
+    assert lines[1].span == .Some(Span { start: 21, end: 25 })
+    assert lines[2].span == .Some(Span { start: 31, end: 46 })
+    let calls = "SELECT f\r\n    (1), g/*note*/(2)"
+    let issues = lt_test_rule(calls, "ansi", .Null, "LINT_LT_006")
+    assert issues.len() == 2 && issues[1].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: 8, end: 10 })
+    assert issues[0].autofix is .Some(patch) && patch.edits[0].span == Span { start: 8, end: 14 }
+    assert issues[1].span == .Some(Span { start: 20, end: 28 })
+    assert lt_fixed(calls, issues) == "SELECT f(1), g/*note*/(2)"
+}
+
+test "LT08 through LT14 distinguish a query, projection, file and keyword from their fixes" {
+    let nested = "SELECT * FROM (WITH t AS (SELECT 1) SELECT x, y FROM t) f"
+    let cte = lt_test_rule(nested, "ansi", .Null, "LINT_LT_008")
+    assert cte.len() == 1 && cte[0].span == .Some(Span { start: 36, end: 54 })
+    assert lt_fixed(nested, cte) == nested.replace(") SELECT", ")\n\nSELECT")
+    let targets = "SELECT\n    DISTINCT x, y -- keep\nFROM t"
+    for code in ["LINT_LT_009", "LINT_LT_010"] {
+        let findings = lt_test_rule(targets, "ansi", .Null, code)
+        assert findings.len() == 1 && findings[0].span == .Some(Span { start: 0, end: 24 })
+        assert lt_fixed(targets, findings).contains("y -- keep\nFROM t")
+    }
+    let file = "  SELECT foo AS a;\n"
+    let leading = lt_test_rule(file, "ansi", .Null, "LINT_LT_013")
+    assert leading[0].span == .Some(Span { start: 0, end: file.len() })
+    assert leading[0].autofix is .Some(patch) && patch.edits[0].span == Span { start: 0, end: 2 }
+    let clauses = "SELECT sum(a) FROM t GROUP BY a ORDER BY a"
+    let keywords = lt_test_rule(clauses, "ansi", .Null, "LINT_LT_014")
+    assert keywords.len() == 2
+    assert keywords[0].span == .Some(Span { start: 21, end: 26 })
+    assert keywords[1].span == .Some(Span { start: 32, end: 37 })
+    assert lt_fixed(clauses, keywords) == "SELECT sum(a) FROM t\nGROUP BY a\nORDER BY a"
+}
+
+test "LT01 highlights a generated tag only when opted in and preserves template bytes" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let sql = "SELECT  {{1}}\n"
+    let literal = lint_source(sql, "ansi", config, template)
+    assert literal.len() == 1 && literal[0].span == .Some(Span { start: 6, end: 8 })
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == "SELECT {{1}}\n"
+    let generated = "{{ 'SELECT 1 ,4' }}\n"
+    assert lint_source(generated, "ansi", config, template).is_empty()
+    let explicit = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let issues = lint_source(generated, "ansi", explicit, template)
+    assert !issues.is_empty()
+    for issue in issues {
+        assert issue.span == .Some(Span { start: 0, end: 19 })
+        assert issue.autofix.is_none()
+    }
+    assert !fix_sql(generated, "ansi", explicit, FixOptions {}, template).changed
+}

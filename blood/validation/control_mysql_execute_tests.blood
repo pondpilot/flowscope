@@ -1,0 +1,36 @@
+namespace flowscope
+
+test "MySQL and MariaDB prepared statements own the source and parameter list" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("PREPARE stmt FROM@sql; EXECUTE stmt USING@val,@`x`,@'quoted',@a.b", dialect)?
+        check_utility("SET@x=1; SELECT@x INTO@v; SELECT@@session.sql_mode; GET DIAGNOSTICS CONDITION@v@msg=MESSAGE_TEXT", dialect)?
+        for sql in ["EXECUTE stmt USING@x,", "PREPARE@stmt FROM@sql", "SELECT 1 INTO@@x", "SELECT@x@a", "SELECT a@b"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+        check_utility("PREPARE stmt FROM @'query'; EXECUTE stmt USING @x, @`v`; DEALLOCATE PREPARE stmt", dialect)?
+        check_utility("PREPARE immediate FROM 'select ?'; EXECUTE immediate USING @v; DROP PREPARE immediate", dialect)?
+        for sql in ["PREPARE @s FROM @q", "PREPARE s.t FROM 'x'", "PREPARE s FROM", "EXECUTE stmt USING",
+            "EXECUTE stmt USING @x,", "EXECUTE stmt USING @x AS a", "EXECUTE stmt INTO @x", "EXECUTE stmt(1)",
+            "EXECUTE @sql", "DEALLOCATE stmt", "DEALLOCATE PREPARE @stmt"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("PREPARE s FROM CONCAT('SELECT ', @col); EXECUTE s USING DEFAULT, IGNORE, 1+2, @x", "mariadb")?
+    check_utility("EXECUTE IMMEDIATE 'EXPLAIN EXTENDED SELECT ?' USING DEFAULT; EXECUTE IMMEDIATE @sql USING IGNORE", "mariadb")?
+    check_utility("GET DIAGNOSTICS CONDITION 1 @pos=ROW_NUMBER; SIGNAL SQLSTATE '45000' SET ROW_NUMBER=2", "mariadb")?
+    for sql in ["PREPARE s FROM (SELECT 'query')", "EXECUTE IMMEDIATE (SELECT 'query')",
+        "EXECUTE s USING (SELECT 1)", "EXECUTE IMMEDIATE 'SELECT ?' USING DEFAULT+1"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for sql in ["EXECUTE s USING DEFAULT", "EXECUTE s USING IGNORE", "EXECUTE s USING 1",
+        "EXECUTE s USING @@sql_mode", "EXECUTE IMMEDIATE 'SELECT 1'", "PREPARE s FROM CONCAT('SELECT ', @x)",
+        "GET DIAGNOSTICS CONDITION 1 @pos=ROW_NUMBER"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    let alias = "PREPARE test FROM _test"
+    let ranges: Vec<Span> = []
+    let tokens = lex(alias, "mysql")
+    assert (try val_parse_ranges_with_dialect(alias, tokens, "mysql", mut ranges)).is_err()
+    let _ = val_parse_ranges_with_dialect(alias, tokens, "mysql", mut ranges, true)?
+    assert ranges.len() == 1
+}

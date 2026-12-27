@@ -1,6 +1,23 @@
 namespace flowscope
 
-priv fn lt_cte_close(sql: str, tokens: [Token], open: u64, close: u64, index: u64, mut issues: Vec<Issue>) -> bool {
+// A CTE header is one inline unit from its name through the AS
+// modifier and opening query bracket. Its optional column list has
+// a separate internal layout. The query can continue on another line.
+priv fn lt_cte_header_open(tokens: [Token], name: u64, using_key: bool = false) -> u64 {
+    let end = tokens.len()
+    if name + 2 >= end || !tokens[name].ident() { return end }
+    let i = name + 1
+    if tokens[i].text == "(" { i = lt_close(tokens, i) + 1 }
+    if using_key && i + 2 < end && tokens[i].word("USING") && tokens[i + 1].word("KEY") &&
+        tokens[i + 2].text == "(" { i = lt_close(tokens, i + 2) + 1 }
+    if i + 1 >= end || !tokens[i].word("AS") { return end }
+    i += 1
+    if tokens[i].word("NOT") { i += 1 }
+    if i < end && tokens[i].word("MATERIALIZED") { i += 1 }
+    if i < end && tokens[i].text == "(" { i } else { end }
+}
+
+priv fn lt_cte_close(sql: str, tokens: [Token], open: u64, close: u64, index: u64, newline: str, mut issues: Vec<Issue>) -> bool {
     let end = tokens[close].start
     let start = tokens[open].end
     if !lt_newline(sql[start..end]) { return false }
@@ -13,8 +30,8 @@ priv fn lt_cte_close(sql: str, tokens: [Token], open: u64, close: u64, index: u6
         if !comments.is_empty() && comments[comments.len() - 1].text.contains("\n") { return false }
     }
     let edits: Vec<IssuePatchEdit> = []
-    if !sql[last..end].contains("\r") { edits.push(lt_edit(last, end, "\n")) }
-    let issue = lt_issue("LINT_LT_007", "CTE AS clause appears to be missing surrounding brackets.",
+    if !sql[last..end].contains("\r") { edits.push(lt_edit(last, end, newline)) }
+    let issue = lt_issue("LINT_LT_007", "'WITH' clause closing bracket should be on a new line.",
         index, .Some(tokens[close].span()), move edits)
     issue.severity = "warning"
     issues.push(move issue)
@@ -36,12 +53,72 @@ priv fn lt_blank_separator(text: str) -> bool {
     false
 }
 
-priv fn lt_cte_issue(index: u64, anchor: Token, move edits: Vec<IssuePatchEdit>) -> Issue {
+priv fn lt_cte_issue(index: u64, anchor: Span, move edits: Vec<IssuePatchEdit>) -> Issue {
     lt_issue("LINT_LT_008", "Blank line expected but not found after CTE closing bracket.",
-        index, .Some(anchor.span()), move edits)
+        index, .Some(anchor), move edits)
 }
 
-priv fn lt_cte_separator(sql: str, tokens: [Token], close: u64, index: u64, leading: bool, mut issues: Vec<Issue>) {
+@derive(Copy)
+priv struct LtCteLines {
+    priv first: u64 = 0
+    priv last: u64 = 0
+    priv trailing: bool = false
+    priv comment: bool = false
+    priv blank: bool = false
+    priv protected: bool = false
+}
+
+// A comma alone does not interrupt a blank line. Comments do, including
+// dialect-specific line comments. Only place edits at line boundaries
+// outside the comment tokens, even for multi-line or nested blocks.
+priv fn lt_cte_lines(sql: str, start: u64, end: u64, dialect: str) -> LtCteLines {
+    let lines = LtCteLines {}
+    let at = start
+    while at < end {
+        if sql.byte(at) is '\r' | '\n' {
+            at = lex_after_newline(sql, at)
+            if lines.first == 0 {
+                lines.first = at
+                lines.trailing = lines.comment
+            } else if !lines.comment {
+                lines.blank = true
+                break
+            }
+            lines.last = at
+            lines.comment = false
+        } else if sql.byte(at) == ',' || lex_ascii_space(sql.byte(at)) { at += 1 }
+        else {
+            let (stop, kind) = lex_read(sql[..end], at, dialect, 0, false)
+            if stop <= at { lines.protected = true; break }
+            if kind == "comment" { lines.comment = true }
+            else if !lt_whitespace(sql[at..stop]) { lines.protected = true }
+            at = stop
+        }
+    }
+    lines
+}
+
+// LT01 joins the whole CTE header while LT08 considers the USING KEY
+// bracket a separator. Keep a compact CTE inline when the two conflict.
+// A comment or an expanded projection gives LT08 its own line instead.
+priv fn lt_inline_key(doc: LintInput, last: u64, query: Span) -> bool {
+    let t = doc.tokens
+    if !lt_whitespace(doc.sql[t[last].end..t[last + 1].start]) ||
+        lt_newline(doc.sql[t[query.start - 1].end..t[query.end].start]) { return false }
+    let disabled = lint_disabled(doc.config)
+    if disabled.contains("LINT_LT_001") { return false }
+    let cte = lt_field(lt_layout_types(doc), "common_table_expression")
+    if !lt_strip_breaks(lt_spacing_mode(lt_string(cte, "spacing_within")) ?? .Inline) { return false }
+    if disabled.contains("LINT_LT_009") || !t[query.start].word("SELECT") { return true }
+    let (first, _) = lint_projection_start(t, query.start + 1, query.end, doc.dialect)
+    let end = lt_projection_end(doc, first, query.end, t[query.start].depth)
+    lt_inline_target(t, lt_targets(doc, first, end), lt_target_options(doc))
+}
+
+priv fn lt_cte_separator(doc: LintInput, tokens: [Token], close: u64, index: u64, leading: bool,
+                         newline: str, mut issues: Vec<Issue>, body: u64 = 0, inline: bool = false) {
+    let sql = doc.sql
+    let generic = doc.dialect == "generic"
     let next = close + 1
     while next < tokens.len() && tokens[next].text == "," { next += 1 }
     if next == tokens.len() { return }
@@ -49,15 +126,48 @@ priv fn lt_cte_separator(sql: str, tokens: [Token], close: u64, index: u64, lead
     let code = tokens[next]
     let gap = sql[start..code.start]
     if lt_blank_separator(gap) { return }
+    let lines = lt_cte_lines(sql, start, code.start, doc.dialect)
+    if lines.blank { return }
     let edits: Vec<IssuePatchEdit> = []
-    if code.word("SELECT") || code.word("INSERT") || code.word("UPDATE") || code.word("DELETE") {
-        if lt_whitespace(gap) { edits.push(lt_edit(start, code.start, "\n\n")) }
-    } else if !leading && next > close + 1 {
-        let after = tokens[close + 1].end
-        let end = after + lt_nonspace_start(sql[after..code.start])
-        edits.push(lt_edit(after, end, "\n\n"))
+    let comma = next > close + 1
+    if !inline && !lines.protected && !lt_template(gap) {
+        if comma && lines.first == 0 {
+            let delimiter = tokens[close + 1]
+            if !leading {
+                let end = delimiter.end + lt_nonspace_start(sql[delimiter.end..code.start])
+                edits.push(lt_edit(delimiter.end, end, newline.repeat(2)))
+            } else if !generic {
+                edits.push(lt_edit(delimiter.start, delimiter.start, newline.repeat(2)))
+            }
+        } else if lines.trailing || lines.first != lines.last ||
+            (lines.first > 0 && lines.comment && lt_newline(sql[lines.first..code.start])) {
+            // A group beginning after the closing bracket belongs to
+            // that CTE. A group on its own line introduces the next one.
+            let line = if lines.trailing { lines.last } else { lines.first }
+            edits.push(lt_edit(line, line, newline))
+        } else if comma && tokens[close + 1].start >= lines.first {
+            let at = tokens[close + 1].start
+            if !lt_whitespace(sql[lines.first..at]) { edits.push(lt_edit(lines.first, lines.first, newline)) }
+            edits.push(lt_edit(at, at, newline))
+        } else if lines.first > 0 && lines.comment {
+            edits.push(lt_edit(lines.first, lines.first, newline))
+            let at = lines.first + lt_nonspace_end(sql[lines.first..code.start])
+            edits.push(lt_edit(at, code.start, newline))
+        } else {
+            let after = if comma { tokens[close + 1].end } else { start }
+            let at = after + lt_nonspace_end(sql[after..code.start])
+            edits.push(lt_edit(at, code.start, newline.repeat(2)))
+        }
     }
-    issues.push(lt_cte_issue(index, code, move edits))
+    let anchor = code.span()
+    if !generic && next == body {
+        // Another CTE is anchored on its name. The final gap is
+        // anchored on the entire following query, inside its own scope.
+        let stop = next + 1
+        while stop < tokens.len() && tokens[stop].depth >= code.depth && tokens[stop].text != ";" { stop += 1 }
+        anchor.end = tokens[stop - 1].end
+    }
+    issues.push(lt_cte_issue(index, anchor, move edits))
 }
 
 priv fn lt_simple_identifier(name: str) -> bool {
@@ -78,42 +188,68 @@ priv fn lt_leading_cte_comma(sql: str, tokens: [Token], index: u64, mut issues: 
             lt_skip_inline(sql, tokens[i + 1].end) != tokens[i + 2].start ||
             lt_skip_inline(sql, tokens[i + 2].end) != tokens[i + 3].start { continue }
         let at = tokens[i].start
-        issues.push(lt_cte_issue(index, tokens[i], [lt_edit(at, at, "\n\n")]))
+        issues.push(lt_cte_issue(index, tokens[i].span(), [lt_edit(at, at, "\n\n")]))
         return
     }
 }
 
-priv fn lt_ctes(doc: LintInput, tokens: [Token], index: u64, leading: bool, mut issues: Vec<Issue>) {
-    let sql = doc.sql
-    let with_index: u64 = 0
-    while with_index < tokens.len() && !tokens[with_index].word("WITH") { with_index += 1 }
-    if with_index == tokens.len() { return }
-    // LT08 needs the document token stream to locate the next line of code.
-    // LT07 can retry a single statement. Its lexical fallback checks every
-    // AS group in a statement containing WITH, even an enclosing group.
-    let query = with_index == 0 && !doc.tokenizer_fallback
-    let bracket = false
-    let i: u64 = 0
-    let in_list = query
-    while i + 1 < tokens.len() {
-        if !tokens[i].word("AS") {
-            i += 1
-            continue
+priv fn lt_ctes(doc: LintInput, st: LtStatement, leading: bool, newline: str, mut issues: Vec<Issue>) {
+    let tokens = doc.tokens.view_of()[..st.limit]
+    let generic = doc.dialect == "generic"
+    let with_marker = false
+    let found = false
+    for i in st.first..st.limit {
+        if !tokens[i].word("WITH") { continue }
+        // BigQuery's pipe WITH stage does not introduce a WITH query.
+        if doc.dialect == "bigquery" && i > st.first && tokens[i - 1].text == "|>" { continue }
+        with_marker = true
+        if generic && i != st.first { break }
+        // WITH may start the entire statement or a nested query (CTAS,
+        // INSERT, MERGE or a derived table). Use the same declarations as
+        // lineage so column lists and unrelated AS groups are never CTEs.
+        let (body, declarations) = query_with_ranges(doc.tokens, i, st.limit, doc.dialect, true)
+        if declarations.is_empty() { continue }
+        found = true
+        let bracket = false
+        for cte in declarations {
+            // DuckDB's USING KEY (...) group is a second closing
+            // bracket in the CTE header, separate from the column list.
+            if doc.dialect == "duckdb" && !doc.tokenizer_fallback {
+                let key = cte.columns.end + (if cte.columns.end > cte.columns.start { 1 } else { 0 })
+                if key + 3 < cte.query.start && tokens[key].word("USING") && tokens[key + 1].word("KEY") &&
+                    tokens[key + 2].text == "(" {
+                    let last = lt_close(tokens, key + 2)
+                    if last < cte.query.start {
+                        lt_cte_separator(doc, tokens, last, st.index, leading, newline, mut issues, body,
+                            lt_inline_key(doc, last, cte.query))
+                    }
+                }
+            }
+            let close = cte.query.end
+            if !generic || !bracket {
+                bracket = lt_cte_close(doc.sql, tokens, cte.query.start - 1, close, st.index, newline, mut issues)
+            }
+            // SEARCH and CYCLE extend a recursive CTE. Neither starts
+            // the next query. LT08 cannot infer gaps from a retry slice.
+            if !doc.tokenizer_fallback && close + 1 < st.limit && !(tokens[close + 1].upper is "SEARCH" | "CYCLE") {
+                lt_cte_separator(doc, tokens, close, st.index, leading, newline, mut issues, body)
+            }
         }
-        let open = i + 1
-        if open < tokens.len() && tokens[open].word("NOT") { open += 1 }
-        if open < tokens.len() && tokens[open].word("MATERIALIZED") { open += 1 }
-        let close = lt_close(tokens, open)
-        if close == tokens.len() {
-            i += 1
-            continue
+        if generic && leading && !doc.tokenizer_fallback {
+            lt_leading_cte_comma(doc.sql, tokens[st.first..], st.index, mut issues)
         }
-        if !bracket { bracket = lt_cte_close(sql, tokens, open, close, index, mut issues) }
-        if in_list && tokens[open].depth == tokens[with_index].depth {
-            lt_cte_separator(sql, tokens, close, index, leading, mut issues)
-            in_list = close + 1 < tokens.len() && tokens[close + 1].text == ","
-        }
-        i = close + 1
+        if generic { return }
     }
-    if query && leading { lt_leading_cte_comma(sql, tokens, index, mut issues) }
+    if !with_marker || found || (!generic && !doc.tokenizer_fallback && !doc.is_templated) { return }
+    // The lexical fallback can still recover one AS group when a template
+    // or an enclosing statement prevented parsing the WITH declaration.
+    let i = st.first
+    while i + 1 < st.limit {
+        if tokens[i].word("AS") && tokens[i + 1].text == "(" {
+            let close = lt_close(tokens, i + 1)
+            if close < st.limit && lt_cte_close(doc.sql, tokens, i + 1, close, st.index, newline, mut issues) { return }
+            i = close
+        }
+        i += 1
+    }
 }

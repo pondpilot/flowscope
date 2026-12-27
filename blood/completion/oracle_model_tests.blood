@@ -1,0 +1,71 @@
+namespace flowscope
+
+priv fn completion_model_request(sql: str) -> CompletionRequest {
+    let request = completion_test_request(sql)
+    request.dialect = "oracle"
+    request.schema = .Some(SchemaMetadata { tables: [
+        SchemaTable { name: "sales", columns: [
+            ColumnSchema { name: "country" }, ColumnSchema { name: "yr" },
+            ColumnSchema { name: "amount" }, ColumnSchema { name: "unused" },
+        ] },
+        SchemaTable { name: "rates", columns: [ColumnSchema { name: "code" }, ColumnSchema { name: "price" }] }
+    ] })
+    move request
+}
+
+priv fn completion_model_names(sql: str) -> Vec<str> {
+    completion_items(completion_model_request(sql)).items.filter { i => i.kind == "column" }.map { i => i.insert_text.clone() }
+}
+
+test "Oracle MODEL output fields replace input names before FROM and in outer stars" {
+    let array = "REFERENCE r ON (SELECT code, price AS rate FROM rates) DIMENSION BY (code) MEASURES (rate)"
+    let main = "MAIN fx PARTITION BY (country) DIMENSION BY (yr AS y) MEASURES (amount base, 0 total)"
+    let source = "sales s MODEL $array $main RULES (total[ANY] = base[CV(y)-1] * r.rate[CV(y)])"
+    let output = ["base", "country", "total", "y"]
+    for sql in [
+        "SELECT | FROM $source", "SELECT fx.| FROM $source",
+        "SELECT * FROM $source ORDER BY fx.|", "SELECT d.| FROM (SELECT * FROM $source) d",
+        "SELECT d.| FROM (SELECT fx.* FROM $source) d",
+        "WITH d AS (SELECT * FROM $source) SELECT d.| FROM d",
+    ] { assert completion_model_names(sql) == output }
+    let quoted = "sales MODEL MAIN \"net pay\" DIMENSION BY (yr y) MEASURES (amount base) (base[1]=0)"
+    assert completion_model_names("SELECT d.| FROM (SELECT \"net pay\".* FROM $quoted) d") == ["base", "y"]
+    assert completion_model_names("SELECT d.| FROM (SELECT \"other\".* FROM $quoted) d").is_empty()
+    assert completion_model_names("SELECT r.| FROM $source").is_empty()
+    assert completion_model_names("SELECT s.| FROM $source").is_empty()
+    assert completion_model_names("SELECT | FROM sales MODEL DIMENSION BY (yr) MEASURES (amount) (amount[1]=1)") == ["amount", "yr"]
+    assert completion_model_names("SELECT model.| FROM sales model") == ["amount", "country", "unused", "yr"]
+}
+
+test "Oracle MODEL separates input expressions, reference declarations and incomplete rule targets" {
+    let array = "REFERENCE r ON (SELECT code, price AS rate FROM rates) DIMENSION BY (code) MEASURES (rate)"
+    let main = "MAIN fx PARTITION BY (country) DIMENSION BY (yr AS y) MEASURES (amount base, 0 total)"
+    let head = "SELECT * FROM sales s MODEL $array $main RULES"
+    for sql in [
+        "SELECT * FROM sales s WHERE s.| > 0 MODEL $array $main (total[1]=1)",
+        "SELECT * FROM sales s MODEL $array MAIN fx DIMENSION BY (s.| AS y) MEASURES (amount base) (base[1]=0)",
+        "SELECT * FROM sales s MODEL $array MAIN fx DIMENSION BY (yr y) MEASURES (s.| base) (base[1]=0)",
+    ] { assert completion_model_names(sql) == ["amount", "country", "unused", "yr"] }
+    for tail in ["", "[CV(y)])"] {
+        assert completion_model_names("$head (total[1] = fx.|$tail") == ["base", "country", "total", "y"]
+        assert completion_model_names("$head (total[1] = r.|$tail") == ["code", "rate"]
+    }
+    let inner = "SELECT * FROM sales s MODEL REFERENCE r ON (SELECT | FROM rates) DIMENSION BY (code) MEASURES (price)"
+    assert completion_model_names("$inner $main (total[1]=1)") == ["code", "price"]
+    let declaration = "REFERENCE r ON (SELECT code, price AS rate FROM rates) DIMENSION BY (code) MEASURES (|)"
+    assert completion_model_names("SELECT * FROM sales s MODEL $declaration $main (total[1]=1)") == ["code", "rate"]
+}
+
+test "an unfinished Oracle MODEL declaration uses its own query and never a literal star" {
+    let fields = "DIMENSION BY (code) MEASURES (|)"
+    let head = "SELECT * FROM sales s MODEL"
+    for prefix in ["", "REFERENCE r ON (SELECT code, price AS rate FROM rates) DIMENSION BY (code) MEASURES (rate)"] {
+        let sql = "$head $prefix REFERENCE b ON (SELECT * FROM rates) $fields DIMENSION BY (yr y) MEASURES (amount s) (s[1]=0)"
+        assert completion_model_names(sql) == ["code", "price"]
+    }
+    for tail in ["", ")"] {
+        assert completion_model_names("$head DIMENSION BY (yr y) MEASURES (s.|$tail") == [
+            "amount", "country", "unused", "yr"
+        ]
+    }
+}

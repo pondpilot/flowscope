@@ -1,0 +1,231 @@
+namespace flowscope
+
+// DEFAULT occupies one assignment or row slot. DEFAULT(column), in
+// contrast, is a scalar expression and may take further operators.
+priv fn val_mysql_expr_or_default(mut p: ValParser) fails { ValError } {
+    if !val_next_is(p, "(") && (val_take(mut p, "DEFAULT") ||
+        p.dialect == "mariadb" && val_take(mut p, "IGNORE")) { return }
+    val_expr(mut p)?
+}
+
+// The server grammars selectively admit reserved words as special
+// registers or function names. Quoted and qualified names are separate.
+priv fn val_mysql_word_operand(p: ValParser) -> bool {
+    if !val_kind(p, "word") { return true }
+    // Leave an unsupported numeric suffix for the enclosing expression
+    // list to diagnose at the number, after the introducer.
+    if mysql_charset_introducer(p.t[p.i], p.dialect) {
+        return p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number"
+    }
+    let key = val_key(p)
+    if key == "DEFAULT" || key == "VALUES" { return false }
+    if key == "MEMBER" || key == "VALUE" { return !val_next_is(p, "(") || p.dialect == "mariadb" }
+    if !mysql_reserved_word(key, p.dialect) { return true }
+    if key is "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "CURRENT_ROLE" |
+        "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_DATE" | "UTC_TIME" | "UTC_TIMESTAMP" { return true }
+    if !val_next_is(p, "(") { return false }
+    if key == "BINARY" { return val_at(p.t, p.i + 2) != ")" }
+    key is "CHAR" | "CHARACTER" | "CONVERT" | "IF" | "INSERT" | "LEFT" | "RIGHT" | "MOD" |
+        "REPEAT" | "REPLACE" | "DATABASE" | "SCHEMA" | "ROW" | "GROUPING" | "CUME_DIST" | "DENSE_RANK" |
+        "FIRST_VALUE" | "LAG" | "LAST_VALUE" | "LEAD" | "NTH_VALUE" | "NTILE" | "PERCENT_RANK" | "RANK" |
+        "ROW_NUMBER"
+}
+
+// Each special value refers to exactly one column, never an expression list.
+priv fn val_mysql_column_value(mut p: ValParser) -> bool fails { ValError } {
+    if !val_next_is(p, "(") { return false }
+    let key = val_key(p)
+    if key != "DEFAULT" && !(key == "VALUE" && p.dialect == "mariadb") &&
+        !(key == "VALUES" && (p.dialect == "mysql" || p.mariadb_values_call)) { return false }
+    p.i += 2
+    val_mysql_dml_column(mut p)?
+    val_need(mut p, ")")?
+    true
+}
+
+// A completed predicate can participate in a boolean comparison, but
+// only a parenthesized predicate can be used as another bit expression.
+priv fn val_mysql_predicate_tail(t: [Token], at: u64) -> bool {
+    let p = ValParser { t, i: at, dialect: "mysql", sql: "" }
+    match val_key(p) {
+        "=" | "<>" | "!=" | "<=" | ">=" | "<" | ">" | "<=>" | "IS" => true,
+        _ => val_precedence(p) <= 10,
+    }
+}
+
+// A registered introducer can precede text or a bit/hex literal. Only
+// quoted text can continue as a sequence of literal chunks.
+priv fn val_mysql_introduced_literal(mut p: ValParser) -> bool {
+    if p.i + 1 >= p.t.len() || !mysql_charset_introducer(p.t[p.i], p.dialect) { return false }
+    let value = p.t[p.i + 1]
+    if value.kind == "string" && (value.text.starts_with("'") || value.text.starts_with("\"")) ||
+        value.kind == "quoted" && value.text.starts_with("\"") {
+        p.i += 2
+        val_concat_literals(mut p)
+        return true
+    }
+    if value.kind == "string" && (value.upper.starts_with("X'") || value.upper.starts_with("B'")) ||
+        value.kind == "number" && (value.upper.starts_with("0X") || value.upper.starts_with("0B")) {
+        p.i += 2
+        return true
+    }
+    false
+}
+
+// MATCH owns its identifier list even when the surrounding parentheses
+// are omitted. Do not let a projection or outer call take these commas.
+priv fn val_mysql_match_columns(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let grouped = val_take(mut p, "(")
+    val_mysql_dml_column(mut p)?
+    while val_take(mut p, ",") { val_mysql_dml_column(mut p)? }
+    if grouped { val_need(mut p, ")")? }
+}
+
+// Reuse just the non-recursive column list in projection and argument
+// scans. The following AGAINST group has its own expression boundary.
+priv fn mysql_match_against(t: [Token], at: u64, dialect: str) -> u64 {
+    if !(dialect is "mysql" | "mariadb") || val_at(t, at) != "MATCH" ||
+        at > 0 && t[at - 1].text == "." { return at }
+    let p = ValParser { t, i: at, dialect, sql: "" }
+    if (try val_mysql_match_columns(mut p)).is_ok() && val_has_pair(p, "AGAINST", "(") {
+        return p.i
+    }
+    at
+}
+
+// INTERVAL(expr, bound, ...) is the search function. In an interval
+// magnitude any commas inside a nested expression belong to that child.
+priv fn val_mysql_interval_call(t: [Token], open: u64) -> bool {
+    if val_at(t, open) != "(" || (val_at(t, open + 1) is "SELECT" | "WITH") { return false }
+    let level = t[open].depth
+    for i in open + 1..t.len() {
+        if t[i].depth <= level { break }
+        if t[i].depth == level + 1 && t[i].text == "," { return true }
+    }
+    false
+}
+
+// CAST, CONVERT and MariaDB COLUMN_GET use cast targets. COLUMN_CREATE
+// and COLUMN_ADD instead use a smaller dynamic column type grammar.
+priv fn val_mysql_cast_target(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "SIGNED" | "UNSIGNED" => {
+            p.i += 1
+            if val_key(p) is "INT" | "INT4" | "INTEGER" { p.i += 1 }
+        },
+        "CHAR" | "CHARACTER" | "VARCHAR" | "VARCHARACTER" if p.dialect == "mariadb" ||
+            (val_key(p) is "CHAR" | "CHARACTER") => {
+            if (val_key(p) is "VARCHAR" | "VARCHARACTER") && !val_next_is(p, "(") {
+                fail val_expected(p, "VARCHAR with a length")
+            }
+            p.i += 1
+            if val_matches(p, "(") { val_mysql_field_length(mut p)? }
+            val_mysql_text_modifiers(mut p, false, false)?
+        },
+        "NATIONAL" if p.dialect == "mysql" => {
+            p.i += 1
+            if !val_take(mut p, "CHARACTER") { val_need(mut p, "CHAR")? }
+            if val_matches(p, "(") { val_mysql_field_length(mut p)? }
+        },
+        "INTERVAL" if p.dialect == "mariadb" => {
+            p.i += 1
+            val_need(mut p, "DAY_SECOND")?
+            if !val_matches(p, "(") { fail val_expected(p, "a fractional precision") }
+            val_mysql_field_length(mut p)?
+        },
+        "DOUBLE" | "FLOAT8" if p.dialect == "mariadb" => {
+            p.i += 1
+            if val_matches(p, "(") { val_mysql_field_length(mut p, false, true)? }
+        },
+        "INT" | "INT4" | "INTEGER" => {
+            p.i += 1
+            if val_matches(p, "(") {
+                val_precision(mut p)?
+                fail val_error(p, "An integer cast does not accept a display width")
+            }
+            if p.dialect == "mysql" && !p.lint_extensions {
+                fail val_error(p, "An integer cast requires SIGNED or UNSIGNED")
+            }
+        },
+        "DOUBLE" | "FLOAT8" => { p.i += 1; let _ = val_take(mut p, "PRECISION") },
+        "FLOAT" | "FLOAT4" => {
+            p.i += 1
+            if p.dialect == "mysql" && val_matches(p, "(") { val_mysql_field_length(mut p)? }
+        },
+        "DATE" => p.i += 1,
+        "DATETIME" | "TIME" if p.dialect == "mysql" => {
+            p.i += 1
+            if val_take(mut p, "(") {
+                val_mysql_num(mut p)?
+                val_need(mut p, ")")?
+            }
+        },
+        "DATETIME" | "TIME" | "BINARY" | "NCHAR" => {
+            p.i += 1
+            if val_matches(p, "(") { val_mysql_field_length(mut p)? }
+        },
+        "DECIMAL" | "DEC" => val_mysql_decimal(mut p)?,
+        "REAL" | "YEAR" | "SQL_TSI_YEAR" | "JSON" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING" |
+        "MULTIPOLYGON" | "GEOMETRYCOLLECTION" | "GEOMCOLLECTION" if p.dialect == "mysql" => p.i += 1,
+        // MariaDB resolves a bare plugin type such as UUID or INET6
+        // through its catalog. Unreserved column-type keywords are
+        // excluded from that production even when legal as names.
+        _ if p.dialect == "mariadb" && val_mysql_identifier_at(p) &&
+            !(val_key(p) is "BIT" | "BOOL" | "BOOLEAN" | "CLOB" | "ENUM" | "FIXED" | "JSON" |
+                "MEDIUM" | "NATIONAL" | "NUMBER" | "NVARCHAR" | "RAW" | "ROW" | "SERIAL" |
+                "TEXT" | "TIMESTAMP" | "VARCHAR2" | "YEAR" | "SQL_TSI_YEAR") => {
+            p.i += 1
+        },
+        _ => fail val_expected(p, "a cast type"),
+    }
+}
+
+priv fn val_mysql_decimal(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_matches(p, "(") { val_mysql_field_length(mut p, true)? }
+}
+
+priv fn val_mariadb_dynamic_type(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "UNSIGNED") {
+        if !val_take(mut p, "INT") && !val_take(mut p, "INT4") { val_need(mut p, "INTEGER")? }
+        return
+    }
+    match val_key(p) {
+        "INT" | "INTEGER" | "INT4" | "DOUBLE" | "FLOAT" | "FLOAT4" | "FLOAT8" | "REAL" | "DATE" | "NCHAR" => p.i += 1,
+        "DEC" | "DECIMAL" => val_mysql_decimal(mut p)?,
+        "TIME" | "DATETIME" => {
+            p.i += 1
+            if val_matches(p, "(") { val_mysql_field_length(mut p)? }
+        },
+        "CHAR" | "CHARACTER" => { p.i += 1; val_mysql_text_modifiers(mut p, false, false)? },
+        "NATIONAL" => {
+            p.i += 1
+            if !val_take(mut p, "CHARACTER") { val_need(mut p, "CHAR")? }
+        },
+        _ => fail val_expected(p, "a dynamic column type"),
+    }
+}
+
+priv fn val_mariadb_dynamic_column(mut p: ValParser, name: u64) fails { ValError } {
+    p.i += 1
+    if !p.t[name].word("COLUMN_CREATE") {
+        val_expr(mut p)?
+        val_need(mut p, ",")?
+    }
+    if p.t[name].word("COLUMN_GET") {
+        val_expr(mut p)?
+        val_need(mut p, "AS")?
+        val_mysql_cast_target(mut p)?
+    } else if p.t[name].word("COLUMN_DELETE") { val_expr_list(mut p)? }
+    else {
+        loop {
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_mariadb_dynamic_type(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}

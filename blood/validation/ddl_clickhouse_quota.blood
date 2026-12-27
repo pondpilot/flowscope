@@ -1,0 +1,179 @@
+namespace flowscope
+
+// The fallback forms client_key,user_name and client_key,ip_address
+// are each one composite key. Neither counts as a plain IP address key.
+priv fn val_clickhouse_quota_key(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "NOT", "KEYED") { return false }
+    if !val_take(mut p, "KEY") { val_need(mut p, "KEYED")? }
+    val_need(mut p, "BY")?
+    if !val_ident_at(p) { fail val_expected(p, "a quota key") }
+    let key = upper(unquote(p.t[p.i].text)).replace(" ", "_")
+    p.i += 1
+    if key == "CLIENT_KEY" && val_take(mut p, ",") {
+        if !val_ident_at(p) || !(upper(unquote(p.t[p.i].text)).replace(" ", "_") is "USER_NAME" | "IP_ADDRESS") {
+            fail val_expected(p, "user_name or ip_address")
+        }
+        p.i += 1
+        return false
+    }
+    match key {
+        "IP_ADDRESS" | "FORWARDED_IP_ADDRESS" => true,
+        "NONE" | "USER_NAME" | "CLIENT_KEY" | "CLIENT_KEY_OR_USER_NAME" | "CLIENT_KEY_OR_IP_ADDRESS" |
+        "NORMALIZED_QUERY_HASH" => false,
+        _ => fail val_expected(p, "a quota key"),
+    }
+}
+
+// A quoted quota value is an unsigned size, unlike the decimal or
+// signed number accepted directly in the SQL text.
+priv fn val_clickhouse_quota_size(token: Token, time: bool) -> bool {
+    let value = val_click_unit_text(token).trim()
+    let start: u64 = if value.starts_with("+") { 1 } else { 0 }
+    let end = lex_digits(value, start, 10, false)
+    if end == start { return false }
+    let multiplier: u64 = match value[end..] {
+        "" => 1,
+        "K" | "k" => 1000,
+        "Ki" | "ki" => 1024,
+        "M" => 1000000,
+        "Mi" => 1048576,
+        "G" => 1000000000,
+        "Gi" => 1073741824,
+        "T" => 1000000000000,
+        "Ti" => 1099511627776,
+        _ => return false,
+    }
+    let n: Option<u64> = try std.num.parse_u64(value[start..end])
+    let limit: u64 = if time { std.u64.MAX / 1000000000 } else { std.u64.MAX }
+    if n is .Some(number) { return number <= limit / multiplier }
+    false
+}
+
+// The scanner has already validated the digits and optional binary
+// exponent. The floating-point conversion only accepts decimal text.
+priv fn val_click_hex_value(raw: str) -> f64 {
+    let value: f64 = 0.0
+    let power: f64 = 0.0
+    let fraction = false
+    for i in 2..raw.len() {
+        let digit = raw.byte(i)
+        if digit == 'P' {
+            power += std.num.parse_f64(raw[i + 1..]) ?? 1024.0
+            break
+        }
+        if digit == '.' { fraction = true; continue }
+        value = value * 16.0 + std.num.digit_value(digit).to_f64()
+        if fraction { power -= 4.0 }
+    }
+    if value == 0.0 { return 0.0 }
+    let base: f64 = 2.0
+    value * base.pow(power)
+}
+
+// TOP and quota counters share signed integer syntax. Test integer
+// bounds before conversion to f64 so UInt64.MAX cannot round up to 2^64.
+// The second result identifies floating literals for caller-specific bounds.
+priv fn val_click_number(mut p: ValParser, expected: str, counter: bool = false,
+    bounds: str = "a 64-bit integer") -> (f64, bool) fails { ValError } {
+    let negative = !val_take(mut p, "+") && val_take(mut p, "-")
+    if !val_kind(p, "number") { fail val_expected(p, expected) }
+    let raw = p.t[p.i].upper.replace("_", "")
+    let hex = raw.starts_with("0X")
+    let binary = raw.starts_with("0B")
+    let floating = raw.contains(".") || raw.contains(if hex { "P" } else { "E" })
+    if counter && !floating {
+        let radix: u8 = if hex { 16 } else if binary { 2 } else { 10 }
+        let start: u64 = if radix == 10 { 0 } else { 2 }
+        let n: Option<u64> = try std.num.parse_u64_radix(raw[start..], radix)
+        let .Some(integer) = n else { fail val_expected(p, bounds) }
+        if negative && integer > 9223372036854775808 { fail val_expected(p, bounds) }
+        p.i += 1
+        return (if negative { -integer.to_f64() } else { integer.to_f64() }, false)
+    }
+    let number = if hex { val_click_hex_value(raw) }
+        else if binary { (std.num.parse_u64_radix(raw[2..], 2) ?? std.u64.MAX).to_f64() }
+        else { std.num.parse_f64(raw) ?? -1.0 }
+    if number < 0.0 || !number.is_finite() { fail val_expected(p, expected) }
+    p.i += 1
+    (if negative { -number } else { number }, floating)
+}
+
+priv fn val_clickhouse_quota_number(mut p: ValParser, counter: bool) -> f64 fails { ValError } {
+    let (number, floating) = val_click_number(mut p, "a quota number", counter, "a 64-bit quota counter")?
+    if counter && floating && (number < 0.0 || number >= 18446744073709551616.0) {
+        p.i -= 1
+        fail val_expected(p, "a 64-bit quota counter")
+    }
+    number
+}
+
+// Only execution time is scaled from seconds to nanoseconds.
+priv fn val_clickhouse_quota_target(mut p: ValParser) -> bool fails { ValError } {
+    if (val_key(p) is "RESULT" | "READ" | "WRITTEN") && (val_next(p) is "ROWS" | "BYTES") {
+        p.i += 2
+    } else if val_matches(p, "QUERY") && (val_next(p) is "SELECTS" | "INSERTS") {
+        p.i += 2
+    } else if val_pair(mut p, "EXECUTION", "TIME") { return true }
+    else if !val_triple(mut p, "FAILED", "SEQUENTIAL", "AUTHENTICATIONS") {
+        // The server resolves one-part names against both the quota
+        // counters and the profile events available in that build.
+        val_clickhouse_ident(mut p)?
+        return unquote(p.t[p.i - 1].text) == "execution_time"
+    }
+    false
+}
+
+// The first MAX prefix also governs subsequent comma-separated limits.
+// Without a prefix each resource must instead be followed by MAX.
+priv fn val_clickhouse_quota_limits(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "NO", "LIMITS") || val_pair(mut p, "TRACKING", "ONLY") { return }
+    let prefix = false
+    loop {
+        if val_take(mut p, "MAX") { prefix = true }
+        let time = val_clickhouse_quota_target(mut p)?
+        if prefix { let _ = val_take(mut p, "=") }
+        else { val_need(mut p, "MAX")? }
+        if val_kind(p, "string") {
+            if !val_clickhouse_quota_size(p.t[p.i], time) { fail val_expected(p, "an unsigned quota size") }
+            p.i += 1
+        } else {
+            let at = p.i
+            let amount = val_clickhouse_quota_number(mut p, !time)?
+            if time && (amount < 0.0 || amount * 1000000000.0 >= 18446744073709551616.0) {
+                p.i = at
+                fail val_expected(p, "execution time within UInt64 nanoseconds")
+            }
+        }
+        if !val_matches(p, ",") || val_next_is(p, "FOR") { return }
+        p.i += 1
+    }
+}
+
+priv fn val_clickhouse_quota_intervals(mut p: ValParser) fails { ValError } {
+    loop {
+        val_need(mut p, "FOR")?
+        let _ = val_take(mut p, "RANDOMIZED")
+        let _ = val_take(mut p, "INTERVAL")
+        let amount = val_clickhouse_quota_number(mut p, false)?
+        // Durations use whole average seconds, with a 365.2425-day year.
+        let unit: f64 = match val_click_interval_unit(val_key(p)) {
+            "YEAR" => 31556952.0,
+            "QUARTER" => 7889238.0,
+            "MONTH" => 2629746.0,
+            "WEEK" => 604800.0,
+            "DAY" => 86400.0,
+            "HOUR" => 3600.0,
+            "MINUTE" => 60.0,
+            "SECOND" => 1.0,
+            "MILLISECOND" | "MICROSECOND" | "NANOSECOND" => 0.0,
+            _ => fail val_expected(p, "a quota interval unit"),
+        }
+        let duration = amount * unit
+        if duration >= 9223372036854775808.0 || duration < -9223372036854775808.0 {
+            fail val_expected(p, "a quota duration within Int64 seconds")
+        }
+        p.i += 1
+        val_clickhouse_quota_limits(mut p)?
+        if !val_take(mut p, ",") { return }
+    }
+}

@@ -1,0 +1,53 @@
+namespace flowscope
+
+test "window inheritance uses identifiers even when completion offers a keyword" {
+    for dialect in ["postgres", "duckdb", "bigquery", "clickhouse", "trino", "sqlite"] {
+        for name in ["id", "rank", "month"] {
+            let sql = "SELECT sum(x) OVER ($name ORDER BY t.k) FROM t WINDOW $name AS (PARTITION BY x)"
+            check_val_accept(sql, dialect)
+        }
+    }
+    for dialect in ["clickhouse", "trino"] {
+        check_val_accept("SELECT sum(x) OVER (range ORDER BY k ROWS 3 PRECEDING) FROM t", dialect)
+        check_val_accept("SELECT sum(x) OVER (groups RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", dialect)
+    }
+    check_val_accept("SELECT sum(x) OVER (id ROWS id PRECEDING) FROM t WINDOW id AS (PARTITION BY k)", "trino")
+    for dialect in ["postgres", "bigquery", "sparksql"] {
+        for spec in ["id ORDER BY", "id PARTITION BY", "id, other", "id ORDER BY k RANGE"] {
+            assert (try parse_sql_with_dialect("SELECT sum(x) OVER ($spec) FROM t", dialect)).is_err()
+        }
+    }
+}
+
+test "BigQuery respects reserved window names and the native frame units" {
+    check_val_accept("SELECT sum(x) OVER (`range` ORDER BY k) FROM t WINDOW `range` AS (PARTITION BY x)", "bigquery")
+    for sql in [
+        "SELECT sum(x) OVER (SELECT ORDER BY k) FROM t",
+        "SELECT sum(x) OVER SELECT FROM t",
+        "SELECT sum(x) OVER w FROM t WINDOW SELECT AS (ORDER BY k)",
+        "SELECT sum(x) OVER w FROM t WINDOW w AS SELECT",
+        "SELECT sum(x) OVER (ORDER BY k GROUPS 1 PRECEDING) FROM t",
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
+test "standalone lint reads inherited windows and validates their frame bounds" {
+    for (dialect, sql) in [
+        ("sparksql", "SELECT sum(x) OVER (id ORDER BY k) FROM t WINDOW id AS (PARTITION BY x)"),
+        ("sparksql", r#"SELECT sum(x) OVER ("id" ORDER BY k) FROM t WINDOW "id" AS (PARTITION BY x)"#),
+        ("snowflake", "SELECT sum(x) OVER (id ROWS 2 PRECEDING) FROM t WINDOW id AS (ORDER BY x)"),
+        ("mysql", "SELECT sum(x) OVER (ORDER BY k ROWS a.id PRECEDING) FROM a"),
+        ("trino", "SELECT f(COALESCE(x,y) OVER k, k) FROM t"),
+    ] { check_query_lint_only(sql, dialect) }
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, sql) in [
+        ("sparksql", "SELECT sum(x) OVER (id ROWS x PRECEDING) FROM t"),
+        ("databricks", "SELECT sum(x) OVER (id ROWS x PRECEDING) FROM t"),
+        ("sparksql", "SELECT sum(x) OVER (id RANGE INTERVAL n DAY PRECEDING) FROM t"),
+        ("trino", "SELECT sum(x) OVER (id RANGE INTERVAL 2 DAY PRECEDING) FROM t"),
+        ("trino", "SELECT COALESCE(x,y) FILTER (WHERE x) OVER (id ORDER BY k) FROM t"),
+        ("snowflake", "SELECT sum(x) OVER (id ROWS x PRECEDING) FROM t WINDOW id AS (ORDER BY x)"),
+        ("snowflake", "SELECT sum(x) OVER (id ROWS 1 FOLLOWING AND CURRENT ROW) FROM t"),
+        ("bigquery", "SELECT sum(x) OVER (ORDER BY k GROUPS 1 PRECEDING) FROM t"),
+        ("mysql", "SELECT sum(x) OVER (ORDER BY k ROWS a. PRECEDING) FROM a"),
+    ] { assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR") }
+}

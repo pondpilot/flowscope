@@ -1,0 +1,29 @@
+namespace flowscope
+
+test "ClickHouse partition values allow scalar literals, tuples, casts and parameters" {
+    for value in [
+        "1", "-42", "0.5", "'2026'", "NULL", "true", "[1,2]", "(1)", "((1))", "()",
+        "(k,1)", "(k,)", "(1+2,3)", "tuple()", "tuple(toYYYYMM(today()))",
+        "CAST('1' AS UInt16)", "_CAST(1,'UInt32')", "1::UInt32", "{value:Tuple(Int8, String)}",
+        "ID {part:String}", "ID '202510'", "ALL",
+    ] { check_utility("CHECK TABLE db.t PARTITION $value", "clickhouse")? }
+    for invalid in [
+        "k", "k + 1", "(k)", "1+2", "(1+2)", "today()", "tuple(1,2) + 1", "CAST(k AS UInt16)",
+        "Tuple(1,2)", "tuple(1,)", "(SELECT 1)", "[k]", "ID 1", "ID {v}", "{x}", "{x:UInt8} + 2",
+    ] { assert (try check_utility("CHECK TABLE t PARTITION $invalid", "clickhouse")).is_err() }
+    check_utility("ALTER TABLE t DROP PARTITION tuple(toYYYYMM(today()))", "clickhouse")?
+    check_val_error("ALTER TABLE t DROP PARTITION ID 202501", "clickhouse", "string literal, found: 202501")
+}
+
+test "ClickHouse SQLFluff ALTER partition names are available only during lint" {
+    for sql in [
+        "ALTER TABLE t DROP PARTITION y", "ALTER TABLE t DROP PARTITION \"id\"",
+        "ALTER TABLE t MATERIALIZE COLUMN col IN PARTITION partition_name",
+    ] {
+        let ranges: Vec<Span> = []
+        let tokens = lex(sql, "clickhouse")
+        assert (try val_parse_ranges_with_dialect(sql, tokens, "clickhouse", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, tokens, "clickhouse", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+}

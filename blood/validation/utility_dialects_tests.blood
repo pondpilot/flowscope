@@ -1,0 +1,85 @@
+namespace flowscope
+
+test "dialect session commands keep scopes, variables and statement boundaries" {
+    check_utility("SET LOCAL SESSION AUTHORIZATION user1; SET CONSTRAINTS s.pk, other DEFERRED", "postgres")?
+    check_utility("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY, NOT DEFERRABLE", "greenplum")?
+    check_utility("SET CHARACTER SET utf8; SET @a:=@b:=3; SET PERSIST_ONLY max_connections = 100", "mysql")?
+    check_utility("SET NAMES ascii COLLATE ascii_bin; SET ROLE ALL EXCEPT 'reader'@'localhost'", "mariadb")?
+    check_utility("SET FIPS_FLAGGER 'INTERMEDIATE', QUERY_GOVERNOR_COST_LIMIT 10; SELECT 1", "mssql")?
+    check_utility("SET VARIABLE active_count TO (SELECT count(*) FROM active); RESET VARIABLE active_count", "duckdb")?
+    check_utility("SET n = WITH(x AS 1, x); SET (a,b) = (WITH(x AS 1, x), 2)", "bigquery")?
+    check_utility("SET n = WITH q AS (SELECT 1 AS n) SELECT n FROM q", "bigquery")?
+    check_utility("SET n = (WITH q AS (SELECT 1 AS n) SELECT n FROM q)", "bigquery")?
+    check_val_error("SET n = WITH(x AS 1)", "bigquery", "variable value, found: )")
+    check_utility("SET QUERY_BAND = 'app=report;' UPDATE FOR SESSION VOLATILE; SS DATABASE d", "teradata")?
+    check_utility("UNSET (a,b); EXECUTE TASK t RETRY LAST; EXECUTE TASK t RETRY GRAPH RUN GROUP 'run-id'", "snowflake")?
+    check_utility("CALL db.s.p(a => 1, b => 'x') INTO :ret", "snowflake")?
+    check_val_error("SET CONSTRAINTS ALL", "postgres", "DEFERRED, found: EOF")
+    check_val_error("SET VARIABLE x =", "duckdb", "an expression, found: EOF")
+    check_val_error("EXECUTE TASK t RETRY GRAPH RUN GROUP", "snowflake", "string literal, found: EOF")
+    check_val_error("CALL p() INTO", "snowflake", "bind variable, found: EOF")
+    check_val_error("SET QUERY_BAND = 'app=x' FOR REQUEST", "teradata", "TRANSACTION, found: REQUEST")
+}
+
+test "Spark and Databricks parse resource paths, settings, tags and change feeds" {
+    check_utility("ADD JAR '/opt/jars/my.jar'; LIST JARS; ADD FILES 'a.txt' 'b.txt'", "sparksql")?
+    check_utility("ADD JAR ivy://group:module:version?transitive=true; SET path=s3a://bucket/data", "sparksql")?
+    check_utility("SET -v; SET hiveconf:setting = 5; SET tez.runtime.enable.final-merge.in.output=false", "hive")?
+    check_utility("USE CATALOG :catalog_name; USE SCHEMA IDENTIFIER(:schema_name)", "databricks")?
+    check_utility("SET VAR (x,y)=(VALUES (42,DEFAULT)); SET VARIABLE a=2,b='abc'", "databricks")?
+    check_utility("SET TAG ON COLUMN d.s.t.x private; UNSET TAG ON TABLE d.s.t level", "databricks")?
+    check_utility("LIST 's3://bucket' WITH (CREDENTIAL c) LIMIT 2; OPTIMIZE t FULL WHERE p=1 ZORDER BY (a,b)", "databricks")?
+    check_utility("OPTIMIZE db.t WHERE p=1 ZORDER BY (current_date, event.kind)", "databricks")?
+    check_utility("APPLY CHANGES INTO live.dst FROM STREAM(src) KEYS(id) APPLY AS DELETE WHEN gone SEQUENCE BY changed_at", "databricks")?
+    check_val_error("SET VAR (a,b) = 1", "sparksql", "(, found: 1")
+    check_val_error("SET TAG ON TABLE t level =", "databricks", "identifier, found: EOF")
+    check_val_error("APPLY CHANGES INTO live.t FROM STREAM(input) KEYS(id)", "databricks", "SEQUENCE, found: EOF")
+    check_val_error("OPTIMIZE t ZORDER BY ()", "databricks", "identifier, found: )")
+    check_val_error("OPTIMIZE t ZORDER BY (t.f())", "databricks", "), found: (")
+    check_val_error("OPTIMIZE t ZORDER BY (event.)", "databricks", "identifier, found: )")
+    check_val_error("ADD JAR ; SELECT 1", "sparksql", "resource path, found: ;")
+    check_val_error("ADD JAR 'tools.jar'", "postgres", "an SQL statement, found: ADD")
+}
+
+test "dialect maintenance commands validate each option and target" {
+    check_utility("ANALYZE VERBOSE SKIP_LOCKED tbl(id); ANALYZE BUFFER_USAGE_LIMIT 1337 t", "postgres")?
+    check_utility("ANALYSE ROOTPARTITION ALL; ANALYZE ROOTPARTITION part_table", "greenplum")?
+    check_utility("REFRESH STREAMING TABLE c.s.t FULL WHERE id = 3 SYNC; REFRESH FOREIGN TABLE t RESOLVE DBFS LOCATION", "databricks")?
+    check_utility("REFRESH TABLE db.t; REFRESH FUNCTION f; REFRESH 'hdfs://host/dir'", "sparksql")?
+    check_utility("REFRESH db.t PARTITION (x=1)", "impala")?
+    check_utility("REFRESH MATERIALIZED VIEW db.v PARTITION START ('2020') END ('2021') FORCE WITH SYNC MODE", "starrocks")?
+    check_utility("TRUNCATE ALL TABLES FROM IF EXISTS db NOT ILIKE 'tmp%' ON CLUSTER warehouse SYNC", "clickhouse")?
+    check_utility("SYSTEM RELOAD DICTIONARY db.d; SYSTEM DROP DNS CACHE; SYSTEM SYNC REPLICA db.events STRICT", "clickhouse")?
+    check_utility("TRUNCATE TABLE dbo.t WITH (PARTITIONS (1, 3 TO 5))", "mssql")?
+    check_utility("OPTIMIZE LOCAL TABLE db.a, db.b", "mariadb")?
+    check_utility("TRUNCATE AUDIT LOGS KEEP LAST 3 MONTHS", "exasol")?
+    check_val_error("ANALYZE BUFFER_USAGE_LIMIT", "postgres", "literal int, found: EOF")
+    check_val_error("REFRESH FOREIGN TABLE t RESOLVE LOCATION", "databricks", "end of statement, found: RESOLVE")
+    check_val_error("REFRESH MATERIALIZED VIEW db.v WITH SYNC", "starrocks", "MODE, found: EOF")
+    check_val_error("TRUNCATE TABLE t WITH (PARTITIONS (1 TO))", "mssql", "literal int, found: )")
+    check_val_error("SYSTEM RELOAD DICTIONARY", "clickhouse", "identifier, found: EOF")
+    check_val_error("SYSTEM DROP INDEX x", "clickhouse", "SYSTEM DROP target, found: INDEX")
+}
+
+test "COMMENT targets and sensitivity properties have dialect-specific grammars" {
+    check_utility("COMMENT ON OPERATOR public.=== (box,box) IS 'equal area'; COMMENT ON CONSTRAINT ck ON t IS NULL", "postgres")?
+    check_utility("COMMENT ON TABLE t IS E''\n'first'\n'second'", "postgres")?
+    check_utility("COMMENT ON MASKING POLICY p IS 'mask'; COMMENT ON STORAGE INTEGRATION s IS 'bucket'", "snowflake")?
+    check_utility("COMMENT ON PACKAGE app.pkg VERSION 1 IS 'package'; COMMENT ON t (a IS 'one', b IS 'two')", "db2")?
+    check_utility("COMMENT ON PROJECTION events_p IS 'daily'", "vertica")?
+    check_utility("ADD SENSITIVITY CLASSIFICATION TO dbo.t.email WITH (LABEL=N'Personal',RANK=HIGH)", "mssql")?
+    check_val_error("COMMENT ON TABLE t IS 'a' 'b'", "postgres", "end of statement, found: 'b'")
+    check_val_error("COMMENT ON CAST (text AS int) IS", "postgres", "string literal, found: EOF")
+    check_val_error("COMMENT ON TABLE t IS", "db2", "string literal, found: EOF")
+    check_val_error("ADD SENSITIVITY CLASSIFICATION TO t.a WITH (RANK=PRIVATE)", "mssql", "sensitivity rank, found: PRIVATE")
+}
+
+test "Teradata lock prefixes retain the following statement type and source range" {
+    let sql = "LOCKING TABLE t FOR ACCESS LOCK ROW FOR READ SELECT * FROM t; LOCKING VIEW v FOR EXCLUSIVE WITH q AS (SELECT n FROM v) SELECT n FROM q"
+    let rows = parse_sql_with_dialect(sql, "teradata")?
+    assert rows.len() == 2 && rows[0].kind == "SELECT" && rows[1].kind == "WITH"
+    assert rows[0].span.start == 0 && rows[1].span.end == sql.len()
+    check_val_error("LOCK ROW FOR UPDATE SELECT 1", "teradata", "lock mode, found: UPDATE")
+    check_val_error("LOCKING TABLE t FOR ACCESS", "teradata", "query or DML statement, found: EOF")
+    check_val_error("LOCKING ROW FOR READ SELECT 1", "mysql", "an SQL statement, found: LOCKING")
+}

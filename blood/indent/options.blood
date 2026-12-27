@@ -11,6 +11,18 @@ priv struct IndentOptions {
     indented_joins: bool = false
     indented_using_on: bool = true
     indented_on_contents: bool = true
+    indented_using_on_newline: bool = false
+    template_blocks_indent: bool = true
+    skip_scripts: bool = true
+    skip_case: bool = true
+    skip_where: bool = false
+    skip_having: bool = false
+    skip_qualify: bool = false
+    skip_on: bool = false
+    skip_from: bool = false
+    align_commas: bool = false
+    align_binary: bool = false
+    align_comparison: bool = false
     ignore_comment_lines: bool = false
     indented_ctes: bool = false
     indented_then: bool = true
@@ -37,13 +49,17 @@ priv fn indent_size(sections: [std.json.Value], key: str, fallback: u64) -> u64 
     fallback
 }
 
-priv fn indent_string(sections: [std.json.Value], key: str) -> str {
+priv fn indent_string(sections: [std.json.Value], key: str, fallback: str = "") -> str {
     for section in sections {
         if section.get_view(key) is .Some(value) && value.as_str() is .Some(s) {
             return lower(s)
         }
     }
-    ""
+    fallback.clone()
+}
+
+priv fn indent_alignment(layout: std.json.Value, kind: str) -> bool {
+    lt_string(lt_field(layout, kind), "line_position").contains("leading:align-following")
 }
 
 priv fn indent_options(doc: LintInput) -> IndentOptions {
@@ -55,6 +71,8 @@ priv fn indent_options(doc: LintInput) -> IndentOptions {
     ]
     let tab_size = indent_size(sections, "tab_space_size", 4)
     let core = lint_options(doc, "core")
+    let skip = indent_string(sections, "skip_implicit_indents_in", "case_expression")
+    let layout = lt_layout_types(doc)
     let implicit: IndentImplicit = match indent_string(sections, "implicit_indents") {
         "allow" => .Allow,
         "require" => .Require,
@@ -67,6 +85,18 @@ priv fn indent_options(doc: LintInput) -> IndentOptions {
         indented_joins: indent_bool(sections, "indented_joins", false),
         indented_using_on: indent_bool(sections, "indented_using_on", true),
         indented_on_contents: indent_bool(sections, "indented_on_contents", true),
+        indented_using_on_newline: indent_bool(sections, "indented_using_on_newline", false),
+        template_blocks_indent: indent_bool(sections, "template_blocks_indent", true),
+        skip_scripts: indent_string(sections, "skip_indentation_in", "script_content").contains("script_content"),
+        skip_case: skip.contains("case_expression"),
+        skip_where: skip.contains("where_clause"),
+        skip_having: skip.contains("having_clause"),
+        skip_qualify: skip.contains("qualify_clause"),
+        skip_on: skip.contains("join_on_condition"),
+        skip_from: skip.contains("from_clause"),
+        align_commas: indent_alignment(layout, "comma"),
+        align_binary: indent_alignment(layout, "binary_operator"),
+        align_comparison: indent_alignment(layout, "comparison_operator"),
         ignore_comment_lines: indent_bool(sections, "ignore_comment_lines", false),
         indented_ctes: indent_bool(sections, "indented_ctes", false),
         indented_then: indent_bool(sections, "indented_then", true),

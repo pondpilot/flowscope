@@ -1,8 +1,153 @@
 namespace flowscope
 
+test "PostgreSQL type parameters preserve aliases and distinguish built-ins from catalog types" {
+    check_val_accept("SELECT 1::INT UNSIGNED, x::DECIMAL(1 + 2, -1) AS amount FROM t", "postgres")
+    check_val_accept("CREATE TABLE t (a FLOAT(1), b FLOAT(53), c INT4(3), d UNSIGNED, e DOUBLE PRECISION)", "postgres")
+    check_val_accept("CREATE TABLE t (v NATIONAL CHARACTER VARYING(8), x NCHAR(2), z CHAR VARYING)", "postgres")
+    for name in ["INT", "SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION"] {
+        check_val_error("SELECT CAST(x AS $name(5)) FROM t", "postgres", "found: (")
+    }
+    for name in ["INT", "INT2", "INT4", "INT8", "DEC", "DECIMAL(8, 1)", "DOUBLE PRECISION", "REAL"] {
+        check_val_error("CREATE TABLE t (x $name UNSIGNED)", "postgres", "found: UNSIGNED")
+    }
+    for bits in ["0", "54", "1.5"] {
+        check_val_error("SELECT CAST(x AS FLOAT($bits)) FROM t", "postgres", "FLOAT precision")
+    }
+    check_val_error("CREATE TABLE t (x SIGNED INTEGER)", "postgres", "found: INTEGER")
+    check_val_error("CREATE TABLE t (x NUMERIC(1,))", "postgres", "an expression")
+    check_val_error("CREATE TABLE t (x CHAR(2 OCTETS))", "postgres", "found: OCTETS")
+    check_val_accept("CREATE TABLE t (x INT(5) UNSIGNED, y DECIMAL(12, 2) UNSIGNED)", "mysql")
+}
+
+test "casts distinguish dialect aliases from arbitrary user-defined types" {
+    for dialect in ["bigquery", "dremio", "redshift"] {
+        check_val_accept("SELECT CAST(NULL AS INT), CAST(x AS NULL), CAST(x AS STRUCT) FROM t", dialect)
+        check_val_error("SELECT CAST(x AS some_udt)", dialect, "Expected: a built-in cast type, found: some_udt")
+        check_val_error("SELECT x::my_custom_type", dialect, "Expected: a built-in cast type, found: my_custom_type")
+    }
+    check_val_accept("SELECT SAFE_CAST(x AS GEOGRAPHY), CAST(y AS BYTEINT), CAST(z AS ARRAY<STRUCT<id INT64, v STRING>>) FROM t", "bigquery")
+    check_val_accept("SELECT CAST(x AS VARIANT), CAST(y AS TIMESTAMPNTZ), z::UUID FROM t", "dremio")
+    check_val_accept("SELECT CAST(x AS information_schema.sql_identifier), y::pg_catalog.int4, z::name FROM t", "redshift")
+    check_val_accept("SELECT CAST(65 AS \"char\"), 1::\"int\", x::\"int4\", a::SUPER, b::VARBYTE(10), c::HLLSKETCH FROM t", "redshift")
+    check_val_error("SELECT 1::\"udt\"", "redshift", "Expected: a built-in cast type, found: \"udt\"")
+    check_val_error("SELECT SAFE_CAST(x AS `udt`)", "bigquery", "Expected: a built-in cast type, found: `udt`")
+    for dialect in ["generic", "postgres", "oracle", "mssql"] {
+        check_val_accept("SELECT CAST(x AS some_udt), CAST(y AS app.my_type) FROM t", dialect)
+    }
+}
+
+test "Dremio structured cast targets and columns share nested delimiters" {
+    check_val_accept("SELECT CAST(r AS STRUCT<id INT, v MAP<STRING, INT>>), CAST(r AS ARRAY(ROW(k INT, v UUID))) FROM t", "dremio")
+    check_val_accept("CREATE TABLE t (id INT, a STRUCT<street VARCHAR, zip INT NOT NULL>, b LIST<STRUCT<k: INT, v: UUID>>)", "dremio")
+    check_val_error("SELECT CAST(x AS MAP<INT>)", "dremio", "Expected: ,, found: >")
+    check_val_error("SELECT CAST(x AS LIST<INT)", "dremio", "Expected: >, found: )")
+}
+
+test "PostGIS modifiers accept a dimensional subtype and optional SRID" {
+    check_val_accept("CREATE TABLE roads (id INT, a GEOMETRY, b geography(POINTZ, 4326), c public.geometry(MultiPolygonZM, 3005), d geometry(Geometry, 0))", "postgres")
+    check_val_accept("SELECT geometry 'POINT(1 2)', geography 'POINT(1 2)', CAST(g AS geometry(TINZ)), g::geography(GeometryCollectionM), g::public.\"geometry\"('Point', '4326') FROM t", "postgres")
+    check_val_accept("SELECT g::geometry(CurvePolygon, -1), g::geometry(\"PointZ\", 3005), geometry(g), geography(g) FROM t", "postgres")
+    check_val_error("CREATE TABLE t (p GEOMETRY())", "postgres", "a PostGIS subtype, found: )")
+    check_val_error("SELECT p::geometry(Junk, 4326)", "postgres", "a PostGIS subtype, found: Junk")
+    check_val_error("SELECT p::geography(CurvePolygon)", "postgres", "a PostGIS subtype, found: CurvePolygon")
+    check_val_error("SELECT p::geometry(Point(0 0))", "postgres", "Expected: ), found: (")
+    check_val_error("SELECT CAST(g AS public.geometry(Point, bad))", "postgres", "literal int, found: bad")
+    check_val_error("SELECT g::geography(Polygon, 'abc')", "postgres", "an integer SRID, found: 'abc'")
+    check_val_error("SELECT g::geometry(Point, 4326, 3)", "postgres", "Expected: ), found: ,")
+    check_val_accept("SELECT g::schema.custom_type(x, y), g::\"Geometry\"(x) FROM t", "postgres")
+}
+
+test "nested collections validate the delimiters selected by their dialect" {
+    check_val_accept("SELECT CAST((1, 2) AS STRUCT<x: INT, y: STRING>)", "generic")
+    check_val_accept("SELECT x::nvarchar(), CAST(x AS NCHAR VARYING)", "snowflake")
+    check_val_accept("SELECT CAST(x AS ARRAY)", "dremio")
+    check_val_accept("CREATE TABLE t (items ARRAY NOT NULL, data ARRAY<INT>)", "starrocks")
+    check_val_error("SELECT CAST(x AS ARRAY<INT)", "starrocks", "Expected: >, found: )")
+    check_val_accept("SELECT CAST(x AS TIMESTAMP(3) WITH LOCAL TIME ZONE)", "exasol")
+    check_val_accept("SELECT ARRAY<STRUCT<x INT64, y STRING>>[STRUCT(s.x, s.y)] FROM sales s", "bigquery")
+    check_val_accept("SELECT RANGE<DATE> '[2023-01-01, 2024-01-01)' AS r", "bigquery")
+    check_val_accept("SELECT CAST(x AS MAP(VARCHAR, ARRAY(OBJECT(k NUMBER(10,2), v VARCHAR NOT NULL)))) FROM t", "snowflake")
+    check_val_accept("SELECT CAST(x AS OBJECT(k VARCHAR, items ARRAY(INT)) RENAME FIELDS) FROM t", "snowflake")
+    check_val_accept("SELECT CAST(x AS MAP(TEXT, DECIMAL(12,2))) FROM t", "duckdb")
+    check_val_accept("SELECT CAST(x AS JSON(col1 String, SKIP col2, max_dynamic_paths=2)), ts::DateTime('UTC') FROM t", "clickhouse")
+    check_val_accept("CREATE TABLE stats (a AggregateFunction(quantiles(0.5,0.9), UInt64), b SimpleAggregateFunction(sum, Int32))", "clickhouse")
+    for dialect in ["trino", "presto", "athena"] {
+        check_val_accept("SELECT CAST(x AS ARRAY(ROW(id BIGINT, tags MAP(VARCHAR, ARRAY(INT))))) FROM t", dialect)
+        check_val_accept("SELECT CAST(x AS ROW(DOUBLE PRECISION, TIMESTAMP WITH TIME ZONE)) FROM t", dialect)
+        if dialect == "trino" { check_val_accept("SELECT CAST(x AS MAP(VARCHAR))", dialect) }
+        else { check_val_error("SELECT CAST(x AS MAP(VARCHAR))", dialect, "Expected: ,, found: )") }
+    }
+    for dialect in ["hive", "sparksql", "databricks", "athena"] {
+        check_val_accept("CREATE TABLE t (data ARRAY<STRUCT<k: STRING, v: MAP<STRING, ARRAY<INT>>>>)", dialect)
+        check_val_error("SELECT CAST(x AS MAP<STRING>)", dialect, "Expected: ,, found: >")
+    }
+    check_val_accept("CREATE TABLE t (data STRUCT<a: STRING NOT NULL COLLATE UTF8_BINARY COMMENT 'a', b INT>)", "databricks")
+    for dialect in ["hive", "sparksql"] {
+        check_val_accept("CREATE TABLE foo (col STRUCT<struct_col_a: VARCHAR((50))>)", dialect)
+        check_val_error("SELECT CAST(x AS VARCHAR((n)))", dialect, "literal int, found: n")
+        check_val_error("SELECT CAST(x AS VARCHAR((50, 2)))", dialect, "Expected: ), found: ,")
+    }
+    check_val_error("SELECT CAST(x AS VARCHAR((50)))", "postgres", "literal int, found: (")
+    check_val_error("SELECT CAST(x AS ARRAY(INT, INT))", "snowflake", "Expected: ), found: ,")
+    check_val_error("SELECT CAST(x AS JSON(max_dynamic_paths=x))", "clickhouse", "Expected: literal int, found: x")
+    check_val_error("SELECT RANGE<STRING> '[a,z)'", "bigquery", "Expected: DATE, DATETIME or TIMESTAMP")
+}
+
+test "nested modifiers stay with the element, field or aggregate that accepts them" {
+    check_val_accept("CREATE TABLE t (items ARRAY<STRING NOT NULL> NOT NULL, attrs MAP<STRING, STRING NOT NULL>, v ROW<x INT NOT NULL>)", "flink")
+    check_val_accept("CREATE TABLE t (v ARRAY<STRING COLLATE UTF8_BINARY>, m MAP<STRING, STRING COLLATE UTF8_BINARY>)", "databricks")
+    check_val_accept("CREATE TABLE t (item STRUCT<id INT64 NOT NULL, ts TIMESTAMP OPTIONS(description='creation time')>)", "bigquery")
+    check_val_accept("CREATE TABLE stats (rows AggregateFunction(count), vals AggregateFunction(count, UInt32))", "clickhouse")
+    check_val_accept("SELECT a::TIMESTAMP WITH LOCAL TIME ZONE, IPADDRESS '2001:db8::1' AS ip FROM t", "snowflake")
+    check_val_accept("SELECT CAST(n AS LONG VARCHAR) AS s FROM t", "exasol")
+    check_val_accept("CREATE TABLE t (s VARCHAR(2000 CHAR) UTF8, b VARCHAR(2000 BYTE) ASCII)", "exasol")
+    check_val_error("SELECT CAST(x AS VARBINARY(8 BYTE))", "exasol", "Expected: ), found: BYTE")
+    check_val_error("SELECT CAST(x AS ARRAY<STRING NOT>)", "flink", "Expected: NULL, found: >")
+    check_val_error("SELECT CAST(x AS MAP<STRING, STRING COLLATE>)", "databricks", "Expected: identifier, found: >")
+    check_val_error("SELECT CAST(x AS ARRAY<STRING NOT NULL>)", "bigquery", "Expected: >, found: NOT")
+    check_val_error("SELECT CAST(x AS SimpleAggregateFunction(sum))", "clickhouse", "Expected: ,, found: )")
+}
+
+test "Materialize and RisingWave distinguish collection type and literal delimiters" {
+    check_val_accept("WITH c AS (SELECT CAST(NULL AS STRUCT<x INT>) AS s) SELECT (s).* FROM c", "risingwave")
+    check_val_accept("SELECT s::STRUCT<id INT, attrs MAP<VARCHAR, INT>> AS item FROM t", "risingwave")
+    check_val_error("SELECT CAST(NULL AS STRUCT<x INT,>)", "risingwave", "a data type name, found: >")
+    check_val_error("SELECT CAST(NULL AS STRUCT<x INT>)", "postgres", "Expected: ), found: <")
+    check_val_accept("SELECT CAST(LIST[LIST[1], LIST[2]] AS INT LIST LIST), item::UUID LIST AS ids FROM t", "materialize")
+    check_val_accept("SELECT CAST(MAP['a'=>MAP['b'=>1]] AS MAP[TEXT => MAP[TEXT => INT]])", "materialize")
+    check_val_accept("SELECT MAP[], LIST[], MAP(SELECT 'a', 1), LIST(SELECT 1)", "materialize")
+    check_val_accept("SELECT NULL::MAP<VARCHAR, INT> AS m, CAST(NULL AS MAP(VARCHAR, INT))", "risingwave")
+    check_val_error("SELECT MAP['a', 1]", "materialize", "Expected: =>, found: ,")
+    check_val_error("SELECT CAST(x AS MAP[TEXT => ])", "materialize", "a data type name, found: ]")
+    check_val_error("SELECT CAST(x AS MAP<VARCHAR>)", "risingwave", "Expected: ,, found: >")
+    check_val_error("SELECT CAST(x AS INT LIST)", "postgres", "Expected: ), found: LIST")
+}
+
+test "Flink structured types carry a class name and optional named attributes" {
+    check_val_accept("CREATE TABLE customers (id INT, customer STRUCTURED<'com.example.Customer', active BOOLEAN, id INT NOT NULL, name STRING, properties MAP<STRING NOT NULL, STRING NOT NULL>>, described STRUCTURED<'com.example.Described', id INT 'customer id', name STRING COMMENT 'full name'>, empty_obj STRUCTURED<'com.example.Empty'>) WITH ('connector' = 'print')", "flink")
+    check_val_accept("SELECT CAST(x AS ARRAY<STRUCTURED<'pkg.A', details STRUCTURED<'pkg.B'>>>) FROM t", "flink")
+    check_val_error("SELECT CAST(x AS STRUCTURED<id INT>)", "flink", "Expected: a class name string")
+    check_val_error("SELECT CAST(x AS STRUCTURED<'pkg.A', INT>)", "flink", "a data type name, found: >")
+    check_val_error("SELECT CAST(x AS STRUCTURED<'pkg.A',>)", "flink", "a field name, found: >")
+    check_val_error("SELECT CAST(x AS STRUCTURED<'pkg.A'>)", "postgres", "Expected: ), found: <")
+}
+
+test "Flink and StarRocks collection constructors preserve key value pairs" {
+    check_val_accept("SELECT MULTISET[1, 2], MAP['a', 1, 'b', 2], ARRAY[1, 2, 3][1], doc IS JSON FROM t", "flink")
+    check_val_accept("SELECT CAST(x AS ROW<a INT 'field a', b STRING COMMENT 'field b'>), CAST(x AS INT NOT NULL ARRAY) FROM t", "flink")
+    check_val_accept("SELECT MAP{'a': MAP{2: 1}, 'b': MAP{}}['a'][2]", "starrocks")
+    check_val_error("SELECT MAP['a', 1, 'b']", "flink", "Expected: ,, found: ]")
+    check_val_error("SELECT MAP{'a':}", "starrocks", "end of statement, found: {")
+}
+
 test "recursive types preserve generic boundaries and error tokens" {
     check_val_accept("SELECT x::ARRAY<STRUCT<a INT, b ARRAY<INT>>> AS y FROM t", "generic")
-    check_val_accept("SELECT CAST(r AS STRUCT<id INT OPTIONS(description='column')>) FROM t", "bigquery")
+    let options = "SELECT CAST(r AS STRUCT<id INT OPTIONS(description='column')>) FROM t"
+    check_val_error(options, "bigquery", "Expected: >, found: OPTIONS")
+    let ranges: Vec<Span> = []
+    let _ = val_parse_ranges_with_dialect(options, lex(options, "bigquery"), "bigquery", mut ranges, true)?
+    assert ranges.len() == 1
+    check_val_accept("CREATE TABLE t(r STRUCT<id INT OPTIONS(description='column')>)", "bigquery")
     check_val_error("SELECT flag::array < high AS b FROM t", "postgres", "Expected: >, found: AS")
     check_val_error("SELECT x::array<array<array<int>>>[] FROM t", "postgres", "Expected: >, found: >>>")
     check_val_error("SELECT CAST(x AS array<int>>) FROM t", "generic", "unmatched > after parsing data type ARRAY<INT>)")
@@ -10,7 +155,7 @@ test "recursive types preserve generic boundaries and error tokens" {
     check_val_error("SELECT x::struct<id int, amount decimal(10,-2)>> FROM s", "generic", "unmatched > after parsing data type STRUCT<id INT, amount DECIMAL(10,-2)>FROM")
     check_val_error("SELECT struct < 3 FROM t", "bigquery", "Expected: a data type name, found: 3")
     check_val_error("SELECT x::foo(a*b) FROM t", "postgres", "Expected: type modifiers, found: *")
-    check_val_error("SELECT CAST(x AS ARRAY(MYTYPE)) FROM t", "snowflake", "Expected: ), found: (")
+    check_val_error("SELECT CAST(x AS ARRAY(MYTYPE)) FROM t", "snowflake", "array element type, found: MYTYPE")
     check_val_error("SELECT x::INT[2.3] FROM t", "generic", "Expected: ], found: 2.3")
     let deep = "SELECT x::"
     for _ in 0..200 { deep.push("ARRAY<") }
@@ -19,14 +164,61 @@ test "recursive types preserve generic boundaries and error tokens" {
     check_val_error(deep, "generic", "recursion limit exceeded")
 }
 
+test "DuckDB time types, bit strings and postfix ARRAY dimensions" {
+    check_val_accept("SELECT TIME_NS '01:00:00.000000001', TIMESTAMPTZ_NS '2026-01-01 10:00:00+10:00', BITSTRING '01'", "duckdb")
+    check_val_accept("SELECT NULL::INTEGER ARRAY ARRAY[3], CAST(v AS INT ARRAY) FROM t", "duckdb")
+    check_val_accept("SELECT NULL::NUMERIC(), 1::DECIMAL(), 2::DEC()", "duckdb")
+    check_val_accept("SELECT NULL::ROW(a INT, b TUPLE(INT[], VARCHAR)), NULL::STRUCT, NULL::MAP, ENUM 'x'", "duckdb")
+    check_val_accept("SELECT CAST(NULL AS SETOF main.u ARRAY), NATIONAL CHARACTER 'x', VARIANT 'value'", "duckdb")
+    check_val_error("SELECT CAST(NULL AS ANY)", "duckdb", "a data type name, found: ANY")
+    check_val_error("SELECT TIME_NS '01:00:00'", "bigquery", "end of statement, found: '01:00:00'")
+}
+
+test "PostgreSQL custom type literals use strings and positional modifiers" {
+    check_val_accept("SELECT '0/16AE7F8' > pg_lsn '0/16AE7F7', txid_snapshot '1:4:3', pg_snapshot '1:4:3'", "postgres")
+    check_val_accept("SELECT point '(1,2)' <% widget '(0,0,3)' AS t, TIME_NS '01:00:00'", "postgres")
+    check_val_accept(r#"SELECT s."Widget" 'v', s.widget(1+2, 3) E'v', widget $$v$$, widget U&'!0061' UESCAPE '!'"#, "postgres")
+    check_val_accept(r#"SELECT widget "label", widget(1) AS named FROM items"#, "postgres")
+    check_val_accept(r"SELECT widget $1, s.widget(2) $body$v$body$", "postgres")
+    check_val_error(r"SELECT widget $foo", "postgres", r"end of statement, found: $foo")
+    check_val_error(r"SELECT widget $", "postgres", "end of statement, found: $")
+    check_val_error("SELECT widget 42", "postgres", "end of statement, found: 42")
+    check_val_error("SELECT widget() 'v'", "postgres", "end of statement, found: 'v'")
+    check_val_error("SELECT widget(1,) 'v'", "postgres", "an expression, found: )")
+    check_val_error("SELECT widget(a => 1) 'v'", "postgres", "end of statement, found: 'v'")
+    check_val_error("SELECT widget B'0101'", "postgres", "end of statement, found: B'0101'")
+    let sql = "s.widget(4) 'v'"
+    let t = lex(sql, "postgres")
+    assert projection_item(t, 0, t.len(), "postgres").alias.is_none()
+    assert column_refs(t, 0, t.len(), "postgres").is_empty()
+}
+
+test "PostgreSQL casts cannot consume query clauses as type names" {
+    check_val_accept(r#"SELECT 1::"from", 1::s.from FROM t"#, "postgres")
+    check_val_error("SELECT 1:: FROM t", "postgres", "a data type name, found: FROM")
+    check_val_error("SELECT 1:: WHERE true", "postgres", "a data type name, found: WHERE")
+    check_val_error("SELECT CAST(1 AS FROM) FROM t", "postgres", "a data type name, found: FROM")
+    check_val_error("SELECT t.*:: FROM t", "postgres", "a data type name, found: FROM")
+}
+
+test "PostgreSQL collations modify the operand or the cast result" {
+    check_val_accept(r#"SELECT CAST('42' COLLATE "C" AS text), CAST('42' AS text) COLLATE "C""#, "postgres")
+    check_val_accept(r#"SELECT '42'::text COLLATE "C""#, "postgres")
+    check_val_error(r#"SELECT CAST('42' AS text COLLATE "C")"#, "postgres", "Expected: ), found: COLLATE")
+    check_val_accept("SELECT CAST(x AS STRING COLLATE UTF8_BINARY) FROM t", "databricks")
+}
+
 test "array dimensions make custom types usable as typed literals" {
     for dialect in ["generic", "postgres", "redshift", "duckdb"] {
         check_val_accept("SELECT foo[] 'value', foo[3] 'abc' AS result FROM tbl", dialect)
         check_val_accept("SELECT s.foo(4)[] 'value' AS result FROM t", dialect)
-        check_val_error("SELECT s.foo(4) 'value' AS result FROM t", dialect, "end of statement, found: AS")
+        let scalar = "SELECT s.foo(4) 'value' AS result FROM t"
+        if dialect is "postgres" | "duckdb" { check_val_accept(scalar, dialect) }
+        else { check_val_error(scalar, dialect, "end of statement, found: AS") }
     }
     check_val_accept("SELECT ANY TYPE 'abc' AS t FROM x", "mysql")
-    check_val_accept("SELECT NESTED(x INT,y TEXT) 'val' AS n", "clickhouse")
+    check_val_accept("SELECT CAST(x AS Nested(a Int32, b String)) AS n FROM t", "clickhouse")
+    assert (try parse_sql_with_dialect("SELECT NESTED(x INT,y TEXT) 'val' AS n", "clickhouse")).is_err()
     check_val_accept("SELECT TABLE(x INT,y TEXT) 'val' AS n", "generic")
 }
 
@@ -34,10 +226,40 @@ test "dialect-specific collection declarations use their own delimiters" {
     check_val_accept("CREATE TABLE t (v Map(String, Array(Nullable(UInt64))), data Tuple(x Int32, y String))", "clickhouse")
     check_val_accept("CREATE TABLE t (s STRUCT(a INT, b TEXT), v UNION(i INTEGER, s VARCHAR))", "duckdb")
     check_val_accept("CREATE TABLE t (v Map(STRING, ARRAY<INT>), tags SET('a','b'))", "generic")
-    check_val_error("CREATE TABLE t (v MAP<STRING, INT>)", "generic", "Expected: (, found: <")
-    check_val_error("CREATE TABLE t (s STRUCT(a INT, b TEXT))", "bigquery", "after column definition, found: (")
+    check_val_accept("CREATE TABLE t (v MAP<STRING, INT>)", "generic")
+    check_val_error("CREATE TABLE t (v MAP<STRING>)", "generic", "Expected: ,, found: >")
+    check_val_error("CREATE TABLE t (v MAP<STRING, INT>)", "clickhouse", "Expected: (, found: <")
+    check_val_error("CREATE TABLE t (s STRUCT(a INT, b TEXT))", "bigquery", "Expected: <, found: (")
     check_val_error("CREATE TABLE t (v SET MASKING POLICY)", "snowflake", "Expected: (, found: MASKING")
-    check_val_error("CREATE TABLE t (v TEXT(500))", "mysql", "after column definition, found: (")
+    check_val_error("CREATE TABLE t (v TEXT(500))", "ansi", "after column definition, found: (")
+    check_val_error("CREATE TABLE t (v STRUCT<x:INT64>)", "bigquery", "Expected: >, found: :")
+}
+
+test "text lengths require an integer and PostgreSQL table returns can reference a column type" {
+    // SQLite's declared type permits up to two signed numbers, even for TEXT.
+    check_val_accept("CREATE TABLE t (v TEXT(500), w TEXT, x TEXT(1, 2))", "sqlite")
+    check_val_error("CREATE TABLE t (v TEXT(maximum))", "sqlite", "a number in the declared type, found: maximum")
+    check_val_error("CREATE TABLE t (v TEXT(1, 2, 3))", "sqlite", "Expected: ), found: ,")
+    for dialect in ["generic", "mysql", "mariadb", "postgres"] {
+        check_val_accept("CREATE TABLE t (v TEXT(500), w TEXT)", dialect)
+        check_val_error("CREATE TABLE t (v TEXT(maximum))", dialect, "Expected: literal int, found: maximum")
+        check_val_error("CREATE TABLE t (v TEXT(1, 2))", dialect, "Expected: ), found: ,")
+    }
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("CREATE TABLE foo (id INT UNSIGNED AUTO_INCREMENT NOT NULL, a TEXT(500), PRIMARY KEY (id), FULLTEXT idx_a (a), INDEX idx_prefix_a (a(20))) ENGINE=InnoDB", dialect)
+    }
+    check_val_accept("SELECT CAST(x AS BYTEA(4)) FROM t", "postgres")
+    check_val_accept("CREATE FUNCTION f(a logs.ts%TYPE) RETURNS TABLE (s logs.ts % TYPE) LANGUAGE SQL AS 'SELECT a'", "postgres")
+    check_val_error("CREATE FUNCTION f() RETURNS TABLE (s logs.ts % BAD) LANGUAGE SQL AS 'SELECT 1'", "postgres", "Expected: TYPE, found: BAD")
+    check_val_accept("SELECT a::logs.ts % type FROM t", "postgres")
+}
+
+test "DuckDB timestamp units are type names in both casts and literal prefixes" {
+    for unit in ["S", "MS", "US", "NS"] {
+        check_val_accept("SELECT TIMESTAMP_$unit '2024-01-31 00:00:00.123456' + INTERVAL '0' SECOND", "duckdb")
+        check_val_accept("SELECT x::TIMESTAMP_$unit AS ts, CAST(t AS TIMESTAMP_$unit) FROM logs", "duckdb")
+    }
+    check_val_error("SELECT CAST(t AS TIMESTAMP_NS(1))", "duckdb", "Expected: ), found: (")
 }
 
 test "DuckDB checks a STRUCT delimiter before returning a field error" {
@@ -48,14 +270,78 @@ test "DuckDB checks a STRUCT delimiter before returning a field error" {
     check_val_error("SELECT a::STRUCT(", "duckdb", "Expected: ), found: EOF")
 }
 
+test "Hive STRUCT field aliases are local to the constructor" {
+    check_val_accept("SELECT tbl.a, STRUCT(tbl.b AS val) AS measurement FROM tbl", "hive")
+    check_val_accept("SELECT struct, STRUCT(), STRUCT(t.*), STRUCT(t.a AS x, t.b + 1 AS y) FROM t", "hive")
+    check_val_error("SELECT STRUCT(tbl.b AS ) FROM tbl", "hive", "identifier, found: )")
+    check_val_error("SELECT STRUCT(tbl.b AS val, ) FROM tbl", "hive", "an expression, found: )")
+}
+
 test "typed STRUCT literals have positional fields" {
+    check_val_accept("SELECT STRUCT(), STRUCT(1, x AS y) FROM t", "sparksql")
+    check_val_accept("SELECT struct, struct.a, STRUCT < x, STRUCT<INT>(1) FROM t", "sparksql")
+    check_val_error("SELECT STRUCT<x INT>()", "sparksql", "end of statement, found: >")
+    check_val_error("SELECT STRUCT<x INT>(1)", "sparksql", "end of statement, found: >")
     for dialect in ["generic", "databricks", "bigquery"] {
         check_val_accept("SELECT STRUCT(x AS a, y AS b) FROM t", dialect)
         check_val_accept("SELECT STRUCT<x INT, y STRING>(1, 'x') FROM t", dialect)
         check_val_error("SELECT STRUCT<x INT>(1 AS x)", dialect, "Typed syntax does not allow AS")
-        check_val_error("SELECT STRUCT()", dialect, "Expected: an expression, found: )")
+        if dialect == "bigquery" { check_val_accept("SELECT STRUCT()", dialect) }
+        else { check_val_error("SELECT STRUCT()", dialect, "Expected: an expression, found: )") }
+        check_val_error("SELECT STRUCT(,)", dialect, "Expected: an expression, found: ,")
         check_val_error("SELECT STRUCT<x INT>>(1)", dialect, "unmatched > in STRUCT literal")
     }
+}
+
+test "SQL Server national character types and XML schema collection names" {
+    for dialect in ["mssql", "fabric"] {
+        check_utility("DECLARE @c NATIONAL CHARACTER VARYING(100), @x XML(CONTENT dbo.collection)", dialect)?
+        check_val_accept("CREATE TABLE t (c NATIONAL CHAR(10), n NCHAR VARYING(50), d XML, x XML (DOCUMENT [dbo].[SomeSchemaCollection]))", dialect)
+        check_val_accept("SELECT CAST(c AS NATIONAL CHARACTER), CAST(x AS XML(dbo.someType)), CAST(y AS XML(CONTENT foo)) FROM t", dialect)
+        check_val_error("SELECT CAST(x AS NATIONAL VARYING(10))", dialect, "CHARACTER, found: VARYING")
+        check_val_error("SELECT CAST(x AS NCHAR VARYING(n))", dialect, "literal int, found: n")
+        for sql in ["SELECT CAST(x AS XML())", "SELECT CAST(x AS XML(DOCUMENT))",
+            "SELECT CAST(x AS XML(CONTENT dbo.))", "SELECT CAST(x AS XML('foo'))"] {
+            check_val_error(sql, dialect, "an XML schema collection name")
+        }
+        check_val_error("SELECT CAST(x AS XML(dbo.name.extra))", dialect, "Expected: ), found: .")
+        check_val_error("SELECT CAST(x AS XML(dbo name))", dialect, "Expected: ), found: name")
+    }
+}
+
+test "SQLite CAST accepts compound declared types and rejects postfix casts" {
+    check_val_error("SELECT 1::unsigned big int, 'foo'::varying character(255), 'foo'::nvarchar(200)", "sqlite",
+        "end of statement, found: :")
+    check_val_accept("SELECT CAST(id AS UNSIGNED BIG INT) n, CAST(s AS VARYING CHARACTER(5)) label FROM t", "sqlite")
+    check_val_accept("SELECT CAST(id AS UNSIGNED BIG), CAST(s AS nvarchar(200)) FROM t", "sqlite")
+    check_val_error("SELECT CAST(s AS VARYING CHARACTER(n))", "sqlite", "a number in the declared type, found: n")
+    check_val_error("SELECT CAST(id AS UNSIGNED BIG INT)", "mysql", "Expected: ), found: BIG")
+}
+
+test "Hive postfix casts bind before indexing the converted value" {
+    check_val_accept("SELECT c1::STRUCT<foo: int>, c2::ARRAY<int>, c3::ARRAY<int>[4] FROM t", "hive")
+    check_val_accept("SELECT items::ARRAY<ARRAY<int>>[i][j] FROM t", "hive")
+    check_val_error("SELECT items::ARRAY<int>[]", "hive", "an expression, found: ]")
+    check_val_error("SELECT items::ARRAY<int>[1", "hive", "found: EOF")
+}
+
+test "Redshift BINARY VARYING accepts a single precision" {
+    check_val_accept("CREATE TABLE a (b BINARY VARYING(10))", "redshift")
+    check_val_accept("SELECT CAST(v AS BINARY VARYING), v::BINARY VARYING(10) FROM t", "redshift")
+    check_val_error("SELECT CAST(v AS BINARY VARYING(width))", "redshift", "literal int, found: width")
+    check_val_error("SELECT CAST(v AS BINARY VARYING(10))", "postgres", "Expected: ), found: VARYING")
+}
+
+test "vendor array, long and interval types preserve their delimiters" {
+    check_val_accept("CREATE TABLE p (a money ARRAY, b money ARRAY[7], c public.ts ARRAY[1], d integer ARRAY[3])", "postgres")
+    check_val_accept("SELECT v::money ARRAY[7] AS sizes, CAST(x AS INT ARRAY) FROM t", "postgres")
+    check_val_error("SELECT CAST(v AS INT ARRAY[n])", "postgres", "Expected: ], found: n")
+    check_val_accept("CREATE TABLE t (pay ARRAY[INT], schedule ARRAY[VARCHAR(50)], addr LONG VARCHAR(100000), flags LONG VARBINARY, span INTERVAL DAY TO SECOND)", "vertica")
+    check_val_accept("SELECT CAST(v AS ARRAY[INT, 3]), CAST(s AS LONG VARBINARY(128)) FROM t", "vertica")
+    check_val_error("SELECT CAST(v AS ARRAY[INT, n])", "vertica", "Expected: literal int, found: n")
+    check_val_error("SELECT CAST(v AS LONG VARBINARY)", "exasol", "Expected: ), found: VARBINARY")
+    check_val_accept("CREATE TABLE t (a INTERVAL YEAR(1) TO MONTH, b INTERVAL DAY(2) TO SECOND(1))", "exasol")
+    check_val_error("SELECT CAST(v AS INTERVAL YEAR(1) TO DAY)", "exasol", "Expected: MONTH, found: DAY")
 }
 
 test "numeric, character and time type parameters are validated" {
@@ -66,4 +352,63 @@ test "numeric, character and time type parameters are validated" {
     check_val_error("SELECT CAST(x AS DECIMAL(10,1.5))", "generic", "Could not parse '1.5' as i64")
     check_val_error("SELECT CAST(x AS DECIMAL(10,-a))", "generic", "Expected: number, found: a")
     check_val_error("SELECT x::TIMESTAMP WITH LOCAL TIME ZONE FROM t", "postgres", "Expected: TIME, found: LOCAL")
+}
+
+test "ClickHouse Dynamic takes one optional unsigned max_types parameter" {
+    check_val_accept("CREATE TABLE t (x UInt32, y Dynamic, z Dynamic(max_types = 10)) ENGINE=MergeTree ORDER BY x", "clickhouse")
+    check_val_accept("SELECT CAST(x AS Array(Dynamic(max_types=2))) FROM t", "clickhouse")
+    check_val_error("SELECT x::Dynamic(n = 10)", "clickhouse", "Expected: MAX_TYPES, found: n")
+    check_val_error("SELECT x::Dynamic(max_types = 'x')", "clickhouse", "literal int")
+    check_val_error("SELECT x::Dynamic(max_types=1, max_types=2)", "clickhouse", "Expected: ), found: ,")
+    check_val_error("SELECT x::Dynamic(max_types=1)", "postgres", "type modifiers, found: =")
+}
+
+test "REF types name a table without changing column and function syntax" {
+    check_val_accept("CREATE TABLE orders (customer REF(public.customer), archived REF(catalog.s.customer)[])", "generic")
+    check_val_accept("SELECT CAST(customer AS REF(public.customer)), x::MAP<INT, REF(public.customer)> FROM orders", "generic")
+    check_val_accept("SELECT CAST(t AS REF([Sales].[Customer Accounts]))", "mssql")
+    check_val_accept("SELECT CAST(t AS REF(`my-project.sales.customer`))", "bigquery")
+    for dialect in ["snowflake", "duckdb"] {
+        check_val_accept(r#"SELECT CAST(t AS REF("Sales"."Customer Accounts"))"#, dialect)
+    }
+    check_val_accept(r#"SELECT CAST(t AS REF("Customer Accounts"))"#, "trino")
+    check_val_error(r#"SELECT CAST(t AS REF("Sales"."Customer Accounts"))"#, "trino", "Expected: ), found: .")
+    check_val_accept("SELECT ref, ref.customer, REF(a + 1), REF(1), REF(), REF(a, b) FROM orders AS ref", "generic")
+    for bad in ["REF()", "REF(1)", "REF(a.)", "REF('x')", "REF(a.'b')"] {
+        check_val_error("SELECT x::$bad", "generic", "identifier")
+    }
+    for bad in ["REF(a, b)", "REF(a + b)", "REF(a"] {
+        check_val_error("SELECT x::$bad", "generic", "Expected: )")
+    }
+}
+
+test "generic parenthesized STRUCT fields use colon labels and keep constructor aliases" {
+    check_val_accept("SELECT TRY_CAST(x AS STRUCT(a: INT, b: STRUCT(c: ARRAY<INT>))) FROM t", "generic")
+    check_val_accept("SELECT STRUCT(x AS a, y AS b) FROM t", "generic")
+    check_val_error("SELECT CAST(x AS STRUCT(a INT))", "generic", "Expected: :, found: INT")
+    check_val_error("SELECT CAST(x AS STRUCT(a:))", "generic", "a data type name")
+    check_val_error("SELECT CAST(x AS STRUCT(a: INT))", "bigquery", "Expected: ), found: (")
+}
+
+test "Trino generic parameters, named row fields and postfix arrays are separate type forms" {
+    check_val_accept("SELECT CAST(x AS timestamp(p) WITH TIME ZONE ARRAY), CAST(x AS decimal(p,s)) FROM t", "trino")
+    check_val_accept("SELECT CAST(x AS MAP<VARCHAR,ARRAY<INT>> ARRAY), CAST(y AS INTERVAL HOUR TO SECOND(p) ARRAY)", "trino")
+    check_val_accept("SELECT CAST(x AS ROW(bigint ARRAY, ts TIMESTAMP(6) WITH TIME ZONE, items ARRAY(INT)))", "trino")
+    check_val_accept("SELECT CAST(x AS custom_type(1_000,0x20,ROW(3),varchar(p)))", "trino")
+    check_val_error("SELECT CAST(x AS table)", "trino", "identifier, found: table")
+    check_val_error("SELECT CAST(x AS catalog.my_type)", "trino", "Expected: ), found: .")
+    check_val_error("SELECT CAST(x AS MAP<VARCHAR>)", "trino", "Expected: ,, found: >")
+    check_val_error("SELECT CAST(x AS varchar ARRAY[3])", "trino", "Expected: ), found: [")
+    check_val_error("SELECT CAST(x AS custom_type(3.2))", "trino", "an integer or a type")
+    check_val_error("SELECT CAST(x AS custom_type(9223372036854775808))", "trino", "Invalid numeric literal")
+    check_val_error("SELECT CAST(x AS ROW(k varchar,3))", "trino", "a row field type")
+    check_val_error("SELECT CAST(x AS ROW(order varchar))", "trino", "identifier, found: order")
+}
+
+test "Spark distinguishes TIME and timestamp precisions" {
+    check_val_accept("SELECT x::TIME(0), x::TIME(9) WITHOUT TIME ZONE, x::TIMESTAMP_LTZ(6) FROM t", "sparksql")
+    check_val_accept("SELECT CAST(x AS TIMESTAMP(6) WITH LOCAL TIME ZONE), CAST(x AS TIMESTAMP_NTZ(9)) FROM t", "sparksql")
+    check_val_error("SELECT CAST(x AS TIME(10)) FROM t", "sparksql", "TIME precision from 0 to 9")
+    check_val_error("SELECT CAST(x AS TIMESTAMP(5)) FROM t", "sparksql", "timestamp precision from 6 to 9")
+    check_val_error("SELECT CAST(x AS TIMESTAMP_LTZ(10)) FROM t", "sparksql", "timestamp precision from 6 to 9")
 }

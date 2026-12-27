@@ -5,6 +5,7 @@ namespace flowscope
 priv fn dml_delete_aliases(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromItem>, depth: u64) {
     if depth > 100 { return }
     for item in items {
+        if item.join_pivot.is_some() { continue }
         let start = item.start
         let end = item.end
         if start >= end { continue }
@@ -15,11 +16,11 @@ priv fn dml_delete_aliases(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromIt
             }
             continue
         }
-        if t[start].word("LATERAL") { start += 1 }
+        if val_lateral_prefix(t.view_of()[..end], start, ctx.reg.dialect) { start += 1 }
         if start < end && t[start].text == "(" {
             let close = matching_paren(t, start)
             if close >= end { continue }
-            if rel_is_query(t, start + 1, close) {
+            if rel_is_query(t, start + 1, close, ctx.reg.dialect) {
                 rel_subquery_alias(mut ctx, t, rel_alias_at(t, close + 1, end))
             } else {
                 let nested = rel_from_items(t, start + 1, close, ctx.reg.dialect)
@@ -29,43 +30,47 @@ priv fn dml_delete_aliases(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromIt
     }
 }
 
-priv fn dml_delete(mut ctx: Context, t: Vec<Token>) {
-    let start: u64 = 1
-    let from = if dml_at(t, start) == "FROM" { start }
-        else if ctx.reg.dialect is "generic" | "bigquery" | "oracle" { t.len() }
-        else { dml_clause(t, start, t.len(), "FROM") }
-    let first = if from < t.len() { from + 1 } else { start }
-    let end = dml_body_end(t, first)
-    let selection = dml_clause(t, first, end, "WHERE")
-    let using = dml_clause(t, first, selection, "USING")
-    // Only USING clauses bound to a JOIN are constraints. An independent
-    // USING source can itself be a parenthesized join or a subquery.
-    let sources = rel_from_items(t, first, selection, ctx.reg.dialect)
-    for item in sources {
-        if item.clause == using && using < selection {
-            using = dml_clause(t, using + 1, selection, "USING")
-        }
+priv fn dml_delete(mut ctx: Context, t: Vec<Token>, returning: Option<str>) {
+    let .Ok(ranges) = try dml_delete_ranges(t, 1, t.len(), ctx.reg.dialect) else { return }
+    if ranges.explicit && (ctx.reg.dialect is "mysql" | "mariadb") {
+        dml_mysql_mutation(mut ctx, t, ranges)
+        return
     }
-    if using < selection { sources = rel_from_items(t, first, using, ctx.reg.dialect) }
-    let base_end = sources[0].end
-    if using < selection {
-        sources.append_move(rel_from_items(t, using + 1, selection, ctx.reg.dialect))
+    let target = ranges.target
+    let source = ranges.source
+    let sources: Vec<RelFromItem> = []
+    if !ranges.explicit && !ranges.function { sources = rel_from_items(t, target.start, target.end, ctx.reg.dialect) }
+    if source.start < source.end {
+        sources.append_move(rel_from_items(t, source.start, source.end, ctx.reg.dialect))
     }
     dml_delete_aliases(mut ctx, t, sources, 0)
     let targets: Vec<Option<str>> = []
-    if start < from && from < selection {
-        for (a, b) in dml_list(t, start, from) {
-            let key = ddl_name(t, a, b, ctx.reg.dialect)
+    if ranges.function {
+        query_clause_queries(mut ctx, t, QueryRange { start: target.start, end: target.end }, .None)
+    } else if dml_alias_target(t, ranges, ctx.reg.dialect) is .Some(name) {
+        targets.push(dml_target(mut ctx, t, name.start, name.end))
+    } else if ranges.explicit && (dialect_family(ctx.reg.dialect) is "mssql" | "teradata") {
+        targets.push(dml_target(mut ctx, t, target.start, target.end))
+    } else if ranges.explicit {
+        for (a, b) in dml_list(t, target.start, target.end) {
+            let last = if t[b - 1].text == "*" { b - 2 } else { b }
+            let key = ddl_name(t, a, last, ctx.reg.dialect)
             let canonical = ctx.table_aliases.get(key) ?? resolve_table(ctx.reg, key).canonical
             targets.push(dml_target_name(mut ctx, t, canonical, .None))
         }
-    } else if first < base_end {
-        targets.push(dml_target(mut ctx, t, first, base_end))
+    } else if !sources.is_empty() {
+        targets.push(dml_target(mut ctx, t, target.start, sources[0].end))
     }
 
     // The first FROM table is both target and source in a regular DELETE.
     // Revisit the sources for each target, including the dependency on itself.
     if targets.is_empty() { targets.push(.None) }
-    for target in targets { dml_sources(mut ctx, t, sources, target, 0) }
-    if selection + 1 < end { analyze_expression(mut ctx, t, selection + 1, end, "") }
+    for id in targets {
+        dml_mssql_clauses(mut ctx, t, ranges.output, id)
+        dml_sources(mut ctx, t, sources, id, 0)
+    }
+    let selection = ranges.selection
+    if selection.start < selection.end { analyze_expression(mut ctx, t, selection.start, selection.end, "") }
+    let after = std.num.max(target.end, std.num.max(source.end, selection.end))
+    dml_returning(mut ctx, t, after, targets[0], returning, ranges.result)
 }

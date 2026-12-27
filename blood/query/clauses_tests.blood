@@ -1,5 +1,56 @@
 namespace flowscope
 
+test "query predicates and aggregate filters visit each nested relation once" {
+    for (dialect, expression) in [
+        ("duckdb", "(SELECT id FROM u) IS NOT NULL"),
+        ("duckdb", "(WITH c AS (SELECT id FROM u) SELECT id FROM c) IN (1, 2)"),
+        ("duckdb", "1 IN (2, (SELECT id FROM u) BETWEEN 3 AND 4)"),
+        ("postgres", "sum(n) FILTER (WHERE n IN (SELECT id FROM u))"),
+    ] {
+        let sql = "SELECT $expression AS v, id FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["v", "id"]
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "u"]
+        assert query_source_flow(ctx, "t", "id", "id") && !query_source_flow(ctx, "u", "id", "id")
+        assert ctx.edges.any { e => e.target == cols[0].node_id && e.edge_type == "derivation" }
+    }
+    for (dialect, expression) in [
+        ("duckdb", "(SELECT id FROM u) IS NOT DISTINCT FROM (SELECT id FROM v)"),
+        ("postgres", "sum(n) FILTER (WHERE n IN (SELECT id FROM u)) OVER (PARTITION BY (SELECT k FROM v))"),
+    ] {
+        let sql = "SELECT $expression AS value FROM t"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && ctx.scopes.is_empty()
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "u", "v"]
+    }
+}
+
+test "query WINDOW QUALIFY PREWHERE and row limits retain inputs outside the projection" {
+    for (dialect, sql) in [
+        ("duckdb", "SELECT sum(a) OVER win AS v FROM t WINDOW win AS (PARTITION BY (SELECT id FROM u WHERE x=a) ORDER BY a)"),
+        ("duckdb", "SELECT id FROM t QUALIFY row_number() OVER (PARTITION BY id) = (SELECT k FROM u)"),
+        ("duckdb", "SELECT id FROM t LIMIT 1 OFFSET (SELECT k FROM u)"),
+        ("postgres", "SELECT id FROM t LIMIT (SELECT count(*) FROM u)"),
+        ("clickhouse", "SELECT id FROM t PREWHERE id IN (SELECT id FROM u)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && ctx.scopes.is_empty()
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "u"]
+        assert !query_source_flow(ctx, "u", "id", "id")
+        assert ctx.edges.any { e => e.target == output_id(3) && e.edge_type == "data_flow" }
+    }
+    let sql = "SELECT id FROM t ORDER BY id LIMIT (SELECT n FROM limits) OFFSET (SELECT k FROM skips)"
+    let ctx = query_test_context("duckdb")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 1 && ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "limits", "skips"]
+}
+
 test "query HAVING matches bare output names once and respects dialect visibility" {
     let sql = "SELECT count(*) AS N FROM t GROUP BY c HAVING n > 2 AND n < 4 AND t.n > 3 ORDER BY n"
     for dialect in ["generic", "postgres", "ansi", "oracle", "snowflake", "mssql"] {
@@ -71,6 +122,28 @@ test "query derived table isolates its projection while preserving earlier set a
     assert ctx.next_scope_id == 3 && ctx.scopes.is_empty() && ctx.query_columns.is_empty()
 }
 
+test "relation predicates keep scalar reads in both lineage modes and restore the outer projection" {
+    let input = "SELECT i, (SELECT n FROM rates) AS cost FROM src WHERE EXISTS (SELECT j FROM masks)"
+    for dialect in ["postgres", "duckdb"] {
+        for sql in ["WITH q AS ($input) SELECT q.* FROM q", "SELECT q.* FROM ($input) q"] {
+            for enabled in [true,false] {
+                let ctx = query_test_context(dialect)
+                ctx.column_lineage = enabled
+                let columns = query_test_sql(mut ctx, sql)
+                if enabled { assert columns.map { c => c.name.clone() } == ["i","cost"] }
+                else { assert columns.is_empty() }
+                for name in ["rates","src","masks"] {
+                    assert ctx.node_index.contains(node_id("table", name))
+                }
+                assert ctx.projection.is_none()
+            }
+        }
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, "SELECT q.* FROM ($input) q WHERE EXISTS (SELECT z FROM other)")
+        assert cols.map { col => col.name.clone() } == ["i","cost","z"]
+    }
+}
+
 test "query expression subqueries share outputs and ORDER BY runs outside SELECT" {
     let ctx = query_test_context("postgres")
     let sql = "SELECT x AS a FROM t WHERE EXISTS (SELECT y AS b FROM u) HAVING b > 1 ORDER BY (SELECT z AS c FROM v) DESC NULLS LAST LIMIT 1"
@@ -82,9 +155,43 @@ test "query expression subqueries share outputs and ORDER BY runs outside SELECT
     tables.column_lineage = false
     assert query_test_sql(mut tables, sql).is_empty()
     assert tables.node_index.contains(node_id("table", "t"))
-    assert !tables.node_index.contains(node_id("table", "u"))
+    assert tables.node_index.contains(node_id("table", "u"))
     assert tables.node_index.contains(node_id("table", "v"))
-    assert tables.next_scope_id == 2 && tables.issues.is_empty()
+    assert tables.tracker.consumed.map { r => r.canonical.clone() } == ["t", "u", "v"]
+    assert tables.next_scope_id == 3 && tables.issues.is_empty()
+    let legacy = query_test_context("generic")
+    legacy.column_lineage = false
+    assert query_test_sql(mut legacy, sql).is_empty()
+    assert legacy.tracker.consumed.map { r => r.canonical.clone() } == ["t", "v"]
+    assert legacy.next_scope_id == 2 && legacy.issues.is_empty()
+}
+
+test "named dialects visit scalar subqueries once with column lineage disabled" {
+    let sql = "SELECT x, (SELECT id FROM f1) AS y FROM src WHERE x IN (SELECT x FROM f2) GROUP BY x HAVING COUNT(*) > (SELECT COUNT(*) FROM f3) ORDER BY (SELECT id FROM f4)"
+    for dialect in ["postgres", "oracle", "sqlite", "duckdb", "trino", "mysql", "mssql", "fabric", "sparksql", "bigquery"] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        ctx.column_lineage = false
+        assert query_test_sql(mut ctx, sql).is_empty()
+        assert ctx.tracker.consumed.map { r => lower(r.canonical) } == ["src", "f1", "f2", "f3", "f4"]
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        assert !ctx.nodes.any { n => n.node_type == "column" }
+    }
+    for (dialect, query) in [
+        ("postgres", "SELECT DISTINCT ON ((SELECT x FROM u)) id FROM t"),
+        ("clickhouse", "SELECT id FROM t PREWHERE id IN (SELECT id FROM u)"),
+        ("mssql", "SELECT TOP ((SELECT n FROM u)) id FROM t"),
+        ("duckdb", "SELECT id FROM t QUALIFY row_number() OVER (PARTITION BY id) = (SELECT k FROM u)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(query, dialect)?) == ["t"]
+        for enabled in [true, false] {
+            let ctx = query_test_context(dialect)
+            ctx.column_lineage = enabled
+            let _ = query_test_sql(mut ctx, query)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "u"]
+            if enabled { assert query_source_flow(ctx, "t", "id", "id") }
+        }
+    }
 }
 
 test "query ORDER BY all can name the first item in a PostgreSQL expression list" {

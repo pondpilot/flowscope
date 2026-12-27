@@ -1,0 +1,83 @@
+namespace flowscope
+
+test "Impala incremental statistics and invalidation constrain optional targets" {
+    check_val_accept("CREATE EXTERNAL TABLE output PARTITIONED BY (ds) SORT BY (id) ROW FORMAT DELIMITED STORED AS PARQUET AS SELECT id, ds FROM src", "impala")
+    check_val_accept("CREATE TABLE output (id INT) PARTITIONED BY (ds DATE)", "impala")
+    check_val_error("CREATE TABLE output PARTITIONED BY (ds)", "impala", "AS, found: EOF")
+    check_val_error("CREATE TABLE output PARTITIONED BY (ds) AS SELECT id, ds FROM src", "hive", "data type name")
+    check_utility("COMPUTE STATS db.fact (id, ds) TABLESAMPLE SYSTEM(8) REPEATABLE(13)", "impala")?
+    check_utility("COMPUTE INCREMENTAL STATS db.fact PARTITION (ds='2024-01-01')", "impala")?
+    check_utility("INVALIDATE METADATA", "impala")?
+    check_utility("INVALIDATE METADATA db.fact", "impala")?
+    check_val_error("COMPUTE STATS", "impala", "identifier, found: EOF")
+    check_val_error("COMPUTE INCREMENTAL STATS t PARTITION (x=)", "impala", "an expression")
+    check_val_error("INVALIDATE db.fact", "impala", "METADATA, found: db")
+    check_val_error("INVALIDATE METADATA t", "hive", "an SQL statement")
+}
+
+test "Teradata statistics separate target columns from option expressions" {
+    check_utility("COLLECT STATS COLUMN (id, PARTITION) AS by_day, COLUMN category ON sales.fact", "teradata")?
+    check_utility("COLLECT STATISTICS ON fact COLUMN (a, b)", "teradata")?
+    check_utility("COLLECT STAT USING SYSTEM THRESHOLD FOR CURRENT AND SAMPLE 50 PERCENT UNIQUE INDEX ix ALL (a, b) ORDER BY HASH (a) ON TEMPORARY fact", "teradata")?
+    check_utility("COLLECT SUMMARY STATS ON t", "teradata")?
+    check_val_error("COLLECT STATISTICS USING THRESHOLD 10 COLUMN x ON t", "teradata", "DAYS, found: COLUMN")
+    check_val_error("COLLECT STATISTICS COLUMN (a,) ON t", "teradata", "an expression")
+    check_val_error("COLLECT STATS COLUMN a", "teradata", "ON, found: EOF")
+    check_val_error("COLLECT STATS INDEX ON t", "teradata", "an index name")
+    check_val_error("COLLECT STATISTICS COLUMN a ON t", "postgres", "an SQL statement")
+}
+
+test "Teradata client controls and view locking stay outside the query" {
+    check_utility(".IF ERRORCODE > 0 THEN .QUIT 4", "teradata")?
+    check_utility(".RUN FILE=POSTING", "teradata")?
+    check_utility("DATABASE sales", "teradata")?
+    let sql = "REPLACE VIEW v AS LOCKING ROW FOR ACCESS SELECT id FROM orders"
+    let statement = parse_sql_with_dialect(sql, "teradata")?
+    assert statement.len() == 1 && statement[0].kind == "CREATE_VIEW"
+    assert statement[0].tokens.any { token => token.word("ORDERS") }
+    check_val_error(".RUN FILE=", "teradata", "identifier, found: EOF")
+    check_val_error(".IF ERRORCODE > 0 .QUIT", "teradata", "THEN, found: .")
+    check_val_error("CREATE VIEW v AS LOCKING ROW FOR ACCESS", "teradata", "a subquery in the query body")
+}
+
+test "ANALYZE scopes table statistics and path options by dialect" {
+    for dialect in ["sparksql", "databricks"] {
+        check_utility("ANALYZE TABLES IN db COMPUTE STATISTICS NOSCAN", dialect)?
+        check_utility("ANALYZE TABLE src PARTITION (n=1) COMPUTE STATISTICS FOR ALL COLUMNS", dialect)?
+        check_val_error("ANALYZE TABLES IN db COMPUTE", dialect, "STATISTICS, found: EOF")
+    }
+    check_utility("ANALYZE TABLE t COMPUTE STORAGE METRICS USING INVENTORY LOCATION 's3://bucket' CONF 'name'", "databricks")?
+    check_utility("ANALYZE TABLE t COMPUTE DELTA STATISTICS FOR COLUMNS x, y", "databricks")?
+    check_val_error("ANALYZE TABLE t COMPUTE DELTA STATISTICS", "sparksql", "STATISTICS, found: DELTA")
+    check_utility("ANALYZE t WITH (partitions = 1)", "trino")?
+    check_utility("ANALYZE TABLE t COMPUTE STATISTICS SAMPLE 5 PERCENT", "drill")?
+    check_val_error("ANALYZE t WITH (a)", "trino", "Expected: =")
+    check_utility("ANALYZE VERBOSE t; ANALYZE t PREDICATE COLUMNS; ANALYSE COMPRESSION t(a, b) COMPROWS 1000", "redshift")?
+    check_val_error("ANALYZE COMPRESSION t COMPROWS nope", "redshift", "literal int, found: nope")
+}
+
+test "ANALYZE accepts histogram options with the appropriate storage engine" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("ANALYZE LOCAL TABLE db.t, db.u", dialect)?
+        check_utility("ANALYZE NO_WRITE_TO_BINLOG TABLE db.t DROP HISTOGRAM ON k", dialect)?
+        check_utility("ANALYZE TABLE db.t UPDATE HISTOGRAM ON k, b WITH 12 BUCKETS MANUAL UPDATE", dialect)?
+        check_utility("ANALYZE t UPDATE HISTOGRAM ON k USING DATA 'json'", dialect)?
+        check_val_error("ANALYZE TABLE t UPDATE HISTOGRAM ON", dialect, "identifier, found: EOF")
+        check_val_error("ANALYZE LOCAL t", dialect, "TABLE, found: t")
+        check_val_error("ANALYZE TABLE t DROP HISTOGRAM ON k WITH 10 BUCKETS", dialect, "end of statement, found: WITH")
+    }
+    check_utility("ANALYZE DATABASE db", "doris")?
+    check_utility("ANALYZE SAMPLE TABLE db.t(a,b) WITH SYNC MODE PROPERTIES ('p'=1)", "starrocks")?
+    check_utility("ANALYZE TABLE db.t UPDATE HISTOGRAM ON c WITH ASYNC MODE WITH 4 BUCKETS", "starrocks")?
+    check_val_error("ANALYZE TABLE t WITH ASYNC", "starrocks", "MODE, found: EOF")
+}
+
+test "Oracle ANALYZE object actions require complete clauses" {
+    check_utility("ANALYZE INDEX ix PARTITION(p) VALIDATE STRUCTURE CASCADE FAST ONLINE INTO errors", "oracle")?
+    check_utility("ANALYZE TABLE t LIST CHAINED ROWS INTO err", "oracle")?
+    check_utility("ANALYZE TABLE t VALIDATE REF UPDATE SET DANGLING TO NULL", "oracle")?
+    check_utility("ANALYZE CLUSTER c ESTIMATE STATISTICS SAMPLE 10 PERCENT", "oracle")?
+    check_val_error("ANALYZE TABLE t LIST CHAINED", "oracle", "ROWS, found: EOF")
+    check_val_error("ANALYZE INDEX t VALIDATE REF UPDATE SET DANGLING TO", "oracle", "NULL, found: EOF")
+    check_val_error("ANALYZE TABLE t VALIDATE STRUCTURE", "sqlite", "identifier, found: TABLE")
+}

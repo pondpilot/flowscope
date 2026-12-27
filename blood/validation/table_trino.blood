@@ -1,0 +1,219 @@
+namespace flowscope
+
+// On entry at NEAREST, consume the whole Trino relation and return only
+// the half-open token range after FROM, excluding WHERE and MATCH. An
+// ordinary function named nearest leaves the cursor unchanged.
+priv fn val_nearest_source(mut p: ValParser) -> Option<Span> fails { ValError } {
+    if p.dialect != "trino" || !val_triple(mut p, "NEAREST", "(", "FROM") { return .None }
+    // MATCH is also an infix operator in the expression grammar. Bound
+    // the source and filter at the clause marker, ignoring qualified
+    // column names and inner subqueries.
+    let start = p.i
+    let depth = p.t[start - 1].depth
+    let i = start
+    let marker = p.t.len()
+    while i < p.t.len() && p.t[i].depth >= depth && p.t[i].text != ";" {
+        if p.t[i].depth == depth && p.t[i].word("MATCH") && val_at(p.t, i - 1) != "." &&
+            val_at(p.t, i + 1) != "." {
+            if marker == p.t.len() || val_nearest_marker(p.t, i) { marker = i }
+        }
+        i += 1
+    }
+    if marker == p.t.len() { fail val_expected(p, "MATCH in NEAREST") }
+    if marker == start || val_matches(p, "WHERE") { fail val_expected(p, "a NEAREST source") }
+    let source = ValParser { t: p.t[..marker], i: start, sql: p.sql, dialect: p.dialect, level: p.level }
+    let _ = val_joins(mut source)?
+    let span = Span { start, end: source.i }
+    if val_take(mut source, "WHERE") { val_expr(mut source)? }
+    if source.i != marker { fail val_expected(source, "WHERE or MATCH") }
+    for filter in source.partial_filters { p.partial_filters.push(filter) }
+    p.i = marker + 1
+    val_match_inequality(mut p)?
+    val_need(mut p, ")")?
+    .Some(span)
+}
+
+// A later MATCH can be a column of the comparison itself. Only a token
+// between a completed operand and the start of another can supersede an
+// earlier predicate's MATCH. A signed first operand is valid here.
+priv fn val_nearest_marker(t: [Token], i: u64) -> bool {
+    let before = t[i - 1]
+    let next = val_at(t, i + 1)
+    if before.kind == "operator" && before.text != "?" ||
+        (before.upper is "CASE" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "NOT" | "[" | ",") ||
+        before.word("MATCH") && (next is "+" | "-") { return false }
+    !(next is ")" | "]" | "[" | "<" | "<=" | ">" | ">=" | "=")
+}
+
+// Trino's column, table and argument names use the same identifier
+// grammar. Words such as ALL, PARTITION, PIVOT and SESSION are names
+// unless the tokens that follow introduce the corresponding clause.
+priv fn val_trino_reserved(p: ValParser) -> bool {
+    val_kind(p, "word") && (val_key(p) is
+        "ALTER" | "AND" | "AS" | "AUTO" | "BETWEEN" | "BY" | "CASE" | "CAST" | "CONSTRAINT" |
+        "CREATE" | "CROSS" | "CUBE" | "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_PATH" |
+        "CURRENT_ROLE" | "CURRENT_SCHEMA" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" |
+        "DEALLOCATE" | "DELETE" | "DESCRIBE" | "DISTINCT" | "DROP" | "ELSE" | "END" | "ESCAPE" |
+        "EXCEPT" | "EXISTS" | "EXTRACT" | "FALSE" | "FOR" | "FROM" | "FULL" | "GROUP" | "GROUPING" |
+        "HAVING" | "IN" | "INNER" | "INSERT" | "INTERSECT" | "INTO" | "IS" | "JOIN" | "JSON_ARRAY" |
+        "JSON_EXISTS" | "JSON_OBJECT" | "JSON_QUERY" | "JSON_SERIALIZE" | "JSON_TABLE" | "JSON_VALUE" |
+        "LEFT" | "LIKE" | "LISTAGG" | "LOCALTIME" | "LOCALTIMESTAMP" | "NATURAL" | "NORMALIZE" |
+        "NOT" | "NULL" | "ON" | "OR" | "ORDER" | "OUTER" | "OVERLAPS" | "PREPARE" | "RECURSIVE" |
+        "RIGHT" | "ROLLUP" | "SELECT" | "SKIP" | "TABLE" | "THEN" | "TRIM" | "TRUE" | "UESCAPE" |
+        "UNION" | "UNNEST" | "USING" | "VALUES" | "WHEN" | "WHERE" | "WITH")
+}
+
+priv fn val_trino_ident(mut p: ValParser) fails { ValError } {
+    if val_trino_reserved(p) || val_kind(p, "string") { fail val_expected(p, "identifier") }
+    val_ident(mut p)?
+}
+
+priv fn val_trino_name(mut p: ValParser) fails { ValError } {
+    val_trino_ident(mut p)?
+    while val_take(mut p, ".") { val_trino_ident(mut p)? }
+}
+
+// The caller has consumed TABLE(. Read just the inner call. Each
+// explicit TABLE argument contributes a half-open source range without
+// its parentheses or argument clauses. True marks a query input.
+priv fn val_trino_table_args(mut p: ValParser, visit: (Span, bool) -> ()) fails { ValError } {
+    val_trino_name(mut p)?
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if val_next_is(p, "=>") {
+            val_trino_ident(mut p)?
+            p.i += 1
+        }
+        if val_take(mut p, "TABLE") {
+            val_need(mut p, "(")?
+            let first = p.i
+            let query = val_key(p) is "SELECT" | "WITH" | "TABLE" | "VALUES" | "("
+            if query { val_query(mut p)? } else { val_trino_name(mut p)? }
+            let source = Span { start: first, end: p.i }
+            val_need(mut p, ")")?
+            val_trino_table_clauses(mut p)?
+            visit(source, query)
+        } else if !val_trino_descriptor(mut p)? { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, "COPARTITION") {
+        loop {
+            val_need(mut p, "(")?
+            val_trino_name(mut p)?
+            val_need(mut p, ",")?
+            val_trino_name(mut p)?
+            while val_take(mut p, ",") { val_trino_name(mut p)? }
+            val_need(mut p, ")")?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+// DESCRIPTOR is also an ordinary function. Only commit to a field list
+// if every argument is a name with an optional type. A scalar expression
+// such as descriptor(x + 1) belongs to the regular call grammar.
+priv fn val_trino_descriptor(mut p: ValParser) -> bool fails { ValError } {
+    if !val_matches(p, "DESCRIPTOR") || !val_next_is(p, "(") { return false }
+    let fields = ValParser { t: p.t, i: p.i + 2, sql: p.sql, dialect: p.dialect, level: p.level }
+    loop {
+        if (try val_trino_ident(mut fields)).is_err() { return false }
+        if !(val_key(fields) is "," | ")") {
+            if (try val_type(mut fields)) is .Err(e) {
+                if e.text == "recursion limit exceeded" { fail e }
+                return false
+            }
+        }
+        if !val_take(mut fields, ",") { break }
+    }
+    if !val_take(mut fields, ")") { return false }
+    p.i = fields.i
+    true
+}
+
+priv fn val_trino_table_clauses(mut p: ValParser) fails { ValError } {
+    // Immediately after TABLE(x), COPARTITION(a,b) could also be
+    // an alias with two column names. A qualified member removes the
+    // ambiguity, since a column alias cannot be qualified.
+    if val_matches(p, "COPARTITION") {
+        let alias = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+        if (try val_alias_columns(mut alias)).is_ok() {
+            fail val_expected(p, "AS before a COPARTITION alias or a table argument clause")
+        }
+        return
+    }
+    if !(val_has_pair(p, "PARTITION", "BY") ||
+        (val_key(p) is "KEEP" | "PRUNE") && val_next_is(p, "WHEN")) &&
+        (val_take(mut p, "AS") || val_ident_at(p) && !val_trino_reserved(p)) {
+        val_trino_ident(mut p)?
+        val_alias_columns(mut p)?
+    }
+    if val_pair(mut p, "PARTITION", "BY") && !val_pair(mut p, "(", ")") {
+        // val_expr also accepts a parenthesized list or a calculation
+        // that continues after a parenthesized scalar.
+        val_expr(mut p)?
+    }
+    if val_take(mut p, "PRUNE") || val_take(mut p, "KEEP") {
+        val_need(mut p, "WHEN")?
+        val_need(mut p, "EMPTY")?
+    }
+    if val_pair(mut p, "ORDER", "BY") {
+        if val_matches(p, "(") && (val_after_group(p) is ")" | "," | "COPARTITION") {
+            p.i += 1
+            val_order_list(mut p)?
+            val_need(mut p, ")")?
+        } else {
+            // Without parentheses the comma belongs to the next argument.
+            val_expr(mut p)?
+            val_order_options(mut p)
+        }
+    }
+}
+
+priv fn val_trino_sample(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "TABLESAMPLE") { return }
+    if !val_take(mut p, "BERNOULLI") { val_need(mut p, "SYSTEM")? }
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+}
+
+// These nonreserved clause names may also be used as identifiers.
+priv fn val_trino_query_suffix(t: [Token], i: u64) -> bool {
+    match val_at(t, i) {
+        "WINDOW" => val_at(t, i + 2) == "AS",
+        "LIMIT" | "OFFSET" => (val_at(t, i + 1) is "?" | "-" | "+" | "ALL") ||
+            i + 1 < t.len() && t[i + 1].kind == "number",
+        "FETCH" => val_at(t, i + 1) is "FIRST" | "NEXT",
+        _ => false,
+    }
+}
+
+// Nonreserved keywords may be aliases. A names-only list after PIVOT
+// or MATCH_RECOGNIZE denotes column aliases, not a row transformation.
+priv fn val_trino_alias_boundary(p: ValParser, table: bool) -> bool {
+    if val_trino_query_suffix(p.t, p.i) { return true }
+    // SQLFluff has expression counts. A completed source followed by
+    // LIMIT n or OFFSET f(x) must leave the count to the query tail.
+    if p.lint_extensions && (val_key(p) is "LIMIT" | "OFFSET") && !val_lint_label_end(p, table) &&
+        !(val_next(p) is "AS" | "LIMIT" | "OFFSET" | "FETCH") { return true }
+    match val_key(p) {
+        "SET" if table => val_at(p.t, p.i + 2) == "=" || val_next_is(p, "("),
+        "TABLESAMPLE" if table => val_next(p) is "SYSTEM" | "BERNOULLI",
+        "PIVOT" | "MATCH_RECOGNIZE" if table && val_next_is(p, "(") => {
+            let alias = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+            (try val_alias_columns(mut alias)).is_err()
+        },
+        _ => false,
+    }
+}
+
+// A native UNNEST is a relation. In the SQLFluff grammar the same
+// call, including WITH ORDINALITY, can also be a scalar or follow IN.
+priv fn val_lint_trino_unnest(mut p: ValParser) -> bool fails { ValError } {
+    if !p.lint_extensions || p.dialect != "trino" || !val_take(mut p, "UNNEST") { return false }
+    val_arguments(mut p)?
+    let _ = val_pair(mut p, "WITH", "ORDINALITY")
+    true
+}

@@ -1,0 +1,68 @@
+namespace flowscope
+
+test "SQLite FTS3 and FTS4 distinguish column declarations and module directives" {
+    check_utility("CREATE VIRTUAL TABLE docs USING fts3(rowid INTEGER PRIMARY KEY, body TEXT, tokenize=porter)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE docs USING fts4(title TEXT, body VARCHAR(80), matchinfo=fts3, prefix='2,3', order=DESC, notindexed=title, content=articles, languageid=lang)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE docs USING FTS4(body, compress=zip, uncompress=unzip)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE docs USING fts4(body, tokenize=unicode61 \"remove_diacritics=2\" \"tokenchars=.-\")", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE docs USING fts4(tokenize=unicode61 'separators=.=' 'tokenchars=_.')", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, compress=zip)", "sqlite", "both COMPRESS and UNCOMPRESS, found: )")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, uncompress=unzip)", "sqlite", "both COMPRESS and UNCOMPRESS, found: )")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, matchinfo=fts5)", "sqlite", "FTS3, found: fts5")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, order=bad)", "sqlite", "ASC or DESC, found: bad")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, prefix='1,,2')", "sqlite", "decimal prefix lengths")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, mtchinfo=fts3)", "sqlite", "FTS4 option, found: mtchinfo")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(tokenize=unicode61 'remove_diacritics=4')", "sqlite", "a unicode61 tokenizer option")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(tokenize=simple, tokenize=porter)", "sqlite", "a single TOKENIZE directive")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(tokenize='  ')", "sqlite", "a tokenizer name")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts3(body, prefix=2)", "sqlite", "FTS3 column or TOKENIZE, found: prefix")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts4(body, prefix=2)", "generic", "Expected: ), found: =")
+}
+
+test "SQLite FTS5 validates quoted directives and nested tokenizer arguments" {
+    check_utility("CREATE VIRTUAL TABLE d USING fts5(text, tokenize='porter unicode61 tokenchars ''@-_''', prefix='1 2, 3', detail='col')", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE d USING fts5(a, b, prefix=1, prefix=3, columnsize='1', detail=full)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, tokenize=\"porter 'ascii\")", "sqlite", "a closed FTS5 tokenizer argument")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, prefix='0,1')", "sqlite", "an FTS5 prefix length from 1 to 999")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, prefix=1000)", "sqlite", "an FTS5 prefix length from 1 to 999")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, prefix='1,')", "sqlite", "a prefix length after the comma")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, tokenize='unicode61', tokenize=porter)", "sqlite", "a single FTS5 directive")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, content='', content='docs')", "sqlite", "a single FTS5 directive")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, detail='bad')", "sqlite", "FULL, COLUMN or NONE")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(body, columnsize='off')", "sqlite", "0 or 1")
+}
+
+test "SQLite FTS5 vocabulary table modes and optional database names" {
+    check_utility("CREATE VIRTUAL TABLE temp.t USING fts5vocab(main, docs, 'col')", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE t USING fts5vocab('docs', instance)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE t USING fts5vocab(docs, unknown)", "sqlite", "ROW, COL or INSTANCE, found: unknown")
+    check_val_error("CREATE VIRTUAL TABLE t USING fts5vocab(main, docs, row)", "sqlite", "ROW, COL or INSTANCE, found: docs")
+    check_val_error("CREATE VIRTUAL TABLE t USING fts5vocab(docs)", "sqlite", "Expected: ,, found: )")
+}
+
+test "SQLite FTS5 resolves abbreviated directives and checks contentless option combinations" {
+    check_utility("CREATE VIRTUAL TABLE d USING fts5(x, c=t1, t=porter, p=2, d=col, tokend=1)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE d USING fts5(x 'UNINDEXED', y, contentless_unindexed=1, c='', contentless_delete=1)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE d USING fts5(x, content='', col=0, contentless_delete=0)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, c=src, content='')", "sqlite", "a single FTS5 directive")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, 'content'=src)", "sqlite", "FTS5 option")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, contexts=src)", "sqlite", "FTS5 option")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, contentless_delete=1)", "sqlite", "content=''")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, content=src, contentless_unindexed=1)", "sqlite", "content=''")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, content='', contentless_delete=1, columnsize=0)", "sqlite", "columnsize=1")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(content=src)", "sqlite", "at least one FTS5 column")
+    check_val_error("CREATE VIRTUAL TABLE d USING fts5(x, 'rowid')", "sqlite", "a non-reserved FTS5 column name")
+    check_val_error("CREATE VIRTUAL TABLE temp.rank USING fts5(x)", "sqlite", "a non-reserved FTS5 table name")
+}
+
+test "SQLite RTree requires complete coordinate pairs before auxiliary fields" {
+    check_utility("CREATE VIRTUAL TABLE r USING rtree(id, lo, hi, +tag TEXT, +body BLOB)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE r USING rtree_i32(id, x1 PRIMARY KEY, x2, y1, y2 UNIQUE)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id)", "sqlite", "a coordinate pair, found: )")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id,minX)", "sqlite", "Expected: ,, found: )")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id,minX,maxX,+aux,minY,maxY)", "sqlite", "+ before an auxiliary column")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id,a,b,c,d,e,f,g,h,i,j,k,l)", "sqlite", "at most five RTree dimensions")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(+id,minX,maxX)", "sqlite", "identifier, found: +")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id,x1,x2,+ bad)", "sqlite", "an auxiliary column name immediately after +")
+    check_val_error("CREATE VIRTUAL TABLE r USING rtree(id,ON,x2)", "sqlite", "identifier, found: ON")
+}

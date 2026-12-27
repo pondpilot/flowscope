@@ -1,0 +1,87 @@
+namespace flowscope
+
+// ALTER TABLE, VIEW and SCHEMA all support simultaneous renames. Other
+// table actions keep the usual comma-delimited operation grammar.
+priv fn val_vertica_alter(mut p: ValParser) -> bool fails { ValError } {
+    let object = val_key(p).to_owned()
+    if !(object is "SCHEMA" | "TABLE" | "VIEW") { return false }
+    let before = p.i
+    p.i += 1
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_ddl_name_list(mut p)?
+    if val_pair(mut p, "RENAME", "TO") {
+        val_ddl_name_list(mut p)?
+        return true
+    }
+    if object == "TABLE" {
+        loop {
+            if !val_vertica_action(mut p)? { val_alter_op(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        return true
+    }
+    if object == "SCHEMA" {
+        if val_take(mut p, "DEFAULT") { val_vertica_privileges(mut p)? }
+        else if val_take(mut p, "DISK_QUOTA") { val_comment_value(mut p)? }
+        else if val_pair(mut p, "OWNER", "TO") {
+            val_ddl_owner(mut p)?
+            let _ = val_take(mut p, "CASCADE")
+        } else {
+            p.i = before
+            return false
+        }
+        return true
+    }
+    let start = p.i
+    loop {
+        if val_pair(mut p, "OWNER", "TO") { val_ddl_owner(mut p)? }
+        else if val_pair(mut p, "SET", "SCHEMA") { val_name(mut p)? }
+        else if val_key(p) is "INCLUDE" | "EXCLUDE" { val_vertica_privileges(mut p)? }
+        else { break }
+    }
+    if p.i > start { return true }
+    p.i = before
+    false
+}
+
+priv fn val_vertica_projections(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_ddl_name_list(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_vertica_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "ADD", "COLUMN") {
+        val_if_not_exists(mut p)
+        val_column(mut p)?
+        if val_take(mut p, "PROJECTIONS") { val_vertica_projections(mut p)? }
+        else if !val_pair(mut p, "ALL", "PROJECTIONS") { return true }
+        val_column_options(mut p)?
+    } else if val_pair(mut p, "ALTER", "CONSTRAINT") {
+        val_ident(mut p)?
+        if !val_take(mut p, "ENABLED") { val_need(mut p, "DISABLED")? }
+    } else if val_pair(mut p, "ALTER", "COLUMN") {
+        let start = p.i - 2
+        val_ident(mut p)?
+        if val_take(mut p, "ENCODING") {
+            val_vertica_encoding(mut p)?
+            val_need(mut p, "PROJECTIONS")?
+            val_vertica_projections(mut p)?
+        } else if val_pair(mut p, "SET", "USING") || val_triple(mut p, "SET", "DEFAULT", "USING") {
+            val_expr(mut p)?
+        } else if !val_triple(mut p, "DROP", "SET", "USING") && !val_triple(mut p, "DROP", "DEFAULT", "USING") {
+            p.i = start
+            return false
+        }
+    } else if val_pair(mut p, "OWNER", "TO") { val_ddl_owner(mut p)? }
+    else if val_pair(mut p, "SET", "SCHEMA") { val_name(mut p)? }
+    else if val_pair(mut p, "SET", "MERGEOUT") || val_pair(mut p, "SET", "ACTIVEPARTITIONCOUNT") {
+        if !val_take(mut p, "DEFAULT") { val_uint(mut p)? }
+    } else if val_pair(mut p, "FORCE", "OUTER") { val_uint(mut p)? }
+    else if val_key(p) is "INCLUDE" | "EXCLUDE" | "MATERIALIZE" { val_vertica_privileges(mut p)? }
+    else if val_take(mut p, "DISK_QUOTA") { val_comment_value(mut p)? }
+    else if val_pair(mut p, "PARTITION", "BY") { val_vertica_partition(mut p)? }
+    else if !val_pair(mut p, "REMOVE", "PARTITIONING") && !val_triple(mut p, "SET", "IMMUTABLE", "ROWS") &&
+        !val_take(mut p, "REORGANIZE") { return false }
+    true
+}

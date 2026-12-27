@@ -4,113 +4,152 @@ namespace flowscope
 // comments. Adjacent significant tokens retain those gaps without matching
 // operator-shaped text inside a literal, identifier or comment.
 priv fn cv_not_equal(doc: LintInput, stmt: CvStatement, policy: str, expressions: bool,
-    mut issues: Vec<Issue>) {
+    mut inferred: Option<bool>, mut issues: Vec<Issue>) {
+    if doc.dialect == "teradata" { return }
     let sql = doc.sql
     let ts = doc.tokens
-    let found: Vec<Span> = []
-    let brackets: u64 = 0
-    for i in stmt.start..stmt.end {
-        let in_brackets = cv_in_brackets(ts[i], mut brackets)
-        if i + 1 < stmt.end && ts[i].end < ts[i + 1].start &&
-            ((ts[i].text == "<" && ts[i + 1].text == ">") || (ts[i].text == "!" && ts[i + 1].text == "=")) {
-            found.push(Span { start: ts[i].start, end: ts[i + 1].end })
-        } else if expressions && !in_brackets && i > stmt.start && (ts[i].text is "<>" | "!=") {
-            if cv_partial_end(ts, stmt.start, i) || !cv_expression_site(doc, stmt, i) { continue }
-            found.push(ts[i].span())
+    let message = r#"Consistent usage of '!=' or '<>' for "not equal to" operator."#
+    for i in stmt.start + 1..stmt.end {
+        let split = i + 1 < stmt.end && ts[i].end < ts[i + 1].start &&
+            ((ts[i].text == "<" && ts[i + 1].text == ">") || (ts[i].text == "!" && ts[i + 1].text == "="))
+        if !split && (!expressions || !(ts[i].text is "<>" | "!=")) { continue }
+        // A separated ! followed by = compares a factorial to a value.
+        // Only the single token != is a comparison in these dialects.
+        if split && al_rf_postfix(ts[i], doc.dialect) { continue }
+        // OPERATOR(schema.<>) names a specific operator. Its symbol
+        // must not establish a style for unqualified comparisons.
+        if (ts[i - 1].text is "." | "(") && (dialect_family(doc.dialect) is "postgres" | "duckdb") {
+            let open = cv_enclosing_paren(ts, stmt, i)
+            if open > stmt.start && ts[open - 1].word("OPERATOR") { continue }
         }
-    }
-    if found.is_empty() { return }
-    let bang = match policy {
-        "c_style" => true,
-        "ansi" => false,
-        _ => sql.byte(found[0].start) == '!',
-    }
-    let first: Option<Span> = .None
-    let edits: Vec<IssuePatchEdit> = []
-    for span in found {
+        // Protect empty complex types without excluding ordinary columns
+        // called map or row on the left of a comparison.
+        if ts[i].text.starts_with("<") && (ts[i - 1].upper is "STRUCT" | "ARRAY" | "MAP" | "ROW") &&
+            i >= stmt.start + 2 && ts[i - 2].text != "." {
+            let after = if split { i + 2 } else { i + 1 }
+            if (ts[i - 2].upper is "AS" | "::" | "<") || after == stmt.end ||
+                (ts[after].text is "(" | "[" | ")" | "," | ">") { continue }
+        }
+        let span = Span { start: ts[i].start, end: if split { ts[i + 1].end } else { ts[i].end } }
+        if !lint_is_literal(doc, span) { continue }
+        let bang = match policy {
+            "c_style" => true,
+            "ansi" => false,
+            _ => inferred ?? (sql.byte(span.start) == '!'),
+        }
+        inferred = .Some(bang)
         if (sql.byte(span.start) == '!') == bang { continue }
-        if first.is_none() { first = .Some(span) }
+        let edits: Vec<IssuePatchEdit> = []
         if span.end - span.start > 2 {
             edits.push(cv_edit(Span { start: span.start, end: span.start + 1 }, if bang { "!" } else { "<" }))
             edits.push(cv_edit(Span { start: span.end - 1, end: span.end }, if bang { "=" } else { ">" }))
         } else {
             edits.push(cv_edit(span, if bang { "!=" } else { "<>" }))
         }
+        issues.push(cv_issue(stmt.index, "LINT_CV_001", message, .Some(span), move edits))
     }
-    if edits.is_empty() { return }
-    let message = match policy {
-        "c_style" => "Use `!=` for not-equal comparisons.",
-        "ansi" => "Use `<>` for not-equal comparisons.",
-        _ => "Use consistent not-equal style.",
-    }
-    issues.push(cv_issue(stmt.index, "LINT_CV_001", message, first, move edits))
 }
 
-// CV02 and CV04 both inspect unqualified function calls, including nested
-// calls. The edit is confined to the name or the one literal argument.
+// DDL can declare a type, macro or relation whose name resembles a call.
+// The body and the column defaults still contain ordinary expressions.
+priv fn cv_declared_call(doc: LintInput, stmt: CvStatement, at: u64) -> bool {
+    let ts = doc.tokens
+    let prev = ts[at - 1]
+    if prev.upper is "." | "::" | "INTO" | "TABLE" | "VIEW" | "COPY" | "UPDATE" | "WITH" |
+        "RECURSIVE" | "USING" | "REFERENCES" | "CALL" | "EXISTS" | "MACRO" | "RETURNS" { return true }
+    if prev.upper is "FUNCTION" | "PROCEDURE" {
+        return at < stmt.start + 2 || !ts[at - 2].word("EXECUTE")
+    }
+    if prev.word("AGGREGATE") {
+        return at < stmt.start + 2 || !val_pipe_start(ts.view_of()[..stmt.end], at - 2, doc.dialect)
+    }
+    if ts[stmt.start].upper is "CREATE" | "ALTER" {
+        if prev.word("AS") && doc.dialect == "duckdb" && ts[at].depth == 0 {
+            let kind = lint_create_kind(doc, stmt.start, stmt.end)
+            return kind >= at || !(ts[kind].upper is "MACRO" | "FUNCTION")
+        }
+        if (prev.upper is "ON" | "ONLY") && ts[at].depth == 0 {
+            let kind = lint_create_kind(doc, stmt.start, stmt.end)
+            return kind < at && ts[kind].word("INDEX")
+        }
+        if prev.ident() && !cv_syntax_word(prev.upper) && at >= stmt.start + 2 &&
+            (ts[at - 2].upper is "(" | "," | "COLUMN" | "ADD") { return true }
+    }
+    prev.word("AS") || (prev.ident() && !lint_select_keyword(prev, doc.dialect) && cv_relation_position(ts, stmt, at - 1))
+}
+
+// A function can occur inside a window, subscript, table expression or
+// nested SELECT. Keep qualified calls and declaration names intact.
 priv fn cv_functions(doc: LintInput, stmt: CvStatement, count_arg: str, mut issues: Vec<Issue>) {
     let ts = doc.tokens
-    let brackets: u64 = 0
     for i in stmt.start + 1..stmt.end {
-        if cv_in_brackets(ts[i], mut brackets) { continue }
-        if i + 1 >= stmt.end || ts[i + 1].text != "(" || ts[i - 1].text == "." ||
+        if i + 1 >= stmt.end || ts[i + 1].text != "(" || ts[i].kind != "word" ||
             !(ts[i].upper is "COUNT" | "IFNULL" | "NVL") { continue }
-        if cv_relation_position(ts, stmt, i) || !cv_expression_site(doc, stmt, i) { continue }
+        if cv_declared_call(doc, stmt, i) { continue }
         if ts[i].word("IFNULL") || ts[i].word("NVL") {
+            let close = matching_paren(ts, i + 1)
+            if close >= stmt.end || (close + 2 < stmt.end && ts[close + 1].word("AS") &&
+                ts[close + 2].text == "(") { continue }
             let message = "Use 'COALESCE' instead of '${ts[i].upper}'."
-            issues.push(cv_replace(stmt.index, "LINT_CV_002", message, ts[i].span(), "COALESCE"))
-        }
-        if !ts[i].word("COUNT") { continue }
-        let arg = i + 2
-        if arg < stmt.end && (ts[arg].word("ALL") || ts[arg].word("DISTINCT")) { arg += 1 }
-        let after = arg + 1
-        if doc.dialect == "duckdb" && after + 1 < stmt.end &&
-            ts[after].text == "," && ts[after + 1].text == ")" { after += 1 }
-        if after >= stmt.end || !(ts[after].upper is ")" | "ORDER" | "LIMIT" | "HAVING") { continue }
-        let actual = if ts[arg].text == "*" { "*" } else if ts[arg].kind == "number" {
-            let raw = ts[arg].text
-            let digits = if raw.ends_with("L") { raw[..raw.len() - 1] } else { raw }
-            match std.num.parse_u64(digits) ?? 2 {
-                0 => "0",
-                1 => "1",
-                _ => continue,
+            // PostgreSQL's EXECUTE FUNCTION invokes a trigger routine.
+            // Its name cannot safely be replaced by a scalar builtin.
+            if ts[i - 1].upper is "FUNCTION" | "PROCEDURE" {
+                issues.push(cv_issue(stmt.index, "LINT_CV_002", message, .Some(ts[i].span()), []))
+            } else {
+                issues.push(cv_replace(stmt.index, "LINT_CV_002", message, ts[i].span(), "COALESCE"))
             }
-        } else { continue }
-        if actual == count_arg { continue }
-        let message = "Use COUNT($count_arg) for row counts."
-        issues.push(cv_replace(stmt.index, "LINT_CV_004", message, ts[arg].span(), count_arg))
+            continue
+        }
+        // DISTINCT, ALL and ORDER BY change the function contents. The
+        // three row-count forms have exactly one unmodified argument.
+        let arg = i + 2
+        if arg + 1 >= stmt.end || !(ts[arg].text is "*" | "0" | "1") || ts[arg].text == count_arg { continue }
+        let close = arg + 1
+        if doc.dialect == "duckdb" && close + 1 < stmt.end && ts[close].text == "," { close += 1 }
+        if ts[close].text != ")" || cv_has_comments(doc, i + 1, close + 1) { continue }
+        let message = r#"Use consistent syntax to express "count number of rows"."#
+        // The diagnostic covers the complete function, including its
+        // filter and window. The edit replaces only the argument token.
+        let p = ValParser { t: ts.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: close + 1 }
+        let end = if (try val_call_suffix(mut p, false, arg, 1)).is_ok() { p.i } else { close + 1 }
+        if doc.dialect == "duckdb" && end > close + 1 && ts[end - 1].word("EXPORT_STATE") &&
+            !ts[end - 2].word("OVER") { end -= 1 }
+        let span = Span { start: ts[i].start, end: ts[end - 1].end }
+        issues.push(cv_issue(stmt.index, "LINT_CV_004", message, .Some(span), [cv_edit(ts[arg].span(), count_arg)]))
     }
 }
 
-// CV07 reports a parenthesized query body even if ORDER BY or a trailing
-// comment prevents removing the wrappers without moving other source text.
+// Only erase the two delimiter tokens. Leading and trailing comments can
+// stay in place, including those between successive levels of brackets.
 priv fn cv_brackets(doc: LintInput, stmt: CvStatement, mut issues: Vec<Issue>) {
     let ts = doc.tokens
     if ts[stmt.start].text != "(" { return }
     let left = stmt.start
     let right = stmt.end
-    let start = stmt.span.start
-    let end = stmt.span.end
     let safe = true
     let edits: Vec<IssuePatchEdit> = []
     while left < right && ts[left].text == "(" {
         let close = matching_paren(ts, left)
         if close >= right { return }
-        if close + 1 < right && lint_set_operator(ts[close + 1]) { break }
-        if close + 1 != right || !doc.sql[start..ts[left].start].trim().is_empty() ||
-            !doc.sql[ts[close].end..end].trim().is_empty() { safe = false }
+        if close + 1 < right {
+            let p = ValParser { t: ts.view_of()[..right], sql: doc.sql, dialect: doc.dialect, i: close + 1 }
+            if (doc.dialect is "bigquery" | "generic") && val_take(mut p, "AS") && (try val_ident(mut p)).is_err() {
+                return
+            }
+            if val_pipe_start(p.t, p.i, doc.dialect) || (p.i < right && lint_set_operator(ts[p.i])) ||
+                val_set_prefix(p) { break }
+        }
+        if close + 1 != right { safe = false }
         edits.push(cv_edit(ts[left].span(), ""))
         edits.push(cv_edit(ts[close].span(), ""))
-        start = ts[left].end
-        end = ts[close].start
         left += 1
         right = close
     }
     if edits.is_empty() || left >= right { return }
-    if ts[left].upper is "SELECT" | "WITH" | "VALUES" | "(" | "TABLE" {
-        let span: Option<Span> = if safe { .Some(edits[0].span) } else { .None }
+    if val_query_statement(ts[left].upper, doc.dialect) {
+        let span = Span { start: edits[0].span.start, end: edits[1].span.end }
         if !safe { edits.clear() }
         issues.push(cv_issue(stmt.index, "LINT_CV_007",
-            "Avoid wrapping the full statement in unnecessary brackets.", span, move edits))
+            "Top-level statements should not be wrapped in brackets.", .Some(span), move edits))
     }
 }

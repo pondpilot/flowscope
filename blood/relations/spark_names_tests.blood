@@ -1,0 +1,231 @@
+namespace flowscope
+
+test "Spark static IDENTIFIER paths resolve like direct names in extraction and lineage" {
+    for dialect in ["databricks", "sparksql"] {
+        for (object, expected) in [
+            ("IDENTIFIER('db.t')", "db.t"),
+            ("IDENTIFIER('d.' 't')", "d.t"),
+            ("IDENTIFIER(' db . `a.b` ')", "db.`a.b`"),
+            ("IDENTIFIER('`north.america`.`a``b`')", "`north.america`.`a``b`"),
+            ("IDENTIFIER('`a````b`')", "`a````b`"),
+            ("IDENTIFIER('`a''b`')", "`a'b`"),
+            ("IDENTIFIER('d.2id')", "d.2id"),
+            ("IDENTIFIER('`  x  `')", "`  x  `"),
+            ("IDENTIFIER('`ü`')", "`ü`"),
+            ("`north.america`.`a``b`", "`north.america`.`a``b`"),
+            ("identifier", "identifier"),
+        ] {
+            let sql = "SELECT q.id FROM $object q"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [expected.clone()]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            let canonical = if expected == "`ü`" { "ü" } else { expected.clone() }
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == [canonical.clone()]
+            assert query_source_flow(ctx, canonical, "id", "id")
+        }
+    }
+}
+
+test "Spark raw identifiers preserve escaped ticks, dots and backslashes including multibyte source spans" {
+    for (object, name) in [
+        ("IDENTIFIER(r'db.src')", "db.src"),
+        ("IDENTIFIER(r'db.' R'`a``b`')", "db.`a``b`"),
+        ("IDENTIFIER(R'`d.b`.`a\\b`')", "`d.b`.`a\\b`"),
+    ] {
+        let prefix = "SELECT '🚀', IDENTIFIER(r'q.`cost.usd`') AS result FROM "
+        let sql = "$prefix$object q"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == [name.clone()]
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        let canonical = normalize_table(ctx.reg, name)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == [canonical.clone()]
+        assert query_source_flow(ctx, canonical, "cost.usd", "result")
+        let span = Span { start: prefix.len(), end: prefix.len() + object.len() }
+        assert ctx.nodes.any { n => n.node_type == "table" && n.name_spans == [span] }
+    }
+}
+
+test "Spark opaque paths never contribute name fragments or take columns from a neighboring source" {
+    for dialect in ["databricks", "sparksql"] {
+        for arg in [":name", "?", "var", "'d.' || :name", "'x--comment'", "'d./*bad*/x'", "'``'", "'`a\\tb`'"] {
+            let sql = "SELECT id, u.foo, s.value FROM IDENTIFIER($arg) u CROSS JOIN src s"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+            assert query_source_flow(ctx, "src", "value", "value")
+            assert !(ctx.nodes.any { n => n.qualified_name is .Some("src.id") | .Some("src.foo") })
+        }
+    }
+}
+
+test "Spark rejects malformed literal names and Databricks leaves them unresolved" {
+    for arg in ["''", "'x..y'", "'x.'", "'.x'", "'a b'", "'x; select 1'", "'a()+b'", "'db.`unclosed'",
+                "'ü'", "'123'", "'a\\tb'"] {
+        let sql = "SELECT * FROM IDENTIFIER($arg)"
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+        assert extract_tables(parse_sql_with_dialect(sql, "databricks")?).is_empty()
+        let ctx = query_test_context("databricks")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+}
+
+test "Spark literal aliases bind their CTE and derived columns" {
+    for (sql, names, field) in [
+        ("WITH IDENTIFIER('a')(IDENTIFIER('x')) AS (SELECT id FROM src) SELECT a.x FROM a", ["a"], "x"),
+        ("SELECT q.k FROM (SELECT id FROM src) AS IDENTIFIER('q')(IDENTIFIER('k'))", ["src"], "k"),
+        ("SELECT q.id AS IDENTIFIER('new' '_name') FROM src AS IDENTIFIER('q')", ["src"], "new_name"),
+        ("SELECT id IDENTIFIER('`col.name`') FROM src", ["src"], "col.name"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == names
+        let ctx = query_test_context("sparksql")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 1 && columns[0].name == field
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+        assert ctx.nodes.any { n => n.qualified_name == .Some("src.id") }
+        assert ctx.edges.any { e => e.edge_type == "data_flow" && e.target == columns[0].node_id }
+    }
+}
+
+test "Spark FROM in a projection can precede the actual table clause" {
+    let dialect = "sparksql"
+    assert extract_tables(parse_sql_with_dialect("SELECT FROM t", dialect)?).is_empty()
+    let sql = "SELECT FROM t FROM actual_table"
+    assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["actual_table"]
+    let ctx = query_test_context(dialect)
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["actual_table"]
+    assert query_source_flow(ctx, "actual_table", "from", "t")
+}
+
+test "Spark object name spans track the SQL clause even when the decoded name occurs earlier" {
+    for dialect in ["sparksql", "databricks"] {
+        for (prefix, name, suffix, tail) in [
+            ("SELECT '🚀', db.src.id FROM ", "IDENTIFIER('db.src')", "", "IDENTIFIER('db.src')"),
+            ("SELECT 'é', db.src.id FROM ", "db.IDENTIFIER('s' 'rc')", "", "IDENTIFIER('s' 'rc')"),
+            ("SELECT 'é', db.src.id FROM ", "IDENTIFIER('db').`src`", "", "src"),
+            ("INSERT INTO ", "IDENTIFIER('db.src')", " SELECT src FROM input", "IDENTIFIER('db.src')"),
+            ("CREATE VIEW ", "db.IDENTIFIER('src')", " AS SELECT src FROM input", "IDENTIFIER('src')"),
+            ("UPDATE ", "IDENTIFIER('db.src')", " SET id=1", "IDENTIFIER('db.src')"),
+        ] {
+            let sql = "$prefix$name$suffix"
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+            assert !result.summary.has_errors
+            let start = prefix.len() + (name.find(tail) ?? name.len())
+            let expected = Span { start, end: start + tail.len() }
+            assert result.nodes.any { node => node.qualified_name == .Some("db.src") && node.name_spans == [expected] }
+        }
+    }
+}
+
+test "Spark INSERT target spans distinguish a table named TABLE from the optional modifier" {
+    let cases: Vec<(str, u64, str)> = [
+        ("TABLE table TABLE src", 18, "table"),
+        ("TABLE `table` TABLE src", 19, "table"),
+        ("TABLE table TABLE.x", 12, "TABLE"),
+    ]
+    for (body, start, name) in cases {
+        let sql = "INSERT INTO $body"
+        let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        let expected = Span { start, end: start + name.len() }
+        assert sql[expected.start..expected.end] == name
+        assert result.nodes.any { node => node.qualified_name == .Some("table") && node.name_spans == [expected] }
+    }
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: "INSERT INTO TABLE table TABLE" }, 0)
+    assert !result.summary.has_errors
+    assert result.nodes.any { node => node.qualified_name == .Some("table") &&
+        node.name_spans == [Span { start: 12, end: 17 }, Span { start: 24, end: 29 }] }
+}
+
+test "Spark missing table diagnostics target the complete literal name" {
+    let prefix = "SELECT '東', db.src.id FROM "
+    let name = "db.IDENTIFIER('src')"
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "sparksql", sql: "$prefix$name",
+        schema: .Some(SchemaMetadata { tables: [SchemaTable { name: "other" }] })
+    }, 0)
+    assert result.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" &&
+        issue.span == .Some(Span { start: prefix.len(), end: prefix.len() + name.len() }) }
+}
+
+test "Spark TABLE arguments keep their relational inputs in order across partition and scalar clauses" {
+    for dialect in ["sparksql", "databricks"] {
+        for (call, expected) in [
+            ("my_udtf(t => TABLE(events) PARTITION BY user_id ORDER BY ts DESC)", "events"),
+            ("f(TABLE(SELECT a,b FROM t) WITH SINGLE PARTITION)", "t"),
+            ("f(TABLE(IDENTIFIER('d.t')) PARTITION BY (k, ts) ORDER BY (ts DESC, k))", "d.t"),
+            ("f(TABLE(x+1), TABLE(x,y), TABLE(), (SELECT y FROM q))", "q"),
+            ("f(TABLE(a), (SELECT y FROM b), TABLE(SELECT k FROM c) WITH SINGLE PARTITION)", "a b c"),
+            ("IDENTIFIER('d.f')(TABLE(SELECT x FROM real_table))", "real_table"),
+            ("f(TABLE(IDENTIFIER(:dynamic)), TABLE(other))", "other"),
+        ] {
+            let sql = "SELECT * FROM $call"
+            let tables = expected.split(" ")
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == tables
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == tables
+        }
+        let sql = "SELECT e.id FROM f(TABLE(events) PARTITION BY user_id ORDER BY ts) e"
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "events", "id", "id")
+    }
+}
+
+test "Spark TABLE pipe input binds a literal relation before projection" {
+    let sql = "TABLE IDENTIFIER('d.orders') |> SELECT id"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["d.orders"]
+    let ctx = query_test_context("sparksql")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "d.orders", "id", "id")
+}
+
+test "Spark JOIN keys and generator aliases use complete literal declarations" {
+    let sql = "SELECT k, v FROM a LEFT JOIN b USING (IDENTIFIER('k'), IDENTIFIER('v'))"
+    let _ = parse_sql_with_dialect(sql, "sparksql")?
+    let ctx = query_test_context("sparksql")
+    let _ = query_test_sql(mut ctx, sql)
+    for name in ["k", "v"] {
+        assert query_source_flow(ctx, "a", name, name)
+        assert !query_source_flow(ctx, "b", name, name)
+    }
+    for part in [
+        "LATERAL VIEW explode(s.arr) IDENTIFIER('v') AS IDENTIFIER('tag')",
+        "CROSS JOIN LATERAL explode(s.arr) AS IDENTIFIER('v')(IDENTIFIER('tag'))",
+    ] {
+        let sql = "SELECT v.tag FROM src s $part"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let generated = query_test_context("sparksql")
+        let _ = query_test_sql(mut generated, sql)
+        assert query_source_flow(generated, "src", "arr", "tag")
+        assert !(generated.nodes.any { n => n.qualified_name == .Some("src.tag") })
+    }
+}
+
+test "Databricks resolves static path components as a unit and keeps table functions separate" {
+    for (object, expected) in [
+        ("d.IDENTIFIER('t')", "d.t"),
+        ("IDENTIFIER('d').t", "d.t"),
+        ("IDENTIFIER('d').IDENTIFIER('`t.t`')", "d.`t.t`"),
+        ("IDENTIFIER('d.s').t", "d.s.t"),
+        ("d.IDENTIFIER('s.t')", "d.s.t"),
+    ] {
+        let sql = "SELECT q.id FROM $object q"
+        assert extract_tables(parse_sql_with_dialect(sql, "databricks")?) == [expected.clone()]
+        let ctx = query_test_context("databricks")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, expected, "id", "id")
+    }
+    for object in ["d.IDENTIFIER(:t)", "IDENTIFIER(:d).t", "IDENTIFIER(:d).IDENTIFIER(:t)",
+                   "IDENTIFIER('d.f')(1)",
+                   "IDENTIFIER('d.' :name)", "d.IDENTIFIER('f')(1)"] {
+        let sql = "SELECT * FROM $object"
+        assert extract_tables(parse_sql_with_dialect(sql, "databricks")?).is_empty()
+        let ctx = query_test_context("databricks")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+}

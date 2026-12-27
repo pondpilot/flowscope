@@ -1,25 +1,285 @@
 namespace flowscope
 
-priv fn lt_file_edges(doc: LintInput, statements: [LtStatement], mut issues: Vec<Issue>) {
+// Statement ranges normally stop before the separator. Only accept a
+// longer tail when all its SQL tokens are terminators. A recovered
+// statement followed by unparsed SQL is not the end of this file.
+priv fn lt_has_file_end(doc: LintInput, st: LtStatement, content_end: u64) -> bool {
+    if st.end >= content_end { return true }
+    if doc.dialect == "generic" || doc.tokenizer_fallback || st.limit >= doc.tokens.len() { return false }
+    for i in st.limit..doc.tokens.len() {
+        if doc.tokens[i].upper != ";" { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct LtFileTail {
+    size: u64
+    controlled: bool = false
+    marker: bool = false
+    empty: bool = false
+    anchor: Option<Span> = .None
+    prior: Option<Span> = .None
+    after_comment: bool = false
+}
+
+// A comment or an assignment immediately after the last source segment
+// has no placeholder of its own. Structural blocks and empty prints do.
+priv fn lt_erased_suffix(sql: str, tag: Span) -> bool {
+    if sql.matches_at(tag.start, "{#") { return true }
+    if !sql.matches_at(tag.start, "{%") { return false }
+    let at = tag.start + 2
+    if tmpl_control(sql, at) { at += 1 }
+    at = tmpl_skip_space(sql, at)
+    sql.matches_at(at, "set") && at + 3 < tag.end && std.text.is_ascii_space(sql.byte(at + 3))
+}
+
+priv fn lt_file_tail(doc: LintInput) -> LtFileTail {
     let sql = doc.sql
-    let content_end = sql.trim_end_view().len()
-    if statements[statements.len() - 1].end >= content_end {
-        let i = sql.len()
-        let count: u64 = 0
-        while i > 0 && (sql.byte(i - 1) == '\r' || sql.byte(i - 1) == '\n') {
-            if sql.byte(i - 1) == '\n' { count += 1 }
-            i -= 1
+    let tail = LtFileTail { size: sql.len() }
+    let body = sql.trim_end_view()
+    if !doc.is_templated || !body.ends_with("}") { return tail }
+    if !doc.source_map.track || doc.source_map.parameters || doc.rendered_sql.is_none() {
+        tail.controlled = body.ends_with("-}}") || body.ends_with("-%}") || body.ends_with("-#}")
+        return tail
+    }
+    let tags = lt_template_spans(sql, 0, body.len())
+    let n = tags.len()
+    while n > 0 {
+        let last = tags[n - 1]
+        if last.end != tail.size || !lt_erased_suffix(sql, last) { break }
+        // With no preceding literal the last source tag itself is the
+        // terminal segment. Keep consecutive comments together.
+        if last.start == 0 {
+            n = tags.len()
+            tail.size = sql.len()
+            break
         }
-        if count != 1 {
-            for st in statements {
-                if st.end < content_end { continue }
-                let edit = lt_edit(content_end, sql.len(), "\n")
-                issues.push(lt_issue("LINT_LT_012", "SQL document should end with a single trailing newline.",
-                    st.index, .Some(edit.span), [move edit]))
+        tail.size = last.start
+        tail.controlled = sql.byte(last.start + 2) == '-' && std.text.is_ascii_space(sql.byte(last.start - 1))
+        n -= 1
+    }
+    if n == 0 { return tail }
+    let tag = tags[n - 1]
+    if tag.end != sql[..tail.size].trim_end_view().len() { return tail }
+    tail.marker = true
+    tail.controlled = tail.controlled || (tag.end < tail.size && sql.byte(tag.end - 3) == '-')
+    tail.anchor = .Some(tag)
+    tail.empty = true
+    if !sql.matches_at(tag.start, "{{") { return tail }
+    let mapped = doc.source_map.tags.view_of()
+    let i = mapped.partition_point { part => part.source.start < tag.start }
+    if i == mapped.len() || mapped[i].source != tag || mapped[i].copies == 0 { return tail }
+    let .Some(rendered) = doc.rendered_sql else { return tail }
+    let span = mapped[i].rendered
+    if span.end > rendered.len() || span.start >= span.end { return tail }
+    tail.empty = false
+    // An ordinary expression ends in its zero-width dedent. A generated
+    // semicolon, comment or whitespace is the final raw segment instead.
+    let value = rendered[span.start..span.end]
+    if lt_inline(value.byte(value.len() - 1)) {
+        if tag.end < tail.size { tail.anchor = .Some(Span { start: tag.start, end: tail.size }) }
+        if lt_whitespace(value) && !lt_newline(value) {
+            lt_printed_padding(doc, tag, span, mut tail)
+        }
+        return tail
+    }
+    if !std.text.is_ascii_space(value.byte(value.len() - 1)) && !value.ends_with(";") {
+        let tokens = lex_with_comments(value, doc.dialect)
+        if tokens.is_empty() || tokens[tokens.len() - 1].kind != "comment" { tail.anchor = .None }
+    }
+    tail
+}
+
+// Horizontal space printed at EOF does not break a run of literal
+// newlines. Only count an adjacent unrepeated literal, and never
+// include the generated whitespace or tag itself in a deletion.
+priv fn lt_printed_padding(doc: LintInput, tag: Span, output: Span, mut tail: LtFileTail) {
+    let sql = doc.sql
+    let start = sql[..tag.start].trim_end_view().len()
+    let width = tag.start - start
+    if width == 0 || width > output.start { return }
+    let prefix = Span { start: output.start - width, end: output.start }
+    let .Some(literal) = lint_literal_at(doc.source_map, prefix) else { return }
+    if literal.repeated || lint_source_span(literal, prefix).start != start { return }
+    let terminal = tag.end == tail.size
+    if lt_newline(sql[start..tag.start]) {
+        if lt_newline(sql[tag.end..tail.size]) {
+            tail.prior = .Some(Span { start, end: tag.start })
+            // Removing all preceding newlines would absorb the print
+            // into a line comment, even when its opener is generated.
+            tail.after_comment = lt_terminal_line_comment(doc, start, prefix.start).is_some()
+        } else {
+            tail.size = tag.start
+            tail.marker = false
+        }
+    }
+    if terminal {
+        // The lexer splits off the literal prefix of a mixed token.
+        let anchor = tag
+        for _ in lt_before_inline(sql, tag.start, start)..tag.start {
+            if anchor.start >= tag.end { break }
+            anchor.start += std.text.decode_char(sql, anchor.start).len
+        }
+        tail.anchor = .Some(anchor)
+    }
+}
+
+priv fn lt_terminal_line_comment(doc: LintInput, size: u64, stop: u64 = std.u64.MAX) -> Option<Span> {
+    let .Some(rendered) = doc.rendered_sql else { return .None }
+    let sql = rendered[..std.num.min(stop, rendered.len())]
+    let line = sql[lt_line_start(sql, sql.len(), 0)..]
+    if !(line.contains("--") || line.contains("#") || line.contains("//")) { return .None }
+    let tokens = lex_with_comments(sql, doc.dialect)
+    if tokens.is_empty() { return .None }
+    let token = tokens[tokens.len() - 1]
+    if token.kind != "comment" || token.end != sql.len() || token.text.starts_with("/*") { return .None }
+    let .Some(source) = lint_source_byte(doc.source_map, token.start, size) else { return .None }
+    if source.start < size { .Some(Span { start: source.start, end: size }) } else { .None }
+}
+
+// SQLFluff anchors a missing newline on the last raw segment. A query's
+// final dedent is empty, whereas a terminator or comment has a real span.
+priv fn lt_file_end_anchor(doc: LintInput, content_end: u64, file: LtFileTail) -> Span {
+    let sql = doc.sql[..file.size]
+    let anchor = Span { start: content_end, end: sql.len() }
+    if file.marker {
+        if (content_end < file.size || !file.empty) && lt_terminal_line_comment(doc, file.size) is .Some(span) {
+            return span
+        }
+        if file.anchor is .Some(span) && span.end == file.size { return span }
+        return anchor
+    }
+    let at: u64 = 0
+    let n = if file.size == doc.sql.len() { doc.tokens.len() }
+        else { doc.tokens.view_of().partition_point { t => t.end <= file.size } }
+    if n > 0 {
+        let last = doc.tokens[n - 1]
+        at = last.end
+        if at == sql.len() && last.upper == ";" {
+            while at > last.start && !lt_inline(sql.byte(at - 1)) { at -= 1 }
+            return Span { start: at, end: sql.len() }
+        }
+    }
+    if content_end == sql.len() && lt_template(sql) {
+        for tag in lt_template_spans(sql, 0, content_end) {
+            if tag.end == content_end && (tag.start == 0 || sql[tag.start..tag.end].starts_with("{%")) {
+                return tag
             }
         }
     }
-    if doc.spans.is_empty() { return }
+    // The significant token stream omits comments. Only inspect the
+    // remaining trivia so a marker in a quoted value cannot become one.
+    if at >= content_end || doc.tokenizer_fallback { return anchor }
+    while at < sql.len() {
+        let (end, kind) = lex_read(sql, at, doc.dialect, 0, false)
+        if end <= at || !(kind is "comment" | "space") { break }
+        if end == sql.len() && kind == "comment" {
+            let line = lt_line_start(sql, end, at)
+            anchor.start = if line == at { at } else { lt_skip_inline(sql, line) }
+        }
+        at = end
+    }
+    anchor
+}
+
+// Keep runs split at horizontal whitespace. A concurrent LT01 deletion
+// must not conflict or move padding into a comment.
+priv fn lt_remove_breaks(doc: LintInput, start: u64, stop: u64, mut edits: Vec<IssuePatchEdit>) {
+    let sql = doc.sql
+    let at = start
+    // A zero-width placeholder owns the first uninterrupted run of
+    // line endings. A later run after literal spaces is independent.
+    if doc.source_map.track && start >= 2 && sql.byte(start - 1) == '}' {
+        let tags = doc.source_map.tags.view_of()
+        let i = tags.partition_point { tag => tag.source.end < start }
+        let pinned = if i < tags.len() && tags[i].source.end == start { tags[i].copies == 0 }
+            else { sql.byte(start - 2) == '#' && doc.source_map.literals.any { part => part.source_start == start } }
+        if pinned {
+            while at < stop && (sql.byte(at) is '\r' | '\n') { at += 1 }
+        }
+    }
+    while at < stop {
+        let first = std.bytes.find_byte(sql, at, stop, '\n')
+        if first == stop { break }
+        let from = if first > at && sql.byte(first - 1) == '\r' { first - 1 } else { first }
+        at = first + 1
+        while at < stop && (sql.byte(at) is '\r' | '\n') { at += 1 }
+        edits.push(lt_edit(from, at, ""))
+    }
+}
+
+priv fn lt_final_newline(doc: LintInput, statements: [LtStatement], newline: str, mut issues: Vec<Issue>) {
+    let file = lt_file_tail(doc)
+    let size = file.size
+    let sql = doc.sql[..size]
+    let content_end = sql.trim_end_view().len()
+    let last = statements[statements.len() - 1]
+    if !lt_has_file_end(doc, last, content_end) { return }
+    let tail = sql[content_end..]
+    let generic = doc.dialect == "generic"
+    let anchor = Span { start: content_end, end: size }
+    let edits: Vec<IssuePatchEdit> = []
+    if generic || file.controlled {
+        // A right-trim tag owns everything up to EOF. Generic SQL keeps
+        // its existing normalization of trailing horizontal whitespace.
+        if generic {
+            let start = size
+            while start > 0 && (sql.byte(start - 1) is '\r' | '\n') { start -= 1 }
+            if sql[start..].count("\n") == 1 { return }
+        } else if tail == "\n" || tail == "\r\n" { return }
+        edits.push(lt_edit(content_end, size, newline))
+    } else {
+        // LT01 owns horizontal padding. LT12 removes only surplus newlines
+        // and retains the last physical newline, including a CRLF pair.
+        let first = std.bytes.find_byte(sql, content_end, size, '\n')
+        if first == size {
+            anchor = lt_file_end_anchor(doc, content_end, file)
+            edits.push(lt_edit(size, size, newline))
+        } else {
+            let last_lf = content_end + (std.bytes.rfind_byte(tail, '\n') ?? 0)
+            if last_lf == first && file.prior.is_none() { return }
+            let stop = if sql.byte(last_lf - 1) == '\r' { last_lf - 1 } else { last_lf }
+            anchor.start = if last_lf + 1 == size { stop } else { last_lf + 1 }
+            if !file.marker && file.anchor is .Some(printed) { anchor = printed }
+            if !file.after_comment {
+                if file.prior is .Some(prior) {
+                    lt_remove_breaks(doc, prior.start, prior.end, mut edits)
+                }
+                lt_remove_breaks(doc, content_end, stop, mut edits)
+            }
+        }
+    }
+    let message = "Files must end with a single trailing newline."
+    for st in statements {
+        if st.index == last.index { break }
+        if st.end >= content_end {
+            issues.push(lt_issue("LINT_LT_012", message, st.index, .Some(anchor), edits.clone()))
+        }
+    }
+    issues.push(lt_issue("LINT_LT_012", message, last.index, .Some(anchor), move edits))
+}
+
+// Some dialects accept a complete document consisting of terminators.
+// The splitter returns no statements for those or for discarded SQL.
+priv fn lt_empty_delimiters(doc: LintInput) -> bool {
+    let family = dialect_family(doc.dialect)
+    if !(doc.dialect is "mysql" | "mariadb") && !(family is "mssql" | "oracle") { return false }
+    for token in doc.tokens {
+        if token.text == ";" && family != "oracle" { continue }
+        if token.kind == "batch" && (family != "mysql" || lt_delimiter_width(token, doc.dialect) > 0) { continue }
+        return false
+    }
+    true
+}
+
+priv fn lt_file_edges(doc: LintInput, statements: [LtStatement], newline: str, mut issues: Vec<Issue>) {
+    lt_final_newline(doc, statements, newline, mut issues)
+    let sql = doc.sql
+    // A statementless file can consist of comments or just whitespace.
+    // Never infer a safe first segment from discarded SQL or a failed lexer.
+    if doc.spans.is_empty() && (doc.dialect == "generic" || doc.tokenizer_fallback ||
+        (!doc.tokens.is_empty() && !lt_empty_delimiters(doc))) { return }
     let start = sql.len()
     for (offset, ch) in sql.char_indices() {
         if !std.text.is_whitespace(ch) {
@@ -28,125 +288,417 @@ priv fn lt_file_edges(doc: LintInput, statements: [LtStatement], mut issues: Vec
         }
     }
     if start > 0 {
+        if doc.is_templated && doc.dialect != "generic" &&
+            (sql[start..].starts_with("{{-") || sql[start..].starts_with("{%-") || sql[start..].starts_with("{#-")) {
+            return
+        }
         let edit = lt_edit(0, start, "")
-        issues.push(lt_issue("LINT_LT_013", "Avoid leading blank lines at the start of SQL file.",
-            0, .Some(edit.span), [move edit]))
+        let anchor = if doc.dialect == "generic" { edit.span } else { Span { start: 0, end: sql.len() } }
+        issues.push(lt_issue("LINT_LT_013", "Files must not begin with newlines or whitespace.",
+            0, .Some(anchor), [move edit]))
     }
 }
 
-priv fn lt_break_count(text: str) -> u64 {
-    text.count("\n") + text.count("\r") - text.count("\r\n")
+@derive(Copy)
+priv struct LtBlankLimits {
+    inside: u64
+    between: u64
+    batch: u64
+    minimum: u64
+    generic: bool
 }
 
-// A blank physical line inside a quoted literal or block comment is occupied
-// by that token. Check only the gaps between tokens for the detection pass.
-priv fn lt_gap_excessive(gap: str, dialect: str, limit: u64) -> bool {
-    if gap.len() <= limit || gap.count("\n") <= limit + 1 { return false }
-    if lt_whitespace(gap) { return true }
-    let offset: u64 = 0
-    for comment in lex_with_comments(gap, dialect) {
-        if gap[offset..comment.start].count("\n") > limit + 1 { return true }
-        offset = comment.end
-    }
-    gap[offset..].count("\n") > limit + 1
-}
-
-// A line comment includes the terminating newline in the Rust token stream.
-// If that newline lies outside the statement, the entire token is excluded.
-priv fn lt_inside_end(sql: str, dialect: str, tokens: [Token], st: LtStatement) -> u64 {
-    if tokens.is_empty() { return st.start }
-    let last = tokens[tokens.len() - 1].end
-    if last == st.end { return last }
-    let end = last
-    for comment in lex_with_comments(sql[last..st.end], dialect) {
-        let stop = last + comment.end
-        if comment.kind == "comment" && !comment.text.starts_with("/*") {
-            if stop == st.end && stop < sql.len() { break }
-            if stop < st.end && sql.byte(stop) == '\r' { stop += 1 }
-            if stop < st.end && sql.byte(stop) == '\n' { stop += 1 }
-        }
-        end = stop
-    }
-    end
-}
-
-priv fn lt_inside_run(sql: str, dialect: str, tokens: [Token], end: u64, limit: u64) -> bool {
-    if tokens.is_empty() { return false }
-    for i in 1..tokens.len() {
-        let left = tokens[i - 1]
-        let right = tokens[i]
-        let gap = sql[left.end..right.start]
-        if dialect == "mssql" && (left.word("GO") || right.word("GO")) {
-            // Batch edges are trimmed independently. Keep blank lines
-            // between comments and statements on either side of GO.
-            let trimmed = if left.word("GO") { gap.trim_start_view() } else { gap.trim_end_view() }
-            if lt_gap_excessive(trimmed, dialect, limit) { return true }
-        } else if lt_gap_excessive(gap, dialect, limit) { return true }
-    }
-    // The physical line count includes bare CR, while the tokenizer only
-    // advances on LF. Lines beyond the final occupied token count as blank.
-    let body = sql[tokens[0].start..end]
-    let trailing = body.count("\r") - body.count("\r\n")
-    if body.ends_with("\n") { trailing += 1 }
-    if trailing > limit { return true }
-    lt_gap_excessive(sql[tokens[tokens.len() - 1].end..end], dialect, limit)
-}
-
-priv fn lt_blank_edits(sql: str, start: u64, end: u64, limit: u64, mut edits: Vec<IssuePatchEdit>) {
-    if end - start <= limit { return }
-    let i = start
-    while i < end {
-        if sql.byte(i) != '\n' {
-            i += 1
-            continue
-        }
-        let j = i + 1
-        let count: u64 = 1
-        while j < end {
-            let k = j
-            while k < end && sql.byte(k) != '\n' && std.text.is_ascii_space(sql.byte(k)) { k += 1 }
-            if k == end || sql.byte(k) != '\n' { break }
-            count += 1
-            j = k + 1
-        }
-        if count > limit + 1 {
-            edits.push(lt_edit(i, j, "\n".repeat(limit + 1)))
-        }
-        i = j
+priv fn lt_blank_limits(doc: LintInput) -> LtBlankLimits {
+    let config = lint_options(doc, "LINT_LT_015")
+    // Generic SQL predates the SQLFluff dialect defaults. Preserve its
+    // narrower gap limit and report-only checks unless configured.
+    let generic = doc.dialect == "generic" && config.is_null()
+    let between = lt_field(config, "maximum_empty_lines_between_statements").as_u64() ?? (if generic { 1 } else { 2 })
+    LtBlankLimits {
+        inside: lt_field(config, "maximum_empty_lines_inside_statements").as_u64() ?? 1
+        between
+        batch: lt_field(config, "maximum_empty_lines_between_batches").as_u64() ?? 1
+        minimum: std.num.min(between, lt_field(config, "minimum_empty_lines_between_statements").as_u64() ?? 0)
+        generic
     }
 }
 
-priv fn lt_newlines(doc: LintInput, st: LtStatement, tokens: [Token], config: std.json.Value, mut issues: Vec<Issue>) {
-    let inside = lt_field(config, "maximum_empty_lines_inside_statements").as_u64() ?? 1
-    let between = lt_field(config, "maximum_empty_lines_between_statements").as_u64() ?? 1
-    let end = lt_inside_end(doc.sql, doc.dialect, tokens, st)
-    let excessive_inside = lt_inside_run(doc.sql, doc.dialect, tokens, end, inside)
-    let gap = st.start
-    if st.index > 0 {
-        while gap > 0 && std.text.is_ascii_space(doc.sql.byte(gap - 1)) { gap -= 1 }
-    }
-    let breaks = lt_break_count(doc.sql[gap..st.start])
-    let mssql = doc.dialect == "mssql"
-    // The general tokenizer counts both ends of a whitespace-only range.
-    // T-SQL counts only complete empty lines in the gap.
-    let excessive_between = gap < st.start && if mssql {
-        breaks > 0 && breaks - 1 > between
-    } else {
-        breaks + 1 > between
-    }
-    if !excessive_inside && !excessive_between { return }
-    let edits: Vec<IssuePatchEdit> = []
-    if excessive_inside {
-        lt_whitespace_spans(doc, st.start, end) { span =>
-            lt_blank_edits(doc.sql, span.start, span.end, inside, mut edits)
-        }
-    }
-    if excessive_between {
-        let limit = if mssql {
-            lt_field(config, "maximum_empty_lines_between_batches").as_u64() ?? between
-        } else { between }
-        lt_blank_edits(doc.sql, gap, st.start, limit, mut edits)
-    }
+priv fn lt_blank_issue(index: u64, move edits: Vec<IssuePatchEdit>) -> Issue {
     let span: Option<Span> = if edits.is_empty() { .None } else { .Some(edits[0].span) }
-    issues.push(lt_issue("LINT_LT_015", "SQL contains excessive blank lines.", st.index, span, move edits))
+    lt_issue("LINT_LT_015", "Too many consecutive blank lines.", index, span, move edits)
+}
+
+priv fn lt_blank_file_limit(doc: LintInput, limits: LtBlankLimits) -> u64 {
+    // A file containing only whitespace and comments has no batch.
+    if !doc.tokens.is_empty() && (dialect_family(doc.dialect) is "mssql" | "oracle") {
+        limits.batch
+    } else { limits.between }
+}
+
+// Jinja strips one final newline before rendering. Check that one physical
+// segment against the literal run ending at EOF. A trim tag, a generated
+// newline or a loop boundary cannot supply the missing line ending.
+priv fn lt_template_final_blank(doc: LintInput, raw: str) -> Option<Issue> {
+    if doc.tokenizer_fallback || doc.source_map.literals.is_empty() || !raw.ends_with("\n") { return .None }
+    let last = doc.source_map.literals[doc.source_map.literals.len() - 1]
+    if last.repeated || last.rendered.end != doc.sql.len() { return .None }
+    let at = last.source_start + (last.rendered.end - last.rendered.start)
+    if at >= raw.len() || !raw.is_char_boundary(at) || !(raw[at..] is "\n" | "\r\n") { return .None }
+    let limits = lt_blank_limits(doc)
+    if limits.generic { return .None }
+    let limit = lt_blank_file_limit(doc, limits)
+    let start = at
+    let count: u64 = 0
+    while start > last.source_start && raw.byte(start - 1) == '\n' {
+        start -= 1
+        if start > last.source_start && raw.byte(start - 1) == '\r' { start -= 1 }
+        count += 1
+    }
+    if count < limit || (count == limit && start > 0) { return .None }
+    let index = if doc.spans.is_empty() { 0 } else { doc.spans.len() - 1 }
+    .Some(lt_blank_issue(index, [lt_edit(at, raw.len(), "")]))
+}
+
+// A loop jump is a segment between consecutive statements. A literal
+// newline before the jump and one after it end two different runs.
+// The source belongs to every iteration, so both are diagnostic only.
+priv fn lt_loop_minimum(doc: LintInput, raw: str, mut issues: Vec<Issue>) {
+    let map = doc.source_map
+    if map.loop_jumps.is_empty() || doc.tokenizer_fallback || doc.spans.len() < 2 { return }
+    let minimum = lt_blank_limits(doc).minimum
+    if minimum == 0 { return }
+    let tokens = doc.tokens.view_of()
+    let tags = map.tags.view_of()
+    let newline = lt_line_ending(doc.sql)
+    let budget: u64 = 0
+    for (at, close) in map.loop_jumps {
+        let right = tokens.partition_point { token => token.start < at }
+        if right == 0 || right == tokens.len() { continue }
+        let prev = tokens[right - 1]
+        let next = tokens[right]
+        if prev.text != ";" || prev.depth != 0 || prev.end > at || next.upper == ";" { continue }
+        let index = doc.spans.view_of().partition_point { span => span.start <= next.start }
+        if index < 2 || doc.spans[index - 2].end > prev.end || doc.spans[index - 1].start < prev.end { continue }
+        // Do not cross an erased tag, a skipped branch, or a comment
+        // between the loop boundary and either statement.
+        let .Some(left) = lint_contiguous_source(map, Span { start: prev.end - 1, end: at }) else { continue }
+        let .Some(first) = lint_contiguous_source(map, Span { start: at, end: next.start + 1 }) else { continue }
+        if left.end != close || first.start >= raw.len() { continue }
+        let i = tags.partition_point { tag => tag.source.end < first.start }
+        if i == tags.len() || tags[i].source.end != first.start { continue }
+        let open = tags[i].source.start + 2
+        if tmpl_control(raw, open) { open += 1 }
+        let word = tmpl_skip_space(raw, open)
+        if !raw.matches_at(word, "for") || word + 3 >= first.start ||
+            !std.text.is_ascii_space(raw.byte(word + 3)) { continue }
+        for (start, end, before) in [(prev.end, at, true), (at, next.start, false)] {
+            let gap = doc.sql[start..end]
+            // A run reaching a comment first cannot end the gap.
+            // A same-line terminator instead stops at the loop marker.
+            if lt_newline(gap) {
+                if before && !lt_whitespace(doc.sql[at..next.start]) { continue }
+            } else if !before || !lint_is_literal(doc, prev.span()) { continue }
+            lt_blank_gap(doc, start, end, index - 1, std.u64.MAX, minimum,
+                false, true, newline, mut budget, mut issues)
+        }
+    }
+}
+
+// A structural marker pins an adjacent run at EOF when LT12 owns the
+// final newline. LT01 may also have marked the intervening padding for
+// removal. In either case LT15 must not partially apply the same change.
+priv fn lt_template_final_edits(map: TemplateSourceMap, raw: str, mut issues: Vec<Issue>) {
+    if map.literals.is_empty() || !raw.ends_with("\n") { return }
+    let last = map.literals[map.literals.len() - 1]
+    let at = last.source_start
+    if last.repeated || at < 2 || at >= raw.len() || raw.byte(at - 1) != '}' { return }
+    let run = lt_skip_inline(raw, at)
+    if run == raw.len() || !(raw.byte(run) is '\r' | '\n') { return }
+    if raw.byte(at - 2) == '%' {
+        let tags = map.tags.view_of()
+        let i = tags.partition_point { tag => tag.source.end < at }
+        if i == tags.len() || tags[i].source.end != at || !lt_marker_run(raw, tags[i].source.start, at) ||
+            (run > at && lt_split_padding(raw, tags, i)) { return }
+    } else if raw.byte(at - 2) != '#' { return }
+    let ending = false
+    let adjacent = at == run
+    for issue in issues {
+        let .Some(span) = issue.span else { continue }
+        if issue.code == "LINT_LT_012" && span.end == raw.len() && span.start >= run { ending = true }
+        if issue.code == "LINT_LT_001" && span.start == at && span.end == run { adjacent = true }
+    }
+    if !ending || !adjacent { return }
+    for i in run..raw.len() {
+        if !(raw.byte(i) is '\r' | '\n') { return }
+    }
+    for issue in mut issues {
+        if (issue.code is "LINT_LT_012" | "LINT_LT_015") &&
+            issue.span is .Some(span) && span.start >= run { issue.autofix = .None }
+    }
+}
+
+// Only adjacent newline tokens count toward the maximum. For a minimum,
+// horizontal padding on an otherwise blank line counts as whitespace.
+// Delete excess line endings in place so CRLF and indentation survive.
+priv fn lt_blank_run(doc: LintInput, start: u64, end: u64, limit: u64, generic: bool,
+                     mut edits: Vec<IssuePatchEdit>) -> u64 {
+    let sql = doc.sql
+    let rendered = doc.source_map.track && doc.rendered_sql.is_none()
+    let breaks: u64 = 0
+    let run: u64 = 0
+    let cursor = start
+    let first = start
+    let leading = start == 0
+    while cursor < end {
+        let at = std.bytes.find_byte(sql, cursor, end, '\n')
+        if at == end { break }
+        let line = if at > cursor && sql.byte(at - 1) == '\r' { at - 1 } else { at }
+        if !generic && line != cursor { run = 0 }
+        if rendered {
+            // Generated line endings and zero-width placeholders both
+            // interrupt a run, even when rendering joins two empty lines.
+            let span = Span { start: line, end: at + 1 }
+            let .Some(literal) = lint_literal_at(doc.source_map, span) else {
+                cursor = at + 1
+                run = 0
+                continue
+            }
+            if literal.rendered.start == line {
+                run = 0
+                leading = literal.source_start == 0
+            }
+        }
+        if run == 0 {
+            first = line
+            leading = leading && first == 0
+        }
+        // At byte zero even the first line is empty. All other runs
+        // begin by terminating the line occupied by the preceding segment.
+        if run > limit || (!generic && leading && run == limit) {
+            let remove = if generic { first } else { line }
+            // Bound amplification for generated files with enormous runs
+            // of blank lines. Further adjacent removals share one patch.
+            if !edits.is_empty() && ((generic && edits[edits.len() - 1].span.start == remove) ||
+                (edits.len() >= 1024 && edits[edits.len() - 1].span.end == remove)) {
+                edits[edits.len() - 1].span.end = at + 1
+            } else {
+                edits.push(lt_edit(remove, at + 1, if generic { "\n".repeat(limit + 1) } else { "" }))
+            }
+        }
+        breaks += 1
+        run += 1
+        cursor = at + 1
+    }
+    if breaks > 0 { breaks - 1 } else { 0 }
+}
+
+// A comment separates runs but remains part of the same statement gap.
+// Interior newlines are checked separately and never rewritten or counted
+// towards the minimum blank lines between statements.
+priv fn lt_blank_gap(doc: LintInput, start: u64, end: u64, index: u64, limit: u64, minimum: u64,
+                     generic: bool, between: bool, newline: str, mut budget: u64, mut issues: Vec<Issue>) {
+    let gap = doc.sql[start..end]
+    if minimum == 0 && !gap.contains("\n") { return }
+    let edits: Vec<IssuePatchEdit> = []
+    let blanks: u64 = 0
+    let cursor = start
+    if !lt_whitespace(gap) {
+        for token in lex_with_comments(gap, doc.dialect) {
+            if token.kind != "comment" { return }
+            blanks += lt_blank_run(doc, cursor, start + token.start, limit, generic, mut edits)
+            if !generic && !doc.tokenizer_fallback && token.text.starts_with("/*") &&
+                token.text.ends_with("*/") && token.text.contains("\n") {
+                let interior: Vec<IssuePatchEdit> = []
+                let _ = lt_blank_run(doc, start + token.start, start + token.end, limit, false, mut interior)
+                for extra in interior {
+                    let issue = lt_blank_issue(index, [])
+                    issue.span = .Some(extra.span)
+                    issues.push(move issue)
+                }
+            }
+            cursor = start + token.end
+        }
+    }
+    blanks += lt_blank_run(doc, cursor, end, limit, generic, mut edits)
+    if !edits.is_empty() {
+        if generic { issues.push(lt_blank_issue(index, move edits)) }
+        else { for edit in move edits { issues.push(lt_blank_issue(index, [move edit])) } }
+    } else if minimum > blanks {
+        let line = lt_line_start(doc.sql, end, cursor)
+        let same = line == cursor
+        // A comment ending on the second statement's line is not a
+        // newline anchor. A same-line gap is anchored on the terminator,
+        // so keep any inline block comments with the following statement.
+        if same && lt_newline(gap) { return }
+        let extra = minimum - blanks
+        // No allocation proportional to an untrusted config value beyond
+        // the remaining source-size budget, even with many statements.
+        let available = budget / newline.len()
+        if (!same && extra <= available) || (same && extra < available) {
+            let count = if same { extra + 1 } else { extra }
+            let from = if same { start } else { line }
+            let stop = if same { std.num.min(end, lt_skip_inline(doc.sql, start)) } else { line }
+            edits.push(lt_edit(from, stop, newline.repeat(count)))
+            budget -= count * newline.len()
+        }
+        let at = if same { start - 1 }
+            else if line >= 2 && doc.sql.byte(line - 2) == '\r' { line - 2 }
+            else { line - 1 }
+        let anchor = Span { start: doc.sql.floor_char_boundary(at), end: if same { start } else { line } }
+        let suffix = if same { " (statements share a line)" } else { "" }
+        issues.push(lt_issue("LINT_LT_015",
+            "Expected at least $minimum blank line(s) between statements, found $blanks$suffix.",
+            index, .Some(anchor), move edits))
+    } else if generic && between && gap.contains("\n") {
+        issues.push(lt_blank_issue(index, []))
+    }
+}
+
+priv fn lt_batch_delimiter(sql: str, token: Token, dialect: str) -> bool {
+    if token.kind == "batch" { return true }
+    if dialect == "mssql" && token.word("GO") { return lex_batch_line(sql, token.start).is_some() }
+    if dialect != "oracle" || token.text != "/" { return false }
+    let start = lt_line_start(sql, token.start, 0)
+    let stop = std.bytes.find_byte(sql, token.end, sql.len(), '\n')
+    lt_whitespace(sql[start..token.start]) && lt_whitespace(sql[token.end..stop])
+}
+
+priv fn lt_cte_body_open(tokens: [Token], i: u64) -> bool {
+    if i < 2 || tokens[i].text != "(" || i + 1 >= tokens.len() ||
+        !(tokens[i + 1].upper is "SELECT" | "WITH" | "VALUES") { return false }
+    let prior = i - 1
+    if tokens[prior].word("MATERIALIZED") {
+        prior -= 1
+        if prior > 0 && tokens[prior].word("NOT") { prior -= 1 }
+    }
+    tokens[prior].word("AS")
+}
+
+// Separators belonging directly to WITH use the statement limit. Query
+// contents and the interior of each CTE header use the ordinary limit.
+priv fn lt_blank_cte_gaps(doc: LintInput, stop: u64) -> Set<u64> {
+    let gaps: Set<u64> = []
+    for i in 0..stop {
+        if !doc.tokens[i].word("WITH") { continue }
+        if doc.dialect == "bigquery" && i > 0 && doc.tokens[i - 1].text == "|>" { continue }
+        let (body, declarations) = query_with_ranges(doc.tokens, i, stop, doc.dialect, true)
+        if declarations.is_empty() { continue }
+        let _ = gaps.insert(i + 1)
+        let _ = gaps.insert(body)
+        for cte in declarations {
+            let _ = gaps.insert(cte.name)
+            let _ = gaps.insert(cte.query.end + 1)
+        }
+    }
+    move gaps
+}
+
+// A rendered newline may anchor a minimum only in one literal run.
+// A same-line break also edits the terminator, so it must be literal.
+priv fn lt_literal_statement_gap(doc: LintInput, prev: Token, t: Token) -> bool {
+    if !doc.is_templated || doc.rendered_sql.is_some() { return true }
+    if !doc.source_map.track { return false }
+    let gap = Span { start: prev.end, end: t.start }
+    if !lint_is_literal(doc, gap) { return false }
+    if !lt_newline(doc.sql[prev.end..t.start]) && !lint_is_literal(doc, prev.span()) { return false }
+    doc.source_map.parameters ||
+        lint_contiguous_source(doc.source_map, Span { start: prev.end - 1, end: t.start + 1 }).is_some()
+}
+
+// Walk the full lexical stream once. Statement slices omit terminators,
+// comments, and batch markers, all of which define gap scope here.
+priv fn lt_newlines(doc: LintInput, newline: str, mut issues: Vec<Issue>) {
+    let limits = lt_blank_limits(doc)
+    if limits.minimum == 0 && !lt_newline(doc.sql) { return }
+    let budget: u64 = MAX_SOURCE_BYTES - std.num.min(MAX_SOURCE_BYTES, doc.sql.len())
+    let edges = !limits.generic && !doc.tokenizer_fallback
+    let family = dialect_family(doc.dialect)
+    let batches = family is "mssql" | "oracle"
+    let edge = lt_blank_file_limit(doc, limits)
+    if edges {
+        let first = if doc.tokens.is_empty() { doc.sql.len() } else { doc.tokens[0].start }
+        lt_blank_gap(doc, 0, first, 0, edge, 0, false, false, newline, mut budget, mut issues)
+    }
+    // A tokenizer error can leave an unparsed tail after an otherwise
+    // complete statement. There is no reliable gap or batch boundary
+    // beyond the last recovered statement.
+    let stop = doc.tokens.len()
+    if doc.tokenizer_fallback && !doc.spans.is_empty() {
+        let last = doc.spans[doc.spans.len() - 1].end
+        while stop > 0 && doc.tokens[stop - 1].end > last { stop -= 1 }
+    }
+    if stop == 0 { return }
+    let tokens = doc.tokens.view_of()[..stop]
+    let index: u64 = 0
+    let batch = false
+    let terminator = false
+    let has_statement = false
+    let next: u64 = 0
+    let compound: u64 = 0
+    let cte_gaps: Set<u64> = if limits.inside == limits.between { [] } else { lt_blank_cte_gaps(doc, stop) }
+    let templates = lt_template_spans(doc.sql, 0, doc.sql.len())
+    let tag: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let prior_index = index
+        while index + 1 < doc.spans.len() && doc.spans[index + 1].start <= t.start { index += 1 }
+        while tag < templates.len() && templates[tag].end <= t.start { tag += 1 }
+        let in_tag = tag < templates.len() && templates[tag].start <= t.start
+        let marker = !in_tag && lt_batch_delimiter(doc.sql, t, doc.dialect)
+        let semi = !in_tag && t.text == ";" && t.depth == 0 && compound == 0
+        if i > 0 {
+            let prev = tokens[i - 1]
+            let gap = doc.sql[prev.end..t.start]
+            // The validated T-SQL statement ranges include implicit
+            // boundaries even when the preceding statement omitted ';'.
+            let boundary = terminator || (family == "mssql" && compound == 0 && prior_index != index)
+            let across = boundary && !batch && !marker && !in_tag && !lt_template(gap)
+            // GO and slash end their own batch. A gap before the delimiter
+            // is still within that batch, while the gap after it is outside.
+            let max = if batch || (marker && !batches) { limits.batch }
+                else if boundary || semi || marker || cte_gaps.contains(i) { limits.between } else { limits.inside }
+            let escape = doc.dialect == "postgres" && ((t.word("UESCAPE") &&
+                (prev.kind is "string" | "quoted")) || (prev.word("UESCAPE") && t.kind == "string"))
+            let min: u64 = 0
+            if across && has_statement && limits.minimum > 0 && lt_literal_statement_gap(doc, prev, t) {
+                // Empty statements can separate two real statements. Skip
+                // each run once and never pad a leading or trailing ';'.
+                next = std.num.max(next, i)
+                while next < tokens.len() && tokens[next].text == ";" { next += 1 }
+                if next < tokens.len() && !lt_batch_delimiter(doc.sql, tokens[next], doc.dialect) {
+                    min = limits.minimum
+                }
+            }
+            if !escape && (!in_tag || templates[tag].start == t.start) &&
+                (min > 0 || gap.len() > max || (limits.generic && across)) {
+                lt_blank_gap(doc, prev.end, t.start, index, max, min,
+                    limits.generic, across && !semi, newline, mut budget, mut issues)
+            }
+        }
+        batch = marker
+        terminator = semi
+        if in_tag { continue }
+        if marker { has_statement = false }
+        else if !semi { has_statement = true }
+        if t.depth == 0 && (family is "mysql" | "mssql" | "oracle") {
+            if marker { compound = 0 }
+            else if t.word("BEGIN") && i + 1 < tokens.len() &&
+                !(tokens[i + 1].upper is "TRAN" | "TRANSACTION" | "WORK" | ";") {
+                compound += 1
+            } else if compound > 0 && t.word("END") && (i + 1 == tokens.len() ||
+                !(tokens[i + 1].upper is "IF" | "WHILE" | "LOOP" | "CASE" | "REPEAT")) { compound -= 1 }
+        }
+    }
+    // The splitter may exclude a trailing line comment's terminating
+    // newline. Keep the original report-only behavior for bare CR lines.
+    let last = tokens[tokens.len() - 1].end
+    let end = if doc.spans.is_empty() { doc.sql.len() } else { doc.spans[doc.spans.len() - 1].end }
+    if edges {
+        lt_blank_gap(doc, last, doc.sql.len(), index, edge, 0, false, false, newline, mut budget, mut issues)
+    } else if last < end && (end == doc.sql.len() || doc.sql[last..end].trim_end_view().ends_with("*/")) {
+        lt_blank_gap(doc, last, end, index, limits.inside, 0, limits.generic, false, newline, mut budget, mut issues)
+    }
+    if doc.sql.count("\r") - doc.sql.count("\r\n") > limits.inside {
+        issues.push(lt_blank_issue(index, []))
+    }
 }

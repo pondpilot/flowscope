@@ -11,9 +11,20 @@ priv fn completion_parse(
     sql: str, dialect: str, end: u64, mut tokens: Vec<Token>,
 ) -> Option<CompletionParse> {
     let statements: Vec<Span> = []
-    let result = try val_parse_attempt(sql, tokens.view_of()[..end], dialect, mut statements)
+    let result = try val_parse_attempt(sql, tokens.view_of()[..end], dialect, mut statements, false, true)
     if result.is_err() || statements.is_empty() { return .None }
     tokens.truncate(end)
+    if dialect == "bigquery" {
+        // A block is one top-level statement, but each static query or
+        // mutation inside it has a separate alias and CTE scope.
+        let leaves: Vec<Span> = []
+        for span in statements {
+            if val_bigquery_script_start(tokens.view_of()[span.start..span.end]) {
+                for (leaf, _) in query_bigquery_ranges(tokens, span.start, span.end) { leaves.push(leaf) }
+            } else { leaves.push(span) }
+        }
+        statements = move leaves
+    }
     .Some(CompletionParse { tokens: std.mem.take(mut tokens), statements })
 }
 
@@ -65,20 +76,16 @@ priv fn completion_candidate(sql: str, pos: u64, tokens: Vec<Token>, end: u64, f
     false
 }
 
-/// Truncating a keyword can turn it into an alias. Cutting through a
-/// literal may instead leave a prefix like X, a parameter like $name or
-/// a complete string ending at the first of a pair of escaped quotes.
+/// A cut may leave a parameter like $name or a complete string ending at
+/// the first of a pair of escaped quotes. Never reinterpret a keyword
+/// fragment or a literal prefix such as X as a projected identifier.
 priv fn completion_partial(token: Token, cut: u64, request: CompletionRequest) -> Option<Token> {
+    if !(token.kind is "string" | "quoted") { return .None }
     let text = request.sql[token.start..cut]
-    let kind = token.kind.clone()
-    if kind == "string" || kind == "quoted" {
-        if !text.starts_with("$") && text.len() > 2 && !(text.byte(text.len() - 1) is '\'' | '"') {
-            return .None
-        }
-        let partial = lex_primary(text, request.dialect)
-        if partial.len() != 1 || lex_failed(partial, request.dialect) { return .None }
-        kind = partial[0].kind.clone()
-    } else if kind != "word" && kind != "number" { return .None }
+    if !text.starts_with("$") && !(text.byte(text.len() - 1) is '\'' | '"') { return .None }
+    let partial = lex_primary(text, request.dialect)
+    if partial.len() != 1 || lex_failed(partial, request.dialect) { return .None }
+    let kind = partial[0].kind.clone()
     let value = text.clone()
     let normalized = upper(value)
     .Some(Token {
@@ -108,7 +115,12 @@ priv fn completion_prefix(
         if cut > scan.lexical_end || (block > 0 && cut < scan.blocks[block - 1].end) { continue }
         let i = end - 1
         if tokens[i].end <= cut {
-            let parsed = completion_parse(before[..cut], request.dialect, end, mut tokens)
+            // At the first WHEN, preserve the preceding projection by
+            // parsing the CASE head alone, within the same attempt budget.
+            let case_head = i > 0 && tokens[i - 1].word("CASE") && tokens[i].word("WHEN")
+            let length = if case_head { i } else { end }
+            let boundary = if case_head { tokens[i - 1].end } else { cut }
+            let parsed = completion_parse(before[..boundary], request.dialect, length, mut tokens)
             if parsed.is_some() { return move parsed }
         } else if completion_partial(tokens[i], cut, request) is .Some(partial) {
             let saved = std.mem.replace(mut tokens[i], move partial)
@@ -205,20 +217,98 @@ priv fn completion_repair(sql: str, tokens: Vec<Token>, dialect: str) -> Option<
 
 /// Try full SQL, a valid prefix, earlier complete statements, then minimal
 /// repairs. Work on a private token stream to preserve the public context.
-priv fn completion_recover(request: CompletionRequest, lateral: bool) -> Option<CompletionParse> {
+priv fn completion_recover(request: CompletionRequest, lateral: bool,
+                           active: Option<Span> = .None) -> Option<CompletionParse> {
     let (tokens, scan) = completion_scan(request.sql, request.dialect)
+    // The full block can contain several queries with the same WITH
+    // names. Repair only this cursor's query, even while its block or
+    // declaration is incomplete, then restore document byte offsets.
+    if request.dialect == "oracle" && active is .Some(span) {
+        let first: u64 = 0
+        while first < tokens.len() && tokens[first].start < span.start { first += 1 }
+        let end = first
+        while end < tokens.len() && tokens[end].end <= span.end { end += 1 }
+        if completion_oracle_cursor_start(tokens.view_of()[first..end], request.cursor_offset) is .Some(index) {
+            let start = tokens[first + index].start
+            let stop = std.num.max(span.end, request.cursor_offset)
+            let local = CompletionRequest {
+                dialect: "oracle", sql: request.sql[start..stop].clone(), cursor_offset: request.cursor_offset - start
+            }
+            let .Some(parsed) = completion_recover(local, lateral) else { return .None }
+            for token in mut parsed.tokens { token.start += start; token.end += start }
+            return .Some(move parsed)
+        }
+    }
     if !lateral {
         let query = for i in 0..tokens.len() {
-            if tokens[i].word("WITH") || (i > 0 && tokens[i - 1].text == "(" &&
-                (tokens[i].word("SELECT") || tokens[i].word("FROM"))) {
+            if tokens[i].word("WITH") || request.dialect == "sparksql" && tokens[i].word("VALUES") ||
+                (i > 0 && tokens[i - 1].text == "(" &&
+                (tokens[i].word("SELECT") || tokens[i].word("FROM") ||
+                    request.dialect == "sparksql" && val_spark_script_start(tokens.view_of(), i))) ||
+                (i > 0 && tokens[i].text == "(" &&
+                    ((request.dialect is "postgres" | "duckdb" | "sqlite" && tokens[i - 1].upper is "FROM" | "JOIN") ||
+                        request.dialect == "sparksql" && tokens[i - 1].upper is "FROM" | "JOIN" | "LATERAL" | ",")) {
                 break true
             }
         } else { false }
         if !query { return .None }
     }
-    if !scan.failed {
-        let full = completion_parse(request.sql, request.dialect, tokens.len(), mut tokens)
-        if full.is_some() { return move full }
+    let unfinished_tail = scan.failed && (scan.lexical_end < request.sql.len() &&
+        scan.lexical_end > request.cursor_offset || !tokens.is_empty() &&
+        tokens[tokens.len() - 1].start > request.cursor_offset && tokens[tokens.len() - 1].unterminated(request.dialect))
+    if !scan.failed || unfinished_tail {
+        // An empty projection or dangling qualifier can precede the FROM
+        // that supplies its columns. Some parsers even accept "q. FROM ("
+        // as a qualified function name, so resolve this gap before parsing.
+        let cursor = request.cursor_offset
+        let gap = for i in 0..tokens.len() {
+            if tokens[i].start >= cursor { break i }
+        } else { tokens.len() }
+        let between = gap > 0 && gap < tokens.len() && tokens[gap - 1].end <= cursor
+        let ambiguous = between && tokens[gap].word("FROM") && tokens[gap - 1].end < tokens[gap].start &&
+            (tokens[gap - 1].text == "." || tokens[gap - 1].word("WHEN"))
+        if !ambiguous && !scan.failed {
+            let full = completion_parse(request.sql, request.dialect, tokens.len(), mut tokens)
+            if full.is_some() { return move full }
+        }
+        // Missing operands still have sources to their right. Fill only
+        // the gap at the cursor, leaving the editor's token stream intact.
+        let fill = if gap > 0 && tokens[gap - 1].end <= cursor && tokens[gap - 1].text == "." {
+            "completion_value "
+        } else if between { match tokens[gap - 1].upper {
+            "SELECT" | "," | "AS" if tokens[gap].word("FROM") => "completion_value ",
+            "BY" if tokens[gap].text == ")" => "NULL ",
+            "WHEN" if tokens[gap].word("THEN") => "TRUE ",
+            "WHEN" if tokens[gap].word("END") => "TRUE THEN NULL ",
+            "WHEN" if tokens[gap].word("FROM") => "TRUE THEN NULL END ",
+            "THEN" | "ELSE" if tokens[gap].word("FROM") => "NULL END ",
+            "THEN" | "ELSE" if tokens[gap].upper is "WHEN" | "ELSE" | "END" => "NULL ",
+            _ => "",
+        } } else { "" }
+        if !fill.is_empty() {
+            let repaired = request.sql[..cursor].clone()
+            repaired.push(fill)
+            let prefix = repaired.len()
+            repaired.push(request.sql[cursor..])
+            let fixed = completion_retry(repaired, request.dialect)
+            if fixed.is_some() { return move fixed }
+            // A broken tail should not hide a complete derived table. Retry
+            // once at its next outer clause, never inside a query or comment.
+            for i in gap..tokens.len() {
+                if tokens[i].depth != tokens[gap - 1].depth || !(tokens[i].upper is
+                    "WHERE" | "ORDER" | "GROUP" | "QUALIFY" | "HAVING" | "LIMIT" | "UNION") { continue }
+                let cut = prefix + tokens[i].start - cursor
+                if cut <= repaired.len() && repaired.is_char_boundary(cut) {
+                    let source = completion_retry(repaired[..cut].clone(), request.dialect)
+                    if source.is_some() { return move source }
+                }
+                break
+            }
+        }
+        if ambiguous && !scan.failed {
+            let full = completion_parse(request.sql, request.dialect, tokens.len(), mut tokens)
+            if full.is_some() { return move full }
+        }
     }
     // Candidate clause boundaries come from tokenizing only the bytes
     // before the cursor. Reuse the full scan when editing at EOF.

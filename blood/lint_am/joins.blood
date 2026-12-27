@@ -6,10 +6,197 @@ priv struct AmJoin {
     kind: str = ""
     natural: bool = false
     outer: bool = false
+    ambiguous: bool = false
 }
 
 priv fn am_side(keyword: str) -> bool {
     keyword == "LEFT" || keyword == "RIGHT" || keyword == "FULL"
+}
+
+// A MySQL index hint may contain FOR JOIN, FOR ORDER BY or FOR GROUP BY.
+// Those keywords must not terminate the containing table or query.
+priv fn am_index_hint_end(doc: LintInput, i: u64, end: u64) -> u64 {
+    if !(doc.tokens[i].upper is "USE" | "FORCE" | "IGNORE") || dialect_family(doc.dialect) != "mysql" { return i }
+    let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i }
+    if (try val_index_hints(mut p)).is_ok() { p.i } else { i }
+}
+
+// LIMIT or WINDOW can be an operand in an ON expression. Skip the
+// condition while locating clauses, then visit its queries in am_sources.
+priv fn am_source_suffix_end(doc: LintInput, i: u64, end: u64, from: bool) -> u64 {
+    if from && doc.tokens[i].word("ON") && i > 0 &&
+        !(doc.tokens[i - 1].upper is "." | "AS" | "JOIN" | "," | "FROM" | "DISTINCT") {
+        return al_rf_join_condition(doc.tokens, i, end, doc.dialect)
+    }
+    am_index_hint_end(doc, i, end)
+}
+
+// SQLFluff can end an Oracle or T-SQL reference at a trailing dot.
+// A reserved join type can then start the next operator. The server
+// can instead read that word as a field, so keep edits off this edge.
+priv fn am_condition_end(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    let after = al_rf_join_condition(t, at, end, dialect)
+    if after <= at + 2 || after >= end || t[after - 2].text != "." || !t[after].word("JOIN") ||
+        !(dialect == "oracle" || dialect_family(dialect) == "mssql") { return after }
+    let word = t[after - 1]
+    if (word.upper is "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS") ||
+        dialect == "oracle" && (word.word("NATURAL") || word.word("JOIN") &&
+            after + 1 < end && t[after + 1].text == "(") { return after - 1 }
+    after
+}
+
+// A contextual keyword can be a table alias only after a complete,
+// unaliased factor. WITH OFFSET has its own alias slot in BigQuery.
+priv fn am_can_alias(doc: LintInput, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if st_mssql_closed_element(doc.tokens, start, end, doc.dialect) { return false }
+    if am_values_end(doc.tokens, start, end, doc.dialect) == .Some(end) { return true }
+    if doc.dialect == "bigquery" && end >= start + 2 && am_pair(doc.tokens, end - 2, end, "WITH", "OFFSET") {
+        return true
+    }
+    // A lint-only source can still take an alias here. In particular
+    // MySQL's native grammar rejects table calls and requires names on
+    // derived tables even when the following token supplies the name.
+    let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect,
+        i: start, lint_extensions: true }
+    let .Ok(info) = try val_factor(mut p) else { return false }
+    p.i == end && info.alias.is_none()
+}
+
+// The dialects that allow SEMI or ANTI without LEFT/RIGHT differ.
+// Elsewhere the same token can be an alias in front of a bare JOIN.
+priv fn am_bare_alias(token: Token, dialect: str) -> bool {
+    match token.upper {
+        "SEMI" => !(dialect_family(dialect) is "databricks" | "hive" | "duckdb" | "vertica"),
+        "ANTI" => !(dialect_family(dialect) is "databricks" | "duckdb" | "vertica"),
+        "ASOF" => !(dialect is "clickhouse" | "duckdb" | "snowflake"),
+        "OUTER" => dialect is "snowflake" | "databricks" | "materialize",
+        "ONLY" => dialect == "clickhouse",
+        "POSITIONAL" => dialect != "duckdb",
+        "GLOBAL" => true,
+        _ => false,
+    }
+}
+
+// The lint grammar accepts these aliases before a qualified join too.
+// A physical ClickHouse ONLY is a synonym for ANTI, so qualifying it as
+// INNER would produce an invalid join.
+priv fn am_join_prefix_alias(t: Vec<Token>, at: u64, join: u64, dialect: str) -> bool {
+    let token = t[at]
+    if token.word("POSITIONAL") { return dialect != "duckdb" }
+    if token.word("OUTER") { return am_bare_alias(token, dialect) }
+    if dialect != "clickhouse" {
+        return token.word("GLOBAL") || ((token.upper is "ASOF" | "SEMI" | "ANTI") && am_bare_alias(token, dialect))
+    }
+    if token.word("ONLY") { return true }
+    // Prefix strictness applies to LEFT or RIGHT, without OUTER. A
+    // trailing strictness, e.g. LEFT ASOF OUTER, has different grammar.
+    if !val_click_strictness(token.upper) { return false }
+    if at + 2 == join && (t[at + 1].upper is "LEFT" | "RIGHT") { return false }
+    if (token.upper is "ANY" | "ALL") && t[at + 1].word("INNER") { return false }
+    if token.word("ALL") && t[at + 1].word("FULL") { return false }
+    at + 1 < join && (t[at + 1].upper is "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS")
+}
+
+// Databricks excludes join types from the alias slot after AS. The
+// grammar can then consume AS itself as an implicit table alias. A
+// rewrite would depend on which interpretation the server chose.
+priv fn am_join_after_as(t: Vec<Token>, at: u64, dialect: str) -> bool {
+    dialect == "databricks" && at > 0 && t[at - 1].word("AS") &&
+        (t[at].upper is "JOIN" | "CROSS" | "INNER" | "FULL" | "LEFT" | "RIGHT" | "SEMI" | "ANTI")
+}
+
+// A native strategy or distribution hint follows the join type. Ask
+// the grammar to recognize the whole modifier, leaving bare names like
+// HASH JOIN available to the alias checks. The longest prefix is
+// LEFT OUTER REDISTRIBUTE ( count ).
+priv fn lint_mssql_join_prefix(t: Vec<Token>, floor: u64, join: u64, dialect: str) -> Option<u64> {
+    if dialect_family(dialect) != "mssql" || !t[join].word("JOIN") || join <= floor + 2 { return .None }
+    let first = if join > 6 { std.num.max(floor + 1, join - 6) } else { floor + 1 }
+    for i in first..join - 1 {
+        if t[i].depth != t[join].depth || !(t[i].upper is "LEFT" | "RIGHT" | "FULL" | "INNER") ||
+            am_operand_position(t, i) { continue }
+        let p = ValParser { t: t.view_of()[..join + 1], sql: "", dialect, i }
+        if (val_mssql_join_head(mut p) ?? .None).is_some() && p.i == join + 1 { return .Some(i) }
+    }
+    .None
+}
+
+// A backwards scan for JOIN modifiers must not take an expression
+// back from VALUES. Its optional alias can be a modifier too.
+priv fn am_join_floor(t: Vec<Token>, start: u64, rows: u64, join: u64, dialect: str) -> u64 {
+    if rows < start || rows >= join { return rows }
+    let inline = rows > start
+    let at = if inline { rows } else { start + 1 }
+    if at < join && (t[start].upper is "VALUE" | "VALUES") && dialect != "generic" {
+        let p = ValParser { t: t.view_of(), i: at, sql: "", dialect, lint_extensions: true }
+        if val_lint_values_join_label(p, inline) {
+            return if inline { val_lint_outer_label(p, at + 1) } else { at + 1 }
+        }
+        if inline && at + 1 < join {
+            // A second label needs a complete alias on the rows.
+            // LEFT OUTER is a join even where OUTER can name a table.
+            let info = ValFactorInfo {}
+            if (try val_factor_alias(mut p, mut info, dialect == "postgres", true)).is_ok() && p.i <= join &&
+                info.alias is .Some(alias) && alias.start > at { return p.i }
+        }
+    }
+    if !inline { return rows }
+    let label = al_rf_values_alias(t, start, rows, join + 1, dialect)
+    if rows + 1 == join { return if label { join } else { rows } }
+    // A label on VALUES itself leaves a table alias slot. For example
+    // Materialize reads RIGHT as the row label and OUTER as the table
+    // alias in VALUES (1) RIGHT OUTER JOIN.
+    if !am_values_standalone(dialect) { return rows }
+    let next = t[join - 1]
+    if !am_bare_alias(next, dialect) { return rows }
+    if label && rows + 2 == join { return join }
+    let p = ValParser { t: t.view_of()[..join - 1], sql: "", dialect, i: rows, lint_extensions: true }
+    if (try val_alias(mut p, true)).is_ok() && p.i == join - 1 { return join }
+    rows
+}
+
+// Recover the operator's first keyword, including the dialect's strategy
+// hints and ClickHouse strictness on either side of LEFT/RIGHT/FULL.
+priv fn am_named_operator(doc: LintInput, floor: u64, at: u64, rows: u64, condition: u64) -> AmJoin {
+    let t = doc.tokens
+    if lint_mssql_join_prefix(t, floor, at, doc.dialect) is .Some(head) && head >= condition {
+        return AmJoin { start: head, end: at + 1, kind: t[head].upper.clone() }
+    }
+    let start = at
+    let hint = false
+    let limit = am_join_floor(t, floor, rows, at, doc.dialect)
+    while start > floor + 1 && start > condition &&
+        (start - 1 == condition || start - 1 == limit || !am_operand_position(t, start - 1) ||
+            am_join_after_as(t, start - 1, doc.dialect)) {
+        let previous = t[start - 1]
+        if previous.word("NATURAL") && lint_natural_alias(doc.dialect) { break }
+        if condition <= floor && start < at && am_join_prefix_alias(t, start - 1, at, doc.dialect) &&
+            am_can_alias(doc, floor, start - 1) { break }
+        let p = ValParser { t: t.view_of()[..at + 1], sql: doc.sql, dialect: doc.dialect, i: start - 1 }
+        if start == at { hint = val_join_hint(p) }
+        if !st_join_modifier(previous, doc.dialect, start == at) && !(hint && start == at) &&
+            !previous.word("POSITIONAL") &&
+            !(doc.dialect == "vertica" && (previous.upper is "SEMIALL" | "NULLAWARE")) { break }
+        start -= 1
+    }
+    // VALUES LEFT can be an inline row followed by JOIN for the lint
+    // grammar, but a physical table followed by LEFT JOIN for the server.
+    // Keep the diagnostic without inserting INNER into a different join.
+    let ambiguous = start < limit || start == condition && start > 0 && t[start - 1].text == "."
+    if start < limit { start = limit }
+    if condition <= floor && start + 1 == at && t[at].word("JOIN") && (hint || am_bare_alias(t[start], doc.dialect)) &&
+        am_can_alias(doc, floor, start) {
+        // Reinterpreting a semi/anti or temporal join can change its
+        // result. Inserting INNER after a strategy hint can invalidate it.
+        let ambiguous = hint || (t[start].upper is "SEMI" | "ANTI" | "ASOF" | "ONLY")
+        return AmJoin { start: at, end: at + 1, kind: "JOIN", ambiguous }
+    }
+    let kind = if t[at].word("APPLY") { "APPLY" }
+        else if start < at && t[start].word("GLOBAL") { t[start + 1].upper.clone() }
+        else { t[start].upper.clone() }
+    AmJoin { start, end: at + 1, kind, natural: t[start].word("NATURAL"),
+        ambiguous: ambiguous || am_join_after_as(t, start, doc.dialect) }
 }
 
 priv fn am_join(tokens: Vec<Token>, floor: u64, at: u64) -> AmJoin {
@@ -45,8 +232,54 @@ priv fn am_join(tokens: Vec<Token>, floor: u64, at: u64) -> AmJoin {
     move op
 }
 
-priv fn am_unnest_dialect(dialect: str) -> bool {
-    dialect == "generic" || dialect == "bigquery" || dialect == "postgres"
+// Plan named-dialect edits while the exact join operator is known. A
+// later lexical search could mistake an identifier, ARRAY JOIN or a
+// different subquery's join for the one being reported.
+priv fn am_named_join(doc: LintInput, start: u64, end: u64, op: AmJoin, check_condition: bool,
+                      clause_end: u64, mut checks: AmChecks) {
+    let first = doc.tokens[op.start]
+    let join = doc.tokens[op.end - 1]
+    if op.natural || !join.word("JOIN") || (op.kind is "CROSS" | "POSITIONAL") { return }
+    let inner = first.word("JOIN") && checks.join_mode != "outer"
+    let outer = am_side(first.upper) && op.start + 2 == op.end && (checks.join_mode is "outer" | "both")
+    if inner || outer {
+        let fix = AmFix { span: first.span(), edits: [] }
+        if !op.ambiguous && lint_matches_literal_token(doc, first) && lint_matches_literal_token(doc, join) {
+            let at = if inner { join.start } else { first.end }
+            let word = if inner { "INNER " } else { " OUTER" }
+            let replacement = if join.text == "JOIN" { word.clone() } else { lower(word) }
+            fix.edits.push(IssuePatchEdit { span: Span { start: at, end: at }, replacement })
+        }
+        checks.join_fixes.push(move fix)
+    }
+    // A missing predicate is insufficient evidence for a CROSS JOIN.
+    // UNNEST is a flattening operation in every dialect which accepts it.
+    if !check_condition { return }
+    if end < clause_end {
+        // MySQL attaches ON after an index hint inside the table element
+        // rather than as the join's own condition. USING is still direct.
+        if dialect_family(doc.dialect) != "mysql" || end >= doc.tokens.len() || !doc.tokens[end].word("ON") { return }
+        let hinted = for i in start..end {
+            if doc.tokens[i].depth == doc.tokens[start].depth && am_index_hint_end(doc, i, end) == end { break true }
+        } else { false }
+        if !hinted { return }
+    }
+    let stop = clause_end
+    for i in start..end {
+        if doc.tokens[i].word("UNNEST") && i + 1 < end && doc.tokens[i + 1].text == "(" { return }
+        // A transformation of the joined result is outside the join
+        // clause even when the right factor has its own alias.
+        if i > start && doc.tokens[i].depth == doc.tokens[start].depth && lint_transform_at(doc.tokens, i, end) {
+            stop = std.num.min(stop, i)
+            break
+        }
+    }
+    // AM08 anchors the entire join clause. A shifted token from an
+    // executable comment has no reliable source range beyond the operator.
+    let finish = if start < stop && lint_matches_literal_token(doc, join) {
+        doc.tokens[stop - 1].end
+    } else { join.end }
+    checks.missing_conditions.push(Span { start: first.start, end: finish })
 }
 
 priv fn am_count_join(doc: LintInput, start: u64, end: u64, op: AmJoin, has_where: bool,
@@ -61,9 +294,7 @@ priv fn am_count_join(doc: LintInput, start: u64, end: u64, op: AmJoin, has_wher
         _ => return,
     }
     if has_where || constrained || op.natural { return }
-    // Other dialects parse UNNEST as a regular function table factor.
-    if start + 1 < end && doc.tokens[start].word("UNNEST") && doc.tokens[start + 1].text == "(" &&
-        am_unnest_dialect(doc.dialect) { return }
+    if start + 1 < end && doc.tokens[start].word("UNNEST") && doc.tokens[start + 1].text == "(" { return }
     checks.implicit_cross += visits
 }
 
@@ -133,7 +364,7 @@ priv fn am_join_comments(doc: LintInput, index: u64) -> Vec<Span> {
     let sql = doc.sql[statement.start..statement.end]
     if !sql.contains("/*") && !sql.contains("--") && !sql.contains("#") && !sql.contains("//") { return [] }
     let comments: Vec<Span> = []
-    for token in lex_primary(sql, doc.dialect) {
+    for token in lint_source_tokens(sql, doc.dialect) {
         if token.kind == "comment" {
             comments.push(Span { start: statement.start + token.start, end: statement.start + token.end })
         }
@@ -142,6 +373,12 @@ priv fn am_join_comments(doc: LintInput, index: u64) -> Vec<Span> {
 }
 
 priv fn am_join_issues(doc: LintInput, start: u64, end: u64, index: u64, checks: AmChecks, mut issues: Vec<Issue>) {
+    if doc.dialect != "generic" {
+        am_report(mut issues, index, "LINT_AM_005", "Join clauses should be fully qualified.",
+            checks.join_fixes.len(), checks.join_fixes)
+        am_unfixed(mut issues, index, "LINT_AM_008", "Implicit cross join detected.", checks.missing_conditions, false)
+        return
+    }
     let inner = checks.join_mode != "outer"
     let outer = checks.join_mode == "outer" || checks.join_mode == "both"
     let count: u64 = if inner { checks.plain_joins } else { 0 }

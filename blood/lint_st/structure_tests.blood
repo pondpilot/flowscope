@@ -29,14 +29,20 @@ priv fn st_test_fixed(sql: str, issue: Issue) -> str {
     move result
 }
 
-test "ST01 removes the whitespace before each redundant ELSE NULL only when all ranges are safe" {
+test "ST01 anchors nested cases and preserves comments before independent ELSE NULL clauses" {
     let sql = "SELECT CASE WHEN x THEN CASE WHEN y THEN z ELSE NULL END ELSE NULL END"
     let issues = st_test_rule(sql, "LINT_ST_001")
     assert issues.len() == 2
-    assert issues[0].span == .Some(Span { start: 42, end: 52 })
+    let inner = sql.find("CASE WHEN y")?
+    assert issues[0].span == .Some(Span { start: inner, end: sql.find(" END ELSE")? + 4 })
+    let fix = issues[0].autofix ?? IssueAutofix { applicability: "" }
+    assert fix.edits.len() == 1 && fix.edits[0].span == Span { start: 42, end: 52 }
     assert st_test_fixed(sql, issues[1]) == "SELECT CASE WHEN x THEN CASE WHEN y THEN z ELSE NULL END END"
-    let blocked = st_test_rule("SELECT CASE WHEN x THEN 0 /*keep*/ ELSE NULL END, CASE WHEN y THEN 1 ELSE NULL END", "LINT_ST_001")
-    assert blocked.len() == 2 && blocked[0].autofix.is_none() && blocked[1].span.is_none()
+    let annotated = "SELECT CASE WHEN x THEN 0 /*keep*/ ELSE NULL END, CASE WHEN y THEN 1 ELSE NULL END"
+    let flags = st_test_rule(annotated, "LINT_ST_001")
+    assert flags.len() == 2 && flags[0].autofix.is_some() && flags[1].span.is_some()
+    let result = fix_sql(annotated, "generic", fix_config(["LINT_ST_001"]), FixOptions {})
+    assert result.sql == annotated.replace(" ELSE NULL", "")
     assert st_test_rule("SELECT CASE WHEN x THEN 0 ELSE nullif(x, y) END", "LINT_ST_001").is_empty()
 }
 
@@ -70,7 +76,7 @@ test "ST04 only flattens the nested ELSE when the CASE operands match" {
     assert st_test_rule("SELECT CASE x WHEN 1 THEN 2 ELSE CASE y WHEN 3 THEN 4 END END", "LINT_ST_004").is_empty()
     let comment = "SELECT CASE WHEN a THEN 1 ELSE /*keep*/ CASE WHEN b THEN 2 END END"
     let flagged = st_test_rule(comment, "LINT_ST_004")
-    assert st_test_fixed(comment, flagged[0]) == "SELECT CASE WHEN a THEN 1  /*keep*/ WHEN b THEN 2  END"
+    assert st_test_fixed(comment, flagged[0]) == "SELECT CASE WHEN a THEN 1 /*keep*/ WHEN b THEN 2 END"
 }
 
 test "ST02 and ST04 normalize expression keywords without folding identifiers" {
@@ -96,24 +102,25 @@ test "ST08 preserves grouping, skips tuples and subqueries, and uses UTF-8 sourc
     }
 }
 
-test "ST08 inserts a space in the right statement after a Redshift comment" {
+test "ST08 unwraps an aliased expression in the right statement after a Redshift comment" {
     let sql = "SELECT '字' AS label;\n-- next query\nCREATE VIEW v AS SELECT distinct(id) table_id FROM t;"
     let issues = st_test_lint(sql, "redshift", .Null)
     issues.retain { issue => issue.code == "LINT_ST_008" }
     assert issues.len() == 1 && issues[0].statement_index == .Some(1)
-    let start = sql.find("distinct")?
+    let start = sql.find("(id)")?
     // The Rust rule reports statement-local offsets. Applying those to this
     // source would change the earlier statement or the intervening comment.
-    assert issues[0].span == .Some(Span { start, end: start + 8 })
-    assert st_test_fixed(sql, issues[0]) == sql.replace("distinct(id)", "distinct (id)")
+    assert issues[0].span == .Some(Span { start, end: start + 4 })
+    assert st_test_fixed(sql, issues[0]) == sql.replace("distinct(id)", "distinct id")
 }
 
-test "ST12 groups all extra semicolons in one document patch and keeps comments" {
+test "ST12 keeps quoted semicolons and stops each run at a comment" {
     let sql = "SELECT ';;'; # keep ;\n; SELECT 2; /* ; */;;"
     let issues = st_test_lint(sql, "mysql", .Null)
     assert issues.len() == 1 && issues[0].code == "LINT_ST_012"
     assert issues[0].statement_index == .Some(0)
-    assert st_test_fixed(sql, issues[0]) == "SELECT ';;'; # keep ;\n SELECT 2; /* ; */"
+    assert issues[0].span == .Some(Span { start: sql.len() - 2, end: sql.len() - 1 })
+    assert st_test_fixed(sql, issues[0]) == "SELECT ';;'; # keep ;\n; SELECT 2; /* ; */;"
 }
 
 test "ST02 and ST04 detect template patterns without any parsed statement spans" {
@@ -132,4 +139,475 @@ test "ST02 and ST04 detect template patterns without any parsed statement spans"
     let issues: Vec<Issue> = []
     lint_st(doc, mut issues)
     assert issues.is_empty()
+}
+
+test "ST08 spaces required parentheses and preserves comments between DISTINCT and its argument" {
+    let config = fix_config(["LINT_ST_008"])
+    for value in ["(SELECT a FROM t)", "(VALUES (1))", "(1, 2)"] {
+        let fixed = "SELECT DISTINCT $value"
+        assert fix_sql("SELECT DISTINCT$value", "postgres", config, FixOptions {}).sql == fixed
+        assert lint_source(fixed, "postgres", config, .None).is_empty()
+    }
+    let commented = "SELECT DISTINCT /* result */ (x) FROM t"
+    assert fix_sql(commented, "postgres", config, FixOptions {}).sql ==
+        "SELECT DISTINCT /* result */ x FROM t"
+}
+
+test "ST01 preserves mixed comments and the newline that terminates a line comment" {
+    let config = fix_config(["LINT_ST_001"])
+    for (sql, expected) in [
+        ("SELECT CASE WHEN x THEN 1 ELSE /* note */ NULL END", "SELECT CASE WHEN x THEN 1 /* note */ END"),
+        ("SELECT CASE WHEN x THEN 1 ELSE -- note\r\n NULL END", "SELECT CASE WHEN x THEN 1 -- note\r\n END"),
+        ("SELECT CASE WHEN x THEN 1\n    ELSE\n      /* a */\n      /* b */\n      NULL\nEND",
+         "SELECT CASE WHEN x THEN 1\n    /* a */\n      /* b */\nEND"),
+    ] {
+        let result = fix_sql(sql, "ansi", config, FixOptions {})
+        assert result.sql == expected
+        assert !fix_sql(expected, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "ST02 keeps negation local to the CASE and copies complete source operands" {
+    let config = fix_config(["LINT_ST_002"])
+    let expr = "CASE WHEN (a>0 AND b=2) THEN FALSE ELSE TRUE END"
+    let result = "not coalesce((a>0 AND b=2), false)"
+    for (sql, expected) in [
+        ("SELECT $expr", "SELECT $result"),
+        ("SELECT ($expr)", "SELECT ($result)"),
+        ("SELECT $expr IS NULL", "SELECT ($result) IS NULL"),
+        ("SELECT $expr AND x", "SELECT ($result) AND x"),
+        ("SELECT x = $expr", "SELECT x = ($result)"),
+    ] {
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql == expected
+    }
+    let with_note = "SELECT CASE -- note\n WHEN x THEN true ELSE false END"
+    let flags = st_test_rule(with_note, "LINT_ST_002")
+    assert flags.len() == 1 && flags[0].autofix.is_none()
+    assert !fix_sql(with_note, "ansi", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "ST02 respects identifier folding and refuses dynamic or mismatched array access" {
+    let config = fix_config(["LINT_ST_002"])
+    let sql = "SELECT CASE WHEN t.items[0][1] IS NOT NULL THEN t.ITEMS[0][1] ELSE 7 END FROM t"
+    let issues = st_test_lint(sql, "snowflake", config)
+    let at = sql.find("t.items")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: sql.find(" THEN")? })
+    assert fix_sql(sql, "snowflake", config, FixOptions {}).sql == "SELECT coalesce(t.ITEMS[0][1], 7) FROM t"
+    assert st_test_lint(sql, "clickhouse", config).is_empty()
+    for expr in ["items[random()]", "items[idx]", "items[0] + 1", "make_value()"] {
+        let dynamic = "SELECT CASE WHEN $expr IS NOT NULL THEN $expr ELSE 7 END FROM t"
+        assert st_test_lint(dynamic, "snowflake", config).is_empty()
+    }
+    let quoted = "SELECT CASE WHEN \"v\"[0] IS NOT NULL THEN \"V\"[0] END"
+    assert st_test_lint(quoted, "snowflake", config).is_empty()
+}
+
+test "ST04 anchors the inner CASE and aligns only the moved clauses with the last outer WHEN" {
+    let config = fix_config(["LINT_ST_004"])
+    let sql = "SELECT CASE abs(-2) WHEN 0 THEN 1 ELSE CASE ABS(-2) WHEN 1 THEN 2 ELSE 3 END END"
+    let issues = st_test_lint(sql, "postgres", config)
+    let start = sql.find("CASE ABS")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: sql.len() - 4 })
+    let expected = "SELECT CASE abs(-2) WHEN 0 THEN 1\n        WHEN 1 THEN 2\n        ELSE 3 END"
+    assert fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).sql == expected
+    assert !fix_sql(sql, "postgres", config, FixOptions {}).changed
+    let tabs = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indent_unit":"tab"}}}"#)?
+    let configured = st_test_lint(sql, "postgres", tabs)
+    assert st_test_fixed(sql, configured[0]) == expected.replace("        ", "\t\t")
+    for mismatch in [sql.replace("ABS", "other"), sql.replace("ABS(-2)", "ABS(-3)"),
+        "SELECT CASE 'a' WHEN 1 THEN 0 ELSE CASE 'A' WHEN 1 THEN 2 END END",
+        "SELECT CASE \"x\" WHEN 1 THEN 0 ELSE CASE \"X\" WHEN 1 THEN 2 END END"] {
+        assert st_test_lint(mismatch, "postgres", config).is_empty()
+    }
+    assert st_test_lint(sql, "clickhouse", config).is_empty()
+}
+
+test "ST04 preserves comments around wrappers, quoted whitespace and embedded cases" {
+    let config = fix_config(["LINT_ST_004"])
+    let sql = "SELECT CASE\n    WHEN a THEN 1 -- outer\n   ELSE -- fallback\n       CASE /* inner */ WHEN b THEN 'x\n  y' -- branch\n       ELSE CASE v WHEN 1 THEN 2 END END /* end */\nEND"
+    let expected = "SELECT CASE\n    WHEN a THEN 1 -- outer\n    -- fallback\n    /* inner */\n    WHEN b THEN 'x\n  y' -- branch\n    ELSE CASE v WHEN 1 THEN 2 END\n    /* end */\nEND"
+    let result = fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true })
+    assert result.sql == expected
+    assert !fix_sql(expected, "ansi", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "ST12 anchors each run separately and deletes only its extra terminators" {
+    let sql = "SELECT 1; \n ;\t; SELECT 2; /* keep */ ; SELECT 3;;"
+    let config = fix_config(["LINT_ST_012"])
+    let issues = lint_source(sql, "ansi", config, .None)
+    assert issues.len() == 2 && issues[0].span == .Some(Span { start: 8, end: 9 })
+    assert issues[1].span == .Some(Span { start: sql.len() - 2, end: sql.len() - 1 })
+    let expected = "SELECT 1; \n \t SELECT 2; /* keep */ ; SELECT 3;"
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == expected
+    assert !fix_sql(expected, "ansi", config, FixOptions {}).changed
+    let suppress = "SELECT 1;; -- noqa: ST12\nSELECT 2;;"
+    assert fix_sql(suppress, "ansi", config, FixOptions {}).sql ==
+        "SELECT 1;; -- noqa: ST12\nSELECT 2;"
+}
+
+test "ST04 only flattens direct CASE branches and keeps END outside line comments" {
+    let config = fix_config(["LINT_ST_004"])
+    let inner = "CASE WHEN y THEN 2 END"
+    for value in ["($inner)", "$inner + 1"] {
+        let sql = "SELECT CASE WHEN x THEN 1 ELSE $value END"
+        assert st_test_lint(sql, "ansi", config).is_empty()
+    }
+    let sql = "SELECT CASE WHEN x THEN 1 ELSE CASE WHEN y THEN 2 -- keep\n END END"
+    let expected = "SELECT CASE WHEN x THEN 1\n        WHEN y THEN 2 -- keep\n END"
+    assert fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }).sql == expected
+}
+
+test "ST08 distinguishes projection aliases from compound aggregate arguments" {
+    let config = fix_config(["LINT_ST_008"])
+    for (expr, expected) in [
+        ("DISTINCT(a) AS v", "DISTINCT a AS v"),
+        ("DISTINCT (a) v", "DISTINCT a v"),
+        ("DISTINCT(a)AS v", "DISTINCT a AS v"),
+        ("DISTINCT((a))", "DISTINCT a"),
+        ("DISTINCT ON (x) (a)", "DISTINCT ON (x) a"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        assert fix_sql(sql, "postgres", config, FixOptions {}).sql == "SELECT $expected FROM t"
+    }
+    for expr in ["DISTINCT(a)::int", "COUNT(DISTINCT(a) + b)", "COUNT(DISTINCT(a), b)"] {
+        assert st_test_lint("SELECT $expr FROM t", "postgres", config).is_empty()
+    }
+    let aggregate = "SELECT COUNT(DISTINCT(a)) FROM t"
+    let issues = st_test_lint(aggregate, "postgres", config)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 13, end: 24 })
+}
+
+test "ST02 accepts open literal slices and restricts simplification to column operands" {
+    let config = fix_config(["LINT_ST_002"])
+    for slice in ["[:]", "[1:]", "[:2]", "[1:3][2]"] {
+        let sql = "SELECT CASE WHEN v$slice IS NULL THEN 0 ELSE v$slice END FROM t"
+        assert fix_sql(sql, "postgres", config, FixOptions {}).sql == "SELECT coalesce(v$slice, 0) FROM t"
+    }
+    for value in ["NULL", "TRUE", "CURRENT_SCHEMA", "CURRENT_DATE", "USER", "v[i:2]", "v[-1]"] {
+        let sql = "SELECT CASE WHEN $value IS NOT NULL THEN $value END FROM t"
+        assert !st_test_lint(sql, "postgres", config).any { v => v.code == "LINT_ST_002" }
+    }
+}
+
+test "ST08 recognizes SELECT modifiers and keeps the number of aggregate arguments intact" {
+    let config = fix_config(["LINT_ST_008"])
+    for (expr, result) in [
+        ("ALL(x)", "ALL x"), ("ALL(x, y)", "ALL (x, y)"), ("ALL(x) + 1", "ALL (x) + 1"),
+        ("COUNT(DISTINCT(ARRAY[1,2]))", "COUNT(DISTINCT ARRAY[1,2])"),
+    ] {
+        let fixed = fix_sql("SELECT $expr FROM t", "postgres", config, FixOptions {})
+        assert fixed.sql == "SELECT $result FROM t"
+        assert !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+    }
+    let row = "SELECT COUNT(DISTINCT (a, b)) FROM t"
+    let issues = lint_source(row, "postgres", config, .None)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_008" && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: 13, end: 28 })
+    assert fix_sql(row, "postgres", config, FixOptions { include_unsafe: true }).sql == row
+}
+
+test "ST08 keeps complete modifiers and required subquery or row brackets" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, modifier, result) in [
+        ("mssql", "DISTINCT TOP(1)", "DISTINCT TOP (1)"),
+        ("postgres", "DISTINCT ON(t.x)", "DISTINCT ON (t.x)"),
+        ("bigquery", "DISTINCT AS STRUCT", "DISTINCT AS STRUCT"),
+        ("mysql", "DISTINCT SQL_SMALL_RESULT", "DISTINCT SQL_SMALL_RESULT"),
+        ("snowflake", "TOP 3", "TOP 3"),
+        ("teradata", "NORMALIZE", "NORMALIZE"),
+    ] {
+        let sql = "SELECT $modifier(x,y) FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 7, end: 7 + modifier.len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $result (x,y) FROM t"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        let grouped = "SELECT $modifier (x) AS y FROM t"
+        let at = grouped.find("(x)")?
+        let issues = lint_test_findings(grouped, dialect, "LINT_ST_008")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 3 })
+        assert fix_sql(grouped, dialect, config, FixOptions {}).sql == "SELECT $modifier x AS y FROM t"
+    }
+    let top = "SELECT TOP(10) (SELECT x FROM u) FROM t"
+    assert fix_sql(top, "mssql", config, FixOptions {}).sql == top.replace("TOP(", "TOP (")
+    let grouped = "SELECT DISTINCT ON(x) y+(z) FROM t"
+    assert fix_sql(grouped, "postgres", config, FixOptions {}).sql == grouped.replace("ON(", "ON (")
+    let aggregate = "SELECT COUNT(distinct(x)) FROM t"
+    assert fix_sql(aggregate, "postgres", config, FixOptions {}).sql == "SELECT COUNT(DISTINCT x) FROM t"
+    for (dialect, sql) in [
+        ("mssql", aggregate),
+        ("oracle", "SELECT UNIQUE(x) FROM t"),
+        ("mysql", "SELECT HIGH_PRIORITY DISTINCT(x) FROM t"),
+        ("redshift", "SELECT TOP 2 DISTINCT(x) FROM t"),
+        ("teradata", "SELECT TOP 2(x) y FROM t"),
+        ("snowflake", "SELECT TOP(3) -(x) FROM t"),
+        ("postgres", "SELECT DISTINCT ON(x) foo(y) FROM t"),
+        ("postgres", "SELECT DISTINCT ON (x) (SELECT y FROM u) FROM t"),
+        ("postgres", "SELECT DISTINCT /*keep*/ (x,y) FROM t"),
+    ] {
+        check_utility(sql, dialect)?
+        assert lint_test_findings(sql, dialect, "LINT_ST_008")?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST08 spaces unwrapped expressions and surviving modifier groups without splitting MySQL calls" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, expr, result) in [
+        ("postgres", "DISTINCT(a+b)", "DISTINCT a + b"),
+        ("postgres", "DISTINCT( a+b)", "DISTINCT a + b"),
+        ("postgres", "DISTINCT(a+\n  b)", "DISTINCT a +\n  b"),
+        ("postgres", "DISTINCT(a+/* keep */b)", "DISTINCT a +/* keep */b"),
+        ("postgres", "DISTINCT ((x,y))", "DISTINCT (x, y)"),
+        ("postgres", "DISTINCT ON (a+1) (x,y)", "DISTINCT ON (a + 1) (x,y)"),
+        ("postgres", "DISTINCT ON(t.x) ((x,y))", "DISTINCT ON (t.x) (x, y)"),
+        ("postgres", "DISTINCT ON(a+1) (a IN (1,2))", "DISTINCT ON (a + 1) a IN (1, 2)"),
+        ("postgres", "COUNT(DISTINCT(f(x,y)))", "COUNT(DISTINCT f(x,y))"),
+        ("postgres", "ns.agg(DISTINCT(x))", "ns.agg(DISTINCT x)"),
+        ("mysql", "DISTINCT(COUNT(x))", "DISTINCT COUNT(x)"),
+        ("mysql", "DISTINCT(COALESCE(x,y))", "DISTINCT COALESCE(x, y)"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert issues.len() == 1 && issues[0].autofix.is_some()
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $result FROM t"
+        check_utility(fixed.sql, dialect)?
+        assert lint_test_findings(fixed.sql, dialect, "LINT_ST_008")?.is_empty()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST08 diagnoses a standalone DISTINCT expression without creating an invalid quantifier" {
+    let config = fix_config(["LINT_ST_008"])
+    for sql in [
+        "SELECT (DISTINCT(x)) FROM t",
+        "SELECT f(y, DISTINCT(x), z) FROM t",
+        "SELECT x FROM t WHERE DISTINCT(x)",
+        "SELECT x FROM t WHERE y IN ((DISTINCT(x)))",
+        "SELECT x FROM t GROUP BY DISTINCT(x)",
+        "SELECT SUM(y) OVER (ORDER BY DISTINCT(x)) FROM t",
+        "SELECT CASE WHEN z THEN DISTINCT(x) END FROM t",
+    ] {
+        let issues = lint_source(sql, "ansi", config, .None)
+        let start = sql.find("DISTINCT")?
+        assert issues.len() == 1 && issues[0].code == "LINT_ST_008"
+        assert issues[0].span == .Some(Span { start, end: start + 11 }) && issues[0].autofix.is_none()
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }).changed
+    }
+    for sql in [
+        "SELECT x FROM t WHERE y IN (DISTINCT(x))",
+        "SELECT x FROM t WHERE y NOT IN (z, DISTINCT(x))",
+        "SELECT x FROM t WHERE y = DISTINCT(x)",
+        "SELECT x, DISTINCT(x) FROM t",
+        "SELECT (y, DISTINCT(x)) FROM t",
+        "SELECT f(DISTINCT(x), y) FROM t",
+    ] {
+        check_utility(sql, "ansi")?
+        assert lint_source(sql, "ansi", config, .None).is_empty()
+    }
+}
+
+test "ST08 distinguishes a type's field list from a row constructor" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, expr, result) in [
+        ("bigquery", "STRUCT<a INT64,b STRING>(k,v)", "STRUCT<a INT64, b STRING>(k, v)"),
+        ("bigquery", "ARRAY<STRUCT<a INT64,b STRING>>[STRUCT(1, 's')]",
+            "ARRAY<STRUCT<a INT64, b STRING>>[STRUCT(1, 's')]"),
+        ("databricks", "x::MAP<STRING,INT>", "x::MAP <STRING, INT>"),
+    ] {
+        let sql = "SELECT DISTINCT($expr) FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 15, end: 17 + expr.len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT DISTINCT $result FROM t"
+        check_utility(fixed.sql, dialect)?
+        assert lint_source(fixed.sql, dialect, config, .None).is_empty()
+    }
+    let row = "SELECT DISTINCT(map < x, y > z) FROM t"
+    assert fix_sql(row, "duckdb", config, FixOptions {}).sql == "SELECT DISTINCT (map < x, y > z) FROM t"
+}
+
+test "ST08 keeps a projection unchanged when reflow would split an operator" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, expression) in [
+        ("ansi", "a >= b"),
+        ("postgres", "a||b"),
+        ("postgres", "lower(a || b)"),
+        ("postgres", "a && b"),
+        ("postgres", "CASE WHEN a != b THEN 1 ELSE 0 END"),
+        ("sqlite", "flags >> 1"),
+        ("bigquery", "flags << 1"),
+        ("mysql", "a <=> b"),
+    ] {
+        let sql = "SELECT DISTINCT($expression) FROM t"
+        check_utility(sql, dialect)?
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: 15, end: 17 + expression.len() })
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST08 reflows the exposed projection without rewriting compound tokens or aggregate arguments" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, source, result) in [
+        ("ansi", "DISTINCT(x=y)", "DISTINCT x = y"),
+        ("postgres", "DISTINCT(s.f(x)+g(y))", "DISTINCT s.f (x) + g (y)"),
+        ("postgres", "DISTINCT(LOWER(TRIM(x)))", "DISTINCT LOWER (TRIM (x))"),
+        ("postgres", "DISTINCT(ARRAY[1,2][1])", "DISTINCT ARRAY [1, 2] [1]"),
+        ("postgres", "DISTINCT(CAST(x AS DECIMAL(10,2)))", "DISTINCT CAST (x AS DECIMAL (10, 2))"),
+        ("postgres", "DISTINCT('x || y')", "DISTINCT 'x || y'"),
+        ("postgres", "DISTINCT(/* why */ col)", "DISTINCT/* why */ col"),
+        ("postgres", "COUNT(DISTINCT(x||y))", "COUNT(DISTINCT x||y)"),
+        ("mysql", "DISTINCT(a||b)", "DISTINCT a || b"),
+        ("mssql", "DISTINCT(IIF(a>=b,1,0))", "DISTINCT IIF (a >= b, 1, 0)"),
+    ] {
+        let sql = "SELECT $source FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert issues.len() == 1 && issues[0].autofix.is_some()
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $result FROM t"
+        check_utility(fixed.sql, dialect)?
+        assert lint_test_findings(fixed.sql, dialect, "LINT_ST_008")?.is_empty()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST08 preserves T-SQL comparison tokens in a lint-only scalar projection" {
+    let sql = "SELECT DISTINCT(a>=b) FROM t"
+    let expected = "SELECT DISTINCT a >= b FROM t"
+    let config = fix_config(["LINT_ST_008"])
+    for dialect in ["mssql", "fabric"] {
+        // The native grammar requires a scalar such as IIF in this position.
+        for statement in [sql.clone(), expected.clone()] {
+            let ranges: Vec<Span> = []
+            let tokens = lex(statement, dialect)
+            assert (try val_parse_attempt(statement, tokens.view_of(), dialect, mut ranges)).is_err()
+            val_parse_attempt(statement, tokens.view_of(), dialect, mut ranges, true)?
+            assert ranges.len() == 1
+        }
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 15, end: 21 })
+        assert issues[0].message == "'DISTINCT' used with parentheses."
+        assert (issues[0].autofix ?? IssueAutofix { applicability: "" }).applicability == "safe"
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.changed && fixed.sql == expected
+        assert lint_source(fixed.sql, dialect, config, .None).is_empty()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST08 coordinates call and type spacing with the selected layout rules" {
+    for (expression, result) in [
+        ("s.f(x)+g(y)", "s.f(x) + g(y)"),
+        ("LOWER(TRIM(x))", "LOWER(TRIM(x))"),
+        ("ARRAY[1,2][1]", "ARRAY[1, 2][1]"),
+        ("CAST(x AS DECIMAL(10,2))", "CAST(x AS DECIMAL(10, 2))"),
+    ] {
+        for config in [fix_config(["LINT_ST_008", "LINT_LT_001"]),
+            fix_config(["LINT_ST_008", "LINT_LT_001", "LINT_LT_006"])] {
+            let fixed = fix_sql("SELECT DISTINCT($expression) FROM t", "postgres", config, FixOptions {})
+            assert fixed.sql == "SELECT DISTINCT $result FROM t"
+            check_utility(fixed.sql, "postgres")?
+            assert lint_source(fixed.sql, "postgres", config, .None).is_empty()
+            assert !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+        }
+    }
+    let calls = fix_config(["LINT_ST_008", "LINT_LT_006"])
+    let cast = "SELECT DISTINCT(CAST(f(x) AS DECIMAL(10,2))) FROM t"
+    let fixed = fix_sql(cast, "postgres", calls, FixOptions {})
+    assert fixed.sql == "SELECT DISTINCT CAST(f(x) AS DECIMAL (10, 2)) FROM t"
+    assert !fix_sql(fixed.sql, "postgres", calls, FixOptions {}).changed
+}
+
+test "ST08 respects explicit raw bracket spacing and protected operator gaps" {
+    let sql = "SELECT DISTINCT(func(x)+g(y)) FROM t"
+    let rule = "LINT_ST_008"
+    let operators = lint_test_selection(rule,
+        r#"{"layout":{"type":{"binary_operator":{"spacing_before":"touch:inline","spacing_after":"touch:inline"}}}}"#)?
+    assert fix_sql(sql, "postgres", operators, FixOptions {}).sql == "SELECT DISTINCT func (x)+g (y) FROM t"
+    let signed = fix_sql("SELECT DISTINCT(x - -5) FROM t", "postgres", operators, FixOptions {})
+    assert signed.sql == "SELECT DISTINCT x- -5 FROM t"
+    check_utility(signed.sql, "postgres")?
+    assert !fix_sql(signed.sql, "postgres", operators, FixOptions {}).changed
+    let brackets = lint_test_selection(rule,
+        r#"{"layout":{"type":{"start_bracket":{"spacing_before":"touch"}}}}"#)?
+    assert fix_sql(sql, "postgres", brackets, FixOptions {}).sql == "SELECT DISTINCT func(x) + g(y) FROM t"
+}
+
+test "ST08 distinguishes typed array constructors from subscripts" {
+    for dialect in ["hive", "impala", "athena", "flink", "vertica", "greenplum", "materialize"] {
+        let sql = "SELECT ARRAY[DISTINCT(x)] FROM t"
+        check_utility(sql, dialect)?
+        assert lint_test_findings(sql, dialect, "LINT_ST_008")?.is_empty()
+        let subscript = "SELECT arr[DISTINCT(x)] FROM t"
+        let found = lint_test_findings(subscript, dialect, "LINT_ST_008")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 11, end: 22 })
+        assert found[0].autofix.is_none()
+    }
+    for dialect in ["ansi", "clickhouse", "db2", "mysql"] {
+        let found = lint_test_findings("SELECT ARRAY[DISTINCT(x)] FROM t", dialect, "LINT_ST_008")?
+        assert found.len() == 1 && found[0].autofix.is_none()
+    }
+}
+
+test "ST06 and ST08 avoid moving or unwrapping a repeated T-SQL quantifier" {
+    let config = fix_config(["LINT_ST_006", "LINT_ST_008"])
+    for head in ["DISTINCT DISTINCT", "ALL ALL", "DISTINCT TOP 1 DISTINCT", "ALL TOP (1) ALL"] {
+        let sql = "SELECT $head(x), y FROM t"
+        let at = sql.find("(x)")?
+        for code in ["LINT_ST_006", "LINT_ST_008"] {
+            let found = lint_test_findings(sql, "mssql", code)?
+            assert found.len() == 1 && found[0].autofix.is_none()
+            let span = if code == "LINT_ST_006" { Span { start: 0, end: sql.find(" FROM")? } }
+                else { Span { start: at, end: at + 3 } }
+            assert found[0].span == .Some(span)
+        }
+        assert !fix_sql(sql, "mssql", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST08 repairs the surviving modifier gap without stripping row parentheses or comments" {
+    let config = fix_config(["LINT_ST_008"])
+    for (source, result) in [
+        ("DISTINCT(  (x,y))", "DISTINCT (x, y)"),
+        ("DISTINCT(\t(x,y))", "DISTINCT (x, y)"),
+        ("DISTINCT(( (x,y)))", "DISTINCT (x, y)"),
+        ("DISTINCT ON(a+1) ((x+y)*z)", "DISTINCT ON (a + 1) (x + y) * z"),
+        ("DISTINCT ON(a+1) (  (x,y))", "DISTINCT ON (a + 1) (x, y)"),
+        ("DISTINCT(\n  (x,y))", "DISTINCT\n  (x, y)"),
+        ("DISTINCT(/*why*/ (x,y))", "DISTINCT/*why*/ (x, y)"),
+    ] {
+        let fixed = fix_sql("SELECT $source FROM t", "postgres", config, FixOptions {})
+        assert fixed.sql == "SELECT $result FROM t"
+        check_utility(fixed.sql, "postgres")?
+        assert lint_source(fixed.sql, "postgres", config, .None).is_empty()
+        assert !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+    }
+}
+
+test "ST08 protects nested expressions within a rejected projection only" {
+    let config = fix_config(["LINT_ST_008"])
+    for (dialect, target) in [
+        ("postgres", "DISTINCT(COUNT(DISTINCT(x||y)))"),
+        ("ansi", "DISTINCT (DISTINCT(x))"),
+    ] {
+        let sql = "SELECT $target, COUNT(DISTINCT(z)) FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert found.len() == 3 && found[0].autofix.is_none() && found[1].autofix.is_none()
+        assert found[2].autofix.is_some()
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "SELECT $target, COUNT(DISTINCT z) FROM t"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, target) in [("trino", "ALL(x)"), ("mysql", "SQL_CACHE(x)"),
+        ("mariadb", "SQL_CACHE(x)"), ("mariadb", "UNIQUE(x)")] {
+        let sql = "SELECT DISTINCT ($target) FROM t"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_008")?
+        assert found.len() == 1 && found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
 }

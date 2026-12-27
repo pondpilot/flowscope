@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "pattern navigation follows the active MEASURES or DEFINE expression" {
+    let start = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts"
+    for (dialect, sql, name, edit) in [
+        ("oracle", "$start MEASURES last|", "LAST", "LAST("),
+        ("oracle", "$start MEASURES id AS first_id, MATch_n|umber() AS n PATTERN(A) DEFINE A AS TRUE)", "MATCH_NUMBER", "MATCH_NUMBER"),
+        ("oracle", "$start PATTERN(A+) DEFINE A AS match_n|", "MATCH_NUMBER", "MATCH_NUMBER("),
+        ("snowflake", "$start MEASURES matCH_s|equence_number() AS n PATTERN(A) DEFINE A AS TRUE)", "MATCH_SEQUENCE_NUMBER", "MATCH_SEQUENCE_NUMBER"),
+        ("snowflake", "$start PATTERN (A+) DEFINE A AS NEXT|", "NEXT", "NEXT("),
+        ("snowflake", "$start PATTERN (A+) DEFINE A AS LAST|(x)", "LAST", "LAST"),
+        ("trino", "$start PATTERN(A+) DEFINE A AS price > pRe|v(price))", "PREV", "PREV"),
+        ("trino", "$start MEASURES FINAL las|t(A.price) AS z", "LAST", "LAST"),
+        ("trino", "$start PATTERN(A+) DEFINE A AS CLAS|SIFIER(A) = 'A')", "CLASSIFIER", "CLASSIFIER"),
+        ("athena", "$start MEASURES clas|", "CLASSIFIER", "CLASSIFIER("),
+        ("presto", "$start PATTERN(A) DEFINE A AS id > neX|t(id)", "NEXT", "NEXT"),
+        ("flink", "$start PATTERN (A B) DEFINE A AS id > laSt|(A.id, 2))", "LAST", "LAST"),
+        ("databricks", "$start PATTERN (A B) DEFINE A AS price > prev|", "PREV", "PREV("),
+        ("bigquery", "$start MEASURES ARRAY_AGG(STRUCT(match_row_nu|mber() AS pos)) AS rows", "MATCH_ROW_NUMBER", "MATCH_ROW_NUMBER"),
+        ("bigquery", "$start MEASURES ARRAY_AGG(STRUCT(class|ifier() AS sym))", "CLASSIFIER", "CLASSIFIER"),
+        ("bigquery", "$start MEASURES match_n|", "MATCH_NUMBER", "MATCH_NUMBER("),
+        ("trino", "SELECT m OVER (ORDER BY id MEASURES fir|st(x) AS m ROWS CURRENT ROW PATTERN(A) DEFINE A AS true) FROM t", "FIRST", "FIRST"),
+        ("trino", "SELECT m OVER w FROM t WINDOW w AS (ORDER BY id MEASURES clas|", "CLASSIFIER", "CLASSIFIER("),
+    ] {
+        let r = items_test_request(dialect, sql)
+        assert items_test_top(r, name) && items_find(r, name)?.insert_text == edit
+    }
+    for dialect in ["bigquery", "databricks", "flink", "snowflake", "trino", "oracle"] {
+        assert items_test_top(items_test_request(dialect, "SELECT * FROM t MATCH_REC|"), "MATCH_RECOGNIZE")
+    }
+}
+
+test "pattern variables and subsets qualify the preceding input in nested calls" {
+    let start = "SELECT * FROM users u MATCH_RECOGNIZE (ORDER BY id"
+    assert items_scoped_names("trino", "$start MEASURES FIRST(A.|) AS first_id PATTERN(A) DEFINE A AS TRUE)") == ["email", "id"]
+    assert items_scoped_names("trino", "$start MEASURES FIRST(g.|) AS first_id PATTERN(A B) SUBSET g=(A,B) DEFINE B AS TRUE)") == ["email", "id"]
+    assert items_scoped_names("trino", "$start PATTERN(A B+) DEFINE B AS B.|") == ["email", "id"]
+    assert items_scoped_names("trino", "$start PATTERN(A B+) DEFINE B AS C.|").is_empty()
+    let other = "SELECT * FROM orders a, users u MATCH_RECOGNIZE (PATTERN (A B+) DEFINE B AS A.|)"
+    assert items_scoped_names("trino", other) == ["email", "id"]
+    let pattern = "MATCH_RECOGNIZE (MEASURES FIRST(A.|) AS k PATTERN (A) DEFINE A AS TRUE) m"
+    let join = "JOIN orders a ON a.id=m.k"
+    assert items_scoped_names("trino", "SELECT * FROM users u $pattern $join") == ["email", "id"]
+    assert items_scoped_names("trino", "SELECT * FROM (SELECT id AS uid FROM users) u $pattern $join") == ["uid"]
+    assert items_scoped_names("trino", "WITH u AS (SELECT id AS uid FROM users) SELECT * FROM u $pattern $join") == ["uid"]
+    assert items_scoped_names("trino", "SELECT * FROM (users u JOIN orders o ON u.id=o.id) $pattern") == ["email", "total"]
+    assert items_scoped_names("oracle", "$start PATTERN(\"A.B\" B+) DEFINE B AS \"A.B\".|") == ["email", "id"]
+}
+
+test "pattern functions stay out of aliases, sibling queries and unrelated dialects" {
+    let start = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts"
+    for (dialect, sql, name) in [
+        ("bigquery", "$start MEASURES match_row|", "MATCH_ROW_NUMBER"),
+        ("bigquery", "$start MEASURES clas|", "CLASSIFIER"),
+        ("bigquery", "$start MEASURES SUM(id) AS x PATTERN(A) DEFINE A AS MATch_n|", "MATCH_NUMBER"),
+        ("snowflake", "$start PATTERN(A) DEFINE A AS pre|", "PREV"),
+        ("snowflake", "$start PATTERN(A) DEFINE A AS fir|", "FIRST"),
+        ("snowflake", "$start PATTERN(A) DEFINE A AS class|", "CLASSIFIER"),
+        ("snowflake", "$start PATTERN(A) DEFINE A AS match_s|", "MATCH_SEQUENCE_NUMBER"),
+        ("trino", "SELECT name OVER (ORDER BY id MEASURES match_n|", "MATCH_NUMBER"),
+        ("trino", "$start MEASURES FIRST(id) AS prev|", "PREV"),
+        ("trino", "$start MEASURES (SELECT pre|", "PREV"),
+        ("trino", "$start MEASURES id AS x PATTERN(A pre|", "PREV"),
+        ("trino", "$start MEASURES id AS x PATTERN(A) DEFINE A AS y, pre|", "PREV"),
+        ("trino", "$start PATTERN (x) DEFINE x AS TRUE) WHERE prev|", "PREV"),
+        ("trino", "SELECT my.match_recognize(measures pre|", "PREV"),
+        ("oracle", "SELECT matCH_n| FROM t", "MATCH_NUMBER"),
+        ("flink", "$start PATTERN(A) DEFINE A AS pre|", "PREV"),
+        ("flink", "$start MEASURES class|", "CLASSIFIER"),
+        ("sparksql", "$start MEASURES match_n|", "MATCH_NUMBER"),
+        ("duckdb", "$start MEASURES match_n|", "MATCH_NUMBER"),
+        ("postgres", "$start MEASURES match_n|", "MATCH_NUMBER"),
+    ] {
+        assert (try items_find(items_test_request(dialect, sql), name)).is_err()
+    }
+}

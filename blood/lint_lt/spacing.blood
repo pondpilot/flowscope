@@ -1,10 +1,26 @@
 namespace flowscope
 
-@derive(Copy)
 priv struct LtSpacing {
+    priv styles: Map<str, LtStyle>
+    priv scoped: bool
+    priv local: bool
     priv ignore_templates: bool
+    priv mapped: bool
+    priv protect_calls: bool
+    priv protect_eof: bool
+    priv protect_key: bool
+    priv protect_set: LtPosition
     priv align_alias: bool
-    priv align_columns: bool
+    priv align_alias_operator: bool
+    priv align_relations: bool
+    priv align_types: bool
+    priv align_constraints: bool
+    priv align_operators: bool
+    priv generated_width: bool
+    priv report_alias: bool
+    priv alias_columns: LtSpace
+    priv sign_after: LtSpace
+    priv tilde_after: LtSpace
     priv tabs: bool
     priv tab_size: u64
 }
@@ -13,91 +29,536 @@ priv fn lt_align_before(section: std.json.Value, key: str) -> bool {
     lt_string(lt_field(section, key), "spacing_before").starts_with("align")
 }
 
+// Repeated files and overlapping parser recovery ranges require the
+// document retry. Normal statement slices already cover the source once.
+priv fn lt_local_spacing(doc: LintInput) -> bool {
+    if doc.spans.len() < 2 || (doc.executable.is_empty() && lex_has_executable(doc.sql, doc.dialect)) { return false }
+    let client = (doc.dialect is "mysql" | "mariadb") &&
+        doc.tokens.any { t => lt_delimiter_width(t, doc.dialect) != 0 }
+    for i in 1..doc.spans.len() {
+        if doc.spans[i].start >= doc.spans[i - 1].end { continue }
+        // The MySQL client can submit several ordinary statements
+        // under one custom terminator. Their source ranges coincide.
+        if client && doc.spans[i] == doc.spans[i - 1] { continue }
+        return false
+    }
+    true
+}
+
 priv fn lt_spacing_config(doc: LintInput) -> LtSpacing {
-    let layout = lt_section(doc, "layout.keyword_newline")
+    let layout = lt_layout_types(doc)
+    let styles = lt_space_styles(layout)
+    let alias = lt_field(layout, if lt_align_before(layout, "alias_operator") { "alias_operator" } else { "alias_expression" })
+    let alias_spacing = lt_string(alias, "spacing_before")
+    let within = lt_string(alias, "align_within")
     let indent = lint_options(doc, "indentation")
     let rules = lint_options(doc, "rules")
     let unit = lt_field(indent, "indent_unit").as_str() ?? lt_string(rules, "indent_unit")
     let size = lt_field(indent, "tab_space_size").as_u64() ?? (lt_field(rules, "tab_space_size").as_u64() ?? 4)
+    let call = (styles.lookup("function_contents") ?? LtStyle {}).before ?? .Join
+    let paren = (styles.lookup("start_bracket") ?? LtStyle {}).before ?? call
+    let after = (styles.lookup("statement_terminator") ?? LtStyle {}).after ?? .Single
+    let eof = (styles.lookup("end_of_file") ?? LtStyle {}).before ?? .Tight
+    let set = styles.lookup("set_operator") ?? LtStyle {}
     LtSpacing {
+        scoped: lt_scoped_styles(styles)
+        local: lt_local_spacing(doc)
+        protect_calls: (paren is .Single | .Inline) && !lint_disabled(doc.config).contains("LINT_LT_006")
+        protect_eof: (lt_strip_breaks(after) || lt_strip_breaks(eof)) && !lint_disabled(doc.config).contains("LINT_LT_012")
+        protect_key: doc.dialect == "duckdb" && !lint_disabled(doc.config).contains("LINT_LT_008")
+        protect_set: if (lt_strip_breaks(set.before ?? .Single) || lt_strip_breaks(set.after ?? .Single)) &&
+            !lint_disabled(doc.config).contains("LINT_LT_011") {
+            lt_positions(doc).set_operator
+        } else { LtPosition { leading: false } }
+        mapped: doc.dialect != "generic" && doc.source_map.track && !doc.source_map.parameters && doc.rendered_sql.is_some()
         ignore_templates: lt_field(lint_options(doc, "core"), "ignore_templated_areas").as_bool() ?? true
         align_alias: lt_align_before(layout, "alias_expression")
-        align_columns: lt_align_before(layout, "data_type") || lt_align_before(layout, "column_constraint_segment")
+        align_alias_operator: lt_align_before(layout, "alias_operator")
+        align_relations: within == "select_statement" || alias_spacing.contains(":select_statement")
+        align_types: lt_align_before(layout, "data_type")
+        align_constraints: lt_align_before(layout, "column_constraint_segment")
+        align_operators: lt_align_before(layout, "binary_operator")
+        generated_width: lt_string(alias, "alignment_coordinate_space") == "templated" || alias_spacing.ends_with(":templated")
+        report_alias: within.is_empty() && alias_spacing == "align"
+        alias_columns: (styles.lookup("alias_column_list") ?? LtStyle {}).before ?? .Tight
+        sign_after: (styles.lookup("sign_indicator") ?? LtStyle {}).after ?? .Join
+        tilde_after: (styles.lookup("tilde") ?? LtStyle {}).after ?? .Join
+        styles: move styles
         tabs: lower(unit) == "tab"
-        tab_size: std.num.max(size, 1)
+        tab_size: std.num.clamp(size, 1, 4096)
     }
 }
 
 priv struct LtGap {
     priv span: Span
     priv replacement: Option<str> = .None
+    priv kind: LtGapKind = .Normal
 }
 
 priv fn lt_gap(start: u64, end: u64, replacement: str) -> LtGap {
     LtGap { span: Span { start, end }, replacement: .Some(replacement.clone()) }
 }
 
-priv fn lt_spacing(doc: LintInput, st: LtStatement, config: LtSpacing, mut issues: Vec<Issue>) {
+priv fn lt_withhold_space(mut gap: LtGap) {
+    if gap.kind is .Normal && gap.replacement is .Some(text) && text.is_empty() { gap.kind = .UnsafeJoin }
+    gap.replacement = .None
+}
+
+// An insertion edits an empty gap but diagnoses the next raw segment.
+// The token index can already be past a national string whose prefix
+// and contents are distinct segments in the selected dialect.
+priv fn lt_gap_anchor(doc: LintInput, span: Span, index: u64) -> Span {
+    if span.start != span.end || doc.dialect == "generic" { return span }
+    if index > 0 && doc.tokens[index - 1].end > span.start {
+        let prev = doc.tokens[index - 1]
+        if prev.kind == "operator" || (span.start == prev.start + 1 && lt_unicode_prefix(prev, doc.dialect)) {
+            return Span { start: span.start, end: span.start + 1 }
+        }
+        return Span { start: span.start, end: doc.tokens[index - 1].end }
+    }
+    if index >= doc.tokens.len() || doc.tokens[index].start != span.start { return span }
+    let next = doc.tokens[index]
+    if (next.text == ">>" && val_spark_unsigned_shift(doc.tokens, index, doc.dialect)) ||
+        lt_split_like(doc.tokens, index, doc.dialect) {
+        return Span { start: next.start, end: doc.tokens[index + 1].end }
+    }
+    if doc.dialect == "mssql" && lt_mssql_unit(doc.tokens, index) && next.end == doc.tokens[index + 1].start {
+        return Span { start: next.start, end: doc.tokens[index + 1].end }
+    }
+    if (doc.dialect == "vertica" && next.text == "::" && val_at(doc.tokens, index + 1) == "!") ||
+        ((doc.dialect is "databricks" | "sparksql") && next.text == "?" && val_at(doc.tokens, index + 1) == "::") {
+        if next.end == doc.tokens[index + 1].start { return Span { start: next.start, end: doc.tokens[index + 1].end } }
+    }
+    if lt_mysql_boolean(next.text, doc.dialect) || lt_atomic_comparison(next.text, doc.dialect) {
+        return next.span()
+    }
+    if (next.text is "||" | "&&" | "&<" | "&>" | "-|-" | "<<" | ">>") ||
+        (lt_comparison(next.text, doc.dialect) && next.text != "^@") {
+        return Span { start: span.start, end: span.start + 1 }
+    }
+    next.span()
+}
+
+// MySQL clients emit both command lines and custom separators as batch
+// tokens. A word separator must remain detached from the preceding name.
+priv fn lt_terminator(t: Token, dialect: str) -> bool {
+    if t.text == ";" { return true }
+    if t.kind != "batch" || !(dialect is "mysql" | "mariadb") { return false }
+    if t.text is r"\g" | r"\G" { return true }
+    for i in 0..t.text.len() {
+        let b = t.text.byte(i)
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' ||
+            std.text.is_ascii_space(b) || b >= 128 { return false }
+    }
+    !t.text.is_empty()
+}
+
+priv fn lt_delimiter_argument(t: Token, dialect: str, mut gaps: Vec<LtGap>) {
+    let width = lt_delimiter_width(t, dialect)
+    if width == 0 { return }
+    let end = lt_skip_inline(t.text, width)
+    if t.text[width..end] != " " && end < t.text.len() {
+        let gap = lt_gap(t.start + width, t.start + end, " ")
+        gap.kind = .DelimiterArgument
+        gaps.push(move gap)
+    }
+}
+
+priv fn lt_separator_gap(sql: str, a: Token, following: [Token], dialect: str, config: LtSpacing, mut gaps: Vec<LtGap>) {
+    let b = following[0]
+    if a.kind == "copy_data" || b.kind == "copy_data" { return }
+    // Template edges are measured in the rendered statement. The
+    // opening brace of a control or print is not itself a statement.
+    if config.mapped && (sql.matches_at(b.start, "{%") || sql.matches_at(b.start, "{{")) { return }
+    if b.kind == "batch" { lt_delimiter_argument(b, dialect, mut gaps) }
+    let before = lt_terminator(b, dialect)
+    let after = lt_terminator(a, dialect)
+    if (!before && !after) || (a.kind == "batch" && !after && lt_delimiter_width(a, dialect) == 0) ||
+        (b.kind == "batch" && !before) { return }
+    let gap = sql[a.end..b.start]
+    if !lt_whitespace(gap) { return }
+    let separator = config.styles.lookup("statement_terminator") ?? LtStyle {}
+    let left: LtSpace = if after && a.text == ";" { separator.after ?? .Single } else { .Single }
+    let right: LtSpace = if before { separator.before ?? .Tight }
+        else if b.text == ")" && a.depth > b.depth { .Tight }
+        else if after && b.kind == "word" && config.styles.lookup("keyword") is .Some(keyword) &&
+            lt_style_keyword(following, 0, dialect, LtNameContext {}) { keyword.before ?? .Single }
+        else { .Single }
+    let expected = lt_combine_space(left, right)
+    if expected is .Skip { return }
+    let desired = if expected is .Tight | .Join { "" } else { " " }
+    if gap.contains("\n") && lt_strip_breaks(expected) {
+        lt_inline_gaps(sql, a.end, b.start, expected, mut gaps)
+    } else if !(expected is .KeepInline) && gap != desired && !lt_newline(gap) {
+        gaps.push(lt_gap(a.end, b.start, desired))
+    }
+}
+
+// Statement spans exclude their terminator and may omit any number of
+// empty statements. Visit each gap through the next statement's first
+// token once. Never reinterpret skipped SQL as interstatement trivia.
+priv fn lt_statement_tail(doc: LintInput, st: LtStatement, end: u64, limit: u64, config: LtSpacing, mut gaps: Vec<LtGap>) {
+    if st.limit == 0 || st.limit > doc.tokens.len() || limit < end { return }
+    let i = st.limit
+    while i < doc.tokens.len() && doc.tokens[i].start <= limit {
+        let token = doc.tokens[i]
+        if token.start < limit && token.upper != ";" &&
+            !(doc.dialect == "mssql" && token.word("GO") && doc.tokens[i - 1].text == ";") { return }
+        lt_separator_gap(doc.sql, doc.tokens[i - 1], doc.tokens.view_of()[i..], doc.dialect, config, mut gaps)
+        i += 1
+    }
+    if end < limit { lt_trailing_spaces(doc, end, limit, mut gaps) }
+    if i == doc.tokens.len() && limit == doc.sql.len() &&
+        (lt_strip_breaks((config.styles.lookup("end_of_file") ?? LtStyle {}).before ?? .Tight) ||
+        (doc.tokens[i - 1].text == ";" &&
+            lt_strip_breaks((config.styles.lookup("statement_terminator") ?? LtStyle {}).after ?? .Single))) {
+        let at = doc.tokens[i - 1].end
+        if at < limit && lt_whitespace(doc.sql[at..]) && doc.sql[at..].contains("\n") {
+            let first = gaps.len()
+            lt_inline_gaps(doc.sql, at, limit, .Join, mut gaps)
+            // If LT12 is enabled, give it ownership of the final newline.
+            if config.protect_eof {
+                for j in first..gaps.len() {
+                    if gaps[j].kind is .InlineBreak { gaps[j].replacement = .None }
+                }
+            }
+        }
+    }
+}
+
+// Before the first code token, LT01 normalizes an existing inline gap.
+// It never inserts one. LT13 can separately remove the entire prefix.
+priv fn lt_initial_space(doc: LintInput, config: LtSpacing, mut issues: Vec<Issue>) {
+    if doc.dialect == "generic" || doc.tokenizer_fallback || doc.tokens.is_empty() { return }
+    let first = doc.tokens[0]
+    if first.start == 0 || lt_skip_inline(doc.sql, 0) != first.start ||
+        (doc.spans.is_empty() && !lt_empty_delimiters(doc)) { return }
+    if doc.is_templated {
+        if doc.sql.byte(first.start) == '{' {
+            // A complete print can supply the first SQL token. Retain
+            // the source edge only when its prefix is exactly literal.
+            if !config.mapped || !doc.sql.matches_at(first.start, "{{") || doc.source_map.tags.is_empty() { return }
+            let tag = doc.source_map.tags[0]
+            let .Some(sql) = doc.rendered_sql else { return }
+            if tag.source.start != first.start || tag.rendered.start != first.start || tag.copies != 1 ||
+                sql.len() <= first.start || sql[..first.start] != doc.sql[..first.start] { return }
+            let tokens = lex(sql, doc.dialect)
+            if tokens.is_empty() { return }
+            let printed = tokens[0].start == first.start && tokens[0].end <= tag.rendered.end
+            let mixed = tokens[0].start > first.start && lt_skip_inline(sql, first.start) == tokens[0].start &&
+                (lint_contiguous_source(doc.source_map, Span { start: 0, end: tokens[0].end }).is_some() ||
+                lt_after_trimmed_print(doc.source_map, doc.sql, Span { start: 0, end: tokens[0].start }))
+            // Only the literal prefix of a mixed gap is visible.
+            if printed || mixed { lt_initial_gap(sql, tokens, doc.dialect, config, first.start, mut issues) }
+            return
+        }
+        if doc.source_map.track && doc.rendered_sql.is_none() {
+            let source = lint_contiguous_source(doc.source_map, Span { start: 0, end: first.end })
+            let gap = Span { start: 0, end: first.start }
+            if !(source is .Some(span) && span.start == 0) && !(doc.source_sql is .Some(raw) &&
+                (lt_after_trimmed_print(doc.source_map, raw, gap) || lt_trimmed_padding(doc.source_map, raw, gap))) { return }
+        }
+    }
+    lt_initial_gap(doc.sql, doc.tokens, doc.dialect, config, first.start, mut issues)
+}
+
+priv fn lt_initial_gap(sql: str, tokens: [Token], dialect: str, config: LtSpacing, end: u64, mut issues: Vec<Issue>) {
+    let first = tokens[0]
+    let command = first.kind == "batch" && (dialect_family(dialect) == "mssql" || lt_delimiter_width(first, dialect) == 9)
+    if first.kind == "batch" && !command { return }
+    let before = if first.text == ";" {
+        (config.styles.lookup("statement_terminator") ?? LtStyle {}).before ?? .Tight
+    } else if command { (config.styles.lookup("keyword") ?? LtStyle {}).before ?? .Single }
+    else { lt_style_side(tokens, 0, dialect, LtNameContext {}, config, true, false) ?? .Single }
+    if before is .Skip | .KeepInline { return }
+    let replacement = if before is .Tight | .Join { "" } else { " " }
+    if sql[..end] == replacement { return }
+    let gap = lt_gap(0, end, replacement)
+    let message = lt_gap_description(sql, tokens, dialect, gap, 0)
+    let edits: Vec<IssuePatchEdit> = if end == first.start { [lt_edit(0, end, replacement)] } else { [] }
+    issues.push(lt_issue("LINT_LT_001", message, 0, .Some(gap.span), move edits))
+}
+
+priv fn lt_spacing_document(doc: LintInput, statements: [LtStatement], mut issues: Vec<Issue>) {
+    let spacing = lt_spacing_config(doc)
+    lt_initial_space(doc, spacing, mut issues)
+    let brackets: Vec<Span> = []
+    let edges = lt_template_edges(doc, spacing, mut brackets)
+    let calls: Map<u64, LtBracketGap> = []
+    if doc.source_map.track && !doc.source_map.parameters && doc.rendered_sql.is_none() &&
+        doc.source_sql is .Some(raw) {
+        calls = lt_template_brackets(raw, doc.sql, doc.tokens, doc.dialect, doc.source_map, false, mut brackets)
+    }
+    if spacing.mapped && doc.sql.contains("{#") {
+        let comments = lt_template_comments(doc.sql)
+        if !comments.is_empty() {
+            let source = lt_comment_input(doc, comments)
+            for st in lt_statements(source) {
+                if !st.failed { lt_spacing(source, st, spacing, edges, brackets, calls, mut issues) }
+            }
+            return
+        }
+    }
+    for st in statements {
+        if !st.failed { lt_spacing(doc, st, spacing, edges, brackets, calls, mut issues) }
+    }
+}
+
+priv fn lt_spacing(doc: LintInput, st: LtStatement, config: LtSpacing, edges: [LtTemplateEdge],
+                   brackets: [Span], calls: Map<u64, LtBracketGap>, mut issues: Vec<Issue>) {
     let sql = doc.sql
+    // Coincident MySQL ranges refer to one client submission. Diagnose
+    // that text once, including the gap before its custom terminator.
+    if config.local && st.index > 0 && doc.spans[st.index] == doc.spans[st.index - 1] { return }
     // Adjacent copies of the same file restart at byte zero. The next
     // statement can limit trailing whitespace, never shorten this one.
     let end = st.end
-    let limit = if st.index + 1 < doc.spans.len() { doc.spans[st.index + 1].start } else { sql.len() }
+    let next = st.index + 1
+    while config.local && next < doc.spans.len() && doc.spans[next] == doc.spans[st.index] { next += 1 }
+    let limit = if next < doc.spans.len() { doc.spans[next].start } else { sql.len() }
     while end < limit && lt_inline(sql.byte(end)) { end += 1 }
     if end < limit && sql.byte(end) == '\r' { end += 1 }
     if end < limit && sql.byte(end) == '\n' { end += 1 }
     let gaps: Vec<LtGap> = []
-    lt_collect_spaces(doc, doc.tokens.view_of()[st.first..st.limit], st.start, end, config, mut gaps)
+    let start: u64 = if st.index == 0 && !doc.tokenizer_fallback { 0 } else { st.start }
+    let first: u64 = if start == 0 { 0 } else { st.first }
+    lt_collect_spaces(doc, doc.tokens.view_of()[first..st.limit], start, end, config, mut gaps)
 
-    // The parser may have recognized only the beginning of the source. The
-    // first statement also checks the full text and merges fixes by span.
-    // Both passes already return absolute source offsets.
-    if !doc.tokenizer_fallback && st.index == 0 && ((st.start == 0 && end < sql.len() && !lt_whitespace(sql[end..]) &&
+    // A whole-source recovery pass must not override a later statement's
+    // alignment. For complete statements only check their trailing trivia.
+    // Repeated input and executable comments retain the document
+    // pass because their source ranges can differ from the token stream.
+    let local = config.local
+    if !doc.tokenizer_fallback && doc.dialect != "generic" && (local || doc.spans.len() == 1) {
+        lt_statement_tail(doc, st, end, limit, config, mut gaps)
+    } else if !doc.tokenizer_fallback && local && st.limit < doc.tokens.len() && doc.tokens[st.limit].text == ";" {
+        let after = doc.tokens[st.limit].end
+        if after <= limit {
+            lt_trailing_spaces(doc, after, limit, mut gaps)
+            if st.limit + 1 < doc.tokens.len() && doc.tokens[st.limit + 1].start == limit &&
+                doc.tokens[st.limit + 1].upper != ";" && lt_whitespace(sql[after..limit]) &&
+                !lt_newline(sql[after..limit]) && sql[after..limit] != " " {
+                gaps.push(lt_gap(after, limit, " "))
+            }
+        }
+    }
+    if !doc.tokenizer_fallback && !local && st.index == 0 && ((st.start == 0 && end < sql.len() && !lt_whitespace(sql[end..]) &&
         !sql[..end].trim_end_view().ends_with(";")) ||
         ((st.start > 0 || end < sql.len()) && lt_template(sql))) {
         lt_collect_spaces(doc, doc.tokens, 0, sql.len(), config, mut gaps)
+    }
+    if !brackets.is_empty() {
+        gaps.retain { gap =>
+            let at = brackets.partition_point { span => span.end < gap.span.end }
+            at == brackets.len() || brackets[at].start > gap.span.start
+        }
+    }
+    if !calls.is_empty() {
+        // Drop invisible breaks before reconciling trailing whitespace.
+        // A line before an erased tag can still have its own padding.
+        let visible: Vec<LtGap> = []
+        for gap in move gaps {
+            let right = doc.tokens.view_of().partition_point { t => t.start < gap.span.end }
+            match lt_call_gap(calls.lookup(right), gap) {
+                .Ignore => continue,
+                .Report => gap.replacement = .None,
+                .Visible => (),
+            }
+            visible.push(move gap)
+        }
+        gaps = move visible
+    }
+    let dependent: Vec<LtDependent> = []
+    let edge = edges.partition_point { item => item.gap.span.start < start }
+    // A print can supply an entire following statement. Its leading
+    // literal gap belongs to the preceding terminator's source range.
+    let edge_limit = if local || doc.spans.len() == 1 { std.num.max(end, limit) } else { end }
+    for i in edge..edges.len() {
+        let span = edges[i].gap.span
+        if span.start >= edge_limit { break }
+        if edges[i].message.is_none() {
+            // A printed value is not itself a diagnostic anchor with
+            // ignore_templated_areas. Fix its literal boundary only as
+            // part of an existing change to the preceding token's gap.
+            let token = doc.tokens.view_of().partition_point { t => t.end < span.start }
+            if token < st.limit && doc.tokens[token].end == span.start && edges[i].gap.replacement is .Some(text) {
+                dependent.push(LtDependent { trigger: doc.tokens[token].start, edit: lt_edit(span.start, span.end, text) })
+            }
+            continue
+        }
+        gaps.push(edges[i].gap.clone())
+    }
+    // Inline policies join the two lines before normalizing horizontal
+    // space. A separate trailing-whitespace deletion would conflict.
+    if (gaps.any { gap => gap.kind is .InlineBreak }) {
+        let breaks: Set<u64> = []
+        for gap in gaps {
+            if gap.kind is .InlineBreak { let _ = breaks.insert(gap.span.start) }
+        }
+        gaps.retain { gap => !(gap.kind is .Trailing) || !breaks.contains(gap.span.end) }
+    }
+    let prior = issues.len()
+    if config.align_alias || config.align_alias_operator || config.align_types ||
+        config.align_constraints || config.align_operators {
+        lt_alignment(doc, doc.tokens.view_of()[first..st.limit], start, end, config, mut gaps, mut dependent)
+    }
+    let covered = config.mapped && doc.template_regions.track
+    if covered {
+        gaps.retain { gap =>
+            lt_visible_gap(doc.template_regions, gap.span, gap.kind is .Trailing && gap.replacement.is_none())
+        }
+        dependent.retain { change => lt_visible_gap(doc.template_regions, change.edit.span) }
     }
     gaps.sort_by { a, b =>
         if a.span.start == b.span.start { a.span.end.cmp(b.span.end) } else { a.span.start.cmp(b.span.start) }
     }
     let i: u64 = 0
+    let token = first
+    let labels = doc.tokens.view_of()[first..]
+    let setting = lt_sql_setting(labels, doc.dialect)
+    let context = LtNameContext {}
+    let groups: Vec<LtNameContext> = []
     while i < gaps.len() {
         let span = gaps[i].span
+        while token < doc.tokens.len() && doc.tokens[token].start < span.end {
+            if doc.dialect != "generic" { lt_name_context(labels, token - first, doc.dialect, mut context, mut groups) }
+            token += 1
+        }
+        while edge < edges.len() && edges[edge].gap.span.start < span.start { edge += 1 }
+        let mapped = edge < edges.len() && edges[edge].gap.span == span && gaps[i].kind is .Normal
+        let rendered = doc.source_map.track && !doc.source_map.parameters && doc.rendered_sql.is_none()
+        let trailing = gaps[i].kind is .Trailing && rendered
+        let crosses = rendered && !trailing &&
+            lt_crosses_empty_tag(doc.source_map, span, doc.tokens, token, sql.len())
+        let trimmed = crosses && (gaps[i].kind is .Normal | .Duplicate) && doc.source_sql is .Some(raw) &&
+            lt_after_trimmed_print(doc.source_map, raw, span)
+        let generated = crosses && !config.ignore_templates && (gaps[i].kind is .Normal | .Duplicate) && doc.source_sql is .Some(raw) &&
+            lt_trimmed_padding(doc.source_map, raw, span)
+        if (mapped && edges[edge].message.is_none()) ||
+            (crosses && !trimmed && !generated && !(gaps[i].kind is .InlineBreak && token < doc.tokens.len() && doc.tokens[token].text == "(")) {
+            i += 1
+            continue
+        }
+        if covered && token > first && token < doc.tokens.len() && doc.tokens[token].text == "(" &&
+            doc.template_regions.brackets.lookup(doc.tokens[token - 1].start) is .Some(entry) && entry is .Some(role) {
+            context.branch = .Some((doc.tokens[token - 1].start, role))
+        }
+        let message = if doc.dialect == "generic" { "Inappropriate spacing found." }
+            else if mapped && edges[edge].message is .Some(text) { text.clone() }
+            else { lt_gap_description(sql, labels, doc.dialect, gaps[i], token - first, context, setting) }
+        // A nonempty prefix merged into one print is split during
+        // projection. Retain its rendered requirement until then. Neither
+        // half of this mixed whitespace token is a source edit.
+        let split = trimmed && span.start < span.end && doc.dialect != "generic"
         let edits: Vec<IssuePatchEdit> = []
         while i < gaps.len() && gaps[i].span == span {
-            if gaps[i].replacement is .Some(text) {
+            if (!crosses || split) && gaps[i].replacement is .Some(text) {
                 let edit = lt_edit(span.start, span.end, text)
                 if !edits.contains(edit) { edits.push(move edit) }
             }
             i += 1
         }
-        issues.push(lt_issue("LINT_LT_001", "Inappropriate spacing found.", st.index, .Some(span), move edits))
+        let anchor = lt_gap_anchor(doc, span, token)
+        if span.start == span.end && setting.file_end > 0 && token == first + setting.file_start {
+            anchor.end = labels[setting.file_end - 1].end
+        }
+        issues.push(lt_issue("LINT_LT_001", message, st.index, .Some(anchor), move edits))
+    }
+    lt_attach_dependents(doc, prior, move dependent, mut issues, covered)
+}
+
+// Rendering can join two independent literal ranges, of which
+// only the last can end the physical line.
+priv fn lt_rendered_padding(doc: LintInput, start: u64, stop: u64) -> u64 {
+    let map = doc.source_map
+    let tail = Span { start: stop - 1, end: stop }
+    let .Some(literal) = lint_literal_at(map, tail) else { return start }
+    // A comment or branch separator can join padding from two
+    // literals. A generated prefix instead belongs to the whole run.
+    let edge = literal.rendered.start
+    if edge > start {
+        if lint_literal_at(map, Span { start: edge - 1, end: edge }).is_some() { return edge }
+        if lint_output_at(map, edge - 1) is .Some(output) &&
+            map.tags[output.tag].source.end < literal.source_start {
+            let first = output
+            while first.rendered.start > start {
+                let .Some(prev) = lint_output_at(map, first.rendered.start - 1) else { break }
+                if map.tags[prev.tag].source.end != map.tags[first.tag].source.start { break }
+                first = prev
+            }
+            return std.num.max(start, first.rendered.start)
+        }
+    }
+    start
+}
+
+priv fn lt_trailing_spaces(doc: LintInput, start: u64, end: u64, mut gaps: Vec<LtGap>) {
+    let sql = doc.sql
+    let body = sql[start..end]
+    if body.contains(" \n") || body.contains("\t\n") || body.contains(" \r\n") || body.contains("\t\r\n") ||
+        (end > start && lt_inline(sql.byte(end - 1))) {
+        let templates = lt_template_spans(sql, start, end)
+        let tag: u64 = 0
+        lt_whitespace_spans(doc, start, end) { span, editable =>
+            let line = span.start
+            while line < span.end {
+                let last = std.bytes.find_byte(sql, line, span.end, '\n')
+                // A statement boundary is not the end of a line. Its
+                // separator is checked against both adjacent tokens.
+                if last == span.end && (last != end || (end < sql.len() &&
+                    (!(doc.dialect == "generic" || doc.tokenizer_fallback) || sql.byte(end) != ';'))) { break }
+                let stop = if last > line && sql.byte(last - 1) == '\r' { last - 1 } else { last }
+                let trimmed = lt_before_inline(sql, stop, line)
+                if trimmed < stop && doc.source_map.track && !doc.source_map.parameters && doc.rendered_sql.is_none() {
+                    trimmed = lt_rendered_padding(doc, trimmed, stop)
+                }
+                while tag < templates.len() && templates[tag].end <= trimmed { tag += 1 }
+                if trimmed < stop && (tag == templates.len() || templates[tag].start >= stop) {
+                    let gap = lt_gap(trimmed, stop, "")
+                    gap.kind = .Trailing
+                    if !editable { gap.replacement = .None }
+                    gaps.push(move gap)
+                }
+                line = last + 1
+            }
+        }
     }
 }
 
 priv fn lt_collect_spaces(doc: LintInput, tokens: [Token], start: u64, end: u64, config: LtSpacing, mut gaps: Vec<LtGap>) {
     let sql = doc.sql
-    let body = sql[start..end]
-    if body.contains(" \n") || body.contains("\t\n") || (end > start && lt_inline(sql.byte(end - 1))) {
-        lt_whitespace_spans(doc, start, end) { span =>
-            let line = span.start
-            while line < span.end {
-                let last = std.bytes.find_byte(sql, line, span.end, '\n')
-                if last == span.end && last != end { break }
-                let trimmed = lt_before_inline(sql, last, line)
-                if trimmed < last { gaps.push(lt_gap(trimmed, last, "")) }
-                line = last + 1
-            }
-        }
-    }
+    lt_trailing_spaces(doc, start, end, mut gaps)
     let templates = lt_template_spans(sql, start, end)
-    lt_space_pairs(sql, tokens, doc.dialect, templates, mut gaps)
+    lt_space_pairs(sql, tokens, doc.dialect, templates, config, mut gaps, doc.template_regions.brackets)
     if !config.ignore_templates {
-        for template in templates { lt_template_spacing(sql, template, doc.dialect, mut gaps) }
+        for template in templates { lt_template_spacing(sql, template, doc.dialect, config, mut gaps) }
     }
-    if config.align_alias || config.align_columns {
-        lt_alignment(body, start, config, mut gaps)
+}
+
+// A closing delimiter inside a quoted Jinja argument or a dictionary
+// belongs to the expression. Keep the entire tag opaque to layout rules.
+priv fn lt_template_end(sql: str, first: u64, end: u64, close: str) -> u64 {
+    if close == "#}" { return std.num.min((sql[..end].find_from(close, first) ?? end) + 2, end) }
+    let quote: u8 = 0
+    let braces: u64 = 0
+    let i = first
+    while i + 1 < end {
+        let ch = sql.byte(i)
+        if quote != 0 {
+            if ch == '\\' { i += 1 }
+            else if ch == quote { quote = 0 }
+        } else if ch == '\'' || ch == '"' {
+            quote = ch
+        } else if ch == '{' {
+            braces += 1
+        } else if ch == '}' && braces > 0 {
+            braces -= 1
+        } else if ch == close.byte(0) && sql.byte(i + 1) == '}' {
+            return i + 2
+        }
+        i += 1
     }
+    end
 }
 
 priv fn lt_template_spans(sql: str, start: u64, end: u64) -> Vec<Span> {
@@ -117,7 +578,7 @@ priv fn lt_template_spans(sql: str, start: u64, end: u64) -> Vec<Span> {
                 continue
             },
         }
-        let stop = std.num.min((sql.find_from(close, i + 2) ?? end) + 2, end)
+        let stop = lt_template_end(sql, i + 2, end, close)
         spans.push(Span { start: i, end: stop })
         i = stop
     }
@@ -126,7 +587,7 @@ priv fn lt_template_spans(sql: str, start: u64, end: u64) -> Vec<Span> {
 
 // Quoted SQL inside a template is checked in isolation. Its spans can be
 // reported, but rewriting the source would change the generated SQL.
-priv fn lt_template_spacing(sql: str, span: Span, dialect: str, mut gaps: Vec<LtGap>) {
+priv fn lt_template_spacing(sql: str, span: Span, dialect: str, config: LtSpacing, mut gaps: Vec<LtGap>) {
     let i = span.start
     while i < span.end {
         let quote = sql.byte(i)
@@ -141,7 +602,7 @@ priv fn lt_template_spacing(sql: str, span: Span, dialect: str, mut gaps: Vec<Lt
         let content = sql[start..i]
         let inner: Vec<LtGap> = []
         let tokens = lex(content, dialect)
-        if !lex_failed(tokens, dialect) { lt_space_pairs(content, tokens, dialect, [], mut inner) }
+        if !lex_failed(tokens, dialect) { lt_space_pairs(content, tokens, dialect, [], config, mut inner) }
         for gap in inner {
             if gap.span.start < gap.span.end {
                 gaps.push(LtGap { span: Span { start: start + gap.span.start, end: start + gap.span.end } })
@@ -151,65 +612,343 @@ priv fn lt_template_spacing(sql: str, span: Span, dialect: str, mut gaps: Vec<Lt
     }
 }
 
-priv fn lt_angle(tokens: [Token], i: u64, mut depth: u64) -> bool {
-    match tokens[i].text {
-        "<" if tokens[i - 1].word("ARRAY") || tokens[i - 1].word("STRUCT") ||
-            tokens[i - 1].word("MAP") => depth += 1,
-        ">" if depth > 0 => depth -= 1,
-        ">>" if depth >= 2 => depth -= 2,
-        _ => return false,
+// Once newlines are removed, SQLFluff applies the horizontal policy to
+// the first whitespace run and treats later runs as duplicates. Keep CRLF
+// together and emit disjoint edits even across multiple blank lines.
+priv fn lt_inline_gaps(sql: str, start: u64, end: u64, mode: LtSpace, mut gaps: Vec<LtGap>) {
+    let line = start
+    let desired = if mode is .Inline { " " } else { "" }
+    let found = false
+    let remaining: u64 = 1024
+    while line < end && remaining > 0 {
+        let lf = std.bytes.find_byte(sql, line, end, '\n')
+        let at = if lf < end && lf > line && sql.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+        if line < at {
+            if found {
+                let duplicate = lt_gap(line, at, "")
+                duplicate.kind = .Duplicate
+                gaps.push(move duplicate)
+            } else if !(mode is .KeepInline) && sql[line..at] != desired {
+                let padding = lt_gap(line, at, desired)
+                if end == sql.len() { padding.kind = .EndPadding }
+                gaps.push(move padding)
+            }
+            found = true
+        }
+        if lf == end { break }
+        let newline = lt_gap(at, lf + 1, "")
+        newline.kind = .InlineBreak
+        gaps.push(move newline)
+        line = lf + 1
+        remaining -= 1
     }
-    true
+    if !found && mode is .Inline && line == end { gaps.push(lt_gap(end, end, desired)) }
 }
 
-priv fn lt_space_pairs(sql: str, tokens: [Token], dialect: str, templates: [Span], mut gaps: Vec<LtGap>) {
-    let angles = dialect == "bigquery" || dialect == "hive" || dialect == "databricks"
-    let angle_depth: u64 = 0
-    let angle = false
-    let pattern = false
-    let pattern_end: u64 = 0
-    let path_end: u64 = 0
-    let template: u64 = 0
-    if dialect != "mssql" {
-        for token in tokens {
-            if token.kind != "string" || !token.upper.starts_with("N'") || token.text.len() < 3 { continue }
-            while template < templates.len() && templates[template].end <= token.start { template += 1 }
-            if template < templates.len() && templates[template].start < token.end { continue }
-            gaps.push(lt_gap(token.start, token.end, "${token.text[..1]} ${token.text[1..]}"))
-        }
-        template = 0
+// Most grammars require a gap after a wildcard and before the next
+// clause, even though *FROM lexes as two tokens. Reject that reflow
+// whether LT01 or a keyword move proposes it.
+priv fn lt_requires_wildcard_gap(tokens: [Token], i: u64, dialect: str) -> bool {
+    i > 0 && i < tokens.len() && tokens[i - 1].text == "*" && tokens[i].kind == "word" &&
+        lt_target_boundary(tokens[i]) && (i == 1 || !lt_infix_operator(tokens, i - 1, dialect)) &&
+        dialect != "bigquery" && dialect_family(dialect) != "mssql" &&
+        !(tokens[i].word("EXCEPT") && val_at(tokens, i + 1) == "(")
+}
+
+priv fn lt_space_pairs(sql: str, tokens: [Token], dialect: str, templates: [Span], config: LtSpacing,
+                       mut gaps: Vec<LtGap>, branches: Map<u64, Option<LtBracketRole>> = []) {
+    // psql owns the entire backslash command, including the column
+    // separator after its table name. Server-side COPY still uses SQL.
+    let copy_end: u64 = 0
+    if dialect == "postgres" && val_at(tokens, 0) == "\\" && val_at(tokens, 1) == "COPY" &&
+        tokens[0].end == tokens[1].start {
+        while copy_end < tokens.len() && tokens[copy_end].upper != ";" { copy_end += 1 }
+        if copy_end == tokens.len() { return }
     }
+    if !tokens.is_empty() && tokens[0].kind == "batch" { lt_delimiter_argument(tokens[0], dialect, mut gaps) }
+    let setting = lt_sql_setting(tokens, dialect)
+    let definition = false
+    let types = LtAngleRange {}
+    let angles = LtAngles {}
+    let cte_open: u64 = 0
+    let cte_end: u64 = 0
+    let cte_style = (config.styles.lookup("common_table_expression") ?? LtStyle {}).within ?? .Inline
+    let set_style = config.styles.lookup("set_operator")
+    let operands = lt_expression_calls(tokens, dialect, config)
+    let set_start: u64 = 0
+    let set_end: u64 = 0
+    let angle = false
+    let pattern_end: u64 = 0
+    let tuple_end: u64 = 0
+    let version_end: u64 = 0
+    let symbol_end: u64 = 0
+    let paths = lt_compact_paths(tokens, dialect)
+    let roles = lt_reference_roles(tokens, dialect, config.styles)
+    let reference = LtReference {}
+    let first_gap = gaps.len()
+    let invalid_wildcard = false
+    let context = LtNameContext {}
+    let groups: Vec<LtNameContext> = []
+    let position: u64 = 0
+    let template: u64 = 0
+    for token in tokens[copy_end..] {
+        if token.text.len() < 3 || (token.kind != "string" &&
+            !(token.kind == "quoted" && lt_unicode_prefix(token, dialect))) { continue }
+        while template < templates.len() && templates[template].end <= token.start { template += 1 }
+        if template < templates.len() && templates[template].start < token.end { continue }
+        lt_literal_prefix(token, dialect, mut gaps)
+    }
+    template = 0
     for i in 1..tokens.len() {
+        if i <= copy_end { continue }
         let a = tokens[i - 1]
         let b = tokens[i]
-        if i > path_end && (dialect is "snowflake" | "bigquery") {
-            path_end = lt_compact_path_end(tokens, i - 1, dialect)
+        if dialect != "generic" || config.scoped { lt_name_context(tokens, i - 1, dialect, mut context, mut groups) }
+        if !branches.is_empty() && b.text == "(" && branches.lookup(a.start) is .Some(entry) {
+            let .Some(role) = entry else { continue }
+            context.branch = .Some((a.start, role))
         }
-        if dialect == "snowflake" {
-            // PATTERN inside a skipped group cannot start a second one.
-            if i <= pattern_end { continue }
-            if a.word("PATTERN") { pattern = true }
-            if pattern && b.text == "(" {
-                pattern = false
-                let close = lt_close(tokens, i)
-                if close < tokens.len() {
-                    pattern_end = close + 1
-                    continue
+        if config.scoped { context.spacing = lt_spacing_scope(tokens, i - 1, dialect, context, config, cte_open, operands) }
+        let sides = if roles.is_empty() { LtStyle {} } else {
+            lt_reference_gap(tokens, i, dialect, context, roles[i], config.styles, mut reference)
+        }
+        if set_style.is_some() && i > set_end {
+            set_end = lt_set_end(tokens, i, dialect)
+            if set_end > i { set_start = i }
+        }
+        if (a.kind is "batch" | "copy_data") || (b.kind is "batch" | "copy_data") {
+            if dialect != "generic" { lt_separator_gap(sql, a, tokens[i..], dialect, config, mut gaps) }
+            continue
+        }
+        if a.depth == 0 && a.word("TABLE") && tokens[0].word("CREATE") { definition = true }
+        if b.depth == 0 && (b.upper is ")" | "AS" | ";") { definition = false }
+        if i <= pattern_end { continue }
+        if a.word("PATTERN") && b.text == "(" {
+            let close = lt_pattern_close(tokens, i - 1, dialect)
+            if close > i {
+                if dialect == "trino" && close > i + 1 {
+                    for j in [i + 1, close] {
+                        let start = tokens[j - 1].end
+                        let end = tokens[j].start
+                        if start < end && lt_whitespace(sql[start..end]) && !lt_newline(sql[start..end]) {
+                            gaps.push(lt_gap(start, end, ""))
+                        }
+                    }
                 }
+                // The leading bracket still has the normal separator from PATTERN.
+                pattern_end = close + 1
             }
         }
         let left_angle = angle
-        angle = angles && lt_angle(tokens, i, mut angle_depth)
-        while template < templates.len() && templates[template].end <= a.start { template += 1 }
-        if template < templates.len() && templates[template].start < b.start { continue }
+        angle = lt_angle_step(sql, tokens, i, dialect, mut types)
+        if angle && !angles.scopes.is_empty() && b.depth != angles.scopes[angles.scopes.len() - 1].depth {
+            angle = (b.text is "<" | "<>") && val_angle_type(a.upper)
+        }
+        let angle_space: LtSpace = if left_angle || angle {
+            lt_angle_gap(tokens, i, types.end, dialect, angle, config.styles, mut angles)
+        } else { .Skip }
+        // A type's leading gap precedes its first angle. Validate the
+        // same range one token early for overrides and BigQuery labels.
+        let type_before: Option<LtSpace> = if (!config.styles.is_empty() || dialect == "bigquery") &&
+            (val_at(tokens, i + 1) is "<" | "<>") &&
+            val_angle_type(b.upper) && lt_angle(sql, tokens, i + 1, dialect, mut types.end, true) {
+            if dialect != "bigquery" && lt_typed_array(tokens, i, types.end, dialect) && angles.scopes.is_empty() {
+                (config.styles.lookup("array_type") ?? LtStyle {}).before
+            } else { lt_angle_style(b.upper, dialect, config.styles).before }
+        } else { .None }
+        let angle_end = types.end
+        // Track literal ranges even when the current gap is a comment.
+        // The closing bracket's policy must never reach the next call.
+        let literal = if dialect == "bigquery" && !config.styles.is_empty() &&
+            (i >= angle_end || (angles.scopes.is_empty() && !angle)) {
+            lt_bigquery_literal_space(tokens, i, angle_end, config.styles, context.subscripts, mut angles)
+        } else { LtStyle {} }
+        // Spark keeps >> and > separate so they can close nested types.
+        // Outside those types the contiguous pair is a single operator.
+        if !angle && !left_angle && a.text == ">>" && val_spark_unsigned_shift(tokens, i - 1, dialect) {
+            continue
+        }
+        // Recognize the header before skipping a commented gap. A note
+        // after the name must not hide a later break between AS and (.
+        if dialect != "generic" && i > cte_open && i > cte_end && i >= 2 &&
+            ((tokens[i - 2].upper is "WITH" | "RECURSIVE") ||
+            (i >= 3 && tokens[i - 2].text == "," && tokens[i - 3].text == ")")) {
+            let open = lt_cte_header_open(tokens, i - 1, dialect == "duckdb")
+            if open < tokens.len() {
+                cte_open = open
+                if cte_style is .Skip | .KeepInline { cte_end = lt_close(tokens, open) }
+            }
+        }
+        let protected_start = if a.kind == "string" || a.kind == "quoted" { a.end } else { a.start }
+        while template < templates.len() && templates[template].end <= protected_start { template += 1 }
+        if template < templates.len() && (templates[template].start < b.start ||
+            (config.mapped && templates[template].start == b.start)) { continue }
         let gap = sql[a.end..b.start]
         if !lt_whitespace(gap) { continue }
-        let tight_angle = angle || (left_angle && (a.text == "<" || b.text == "," ||
-            b.text == ")" || b.text == "]" || b.text == "[" || b.text == ">"))
-        let expected: LtSpace = if tight_angle { .Tight } else { lt_expected_space(tokens, i - 1, dialect) }
+        if (i > setting.file_start && i < setting.file_end) || lt_prefixed_value(tokens, i, dialect) { continue }
+        // Compact durations in Flink SET properties are one literal.
+        if dialect == "flink" && tokens[0].word("SET") && i >= 3 && tokens[i - 2].text == "=" &&
+            a.kind == "number" && b.kind == "word" && gap.is_empty() { continue }
+        let key_dash = i + 1 < setting.value && (a.text == "-" || b.text == "-")
+        if key_dash && dialect != "hive" { continue }
+        if dialect == "clickhouse" {
+            if b.start < tuple_end { continue }
+            if b.text == "." && a.end == b.start && i + 1 < tokens.len() &&
+                b.end == tokens[i + 1].start && tokens[i + 1].kind == "number" &&
+                (a.ident() || (a.text is ")" | "]")) {
+                tuple_end = lt_tuple_fields(sql, b.start, !a.ident(), mut gaps)
+                continue
+            }
+        }
+        if (dialect is "sparksql" | "databricks") && b.text == "@" && a.ident() && a.end == b.start &&
+            i + 1 < tokens.len() && b.end == tokens[i + 1].start &&
+            (val_number_suffix(tokens[i + 1].upper, "V") || tokens[i + 1].kind == "number") {
+            // Delta version and timestamp suffixes must stay adjacent.
+            gaps.push(LtGap { span: Span { start: b.start, end: b.start } })
+            continue
+        }
+        if dialect != "generic" && (a.text == ";" || b.text == ";") {
+            lt_separator_gap(sql, a, tokens[i..], dialect, config, mut gaps)
+            continue
+        }
+        let slice = context.subscripts > 0 && (a.text == ":" || b.text == ":")
+        let header = i <= cte_open && b.depth == tokens[cte_open].depth && b.text != ")"
+        // LT08 treats USING KEY's closing bracket as a CTE separator.
+        // In a multiline query preserve its blank line so the next LT01
+        // pass cannot undo it. Compact queries keep an inline header.
+        if header && config.protect_key && a.text == ")" && b.word("AS") && lt_blank_separator(gap) {
+            let open = lt_group_start(tokens, i - 1)
+            if open >= 2 && open < i && tokens[open - 2].word("USING") && tokens[open - 1].word("KEY") {
+                let close = lt_close(tokens, cte_open)
+                if close == tokens.len() || lt_newline(sql[tokens[cte_open].end..tokens[close].start]) { continue }
+            }
+        }
+        let expected: LtSpace = if i > setting.value && i < setting.raw_end { lt_spark_raw_space(a, b) }
+            else if left_angle || angle { angle_space }
+            else if slice || (i < angle_end && b.text == ":") { .Tight }
+            else if i < angle_end && a.text == ":" { .Single }
+            else if header { lt_within_space(a, b, .Single, cte_style) }
+            else { lt_expected_space(tokens, i - 1, dialect, config, context) }
+        let unsafe_join = false
+        let keep_parts = i <= cte_end
+        if !config.styles.is_empty() {
+            let inherit: Option<LtSpace> = if config.scoped && (i < angle_end || left_angle) {
+                lt_inherited_space(context.spacing)
+            } else { .None }
+            if angle && angles.split && inherit.is_none() {
+                let split = lt_gap(b.start + 1, b.start + 1, " ")
+                split.kind = .TypeParameters
+                gaps.push(move split)
+            }
+            if type_before is .Some(mode) { expected = lt_within_space(a, b, expected, mode) }
+            if i < angle_end && (a.upper is "AS" | "RETURNS" | "SELECT" | "RETURNING") &&
+                (config.styles.lookup("keyword") ?? LtStyle {}).after is .Some(mode) {
+                expected = lt_within_space(a, b, expected, mode)
+            }
+            if !left_angle && !angle && i < angle_end && !angles.scopes.is_empty() {
+                let scope = angles.scopes[angles.scopes.len() - 1]
+                expected = lt_angle_field(tokens, i, dialect, config.styles, scope, expected)
+            }
+            if header {
+                let style = lt_configured_space(tokens, i, dialect, context, config, .Single, slice, sides)
+                expected = lt_within_space(a, b, style, cte_style)
+            }
+            if i >= angle_end && !left_angle && !angle && !header {
+                expected = lt_configured_space(tokens, i, dialect, context, config, expected, slice, sides)
+                if i <= set_end && set_style is .Some(style) {
+                    let side = if i == set_start { style.before } else if i == set_end { style.after } else { style.within }
+                    if side is .Some(mode) { expected = lt_within_space(a, b, .Single, mode) }
+                }
+            }
+            // A type's leading edge is still inside its parenthesized
+            // expression, before the first angle has opened a new scope.
+            if config.scoped && !header && !angle && !left_angle && angles.scopes.is_empty() &&
+                lt_scope_space(tokens, i, dialect, context, config) is .Some(within) {
+                expected = lt_within_space(a, b, expected, within)
+                if within is .Skip | .KeepInline { keep_parts = true }
+            }
+            if literal.before is .Some(mode) { expected = lt_within_space(a, b, expected, mode) }
+            if literal.after is .Some(mode) { expected = lt_within_space(a, b, expected, mode) }
+            if literal.within is .Some(mode) {
+                expected = if expected is .Skip | .KeepInline { lt_combine_space(expected, mode) } else { mode }
+            }
+            if i >= angles.literal_start && i <= angles.literal_end { expected = angles.literal }
+            if inherit is .Some(mode) { expected = mode }
+            if i <= cte_end { expected = lt_combine_space(expected, cte_style) }
+            // A custom policy can request removing the only separator
+            // between distinct operators or words. Retain the diagnostic
+            // but withhold just that edit so unrelated gaps can be fixed.
+            if !angle && (!left_angle || a.text != "<") && !gap.is_empty() && (expected is .Tight | .Join ||
+                (expected is .KeepInline && !gap.contains(" ") && !gap.contains("\t"))) &&
+                val_split_comparison(a.text, b.text, dialect).is_empty() {
+                unsafe_join = lt_join_words(a, b) || !lt_touch_safe(a, b, dialect)
+                if lt_requires_wildcard_gap(tokens, i, dialect) &&
+                    (sides.after.is_some() || config.styles.lookup("keyword").is_some()) &&
+                    (!lt_newline(gap) || lt_strip_breaks(expected)) {
+                    invalid_wildcard = true
+                }
+            }
+        }
+        while position < paths.len() && paths[position].end < a.end { position += 1 }
+        if position < paths.len() && (dialect is "sparksql" | "databricks" | "clickhouse") {
+            let resource = paths[position]
+            if (resource.start <= a.start && resource.end >= b.end) ||
+                (resource.start == b.start && b.text == "/") ||
+                (resource.end == a.end && b.text == "/") { continue }
+        }
+        let path = position < paths.len() && paths[position].start <= a.start &&
+            (paths[position].end >= b.end || (paths[position].end == a.end && (a.text is "/" | "~")))
+        // A stage or dashed table name is one reference, including
+        // numeric suffixes and periods absorbed by a numeric token.
+        if (dialect is "snowflake" | "bigquery") && path { continue }
+        if dialect == "sqlite" && path {
+            if lt_column_path_operator(a.text, dialect) || lt_column_path_operator(b.text, dialect) {
+                let table = config.styles.lookup("table_reference") ?? LtStyle {}
+                let object = config.styles.lookup("object_reference") ?? LtStyle {}
+                expected = lt_within_space(a, b, expected, table.within ?? (object.within ?? .Join))
+            }
+            path = false
+        }
+        // DB2 package and server versions such as 8.2.3 consist of
+        // adjacent numeric tokens. A space would split the identifier.
+        if dialect == "db2" && a.word("VERSION") && b.kind == "number" && tokens[0].word("COMMENT") {
+            let p = ValParser { t: tokens, i: i - 1, dialect, sql }
+            if (try val_db2_comment_version(mut p)).is_ok() { version_end = p.i }
+        }
+        // An unquoted setting can be a URI, a hyphenated string
+        // or a comma-separated payload. Its bytes are configuration data.
+        // Hive's SET processor compares the entire trimmed argument to
+        // "-v". Inserting a space would read a property named "- v".
+        let verbose = dialect == "hive" && i == 2 && tokens[0].word("SET") && a.text == "-" && b.word("V")
+        let opaque = verbose || key_dash || (i > setting.value && i < setting.end) ||
+            lt_native_operator_gap(sql, a, b, dialect, mut symbol_end) ||
+            (i < version_end && a.kind == "number" && gap.is_empty()) ||
+            (config.protect_calls && b.text == "(" && lt_bracket_name(a, dialect) && (expected is .Single | .Inline) &&
+                lt_bracket_role(tokens, i - 1, dialect, context) == .Call) ||
+            (dialect == "db2" && a.word("B") && b.kind == "string" && gap.is_empty())
+        if !config.styles.is_empty() && !keep_parts && !path && !opaque && !angle && b.kind == "operator" && b.text.len() > 1 &&
+            !val_spark_unsigned_shift(tokens, i, dialect) {
+            lt_operator_parts(b, dialect, config, mut gaps)
+        }
+        if dialect != "generic" && !path && lt_strip_breaks(expected) && gap.contains("\n") {
+            let count = gaps.len()
+            lt_inline_gaps(sql, a.end, b.start, expected, mut gaps)
+            if left_angle || angle {
+                for j in count..gaps.len() {
+                    if gaps[j].kind is .Normal { gaps[j].kind = .TypeParameters }
+                }
+            }
+            // Do not remove a line break LT11 must put back.
+            let set = config.protect_set
+            if opaque || unsafe_join || (set.strict && ((i == set_start && (set.alone || set.leading)) ||
+                (i == set_end && (set.alone || !set.leading)))) {
+                for j in count..gaps.len() { lt_withhold_space(mut gaps[j]) }
+            }
+            continue
+        }
         let before = gaps.len()
         match expected {
-            .Skip => (),
+            .Skip | .KeepInline => (),
             .Tight | .Join => {
                 if !gap.is_empty() && (expected is .Join || !lt_newline(gap)) {
                     gaps.push(lt_gap(a.end, b.start, ""))
@@ -217,89 +956,27 @@ priv fn lt_space_pairs(sql: str, tokens: [Token], dialect: str, templates: [Span
             },
             .Single | .Inline => {
                 if gap == " " || (expected is .Single && lt_newline(gap)) { continue }
-                if gap.is_empty() && (a.text == "," || a.word("EXISTS")) {
+                if dialect == "generic" && gap.is_empty() && (a.text == "," || a.word("EXISTS")) {
                     gaps.push(lt_gap(a.start, a.end, "${a.text} "))
                 } else {
-                    gaps.push(lt_gap(a.end, b.start, " "))
+                    let item = lt_gap(a.end, b.start, " ")
+                    if definition && b.depth == 1 && i >= 2 && (tokens[i - 2].text is "(" | ",") &&
+                        a.ident() && lt_bracket_type(b.upper) { item.kind = .TypeName }
+                    else if config.align_alias_operator && (b.word("AS") || (b.text == "=" && dialect == "mssql")) {
+                        item.kind = .AliasOperator
+                    } else if config.align_alias && b.word("AS") { item.kind = .Alias }
+                    gaps.push(move item)
                 }
             },
         }
-        // Keep the reference diagnostic. Neither splitting a path nor
-        // joining a trailing slash to the next option is a safe fix.
-        if gaps.len() > before && (i < path_end || (i == path_end && a.text == "/")) {
-            gaps[before].replacement = .None
+        if gaps.len() > before && (i < angle_end || left_angle) {
+            gaps[gaps.len() - 1].kind = .TypeParameters
+        }
+        if gaps.len() > before && (path || opaque || unsafe_join) {
+            lt_withhold_space(mut gaps[before])
         }
     }
-}
-
-@derive(Copy)
-priv struct LtAlign {
-    priv at: u64
-    priv column: u64
-}
-
-priv fn lt_visual_width(text: str, size: u64) -> u64 {
-    let width: u64 = 0
-    for ch in text.chars() {
-        if ch == '\t' {
-            let step = size - width % size
-            width += std.num.min(step, std.u64.MAX - width)
-        } else if width < std.u64.MAX { width += 1 }
+    if invalid_wildcard {
+        for i in first_gap..gaps.len() { lt_withhold_space(mut gaps[i]) }
     }
-    width
-}
-
-priv fn lt_alignment_group(mut group: Vec<LtAlign>, width: u64, tabs: bool, mut gaps: Vec<LtGap>) {
-    if group.len() > 1 {
-        let target: u64 = 0
-        for entry in group { target = std.num.max(target, entry.column) }
-        for entry in group {
-            if tabs || entry.column != target {
-                gaps.push(LtGap { span: Span { start: entry.at, end: entry.at + width } })
-            }
-        }
-    }
-    group.clear()
-}
-
-priv fn lt_alignment(sql: str, start: u64, config: LtSpacing, mut gaps: Vec<LtGap>) {
-    let offset = start
-    let aliases: Vec<LtAlign> = []
-    let columns: Vec<LtAlign> = []
-    let create_table = false
-    for line in sql.split("\n") {
-        let text = upper(line)
-        let trimmed = text.trim_start_view()
-        if config.align_alias {
-            let pos = text.find(" AS ") ?? text.len()
-            if pos < text.len() && !trimmed.starts_with("FROM ") {
-                aliases.push(LtAlign { at: offset + pos + 1, column: lt_visual_width(line[..pos + 1], config.tab_size) })
-            } else {
-                lt_alignment_group(mut aliases, 2, config.tabs, mut gaps)
-            }
-        }
-        if config.align_columns {
-            if trimmed.starts_with("CREATE TABLE") {
-                create_table = true
-            } else if create_table && (trimmed.starts_with(")") || trimmed.starts_with(";")) {
-                lt_alignment_group(mut columns, 1, false, mut gaps)
-                create_table = false
-            } else if create_table && !trimmed.starts_with("(") && !trimmed.starts_with("--") {
-                let seen_space = false
-                for (at, ch) in trimmed.char_indices() {
-                    if std.text.is_whitespace(ch) { seen_space = true }
-                    else if seen_space {
-                        columns.push(LtAlign {
-                            at: offset + line.len() - trimmed.len() + at
-                            column: lt_visual_width(trimmed[..at], config.tab_size)
-                        })
-                        break
-                    }
-                }
-            }
-        }
-        offset += line.len() + 1
-    }
-    lt_alignment_group(mut aliases, 2, config.tabs, mut gaps)
-    lt_alignment_group(mut columns, 1, false, mut gaps)
 }

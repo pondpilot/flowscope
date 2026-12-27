@@ -1,0 +1,121 @@
+namespace flowscope
+
+test "MySQL and MariaDB DUAL is a singleton only in its unquoted unqualified form" {
+    for dialect in ["mysql", "mariadb"] {
+        for suffix in ["", " WHERE true", " ORDER BY 1", " LIMIT 1"] {
+            let sql = "SELECT 1 AS n FROM DuAl$suffix"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.len() == 1 && fields[0].name == "n" && ctx.tracker.consumed.is_empty()
+        }
+        for name in ["`dual`", "d.dual"] {
+            let sql = "SELECT * FROM $name"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone()]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.len() == 1
+        }
+    }
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM dual", "postgres")?) == ["dual"]
+}
+
+test "MySQL and MariaDB output destinations and lock names never enter the source list" {
+    for dialect in ["mysql","mariadb"] {
+        for sql in ["SELECT a, b INTO @x, @y FROM src", "SELECT a, b FROM src INTO @x, @y",
+            "SELECT a, b FROM src INTO OUTFILE 'results.csv'", "SELECT a, b FROM src FOR UPDATE"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+            let scope = completion_context(CompletionRequest { sql: sql.clone(), dialect: dialect.clone(), cursor_offset: 7 })
+            assert scope.tables_in_scope.map { t => t.name.clone() } == ["src"]
+        }
+        let singleton = "SELECT 1 FROM DUAL INTO @x"
+        assert extract_tables(parse_sql_with_dialect(singleton, dialect)?).is_empty()
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, singleton)
+        assert ctx.tracker.consumed.is_empty()
+    }
+}
+
+test "MariaDB history expressions read their own sources without changing the table's fields" {
+    for prefix in ["src", "src PARTITION (p)", "(SELECT a, b FROM src)"] {
+        let sql = "SELECT v.* FROM $prefix FOR SYSTEM_TIME AS OF (SELECT max(ts) FROM dates) AS v"
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["src"]
+        let ctx = rel_alias_context("mariadb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { f => f.name.clone() } == ["a","b"]
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","dates"]
+        assert !query_source_flow(ctx, "dates", "ts", "a")
+    }
+    let sql = "SELECT u.| FROM users PARTITION (p) FOR SYSTEM_TIME ALL u"
+    assert items_scoped_names("mariadb", sql) == ["email","id"]
+    let derived = "SELECT u.| FROM (SELECT email FROM users) FOR SYSTEM_TIME ALL AS u"
+    assert items_scoped_names("mariadb", derived) == ["email"]
+    assert items_scoped_names("mysql", "SELECT u.| FROM users PARTITION (p) u") == ["email","id"]
+}
+
+test "MySQL ODBC joins and grouped sources expose only their members" {
+    for dialect in ["mysql", "mariadb"] {
+        let marker = if dialect == "mysql" { "oj" } else { "`marker`" }
+        let joined = "{$marker src s LEFT JOIN side r ON r.id=s.a}"
+        for source in [joined.clone(), "(src s LEFT JOIN side r ON r.id=s.a)"] {
+            let sql = "SELECT s.a, r.x FROM $source"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src","side"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","side"]
+            assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "side", "x", "x")
+        }
+        let plain = "SELECT s.a FROM (src AS s)"
+        assert extract_tables(parse_sql_with_dialect(plain, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, plain)
+        assert query_source_flow(ctx, "src", "a", "a")
+        let sql = "SELECT u.| FROM {$marker users u LEFT JOIN orders o ON o.id=u.id}"
+        assert items_scoped_names(dialect, sql) == ["email","id"]
+        let nested = "SELECT u.| FROM {$marker (SELECT email FROM users) u LEFT JOIN orders o ON o.id=1}"
+        assert items_scoped_names(dialect, nested) == ["email"]
+    }
+}
+
+test "MariaDB leading dots and explicit equals aliases preserve real table names and offsets" {
+    for (name, canonical) in [(".src","src"), (".dual","dual"), ("lateral","lateral")] {
+        let before = "SELECT 'π' AS note, x.a FROM "
+        let sql = "$before$name = x"
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == [name.clone()]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+        let stop = before.len() + name.len()
+        let span = Span { start: stop - canonical.len(), end: stop }
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.qualified_name == .Some(canonical.clone()) && n.name_spans == [span] }
+        assert result.nodes.any { n => n.qualified_name == .Some("$canonical.a") }
+    }
+    for sql in ["SELECT u.| FROM .users = u", "SELECT u.| FROM users = u", "SELECT u.| FROM (.users u)"] {
+        assert items_scoped_names("mariadb", sql) == ["email","id"]
+    }
+    assert extract_tables(parse_sql_with_dialect("DESCRIBE .src", "mariadb")?) == [".src"]
+    let prefix = "SELECT 'π', x.a FROM "
+    let absent = analyze_at(AnalyzeRequest {
+        sql: "${prefix}.absent = x", dialect: "mariadb", schema: .Some(rel_alias_schema())
+    }, 0)
+    let full = Span { start: prefix.len(), end: prefix.len() + 7 }
+    assert absent.issues.any { i => i.code == "UNRESOLVED_REFERENCE" && i.span == .Some(full) }
+    for verb in ["INSERT INTO", "CREATE TABLE"] {
+        let sql = "$verb .dst SELECT a FROM .src"
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == [".dst",".src"]
+        let write = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+        assert !write.summary.has_errors && write.summary.table_count == 2
+        assert write.edges.any { e => e.source == node_id("table","src") && e.target == node_id("table","dst") }
+    }
+}
+
+test "MySQL targeted DELETE aliases retain source identity after the target is parsed" {
+    let sql = "DELETE lateral, b FROM src AS lateral JOIN other b ON b.id=lateral.id"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["lateral","b","src","other"]
+    let ctx = dml_test_context("mysql", .None)
+    dml_test_sql(mut ctx, sql, "DELETE")
+    assert ctx.tracker.produced.len() == 2 && ctx.tracker.produced.contains("src") && ctx.tracker.produced.contains("other")
+    assert !(ctx.nodes.any { n => n.qualified_name == .Some("lateral") || n.qualified_name == .Some("b") })
+}

@@ -1,0 +1,129 @@
+namespace flowscope
+
+test "SQL Server temporal columns require a pair of fields and valid retention units" {
+    for d in ["mssql", "fabric"] {
+        check_val_accept("CREATE TABLE audit (a DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN, b DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME(a, b)) ON [PRIMARY] WITH (SYSTEM_VERSIONING = ON(HISTORY_TABLE = dbo.hist, HISTORY_RETENTION_PERIOD = 4 WEEKS, DATA_CONSISTENCY_CHECK = OFF))", d)
+        check_val_accept("ALTER TABLE audit SET (SYSTEM_VERSIONING = ON(HISTORY_RETENTION_PERIOD = INFINITE))", d)
+        check_val_accept("ALTER TABLE audit SET (DATA_DELETION = ON(FILTER_COLUMN = b, RETENTION_PERIOD = 1 YEAR))", d)
+        check_val_accept("ALTER TABLE audit DROP PERIOD FOR SYSTEM_TIME", d)
+        check_val_accept("ALTER TABLE audit ADD a DATETIME2, b DATETIME2, PERIOD FOR SYSTEM_TIME(a, b)", d)
+        check_val_error("CREATE TABLE t (x INT, PERIOD FOR SYSTEM_TIME(x))", d, ",, found: )")
+        check_val_error("CREATE TABLE t (x INT GENERATED ALWAYS AS ROW)", d, "END, found: )")
+        check_val_error("ALTER TABLE t SET (SYSTEM_VERSIONING=ON(HISTORY_RETENTION_PERIOD=1 SECOND))", d, "a retention period unit")
+        check_val_error("ALTER TABLE t SET (DATA_DELETION=ON(RETENTION_PERIOD=1))", d, "a retention period unit")
+    }
+}
+
+test "SQL Server computed columns, indexes and graph constraints are not table queries" {
+    check_val_accept("CREATE TABLE t (id INT NOT NULL IDENTITY(1,1) NOT FOR REPLICATION, y AS id * 2 PERSISTED NOT NULL, INDEX ix UNIQUE NONCLUSTERED (id) INCLUDE (y) WHERE (id > 0))", "mssql")
+    let graph = parse_sql_with_dialect("CREATE TABLE edge AS EDGE", "mssql")?
+    assert graph.len() == 1 && graph[0].kind == "CREATE_TABLE"
+    for d in ["mssql", "fabric"] {
+        check_val_accept("CREATE TABLE t (id BIGINT NOT NULL IDENTITY, y AS id * 2 PERSISTED NOT NULL, INDEX ix UNIQUE NONCLUSTERED (id) INCLUDE (y) WHERE (id > 0))", d)
+        check_val_accept("CREATE TABLE t (id INT PRIMARY KEY NONCLUSTERED HASH WITH (BUCKET_COUNT=128), name VARCHAR(40) INDEX ix) WITH (MEMORY_OPTIMIZED=ON, DURABILITY=SCHEMA_ONLY)", d)
+        check_val_accept("CREATE TABLE t (id INT, CONSTRAINT pk PRIMARY KEY CLUSTERED (id ASC) WITH (PAD_INDEX = ON) ON [INDEX]) ON ps(id)", d)
+        check_val_accept("CREATE TABLE t (x INT, INDEX ix NONCLUSTERED HASH(x) WITH (BUCKET_COUNT = 20))", d)
+        check_val_accept("CREATE TABLE t (x INT, CONSTRAINT fk CONNECTION (dbo.person TO dbo.place) ON DELETE CASCADE) AS EDGE", d)
+        check_val_error("CREATE TABLE t (x INT, INDEX ix NONCLUSTERED HASH(x))", d, "WITH, found: )")
+        check_val_error("CREATE TABLE t (x INT, INDEX ix)", d, "(, found: )")
+        check_val_error("CREATE TABLE t (x INT, CONSTRAINT e CONNECTION(t TO )) AS EDGE", d, "identifier, found: )")
+        check_val_error("ALTER TABLE t ADD z AS", d, "an expression, found: EOF")
+    }
+}
+
+test "SQL Server ALTER TABLE can change several columns, constraints or partitions" {
+    let d = "mssql"
+    check_val_accept("ALTER TABLE t ALTER COLUMN x VARCHAR(30) COLLATE Latin1_General_CI_AS NOT NULL", d)
+    check_val_accept("ALTER TABLE t ADD CONSTRAINT amount_default DEFAULT 0 FOR amount, computed AS amount * 3", d)
+    check_val_accept("ALTER TABLE t DROP COLUMN IF EXISTS x, y, CONSTRAINT IF EXISTS c", d)
+    check_val_accept("ALTER TABLE t WITH CHECK ADD CONSTRAINT fk FOREIGN KEY(id) REFERENCES parent(id)", d)
+    check_val_accept("ALTER TABLE t WITH NOCHECK CHECK CONSTRAINT ALL", d)
+    check_val_accept("ALTER TABLE t ENABLE TRIGGER [t1], [t2]", d)
+    check_val_accept("ALTER TABLE t SWITCH PARTITION 2 TO history PARTITION 3 WITH (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 5 MINUTES, ABORT_AFTER_WAIT = SELF))", d)
+    check_val_accept("ALTER TABLE t REBUILD PARTITION=ALL WITH (DATA_COMPRESSION=PAGE ON PARTITIONS (1, 5 TO 7), XML_COMPRESSION=OFF)", d)
+    check_val_accept("ALTER TABLE t ALTER COLUMN x ADD MASKED WITH (FUNCTION = N'email()')", d)
+    check_val_accept("CREATE TABLE t (x INT FILESTREAM, y VARCHAR(10) ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY=k, ENCRYPTION_TYPE=RANDOMIZED, ALGORITHM='a'))", d)
+    check_val_error("ALTER TABLE t DROP COLUMN x,", d, "identifier, found: EOF")
+    check_val_error("ALTER TABLE t ADD x INT, y", d, "a data type name, found: EOF")
+    check_val_error("ALTER TABLE t CHECK CONSTRAINT", d, "identifier, found: EOF")
+    check_val_error("ALTER TABLE t ALTER COLUMN x ADD", d, "a column property, found: EOF")
+    check_val_error("CREATE TABLE t (x INT MASKED WITH (FUNCTION = ))", d, "string literal")
+    check_val_error("ALTER TABLE t SWITCH TO", d, "identifier, found: EOF")
+}
+
+test "CETAS projects the source query into the SQL Server external table" {
+    let sql = "CREATE EXTERNAL TABLE dbo.out (id) WITH (LOCATION=N'/files/', DATA_SOURCE=ext) AS SELECT user_id FROM dbo.users"
+    for d in ["mssql", "fabric"] {
+        let parsed = parse_sql_with_dialect(sql, d)?
+        assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE_AS"
+        let result = analyze_at(AnalyzeRequest { dialect: d.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        assert result.nodes.any { n => n.node_type == "table" && n.label == "out" }
+        assert result.nodes.any { n => n.node_type == "table" && n.label == "users" }
+        assert result.edges.any { e => e.edge_type == "data_flow" }
+    }
+}
+
+test "Fabric manages IDENTITY values and omits Azure database cutover syntax" {
+    for sql in [
+        "CREATE TABLE t (id BIGINT IDENTITY PRIMARY KEY)",
+        "ALTER TABLE t ADD id BIGINT IDENTITY",
+        "DECLARE @t TABLE(id BIGINT IDENTITY)",
+        "CREATE TYPE t AS TABLE(id BIGINT IDENTITY)",
+        "CREATE TABLE t(x INT) AS EDGE",
+        "ALTER DATABASE db MODIFY (EDITION='Hyperscale')",
+    ] { check_utility(sql, "fabric")? }
+    for sql in [
+        "CREATE TABLE t (id BIGINT IDENTITY(1,1))",
+        "CREATE TABLE t (id BIGINT IDENTITY NOT FOR REPLICATION)",
+        "CREATE TABLE t (id BIGINT IDENTITY(1,1) NOT FOR REPLICATION)",
+        "ALTER TABLE t ADD id BIGINT IDENTITY(1,1)",
+        "CREATE TYPE t AS TABLE (id BIGINT IDENTITY(1,1))",
+        "DECLARE @t TABLE(id BIGINT IDENTITY(1,1))",
+        "CREATE TABLE t AS EDGE",
+        "ALTER DATABASE d PERFORM_CUTOVER",
+        "ALTER DATABASE db MODIFY (EDITION='Hyperscale') WITH MANUAL_CUTOVER",
+        "ALTER DATABASE d ADD SECONDARY ON SERVER s",
+        "ALTER DATABASE d REMOVE SECONDARY ON SERVER s",
+        "ALTER DATABASE db FORCE_FAILOVER_ALLOW_DATA_LOSS",
+        "ALTER DATABASE db FAILOVER",
+        "ALTER DATABASE db MODIFY BACKUP_STORAGE_REDUNDANCY = 'LOCAL'",
+    ] {
+        check_utility(sql, "mssql")?
+        assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+        let _ = parse_sql_input(sql, "fabric", true)?
+    }
+}
+
+test "SQL Server system-time periods require row boundaries only in complete tables" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE t (a DATETIME2 GENERATED ALWAYS AS ROW START, b DATETIME2 GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b))",
+            "CREATE TABLE t (a DATETIME2 GENERATED ALWAYS AS ROW START, b DATETIME2 GENERATED ALWAYS AS ROW END, u VARBINARY(85) GENERATED ALWAYS AS SUSER_SID START, PERIOD FOR SYSTEM_TIME(a,b))",
+            "CREATE TABLE t (x BIGINT GENERATED ALWAYS AS TRANSACTION_ID START, y BIGINT GENERATED ALWAYS AS SEQUENCE_NUMBER END)",
+            "ALTER TABLE t ADD a DATETIME2 GENERATED ALWAYS AS ROW START",
+            "CREATE TABLE t (a INT, period INT, generated AS a+1)",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE TABLE t (a DATETIME2 GENERATED ALWAYS AS ROW START, b DATETIME2 GENERATED ALWAYS AS ROW END)",
+            "CREATE TABLE t (a DATETIME2 GENERATED ALWAYS AS ROW START, b DATETIME2, PERIOD FOR SYSTEM_TIME(a,b))",
+            "CREATE TABLE t (a DATETIME2, b DATETIME2 GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b))",
+            "CREATE TABLE t (id VARBINARY(85) GENERATED ALWAYS AS SUSER_SID START)",
+            "ALTER TABLE t ADD PERIOD FOR SYSTEM_TIME(a,@b)",
+            "ALTER TABLE t ADD PERIOD FOR SYSTEM_TIME(a,'b')",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQLFluff accepts incomplete temporal declarations on lint retry" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE t (a INT,b INT, PERIOD FOR SYSTEM_TIME(a,b))",
+            "CREATE TABLE t (x DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN)",
+            "CREATE TABLE t (x DATETIME2 GENERATED ALWAYS AS ROW START, y DATETIME2 GENERATED ALWAYS AS ROW END)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}

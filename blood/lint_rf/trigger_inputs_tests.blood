@@ -1,0 +1,49 @@
+namespace flowscope
+
+test "MySQL triggers retain the scopes of single assignments and conditional statements" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let header = "CREATE TRIGGER tg BEFORE UPDATE ON dst FOR EACH ROW"
+    for d in ["mysql", "mariadb"] {
+        let single = "$header SET NEW.total=(SELECT amount FROM src s WHERE s.id=OLD.id)"
+        rf_write_names(single, d, "tg dst amount src s s id OLD id")?
+        let refs = lint_test_findings(single, d, "LINT_RF_003", q)?
+        assert refs.len() == 1 && rf_test_fix(single, refs, "LINT_RF_003") == single.replace("amount", "s.amount")
+        assert lint_test_findings(single, d, "LINT_RF_001")?.is_empty()
+        let alias = lint_test_findings(single, d, "LINT_AL_001")?
+        assert alias.len() == 1 && al_test_fix(single, alias[0]) == single.replace("src s", "src AS s")
+        let branch = "$header BEGIN IF EXISTS(SELECT id FROM t a) THEN INSERT INTO dst SELECT col FROM src s; END IF; END"
+        rf_write_names(branch, d, "tg dst id t a dst col src s")?
+        assert lint_test_findings(branch, d, "LINT_RF_003", q)?.len() == 2
+        assert lint_test_findings(branch, d, "LINT_AL_005")?.len() == 2
+        let joined = "$header SET NEW.a=(SELECT id FROM src s JOIN ext e ON s.k=e.k)"
+        assert lint_test_findings(joined, d, "LINT_RF_002")?.len() == 1
+        let literal = "$header SET @sql = 'SELECT k FROM src s'"
+        assert lint_test_findings(literal, d, "LINT_RF_003", q)?.is_empty()
+        assert lint_test_findings(literal, d, "LINT_AL_001")?.is_empty()
+    }
+}
+
+test "MySQL SET and DO separate ordinary references from variable names and bare values" {
+    for d in ["mysql", "mariadb"] {
+        rf_write_names("SET @x = a.b, @y = c + 1, @z = bare_value", d, "a b c")?
+        rf_write_names("SET NEW.k = OLD.c", d, "OLD c")?
+        rf_write_names("SET autocommit=ON", d, "")?
+        rf_write_names("DO bad.k, id", d, "bad k id")?
+        rf_write_names("SET @x=1, @b=(SELECT x FROM tab a)", d, "x tab a")?
+    }
+}
+
+test "Policy and trigger conditions expose complete child queries and keep transition records visible" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let policy = "ALTER POLICY p ON acct USING (id IN (SELECT id FROM src s WHERE s.k=acct.k))"
+    let refs = lint_test_findings(policy, "postgres", "LINT_RF_003", q)?
+    assert refs.len() == 1 && rf_test_fix(policy, refs, "LINT_RF_003") == policy.replace("SELECT id", "SELECT s.id")
+    assert lint_test_findings(policy, "postgres", "LINT_AL_001")?.len() == 1
+    let multi = "CREATE POLICY p ON acct USING (EXISTS (SELECT id FROM src a JOIN dst b ON a.k=b.k))"
+    assert lint_test_findings(multi, "postgres", "LINT_RF_002")?.len() == 1
+    assert lint_test_findings(multi, "postgres", "LINT_AL_001")?.len() == 2
+    let trigger = "CREATE TRIGGER audit AFTER UPDATE ON t BEGIN SELECT id FROM src s WHERE s.k=NEW.k; END"
+    assert lint_test_findings(trigger, "sqlite", "LINT_RF_001")?.is_empty()
+    assert lint_test_findings(trigger, "sqlite", "LINT_RF_003", q)?.len() == 1
+    assert lint_test_findings(trigger, "sqlite", "LINT_AL_001")?.len() == 1
+}

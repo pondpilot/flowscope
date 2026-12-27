@@ -1,0 +1,17 @@
+namespace flowscope
+
+test "SQLite schema extraction retains keys after multiword declared types" {
+    let ctx = ddl_test_context("sqlite", .None)
+    let sql = "CREATE TABLE child (id BIG INTEGER PRIMARY KEY, ref SHORT INT REFERENCES parent(id), label NATIVE CHARACTER(20) NOT NULL, next GENERATED ALWAYS AS (id+1))"
+    precollect_ddl(mut ctx, lex(sql, "sqlite"), "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "child") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [
+        ColumnSchema { name: "id", data_type: .Some("BIG INTEGER"), is_primary_key: .Some(true) },
+        ColumnSchema {
+            name: "ref", data_type: .Some("SHORT INT")
+            foreign_key: .Some(ForeignKeyRef { table: "parent", column: "id" })
+        },
+        ColumnSchema { name: "label", data_type: .Some("NATIVE CHARACTER(20)") },
+        ColumnSchema { name: "next", data_type: .Some("") },
+    ]
+}

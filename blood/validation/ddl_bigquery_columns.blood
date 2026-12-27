@@ -1,0 +1,109 @@
+namespace flowscope
+
+priv fn val_bigquery_identity_number(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "NUMERIC" | "BIGNUMERIC" | "DECIMAL" | "BIGDECIMAL" {
+        p.i += 1
+        val_bigquery_text(mut p)?
+        return
+    }
+    let _ = val_take(mut p, "-")
+    if !val_kind(p, "number") { fail val_expected(p, "a numeric literal") }
+    p.i += 1
+}
+
+// CREATE can generate an expression or an identity. ALTER COLUMN SET
+// GENERATED permits only the identity form. Its parameters are ordered
+// and the parentheses are required even with no parameters.
+priv fn val_bigquery_generated(mut p: ValParser, alter: bool = false) fails { ValError } {
+    if val_take(mut p, "GENERATED") {
+        if val_take(mut p, "BY") { val_need(mut p, "DEFAULT")? }
+        else { let _ = val_take(mut p, "ALWAYS") }
+    }
+    val_need(mut p, "AS")?
+    if !alter && val_matches(p, "(") {
+        val_check_expr(mut p)?
+        if val_take(mut p, "STORED") { let _ = val_take(mut p, "VOLATILE") }
+        return
+    }
+    val_need(mut p, "IDENTITY")?
+    val_need(mut p, "(")?
+    if val_take(mut p, "START") {
+        val_need(mut p, "WITH")?
+        val_bigquery_identity_number(mut p)?
+    }
+    if val_take(mut p, "INCREMENT") {
+        val_need(mut p, "BY")?
+        val_bigquery_identity_number(mut p)?
+    }
+    if val_take(mut p, "MAXVALUE") { val_bigquery_identity_number(mut p)? }
+    if val_take(mut p, "MINVALUE") { val_bigquery_identity_number(mut p)? }
+    if val_take(mut p, "NO") { val_need(mut p, "CYCLE")? }
+    else { let _ = val_take(mut p, "CYCLE") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_key_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_bigquery_identifier(mut p)?
+    while val_take(mut p, ",") { val_bigquery_identifier(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_enforcement(mut p: ValParser) {
+    if !val_take(mut p, "ENFORCED") { let _ = val_pair(mut p, "NOT", "ENFORCED") }
+}
+
+// PRIMARY, FOREIGN, CHECK and CONSTRAINT are legal column names. Their
+// second token distinguishes a constraint from a column declaration.
+priv fn val_bigquery_constraint(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    let named = val_matches(p, "CONSTRAINT") &&
+        (alter || (val_at(p.t, p.i + 2) is "CHECK" | "FOREIGN" | "PRIMARY"))
+    if named {
+        p.i += 1
+        if alter { val_if_not_exists(mut p) }
+        val_bigquery_identifier(mut p)?
+    }
+    if (!named || alter) && val_pair(mut p, "PRIMARY", "KEY") {
+        val_bigquery_key_columns(mut p)?
+    } else if val_pair(mut p, "FOREIGN", "KEY") {
+        val_bigquery_key_columns(mut p)?
+        val_need(mut p, "REFERENCES")?
+        val_references(mut p)?
+    } else if val_has_pair(p, "CHECK", "(") {
+        p.i += 1
+        val_check_expr(mut p)?
+    } else if named { fail val_expected(p, "a table constraint") }
+    else { return false }
+    val_bigquery_enforcement(mut p)
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    true
+}
+
+priv fn val_bigquery_column(mut p: ValParser) fails { ValError } {
+    val_bigquery_identifier(mut p)?
+    if val_has_pair(p, "OPTIONS", "(") { fail val_expected(p, "a data type name") }
+    if !(val_key(p) is "AS" | "GENERATED") { val_bigquery_data_type(mut p, true)? }
+    let generated = false
+    let required = false
+    let key = false
+    loop {
+        if !generated && (!required || p.lint_extensions) && val_take(mut p, "DEFAULT") {
+            generated = true
+            val_expr(mut p)?
+        } else if !generated && !required && (val_key(p) is "AS" | "GENERATED") {
+            generated = true
+            val_bigquery_generated(mut p)?
+        } else if !required && (val_pair(mut p, "NOT", "NULL") || p.lint_extensions && val_take(mut p, "NULL")) {
+            required = true
+        } else if !key && val_pair(mut p, "PRIMARY", "KEY") {
+            key = true
+            val_bigquery_enforcement(mut p)
+        } else if !key && val_take(mut p, "REFERENCES") {
+            key = true
+            val_references(mut p)?
+            val_bigquery_enforcement(mut p)
+        } else if !key && p.lint_extensions && val_take(mut p, "UNIQUE") { key = true }
+        else { break }
+    }
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+}

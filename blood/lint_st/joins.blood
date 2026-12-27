@@ -1,182 +1,366 @@
 namespace flowscope
 
+priv struct StJoinSafety {
+    priv conflicting: Set<u64> = []
+    priv sqlite: StSqliteInputs = StSqliteInputs {}
+}
+
 priv fn st_join_rules(
-    doc: LintInput, start: u64, scopes: StScopes, index: u64, later: bool, mut issues: Vec<Issue>
+    doc: LintInput, scopes: StScopes, index: u64, order: StJoinOrder,
+    mut safety: StJoinSafety, mut issues: Vec<Issue>
 ) {
-    for query in scopes.selects {
-        if query.sources.len() < 2 { continue }
-        if st_using_scope(doc.tokens, start, query, scopes) {
-            st_using(doc, query, index, mut issues)
+    for at in scopes.pipe_using { issues.push(st_using_issue(doc, at, index)) }
+    for (start, end) in scopes.dml {
+        if doc.dialect == "generic" || !(doc.tokens[start].upper is "UPDATE" | "DELETE") { continue }
+        // The entire join list can be parenthesized. The table visitor
+        // descends into those groups and leaves derived queries separate.
+        let joined = for at in start + 1..end {
+            if doc.tokens[at].word("JOIN") { break true }
+        } else { false }
+        if !joined { continue }
+        let .Some(mutation) = lint_mutation_ranges(doc.tokens, start, end, doc.dialect) else { continue }
+        for range in [mutation.target, mutation.source] {
+            if range.start >= range.end { continue }
+            let sources: Vec<StSource> = []
+            st_sources(doc.tokens, range.start, range.end, 0, doc.dialect, mut sources)
+            if sources.len() < 2 { continue }
+            // Without a SELECT there is no projection to establish that
+            // replacing USING preserves all uses of its merged keys.
+            for source in sources {
+                if doc.dialect == "sqlite" && st_sqlite_group_input(doc.tokens, source, order, safety.sqlite) {
+                    let _ = safety.sqlite.inherited.insert(source.start)
+                }
+                if st_using_clause(doc, source) { issues.push(st_using_issue(doc, source.constraint, index)) }
+                // The command expression visitor sees ON at statement
+                // depth. A parenthesized join owns its own ON expressions.
+                if source.nested && source.join && source.constraint + 1 < source.limit &&
+                    doc.tokens[source.constraint].word("ON") {
+                    st_constant_range(doc, source.constraint + 1, source.limit, index, mut issues)
+                }
+            }
+            // PostgreSQL and DuckDB DELETE USING have a clause distinct from
+            // the FROM expression visited by the join-order rule.
+            if doc.tokens[start].word("DELETE") && (dialect_family(doc.dialect) is "postgres" | "duckdb") { continue }
+            st_join_order(doc, scopes, 0, sources, index, order, mut safety, mut issues)
         }
-        st_join_order(doc, query, index, later, mut issues)
+    }
+    for owner in 0..scopes.selects.len() {
+        let query = scopes.selects[owner]
+        if query.sources.is_empty() { continue }
+        if query.sources.len() > 1 { st_using(doc, query, index, mut issues) }
+        else if owner + 1 >= scopes.selects.len() || scopes.selects[owner + 1].at >= query.tail { continue }
+        st_join_order(doc, scopes, owner + 1, query.sources, index, order, mut safety, mut issues)
     }
 }
 
-// The USING visitor walks query bodies, CTEs and derived relations. Scalar
-// subqueries and DML conditions are not part of that traversal.
-priv fn st_using_scope(t: Vec<Token>, start: u64, query: StSelect, scopes: StScopes) -> bool {
-    if !(t[start].upper is "SELECT" | "FROM" | "WITH" | "CREATE" | "INSERT" | "(") { return false }
-    if query.scope > start {
-        for parent in scopes.selects {
-            if parent.at >= query.scope { break }
-            for source in parent.sources {
-                if source.derived && source.start == query.scope { return true }
+// Each comma-delimited FROM expression has its own left-to-right alias
+// order. A later condition can compare two previously introduced sources.
+priv fn st_join_order(
+    doc: LintInput, scopes: StScopes, child_at: u64, sources: Vec<StSource>, index: u64, order: StJoinOrder,
+    mut safety: StJoinSafety, mut issues: Vec<Issue>
+) {
+    let groups: Map<u64, Vec<u64>> = []
+    for i in 0..sources.len() {
+        groups.push_entry(sources[i].order_root, i)
+    }
+    for base in sources {
+        if base.join || base.root != base.order_root { continue }
+        let .Some(group) = groups.get_view(base.root) else { continue }
+        if group.len() < 2 && (doc.dialect == "generic" || !base.derived) { continue }
+        let count = group.len()
+        let first = base.start
+        let end = sources[group[count - 1]].limit
+        while count > 0 {
+            let (anchor, edits) = st_join_group(doc, scopes, child_at, sources, group.view_of()[..count], order,
+                mut safety)
+            let .Some(span) = anchor else { break }
+            // A nested FROM expression can have the same anchor but fewer
+            // swaps. Normalization merges only identical groups of edits.
+            let issue = st_issue(doc, index, "LINT_ST_009", if order.later { "later" } else { "earlier" })
+            st_fix(mut issue, span, "safe", move edits)
+            issues.push(move issue)
+            let .Some(inner) = st_join_inner(doc.tokens, first, end, doc.dialect) else { break }
+            first = inner.start
+            end = inner.end
+            while count > 0 && sources[group[count - 1]].limit > end { count -= 1 }
+        }
+    }
+}
+
+// A FROM expression can wrap the whole join list in parentheses. ANSI
+// also permits one bracketed join as its first table element. A further
+// left-hand group is a FROM expression with its own set of visible names.
+priv fn st_join_inner(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<Span> {
+    if t[start].text != "(" || dialect == "generic" { return .None }
+    let at = start
+    if matching_paren(t, at) == end - 1 { at += 1 }
+    if at + 1 >= end || t[at].text != "(" { return .None }
+    let close = matching_paren(t, at)
+    if close >= end || at + 1 >= close { return .None }
+    if !st_nested_from(dialect) {
+        // A derived first table is already a complete table expression,
+        // as is a single T-SQL joined table. Neither introduces a second
+        // FROM walk just because the surrounding element has brackets.
+        if t[at + 1].text != "(" || at + 2 >= close { return .None }
+        let inner = matching_paren(t, at + 1)
+        if st_table_query(t, at + 2, inner, dialect) || st_bracketed_table(t, at + 1, inner, dialect) ||
+            st_mssql_join_expression(t, at + 1, inner, dialect) { return .None }
+    }
+    .Some(Span { start: at + 1, end: close })
+}
+
+priv struct StJoinWalk {
+    priv order: Map<str, u64> = []
+    priv conditions: Vec<Span> = []
+    priv delegated: Set<u64> = []
+}
+
+priv fn st_join_visit(t: Vec<Token>, source: StSource, mut walk: StJoinWalk) {
+    if source.order_visible && !source.values_alias && !source.name.is_empty() {
+        let alias = upper(source.name)
+        if (walk.order.lookup(alias) ?? std.u64.MAX) > source.start { walk.order.insert(move alias, source.start) }
+    }
+    if source.join && source.constraint + 1 < source.limit && t[source.constraint].word("ON") {
+        walk.conditions.push(Span { start: source.constraint + 1, end: source.limit })
+    }
+}
+
+// The FROM-expression visitor recursively includes joined aliases, even
+// through a derived table. The first table of a child SELECT is local.
+// Both scopes can report the same comparison. Give a local comparison
+// one editor, and do not flip it if the two alias orders disagree.
+priv fn st_nested_join_order(
+    doc: LintInput, scopes: StScopes, child_at: u64, first: u64, joined: u64, end: u64,
+    mut walk: StJoinWalk, mut conflicting: Set<u64>
+) {
+    let until = child_at
+    while until < scopes.selects.len() && scopes.selects[until].at < end {
+        let child = scopes.selects[until]
+        until += 1
+        if child.at <= first { continue }
+        for source in child.sources {
+            if source.join { st_join_visit(doc.tokens, source, mut walk) }
+        }
+    }
+    // A pipe JOIN is a sibling of the pipeline input. It belongs to
+    // an enclosing FROM expression only when the pipe is nested in it.
+    for stage in scopes.pipe_stages {
+        if stage.start <= first || stage.end > end { continue }
+        let .Some(item) = query_pipe_join(doc.tokens, stage, doc.dialect) else { continue }
+        if item.start >= stage.end { continue }
+        let source = st_source(doc.tokens, item.start, stage.end, stage.start, false, true, doc.dialect)
+        st_join_visit(doc.tokens, source, mut walk)
+    }
+    for i in child_at..until {
+        let child = scopes.selects[i]
+        if child.at <= first || child.sources.len() < 2 { continue }
+        let local = StJoinWalk {}
+        for source in child.sources { st_join_visit(doc.tokens, source, mut local) }
+        for condition in local.conditions {
+            for pair in st_comparisons(doc.tokens, condition.start, condition.end, doc.dialect) {
+                let .Some(lhs) = st_join_column(doc.tokens, pair.start, pair.op, doc.dialect) else { continue }
+                let .Some(rhs) = st_join_column(doc.tokens, pair.op + 1, pair.end, doc.dialect) else { continue }
+                let a = st_key(doc.tokens[lhs])
+                let b = st_key(doc.tokens[rhs])
+                let .Some(x) = local.order.lookup(a) else { continue }
+                let .Some(y) = local.order.lookup(b) else { continue }
+                let .Some(left) = walk.order.lookup(a) else { continue }
+                let .Some(right) = walk.order.lookup(b) else { continue }
+                if (x < y) != (left < right) { let _ = conflicting.insert(pair.op) }
+                if child.at >= joined { let _ = walk.delegated.insert(pair.op) }
             }
         }
-        return t[query.scope - 1].upper is "AS" | "MATERIALIZED" | "(" | "ALL" | "UNION" | "INTERSECT" | "EXCEPT"
     }
-    if t[start].word("WITH") {
-        for i in start + 1..query.at {
-            if t[i].depth == t[start].depth && (t[i].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") { return false }
-        }
-    }
-    true
+    if until > child_at || !scopes.pipe_stages.is_empty() { walk.conditions.sort_by_key { item => item.start } }
 }
 
-priv fn st_using(doc: LintInput, query: StSelect, index: u64, mut issues: Vec<Issue>) {
-    let left: Map<u64, str> = Map.new()
-    for source in query.sources {
-        let at = source.constraint
-        if !source.join || at >= source.limit || !doc.tokens[at].word("USING") {
-            if !source.name.is_empty() { left.insert(source.root, source.name.clone()) }
+priv fn st_join_group(
+    doc: LintInput, scopes: StScopes, child_at: u64, sources: Vec<StSource>, group: [u64], order: StJoinOrder,
+    mut safety: StJoinSafety
+) -> (Option<Span>, Vec<IssuePatchEdit>) {
+    let walk = StJoinWalk {}
+    let anchor: Option<Span> = .None
+    let edits: Vec<IssuePatchEdit> = []
+    if doc.dialect == "generic" {
+        // The generic visitor only sees aliases introduced so far.
+        for i in group {
+            let source = sources[i]
+            if !source.name.is_empty() { walk.order.insert(upper(source.name), i) }
+            if !source.join || source.constraint + 1 >= source.limit ||
+                !doc.tokens[source.constraint].word("ON") { continue }
+            let condition = Span { start: source.constraint + 1, end: source.limit }
+            let pairs = st_comparisons(doc.tokens, condition.start, condition.end, doc.dialect)
+            st_join_swaps(doc, condition, pairs, walk, safety, order, mut anchor, mut edits)
+        }
+        return (anchor, move edits)
+    }
+    let first = sources[group[0]].start
+    let end = sources[group[group.len() - 1]].limit
+    let joined = end
+    for i in group {
+        if sources[i].join { joined = std.num.min(joined, sources[i].start) }
+        st_join_visit(doc.tokens, sources[i], mut walk)
+    }
+    st_nested_join_order(doc, scopes, child_at, first, joined, end, mut walk, mut safety.conflicting)
+    let covered: u64 = 0
+    for condition in walk.conditions {
+        // An ON containing EXISTS already visits the nested expressions.
+        if condition.start < covered { continue }
+        covered = condition.end
+        let pairs = st_join_comparisons(doc, scopes, child_at, condition)
+        st_join_swaps(doc, condition, pairs, walk, safety, order, mut anchor, mut edits)
+        if anchor.is_none() && doc.dialect == "redshift" {
+            anchor = st_array_join(doc, condition, walk, order)
+        }
+    }
+    (anchor, move edits)
+}
+
+priv fn st_join_comparisons(doc: LintInput, scopes: StScopes, child_at: u64, condition: Span) -> Vec<StComparison> {
+    let pairs = st_comparisons(doc.tokens, condition.start, condition.end, doc.dialect)
+    let initial = pairs.len()
+    // An EXISTS or scalar subquery in ON can compare the outer aliases.
+    for i in child_at..scopes.selects.len() {
+        let child = scopes.selects[i]
+        if child.at >= condition.end { break }
+        if child.at < condition.start { continue }
+        for (a, b) in st_query_expressions(doc.tokens, child, doc.dialect) {
+            for pair in st_comparisons(doc.tokens, a, b, doc.dialect) {
+                pairs.push(pair)
+            }
+        }
+    }
+    // A SQL Server datatype method can contain another comparison in
+    // either operand. Visit children first so the outer swap can carry
+    // their edits with the operand. Siblings remain in source order.
+    if dialect_family(doc.dialect) == "mssql" { pairs.sort_by_key { pair => pair.end } }
+    else if pairs.len() > initial { pairs.sort_by_key { pair => pair.op } }
+    move pairs
+}
+
+priv fn st_join_column(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    // The generic visitor also accepts casts and grouped references. Named
+    // dialects require a single qualified column on each side.
+    let (a, b) = if dialect == "generic" { st_unwrap(t, start, end) } else { (start, end) }
+    if a + 2 >= b { return .None }
+    let path = st_reference_end(t, a, b, dialect)
+    if dialect_family(dialect) == "mssql" {
+        if path != b {
+            if path < a + 5 { return .None }
+            let .Some((_, stop)) = al_rf_accessor(t, a, path, b, dialect) else { return .None }
+            if stop != b { return .None }
+        }
+        let first = st_mssql_column(t, a, path, b, dialect).qualifier
+        return if first < b { .Some(first) } else { .None }
+    }
+    if path != b || al_rf_reference_end(t, a, b, dialect) != b { return .None }
+    .Some(a)
+}
+
+priv fn st_join_pair(
+    t: Vec<Token>, range: Span, pair: StComparison, dialect: str, walk: StJoinWalk, order: StJoinOrder
+) -> Option<(u64, u64, u64, u64)> {
+    if t[pair.op].text == "==" { return .None }
+    if dialect != "generic" {
+        // Only a complete comparison between two qualified columns
+        // can be swapped. A nested expression is considered separately.
+        if pair.start > range.start &&
+            ((t[pair.start - 1].upper is "NOT" | "!" | "~" | "PRIOR" | "BINARY") ||
+            st_comparison_op(t[pair.start - 1])) { return .None }
+        if pair.end < range.end && ((t[pair.end].upper is "IS" | "IN" | "LIKE" | "ILIKE" |
+            "RLIKE" | "REGEXP" | "COLLATE") || st_comparison_op(t[pair.end])) { return .None }
+    }
+    let .Some(a) = st_join_column(t, pair.start, pair.op, dialect) else { return .None }
+    let .Some(b) = st_join_column(t, pair.op + 1, pair.end, dialect) else { return .None }
+    let .Some(left) = walk.order.lookup(st_key(t[a])) else { return .None }
+    let .Some(right) = walk.order.lookup(st_key(t[b])) else { return .None }
+    if left == right || (left < right) != order.later { return .None }
+    .Some((a, b, left, right))
+}
+
+priv fn st_join_swaps(
+    doc: LintInput, range: Span, pairs: Vec<StComparison>, walk: StJoinWalk, safety: StJoinSafety, order: StJoinOrder,
+    mut anchor: Option<Span>, mut edits: Vec<IssuePatchEdit>
+) {
+    let generic = doc.dialect == "generic"
+    let replacements: Vec<IssuePatchEdit> = []
+    let local: Option<Span> = .None
+    let depth = std.u64.MAX
+    // Swaps in the same literal part share a patch. Never copy a rendered
+    // comparison or include an intervening substitution in the edit range.
+    let condition = st_span(doc.tokens, range.start, range.end)
+    let parts = lint_literal_parts(doc, condition)
+    let part: u64 = 0
+    for pair in pairs {
+        let op = doc.tokens[pair.op]
+        let .Some((a, b, left, right)) = st_join_pair(doc.tokens, range, pair, doc.dialect, walk, order)
+            else { continue }
+        // A comment beside the operator is a separate expression child.
+        // Inside a qualified name it moves with the whole operand. Keep
+        // the original order when both operands have attached comments.
+        let between = st_comments(doc.sql, doc.tokens, pair.op - 1, pair.op + 2)
+        if between && !generic { continue }
+        let left_comment = st_comments(doc.sql, doc.tokens, pair.start, pair.op)
+        let right_comment = st_comments(doc.sql, doc.tokens, pair.op + 1, pair.end)
+        let commented = between || (left_comment && right_comment) || (generic && (left_comment || right_comment))
+        // The parent ON expression is visited before its child groups.
+        // Keep the edits in source order, independently of the anchor.
+        if local.is_none() || (!generic && op.depth < depth) {
+            local = if generic { .Some(st_span(doc.tokens, a, st_reference_end(doc.tokens, a, pair.op, doc.dialect))) }
+                else { .Some(st_span(doc.tokens, pair.start, pair.op)) }
+            depth = op.depth
+        }
+        if walk.delegated.contains(pair.op) || safety.conflicting.contains(pair.op) ||
+            (doc.dialect == "sqlite" && (st_sqlite_collated(doc.tokens, left, a, pair.op - 1, order, safety.sqlite) ||
+                st_sqlite_collated(doc.tokens, right, b, pair.end - 1, order, safety.sqlite))) {
+            // Do not span another scope's edit when this ON also owns
+            // comparisons on both sides of the subquery.
+            st_append_swaps(doc.sql, mut replacements, mut edits)
             continue
         }
-        if at + 1 >= source.limit || doc.tokens[at + 1].text != "(" { continue }
-        let close = matching_paren(doc.tokens, at + 1)
-        if close >= source.limit { continue }
-        let issue = st_issue(index, "LINT_ST_007", "Avoid JOIN ... USING (...); prefer explicit ON conditions.")
-        // A USING join merges both inputs. Until a new ON join supplies a
-        // named left relation, later USING joins cannot be rewritten safely.
-        let previous = left.remove(source.root)
-        if previous is .Some(name) {
-            if !source.name.is_empty() && !st_comments(doc.sql, doc.tokens, at, close + 1) {
-                let text = st_using_text(doc.tokens, at + 2, close, name, source.name)
-                if !text.is_empty() {
-                    let span = st_span(doc.tokens, at, close + 1)
-                    st_fix(mut issue, span, "safe", [st_edit(span, move text)])
-                }
-            }
+        let span = st_span(doc.tokens, pair.start, pair.end)
+        while part < parts.len() && parts[part].end <= span.start {
+            st_append_swaps(doc.sql, mut replacements, mut edits)
+            part += 1
         }
-        issues.push(move issue)
-    }
-}
-
-priv fn st_using_text(t: Vec<Token>, start: u64, end: u64, left: str, right: str) -> str {
-    let columns: Vec<str> = []
-    let i = start
-    while i < end {
-        let last = qualified_end(t, i)
-        if last == i || last > end { return "" }
-        let field = t[last - 1].text
-        columns.push("$left.$field = $right.$field")
-        if last < end && t[last].text != "," { return "" }
-        i = last + 1
-    }
-    if columns.is_empty() { return "" }
-    let joined = std.text.join(columns, " AND ")
-    "ON $joined"
-}
-
-priv fn st_join_order(doc: LintInput, query: StSelect, index: u64, later: bool, mut issues: Vec<Issue>) {
-    let seen: Set<str> = []
-    let issue = st_issue(index, "LINT_ST_009", "Join condition ordering appears inconsistent with configured preference.")
-    let edits: Vec<IssuePatchEdit> = []
-    let first_root: Option<u64> = .None
-    for source in query.sources {
-        if first_root is .Some(root) {
-            if root != source.root { break }
+        if commented || part >= parts.len() || span.start < parts[part].start || span.end > parts[part].end {
+            continue
         }
-        if !source.join && !source.nested && !source.name.is_empty() { seen = [] }
-        if source.name.is_empty() { continue }
-        let current = upper(source.name)
-        if source.join && !seen.is_empty() && source.constraint + 1 < source.limit &&
-            doc.tokens[source.constraint].word("ON") {
-            let start = source.constraint + 1
-            let pairs = st_comparisons(doc.tokens, start, source.limit)
-            let replacements: Vec<IssuePatchEdit> = []
-            let found = false
-            for pair in pairs {
-                let (a, b) = st_unwrap(doc.tokens, pair.start, pair.op)
-                let (x, y) = st_unwrap(doc.tokens, pair.op + 1, pair.end)
-                if a + 2 >= b || x + 2 >= y || qualified_end(doc.tokens, a) != b ||
-                    qualified_end(doc.tokens, x) != y { continue }
-                let left = st_key(doc.tokens[b - 3])
-                let right = st_key(doc.tokens[y - 3])
-                let reversed = current == left && seen.contains(right)
-                if (later && current == right && seen.contains(left)) || (!later && reversed) { found = true }
-                // The configured preference changes detection. Rust emits
-                // source swaps only for pairs with the new table on the left.
-                if !reversed { continue }
-                let lhs = st_span(doc.tokens, a, b)
-                let rhs = st_span(doc.tokens, x, y)
-                let gap = doc.sql[lhs.end..rhs.start]
-                if gap.contains("--") || gap.contains("/*") { continue }
-                let op = doc.tokens[pair.op]
-                let flipped = match op.text {
-                    ">" => "<", "<" => ">", "<=" => ">=", ">=" => "<=",
-                    _ => op.text.clone(),
-                }
-                let swap = doc.sql[rhs.start..rhs.end].clone()
-                swap.push(doc.sql[lhs.end..op.start])
-                swap.push(flipped)
-                swap.push(doc.sql[op.end..rhs.start])
-                swap.push(doc.sql[lhs.start..lhs.end])
-                replacements.push(st_edit(Span { start: lhs.start, end: rhs.end }, move swap))
-            }
-            if found {
-                let span = st_expr_span(doc.tokens, start, source.limit)
-                if issue.span.is_none() {
-                    issue.span = .Some(span)
-                    first_root = .Some(source.root)
-                }
-                if !replacements.is_empty() {
-                    let text = st_apply(doc.sql, span, replacements)
-                    if !text.is_empty() { edits.push(st_edit(span, move text)) }
-                }
-            }
+        let flipped = match op.text {
+            ">" => "<", "<" => ">", "<=" => ">=", ">=" => "<=",
+            _ => op.text.clone(),
         }
-        let _ = seen.insert(move current)
+        // Preserve both operand spellings and the whitespace on each side
+        // of the operator, including asymmetric indentation and newlines.
+        let lhs = st_span(doc.tokens, pair.start, pair.op)
+        let rhs = st_span(doc.tokens, pair.op + 1, pair.end)
+        let from = replacements.len()
+        while from > 0 && replacements[from - 1].span.start >= span.start { from -= 1 }
+        let split = from
+        while split < replacements.len() && replacements[split].span.end <= lhs.end { split += 1 }
+        let swap = st_apply(doc.sql, rhs, replacements.view_of()[split..])
+        let left_text = st_apply(doc.sql, lhs, replacements.view_of()[from..split])
+        if swap.is_empty() || left_text.is_empty() { continue }
+        swap.push(doc.sql[lhs.end..op.start])
+        swap.push(flipped)
+        swap.push(doc.sql[op.end..rhs.start])
+        swap.push(left_text)
+        replacements.truncate(from)
+        replacements.push(st_edit(span, move swap))
     }
-    if issue.span is .Some(span) {
-        st_fix(mut issue, span, "safe", move edits)
-        issues.push(move issue)
-    }
+    if anchor.is_none() { anchor = local }
+    st_append_swaps(doc.sql, mut replacements, mut edits)
 }
 
-// SQLParser spans for nested expressions, unary operators, casts and IS NULL
-// are bounded by their child expressions rather than the wrapping keywords.
-priv fn st_expr_span(t: Vec<Token>, start: u64, end: u64) -> Span {
-    let a = start
-    let b = end
-    while a + 1 < b && (t[a].upper is "(" | "NOT" | "+" | "-" | "CAST" | "TRY_CAST" | "SAFE_CAST") {
-        a += 1
-    }
-    while a + 1 < b {
-        if t[b - 1].text == ")" {
-            // In ::varchar(50) and AS decimal(9, 2), the arguments belong
-            // to the type. Skip the entire suffix, including its opening '('.
-            if t[b - 2].text != ")" {
-                let open = b - 1
-                while open > a && t[open - 1].depth > t[b - 1].depth { open -= 1 }
-                if open > a + 3 && t[open - 1].text == "(" && (t[open - 3].upper is "::" | "AS") {
-                    b = open - 3
-                    continue
-                }
-            }
-            b -= 1
-        } else if b > a + 2 && (t[b - 2].upper is "::" | "AS") {
-            b -= 2
-        } else if b > a + 2 && (t[b - 1].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") && t[b - 2].word("IS") {
-            b -= 2
-        } else if b > a + 3 && (t[b - 1].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") &&
-            t[b - 2].word("NOT") && t[b - 3].word("IS") {
-            b -= 3
-        } else { break }
-    }
-    st_span(t, a, b)
+priv fn st_append_swaps(sql: str, mut replacements: Vec<IssuePatchEdit>, mut edits: Vec<IssuePatchEdit>) {
+    if replacements.is_empty() { return }
+    let span = Span { start: replacements[0].span.start, end: replacements[replacements.len() - 1].span.end }
+    let text = st_apply(sql, span, replacements.view_of())
+    if !text.is_empty() { edits.push(st_edit(span, move text)) }
+    replacements.clear()
 }
 
-priv fn st_apply(sql: str, span: Span, edits: Vec<IssuePatchEdit>) -> str {
+priv fn st_apply(sql: str, span: Span, edits: [IssuePatchEdit]) -> str {
     let cursor = span.start
     let text = ""
     for edit in edits {

@@ -1,0 +1,333 @@
+namespace flowscope
+
+// In catalog commands an operator is identified by its symbol and operand
+// types. NONE denotes the missing operand of a unary operator.
+priv fn cp_operator_types(t: [Token], open: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    let end = cp_group_end(t, open)
+    let i = open + 1
+    while i < end && t[i].ident() {
+        if t[i].word("NONE") { words.insert(t[i].start, .Keyword); i += 1 }
+        else { i = cp_declared_type(t, i, dialect, mut words) }
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+    end
+}
+
+priv fn cp_operator_ddl(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let group = val_at(t, at + 1) is "CLASS" | "FAMILY"
+    let definition = t[0].word("CREATE") && !group
+    let i = at + 1
+    cp_mark_words(t[..i], .Keyword, mut words)
+    if group {
+        words.insert(t[i].start, .Keyword)
+        i += 1
+        if val_at(t, i) == "IF" && val_at(t, i + 1) == "EXISTS" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            i += 2
+        }
+        i = cp_object_name(t, i, .Identifier, mut words)
+    }
+    while i < t.len() {
+        let idx = i
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        i += 1
+        if key == "(" && !definition && !(prev is "SET" | "OPERATOR") {
+            i = std.num.max(i, cp_operator_types(t, idx, dialect, mut words))
+        } else if key == "FUNCTION" && group && i < t.len() && t[i].kind == "number" {
+            words.insert(t[idx].start, .Keyword)
+            i += 1
+            if val_at(t, i) == "(" { i = cp_operator_types(t, i, dialect, mut words) }
+            i = cp_object_name(t, i, .Function, mut words)
+        } else if (key == "TYPE" && prev == "FOR") || key == "STORAGE" {
+            words.insert(t[idx].start, .Keyword)
+            i = cp_declared_type(t, i, dialect, mut words)
+        } else if (key is "LEFTARG" | "RIGHTARG") && next == "=" {
+            words.insert(t[idx].start, .Keyword)
+            i = cp_declared_type(t, i + 1, dialect, mut words)
+        } else if (key is "RESTRICT" | "JOIN" | "FUNCTION" | "PROCEDURE") && next == "=" {
+            words.insert(t[idx].start, .Keyword)
+            if val_at(t, i + 1) != "NONE" { i = cp_object_name(t, i + 1, .Function, mut words) }
+        } else if (key is "USING" | "FAMILY" | "SCHEMA") && next != "=" {
+            words.insert(t[idx].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if t[idx].kind == "word" && next == "." {
+            words.insert(t[idx].start, .Identifier)
+        } else if key is "OPERATOR" | "NONE" { words.insert(t[idx].start, .Keyword) }
+    }
+}
+
+// CREATE CAST and DROP CAST both name two types. The optional function
+// signature is independent of the target type's precision or schema.
+priv fn cp_cast_ddl(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let i: u64 = 2
+    if val_at(t, i) == "IF" && val_at(t, i + 1) == "EXISTS" { i += 2 }
+    if val_at(t, i) != "(" { return }
+    cp_mark_words(t[..i], .Keyword, mut words)
+    i = cp_declared_type(t, i + 1, dialect, mut words)
+    if val_at(t, i) != "AS" { return }
+    words.insert(t[i].start, .Keyword)
+    i = cp_declared_type(t, i + 1, dialect, mut words)
+    if val_at(t, i) != ")" { return }
+    i += 1
+    if val_at(t, i) == "WITH" {
+        let kind = i + 1
+        if val_at(t, kind) is "INSTANCE" | "STATIC" | "CONSTRUCTOR" { kind += 1 }
+        if val_at(t, kind) is "FUNCTION" | "PROCEDURE" | "ROUTINE" | "METHOD" {
+            cp_mark_words(t[i..kind + 1], .Keyword, mut words)
+            i = cp_object_name(t, kind + 1, .Function, mut words)
+            i = cp_signature(t, i, dialect, mut words)
+            if val_at(t, i) == "FOR" {
+                words.insert(t[i].start, .Keyword)
+                i = cp_object_name(t, i + 1, .Identifier, mut words)
+            }
+        }
+    }
+    cp_mark_words(t[i..], .Keyword, mut words)
+}
+
+priv fn cp_pg_setting(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let reset = t[at].word("RESET")
+    let i = at + 1
+    if at == 0 && reset && (val_at(t, i) == "ROLE" ||
+        (val_at(t, i) == "SESSION" && val_at(t, i + 1) == "AUTHORIZATION")) {
+        cp_mark_words(t, .Keyword, mut words)
+        return
+    }
+    if at == 0 && (val_at(t, i) is "SESSION" | "LOCAL") { i += 1 }
+    if i >= t.len() { return }
+    if t[i].text == "(" {
+        let parameters = t[0].word("ALTER") && (val_at(t, 1) is "VIEW" | "MATERIALIZED" | "INDEX")
+        cp_pg_properties(t, i, mut words, parameters)
+        return
+    }
+    if reset && t[i].word("ALL") {
+        let parameter = at > 0 && t[0].word("ALTER") && (val_at(t, 1) is "ROLE" | "USER")
+        words.insert(t[i].start, if parameter { .Protected } else { .Keyword })
+        return
+    }
+    if !t[i].ident() { return }
+    let end = cp_path_end(t, i)
+    if !reset && !(val_at(t, end) is "TO" | "=" | "FROM") { return }
+    cp_mark_words(t[at..i], .Keyword, mut words)
+    cp_mark_words(t[i..end], .Protected, mut words)
+    if reset || end >= t.len() { return }
+    if t[end].kind == "word" { words.insert(t[end].start, .Keyword) }
+    if t[end].word("FROM") { return }
+    i = end + 1
+    while i < t.len() {
+        if t[i].ident() && t[0].word("CREATE") {
+            i = cp_object_name(t, i, .Protected, mut words)
+        } else if t[i].ident() && !(t[i].upper is "DEFAULT" | "TRUE" | "FALSE" | "NULL") {
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else { i += 1 }
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+}
+
+priv fn cp_pg_command(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let kind = val_at(t, 1)
+    if dialect == "postgres" && kind == "OWNED" && (head is "REASSIGN" | "DROP") {
+        for token in t {
+            if token.kind != "word" { continue }
+            let keyword = token.upper is "REASSIGN" | "DROP" | "OWNED" | "BY" | "TO" | "CURRENT_ROLE" |
+                "CURRENT_USER" | "SESSION_USER" | "CASCADE" | "RESTRICT"
+            words.insert(token.start, if keyword { .Keyword } else { .Identifier })
+        }
+        return
+    }
+    if head is "SET" | "RESET" { cp_pg_setting(t, 0, mut words); return }
+    if !(head is "CREATE" | "ALTER" | "DROP" | "COMMENT") {
+        cp_pg_utility(t, dialect, mut words)
+        return
+    }
+    if kind == "OPERATOR" { cp_operator_ddl(t, 1, dialect, mut words) }
+    if kind == "POLICY" { cp_pg_policy(t, mut words); return }
+    if kind == "PUBLICATION" && head != "DROP" { cp_pg_publication(t, mut words) }
+    let p = ValParser { t, sql: "", dialect, i: 1 }
+    if head == "CREATE" && (try val_create_prefix(mut p)).is_err() { return }
+    let trigger = val_key(p) == "TRIGGER"
+    let routine = val_key(p) is "FUNCTION" | "PROCEDURE" | "ROUTINE"
+    if dialect == "postgres" && head == "CREATE" {
+        cp_pg_definition(t, p.i, mut words)
+    }
+    if val_key(p) == "TRANSFORM" {
+        let clause = if val_next(p) == "IF" && val_at(t, p.i + 2) == "EXISTS" { p.i + 3 } else { p.i + 1 }
+        if val_at(t, clause) != "FOR" { return }
+        cp_mark_words(t[..clause + 1], .Keyword, mut words)
+        let after = cp_declared_type(t, clause + 1, dialect, mut words)
+        if val_at(t, after) == "LANGUAGE" {
+            words.insert(t[after].start, .Keyword)
+            let _ = cp_object_name(t, after + 1, .Identifier, mut words)
+        }
+    }
+    let wrapper = kind == "FOREIGN" && val_at(t, 2) == "DATA" && val_at(t, 3) == "WRAPPER"
+    if kind == "TEXT" && val_at(t, 2) == "SEARCH" && t.len() >= 4 {
+        cp_mark_words(t[..4], .Keyword, mut words)
+        let start: u64 = if val_at(t, 4) == "IF" && val_at(t, 5) == "EXISTS" { 6 } else { 4 }
+        let after = cp_name_list(t, start, mut words)
+        if val_at(t, after) == "(" {
+            cp_pg_properties(t, after, mut words)
+            if t[3].word("CONFIGURATION") && after + 1 < t.len() { words.insert(t[after + 1].start, .Keyword) }
+        }
+    } else if kind == "COLLATION" && head == "CREATE" {
+        let i = 2
+        if val_at(t, i) == "IF" { i += 3 }
+        let after = cp_object_name(t, i, .Identifier, mut words)
+        if val_at(t, after) == "(" { cp_pg_properties(t, after, mut words) }
+    }
+    if head == "COMMENT" && kind == "ON" {
+        let object = val_at(t, 2)
+        if object == "CAST" && val_at(t, 3) == "(" {
+            cp_mark_words(t[..3], .Keyword, mut words)
+            let after = cp_object_name(t, 4, .Identifier, mut words)
+            if val_at(t, after) == "AS" {
+                words.insert(t[after].start, .Keyword)
+                let _ = cp_object_name(t, after + 1, .Identifier, mut words)
+            }
+        }
+        if object == "ACCESS" && val_at(t, 3) == "METHOD" {
+            cp_mark_words(t[..4], .Keyword, mut words)
+            let _ = cp_object_name(t, 4, .Identifier, mut words)
+        }
+        if object == "OPERATOR" { cp_operator_ddl(t, 2, dialect, mut words) }
+        if object is "FUNCTION" | "PROCEDURE" | "AGGREGATE" | "ROUTINE" {
+            cp_mark_words(t[..3], .Keyword, mut words)
+            let end = cp_object_name(t, 3, .Function, mut words)
+            if val_at(t, end) == "(" {
+                if object == "FUNCTION" { let _ = cp_signature(t, end, dialect, mut words) }
+                else { cp_mark_words(t[end..cp_group_end(t, end)], .Protected, mut words) }
+            }
+        }
+    }
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if key == "WHERE" && t[i].depth == 0 && dialect == "postgres" && head == "CREATE" && val_key(p) == "INDEX" {
+            // A partial index ends in a predicate. Its operands are
+            // expressions even when a column is also a DDL keyword.
+            let predicate = ValParser { t, i: i + 1, sql: "", dialect, lint_extensions: true }
+            if (try val_expr(mut predicate)).is_ok() {
+                words.insert(t[i].start, .Keyword)
+                cp_ddl_expression(t, i + 1, predicate.i, dialect, mut words)
+                break
+            }
+        }
+        if key == "OPTIONS" && next == "(" && (kind is "FOREIGN" | "USER" | "SERVER" | "TABLE") {
+            words.insert(t[i].start, .Keyword)
+            cp_pg_foreign_options(t, i + 1, dialect, mut words)
+            continue
+        }
+        if kind == "SUBSCRIPTION" && (key is "WITH" | "SET") && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_pg_properties(t, i + 1, mut words)
+            continue
+        }
+        if routine && key == "WITH" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Protected, mut words)
+            continue
+        }
+        if key == "WITH" && next == "(" && prev != "VALUES" && dialect != "greenplum" &&
+            (kind is "TABLE" | "FOREIGN" | "INDEX" | "UNIQUE" | "VIEW" | "MATERIALIZED" | "PUBLICATION" | "OR") {
+            words.insert(t[i].start, .Keyword)
+            cp_pg_properties(t, i + 1, mut words)
+            continue
+        }
+        if key == "FUNCTION" && prev == "WITH" && val_key(p) == "TRANSFORM" {
+            let after = cp_object_name(t, i + 1, .Function, mut words)
+            let _ = cp_signature(t, after, dialect, mut words)
+        }
+        if t[i].depth != 0 { continue }
+        if key == "SELECT" { break }
+        if routine && key == "BEGIN" && next == "ATOMIC" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            cp_pg_embedded(t, i + 2, mut words)
+            break
+        }
+        if key == "PARTITION" && next == "BY" && (val_at(t, i + 2) is "HASH" | "LIST" | "RANGE") &&
+            val_at(t, i + 3) == "(" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            let _ = cp_constraint_group(t, i + 3, dialect, mut words)
+        }
+        if key == "WRAPPER" && prev == "DATA" && (wrapper || kind == "SERVER") {
+            words.insert(t[i].start, .Keyword)
+            let start = if next == "IF" && val_at(t, i + 2) == "EXISTS" { i + 3 } else { i + 1 }
+            let _ = cp_object_name(t, start, .Identifier, mut words)
+        } else if wrapper && (key is "HANDLER" | "VALIDATOR") && prev != "NO" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Function, mut words)
+        } else if key == "OF" && prev == "PARTITION" {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "OF" && (kind is "TABLE" | "FOREIGN") {
+            let _ = cp_object_name(t, i + 1, .Protected, mut words)
+        } else if key == "ALL" && next == "IN" && val_at(t, i + 2) == "TABLESPACE" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "TABLESPACE" && (prev is "IN" | "SET" | "INDEX") {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "BY" && prev == "OWNED" && (kind is "TABLE" | "INDEX" | "MATERIALIZED") {
+            let _ = cp_name_list(t, i + 1, mut words)
+        } else if key == "METHOD" && prev == "ACCESS" && head == "ALTER" {
+            let _ = cp_object_name(t, i + 1, .Protected, mut words)
+        } else if kind == "TYPE" && key == "ATTRIBUTE" && (prev is "ADD" | "ALTER") {
+            let after = cp_object_name(t, i + 1, .Identifier, mut words)
+            let at = if val_at(t, after) == "TYPE" { after + 1 } else { after }
+            let _ = cp_declared_type(t, at, dialect, mut words)
+        } else if kind == "DATABASE" && (key is "LOCALE" | "ENCODING" | "LC_COLLATE" | "LC_CTYPE") {
+            let _ = cp_object_name(t, if next == "=" { i + 2 } else { i + 1 }, .Identifier, mut words)
+        } else if key == "USING" && kind == "MATERIALIZED" && next != "INDEX" {
+            let _ = cp_object_name(t, i + 1, .Protected, mut words)
+        } else if key == "ON" && prev == "DEPENDS" && next == "EXTENSION" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if trigger && key == "OF" && prev == "UPDATE" {
+            let _ = cp_name_list(t, i + 1, mut words)
+        } else if (key is "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "ALL" | "PUBLIC") &&
+            (prev is "USER" | "ROLE" | "TO" | "FOR" | "AUTHORIZATION" | "GROUP" | "OWNER") && next != "." &&
+            words.lookup(t[i].start) != .Some(CpWord.Protected) {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "USER" && ((kind == "GROUP" && (prev is "ADD" | "DROP")) ||
+            (prev == "FOR" && kind == "USER" && val_at(t, 2) == "MAPPING")) {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "USER" && i == 1 && next == "MAPPING" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if key == "NULL" && (prev == "PASSWORD" || (kind == "DOMAIN" && prev == "NOT") ||
+            (kind == "SERVER" && prev == "VERSION")) {
+            words.insert(t[i].start, .Keyword)
+        } else if routine && key == "SUPPORT" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Protected, mut words)
+        } else if (key is "SET" | "RESET") && (routine || (kind is "ROLE" | "USER" |
+            "SYSTEM" | "DATABASE" | "VIEW" | "MATERIALIZED" | "TABLE" | "INDEX")) {
+            cp_pg_setting(t, i, mut words)
+        } else if (key is "FUNCTION" | "PROCEDURE") && prev == "EXECUTE" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Function, mut words)
+        } else if key == "TRIGGER" && prev == "EVENT" {
+            let at = if next == "IF" && val_at(t, i + 2) == "EXISTS" { i + 3 } else { i + 1 }
+            cp_mark_words(t[i..at], .Keyword, mut words)
+            let _ = cp_object_name(t, at, .Identifier, mut words)
+        } else if (key == "DATABASE" && prev == "IN") || (key == "SERVER" && (kind is "USER" | "FOREIGN")) ||
+            (kind == "EVENT" && (key is "ON" | "WHEN")) || (key == "ON" && trigger) ||
+            (key == "SCHEMA" && prev == "SET") {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if kind == "EXTENSION" && (prev is "ADD" | "DROP") && (key is "FUNCTION" | "AGGREGATE") {
+            let after = cp_object_name(t, i + 1, .Function, mut words)
+            cp_pg_routines(t, after, dialect, key == "AGGREGATE", mut words)
+        } else if kind == "EXTENSION" && key == "OPERATOR" && (prev is "ADD" | "DROP") {
+            let j = i + 1
+            while j < t.len() && t[j].text != "(" { j += 1 }
+            if j < t.len() { let _ = cp_operator_types(t, j, dialect, mut words) }
+        }
+    }
+    if dialect == "postgres" && (head is "CREATE" | "ALTER") && (val_key(p) is "TABLE" | "MATERIALIZED") {
+        cp_pg_table(t, p.i, mut words)
+    }
+}

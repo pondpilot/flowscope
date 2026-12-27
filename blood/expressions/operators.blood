@@ -2,12 +2,22 @@ namespace flowscope
 
 // Parenthesized operands, bracket literals and nested CASE blocks are a
 // single step. A keyword following a dot is a field of a qualified name.
-priv fn expr_find(tokens: Vec<Token>, start: u64, end: u64, key: str) -> u64 {
+priv fn expr_find(tokens: Vec<Token>, start: u64, end: u64, key: view str) -> u64 {
     infer_separator(tokens, start, end, key)
 }
 
-priv fn expr_in(mut scan: ExprScan, tokens: Vec<Token>, start: u64, left_end: u64, rhs: u64,
+priv fn expr_in(mut scan: ExprScan, tokens: Vec<Token>, start: u64, left: u64, rhs: u64,
                 end: u64, dialect: str, depth: u64) {
+    let left_end = if dialect == "clickhouse" && left > start && tokens[left - 1].word("GLOBAL") { left - 1 } else { left }
+    if rhs + 1 == end && val_hive_substitution(tokens[rhs], dialect) {
+        expr_visit(mut scan, tokens, start, left_end, dialect, depth)
+        return
+    }
+    if rhs < end && tokens[rhs].text != "(" && (dialect is "duckdb" | "clickhouse" | "sqlite") {
+        expr_visit(mut scan, tokens, start, left_end, dialect, depth)
+        if dialect != "sqlite" { expr_visit(mut scan, tokens, rhs, end, dialect, depth) }
+        return
+    }
     if rhs + 1 >= end || tokens[end - 1].text != ")" { return }
     if tokens[rhs].word("UNNEST") {
         if scan.pass == .Identifiers {
@@ -17,11 +27,27 @@ priv fn expr_in(mut scan: ExprScan, tokens: Vec<Token>, start: u64, left_end: u6
         return
     }
     if tokens[rhs].text != "(" { return }
-    if fmt_query_body(tokens, rhs + 1, end - 1, dialect) {
-        // The IN-subquery visitor only visits the inner query, never the
-        // left operand. IN lists instead contribute all of their operands.
+    let list = tokens[rhs + 1].text == "(" && infer_separator(tokens, rhs + 1, end - 1, ",", dialect) < end - 1
+    let query = !list && fmt_query_body(tokens, rhs + 1, end - 1, dialect)
+    if !list && dialect == "sparksql" {
+        // IN prefers a complete list of expressions. Unlike ordinary
+        // scalar parentheses, VALUES(x) and values+1 are a call and a
+        // sum here. VALUES 1,2 and VALUES (1) AS t(x) are queries.
+        let p = ValParser { t: tokens.view_of()[..end - 1], i: rhs + 1, dialect, sql: "" }
+        if val_key(p) == "VALUES" {
+            query = (try val_expr_list(mut p)).is_err() || p.i != end - 1
+        } else if !query {
+            query = val_scalar_relation(p.t, p.i, dialect)
+        }
+    }
+    if query {
+        // The set's projection belongs to its own query. The value being
+        // tested can independently be a scalar query.
+        if scan.pass == .Subqueries && dialect != "generic" || dialect == "sparksql" {
+            expr_visit(mut scan, tokens, start, left_end, dialect, depth)
+        }
         expr_query(mut scan, rhs + 1, end - 1)
-    } else if scan.pass is .Columns | .Identifiers {
+    } else if (scan.pass is .Columns | .Identifiers) || (scan.pass == .Subqueries && (list || dialect != "generic")) {
         expr_visit(mut scan, tokens, start, left_end, dialect, depth)
         expr_list(mut scan, tokens, rhs + 1, end - 1, dialect, depth, "")
     }
@@ -32,58 +58,183 @@ priv fn expr_operator(mut scan: ExprScan, tokens: Vec<Token>, start: u64, op: u6
     let word = tokens[op].upper
     let left = if infer_negated(tokens, start, op) { op - 1 } else { op }
     let right = op + 1
-    let sources = scan.pass is .Columns | .Identifiers
+    let queries = scan.pass == .Subqueries && dialect != "generic"
+    let sources = (scan.pass is .Columns | .Identifiers) || queries
+    if dialect == "duckdb" && val_duck_pattern_operator(word) && !(word is "~" | "~*" | "!~" | "!~*") {
+        // Share the parser's pattern and ESCAPE boundaries. Either value
+        // may contain a scalar query, a nested predicate or a column.
+        let p = ValParser { t: tokens.view_of()[..end], sql: "", i: op, dialect }
+        if (try val_duck_pattern(mut p, left != op, false)) is .Ok(pattern) && p.i == end {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, pattern.value.start, pattern.value.end, dialect, depth)
+            if pattern.escape is .Some(escape) {
+                expr_visit(mut scan, tokens, escape.start, escape.end, dialect, depth)
+            }
+            return
+        }
+    }
     match word {
-        "::" => {
-            if scan.pass != .Subqueries { expr_visit(mut scan, tokens, start, op, dialect, depth) }
+        "?" if dialect == "clickhouse" => {
+            let mid = right
+            let nested: u64 = 0
+            while mid < end {
+                if tokens[mid].text == "?" { nested += 1 }
+                if tokens[mid].text == ":" {
+                    if nested == 0 { break }
+                    nested -= 1
+                }
+                mid = infer_step(tokens, mid, end)
+            }
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+            expr_visit(mut scan, tokens, right, mid, dialect, depth)
+            if mid < end { expr_visit(mut scan, tokens, mid + 1, end, dialect, depth) }
+        }
+        "::" | "::$" | "::%" | "::?" | ":>" | "!:>" => {
+            if (dialect is "trino" | "clickhouse") && expr_subscripts(mut scan, tokens, start, end, dialect, depth) { return }
+            if dialect == "trino" || val_mssql_static_call(tokens.view_of()[..end], op, dialect) {
+                expr_static_methods(mut scan, tokens, op, end, dialect, depth)
+                return
+            }
+            let stop = if dialect == "databricks" && tokens[op - 1].text == "?" { op - 1 } else { op }
+            if scan.pass != .Subqueries || dialect != "generic" {
+                expr_visit(mut scan, tokens, start, stop, dialect, depth)
+            }
         }
         "IN" => expr_in(mut scan, tokens, start, left, right, end, dialect, depth)
+        "!" if dialect == "duckdb" && right < end && (tokens[right].text is "." | "[") => {
+            let _ = expr_subscripts(mut scan, tokens, start, end, dialect, depth)
+        }
+        "!" if dialect == "snowflake" => {
+            if right + 1 < end && tokens[right + 1].text == "(" {
+                expr_visit(mut scan, tokens, right, end, dialect, depth)
+            }
+        }
+        "REGEXP_LIKE" if dialect == "exasol" => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, right, end, dialect, depth)
+        }
+        "GLOB" if dialect is "generic" | "duckdb" => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, right, end, dialect, depth)
+        }
+        _ if dialect == "doris" && val_doris_match(word) => {
+            let stop = expr_find(tokens, right, end, "USING")
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, right, stop, dialect, depth)
+        }
+        "=" if dialect == "teradata" && left < op => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, right, end, dialect, depth)
+        }
         "BETWEEN" => {
             if !sources { return }
-            let mid = expr_find(tokens, right, end, "AND")
+            if val_between_modifier(tokens.view_of()[..end], right, dialect) { right += 1 }
+            let mid = infer_separator(tokens, right, end, "AND", dialect)
             expr_visit(mut scan, tokens, start, left, dialect, depth)
             expr_visit(mut scan, tokens, right, mid, dialect, depth)
             if mid < end { expr_visit(mut scan, tokens, mid + 1, end, dialect, depth) }
         }
-        "IS" | "NOT" | "NOTNULL" => {
+        "IS" | "NOT" | "NOTNULL" | "ISNULL" => {
             if !sources { return }
             let test_at = if right < end && tokens[right].word("NOT") { right + 1 } else { right }
-            if word == "NOTNULL" || (test_at < end && (tokens[test_at].upper is "NULL" | "TRUE" | "FALSE")) {
+            if (word is "NOTNULL" | "ISNULL") || (test_at < end && (tokens[test_at].upper is "NULL" | "TRUE" | "FALSE")) ||
+                (test_at < end && (tokens[test_at].text is "?" | ":") && dialect == "generic") ||
+                (test_at < end && (tokens[test_at].upper is "OF" | "EMPTY" | "A") && dialect == "oracle") ||
+                (test_at < end && tokens[test_at].word("DOCUMENT") && dialect == "postgres") ||
+                (test_at < end && tokens[test_at].word("JSON") && val_sql_json_dialect(dialect)) {
                 expr_visit(mut scan, tokens, start, op, dialect, depth)
-            } else if scan.pass == .Identifiers && test_at < end {
+            } else if dialect == "sqlite" && test_at < end && !(tokens[test_at].upper is "UNKNOWN" | "DISTINCT") {
+                expr_visit(mut scan, tokens, start, op, dialect, depth)
+                expr_visit(mut scan, tokens, test_at, end, dialect, depth)
+            } else if (scan.pass == .Identifiers || queries || (dialect is "trino" | "mssql" | "fabric" | "duckdb")) && test_at < end {
                 if tokens[test_at].word("UNKNOWN") {
                     expr_visit(mut scan, tokens, start, op, dialect, depth)
                 } else if tokens[test_at].word("DISTINCT") {
                     expr_visit(mut scan, tokens, start, op, dialect, depth)
-                    expr_visit(mut scan, tokens, test_at + 2, end, dialect, depth)
+                    let rhs = test_at + 2
+                    if (dialect is "mssql" | "fabric") && val_quantified_rhs(tokens.view_of()[..end], rhs, dialect) {
+                        rhs += 1
+                    }
+                    expr_visit(mut scan, tokens, rhs, end, dialect, depth)
                 }
             }
         }
-        "REGEXP" if dialect == "sqlite" && left == op => {
-            expr_visit(mut scan, tokens, start, op, dialect, depth)
+        "MATCH" if dialect == "trino" => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            if queries { expr_grouped_queries(mut scan, tokens, right, end, dialect) }
+        }
+        "REGEXP" | "GLOB" | "MATCH" if dialect == "sqlite" && (left == op || word != "REGEXP") => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
             expr_visit(mut scan, tokens, right, end, dialect, depth)
         }
         "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" => {
-            if !sources || (scan.pass == .Columns && !(word is "LIKE" | "ILIKE")) { return }
-            let any = (word is "LIKE" | "ILIKE") && right < end && tokens[right].word("ANY")
-            let pattern = if word == "SIMILAR" || any { right + 1 } else { right }
+            if !sources || (scan.pass == .Columns && !(word is "LIKE" | "ILIKE") &&
+                !(dialect == "postgres" && word == "SIMILAR")) { return }
+            let quantified = (word is "LIKE" | "ILIKE") && right < end &&
+                val_like_quantifier(tokens[right].upper, val_at(tokens.view_of()[..end], right + 1), dialect)
+            let pattern = if word == "SIMILAR" || quantified { right + 1 } else { right }
             let last = expr_find(tokens, pattern, end, "ESCAPE")
             expr_visit(mut scan, tokens, start, left, dialect, depth)
+            if (dialect is "mssql" | "fabric") && last == end && end > pattern && tokens[end - 1].text == "}" {
+                let at = pattern
+                while at + 1 < end {
+                    if tokens[at].text == "{" && tokens[at + 1].word("ESCAPE") {
+                        expr_visit(mut scan, tokens, pattern, at, dialect, depth)
+                        expr_visit(mut scan, tokens, at + 2, end - 1, dialect, depth)
+                        return
+                    }
+                    at = infer_step(tokens, at, end)
+                }
+            }
             expr_visit(mut scan, tokens, pattern, last, dialect, depth)
+            if (dialect is "trino" | "mysql" | "mariadb" | "mssql" | "fabric" | "postgres") && last < end {
+                expr_visit(mut scan, tokens, last + 1, end, dialect, depth)
+            }
+        }
+        "AT" if dialect is "postgres" | "trino" | "clickhouse" | "duckdb" => {
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+            if right + 2 < end && tokens[right].word("TIME") && tokens[right + 1].word("ZONE") {
+                expr_visit(mut scan, tokens, right + 2, end, dialect, depth)
+            }
         }
         "AT" | ":" | "[" => {
-            if scan.pass != .Identifiers { return }
+            if scan.pass != .Identifiers && !(word == ":" && dialect_family(dialect) == "databricks") { return }
             expr_visit(mut scan, tokens, start, op, dialect, depth)
             if word == "AT" { expr_visit(mut scan, tokens, right + 2, end, dialect, depth) }
+        }
+        "COLLATE" if dialect_family(dialect) is "postgres" | "mysql" | "mssql" | "sqlite" | "databricks" | "duckdb" => {
+            expr_visit(mut scan, tokens, start, op, dialect, depth)
+        }
+        "MEMBER" | "SUBMULTISET" if dialect == "oracle" => {
+            expr_visit(mut scan, tokens, start, left, dialect, depth)
+            expr_visit(mut scan, tokens, infer_rhs_start(tokens, op, end, dialect), end, dialect, depth)
+        }
+        "MEMBER" if dialect == "mysql" => {
+            // A recovery scan may end this slice at a higher-precedence
+            // operator that cannot follow an ungrouped MEMBER predicate.
+            right = infer_rhs_start(tokens, op, end, dialect)
+            if right < end && tokens[right].text == "(" && matching_paren(tokens, right) == end - 1 &&
+                val_mysql_predicate_tail(tokens.view_of(), end) {
+                expr_visit(mut scan, tokens, start, left, dialect, depth)
+                expr_visit(mut scan, tokens, right, end, dialect, depth)
+            }
         }
         "COLLATE" | "MEMBER" | "," => ()
         _ => {
             right = infer_rhs_start(tokens, op, end, dialect)
-            if right + 1 < end && (tokens[right].upper is "ANY" | "ALL" | "SOME") &&
-                tokens[right + 1].text == "(" {
-                if scan.pass != .Identifiers { return }
+            if dialect == "duckdb" && right + 1 < end && (tokens[right].upper is "ANY" | "ALL" | "SOME") &&
+                (val_scalar_comparison(word, dialect) || (word is "~" | "~*" | "!~" | "!~*")) {
+                // DuckDB allows a list, tuple or scalar expression in
+                // place of a subquery. The quantifier itself is syntax.
                 expr_visit(mut scan, tokens, start, op, dialect, depth)
-                if expr_is_query(tokens, right + 2, end - 1) {
+                expr_visit(mut scan, tokens, right + 1, end, dialect, depth)
+                return
+            }
+            if val_quantified_rhs(tokens.view_of()[..end], right, dialect) {
+                if !(scan.pass is .Identifiers | .Subqueries) && dialect != "trino" { return }
+                expr_visit(mut scan, tokens, start, op, dialect, depth)
+                if expr_is_query(tokens, right + 2, end - 1) ||
+                    val_scalar_relation(tokens.view_of()[..end - 1], right + 2, dialect) {
                     // A subquery uses its own parentheses. Any following
                     // arithmetic still belongs to the quantified operand.
                     expr_visit(mut scan, tokens, right + 1, end, dialect, depth)

@@ -1,0 +1,340 @@
+namespace flowscope
+
+// A LEFT or FULL before UNION can introduce a name-aligned set operation,
+// even after an unaliased table where the same prefix normally starts a JOIN.
+priv fn val_set_prefix(p: ValParser) -> bool {
+    if !(p.dialect is "bigquery" | "generic") || !(val_key(p) is "INNER" | "LEFT" | "FULL" | "OUTER") {
+        return false
+    }
+    let extra = (val_key(p) is "LEFT" | "FULL") && val_next_is(p, "OUTER")
+    let op = p.i + (if extra { 2 } else { 1 })
+    if !(val_at(p.t, op) is "UNION" | "INTERSECT" | "EXCEPT") { return false }
+    if p.dialect == "bigquery" { return true }
+    let align = op + (if val_at(p.t, op + 1) is "ALL" | "DISTINCT" { 2 } else { 1 })
+    val_at(p.t, align) == "BY" && val_at(p.t, align + 1) == "NAME" ||
+        val_at(p.t, align) == "CORRESPONDING"
+}
+
+// Leave the cursor at the next operand and return the operator's token
+// index (UNION, not FULL). With no operator, leave the cursor unchanged.
+priv fn val_set_operator(mut p: ValParser, pipe: bool = false) -> Option<u64> fails { ValError } {
+    let mode = val_set_prefix(p)
+    if mode {
+        p.i += 1
+        let _ = val_take(mut p, "OUTER")
+    }
+    if !(val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") ||
+        val_matches(p, "MINUS") && ((p.dialect is "trino" | "sqlite" | "bigquery") ||
+            (p.dialect is "mysql" | "mariadb" | "duckdb" | "postgres" | "clickhouse") &&
+            !p.lint_extensions) { return .None }
+    let op = p.i
+    p.i += 1
+    // SQLFluff recognizes MINUS in these dialects, but requires the
+    // right query immediately. MINUS ALL and MINUS DISTINCT are invalid.
+    if p.t[op].word("MINUS") && (p.dialect is "mysql" | "mariadb" | "duckdb" | "postgres" | "clickhouse") {
+        return .Some(op)
+    }
+    if p.dialect == "bigquery" {
+        let hint = val_bigquery_hint(mut p)?
+        if !(val_key(p) is "ALL" | "DISTINCT") {
+            if hint { fail val_expected(p, "ALL or DISTINCT after a set operator hint") }
+            if pipe { fail val_expected(p, "ALL or DISTINCT after a set operator") }
+            // Unvalidated editor tokens can still contain a bare UNION.
+            // Report its boundary and let val_set_body require the modifier.
+            return .Some(op)
+        }
+        if mode && val_next_is(p, "STRICT") { fail val_expected(p, "a set operation without STRICT") }
+    }
+    if val_in_family(p, "mssql") && !p.lint_extensions {
+        if p.t[op].word("MINUS") { fail val_expected(p, "UNION, EXCEPT, or INTERSECT") }
+        let _ = val_take(mut p, "ALL")
+        return .Some(op)
+    }
+    // SQLite's only set modifier is ALL immediately after UNION.
+    if p.dialect == "sqlite" {
+        if p.t[op].word("UNION") { let _ = val_take(mut p, "ALL") }
+        return .Some(op)
+    }
+    if pipe && (p.dialect is "generic" | "bigquery") && !p.t[op].word("UNION") {
+        if !val_take(mut p, "DISTINCT") {
+            fail ValError { text: "${p.t[op].upper} pipe operator requires DISTINCT modifier" }
+        }
+    } else if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+    if (p.dialect is "sparksql" | "mysql" | "mariadb") || pipe && p.dialect == "databricks" { return .Some(op) }
+    let aligned = p.dialect is "bigquery" | "generic"
+    if p.dialect != "trino" && val_pair(mut p, "BY", "NAME") {
+        if p.dialect == "duckdb" && !p.t[op].word("UNION") {
+            fail val_expected(p, "UNION before BY NAME")
+        }
+        if aligned && val_take(mut p, "ON") { val_names(mut p)? }
+    } else if aligned && (val_key(p) is "STRICT" | "CORRESPONDING") ||
+        val_in_family(p, "trino") && val_matches(p, "CORRESPONDING") {
+        let _ = val_take(mut p, "STRICT")
+        val_need(mut p, "CORRESPONDING")?
+        if val_take(mut p, "BY") {
+            if p.dialect == "trino" {
+                if !val_matches(p, "(") { fail val_expected(p, "(") }
+                val_alias_columns(mut p)?
+            } else { val_names(mut p)? }
+        }
+    }
+    .Some(op)
+}
+
+priv fn val_bigquery_values_operand(t: [Token], start: u64) -> bool {
+    let i = start
+    while val_at(t, i) == "(" { i += 1 }
+    val_at(t, i) is "VALUE" | "VALUES"
+}
+
+priv fn val_from_first(dialect: str) -> bool {
+    dialect_family(dialect) is "generic" | "duckdb" | "clickhouse" | "bigquery" | "databricks" | "hive"
+}
+
+priv fn val_set_operand(mut p: ValParser, read_only: bool = false, maria_insert: bool = false) fails { ValError } {
+    // SQLite allows parentheses around an entire derived query, but
+    // each side of a compound query must start with SELECT or VALUES.
+    if p.dialect == "sqlite" && !(val_key(p) is "SELECT" | "VALUES") && !val_sqlite_grouped_query(p) {
+        fail val_expected(p, "SELECT or VALUES")
+    }
+    // BigQuery VALUES is an INSERT payload. A call named values(...)
+    // remains possible in scalar positions and as a table function.
+    if p.dialect == "bigquery" && !p.lint_extensions && (val_key(p) is "VALUES" | "VALUE") {
+        fail val_expected(p, "SELECT, FROM, TABLE, or a subquery")
+    }
+    // ClickHouse permits VALUES inside a parenthesized subquery,
+    // a table function or an INSERT payload, never as a bare operand.
+    if p.dialect == "clickhouse" && (val_key(p) is "VALUES" | "VALUE" | "TABLE") {
+        // SQLFluff accepts VALUE and VALUES on either side of a set
+        // operation. Do not attach the generic query tail to a row list.
+        if p.lint_extensions && (val_take(mut p, "VALUE") || val_take(mut p, "VALUES")) {
+            val_values(mut p)?
+            return
+        }
+        fail val_expected(p, "SELECT, FROM, or a subquery")
+    }
+    let from_first = val_from_first(p.dialect) && val_take(mut p, "FROM")
+    if from_first {
+        if p.dialect == "clickhouse" { val_click_from_first(mut p)? }
+        else { val_tables(mut p)? }
+        if p.dialect == "bigquery" { return }
+        if p.dialect == "duckdb" { val_using_sample(mut p)? }
+        if dialect_family(p.dialect) is "databricks" | "hive" {
+            val_lateral_views(mut p)?
+            if val_matches(p, "INSERT") {
+                if read_only { fail val_expected(p, "a SELECT query") }
+                while val_matches(p, "INSERT") { val_dml(mut p)? }
+                return
+            }
+            // A Spark FROM can have multiple SELECT or script bodies.
+            // Each has its own result clauses, even before a set operator.
+            if p.dialect == "sparksql" {
+                while val_key(p) is "SELECT" | "MAP" | "REDUCE" { let _ = val_spark_from_body(mut p)? }
+                return
+            }
+            // Spark permits a bare FROM as a query primary, including
+            // before a pipe. Hive requires a SELECT or INSERT body.
+            if val_in_family(p, "hive") && !val_matches(p, "SELECT") {
+                fail val_expected(p, "SELECT or INSERT")
+            }
+        }
+    }
+    let mode = ValSelectMode.None
+    if val_take(mut p, "SELECT") || p.dialect == "teradata" && val_take(mut p, "SEL") {
+        let top = val_in_family(p, "mssql") && (val_matches(p, "TOP") ||
+            (val_key(p) is "ALL" | "DISTINCT") && val_next_is(p, "TOP"))
+        mode = val_select_body(mut p, from_first, read_only)?
+        // SQLFluff and SQLGlot bind ORDER BY to a TOP branch before
+        // UNION. An ordinary branch still leaves ordering to the set.
+        if top && val_pair(mut p, "ORDER", "BY") {
+            val_query_order(mut p)?
+            if val_matches(p, "ORDER") { fail val_expected(p, "a single ORDER BY") }
+        }
+    } else if from_first {
+        if p.dialect is "duckdb" | "clickhouse" { val_select_clauses(mut p)? }
+    } else if p.dialect == "sparksql" && (val_key(p) is "MAP" | "REDUCE") {
+        let _ = val_query_transform(mut p)?
+        if val_take(mut p, "FROM") { val_tables(mut p)? }
+        val_lateral_views(mut p)?
+        val_select_clauses(mut p, true)?
+    } else if val_take(mut p, "(") {
+        if p.dialect == "mysql" && p.mysql_output != .Forbidden {
+            val_query(mut p, .MysqlGroup)?
+            val_need(mut p, ")")?
+        } else if val_in_family(p, "mssql") && !read_only {
+            val_query(mut p, .Statement)?
+            val_need(mut p, ")")?
+        } else if dialect_family(p.dialect) is "postgres" | "redshift" {
+            // A parenthesized set operand must be a query. Preserve the
+            // separate FROM extension for tracing data-changing statements.
+            val_query(mut p, .ReadOnly)?
+            val_need(mut p, ")")?
+        } else { val_derived(mut p)? }
+        // A wrapped ClickHouse operand has its own complete tail.
+        // Only the outer output options can follow the closing bracket.
+        if p.dialect == "clickhouse" { return }
+        if p.dialect is "databricks" | "hive" { val_distribute(mut p)? }
+        if (p.dialect is "bigquery" | "generic") && val_take(mut p, "AS") { val_ident(mut p)? }
+    } else if (p.dialect is "mysql" | "mariadb") && (val_key(p) is "VALUE" | "VALUES") {
+        if (p.lint_extensions || p.dialect == "mariadb" && read_only) && val_matches(p, "VALUE") { p.i += 1 }
+        else { val_need(mut p, "VALUES")? }
+        val_mysql_rows(mut p, maria_insert)?
+    } else if p.dialect == "sparksql" && val_take(mut p, "VALUES") {
+        let width = val_spark_values(mut p, false, { _ => () })?
+        val_spark_values_alias(mut p, width)?
+    } else if val_take(mut p, "VALUES") || p.dialect != "sparksql" && val_take(mut p, "VALUE") {
+        if p.dialect == "oracle" && p.lint_extensions {
+            val_lint_values_rows(mut p, false)?
+            if val_key(p) is "OFFSET" | "FETCH" | "FOR" | "LIMIT" { fail val_expected(p, "the end of a row list") }
+        } else { val_values(mut p)? }
+        // SQLite attaches ORDER BY and LIMIT to the final SELECT. A
+        // compound query whose last operand is VALUES has no such tail.
+        if p.dialect == "sqlite" && (val_key(p) is "ORDER" | "LIMIT" | "OFFSET" | "FETCH") {
+            fail val_expected(p, "a SELECT before ORDER BY or LIMIT")
+        }
+        if p.dialect is "databricks" | "exasol" { val_alias(mut p, true)? }
+    } else if val_take(mut p, "TABLE") {
+        val_table_operand(mut p)?
+    } else if p.dialect == "exasol" && val_matches(p, "IMPORT") {
+        val_exasol_import(mut p)?
+    } else if p.dialect == "exasol" && val_pair(mut p, "EXPLAIN", "VIRTUAL") {
+        val_query(mut p)?
+    } else if p.dialect == "duckdb" && (val_key(p) is "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER") {
+        val_duck_pivot(mut p)?
+    } else if p.dialect == "duckdb" && val_matches(p, "SUMMARIZE") {
+        val_summarize(mut p)?
+    } else if p.dialect == "duckdb" && (val_key(p) is "DESC" | "DESCRIBE" | "SHOW") {
+        val_duck_describe(mut p)?
+    } else if val_in_family(p, "databricks") && (val_key(p) is "DESC" | "DESCRIBE") {
+        p.i += 1
+        if !val_take(mut p, "DETAIL") { val_need(mut p, "HISTORY")? }
+        val_table_name(mut p)?
+    } else if !val_template_name(mut p) {
+        fail val_expected(p, "SELECT, VALUES, or a subquery in the query body")
+    }
+    if p.dialect == "duckdb" { val_using_sample(mut p)? }
+    // ClickHouse attaches ORDER BY, LIMIT and SETTINGS to each operand,
+    // so an unparenthesized UNION may follow a complete query tail.
+    if p.dialect == "clickhouse" { val_query_tail(mut p, .Statement, mode is .Top | .Ties, mode == .Ties)? }
+}
+
+// SQLite and DuckDB validate row widths while reading VALUES. Only
+// DuckDB permits a ROW prefix or a trailing comma. In FROM VALUES(1),
+// t, u the first comma finishes the rows, t aliases them and u is a source.
+priv fn val_row_values(mut p: ValParser, source: bool) fails { ValError } {
+    let duck = p.dialect == "duckdb"
+    let width: u64 = 0
+    loop {
+        if duck { let _ = val_take(mut p, "ROW") }
+        val_need(mut p, "(")?
+        let count: u64 = 0
+        if duck && source && p.lint_extensions && val_matches(p, "SELECT") {
+            // Keep DuckDB's trailing comma before the table alias.
+            val_lint_row_select(mut p)?
+            count = 1
+        } else {
+            loop {
+                val_expr(mut p)?
+                count += 1
+                if !val_take(mut p, ",") || duck && val_matches(p, ")") { break }
+            }
+        }
+        if width != 0 && count != width { fail val_expected(p, "matching VALUES row widths") }
+        width = count
+        val_need(mut p, ")")?
+        if !val_take(mut p, ",") || duck && val_list_end(p) { break }
+        if source && !val_matches(p, "(") && !(val_has_pair(p, "ROW", "(")) { break }
+    }
+}
+
+priv fn val_values(mut p: ValParser, source: bool = false, input: bool = false) fails { ValError } {
+    if source && p.lint_extensions && p.i > 0 && val_lint_values_start(p.t, p.i - 1, p.dialect) {
+        val_lint_values_rows(mut p, true)?
+        return
+    }
+    if p.dialect is "duckdb" | "sqlite" {
+        val_row_values(mut p, source)?
+        return
+    }
+    if p.dialect == "sparksql" {
+        let _ = val_spark_values(mut p, source, { _ => () })?
+        return
+    }
+    // Trino VALUES is a list of complete expressions. A leading
+    // parenthesis can introduce a scalar subquery or a row expression.
+    if p.dialect == "trino" { val_expr_list(mut p)?; return }
+    let scalar = dialect_family(p.dialect) is "trino" | "db2" | "databricks" | "exasol"
+    loop {
+        let row = val_take(mut p, "ROW")
+        // In DB2 a parenthesized scalar may start a longer expression,
+        // e.g. VALUES (NOW - 1 DAY) - 2 HOURS. val_expr also owns tuples.
+        if scalar && !row && (!val_matches(p, "(") || p.dialect == "db2") {
+            if val_reserved(p, true) || val_matches(p, "AS") { fail val_expected(p, "a row value") }
+            val_expr(mut p)?
+        } else {
+            val_need(mut p, "(")?
+            if p.dialect == "clickhouse" && input { val_click_values_row(mut p)? }
+            else if p.dialect is "impala" | "hive" {
+                loop {
+                    val_expr(mut p)?
+                    if val_take(mut p, "AS") { val_ident(mut p)? }
+                    if !val_take(mut p, ",") { break }
+                }
+            } else if !val_in_family(p, "mysql") || !val_matches(p, ")") {
+                val_expr_list(mut p)?
+            }
+            val_need(mut p, ")")?
+        }
+        if source && p.dialect == "databricks" && val_next_is(p, "VALUES") { break }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_table_operand(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" { let _ = val_bigquery_table_clause(mut p)?; return }
+    if p.dialect == "mariadb" { fail val_expected(p, "SELECT or VALUES instead of TABLE") }
+    if p.dialect == "mysql" { val_mysql_table_name(mut p)?; return }
+    if dialect_family(p.dialect) is "postgres" | "mysql" | "trino" | "duckdb" | "databricks" {
+        let _ = val_relation_name(mut p)?
+        return
+    }
+    // Only identifiers can introduce a TABLE operand. Consume the
+    // actual name, leaving set operators and statement separators intact.
+    if !(val_kind(p, "word") || val_kind(p, "quoted")) || val_reserved(p, true) {
+        fail val_expected(p, if val_next_is(p, ".") { "Schema name" } else { "Table name" })
+    }
+    let _ = val_relation_name(mut p)?
+}
+
+// Parentheses alone do not allow WITH on a metadata statement. A
+// metadata operand inside a set operation is part of a regular query.
+priv fn val_duck_metadata(t: [Token], first: u64, end: u64) -> bool {
+    let i = first
+    while i < end && t[i].text == "(" { i += 1 }
+    if !(val_at(t, i) is "DESC" | "DESCRIBE" | "SHOW" | "SUMMARIZE") { return false }
+    for j in i + 1..end {
+        if t[j].depth <= t[i].depth && (t[j].upper is "UNION" | "EXCEPT" | "INTERSECT") { return false }
+    }
+    true
+}
+
+// DuckDB's SHOW and DESCRIBE may produce a relation in a subquery. Do
+// not let a utility statement scan past the enclosing right parenthesis.
+priv fn val_duck_describe(mut p: ValParser) fails { ValError } {
+    let show = val_matches(p, "SHOW")
+    p.i += 1
+    let all = val_take(mut p, "ALL")
+    if show && val_matches(p, "EXTERNAL") && (all || (val_next(p) is "RESOURCE" | "RESOURCES")) {
+        val_duck_show_resources(mut p)?
+        return
+    }
+    if all {
+        let _ = val_take(mut p, "TABLES")
+        return
+    }
+    if val_matches(p, ")") { return }
+    if val_take(mut p, "TABLES") {
+        if val_take(mut p, "FROM") { val_name(mut p)? }
+    } else if val_query_statement(val_key(p), p.dialect) { val_query(mut p)? }
+    else { val_name(mut p)? }
+}

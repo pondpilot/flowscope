@@ -1,0 +1,63 @@
+namespace flowscope
+
+priv fn cp_bigquery_pipe_start(t: [Token], at: u64) -> bool {
+    at > 0 && (t[at - 1].text == "|>" || at >= 2 && t[at - 1].text == ">" && t[at - 2].text == "|")
+}
+
+// A pipe clause is a sibling of its input, even when its input is FROM.
+// A derived pipe query inherits the containing SELECT or FROM scope. A
+// new SELECT within that query starts its own projection as usual.
+priv fn cp_bigquery_pipe(t: [Token], at: u64, alias: CpWord, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: at, dialect: "bigquery", sql: "", lint_extensions: true }
+    let op = t[at].upper
+    if op == "TABLESAMPLE" {
+        let _ = cp_sample(t, at, "bigquery", mut words)
+        return
+    }
+    if op is "JOIN" | "INNER" | "CROSS" | "LEFT" | "RIGHT" | "FULL" {
+        let .Ok(.Some(_)) = try val_join_head(mut p) else { return }
+        let start = p.i
+        let .Ok(info) = try val_factor(mut p) else { return }
+        if cp_factor_alias(t, info) is .Some(name) { words.insert(t[name].start, alias) }
+        if p.i >= start + 3 && t[p.i - 1].ident() {
+            let offset = if t[p.i - 2].word("AS") { p.i - 3 } else { p.i - 2 }
+            if offset > start && t[offset].word("OFFSET") && t[offset - 1].word("WITH") {
+                words.insert(t[p.i - 1].start, alias)
+            }
+        }
+        return
+    }
+    if !(op is "AGGREGATE" | "EXTEND" | "RENAME" | "SET" | "CALL" | "AS" | "PIVOT" | "UNPIVOT") { return }
+    words.insert(t[at].start, .Keyword)
+    p.i += 1
+    if op is "AGGREGATE" | "EXTEND" | "RENAME" {
+        while p.i < t.len() {
+            if op == "AGGREGATE" && val_take(mut p, "GROUP") {
+                let _ = val_pair(mut p, "AND", "ORDER")
+                if !val_take(mut p, "BY") { return }
+            }
+            if (try val_argument_expr(mut p)).is_err() { return }
+            let explicit = val_take(mut p, "AS")
+            if val_alias_ident(p, explicit) && (explicit || !(val_key(p) is "ASC" | "DESC" | "GROUP" | "WINDOW")) {
+                words.insert(t[p.i].start, alias)
+                p.i += 1
+            }
+            if op == "AGGREGATE" { val_order_options(mut p) }
+            if !val_take(mut p, ",") && !(op == "AGGREGATE" && val_key(p) == "GROUP") { return }
+        }
+        return
+    }
+    if op == "SET" { return }
+    if op == "CALL" {
+        if (try val_name(mut p)).is_err() { return }
+    } else if op is "PIVOT" | "UNPIVOT" {
+        cp_pivot_words(t, at, "bigquery", mut words, alias)
+        if val_key(p) is "INCLUDE" | "EXCLUDE" { p.i += 2 }
+    }
+    if op != "AS" {
+        if val_key(p) != "(" { return }
+        p.i = cp_group_end(t, p.i)
+        let _ = val_take(mut p, "AS")
+    }
+    if val_ident_at(p) { words.insert(t[p.i].start, alias) }
+}

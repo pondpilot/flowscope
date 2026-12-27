@@ -1,0 +1,229 @@
+namespace flowscope
+
+priv fn val_mssql_setting(mut p: ValParser, mut seen: Set<str>, distinct: bool = true) -> u64 fails { ValError } {
+    if distinct && !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct option") }
+    val_mssql_option_key(mut p)?
+}
+
+priv fn val_mssql_option_key(mut p: ValParser) -> u64 fails { ValError } {
+    let key = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "an option") }
+    p.i += 1
+    val_need(mut p, "=")?
+    key
+}
+
+priv fn val_mssql_seed(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+    val_mssql_numeric(mut p)?
+}
+
+priv fn val_mssql_sequence_statement(mut p: ValParser, alter: bool) fails { ValError } {
+    val_mssql_object_name(mut p, if p.lint_extensions { 4 } else { 2 })?
+    val_mssql_sequence(mut p, alter)?
+}
+
+// AS can occur anywhere among CREATE options. Each NO variant
+// occupies the same slot as its ordinary spelling.
+priv fn val_mssql_sequence(mut p: ValParser, alter: bool) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        let no = val_take(mut p, "NO")
+        let key = val_key(p).to_owned()
+        if no && !(key is "MINVALUE" | "MAXVALUE" | "CYCLE" | "CACHE") {
+            fail val_expected(p, "MINVALUE, MAXVALUE, CYCLE or CACHE")
+        }
+        if !(key is "AS" | "START" | "RESTART" | "INCREMENT" | "MINVALUE" | "MAXVALUE" | "CYCLE" | "CACHE") { break }
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct sequence option") }
+        if alter && (key is "START" | "AS") || !alter && key == "RESTART" { fail val_expected(p, "sequence option") }
+        p.i += 1
+        if no || key == "CYCLE" { continue }
+        if key == "AS" { val_type(mut p)?; continue }
+        if key == "CACHE" && !val_kind(p, "number") && !(val_key(p) is "-" | "+") { continue }
+        if key == "RESTART" && !val_take(mut p, "WITH") { continue }
+        if key == "START" { val_need(mut p, "WITH")? }
+        if key == "INCREMENT" { val_need(mut p, "BY")? }
+        val_mssql_seed(mut p)?
+    }
+}
+
+priv fn val_mssql_object_statement(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    val_mssql_availability(mut p, verb)? || val_mssql_fulltext(mut p, verb)? ||
+        val_mssql_key_statement(mut p, verb)? || val_mssql_audit(mut p, verb)? ||
+        val_mssql_broker_ddl(mut p, verb)? || val_mssql_resource(mut p, verb)? || val_mssql_external(mut p, verb)?
+}
+
+priv fn val_mssql_create_object(mut p: ValParser) -> bool fails { ValError } {
+    if val_mssql_object_statement(mut p, "CREATE")? { return true }
+    if val_take(mut p, "ENDPOINT") { val_mssql_endpoint(mut p, false)?; return true }
+    if val_mssql_principal(mut p, false)? { return true }
+    if val_take(mut p, "DATABASE") { val_mssql_create_database(mut p)?; return true }
+    if val_take(mut p, "SCHEMA") { val_mssql_create_schema(mut p)?; return true }
+    if val_take(mut p, "ASSEMBLY") { val_mssql_assembly(mut p, false)?; return true }
+    if val_take(mut p, "AGGREGATE") { val_mssql_aggregate(mut p)?; return true }
+    if val_key(p) is "RULE" | "DEFAULT" {
+        let rule = val_matches(p, "RULE")
+        p.i += 1
+        val_mssql_module_name(mut p)?
+        val_need(mut p, "AS")?
+        if rule { val_search_condition(mut p)? } else { val_mssql_scalar(mut p)? }
+        return true
+    }
+    if val_pair(mut p, "SECURITY", "POLICY") { val_mssql_security_policy(mut p, false)? }
+    else if val_triple(mut p, "XML", "SCHEMA", "COLLECTION") {
+        val_mssql_local_name(mut p)?
+        val_need(mut p, "AS")?
+        val_mssql_scalar(mut p)?
+    } else if val_mssql_index_prefix(p) != 0 {
+        val_mssql_special_index(mut p)?
+    } else if val_key(p) is "INDEX" | "UNIQUE" | "CLUSTERED" | "NONCLUSTERED" | "COLUMNSTORE" {
+        val_mssql_create_index(mut p)?
+    } else if val_pair(mut p, "EVENT", "NOTIFICATION") { val_mssql_notification(mut p, false)? }
+    else if val_pair(mut p, "EVENT", "SESSION") { val_mssql_event_session(mut p, "CREATE")? }
+    else if val_take(mut p, "SYNONYM") {
+        val_mssql_module_name(mut p)?
+        val_need(mut p, "FOR")?
+        val_mssql_object_name(mut p, 4)?
+    } else if val_pair(mut p, "PARTITION", "FUNCTION") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "(")?
+        val_type(mut p)?
+        if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+        val_need(mut p, ")")?
+        val_need(mut p, "AS")?
+        val_mssql_partition_values(mut p)?
+    } else if val_pair(mut p, "PARTITION", "SCHEME") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "AS")?
+        val_need(mut p, "PARTITION")?
+        val_ident(mut p)?
+        let _ = val_take(mut p, "ALL")
+        val_need(mut p, "TO")?
+        val_names(mut p)?
+    } else { return false }
+    true
+}
+
+priv fn val_mssql_alter_object(mut p: ValParser) -> bool fails { ValError } {
+    if val_mssql_object_statement(mut p, "ALTER")? { return true }
+    if val_pair(mut p, "SERVER", "CONFIGURATION") { val_mssql_server_configuration(mut p)?; return true }
+    if val_take(mut p, "ENDPOINT") { val_mssql_endpoint(mut p, true)?; return true }
+    if val_mssql_principal(mut p, true)? { return true }
+    if val_take(mut p, "DATABASE") { val_mssql_alter_database(mut p)?; return true }
+    if val_take(mut p, "ASSEMBLY") { val_mssql_assembly(mut p, true)?; return true }
+    if val_pair(mut p, "SECURITY", "POLICY") { val_mssql_security_policy(mut p, true)? }
+    else if val_take(mut p, "AUTHORIZATION") {
+        val_need(mut p, "ON")?
+        let _ = val_mssql_securable_class(mut p)
+        val_grant_name(mut p)?
+        val_need(mut p, "TO")?
+        if !val_pair(mut p, "SCHEMA", "OWNER") { val_mssql_source_ident(mut p)? }
+    } else if val_pair(mut p, "PARTITION", "FUNCTION") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "(")?
+        val_need(mut p, ")")?
+        if !val_take(mut p, "SPLIT") { val_need(mut p, "MERGE")? }
+        if val_take(mut p, "RANGE") {
+            val_need(mut p, "(")?
+            val_mssql_scalar(mut p)?
+            val_need(mut p, ")")?
+        }
+    } else if val_pair(mut p, "PARTITION", "SCHEME") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "NEXT")?
+        val_need(mut p, "USED")?
+        if val_ident_at(p) { val_ident(mut p)? }
+    } else if val_triple(mut p, "XML", "SCHEMA", "COLLECTION") {
+        val_mssql_local_name(mut p)?
+        val_need(mut p, "ADD")?
+        val_mssql_scalar(mut p)?
+    } else if val_take(mut p, "SEQUENCE") {
+        val_mssql_sequence_statement(mut p, true)?
+    } else if val_pair(mut p, "EVENT", "SESSION") { val_mssql_event_session(mut p, "ALTER")? }
+    else if val_take(mut p, "INDEX") { val_mssql_alter_index(mut p)? }
+    else if val_take(mut p, "VIEW") { val_mssql_view(mut p, false)? }
+    else if val_pair(mut p, "MATERIALIZED", "VIEW") {
+        val_mssql_object_name(mut p, 2)?
+        if !val_take(mut p, "REBUILD") { val_need(mut p, "DISABLE")? }
+    }
+    else if val_matches(p, "FUNCTION") { val_create_function(mut p)? }
+    else if val_take(mut p, "TRIGGER") {
+        val_mssql_trigger_header(mut p)?
+        val_mssql_routine_body(mut p)?
+    }
+    else { return false }
+    true
+}
+
+priv fn val_mssql_drop_object(mut p: ValParser) -> bool fails { ValError } {
+    if val_mssql_object_statement(mut p, "DROP")? { return true }
+    if val_take(mut p, "ENDPOINT") { val_mssql_source_ident(mut p)?; return true }
+    if val_take(mut p, "INDEX") { val_mssql_drop_index(mut p)?; return true }
+    if val_matches(p, "DATABASE") && !(val_next_is(p, "SCOPED") && val_at(p.t, p.i + 2) == "CREDENTIAL") {
+        p.i += 1
+        val_mssql_drop_database(mut p)?
+        return true
+    }
+    if val_pair(mut p, "MASTER", "KEY") { return true }
+    if val_pair(mut p, "EVENT", "NOTIFICATION") { val_mssql_notification(mut p, true)?; return true }
+    if val_pair(mut p, "EVENT", "SESSION") {
+        val_mssql_event_session(mut p, "DROP")?
+        return true
+    }
+    if val_pair(mut p, "SENSITIVITY", "CLASSIFICATION") {
+        val_need(mut p, "FROM")?
+        val_ddl_name_list(mut p)?
+        return true
+    }
+    if val_take(mut p, "STATISTICS") {
+        loop {
+            let start = p.i
+            val_mssql_object_name(mut p, 4)?
+            if p.i == start + 1 { fail val_expected(p, "a table-qualified statistics name") }
+            if !val_take(mut p, ",") { break }
+        }
+        return true
+    }
+    let assembly = val_matches(p, "ASSEMBLY")
+    let view_drop = val_matches(p, "VIEW")
+    let trigger = val_matches(p, "TRIGGER")
+    let policy = val_pair(mut p, "SECURITY", "POLICY")
+    if policy || (val_key(p) is "PROC" | "PROCEDURE" | "TRIGGER" | "FUNCTION" | "VIEW" |
+        "SYNONYM" | "SEQUENCE" | "DEFAULT" | "RULE" | "AGGREGATE" | "ASSEMBLY") {
+        if !policy { p.i += 1 }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        loop {
+            val_mssql_module_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        if assembly { let _ = val_triple(mut p, "WITH", "NO", "DEPENDENTS") }
+        if view_drop && p.lint_extensions && !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        if trigger && val_take(mut p, "ON") && !val_pair(mut p, "ALL", "SERVER") {
+            val_need(mut p, "DATABASE")?
+        }
+        return true
+    }
+    if val_pair(mut p, "PARTITION", "FUNCTION") || val_pair(mut p, "PARTITION", "SCHEME") {
+        val_mssql_source_ident(mut p)?
+        return true
+    }
+    if val_key(p) is "SCHEMA" | "TYPE" {
+        let schema = val_matches(p, "SCHEMA")
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        let first = p.i
+        val_mssql_object_name(mut p)?
+        // SQL Server 2000's qualified DROP SCHEMA requires a behavior.
+        if schema && !val_take(mut p, "CASCADE") && !val_take(mut p, "RESTRICT") && p.i != first + 1 {
+            fail val_expected(p, "CASCADE or RESTRICT")
+        }
+    } else if val_take(mut p, "USER") || val_take(mut p, "ROLE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_mssql_source_ident(mut p)?
+    } else if val_take(mut p, "CREDENTIAL") || val_take(mut p, "LOGIN") || val_pair(mut p, "SERVER", "ROLE") ||
+        val_pair(mut p, "APPLICATION", "ROLE") || val_triple(mut p, "DATABASE", "SCOPED", "CREDENTIAL") {
+        val_mssql_source_ident(mut p)?
+    } else if val_triple(mut p, "XML", "SCHEMA", "COLLECTION") { val_mssql_local_name(mut p)? }
+    else { return false }
+    true
+}

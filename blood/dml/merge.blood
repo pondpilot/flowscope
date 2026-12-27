@@ -15,6 +15,11 @@ priv fn dml_merge_insert(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
     }
     if i >= end || !t[i].word("VALUES") { return }
     i += 1
+    if dialect_family(ctx.reg.dialect) == "mssql" {
+        let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect: ctx.reg.dialect }
+        if (try val_mssql_insert_rows(mut p, true)).is_ok() { dml_mssql_values(mut ctx, t, i, p.i, target) }
+        return
+    }
     while i < end {
         if t[i].word("ROW") { i += 1 }
         if i >= end || t[i].text != "(" { break }
@@ -26,41 +31,46 @@ priv fn dml_merge_insert(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
     }
 }
 
-priv fn dml_merge(mut ctx: Context, t: Vec<Token>) {
-    let start: u64 = 1
-    if dml_at(t, start) == "INTO" { start += 1 }
-    let using = dml_clause(t, start, t.len(), "USING")
-    if using >= t.len() { return }
-    let on = dml_clause(t, using + 1, t.len(), "ON")
+priv fn dml_merge(mut ctx: Context, t: Vec<Token>, returning: Option<str>) {
+    let .Ok(ranges) = try dml_merge_ranges(t, 1, t.len(), ctx.reg.dialect) else { return }
+    let destination = ranges.target
+    let target: Option<str> = if ranges.function {
+        query_clause_queries(mut ctx, t, QueryRange { start: destination.start, end: destination.end }, .None)
+        .None
+    } else { dml_target(mut ctx, t, destination.start, destination.end) }
+    if target.is_none() && !ranges.function { dml_factor(mut ctx, t, destination.start, destination.end, .None, 0) }
+    // The last ON belongs to the MERGE. Any earlier conditions in
+    // the USING relation belong to the corresponding joins.
+    let items = rel_from_items(t, ranges.source.start, ranges.source.end, ctx.reg.dialect)
+    dml_sources(mut ctx, t, items, target, 0)
+    dml_mssql_clauses(mut ctx, t, ranges.output, target)
+    let on = ranges.source.end
     if on >= t.len() { return }
-    let target = dml_target(mut ctx, t, start, using)
-    if target.is_none() { dml_factor(mut ctx, t, start, using, .None, 0) }
-    dml_factor(mut ctx, t, using + 1, on, target, 0)
-
-    let end = dml_body_end(t, on + 1)
-    let clause = dml_clause(t, on + 1, end, "WHEN")
+    let end = if ranges.values.end > on { ranges.values.end } else { dml_body_end(t, on + 1, ctx.reg.dialect) }
+    let clause = if ranges.selection.end > on { ranges.selection.end } else { dml_clause(t, on + 1, end, "WHEN", ctx.reg.dialect) }
     let expressions: Vec<DmlExpression> = [.Value(on + 1, clause)]
     while clause < end {
-        let next = dml_clause(t, clause + 1, end, "WHEN")
-        let then = dml_clause(t, clause + 1, next, "THEN")
+        let next = dml_clause(t, clause + 1, end, "WHEN", ctx.reg.dialect)
+        let then = dml_clause(t, clause + 1, next, "THEN", ctx.reg.dialect)
         let action = then + 1
         if action < next {
             match t[action].upper {
                 "UPDATE" if dml_at(t, action + 1) == "SET" => {
                     // UPDATE can end in WHERE or DELETE WHERE. Neither
                     // predicate is part of the final assignment value.
-                    let limit = dml_clause(t, action + 2, next, "WHERE")
+                    let limit = dml_clause(t, action + 2, next, "WHERE", ctx.reg.dialect)
                     if limit < next && limit > action + 2 && t[limit - 1].word("DELETE") &&
                         query_after_value(t, limit - 1, action + 2) { limit -= 1 }
-                    dml_assignment_list(mut ctx, t, action + 2, limit, target, mut expressions)
+                    dml_assignment_list(mut ctx, t, action + 2, limit, target, mut expressions, returning.is_some())
                 },
                 "INSERT" => dml_merge_insert(mut ctx, t, action + 1, next, target, mut expressions),
                 _ => (),
             }
         }
-        let predicate = dml_clause(t, clause + 1, then, "AND")
+        let predicate = dml_clause(t, clause + 1, then, "AND", ctx.reg.dialect)
         if predicate < then { expressions.push(.Value(predicate + 1, then)) }
         clause = next
     }
     dml_expressions(mut ctx, t, expressions)
+    dml_returning(mut ctx, t, end, target, returning, ranges.result)
 }

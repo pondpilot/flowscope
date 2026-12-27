@@ -1,0 +1,103 @@
+namespace flowscope
+
+// Spark parses a /*+ ... */ immediately following SELECT as a sequence
+// of hint functions. Require a complete list so arbitrary comments and
+// unfinished arguments do not contribute to style inference.
+priv fn cp_spark_hint_body(sql: str, dialect: str, offset: u64, mut words: Map<u64, CpWord>, references_only: bool) -> Vec<Token> {
+    let t = lex_with_comments(sql, dialect)
+    if t.is_empty() || lex_failed(t, dialect) || (t.any { item => item.kind is "comment" | "batch" }) { return [] }
+    let p = ValParser { t: t.view_of(), i: 0, sql, dialect, lint_extensions: true }
+    let roles = cp_context(t, dialect)
+    while p.i < t.len() {
+        if t[p.i].kind != "word" { return [] }
+        let at = p.i
+        p.i = cp_object_name(t, at, .Function, mut roles)
+        if val_key(p) == "(" {
+            let start = p.i + 1
+            if (try val_arguments(mut p)).is_err() { return [] }
+            cp_ddl_expression(t, start, p.i - 1, dialect, mut roles)
+            // Capitalization deliberately skips quoted names. The reference
+            // rules also need those arguments, including each path component.
+            if references_only {
+                for j in start..p.i - 1 {
+                    if t[j].kind == "quoted" { roles.insert(t[j].start, .Identifier) }
+                }
+            }
+        }
+        if val_take(mut p, ",") && p.i == t.len() { return [] }
+    }
+    let result: Vec<Token> = []
+    for i in 0..t.len() {
+        if t[i].kind != "word" && !(references_only && t[i].kind == "quoted") { continue }
+        let role = roles.lookup(t[i].start) ?? CpWord.Ordinary
+        if references_only && role != .Identifier { continue }
+        if role == .Ordinary { role = cp_default_word(t, i, dialect) }
+        if role is .Protected | .Ordinary { continue }
+        let token = t[i].clone()
+        token.start += offset
+        token.end += offset
+        if !references_only { words.insert(token.start, if role == .Identifier { .HintName } else { role }) }
+        result.push(move token)
+    }
+    move result
+}
+
+// The ordinary lexer leaves comments in the gaps between significant
+// tokens. Inspect only gaps that can contain a SELECT modifier, keeping
+// their absolute byte offsets and the original order for style inference.
+priv fn cp_spark_hints(doc: LintInput, mut words: Map<u64, CpWord>, references_only: bool = false) -> Vec<Token> {
+    if dialect_family(doc.dialect) != "databricks" || doc.tokenizer_fallback || !doc.sql.contains("/*+") { return [] }
+    let t = doc.tokens.view_of()
+    let result: Vec<Token> = []
+    let copied: u64 = 0
+    for i in 1..t.len() {
+        if !t[i - 1].word("SELECT") || t[i].upper == ";" || t[i - 1].end >= t[i].start || t[i].start > doc.sql.len() {
+            continue
+        }
+        let base = t[i - 1].end
+        let gap = doc.sql[base..t[i].start]
+        if !gap.contains("/*+") { continue }
+        let comments = lex_with_comments(gap, doc.dialect)
+        let hints = comments.filter { token => token.kind == "comment" && token.text.starts_with("/*+") }
+        if hints.len() != 1 { continue }
+        let hint = hints[0]
+        if hint.text.len() < 5 || !hint.text.ends_with("*/") { continue }
+        let span = Span { start: base + hint.start, end: base + hint.end }
+        if doc.source_map.track && !lint_is_literal(doc, span) { continue }
+        let body = cp_spark_hint_body(hint.text[3..hint.text.len() - 2], doc.dialect, span.start + 3, mut words, references_only)
+        if body.is_empty() { continue }
+        if !references_only { for j in copied..i { result.push(t[j].clone()) } }
+        result.append_move(move body)
+        copied = i
+    }
+    if copied == 0 || references_only { return move result }
+    for i in copied..t.len() { result.push(t[i].clone()) }
+    move result
+}
+
+// References in optimizer comments retain source byte offsets for
+// diagnostics. No edit may replace the enclosing comment or its contents.
+priv fn cp_spark_hint_references(doc: LintInput) -> Vec<Token> {
+    let words: Map<u64, CpWord> = []
+    cp_spark_hints(doc, mut words, true)
+}
+
+// Only the argument references contribute to CP02. Keep the hint list
+// out of the SQL projection, where it would change implicit alias roles.
+priv fn cp_spark_hint_names(t: [Token], roles: Vec<CpRole>, raw: [Token], words: Map<u64, CpWord>) -> (Vec<Token>, Vec<CpRole>) {
+    let result: Vec<Token> = []
+    let expanded: Vec<CpRole> = []
+    let j: u64 = 0
+    for i in 0..t.len() {
+        while j < raw.len() && raw[j].start < t[i].start {
+            if words.lookup(raw[j].start) == .Some(CpWord.HintName) {
+                result.push(raw[j].clone())
+                expanded.push(.Name)
+            }
+            j += 1
+        }
+        result.push(t[i].clone())
+        expanded.push(roles[i])
+    }
+    (move result, move expanded)
+}

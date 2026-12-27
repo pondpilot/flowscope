@@ -1,0 +1,168 @@
+namespace flowscope
+
+// A bare SQLFluff datatype identifier has a narrower alphabet than an
+// ordinary column. Quoting does not turn a literal or a parameter into a name.
+priv fn val_lint_literal_name(t: [Token], i: u64, dialect: view str) -> bool {
+    if i >= t.len() { return false }
+    let name = t[i]
+    if name.kind == "quoted" { return name.text.len() > 2 && !val_backtick_unsupported(name, dialect) }
+    if name.kind != "word" || name.text.is_empty() || std.text.is_ascii_digit(name.text.byte(0)) { return false }
+    for j in 0..name.text.len() {
+        let b = name.text.byte(j)
+        if b != '_' && !std.text.is_ascii_alnum(b) { return false }
+    }
+    if name.upper is "AS" | "AND" | "OR" | "IS" | "IN" | "LIKE" | "BETWEEN" | "NOT" |
+        "WHEN" | "THEN" | "ELSE" | "END" | "CASE" | "COLLATE" | "NULL" | "TRUE" | "FALSE" |
+        "PRIOR" | "INTERVAL" | "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_TIME" |
+        "ALL" | "DISTINCT" | "EXISTS" | "DEFAULT" | "VALUES" | "RETURN" | "BY" |
+        "CAST" | "TRY_CAST" | "TRYCAST" | "SAFE_CAST" | "RAISE" | "CONVERT" | "TRY_CONVERT" { return false }
+    !val_reserved(ValParser { t, i, sql: "", dialect, lint_extensions: true }, false, true)
+}
+
+// A dialect can tokenize @name as one variable, as a placeholder string
+// or as two tokens. Never treat the absolute value operator as a variable.
+priv fn val_lint_at_value(t: [Token], at: u64, dialect: view str) -> u64 {
+    if at >= t.len() || !t[at].text.starts_with("@") { return at }
+    if t[at].text == "@" {
+        if at + 1 < t.len() && t[at].end == t[at + 1].start && t[at + 1].ident() { return at + 2 }
+        return at
+    }
+    if t[at].text.starts_with("@@") && (!(dialect is "mssql" | "fabric") || t[at].text.len() <= 2) { return at }
+    if t[at].kind is "word" | "string" { at + 1 } else { at }
+}
+
+// Standalone lint also understands type names followed by a literal.
+// Keep the whole name together for reference and alias rules. Signs after
+// identifiers remain arithmetic, as in "SELECT amount -1".
+priv fn val_lint_typed_end(t: [Token], i: u64, dialect: view str, level: u64 = 0) -> u64 {
+    if i >= t.len() || i + 1 >= t.len() || i > 0 && t[i - 1].text == "." { return i }
+    let name = i
+    if t[i + 1].text == "." {
+        if i + 3 >= t.len() || t[i].end != t[i + 1].start ||
+            t[i + 1].end != t[i + 2].start && !(dialect is "postgres" | "duckdb" | "mssql" | "fabric") ||
+            !(dialect is "ansi" | "db2" | "duckdb" | "flink" | "greenplum" | "materialize" |
+                "mssql" | "fabric" | "oracle" | "postgres" | "redshift" | "soql" | "vertica") { return i }
+        name += 2
+    }
+    let value = name + 1
+    let sized = t[value].text == "("
+    if dialect == "bigquery" && (t[name].upper is "ARRAY" | "STRUCT" | "RANGE") &&
+        (t[value].text is "<" | "<>") {
+        let p = ValParser { t, i: name, sql: "", dialect, level, lint_extensions: true }
+        if (val_bigquery_angle_type(mut p, false) ?? true) || p.i >= t.len() { return i }
+        value = p.i
+    }
+    if sized {
+        if dialect == "redshift" && name != i || !val_lint_literal_parameters(t[name].upper, dialect) { return i }
+        let p = ValParser { t, i: value + 1, sql: "", dialect, lint_extensions: true }
+        if !((dialect is "mssql" | "fabric") && (t[name].upper is "VARCHAR" | "NVARCHAR" | "VARBINARY") &&
+            val_take(mut p, "MAX")) {
+            if !val_kind(p, "number") || (try val_uint(mut p)).is_err() { return i }
+            if val_take(mut p, ",") && (try val_uint(mut p)).is_err() { return i }
+        }
+        if !val_take(mut p, ")") || p.i >= t.len() { return i }
+        value = p.i
+    }
+    // These BigQuery keywords cannot be columns. A sign before a
+    // number belongs to the literal. Keep x - 1 as arithmetic.
+    let interval = name == i && !sized && t[name].word("INTERVAL") &&
+        (dialect is "ansi" | "db2" | "bigquery" | "clickhouse" | "flink" | "mssql" | "fabric" |
+            "oracle" | "sqlite" | "teradata")
+    if (dialect == "bigquery" && (t[name].upper is "ARRAY" | "STRUCT" | "RANGE") ||
+        interval && (dialect is "db2" | "clickhouse" | "flink" | "oracle" | "teradata")) &&
+        (t[value].text is "+" | "-") && value + 1 < t.len() && t[value + 1].kind == "number" { value += 1 }
+    let tsql = dialect is "mssql" | "fabric"
+    let end = value + 1
+    // SQLite keeps the bind marker and name in one token.
+    let bind = dialect == "sqlite" && ((t[value].kind == "string" &&
+        (t[value].text.starts_with(":") || t[value].text.starts_with("$"))) ||
+        (t[value].text.starts_with("?") && t[value].text != "??"))
+    if t[value].text.starts_with("@") && (tsql || dialect is "sqlite" | "bigquery") {
+        end = val_lint_at_value(t, value, dialect)
+        if end == value { return i }
+    } else if !bind && !(dialect == "bigquery" && (val_bigquery_chunk(t[value]) || t[value].text == "?")) &&
+        t[value].kind != "number" && !(t[value].upper is "TRUE" | "FALSE" | "NULL") &&
+        !(t[value].kind == "string" && (t[value].text.starts_with("'") ||
+            tsql && t[value].upper.starts_with("N'"))) { return i }
+    // JSON behavior clauses follow an expression. Its final identifier
+    // cannot consume the initial NULL (or boolean) as a typed literal.
+    if (t[value].upper is "NULL" | "TRUE" | "FALSE") && val_at(t, value + 1) == "ON" &&
+        (val_at(t, value + 2) is "NULL" | "EMPTY" | "ERROR") { return i }
+    // Let the native constructor validate the calendar and clock even
+    // on a lint retry. A typed constant must not hide an invalid date.
+    if dialect == "sparksql" && !sized && val_spark_string(t[value]) &&
+        (t[name].upper is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") { return i }
+    if !sized && name == i && dialect == "sqlite" && t[i].word("PRIOR") { return end }
+    // A trailing field belongs to the INTERVAL expression. Without a
+    // unit, several dialects also admit INTERVAL as a datatype.
+    if interval && val_lint_unitless(t, end, dialect) &&
+        (t[value].kind != "string" || tsql || dialect is "bigquery" | "sqlite") { return end }
+    if !(tsql && i == name && !sized && val_lint_at_value(t, i, dialect) == i + 1) &&
+        !val_lint_literal_name(t, i, dialect) || name != i && !val_lint_literal_name(t, name, dialect) { return i }
+    if name == i && !val_lint_literal_datatype(t[name].upper, dialect, sized) {
+        if sized || !(t[name].upper == "ARRAY" && (dialect is "trino" | "athena" | "databricks" |
+            "sparksql" | "hive" | "impala") || t[name].upper == "STRUCT" &&
+            (dialect is "athena" | "databricks" | "sparksql" | "hive" | "impala")) { return i }
+    }
+    end
+}
+
+// Whether the dialect accepts a simple datatype before a value. A word
+// outside a dialect's type grammar can still be a column followed by a
+// quoted alias. Spark requires a length on CHAR, CHARACTER and VARCHAR.
+priv fn val_lint_literal_datatype(key: str, dialect: str, sized: bool) -> bool {
+    if dialect == "athena" {
+        return key is "BOOLEAN" | "TINYINT" | "SMALLINT" | "INTEGER" | "INT" | "BIGINT" | "DOUBLE" |
+            "FLOAT" | "REAL" | "DECIMAL" | "CHAR" | "VARCHAR" | "STRING" | "BINARY" | "DATE" |
+            "TIMESTAMP" | "VARBINARY" | "JSON" | "TIME" | "IPADDRESS"
+    }
+    match dialect_family(dialect) {
+        "ansi" | "db2" | "flink" | "oracle" | "mssql" | "soql" | "sqlite" | "teradata" | "vertica" => true,
+        "postgres" => true,
+        "clickhouse" => true,
+        "duckdb" => !(key is "ROW" | "OFFSET"),
+        "redshift" => key is "SMALLINT" | "INT2" | "INTEGER" | "INT" | "INT4" | "BIGINT" | "INT8" |
+            "REAL" | "FLOAT4" | "FLOAT8" | "FLOAT" | "DECIMAL" | "NUMERIC" | "CHAR" | "CHARACTER" |
+            "NCHAR" | "VARCHAR" | "NVARCHAR" | "BPCHAR" | "TEXT" | "DATE" | "DATETIME" | "TIME" |
+            "TIMETZ" | "TIMESTAMP" | "TIMESTAMPTZ" | "BOOLEAN" | "BOOL" | "HLLSKETCH" | "SUPER" |
+            "GEOMETRY" | "GEOGRAPHY" | "VARBYTE" | "VARBINARY" | "ANYELEMENT",
+        "bigquery" => key is "INT64" | "INT" | "SMALLINT" | "INTEGER" | "BIGINT" | "TINYINT" |
+            "BYTEINT" | "FLOAT64" | "NUMERIC" | "DECIMAL" | "BIGNUMERIC" | "BIGDECIMAL" | "BOOL" |
+            "BOOLEAN" | "STRING" | "BYTES" | "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" | "GEOGRAPHY" |
+            "JSON" | "RANGE" | "ARRAY" | "STRUCT",
+        "snowflake" => key is "NUMBER" | "DECIMAL" | "NUMERIC" | "INT" | "INTEGER" | "BIGINT" |
+            "SMALLINT" | "TINYINT" | "BYTEINT" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" |
+            "DECFLOAT" | "VARCHAR" | "CHAR" | "CHARACTER" | "STRING" | "TEXT" | "BINARY" | "VARBINARY" |
+            "BOOLEAN" | "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" | "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" |
+            "TIMESTAMP_TZ" | "VARIANT" | "OBJECT" | "ARRAY" | "MAP" | "FILE" | "GEOGRAPHY" | "GEOMETRY" |
+            "UUID" | "IPADDRESS" | "VECTOR" | "RESULTSET" | "CURSOR" | "EXCEPTION",
+        "databricks" => (key is "BOOLEAN" | "TINYINT" | "LONG" | "SMALLINT" | "INT" | "INTEGER" |
+            "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" | "DATE" | "TIMESTAMP" | "TIMESTAMP_LTZ" |
+            "TIMESTAMP_NTZ" | "STRING" | "DECIMAL" | "DEC" | "NUMERIC" | "BINARY" | "VARIANT") ||
+            (sized && (key is "CHAR" | "CHARACTER" | "VARCHAR")),
+        "hive" => key is "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "BOOLEAN" |
+            "FLOAT" | "DOUBLE" | "STRING" | "BINARY" | "TIMESTAMP" | "DECIMAL" | "DEC" |
+            "NUMERIC" | "DATE" | "VARCHAR" | "CHAR" | "JSON",
+        "trino" => key is "BOOLEAN" | "TINYINT" | "SMALLINT" | "INTEGER" | "INT" | "BIGINT" |
+            "REAL" | "DOUBLE" | "DECIMAL" | "CHAR" | "VARCHAR" | "VARBINARY" | "JSON" |
+            "DATE" | "TIME" | "TIMESTAMP" | "IPADDRESS" | "UUID",
+        "exasol" => key is "DECIMAL" | "DEC" | "NUMBER" | "NUMERIC" | "BIGINT" | "DOUBLE" | "FLOAT" |
+            "INT" | "INTEGER" | "REAL" | "SHORTINT" | "TINYINT" | "SMALLINT" | "BOOLEAN" | "BOOL" |
+            "DATE" | "TIMESTAMP" | "GEOMETRY" | "HASHTYPE" | "CHAR" | "VARCHAR" | "VARCHAR2" |
+            "NCHAR" | "NVARCHAR" | "NVARCHAR2" | "CHARACTER" | "CLOB",
+        _ => false,
+    }
+}
+
+// A valid bare datatype need not accept size parameters. Where the
+// grammar forbids them, the parentheses belong to a function instead.
+priv fn val_lint_literal_parameters(key: str, dialect: str) -> bool {
+    match dialect_family(dialect) {
+        "redshift" => key is "DECIMAL" | "NUMERIC" | "CHAR" | "CHARACTER" | "NCHAR" | "VARCHAR" |
+            "NVARCHAR" | "VARBYTE" | "VARBINARY" | "TIME" | "TIMESTAMP",
+        "databricks" => key is "CHAR" | "CHARACTER" | "VARCHAR" | "DECIMAL" | "DEC" | "NUMERIC",
+        "exasol" => key is "DECIMAL" | "DEC" | "NUMBER" | "NUMERIC" | "GEOMETRY" | "HASHTYPE" |
+            "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR" | "NVARCHAR2" | "CHARACTER" | "CLOB",
+        _ => true,
+    }
+}

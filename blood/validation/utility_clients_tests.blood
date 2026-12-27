@@ -1,0 +1,177 @@
+namespace flowscope
+
+test "psql query-buffer commands submit only completed SQL and preserve the next input line" {
+    let sql = "SELECT '🌱' AS v \\gset result_\nSELECT :'result_v' \\gexec\nSELECT 1,2,3 UNION ALL SELECT 4,5,6\n\\crosstabview\nINSERT INTO t VALUES(1) RETURNING x \\gset\nSELECT 9;"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "postgres", .None, mut issues)
+    assert !recovered && issues.is_empty() && rows.len() == 5
+    assert rows[2].kind == "UNION" && rows[3].kind == "INSERT"
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT '🌱' AS v"
+    assert sql[rows[3].span.start..rows[3].span.end] == "INSERT INTO t VALUES(1) RETURNING x"
+    assert sql[rows[4].span.start..rows[4].span.end] == "SELECT 9"
+    for row in rows {
+        for token in row.tokens { assert sql[token.start..token.end] == token.text && token.text != "\\" }
+    }
+    check_utility("SELECT 1,2,3 \\crosstabview 1 -2 3\nSELECT 1 \\g\nSELECT 2 \\gx", "postgres")?
+    check_utility("SELECT 1 \\gset key_ \\\\ SELECT 2", "postgres")?
+    check_val_error("SELECT 1 \\gset a b", "postgres", "end of client command, found: b")
+    check_val_error("SELECT 1 \\gexec extra", "postgres", "end of client command, found: extra")
+    check_val_error("SELECT 1 \\crosstabview a b c d e", "postgres", "end of client command, found: e")
+    check_val_error("SELECT 1 \\gset\nSELECT * FROM", "postgres", "identifier, found: EOF")
+    check_val_error("SELECT * FROM \\gset", "postgres", "identifier, found:")
+    check_val_error("SELECT 1 \\gset", "generic", "end of statement, found:")
+}
+
+test "psql output paths and formatting options stay outside the submitted query" {
+    let sql = "SELECT * FROM t \\g (format=csv csv_fieldsep='\\t') 'a file.csv'\r\nSELECT 2 \\gx (title='foo bar') :file"
+    let rows = parse_sql_with_dialect(sql, "postgres")?
+    assert rows.len() == 2 && extract_tables(rows) == ["t"]
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT * FROM t"
+    assert sql[rows[1].span.start..rows[1].span.end] == "SELECT 2"
+    check_utility("SELECT 1 \\g 'out.sql'\nSELECT 2 \\g output.csv\nSELECT 3 \\gx /reports/output-2.csv", "postgres")?
+    check_utility("SELECT 1 \\g (format=csv tuples_only) |more\nSELECT 2 \\g :outfile", "greenplum")?
+    check_utility("SELECT 1 \\g (format=csv) 'out' \\\\ SELECT 2", "postgres")?
+    check_utility("SELECT 1 \\g\n\\gx\nSELECT 2;", "postgres")?
+    check_val_error("SELECT 1 \\g 'out' extra", "postgres", "end of client command, found: extra")
+    check_val_error("SELECT 1 \\g (format=)", "postgres", "psql option value, found: )")
+    check_val_error("SELECT 1 \\gx (bogus=1)", "postgres", "psql format option, found: bogus")
+    check_val_error("SELECT 1 \\g (format = csv)", "postgres", "psql format option, found: =")
+    check_val_error("SELECT 1 \\g (format= csv)", "postgres", "psql option value, found: csv")
+    check_val_error("SELECT 1 \\g |", "postgres", "resource path, found: EOF")
+    check_val_error("SELECT 1 \\gx 'out.sql'", "generic", "end of statement, found:")
+}
+
+test "psql messages and display commands do not submit pending SQL" {
+    let sql = "SELECT '🌱' AS v\n\\echo :v \\x auto\n\\prompt 'save?' answer\n\\g 'q.sql'\nSELECT 2;"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "postgres", .None, mut issues)
+    assert !recovered && issues.is_empty() && rows.len() == 5
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT '🌱' AS v"
+    assert sql[rows[1].span.start..rows[1].span.end] == "\\echo :v"
+    assert sql[rows[4].span.start..rows[4].span.end] == "SELECT 2"
+    check_utility("SELECT 1 \\echo hi", "postgres")?
+    check_utility("SELECT 1\n\\echo hi", "postgres")?
+    check_utility("SELECT 1 \\x\n\\warn 'ok'", "postgres")?
+    check_utility("SELECT 1 \\prompt 'Name?' name", "postgres")?
+    check_val_error("SELECT * FROM \\echo hi", "postgres", "identifier, found:")
+    check_val_error("SELECT 1 \\x sideways", "postgres", "end of client command, found: sideways")
+    check_val_error("SELECT 1 \\prompt 'missing'", "postgres", "psql variable name, found: EOF")
+    check_val_error("SELECT 1 \\set key value", "postgres", "end of statement, found:")
+    check_val_error("SELECT 1 \\copy t FROM STDIN", "postgres", "end of statement, found:")
+    check_val_error("SELECT 1 \\unknown", "postgres", "end of statement, found:")
+    check_val_error("SELECT 1\n\\echo hi\nSELECT 2", "postgres", "end of statement, found: SELECT")
+    check_val_error("SELECT 1 \\echo hi", "generic", "end of statement, found:")
+}
+
+test "standalone COPY leaves psql submissions and the next stream untouched" {
+    let sql = "COPY a FROM stdin;\n\\echo hello\nCOPY b FROM stdin; row \\.; SELECT 1;"
+    let rows = parse_sql_with_dialect(sql, "postgres")?
+    assert rows.len() == 4 && rows[0].kind == "COPY" && rows[2].kind == "COPY"
+    assert sql[rows[2].span.start..rows[2].span.end] == "COPY b FROM stdin; row \\."
+    let script = ""
+    for _ in 0..2000 { script.push("COPY t FROM stdin;\nSELECT 1 \\gset\n") }
+    script.push("COPY t FROM stdin;\nO'Reilly\n\\.\nSELECT 3")
+    let batch = parse_sql_with_dialect(script, "postgres")?
+    assert batch.len() == 4002 && batch[4000].kind == "COPY" && batch[4001].kind == "SELECT"
+}
+
+test "psql failure recovery keeps submissions, command boundaries and quoted backslashes distinct" {
+    let sql = "SELECT * FROM;\nSELECT '🌱' AS q \\gset prefix_\nSELECT * FROM;\n\\echo :prefix_q \\\\ SELECT 3 \\gx\nSELECT 4"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "postgres", .Some("commands.sql"), mut issues)
+    assert recovered && issues.len() == 2 && rows.len() == 4
+    for issue in issues {
+        let .Some(span) = issue.span else { assert false }
+        assert issue.source_name == .Some("commands.sql") && sql[span.start..span.end] == "SELECT * FROM"
+    }
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT '🌱' AS q"
+    assert sql[rows[2].span.start..rows[2].span.end] == "SELECT 3"
+    assert sql[rows[3].span.start..rows[3].span.end] == "SELECT 4"
+    let malformed = "SELECT 1 \\gset two words\nSELECT '\\gset x';\nCOPY t FROM stdin;\n\\echo text\n\\.\nSELECT 2"
+    issues.clear()
+    let (kept, failed) = parse_document(malformed, "postgres", .None, mut issues)
+    assert failed && issues.len() == 1 && issues[0].message.contains("end of client command, found: words")
+    assert kept.len() == 3 && kept[1].kind == "COPY"
+    assert malformed[kept[0].span.start..kept[0].span.end] == "SELECT '\\gset x'"
+    let command = "\\copy (\n SELECT id FROM t\n) TO STDOUT"
+    let source = "$command\nSELECT * FROM;\nSELECT 3"
+    issues.clear()
+    let (copied, invalid) = parse_document(source, "postgres", .None, mut issues)
+    assert invalid && issues.len() == 1 && copied.len() == 2
+    assert source[copied[0].span.start..copied[0].span.end] == command
+}
+
+test "psql recovery keeps missing terminators visible across display commands" {
+    let invalid = "SELECT 1\n\\echo hi\nSELECT 2"
+    let tail = "SELECT * FROM kept"
+    let sql = "SELECT 0 \\g\n$invalid;\n$tail"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "postgres", .Some("commands.sql"), mut issues)
+    assert recovered && issues.len() == 1 && rows.len() == 2
+    assert issues[0].code == "PARSE_ERROR" && issues[0].message.contains("end of statement, found: SELECT")
+    let .Some(span) = issues[0].span else { assert false }
+    assert sql[span.start..span.end] == invalid
+    assert sql[rows[0].span.start..rows[0].span.end] == "SELECT 0"
+    assert sql[rows[1].span.start..rows[1].span.end] == tail
+    issues.clear()
+    let (empty, failed) = parse_document(invalid, "postgres", .None, mut issues)
+    assert failed && empty.is_empty() && issues.len() == 1 && issues[0].severity == "error"
+    let valid = "SELECT 1 \\echo note \\x auto \\g 'out.csv'\nSELECT * FROM;\n$tail"
+    issues.clear()
+    let (kept, partial) = parse_document(valid, "postgres", .None, mut issues)
+    assert partial && issues.len() == 1 && kept.len() == 4
+    assert valid[kept[0].span.start..kept[0].span.end] == "SELECT 1"
+    assert valid[kept[1].span.start..kept[1].span.end] == "\\echo note"
+    assert valid[kept[2].span.start..kept[2].span.end] == "\\x auto"
+    assert valid[kept[3].span.start..kept[3].span.end] == tail
+}
+
+test "SQL*Plus directives preserve line boundaries without taking the next SQL statement" {
+    let sql = "PROMPT ready 🌱\nSET SERVEROUTPUT ON SIZE UNLIMITED FORMAT WORD_WRAPPED\nWHENEVER SQLERROR EXIT -- stop\nCOMMIT;\nSHO ERRORS PACKAGE BODY db.p\nSELECT 1 FROM dual;"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "oracle", .None, mut issues)
+    assert rows.len() == 6 && !recovered && issues.is_empty()
+    assert rows[3].kind == "TRANSACTION" && rows[4].kind == "SHOW" && rows[5].kind == "SELECT"
+    assert sql[rows[0].span.start..rows[0].span.end] == "PROMPT ready 🌱"
+    assert sql[rows[3].span.start..rows[3].span.end] == "COMMIT"
+    assert sql[rows[5].span.start..rows[5].span.end] == "SELECT 1 FROM dual"
+    for row in rows {
+        for token in row.tokens { assert sql[token.start..token.end] == token.text }
+    }
+}
+
+test "SQL*Plus validates settings, error actions, prompts and object names" {
+    check_utility("SET ECHO OFF FEEDBACK 6 SQL_ID VERIFY OFF TERMOUT OFF\nSET LINESIZE WINDOW HEADING ON\nSET DEFINE &", "oracle")?
+    check_utility("WHENEVER OSERROR EXIT -1 ROLLBACK\nWHENEVER SQLERROR EXIT SQL.SQLCODE\nWHENEVER SQLERROR CONTINUE NONE", "oracle")?
+    check_utility("REM a comment\nACC username CHAR PROMPT 'Enter name; then press Enter' HIDE\nSHOW CONNECTION NETSERVICENAMES svc", "oracle")?
+    check_utility("DECLARE acc NUMBER; rem NUMBER; BEGIN acc := 1; rem := acc; END", "oracle")?
+    check_utility("SET TIME ZONE 'UTC'", "oracle")?
+    check_val_error("SET ECHO\nSELECT 1 FROM dual", "oracle", "OFF, found: EOF")
+    check_val_error("SET ESCAPE 'abc'", "oracle", "ON, OFF or a single character")
+    check_val_error("SET SERVEROUTPUT ON FORMAT JSON", "oracle", "SERVEROUTPUT format")
+    check_val_error("WHENEVER SQLERROR CONTINUE FAILURE", "oracle", "end of client command, found: FAILURE")
+    check_val_error("SHO ERRORS PACKAGE BODY", "oracle", "identifier, found: EOF")
+    check_val_error("ACCEPT user_name PROMPT", "oracle", "string literal, found: EOF")
+    check_val_error("PROMPT value", "postgres", "an SQL statement, found: PROMPT")
+    check_val_error("BEGIN END", "oracle", "an executable statement in PL/SQL block")
+    check_val_error("CREATE FUNCTION f RETURN NUMBER IS BEGIN END", "oracle", "an executable statement in PL/SQL block")
+}
+
+test "psql meta-commands distinguish arguments, command separators and SQL parameters" {
+    let sql = "\\set key 1\n\\echo 'é' \\echo :key\n\\x \\\\ SELECT :key;\n\\prompt 'from? ' v\nSELECT :'v';"
+    let issues: Vec<Issue> = []
+    let (rows, recovered) = parse_document(sql, "postgres", .None, mut issues)
+    assert rows.len() == 7 && !recovered && issues.is_empty()
+    assert rows[4].kind == "SELECT" && rows[6].kind == "SELECT"
+    assert sql[rows[2].span.start..rows[2].span.end] == "\\echo :key"
+    assert sql[rows[4].span.start..rows[4].span.end] == "SELECT :key"
+    assert sql[rows[6].span.start..rows[6].span.end] == "SELECT :'v'"
+    check_utility("\\set\n\\set key 'text'\n\\unset key\n\\x auto\nSELECT 1", "postgres")?
+    check_utility("\\copy t FROM STDIN CSV\nSELECT 1", "postgres")?
+    check_val_error("\\prompt 'message?'", "postgres", "psql variable name, found: EOF")
+    check_val_error("\\set 12 value", "postgres", "psql variable name, found: 12")
+    check_val_error("\\x sideways", "postgres", "end of client command, found: sideways")
+    check_val_error("\\echo 'ok' \\\\ SELECT FROM", "postgres", "identifier, found: EOF")
+    check_val_error("\\echo 'ok'", "generic", "an SQL statement")
+    check_val_error("\\unknown arg", "postgres", "an SQL statement")
+}

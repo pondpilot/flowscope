@@ -1,0 +1,180 @@
+namespace flowscope
+
+// A parameter, unsupported selector or refused pattern has unknown
+// width. It cannot be widened to the entire row.
+priv enum DuckSelector {
+    All
+    Unknown
+    Names(Set<str>)
+    Pattern(Box<regex.PcreMatcher>, bool)
+}
+
+priv fn projection_duck_literal(t: Vec<Token>, start: u64, end: u64) -> Option<str> {
+    let range = query_unwrap(t, start, end)
+    if range.start >= range.end || t[range.start].kind != "string" { return .None }
+    let first = t[range.start]
+    if first.text.starts_with("$") {
+        if range.start + 1 != range.end || lex_dollar(first.text, 0, true, true).end == 0 { return .None }
+        let .Ok(stop) = try first.text.find_from("$", 1) else { return .None }
+        let n = stop + 1
+        if first.text.len() < n * 2 || !first.text.ends_with(first.text[..n]) { return .None }
+        return .Some(first.text[n..first.text.len() - n].clone())
+    }
+    let value = ""
+    for i in range.start..range.end {
+        if i != range.start && !t[i].newline_before { return .None }
+        if fmt_plain_string(t[i]) { fmt_string_body(mut value, t[i], 0, false, "duckdb", .None, true) }
+        else if i == range.start && first.upper.starts_with("E'") && first.text.len() >= 3 && first.text.ends_with("'") {
+            fmt_string_body(mut value, first, 1, false, "duckdb", .None, true)
+        } else { return .None }
+    }
+    .Some(move value)
+}
+
+// LIKE and GLOB match the whole label. Both '_' and '?' consume one
+// Unicode scalar. Backslash is special by default only in a glob.
+priv fn projection_duck_glob(pattern: str, glob: bool, marker: str) -> Option<str> {
+    if marker.len() > 1 { return .None }
+    let escape = if glob { 92 } else if marker.is_empty() { 0 } else { marker.byte(0).to_u32() }
+    let source = r"\A(?s:"
+    let i: u64 = 0
+    while i < pattern.len() {
+        let part = pattern.decode_char(i)
+        let c: u32 = part.c
+        i += part.len
+        if escape != 0 && c == escape {
+            if i >= pattern.len() { return .None }
+            let escaped = pattern.decode_char(i)
+            let literal: u32 = escaped.c
+            c = literal
+            i += escaped.len
+        } else if (glob && c == '*') || (!glob && c == '%') {
+            if !source.ends_with(".*") { source.push(".*") }
+            continue
+        } else if (glob && c == '?') || (!glob && c == '_') {
+            source.push(".")
+            continue
+        } else if glob && c == '[' {
+            source.push("[")
+            if i < pattern.len() && pattern.byte(i) == '!' { source.push("^"); i += 1 }
+            let start = i
+            while i < pattern.len() {
+                let entry = pattern.decode_char(i)
+                if entry.c == ']' && i > start { break }
+                if entry.c is '\\' | '^' | '[' | ']' { source.push("\\") }
+                source.push_scalar(entry.c)
+                i += entry.len
+            }
+            if i >= pattern.len() { return .None }
+            source.push("]")
+            i += 1
+            continue
+        }
+        if c is '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' { source.push("\\") }
+        source.push_scalar(c)
+    }
+    source.push(r")\z")
+    .Some(move source)
+}
+
+priv fn projection_duck_regex(source: str, negate: bool, captures: bool) -> DuckSelector {
+    // COLUMNS uses RE2 syntax. Keep the same bounded regular expression
+    // matcher in native analysis and editor requests, including WebAssembly.
+    let .Ok(parsed) = try regex.parse_runtime(source) else { return .Unknown }
+    if parsed.info().has_lookaround { return .Unknown }
+    let .Ok(matcher) = try regex.compile_pcre_with(filter_source(source, true),
+        regex.PcreOptions { need_captures: captures }) else { return .Unknown }
+    .Pattern(Box.new(matcher), negate)
+}
+
+priv fn projection_duck_pattern(t: Vec<Token>, pattern: ValDuckStarPattern, captures: bool) -> DuckSelector {
+    let .Some(value) = projection_duck_literal(t, pattern.value.start, pattern.value.end) else { return .Unknown }
+    let marker = ""
+    if pattern.escape is .Some(span) {
+        let .Some(text) = projection_duck_literal(t, span.start, span.end) else { return .Unknown }
+        marker = move text
+    }
+    let op = t[pattern.operator].upper
+    let negate = pattern.negate || op.starts_with("!")
+    if op == "SIMILAR" {
+        return projection_duck_regex("\\A(?:$value)\\z", negate, captures)
+    }
+    let source = if op is "~" | "~*" | "!~" | "!~*" { value.clone() }
+        else {
+            let glob = op is "GLOB" | "~~~" || op == "~~" && pattern.operator + 2 == pattern.value.start
+            let .Some(text) = projection_duck_glob(value, glob, marker) else { return .Unknown }
+            move text
+        }
+    if op is "ILIKE" | "~~*" | "!~~*" | "~*" | "!~*" { source = "(?i:$source)" }
+    projection_duck_regex(source, negate, false)
+}
+
+priv fn projection_duck_columns(t: Vec<Token>, start: u64, end: u64, captures: bool) -> DuckSelector {
+    // Only the name parameter and a single literal matching condition
+    // can be reduced here. Other lambda bodies require expression evaluation.
+    if start + 5 < end && t[start].word("LAMBDA") && t[start + 1].ident() && t[start + 2].text == ":" &&
+        t[start + 3].ident() && lower(unquote(t[start + 1].text)) == lower(unquote(t[start + 3].text)) {
+        let p = ValParser { t: t.view_of()[..end], i: start + 4, sql: "", dialect: "duckdb" }
+        if (try val_duck_star_options(mut p, { _, _, _ => () })) is .Ok(.Some(pattern)) && p.i == end {
+            return projection_duck_pattern(t, pattern, false)
+        }
+        return .Unknown
+    }
+    if start + 1 < end && t[start].text == "[" && t[end - 1].text == "]" {
+        let names: Set<str> = []
+        for (a, b) in dml_list(t, start + 1, end - 1) {
+            let .Some(name) = projection_duck_literal(t, a, b) else { return .Unknown }
+            let _ = names.insert(lower(name))
+        }
+        return .Names(move names)
+    }
+    let .Some(source) = projection_duck_literal(t, start, end) else { return .Unknown }
+    projection_duck_regex(source, false, captures)
+}
+
+// DuckDB's \0 names the original field, even for a partial regex
+// match. \1 through \9 substitute captured groups when available.
+priv fn projection_duck_label(options: DuckStarOptions, name: str) -> Option<str> {
+    let captures: Vec<str> = []
+    match options.selector {
+        .Unknown => return .None,
+        .Names(names) => if !names.contains(lower(name)) { return .None },
+        .Pattern(matcher, negate) => {
+            if options.interpolate && !negate {
+                let .Ok(.Some(groups)) = try matcher.view().try_captures_at(name, 0) else { return .None }
+                for part in groups {
+                    if part is .Some(span) && name.is_char_boundary(span.lo) && name.is_char_boundary(span.hi) {
+                        captures.push(name[span.lo..span.hi].clone())
+                    } else { captures.push("") }
+                }
+            } else {
+                let .Ok(matched) = try matcher.view().try_is_match(name) else { return .None }
+                if matched == negate { return .None }
+            }
+        },
+        .All => (),
+    }
+    let .Some(alias) = options.alias else { return .Some(name.clone()) }
+    if !options.interpolate { return .Some(alias.clone()) }
+    projection_duck_interpolate(alias, name, captures)
+}
+
+priv fn projection_duck_interpolate(alias: str, name: str, captures: Vec<str>) -> Option<str> {
+    let output = ""
+    let i: u64 = 0
+    while i < alias.len() {
+        let part = alias.decode_char(i)
+        i += part.len
+        if part.c != '\\' { output.push_scalar(part.c); continue }
+        if i == alias.len() { return .None }
+        let code = alias.byte(i)
+        i += 1
+        if code == '\\' { output.push("\\") }
+        else if code == '0' { output.push(name) }
+        else if code >= '1' && code <= '9' {
+            let index = (code - '0').to_u64()
+            if index < captures.len() { output.push(captures[index]) }
+        } else { return .None }
+    }
+    .Some(move output)
+}

@@ -1,0 +1,127 @@
+namespace flowscope
+
+test "Teradata postfix case attributes and CAST character attributes have distinct roles" {
+    let sql = "select col (uppercase) as a, t.kind (not casespecific) as b from sales t"
+    let issues = cp_object_issues(sql, "teradata")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT col (UPPERCASE) AS a, t.kind (NOT CASESPECIFIC) AS b FROM sales t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select COL (uppercase) as A, T.KIND (not casespecific) as B from SALES T"
+    assert !(issues.any { issue => issue.code == "LINT_CP_003" })
+    let query = "select cast(id as varchar(15) character set latin not cs), '9999-12-31' (date format 'YYYY-MM-DD') from t"
+    assert cp_test_fixed(query, cp_object_issues(query, "teradata")?, "LINT_CP_005") ==
+        "select cast(id as VARCHAR(15) CHARACTER SET latin NOT CS), '9999-12-31' (DATE FORMAT 'YYYY-MM-DD') from t"
+    let ddl = "create table t (name char(6) character set unicode not null)"
+    assert cp_test_fixed(ddl, cp_object_issues(ddl, "teradata")?, "LINT_CP_005") ==
+        "create table t (name CHAR(6) CHARACTER SET unicode not null)"
+}
+
+test "Teradata handles locking, abbreviated commands, normalization and physical partitions" {
+    let query = "locking table table_name for read select normalize on meets or overlaps name, duration from table_name"
+    let issues = cp_object_issues(query, "teradata")?
+    assert cp_test_fixed(query, issues, "LINT_CP_001") ==
+        "LOCKING TABLE table_name FOR READ SELECT NORMALIZE ON MEETS OR OVERLAPS name, duration FROM table_name"
+    assert cp_test_fixed(query, issues, "LINT_CP_002") ==
+        "locking table TABLE_NAME for read select normalize on meets or overlaps NAME, DURATION from TABLE_NAME"
+    let shorthand = "sel id as code, name from data as src where id gt 10"
+    assert cp_test_upper(shorthand, "teradata")? == "sel ID as CODE, NAME from DATA as SRC where ID gt 10"
+    let partition = "create table t (a int) partition by range_n(a between 1 and 10 each 3, no range or unknown)"
+    let layout = cp_object_issues(partition, "teradata")?
+    assert cp_test_fixed(partition, layout, "LINT_CP_001") ==
+        "CREATE TABLE t (a int) PARTITION BY range_n(a between 1 and 10 each 3, no range or unknown)"
+    assert cp_test_fixed(partition, layout, "LINT_CP_002") == partition.replace("t (a int)", "T (A int)")
+    assert cp_test_fixed(partition, layout, "LINT_CP_003") == partition.replace("range_n", "RANGE_N")
+}
+
+test "Teradata BTEQ commands can change case without rewriting an external filename" {
+    let sql = ".if errorcode = 0 then .run file=MixedScript.sql;\r\n"
+    let issues = cp_object_issues(sql, "teradata")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == ".IF ERRORCODE = 0 THEN .RUN FILE=MixedScript.sql;\r\n"
+    assert issues.any { issue => issue.code == "LINT_CP_002" && issue.autofix.is_none() }
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+}
+
+test "Teradata period functions, hierarchy operands and case expressions retain distinct roles" {
+    let sql = "select coalesce(begin(p), end(p)), prior(p), next(p) from t where prior(p) < 1"
+    let issues = cp_object_issues(sql, "teradata")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT coalesce(begin(p), end(p)), prior(p), next(p) FROM t WHERE PRIOR(p) < 1"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select COALESCE(BEGIN(p), END(p)), PRIOR(p), NEXT(p) from t where prior(p) < 1"
+    let bound = "select case when flag then begin(x) else end(y) end (date)"
+    let branches = cp_object_issues(bound, "teradata")?
+    assert cp_test_fixed(bound, branches, "LINT_CP_001") ==
+        "SELECT CASE WHEN flag THEN begin(x) ELSE end(y) END (date)"
+    assert cp_test_fixed(bound, branches, "LINT_CP_003") ==
+        "select case when flag then BEGIN(x) else END(y) end (date)"
+    assert cp_test_fixed(bound, branches, "LINT_CP_005") == bound.replace("date", "DATE")
+    let aliases = "select begin.id next from tbl begin"
+    assert cp_test_alias_scope(aliases, "teradata", "table_aliases")? == "select begin.id next from tbl BEGIN"
+    assert cp_test_alias_scope(aliases, "teradata", "column_aliases")? == "select begin.id NEXT from tbl begin"
+    let hierarchy = "select prior x, prior(y), t.prior, prior from tbl t where prior(id) > 0"
+    assert cp_test_alias_scope(hierarchy, "teradata", "column_aliases")? == hierarchy
+    assert cp_test_upper(hierarchy, "teradata")? == "select prior X, prior(Y), T.PRIOR, PRIOR from TBL T where prior(ID) > 0"
+    assert cp_test_upper("create table tbl(prior int)", "teradata")? == "create table TBL(PRIOR int)"
+}
+
+test "Teradata conversions disambiguate reserved types, character attributes and calls" {
+    let sql = "select x (varchar(20) character set unicode), y (time(3) with time zone) from t"
+    let issues = cp_object_issues(sql, "teradata")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select X (varchar(20) character set unicode), y (time(3) WITH TIME ZONE) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select x (varchar(20) character set unicode), Y (TIME(3) with time zone) from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select x (VARCHAR(20) CHARACTER SET unicode), y (time(3) with time zone) from t"
+    let reserved = "select f(replace), x.c(timestamp), locking + 1, f(null), f(integer) from tbl"
+    let roles = cp_object_issues(reserved, "teradata")?
+    assert cp_test_fixed(reserved, roles, "LINT_CP_005") ==
+        "select f(REPLACE), x.c(TIMESTAMP), LOCKING + 1, f(null), f(integer) from tbl"
+    assert cp_test_fixed(reserved, roles, "LINT_CP_003") ==
+        "select f(replace), x.c(timestamp), locking + 1, F(null), F(integer) from tbl"
+}
+
+test "Teradata abbreviated queries retain source spelling and protect calls and names" {
+    let sql = "replace view v (x,y) as locking row for access sel a,b from t"
+    let issues = cp_object_issues(sql, "teradata")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "REPLACE VIEW v (x,y) AS LOCKING ROW FOR ACCESS SEL a,b FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "replace view V (X,Y) as locking row for access sel A,B from T"
+    assert cp_test_upper("select distinct sel as x, sel from tbl", "teradata")? ==
+        "select distinct SEL as X, SEL from TBL"
+    let nested = "select * from (sel id, name from tbl) v"
+    assert cp_test_upper(nested, "teradata")? == "select * from (sel ID, NAME from TBL) V"
+    let cte = "with c as (select * from tab) sel (x) from c"
+    assert cp_test_fixed(cte, cp_object_issues(cte, "teradata")?, "LINT_CP_001") ==
+        "WITH c AS (SELECT * FROM tab) SEL (x) FROM c"
+    let call = "select f(sel(x)) from tbl"
+    assert cp_test_fixed(call, cp_object_issues(call, "teradata")?, "LINT_CP_003") == "select F(SEL(x)) from tbl"
+    let source = "REPLACE VIEW v AS locking row FOR ACCESS\r\nsel id AS code FROM source;\r\n"
+    let fixed = "REPLACE VIEW v AS LOCKING ROW FOR ACCESS\r\nSEL id AS code FROM source;\r\n"
+    let config = fix_config(["LINT_CP_001"])
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(source, "teradata", config, options).sql == fixed
+        assert !fix_sql(fixed, "teradata", config, options).changed
+    }
+}
+
+test "Teradata primary index columns and DELETE aliases are identifiers" {
+    let sql = "create multiset volatile table temp(id int, name varchar(20)) primary index (id, name) on commit preserve rows"
+    assert cp_test_upper(sql, "teradata")? ==
+        "create multiset volatile table TEMP(ID int, NAME varchar(20)) primary index (ID, NAME) on commit preserve rows"
+    let remove = "delete from db.tbl all"
+    assert cp_test_alias_scope(remove, "teradata", "table_aliases")? == "delete from db.tbl ALL"
+    assert cp_test_alias_scope(remove, "teradata", "column_aliases")? == remove
+}
+
+test "Teradata signed expressions keep CASE syntax and Snowflake qualified functions stay protected" {
+    let sql = "select case -1 when -1 then begin(p) else end(p) end from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "teradata")?, "LINT_CP_001") ==
+        "SELECT CASE -1 WHEN -1 THEN begin(p) ELSE end(p) END FROM t"
+    let query = "select distinct begin.f(x), next.f(y), end.f(z) from tbl"
+    for dialect in ["teradata", "snowflake"] {
+        assert cp_test_upper(query, dialect)? == "select distinct begin.f(X), next.f(Y), end.f(Z) from TBL"
+    }
+}

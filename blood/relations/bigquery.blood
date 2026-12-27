@@ -1,0 +1,159 @@
+namespace flowscope
+
+priv fn rel_bigquery_group_rows(t: Vec<Token>, start: u64, end: u64) -> bool {
+    start + 1 < end && t[start].word("GROUP") && t[start + 1].word("ROWS")
+}
+
+// Samples wrap the whole factor, after its alias, time expression and
+// possible pivot. Ignore occurrences inside nested queries or paths.
+priv fn rel_bigquery_sample_start(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    let i = start
+    while i + 2 < end {
+        if i > start && t[i].word("TABLESAMPLE") && t[i + 2].text == "(" &&
+            !(t[i - 1].upper is "." | "AS") { return i }
+        i = infer_step(t, i, end)
+    }
+    end
+}
+
+priv fn rel_bigquery_weight(t: Vec<Token>, at: u64) -> str {
+    if at > 0 && t[at - 1].word("WITH") { "weight" } else { projection_alias_name(t[at], "bigquery") }
+}
+
+priv fn rel_bigquery_samples(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                             target: Option<str>) {
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect: "bigquery", sql: "" }
+    while p.i < end {
+        let terms: Vec<Span> = []
+        let .Ok(weight) = try val_bigquery_sample(mut p, { term => terms.push(term) }) else { return }
+        for term in terms {
+            query_clause_queries(mut ctx, t, QueryRange { start: term.start, end: term.end }, target)
+            if ctx.column_lineage { expr_validate(mut ctx, t, term.start, term.end, "") }
+        }
+        if weight is .Some(at) {
+            let name = rel_bigquery_weight(t, at)
+            column_bind_alias(mut ctx, .None, name, [])
+            rel_generated_field(mut ctx, name, .Some("DOUBLE"))
+        }
+    }
+}
+
+// A path can have a hint and AT (key => expression, ...) before its
+// alias. FOR ... AS OF belongs after the alias. Keep the two positions
+// distinct, including when an unfinished factor reaches completion.
+priv fn rel_bigquery_alias_start(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    let i = query_after_hint(t, start, end, "bigquery")
+    if i + 1 < end && t[i].word("AT") && t[i + 1].text == "(" {
+        return infer_step(t, i + 1, end)
+    }
+    // Recovered FROM lists can also put the alias after AS OF.
+    if i < end && t[i].word("FOR") {
+        let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect: "bigquery" }
+        if (try val_table_version(mut p)).is_ok() { return p.i }
+    }
+    i
+}
+
+// Scalar reads in a hint or a temporal expression affect the chosen
+// rows. They never add fields to the input's alias or wildcard layout.
+priv fn rel_bigquery_tail(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    if start >= end { return }
+    let i = rel_bigquery_alias_start(t, start, end)
+    if i > start { query_clause_queries(mut ctx, t, QueryRange { start, end: i }, target) }
+    if rel_alias_at(t, i, end, "bigquery") is .Some(alias) { i = alias + 1 }
+    if i + 1 < end && t[i].word("WITH") && t[i + 1].word("OFFSET") {
+        i += 2
+        if rel_alias_at(t, i, end, "bigquery") is .Some(offset) { i = offset + 1 }
+    }
+    if i < end && t[i].word("FOR") {
+        let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect: "bigquery" }
+        if (try val_table_version(mut p)).is_ok() {
+            query_clause_queries(mut ctx, t, QueryRange { start: i, end: p.i }, target)
+        }
+    }
+}
+
+// TABLE can introduce a path, a parenthesized query or another call.
+// The grammar removes grouping and PARTITION/ORDER lists before handing
+// us the input. A table function contributes only its data arguments.
+priv fn rel_bigquery_input(t: Vec<Token>, input: Span, query: bool) -> Vec<RelInput> {
+    if input.start >= input.end || input.end > t.len() { return [] }
+    if query || t[input.end - 1].text != ")" {
+        return [RelInput { start: input.start, end: input.end, query }]
+    }
+    let open = input.start + 1
+    while open < input.end && t[open].text != "(" { open += 1 }
+    if open >= input.end || matching_paren(t, open) + 1 != input.end { return [] }
+    rel_bigquery_args(t, open, input.end - 1)
+}
+
+priv fn rel_bigquery_args(t: Vec<Token>, open: u64, close: u64) -> Vec<RelInput> {
+    let p = ValParser { t: t.view_of()[..close + 1], i: open + 1, sql: "", dialect: "bigquery" }
+    let tables: Vec<RelInput> = []
+    let scalars: Vec<RelInput> = []
+    let options: Vec<RelInput> = []
+    let parsed = try val_bigquery_visit_table_args(mut p, { span, query =>
+        tables.push(RelInput { start: span.start, end: span.end, query })
+    }, { expr =>
+        for query in rel_expression_queries(t, expr.start, expr.end, "bigquery") {
+            scalars.push(RelInput { start: query.start, end: query.end, query: true })
+        }
+    }, { expr =>
+        if expr.start + 2 < expr.end {
+            options.push(RelInput { start: expr.start, end: expr.end, modifier: true })
+        }
+    })
+    if parsed.is_err() || p.i != close + 1 { return [] }
+    if tables.is_empty() { return move scalars }
+    let inputs: Vec<RelInput> = []
+    for table in tables {
+        if !table.query && table.end > table.start && t[table.end - 1].text == ")" {
+            inputs.append_move(rel_bigquery_input(t, Span { start: table.start, end: table.end }, false))
+        } else { inputs.push(table) }
+    }
+    if !scalars.is_empty() || !options.is_empty() {
+        inputs.append_move(move scalars)
+        inputs.append_move(move options)
+        inputs.sort_by_key { input => input.start }
+    }
+    move inputs
+}
+
+priv struct RelBigQueryCall {
+    priv inputs: Vec<RelInput> = []
+    priv alias: Option<u64> = .None
+    priv hint: QueryRange = QueryRange {}
+    priv tail: u64
+}
+
+// A procedure or pipe CALL can add explicit TABLE and query inputs.
+// INPUT TABLE refers to the existing pipeline, never a second object.
+priv fn rel_bigquery_call(t: Vec<Token>, first: u64, end: u64) -> RelBigQueryCall {
+    let p = ValParser { t: t.view_of()[..end], i: first + 1, sql: "", dialect: "bigquery" }
+    if !val_take(mut p, "IF") && (try val_bigquery_path(mut p)).is_err() || val_key(p) != "(" {
+        return RelBigQueryCall { tail: end }
+    }
+    let close = matching_paren(t, p.i)
+    if close >= end { return RelBigQueryCall { tail: end } }
+    let inputs = rel_bigquery_args(t, p.i, close)
+    p.i = val_bigquery_hint_end(p.t, close + 1)
+    let hint = QueryRange { start: close + 1, end: p.i }
+    let at = if val_key(p) == "AS" { p.i + 1 } else { p.i }
+    let alias: Option<u64> = if (try val_pipe_alias(mut p)).is_ok() && p.i > at { .Some(at) } else { .None }
+    RelBigQueryCall { inputs, alias, hint, tail: p.i }
+}
+
+// Additional function arguments do not introduce FROM bindings in the
+// following stage. The routine's body and possible writes are opaque.
+priv fn rel_bigquery_call_sources(mut ctx: Context, t: Vec<Token>, span: Span, target: Option<str>) {
+    let call = rel_bigquery_call(t, span.start, span.end)
+    if !call.inputs.is_empty() {
+        push_scope(mut ctx)
+        rel_inputs(mut ctx, t, call.inputs, .None, .None)
+        if target is .Some(id) { column_row_sources(mut ctx, id, .None, true) }
+        pop_scope(mut ctx)
+    }
+    rel_subquery_alias(mut ctx, t, call.alias)
+    query_clause_queries(mut ctx, t, call.hint, target)
+    query_clause_queries(mut ctx, t, QueryRange { start: call.tail, end: span.end }, target)
+}

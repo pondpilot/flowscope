@@ -1,0 +1,232 @@
+namespace flowscope
+
+priv fn val_redshift_create(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "DATABASE") { val_redshift_database(mut p, false)? }
+    else if val_take(mut p, "DATASHARE") { val_redshift_datashare(mut p, false)? }
+    else if val_take(mut p, "GROUP") {
+        val_ident(mut p)?
+        if val_take(mut p, "WITH") || val_matches(p, "USER") {
+            val_need(mut p, "USER")?
+            val_ddl_ident_list(mut p)?
+        }
+    } else if val_pair(mut p, "EXTERNAL", "SCHEMA") { val_redshift_external_schema(mut p)? }
+    else if val_pair(mut p, "EXTERNAL", "FUNCTION") { val_redshift_routine(mut p, false, true)? }
+    else if val_take(mut p, "LIBRARY") { val_redshift_library(mut p)? }
+    else if val_take(mut p, "MODEL") { val_redshift_model(mut p)? }
+    else if val_take(mut p, "FUNCTION") { val_redshift_routine(mut p, false, false)? }
+    else if val_take(mut p, "PROCEDURE") { val_redshift_routine(mut p, true, false)? }
+    else if (val_key(p) is "RLS" | "MASKING") && val_next_is(p, "POLICY") {
+        let rls = val_matches(p, "RLS")
+        p.i += 2
+        val_name(mut p)?
+        val_if_not_exists(mut p)
+        if !rls || val_matches(p, "WITH") {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "(")?
+            loop {
+                val_ident(mut p)?
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        if rls && val_take(mut p, "AS") { val_ident(mut p)? }
+        val_need(mut p, "USING")?
+        if rls { val_check_expr(mut p)? } else { val_ddl_exprs(mut p)? }
+    } else { return false }
+    true
+}
+
+priv fn val_redshift_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "DATABASE") { val_redshift_database(mut p, true)? }
+    else if val_take(mut p, "DATASHARE") { val_redshift_datashare(mut p, true)? }
+    else if val_take(mut p, "GROUP") {
+        val_ident(mut p)?
+        if val_pair(mut p, "RENAME", "TO") { val_ident(mut p)? }
+        else {
+            if !val_take(mut p, "ADD") { val_need(mut p, "DROP")? }
+            val_need(mut p, "USER")?
+            val_ddl_ident_list(mut p)?
+        }
+    } else if val_pair(mut p, "MASKING", "POLICY") {
+        val_name(mut p)?
+        val_need(mut p, "USING")?
+        val_ddl_exprs(mut p)?
+    } else if val_take(mut p, "PROCEDURE") || val_take(mut p, "FUNCTION") {
+        val_name(mut p)?
+        val_function_params(mut p, false)?
+        if !val_take(mut p, "RENAME") { val_need(mut p, "OWNER")? }
+        val_need(mut p, "TO")?
+        val_ident(mut p)?
+    } else if val_pair(mut p, "MATERIALIZED", "VIEW") {
+        val_name(mut p)?
+        val_need(mut p, "AUTO")?
+        val_need(mut p, "REFRESH")?
+        if !val_take(mut p, "YES") { val_need(mut p, "NO")? }
+    } else { return false }
+    true
+}
+
+priv fn val_redshift_drop(mut p: ValParser) -> bool fails { ValError } {
+    let policy = val_pair(mut p, "MASKING", "POLICY") || val_pair(mut p, "RLS", "POLICY")
+    if !policy && !val_take(mut p, "DATASHARE") && !val_take(mut p, "LIBRARY") &&
+        !val_take(mut p, "MODEL") && !val_take(mut p, "GROUP") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_name(mut p)?
+    if policy && !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}
+
+priv fn val_redshift_routine(mut p: ValParser, procedure: bool, external: bool) fails { ValError } {
+    val_name(mut p)?
+    val_function_params(mut p, false)?
+    if procedure { let _ = val_take(mut p, "NONATOMIC") }
+    else {
+        val_need(mut p, "RETURNS")?
+        val_type(mut p)?
+        if val_key(p) is "STABLE" | "VOLATILE" | "IMMUTABLE" { p.i += 1 }
+    }
+    if external {
+        if !val_take(mut p, "LAMBDA") { val_need(mut p, "SAGEMAKER")? }
+        val_comment_value(mut p)?
+        val_need(mut p, "IAM_ROLE")?
+        val_copy_role(mut p)?
+        if val_take(mut p, "RETRY_TIMEOUT") { val_uint(mut p)? }
+        if val_take(mut p, "MAX_BATCH_ROWS") { val_uint(mut p)? }
+        if val_take(mut p, "MAX_BATCH_SIZE") {
+            val_uint(mut p)?
+            if !val_take(mut p, "KB") { val_need(mut p, "MB")? }
+        }
+        return
+    }
+    val_need(mut p, "AS")?
+    val_comment_value(mut p)?
+    val_need(mut p, "LANGUAGE")?
+    if procedure { val_need(mut p, "PLPGSQL")? }
+    else if !val_take(mut p, "SQL") { val_need(mut p, "PLPYTHONU")? }
+    if procedure && val_take(mut p, "SECURITY") && !val_take(mut p, "INVOKER") {
+        val_need(mut p, "DEFINER")?
+    }
+    while procedure && val_take(mut p, "SET") {
+        val_ident(mut p)?
+        if !val_take(mut p, "TO") { val_need(mut p, "=")? }
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_redshift_external_schema(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_ident(mut p)?
+    val_need(mut p, "FROM")?
+    let kafka = val_take(mut p, "KAFKA")
+    if !kafka && !val_take(mut p, "KINESIS") {
+        if !val_pair(mut p, "DATA", "CATALOG") && !val_pair(mut p, "HIVE", "METASTORE") &&
+            !val_take(mut p, "POSTGRES") && !val_take(mut p, "MYSQL") && !val_take(mut p, "REDSHIFT") {
+            fail val_expected(p, "external schema source")
+        }
+        val_need(mut p, "DATABASE")?
+        val_comment_value(mut p)?
+        if val_take(mut p, "SCHEMA") { val_comment_value(mut p)? }
+    }
+    let seen = Set.new<str>()
+    loop {
+        let key = val_key(p).to_owned()
+        if !(key is "REGION" | "URI" | "IAM_ROLE" | "CATALOG_ROLE" | "SECRET_ARN" | "PORT" |
+            "AUTHENTICATION" | "AUTHENTICATION_ARN" | "CLUSTER_ARN") { break }
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct external schema option") }
+        p.i += 1
+        if key is "IAM_ROLE" | "CATALOG_ROLE" { val_copy_role(mut p)? }
+        else if key == "PORT" { val_uint(mut p)? }
+        else if key == "AUTHENTICATION" {
+            if !val_take(mut p, "IAM") && !val_take(mut p, "MTLS") { val_need(mut p, "NONE")? }
+        } else { val_comment_value(mut p)? }
+    }
+    if kafka && !seen.contains("URI") && !seen.contains("CLUSTER_ARN") { fail val_expected(p, "URI or CLUSTER_ARN") }
+    if val_triple(mut p, "CREATE", "EXTERNAL", "DATABASE") {
+        val_need(mut p, "IF")?
+        val_need(mut p, "NOT")?
+        val_need(mut p, "EXISTS")?
+    }
+}
+
+priv fn val_redshift_library(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, "LANGUAGE")?
+    val_need(mut p, "PLPYTHONU")?
+    val_need(mut p, "FROM")?
+    val_comment_value(mut p)?
+    let has_region = false
+    let auth = false
+    loop {
+        if !has_region && val_take(mut p, "REGION") {
+            has_region = true
+            let _ = val_take(mut p, "AS")
+            val_comment_value(mut p)?
+        } else if auth { break }
+        else if val_take(mut p, "IAM_ROLE") {
+            auth = true
+            val_copy_role(mut p)?
+        } else if val_take(mut p, "ACCESS_KEY_ID") {
+            auth = true
+            val_comment_value(mut p)?
+            val_need(mut p, "SECRET_ACCESS_KEY")?
+            val_comment_value(mut p)?
+            if val_take(mut p, "SESSION_TOKEN") { val_comment_value(mut p)? }
+        } else if val_take(mut p, "WITH") || val_matches(p, "CREDENTIALS") {
+            auth = true
+            val_need(mut p, "CREDENTIALS")?
+            let _ = val_take(mut p, "AS")
+            val_comment_value(mut p)?
+        } else { break }
+    }
+}
+
+priv fn val_redshift_model_options(mut p: ValParser, settings: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        let key = val_key(p).to_owned()
+        if settings && !(key is "S3_BUCKET" | "KMS_KEY_ID" | "S3_GARBAGE_COLLECT" | "MAX_CELLS" |
+            "MAX_RUNTIME" | "VPC_CONFIG" | "S3_PREFIX") { fail val_expected(p, "model setting") }
+        val_ident(mut p)?
+        if !settings && val_kind(p, "number") { val_ddl_number(mut p)? }
+        else if key is "MAX_CELLS" | "MAX_RUNTIME" { val_uint(mut p)? }
+        else if key == "S3_GARBAGE_COLLECT" {
+            if !val_take(mut p, "ON") { val_need(mut p, "OFF")? }
+        } else { val_comment_value(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_redshift_model(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    let training = val_take(mut p, "FROM")
+    if training {
+        if val_matches(p, "(") { val_query(mut p)? }
+        else if val_kind(p, "string") { val_comment_value(mut p)? }
+        else { val_name(mut p)? }
+        if val_take(mut p, "TARGET") { val_ident(mut p)? }
+    }
+    val_need(mut p, "FUNCTION")?
+    val_name(mut p)?
+    if val_matches(p, "(") {
+        val_function_params(mut p, false)?
+        val_need(mut p, "RETURNS")?
+        val_type(mut p)?
+    }
+    if !training {
+        val_need(mut p, "SAGEMAKER")?
+        val_comment_value(mut p)?
+    }
+    val_need(mut p, "IAM_ROLE")?
+    val_copy_role(mut p)?
+    if val_take(mut p, "AUTO") && !val_take(mut p, "ON") { val_need(mut p, "OFF")? }
+    if val_take(mut p, "MODEL_TYPE") { val_ident(mut p)? }
+    if val_take(mut p, "OBJECTIVE") { val_comment_value(mut p)? }
+    if val_take(mut p, "PREPROCESSORS") { val_comment_value(mut p)? }
+    if val_take(mut p, "HYPERPARAMETERS") {
+        val_need(mut p, "DEFAULT")?
+        if val_take(mut p, "EXCEPT") { val_redshift_model_options(mut p, false)? }
+    }
+    if val_take(mut p, "SETTINGS") { val_redshift_model_options(mut p, true)? }
+}

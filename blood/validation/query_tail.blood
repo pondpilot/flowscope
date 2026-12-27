@@ -1,0 +1,464 @@
+namespace flowscope
+
+priv fn val_query_tail(mut p: ValParser, context: ValQueryContext = .Statement, top: bool = false,
+    ties: bool = false) fails { ValError } {
+    if p.dialect == "oracle" { val_oracle_query_tail(mut p)?; return }
+    let start = p.i
+    let order = val_hinted_by(mut p, "ORDER")?
+    if order {
+        val_query_order(mut p)?
+        if p.dialect == "duckdb" { val_using_sample(mut p)? }
+        if p.dialect == "hive" && (val_key(p) is "CLUSTER" | "SORT" | "DISTRIBUTE") {
+            val_hive_order_distribution(mut p, start)?
+        }
+    }
+    if p.dialect == "clickhouse" {
+        if !order { let _ = val_take(mut p, "SHUFFLE") }
+        val_click_paging(mut p, top, ties, order)?
+        let _ = val_settings(mut p)?
+        return
+    }
+    if p.dialect == "exasol" { val_exasol_paging(mut p, order)?; return }
+    if p.dialect == "sqlite" {
+        if val_take(mut p, "LIMIT") {
+            if p.lint_extensions && (val_matches(p, "ALL") || val_has_pair(p, "(", "ALL")) {
+                val_lint_query_limit(mut p)?
+            } else { val_sqlite_limit(mut p)? }
+        }
+        return
+    }
+    if p.dialect == "bigquery" {
+        if val_take(mut p, "LIMIT") { val_bigquery_limit(mut p)? }
+        // Keep the SQLGlot row offset following an unaliased WITH OFFSET.
+        else if p.i >= 2 && p.t[p.i - 2].word("WITH") && p.t[p.i - 1].word("OFFSET") &&
+            val_take(mut p, "OFFSET") { val_expr(mut p)? }
+        else if p.lint_extensions && val_take(mut p, "OFFSET") { val_lint_offset_rows(mut p)? }
+        let _ = val_query_for(mut p)?
+        return
+    }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_query_tail(mut p)?; return }
+    if p.dialect == "trino" { val_trino_paging(mut p)?; return }
+    if p.dialect == "snowflake" { val_snow_paging(mut p, top)?; return }
+    if p.dialect == "redshift" && !p.lint_extensions { val_redshift_paging(mut p, top)?; return }
+    if p.dialect is "postgres" | "duckdb" {
+        val_paging_tail(mut p, order)?
+        return
+    }
+    if val_in_family(p, "mssql") {
+        val_mssql_query_tail(mut p, context, order, top)?
+        return
+    }
+    let offset = val_take(mut p, "OFFSET")
+    let skip = p.i
+    if offset { val_offset(mut p)? }
+    let rows = offset && p.i > skip + 1 && (p.t[p.i - 1].upper is "ROW" | "ROWS")
+    if val_take(mut p, "LIMIT") {
+        val_query_limit(mut p, offset)?
+    }
+    if p.dialect == "vertica" && val_take(mut p, "TIMESERIES") {
+        val_ident(mut p)?
+        val_need(mut p, "AS")?
+        val_query_string(mut p)?
+        val_need(mut p, "OVER")?
+        val_vertica_window(mut p, true)?
+    }
+    let _ = val_settings(mut p)?
+    if p.lint_extensions && (p.dialect is "ansi" | "athena" | "databricks" | "flink" | "hive" | "impala" |
+        "redshift" | "soql" | "teradata" | "vertica") && val_take(mut p, "FETCH") {
+        // Redshift's OFFSET ends at the expression. The ANSI form
+        // requires ROW(S) and Vertica only admits FETCH on its own.
+        let valid_offset = if p.dialect == "redshift" { !rows } else { rows && p.dialect != "vertica" }
+        if offset && !valid_offset {
+            fail val_expected(p, "a valid OFFSET clause before FETCH")
+        }
+        val_lint_fetch(mut p)?
+    } else if val_take(mut p, "FETCH") {
+        if !val_take(mut p, "FIRST") { let _ = val_take(mut p, "NEXT") }
+        if !val_take(mut p, "ROW") && !val_take(mut p, "ROWS") {
+            if dialect_family(p.dialect) is "db2" | "postgres" {
+                val_expr(mut p)?
+            } else if p.dialect == "generic" && val_kind(p, "word") && val_key(p).starts_with("@") &&
+                val_key(p).len() > 1 { p.i += 1 }
+            else { val_value(mut p)? }
+            let _ = val_take(mut p, "PERCENT")
+            if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+        }
+        if !val_take(mut p, "ONLY") { let _ = val_pair(mut p, "WITH", "TIES") }
+    }
+    let _ = val_query_for(mut p)?
+    match dialect_family(p.dialect) {
+        "mysql" => {
+            if val_pair(mut p, "LOCK", "IN") {
+                val_need(mut p, "SHARE")?
+                val_need(mut p, "MODE")?
+            }
+            if val_take(mut p, "INTO") {
+                let variable = val_key(p).starts_with("@")
+                val_into_targets(mut p)?
+                if variable && p.lint_extensions && (p.dialect is "doris" | "starrocks") {
+                    val_mysql_query_locks(mut p)?
+                }
+            }
+        },
+        "db2" => val_db2_isolation(mut p)?,
+        _ => (),
+    }
+    if p.dialect == "generic" && val_take(mut p, "FORMAT") { val_ident(mut p)? }
+}
+
+// Output options belong to the outer ClickHouse statement, after the
+// complete set or pipe. Each SELECT can also carry local SETTINGS.
+// FORMAT and the statement's SETTINGS may appear in either order.
+priv fn val_click_output(mut p: ValParser, settings: bool = false) fails { ValError } {
+    if val_pair(mut p, "INTO", "OUTFILE") {
+        val_query_string(mut p)?
+        let _ = val_take(mut p, "APPEND")
+        let _ = val_take(mut p, "TRUNCATE")
+        let _ = val_pair(mut p, "AND", "STDOUT")
+        if val_take(mut p, "COMPRESSION") {
+            val_query_string(mut p)?
+            if val_take(mut p, "LEVEL") {
+                if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+                if !val_kind(p, "number") { fail val_expected(p, "a compression level") }
+                p.i += 1
+            }
+        }
+    }
+    let seen = settings || val_settings(mut p)?
+    if val_take(mut p, "FORMAT") {
+        if val_kind(p, "string") { fail val_expected(p, "a format name") }
+        val_ident(mut p)?
+        if !seen { let _ = val_settings(mut p)? }
+    }
+}
+
+// GoogleSQL requires LIMIT before OFFSET and has no ROWS suffix.
+priv fn val_bigquery_limit(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "ALL") { val_expr(mut p)? }
+    if p.lint_extensions && val_take(mut p, ",") { val_lint_comma_count(mut p)?; return }
+    if val_take(mut p, "OFFSET") { val_expr(mut p)? }
+}
+
+// SQLite query and mutation limits use the same two-expression
+// grammar. OFFSET needs a leading LIMIT and never takes a ROWS suffix.
+priv fn val_sqlite_limit(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "ALL") { fail val_expected(p, "row count") }
+    val_expr(mut p)?
+    if val_take(mut p, ",") || val_take(mut p, "OFFSET") { val_expr(mut p)? }
+}
+
+// FETCH APPROXIMATE starts directly after ORDER BY. The ordinary FETCH
+// after OFFSET still belongs to the page, while a cursor FETCH can
+// start the next statement with no semicolon.
+priv fn val_mssql_paging(mut p: ValParser, fetch_only: bool = false) fails { ValError } {
+    if !fetch_only {
+        val_mssql_page_count(mut p)?
+        if !val_take(mut p, "FETCH") { return }
+    }
+    if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+    val_mssql_page_count(mut p)?
+    val_need(mut p, "ONLY")?
+}
+
+priv fn val_mssql_page_count(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "ROW" | "ROWS" | "ONLY" | "FETCH" | "TOP" | "?" { fail val_expected(p, "a row count") }
+    val_mssql_scalar(mut p)?
+    if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+}
+
+// Hive allows ORDER BY on either side of distribution. Check only the
+// current SELECT, ignoring the order used inside windows and subqueries.
+priv fn val_hive_order_distribution(mut p: ValParser, order: u64) fails { ValError } {
+    let i = order
+    while i > 0 {
+        i -= 1
+        if p.t[i].depth < p.t[order].depth { break }
+        if p.t[i].depth > p.t[order].depth { continue }
+        if p.t[i].upper is "SELECT" | "UNION" | "EXCEPT" | "INTERSECT" | ";" { break }
+        if (p.t[i].upper is "CLUSTER" | "DISTRIBUTE" | "SORT") && p.t[i + 1].word("BY") {
+            fail val_expected(p, "a single distribution clause")
+        }
+    }
+    val_distribute(mut p)?
+}
+
+// A comma-offset and an explicit OFFSET cannot specify the same bound.
+priv fn val_query_limit(mut p: ValParser, prior_offset: bool) fails { ValError } {
+    if val_lint_duck_argument(mut p)? { return }
+    let offset = prior_offset
+    if !val_take(mut p, "ALL") && !val_lint_group_all(mut p) {
+        if p.dialect is "duckdb" | "generic" { val_percent_limit(mut p)? }
+        else { val_expr(mut p)? }
+        if !offset && (dialect_family(p.dialect) is "generic" | "ansi" | "mysql" | "db2") &&
+            val_take(mut p, ",") {
+            offset = true
+            val_expr(mut p)?
+        }
+    }
+    if !offset && p.lint_extensions && p.dialect != "databricks" && val_take(mut p, ",") {
+        val_lint_comma_count(mut p)?
+        offset = true
+    }
+    if !offset && val_take(mut p, "OFFSET") {
+        val_offset(mut p)?
+        offset = true
+    }
+    if !offset && p.dialect == "generic" && val_take(mut p, "BY") {
+        val_expr_list(mut p)?
+        if val_take(mut p, "OFFSET") { val_offset(mut p)? }
+    }
+    if p.dialect == "vertica" && !offset && val_take(mut p, "OVER") { val_vertica_window(mut p, false)? }
+}
+
+// A per-partition LIMIT requires a partition key. TIMESERIES can use the
+// whole input but must order it by a timestamp.
+priv fn val_vertica_window(mut p: ValParser, timeseries: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if !timeseries || val_matches(p, "PARTITION") {
+        val_need(mut p, "PARTITION")?
+        val_need(mut p, "BY")?
+        val_expr_list(mut p)?
+    }
+    if timeseries || val_matches(p, "ORDER") {
+        val_need(mut p, "ORDER")?
+        val_need(mut p, "BY")?
+        val_order_list(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+// DuckDB and PostgreSQL accept FETCH and OFFSET in either order.
+// PostgreSQL also allows row locks on either side of the complete
+// paging clause. WITH TIES needs an ordering and cannot skip locked rows.
+priv fn val_paging_tail(mut p: ValParser, ordered: bool) fails { ValError } {
+    let postgres = p.dialect == "postgres"
+    let locks = postgres && val_matches(p, "FOR")
+    let skip = locks && val_query_for(mut p)?
+    let offset = val_take(mut p, "OFFSET")
+    if offset { val_offset(mut p)? }
+    let ties = false
+    if val_take(mut p, "LIMIT") { val_query_limit(mut p, offset)? }
+    else if val_take(mut p, "FETCH") {
+        if postgres && val_kind(p, "number") {
+            // SQLGlot normalizes a bare FETCH n ROW to FETCH FIRST n ROWS ONLY.
+            val_uint(mut p)?
+            if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+        } else {
+            if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+            if !(val_key(p) is "ROW" | "ROWS") {
+                // PostgreSQL limits unparenthesized counts to primaries.
+                if postgres { val_subexpr(mut p, 50)? } else { val_expr(mut p)? }
+            }
+            if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+            ties = postgres && val_pair(mut p, "WITH", "TIES")
+            if !ties { val_need(mut p, "ONLY")? }
+            else if !ordered { fail val_expected(p, "ORDER BY before WITH TIES") }
+        }
+        if !offset && val_take(mut p, "OFFSET") { val_offset(mut p)? }
+    }
+    if postgres && !locks { skip = val_query_for(mut p)? }
+    if ties && skip { fail val_error(p, "WITH TIES cannot be used with SKIP LOCKED") }
+}
+
+// Report whether any locking item has SKIP LOCKED.
+priv fn val_query_for(mut p: ValParser, cursor: bool = false) -> bool fails { ValError } {
+    if p.dialect == "bigquery" {
+        if val_matches(p, "FOR") {
+            if p.bigquery_definition { fail val_expected(p, "a definition without a lock mode") }
+            p.i += 1
+            val_need(mut p, "UPDATE")?
+        }
+        return false
+    }
+    // Databricks attaches FOR READ ONLY to its cursor declaration.
+    if val_in_family(p, "databricks") && val_has_pair(p, "FOR", "READ") { return false }
+    let skip = false
+    while val_take(mut p, "FOR") {
+        if p.dialect != "postgres" && val_take(mut p, "BROWSE") { break }
+        if p.dialect != "postgres" && (val_key(p) is "XML" | "JSON") {
+            val_for_output(mut p)?
+            break
+        }
+        if (dialect_family(p.dialect) is "db2" | "mssql" | "postgres") && (val_take(mut p, "READ") ||
+            p.dialect == "db2" && val_take(mut p, "FETCH")) {
+            val_need(mut p, "ONLY")?
+            break
+        }
+        if val_in_family(p, "mssql") {
+            val_need(mut p, "UPDATE")?
+            if val_take(mut p, "OF") {
+                loop {
+                    // SQLFluff parses the cursor suffix with the general
+                    // multipart reference grammar, including variables.
+                    if cursor && p.lint_extensions {
+                        val_ident(mut p)?
+                        while val_take(mut p, ".") {
+                            let _ = val_take(mut p, ".")
+                            val_ident(mut p)?
+                        }
+                    } else { let _ = val_mssql_search_column(mut p, true, false)? }
+                    if !val_take(mut p, ",") { break }
+                }
+            }
+            break
+        }
+        let postgres = val_in_family(p, "postgres") || p.dialect == "redshift" && p.lint_extensions
+        if postgres && val_pair(mut p, "NO", "KEY") { val_need(mut p, "UPDATE")? }
+        else if postgres && val_take(mut p, "KEY") { val_need(mut p, "SHARE")? }
+        else if !val_take(mut p, "UPDATE") && !val_take(mut p, "SHARE") {
+            fail val_expected(p, "one of UPDATE or SHARE")
+        }
+        if val_take(mut p, "OF") {
+            loop {
+                if (val_key(p) is "NOWAIT" | "WAIT" | "SKIP" | "FOR") ||
+                    val_has_pair(p, "ORDER", "BY") { fail val_expected(p, "a lock target") }
+                if p.dialect == "oracle" && !p.lint_extensions {
+                    val_oracle_identifier(mut p)?
+                    if val_take(mut p, ".") {
+                        val_oracle_identifier(mut p)?
+                        if val_take(mut p, ".") { val_oracle_identifier(mut p)? }
+                    }
+                } else { val_name(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        if val_has_pair(p, "SKIP", "LOCKED") { skip = true }
+        val_lock_wait(mut p)?
+        if p.dialect == "oracle" { break }
+    }
+    skip
+}
+
+priv fn val_lock_wait(mut p: ValParser) fails { ValError } {
+    if p.dialect == "oracle" && val_take(mut p, "WAIT") {
+        if val_take(mut p, "FOREVER") { return }
+        if p.lint_extensions && val_kind(p, "number") && p.t[p.i].text.contains(".") { p.i += 1; return }
+        val_uint(mut p)?
+        if val_key(p) is "SECONDS" | "MILLISECONDS" | "MICROSECONDS" { p.i += 1 }
+    } else if !val_take(mut p, "NOWAIT") { let _ = val_pair(mut p, "SKIP", "LOCKED") }
+}
+
+priv fn val_db2_isolation(mut p: ValParser) fails { ValError } {
+    // CTAS and view definitions own the materialization, check-option
+    // and row-change clauses following the query.
+    if val_next(p) is "DATA" | "NO" | "CHECK" | "LOCAL" | "CASCADED" | "ROW" { return }
+    if !val_take(mut p, "WITH") { return }
+    if val_take(mut p, "UR") || val_take(mut p, "CS") { return }
+    if !val_take(mut p, "RS") && !val_take(mut p, "RR") { fail val_expected(p, "UR, CS, RS or RR") }
+    if val_triple(mut p, "USE", "AND", "KEEP") {
+        if !val_take(mut p, "SHARE") && !val_take(mut p, "UPDATE") { val_need(mut p, "EXCLUSIVE")? }
+        val_need(mut p, "LOCKS")?
+    }
+}
+
+// A parenthesized SELECT begins the next T-SQL statement. Only a
+// literal argument belongs to PATH, RAW, ROOT or XMLSCHEMA.
+priv fn val_for_label(mut p: ValParser) fails { ValError } {
+    let mssql = val_in_family(p, "mssql")
+    if mssql && val_mssql_grouped_select(p) || !val_take(mut p, "(") { return }
+    if !mssql { val_literal_string(mut p)? }
+    else if p.lint_extensions { val_mssql_constant(mut p)? }
+    else { val_mssql_literal_string(mut p, "literal string")? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_for_mode(mut p: ValParser, xml: bool) -> bool fails { ValError } {
+    if val_take(mut p, "AUTO") { return true }
+    if !xml { return val_take(mut p, "PATH") }
+    if val_take(mut p, "EXPLICIT") { return true }
+    if !val_take(mut p, "PATH") && !val_take(mut p, "RAW") { return false }
+    val_for_label(mut p)?
+    true
+}
+
+// An unqualified XML option can have a second word (BINARY BASE64,
+// ELEMENTS ABSENT). Before an adjacent statement SQL Server attempts
+// that suffix first, including an identifier such as RECEIVE or THROW.
+priv fn val_mssql_xml_suffix(p: ValParser) -> bool {
+    if val_matches(p, "THROW") {
+        return !val_next(p).starts_with("@") && !(p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number")
+    }
+    val_has_pair(p, "SEND", "ON") || val_has_pair(p, "RECEIVE", "(") ||
+        val_mssql_clause_start(p, false)
+}
+
+priv fn val_for_output(mut p: ValParser) fails { ValError } {
+    let xml = val_take(mut p, "XML")
+    if !xml { val_need(mut p, "JSON")? }
+    let mssql = val_in_family(p, "mssql")
+    let lint = mssql && p.lint_extensions
+    let start = p.i
+    let mode = val_for_mode(mut p, xml)?
+    if !mode && !lint {
+        if xml { fail ValError { text: "Expected FOR XML [RAW | AUTO | EXPLICIT | PATH ]" } }
+        fail ValError { text: "Expected FOR JSON [AUTO | PATH ]" }
+    }
+    // SQLFluff uses a delimited list of modes and directives. Native
+    // SQL Server requires one leading mode and distinct directives.
+    let seen = Set.new<str>()
+    let first = !mode
+    while first || val_take(mut p, ",") {
+        first = false
+        let key = val_key(p)
+        if lint && (!xml || key == val_at(p.t, start) ||
+            (key is "AUTO" | "RAW") && (val_at(p.t, start) is "AUTO" | "RAW")) && val_for_mode(mut p, xml)? {
+            continue
+        }
+        if mssql && !lint {
+            if !seen.insert(val_key(p).to_owned()) { fail val_error(p, "Duplicate FOR option") }
+            if !xml && seen.contains("ROOT") && seen.contains("WITHOUT_ARRAY_WRAPPER") {
+                fail val_error(p, "FOR JSON ROOT and WITHOUT_ARRAY_WRAPPER are mutually exclusive")
+            }
+        }
+        let option = p.i
+        if val_take(mut p, "ROOT") || xml && val_take(mut p, "XMLSCHEMA") {
+            val_for_label(mut p)?
+        } else if xml {
+            if val_take(mut p, "BINARY") { val_need(mut p, "BASE64")? }
+            else if val_take(mut p, "ELEMENTS") {
+                if !val_take(mut p, "XSINIL") { let _ = val_take(mut p, "ABSENT") }
+            } else if !val_take(mut p, "TYPE") && !val_take(mut p, "XMLDATA") {
+                fail val_expected(p, "a FOR XML option")
+            }
+        } else if !val_take(mut p, "INCLUDE_NULL_VALUES") {
+            val_need(mut p, "WITHOUT_ARRAY_WRAPPER")?
+        }
+        if mssql && !lint && xml && p.i == option + 1 && val_mssql_xml_suffix(p) {
+            fail val_expected(p, "a separator after a FOR XML option")
+        }
+    }
+}
+
+// OFFSET precedes the single LIMIT or FETCH clause in Trino.
+priv fn val_trino_paging(mut p: ValParser) fails { ValError } {
+    let offset = val_take(mut p, "OFFSET")
+    if offset {
+        val_trino_row_count(mut p)?
+        if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+    }
+    if val_take(mut p, "LIMIT") {
+        if p.lint_extensions { val_lint_query_limit(mut p, offset)? }
+        else if !val_take(mut p, "ALL") { val_trino_row_count(mut p)? }
+    } else if val_take(mut p, "FETCH") {
+        if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+        if (p.lint_extensions && offset) || !(val_key(p) is "ROW" | "ROWS") { val_trino_row_count(mut p)? }
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+        if !val_take(mut p, "ONLY") {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "TIES")?
+        }
+    }
+}
+
+priv fn val_trino_row_count(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { val_lint_row_count(mut p)?; return }
+    if !val_take(mut p, "?") { val_trino_integer(mut p, "an integer row count or ?")? }
+}
+
+// EXPLAIN alone is also an ordinary ClickHouse column name.
+priv fn val_click_explain_start(t: [Token], at: u64) -> bool {
+    (val_at(t, at + 1) is "SELECT" | "WITH" | "FROM" | "AST" | "PLAN" | "SYNTAX" |
+        "PIPELINE" | "ESTIMATE" | "ANALYZE" | "WHATIF" | "CURRENT" | "QUERY" | "TABLE") ||
+        val_at(t, at + 2) == "=" || val_at(t, at + 1) == "(" &&
+        (val_at(t, at + 2) is "SELECT" | "WITH" | "FROM" | "EXPLAIN" | "(")
+}

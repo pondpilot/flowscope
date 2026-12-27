@@ -1,0 +1,56 @@
+namespace flowscope
+
+// A lone arrow expression in a DuckDB or Trino call can be JSON
+// extraction. Only a comma-delimited argument list or DuckDB COLUMNS
+// selects the arrow-lambda grammar in that position.
+priv fn rf_json_arrow(t: Vec<Token>, first: u64, arrow: u64, dialect: str) -> bool {
+    if !(dialect is "duckdb" | "trino") || first < 1 || t[first - 1].text != "(" { return false }
+    if dialect == "duckdb" && first > 1 && t[first - 2].word("COLUMNS") { return false }
+    let depth = t[arrow].depth
+    let brackets: u64 = 0
+    for i in arrow + 1..t.len() {
+        if t[i].depth < depth { break }
+        if t[i].depth == depth && !rf_bracketed(t[i], mut brackets, dialect) && t[i].text == "," { return false }
+    }
+    true
+}
+
+// Parameter tuples and typed Snowflake parameters share a declaration
+// grammar. Only parameter names, never components of types, enter scope.
+priv fn rf_lambda_parameters(t: Vec<Token>, first: u64, separator: u64, dialect: str) -> Vec<str> {
+    if first >= separator { return [] }
+    let start = first
+    let stop = separator
+    if t[separator].text == "->" && rf_json_arrow(t, first, separator, dialect) { return [] }
+    if t[start].text == "(" && t[separator - 1].text == ")" {
+        start += 1
+        stop -= 1
+    } else if dialect != "snowflake" && t[separator].text == "->" && start + 1 != stop { return [] }
+    let p = ValParser { t: t.view_of()[..stop], i: start, sql: "", dialect }
+    let names: Vec<str> = []
+    while p.i < stop {
+        if !t[p.i].ident() { return [] }
+        names.push(rf_key(t[p.i], dialect))
+        p.i += 1
+        if p.i < stop && t[p.i].text != "," && dialect == "snowflake" {
+            if (try val_type(mut p)).is_err() { return [] }
+        }
+        if p.i < stop && !val_take(mut p, ",") { return [] }
+    }
+    move names
+}
+
+// SQLFluff adds arrow parameters to the SELECT's standalone names when
+// a FROM clause exists. Resolve these before visiting the first column.
+// A top-level JSON operator, unlike an argument, has no such binding.
+priv fn rf_lambda_columns(t: Vec<Token>, start: u64, end: u64, dialect: str, mut names: Set<str>) {
+    if !(dialect is "athena" | "databricks" | "duckdb" | "snowflake" | "sparksql" | "trino") { return }
+    for i in start + 1..end {
+        if t[i].text != "->" || t[i].depth <= t[start].depth { continue }
+        let first = i
+        while first > start && !(t[first - 1].depth < t[i].depth ||
+            t[first - 1].depth == t[i].depth && (t[first - 1].text is "," | "->")) { first -= 1 }
+        if first <= start || !(t[first - 1].text is "(" | ",") { continue }
+        for name in move rf_lambda_parameters(t, first, i, dialect) { let _ = names.insert(name) }
+    }
+}

@@ -1,0 +1,141 @@
+namespace flowscope
+
+priv fn val_mysql_id_list(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        let _ = val_mysql_ulong(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// REWRITE_DB consumes pairs, DO_TABLE and IGNORE_TABLE require schema
+// qualifiers, and wildcard rules contain literal patterns. Empty lists
+// clear an existing filter for this channel.
+priv fn val_mysql_replica_filter(mut p: ValParser) fails { ValError } {
+    let option = p.i
+    if !(val_key(p) is "REPLICATE_DO_DB" | "REPLICATE_IGNORE_DB" | "REPLICATE_DO_TABLE" |
+        "REPLICATE_IGNORE_TABLE" | "REPLICATE_WILD_DO_TABLE" | "REPLICATE_WILD_IGNORE_TABLE" |
+        "REPLICATE_REWRITE_DB") { fail val_expected(p, "replication filter") }
+    p.i += 1
+    val_need(mut p, "=")?
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        match val_at(p.t, option) {
+            "REPLICATE_REWRITE_DB" => {
+                val_need(mut p, "(")?
+                val_mysql_identifier(mut p)?
+                val_need(mut p, ",")?
+                val_mysql_identifier(mut p)?
+                val_need(mut p, ")")?
+            },
+            "REPLICATE_DO_TABLE" | "REPLICATE_IGNORE_TABLE" => {
+                val_mysql_identifier(mut p)?
+                val_need(mut p, ".")?
+                val_mysql_identifier(mut p, true)?
+            },
+            "REPLICATE_WILD_DO_TABLE" | "REPLICATE_WILD_IGNORE_TABLE" => {
+                if !val_plain_literal(p) || !p.t[p.i].text.contains(".") { fail val_expected(p, "a database.table pattern") }
+                p.i += 1
+            },
+            _ => val_mysql_identifier(mut p)?,
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Log positions and heartbeat periods take decimal numbers, unlike
+// ulong_num options which also permit hexadecimal input.
+priv fn val_mysql_replica_decimal(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" { let _ = val_take(mut p, "+") }
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).starts_with("0B") {
+        fail val_expected(p, "a decimal number")
+    }
+    p.i += 1
+}
+
+priv fn val_mysql_source_option(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "replication source option") }
+    p.i += 1
+    val_need(mut p, "=")?
+    let mysql = p.dialect == "mysql"
+    let key = val_at(p.t, start)
+    // MySQL permits the old and new option prefixes with either header.
+    if key.starts_with("MASTER_") || mysql && key.starts_with("SOURCE_") {
+        match key[7..] {
+            "HOST" | "USER" | "PASSWORD" | "LOG_FILE" | "SSL_CA" | "SSL_CAPATH" | "SSL_CERT" |
+            "SSL_CIPHER" | "SSL_KEY" | "SSL_CRL" | "SSL_CRLPATH" => val_ddl_quoted(mut p)?,
+            "LOG_POS" | "HEARTBEAT_PERIOD" => val_mysql_replica_decimal(mut p)?,
+            "DELAY" => {
+                if val_mysql_ulong(mut p)? > 2147483647 { fail val_error(p, "Replication delay exceeds 2147483647") }
+            },
+            "PORT" | "CONNECT_RETRY" | "SSL" | "SSL_VERIFY_SERVER_CERT" => {
+                let _ = val_mysql_ulong(mut p)?
+            },
+            "AUTO_POSITION" | "RETRY_COUNT" | "ZSTD_COMPRESSION_LEVEL" if mysql => {
+                let _ = val_mysql_ulong(mut p)?
+            },
+            "BIND" | "TLS_VERSION" | "PUBLIC_KEY_PATH" | "COMPRESSION_ALGORITHMS" if mysql => val_ddl_quoted(mut p)?,
+            "TLS_CIPHERSUITES" if mysql => { if !val_take(mut p, "NULL") { val_ddl_quoted(mut p)? } },
+            "CONNECTION_AUTO_FAILOVER" if mysql && key.starts_with("SOURCE_") => val_mysql_bounded_uint(mut p, 1)?,
+            "USE_GTID" if !mysql => {
+                if !(val_key(p) is "SLAVE_POS" | "REPLICA_POS" | "CURRENT_POS" | "NO") {
+                    fail val_expected(p, "a GTID position or NO")
+                }
+                p.i += 1
+            },
+            "DEMOTE_TO_SLAVE" | "DEMOTE_TO_REPLICA" if !mysql => {
+                if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { val_uint(mut p)? }
+            },
+            _ => { p.i = start; fail val_expected(p, "replication source option") },
+        }
+        return
+    }
+    match key {
+        "RELAY_LOG_FILE" => val_ddl_quoted(mut p)?,
+        "RELAY_LOG_POS" => { let _ = val_mysql_ulong(mut p)? },
+        "IGNORE_SERVER_IDS" => val_mysql_id_list(mut p)?,
+        "DO_DOMAIN_IDS" | "IGNORE_DOMAIN_IDS" if !mysql => val_mysql_id_list(mut p)?,
+        "NETWORK_NAMESPACE" if mysql => val_ddl_quoted(mut p)?,
+        "GET_MASTER_PUBLIC_KEY" | "GET_SOURCE_PUBLIC_KEY" if mysql => { let _ = val_mysql_ulong(mut p)? },
+        "REQUIRE_ROW_FORMAT" if mysql => {
+            if val_mysql_ulong(mut p)? > 1 { fail val_error(p, "REQUIRE_ROW_FORMAT must be 0 or 1") }
+        },
+        "GTID_ONLY" if mysql => val_mysql_bounded_uint(mut p, 1)?,
+        "PRIVILEGE_CHECKS_USER" if mysql => {
+            if val_matches(p, "CURRENT_USER") { fail val_expected(p, "account name or NULL") }
+            if !val_take(mut p, "NULL") { val_ddl_mysql_account(mut p)? }
+        },
+        "REQUIRE_TABLE_PRIMARY_KEY_CHECK" if mysql => {
+            if !(val_key(p) is "ON" | "OFF" | "STREAM" | "GENERATE") {
+                fail val_expected(p, "ON, OFF, STREAM or GENERATE")
+            }
+            p.i += 1
+        },
+        "ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS" if mysql => {
+            if !val_take(mut p, "OFF") && !val_take(mut p, "LOCAL") { val_ddl_quoted(mut p)? }
+        },
+        _ => { p.i = start; fail val_expected(p, "replication source option") },
+    }
+}
+
+priv fn val_mysql_change(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let replication = p.dialect == "mysql" && val_take(mut p, "REPLICATION")
+    let named = false
+    if replication && val_take(mut p, "FILTER") {
+        val_mysql_replica_filter(mut p)?
+        while val_take(mut p, ",") { val_mysql_replica_filter(mut p)? }
+    } else {
+        if replication { val_need(mut p, "SOURCE")? } else { val_need(mut p, "MASTER")? }
+        named = val_mariadb_connection(mut p)
+        val_need(mut p, "TO")?
+        val_mysql_source_option(mut p)?
+        while val_take(mut p, ",") { val_mysql_source_option(mut p)? }
+    }
+    val_mysql_channel(mut p, named)?
+}

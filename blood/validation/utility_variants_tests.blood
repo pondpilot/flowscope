@@ -1,0 +1,104 @@
+namespace flowscope
+
+test "ClickHouse REPLACE TEMPORARY shares table definitions without admitting other object kinds" {
+    let rows = parse_sql_with_dialect("REPLACE TEMPORARY TABLE dst AS SELECT n FROM s; REPLACE TEMPORARY TABLE t(n Int32)", "clickhouse")?
+    assert rows.len() == 2 && rows[0].kind == "CREATE_TABLE_AS" && rows[1].kind == "CREATE_TABLE"
+    check_val_error("REPLACE TEMPORARY VIEW v AS SELECT 1", "clickhouse", "TABLE, found: VIEW")
+    check_val_error("REPLACE TEMPORARY TABLE t AS SELECT * FROM", "clickhouse", "identifier, found: EOF")
+    check_val_error("REPLACE TEMPORARY TABLE t AS SELECT 1", "postgres", "Unsupported statement REPLACE")
+}
+
+test "Trino prepared statements distinguish names from immediate SQL and reject aliases" {
+    check_utility("EXECUTE immediate USING 1; EXECUTE \"my stmt\" USING 1 + 2, 'a', CAST(NULL AS VARCHAR)", "trino")?
+    check_utility("EXECUTE IMMEDIATE 'SELECT ?' USING 42; EXECUTE immediate", "trino")?
+    check_utility("EXECUTE p USING 1, 'a'", "presto")?
+    check_val_error("EXECUTE", "trino", "prepared statement name, found: EOF")
+    check_val_error("EXECUTE 123", "trino", "prepared statement name, found: 123")
+    check_val_error("EXECUTE 'p'", "trino", "prepared statement name, found: 'p'")
+    check_val_error("EXECUTE p USING", "trino", "an expression, found: EOF")
+    check_val_error("EXECUTE p USING 1,, 2", "trino", "an expression, found: ,")
+    check_val_error("EXECUTE p USING 1 AS x", "trino", "end of statement, found: AS")
+    check_val_error("EXECUTE p USING 1 FROM t", "trino", "end of statement, found: FROM")
+    check_val_error("EXECUTE p FOO BAR", "trino", "end of statement, found: FOO")
+    check_val_error("EXECUTE IMMEDIATE 'SELECT ?' USING 1", "presto", "end of statement, found: 'SELECT ?'")
+    check_val_error("EXECUTE IMMEDIATE 'SELECT ?' USING 1,", "trino", "an expression, found: EOF")
+}
+
+test "SET without a value and TABLE queries stay scoped to their supporting dialects" {
+    check_utility("SET; SET SESSION x = 1", "generic")?
+    check_val_error("SET", "postgres", "identifier, found: EOF")
+    let rows = parse_sql_with_dialect("TABLE t; TABLE db.u ORDER BY id; TABLE a UNION ALL TABLE b", "sparksql")?
+    assert rows.len() == 3 && rows[0].kind == "SELECT" && rows[1].kind == "SELECT" && rows[2].kind == "UNION"
+    check_utility("TABLE db.t", "databricks")?
+    check_val_error("TABLE", "databricks", "identifier, found: EOF")
+}
+
+test "BigQuery LOAD DATA treats TABLE as a target unless preceded by TEMP" {
+    check_utility("LOAD DATA INTO TABLE FROM FILES(format='CSV')", "bigquery")?
+    check_utility("LOAD DATA INTO TEMP TABLE ds.t FROM FILES(format='AVRO', uris=['gs://bucket/input'])", "bigquery")?
+    check_val_error("LOAD DATA INTO TABLE ds.t FROM FILES(format='AVRO', uris=['gs://bucket/input'])", "bigquery", "FROM, found: ds")
+    check_val_error("LOAD DATA INTO FROM FILES(format='CSV')", "bigquery", "target table, found: FROM")
+    check_val_error("LOAD DATA INTO TEMP TABLE FROM FILES(format='CSV')", "bigquery", "target table, found: FROM")
+    check_val_error("LOAD DATA INTO TEMP ds.t FROM FILES(format='CSV')", "bigquery", "TABLE, found: ds")
+}
+
+test "Snowflake packages and stage paths validate the object name and the path parameter" {
+    check_utility("DESCRIBE APPLICATION PACKAGE db.pkg; DESC APPLICATION PACKAGE p", "snowflake")?
+    check_utility(r"COPY INTO dest FROM @src/path/$FILENAME FILE_FORMAT=sch.my_format", "snowflake")?
+    check_val_error("DESC APPLICATION PACKAGE", "snowflake", "identifier, found: EOF")
+    check_val_error("COPY INTO dest FROM @src/path/ FILE_FORMAT=", "snowflake", "identifier, found: EOF")
+}
+
+test "Trino SHOW patterns require a quoted one-character escape" {
+    check_utility("SHOW TABLES IN db LIKE 't!_%' ESCAPE '!'", "presto")?
+    check_utility("SHOW SCHEMAS FROM catalog LIKE 'sales%'; SHOW FUNCTIONS LIKE 't%'", "trino")?
+    check_utility("SHOW TABLES '*myregex*'; SHOW TABLES IN sampledb '*myregex*'", "athena")?
+    check_val_error("SHOW TABLES IN sampledb '*myregex*'", "trino", "end of statement")
+    check_val_error("SHOW TABLES LIKE 't%' ESCAPE 'ab'", "presto", "Expect a char")
+    check_val_error("SHOW TABLES LIKE 't%' ESCAPE", "trino", "escape character, found: EOF")
+}
+
+test "DuckDB extensions, attachment options and checkpoint names stay dialect scoped" {
+    check_utility("CONNECT qk; DISCONNECT; CONNECT 'quack:localhost'; DISCONNECT", "duckdb")?
+    check_utility("CONNECT \"remote db\"; SELECT connect, disconnect FROM t", "duckdb")?
+    check_utility("CONNECT; CONNECT LOCAL; DISCONNECT", "duckdb")?
+    check_val_error("CONNECT TO", "duckdb", "EXTERNAL, found: EOF")
+    check_val_error("CONNECT NULL", "duckdb", "identifier, found: NULL")
+    check_val_error("DISCONNECT remote", "duckdb", "end of statement, found: remote")
+    check_val_error("CONNECT qk", "sqlite", "an SQL statement, found: CONNECT")
+    check_utility("FORCE INSTALL spatial FROM 'https://host' VERSION latest; LOAD spatial; CHECKPOINT; FORCE CHECKPOINT db", "duckdb")?
+    check_utility("ATTACH OR REPLACE 'data.db' AS d (TYPE postgres, SCHEMA 'public', READ_ONLY); ATTACH getenv('DB') AS src", "duckdb")?
+    check_utility("ATTACH 'data.db' (RECOVERY_MODE no_wal_writes, BLOCK_SIZE 16384); DESCRIBE ALL TABLES; DESCRIBE", "duckdb")?
+    check_utility("CHECKPOINT; SELECT 1", "postgres")?
+    check_val_error("FORCE INSTALL httpfs VERSION", "duckdb", "identifier, found: EOF")
+    check_val_error("ATTACH 'f' (BLOCK_SIZE -1)", "duckdb", "literal int, found: -")
+    check_val_error("ATTACH 'f' (RECOVERY_MODE unsafe)", "duckdb", "recovery mode, found: unsafe")
+    check_val_error("CHECKPOINT db", "postgres", "end of statement, found: db")
+}
+
+test "Redshift policy bindings distinguish RLS subjects from masked columns" {
+    check_utility("ATTACH MASKING POLICY mask ON t (person.name) USING (given_name, surname) TO ROLE analyst PRIORITY 10", "redshift")?
+    check_utility("DETACH MASKING POLICY mask ON d.s.t (id) FROM PUBLIC; ATTACH RLS POLICY r ON t TO ROLE a, ROLE b", "redshift")?
+    check_val_error("ATTACH MASKING POLICY mask ON t TO PUBLIC", "redshift", "(, found: TO")
+    check_val_error("DETACH MASKING POLICY mask ON t (id) TO PUBLIC", "redshift", "FROM, found: TO")
+    check_val_error("ATTACH RLS POLICY r ON t TO ROLE", "redshift", "identifier, found: EOF")
+}
+
+test "Delta restore requires a version number or timestamp expression" {
+    check_utility("RESTORE TABLE employee TO TIMESTAMP AS OF current_timestamp() - INTERVAL '1' HOUR", "databricks")?
+    check_utility("RESTORE IDENTIFIER('employee') VERSION AS OF 3; CACHE TABLE employee; UNCACHE TABLE employee", "databricks")?
+    check_utility("RESTORE TABLE default.t TO VERSION AS OF 7; VACUUM default.t RETAIN 168 HOURS DRY RUN", "sparksql")?
+    check_val_error("RESTORE TABLE t TO VERSION AS OF", "databricks", "literal int, found: EOF")
+    check_val_error("RESTORE TABLE t TO TIMESTAMP OF '2020'", "sparksql", "AS, found: OF")
+    check_val_error("VACUUM t RETAIN 100", "databricks", "HOURS, found: EOF")
+}
+
+test "MySQL routine variables share parameter type modifiers and DO validates its expressions" {
+    check_utility("CREATE PROCEDURE p() BEGIN DECLARE v CHAR CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT 'x'; DO f(v); END", "mysql")?
+    check_utility("DO SLEEP(1), schema_name.f(2); DROP PREPARE stmt", "mysql")?
+    check_utility("FETCH GROUP NEXT ROW; CREATE DEFINER=CURRENT_ROLE() PROCEDURE p() SELECT 1", "mariadb")?
+    check_val_error("DO SLEEP(1),", "mysql", "an expression, found: EOF")
+    check_val_error("DROP PREPARE", "mariadb", "identifier, found: EOF")
+    check_val_error("FETCH GROUP NEXT", "mariadb", "ROW, found: EOF")
+    check_val_error("CREATE TRIGGER tr AFTER DELETE ON src FOR EACH ROW BEGIN INSERT INTO dst; END", "mysql", "query body, found: ;")
+}

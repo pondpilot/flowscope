@@ -34,6 +34,33 @@ test "ANSI retries drop only the extra comma or merge a national string" {
     assert national[5].text == "N'c'"
 }
 
+test "comma recovery is scoped to the current SELECT list" {
+    for dialect in ["duckdb", "generic", "ansi", "postgres"] {
+        check_val_accept("SELECT a, b, FROM t", dialect)
+        check_val_error("SELECT a, b,, FROM t", dialect, "an expression, found: ,")
+        check_val_error("SELECT a, b, /* missing */ ,FROM t", dialect, "an expression, found: ,")
+    }
+    for sql in [
+        "CREATE STATISTICS s ON x, FROM t",
+        "SELECT 1; CREATE STATISTICS s ON x, FROM t",
+        "UPDATE t SET x = 1, FROM src",
+        "UPDATE t SET x = (SELECT v FROM other), FROM src",
+        "SELECT a FROM t, FROM src",
+    ] {
+        let tokens = lex(sql, "postgres")
+        assert val_rewrite(sql, tokens, "postgres", .Comma).is_empty()
+        assert (try val_parse_document(sql, tokens, "postgres")).is_err()
+    }
+    let ddl = "CREATE STATISTICS s ON x, y FROM t"
+    assert (try val_parse_document(ddl, lex(ddl, "postgres"), "postgres")).is_ok()
+    check_val_accept("SELECT (SELECT a, FROM inner_t), FROM outer_t", "ansi")
+    check_val_accept("SELECT x IS DISTINCT FROM y, FROM t", "postgres")
+    let cte = "WITH q AS (SELECT id FROM t), FROM q SELECT id"
+    assert val_rewrite(cte, lex(cte, "clickhouse"), "clickhouse", .Comma).is_empty()
+    assert (try parse_sql_with_dialect("SELECT * FROM ($cte)", "clickhouse")).is_err()
+    check_val_accept("WITH q AS (SELECT id, FROM t) FROM q SELECT id", "clickhouse")
+}
+
 test "comma recovery respects adjacent identifier bytes" {
     let sql = "SELECT ARRAY[x,from] AS a FROM t"
     let tokens = val_test_retry(sql, "duckdb")
@@ -53,6 +80,10 @@ test "BigQuery raw quote repair realigns following tokens including UTF-8" {
     assert mixed[1].text == "r'café''s \\\"label'"
     assert unicode[mixed[3].start..mixed[3].end] == "x"
     assert mixed[5].end == unicode.len()
+    let adjacent = "SELECT 'a''b', r\"foo\\\"bar\""
+    let retry = val_raw_tokens(adjacent, 11)
+    assert retry.len() == 5 && retry[1].text == "'a'" && retry[2].text == "'b'"
+    assert retry[4].text == "r'foo\\\"bar'" && retry[4].end == 11 + adjacent.len()
 }
 
 test "Generic fallback re-lexes PostgreSQL operators in the statement slice" {
@@ -111,7 +142,7 @@ test "transaction modifiers and escaped COPY data preserve parser boundaries" {
     let ranges: Vec<Span> = []
     let tsql = "BEGIN TRY; SELECT 1; END TRY; BEGIN CATCH; SELECT 2; END CATCH;"
     assert (try val_parse_ranges(tsql, lex(tsql, "mssql"), "mssql", mut ranges)).is_ok()
-    assert ranges.len() == 6 && ranges[2] == Span { start: 6, end: 8 }
+    assert ranges == [Span { start: 0, end: 17 }]
     let copy = r"COPY t FROM STDIN; '\.'; \\.; \.; SELECT 2;"
     let tokens = lex(copy, "postgres")
     assert (try val_parse_ranges(copy, tokens, "postgres", mut ranges)).is_ok()
@@ -131,16 +162,27 @@ test "relexing a retry keeps an unfinished block comment visible" {
     }
 }
 
-test "TABLE set operands consume three tokens including lookahead" {
+test "TABLE operands end at the qualified name before set operators and delimiters" {
     check_val_accept("SELECT 1 UNION TABLE s.tbl", "generic")
     check_val_error("SELECT 1 UNION TABLE 'quoted'", "generic", "Expected: Table name, found: 'quoted'")
-    check_val_error("SELECT 1 UNION TABLE a.b.c", "generic", "end of statement, found: .")
-    check_val_error("SELECT 1 UNION TABLE foo; SELECT * FROM other;", "generic", "end of statement, found: *")
+    check_val_accept("SELECT 1 UNION TABLE a.b.c", "generic")
+    check_val_error("SELECT 1 UNION TABLE a.b.", "generic", "identifier, found: EOF")
+    let batch = parse_sql_with_dialect("SELECT 1 UNION TABLE foo; SELECT * FROM other;", "generic")?
+    assert batch.len() == 2 && batch[0].kind == "UNION" && batch[1].kind == "SELECT"
+    check_val_error("SELECT 1 UNION TABLE foo; SELECT * FROM", "generic", "identifier, found: EOF")
+    check_val_error("TABLE foo extra words", "generic", "end of statement, found: extra")
+    check_val_error("TABLE foo *", "generic", "end of statement, found: *")
+    check_val_error("TABLE t", "mssql", "an SQL statement, found: TABLE")
+    for dialect in ["generic", "redshift", "postgres", "mysql", "trino", "duckdb"] {
+        let stmts = parse_sql_with_dialect("TABLE t UNION ALL TABLE u ORDER BY x LIMIT 1; INSERT INTO dst (TABLE src)", dialect)?
+        assert stmts.len() == 2 && stmts[0].kind == "UNION" && stmts[1].kind == "INSERT"
+    }
+    check_val_accept("INSERT INTO dst (table, id) VALUES (1, 2)", "generic")
 }
 
 test "successful retries identify the effective dialect" {
     let ranges: Vec<Span> = []
-    let sql = "SELECT data ? 'p' FROM values(1) v"
+    let sql = "SELECT data ? 'p' FROM (VALUES (1)) v"
     let (retry, dialect) = val_parse_ranges_with_dialect(sql, lex(sql, "generic"), "generic", mut ranges) ?? ([], "")
     assert !retry.is_empty() && dialect == "postgres"
     let native = "SELECT id::int FROM values(1) v"

@@ -1,0 +1,170 @@
+namespace flowscope
+
+priv fn val_redshift_policy_binding(mut p: ValParser) fails { ValError } {
+    let attach = val_matches(p, "ATTACH")
+    let masking = val_next_is(p, "MASKING")
+    p.i += 2
+    val_need(mut p, "POLICY")?
+    val_name(mut p)?
+    val_need(mut p, "ON")?
+    if !masking { let _ = val_take(mut p, "TABLE") }
+    val_name(mut p)?
+    if masking {
+        val_need(mut p, "(")?
+        val_ddl_name_list(mut p)?
+        val_need(mut p, ")")?
+        if attach && val_take(mut p, "USING") {
+            val_need(mut p, "(")?
+            val_ddl_name_list(mut p)?
+            val_need(mut p, ")")?
+        }
+    }
+    val_need(mut p, val_choice(attach, "TO", "FROM"))?
+    loop {
+        let _ = val_take(mut p, "ROLE")
+        val_ident(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    if masking && attach && val_take(mut p, "PRIORITY") { val_uint(mut p)? }
+}
+
+// Return false when the common privilege grammar should parse this action.
+priv fn val_dialect_privilege(mut p: ValParser) -> bool fails { ValError } {
+    match dialect_family(p.dialect) {
+        "postgres" => {
+            if val_key(p) is "TEMP" | "MAINTAIN" | "SET" { p.i += 1 }
+            else if p.dialect == "materialize" && (val_key(p) is "CREATEDB" | "CREATEROLE" | "CREATECLUSTER") {
+                p.i += 1
+            } else { return val_pair(mut p, "ALTER", "SYSTEM") }
+        },
+        "mysql" => {
+            if val_key(p) is "ALTER" | "EVENT" | "FILE" | "INDEX" | "PROCESS" | "PROXY" |
+                "RELOAD" | "SHUTDOWN" | "SUPER" { p.i += 1 }
+            else {
+                return val_pair(mut p, "CREATE", "VIEW") || val_pair(mut p, "CREATE", "ROUTINE") ||
+                    val_pair(mut p, "SHOW", "VIEW") || val_pair(mut p, "SHOW", "DATABASES") ||
+                    val_pair(mut p, "LOCK", "TABLES") || val_pair(mut p, "GRANT", "OPTION") ||
+                    val_pair(mut p, "REPLICATION", "CLIENT") || val_pair(mut p, "REPLICATION", "SLAVE") ||
+                    val_triple(mut p, "CREATE", "TEMPORARY", "TABLES")
+            }
+        },
+        "bigquery" => {
+            if !val_take(mut p, "SELECT") { val_bigquery_identifier(mut p)? }
+            if val_take(mut p, "(") {
+                val_bigquery_path(mut p)?
+                while val_take(mut p, ",") { val_bigquery_path(mut p)? }
+                val_need(mut p, ")")?
+            }
+        },
+        "exasol" => {
+            if val_key(p) is "IMPERSONATION" | "ACCESS" { p.i += 1 }
+            else if val_take(mut p, "CONNECTION") { val_name(mut p)? }
+            else { return val_triple(mut p, "SELECT", "ANY", "TABLE") }
+        },
+        "oracle" => {
+            if val_key(p) is "CREATE" | "ALTER" | "DROP" {
+                let action = p.i
+                p.i += 1
+                let _ = val_take(mut p, "ANY")
+                if val_key(p) is "SESSION" | "TABLESPACE" | "TABLE" | "VIEW" | "PROCEDURE" |
+                    "SEQUENCE" | "TRIGGER" | "ROLE" | "USER" | "INDEX" | "DIRECTORY" { p.i += 1 }
+                else if !val_pair(mut p, "MATERIALIZED", "VIEW") { p.i = action; return false }
+            } else {
+                return val_pair(mut p, "INHERIT", "PRIVILEGES") || val_pair(mut p, "QUERY", "REWRITE") ||
+                    val_triple(mut p, "GLOBAL", "QUERY", "REWRITE")
+            }
+        },
+        "redshift" => return val_redshift_privilege(mut p)?,
+        "snowflake" => {
+            if val_key(p) is "WRITE" | "USE_ANY_ROLE" | "REFERENCE_USAGE" { p.i += 1 }
+            else if val_pair(mut p, "APPLICATION", "ROLE") { val_name(mut p)? }
+            else { return val_pair(mut p, "SERVICE", "READ") || val_pair(mut p, "SERVICE", "WRITE") }
+        },
+        "databricks" => {
+            if ((val_key(p) is "READ" | "WRITE") && (val_next(p) is "VOLUME" | "FILES")) ||
+                (val_matches(p, "USE") && (val_next(p) is "CATALOG" | "SCHEMA")) ||
+                (val_matches(p, "CREATE") && (val_next(p) is "VOLUME" | "TABLE" | "VIEW" | "FUNCTION" | "CATALOG")) {
+                p.i += 2
+            } else { return val_take(mut p, "BROWSE") }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn val_redshift_privilege(mut p: ValParser) -> bool fails { ValError } {
+    if val_key(p) is "VACUUM" | "ANALYZE" | "CANCEL" { p.i += 1; return true }
+    if val_triple(mut p, "CREATE", "OR", "REPLACE") {
+        if val_take(mut p, "EXTERNAL") { val_need(mut p, "FUNCTION")? }
+        else if !val_take(mut p, "FUNCTION") && !val_take(mut p, "PROCEDURE") { val_need(mut p, "VIEW")? }
+        return true
+    }
+    if val_triple(mut p, "ALTER", "DEFAULT", "PRIVILEGES") || val_pair(mut p, "ACCESS", "CATALOG") ||
+        val_triple(mut p, "ACCESS", "SYSTEM", "TABLE") || val_pair(mut p, "IGNORE", "RLS") ||
+        val_pair(mut p, "EXPLAIN", "RLS") || val_pair(mut p, "EXPLAIN", "MASKING") ||
+        val_pair(mut p, "TRUNCATE", "TABLE") { return true }
+    if (val_key(p) is "ALTER" | "CREATE" | "DROP") && (val_next(p) is "TABLE" | "USER" |
+        "DATABASE" | "DATASHARE" | "SCHEMA" | "MODEL" | "FUNCTION" | "PROCEDURE" | "VIEW" |
+        "LIBRARY" | "ROLE") { p.i += 2; return true }
+    val_take(mut p, "ALTER")
+}
+
+priv fn val_redshift_privilege_scope(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "SCHEMAS" | "TABLES" | "FUNCTIONS" | "LANGUAGES" | "TEMPLATES" { p.i += 1 }
+    else if !val_pair(mut p, "COPY", "JOBS") { fail val_expected(p, "privilege scope") }
+    val_need(mut p, "IN")?
+    if !val_take(mut p, "SCHEMA") { val_need(mut p, "DATABASE")? }
+    val_name(mut p)?
+}
+
+priv fn val_privilege_target_type(mut p: ValParser) {
+    if p.dialect == "snowflake" && val_snow_privilege_object(mut p) { return }
+    if val_in_family(p, "postgres") {
+        if val_key(p) is "DOMAIN" | "LANGUAGE" | "PARAMETER" | "TABLESPACE" | "TYPE" { p.i += 1; return }
+        if val_triple(mut p, "FOREIGN", "DATA", "WRAPPER") || val_pair(mut p, "FOREIGN", "SERVER") { return }
+        if p.dialect == "materialize" && val_take(mut p, "CLUSTER") { return }
+    }
+    if p.dialect == "bigquery" {
+        // Up to two words can precede the object path (MATERIALIZED VIEW).
+        // Leave the last name, including a lone TABLE or VIEW, to that path.
+        for _ in 0..2 {
+            if !val_bigquery_identifier_at(p) { break }
+            p.i += 1
+            if !val_bigquery_identifier_at(p) { p.i -= 1; break }
+        }
+        return
+    }
+    if p.dialect == "databricks" && (val_key(p) is "CATALOG" | "VOLUME" | "SHARE") { p.i += 1; return }
+    if p.dialect == "redshift" && val_take(mut p, "DATASHARE") { return }
+    if p.dialect == "oracle" && val_take(mut p, "DIRECTORY") { return }
+    if val_key(p) is "SEQUENCE" | "DATABASE" | "SCHEMA" | "TABLE" | "VIEW" | "WAREHOUSE" |
+        "INTEGRATION" | "USER" | "CONNECTION" { p.i += 1; return }
+    let _ = val_pair(mut p, "RESOURCE", "MONITOR") || val_pair(mut p, "COMPUTE", "POOL") ||
+        val_pair(mut p, "FAILOVER", "GROUP") || val_pair(mut p, "REPLICATION", "GROUP") ||
+        val_pair(mut p, "EXTERNAL", "VOLUME")
+}
+
+priv fn val_snow_privilege_object(mut p: ValParser) -> bool {
+    if val_key(p) is "TABLE" | "VIEW" | "SEQUENCE" | "ROLE" | "TAG" | "STAGE" | "PIPE" |
+        "TASK" | "STREAM" | "NOTEBOOK" | "MODEL" | "WORKSPACE" | "SECRET" | "ALERT" { p.i += 1; return true }
+    if (val_key(p) is "TEMPORARY" | "DYNAMIC" | "ICEBERG" | "EXTERNAL" | "HYBRID") && val_next_is(p, "TABLE") {
+        p.i += 2
+        return true
+    }
+    if (val_key(p) is "AGGREGATION" | "MASKING" | "PROJECTION" | "PASSWORD" | "SESSION" | "NETWORK") &&
+        val_next_is(p, "POLICY") { p.i += 2; return true }
+    return val_pair(mut p, "MATERIALIZED", "VIEW") || val_pair(mut p, "SEMANTIC", "VIEW") ||
+        val_pair(mut p, "DATABASE", "ROLE") || val_pair(mut p, "FILE", "FORMAT") ||
+        val_pair(mut p, "GIT", "REPOSITORY") || val_pair(mut p, "IMAGE", "REPOSITORY") ||
+        val_pair(mut p, "MCP", "SERVER") || val_triple(mut p, "ROW", "ACCESS", "POLICY") ||
+        val_triple(mut p, "CORTEX", "SEARCH", "SERVICE")
+}
+
+priv fn val_snow_privilege_collection(mut p: ValParser) -> bool {
+    if val_key(p) is "SCHEMAS" | "WAREHOUSES" | "STAGES" | "PIPES" | "TASKS" | "STREAMS" |
+        "SECRETS" | "ALERTS" | "MODELS" | "NOTEBOOKS" | "TAGS" { p.i += 1; return true }
+    return val_pair(mut p, "DYNAMIC", "TABLES") || val_pair(mut p, "ICEBERG", "TABLES") ||
+        val_pair(mut p, "HYBRID", "TABLES") || val_pair(mut p, "SEMANTIC", "VIEWS") ||
+        val_pair(mut p, "FILE", "FORMATS") || val_pair(mut p, "MASKING", "POLICIES") ||
+        val_pair(mut p, "GIT", "REPOSITORIES") || val_pair(mut p, "IMAGE", "REPOSITORIES")
+}

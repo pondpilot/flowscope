@@ -1,0 +1,326 @@
+namespace flowscope
+
+test "LT14 separates query predicates from cursor, index and conflict conditions" {
+    let code = "LINT_LT_014"
+    for (dialect, sql) in [
+        ("postgres", "CREATE INDEX by_id ON events(id) WHERE live"),
+        ("postgres", "DELETE FROM items WHERE CURRENT OF cursor_name"),
+        ("mssql", "UPDATE items SET value = 2 WHERE CURRENT OF cursor_name"),
+        ("databricks", "OPTIMIZE items WHERE dt > 2020"),
+        ("trino", "ALTER TABLE items EXECUTE optimize WHERE dt > 2020"),
+        ("snowflake", "ALTER DYNAMIC TABLE items SET FROZEN WHERE (dt < '2020-01-01')"),
+        ("bigquery", "SELECT ANY_VALUE(x HAVING MAX weight) FROM items"),
+        ("bigquery", "FROM items |> AGGREGATE SUM(price) GROUP AND ORDER BY item"),
+        ("bigquery", "FROM items |> AGGREGATE SUM(price) GROUP BY item |> ORDER BY item"),
+    ] {
+        assert lt_test_rule(sql, dialect, .Null, code).is_empty()
+    }
+    for (dialect, sql, fixed) in [
+        ("postgres", "COPY (SELECT a FROM items WHERE a = 1) TO STDOUT",
+            "COPY (SELECT a FROM items\nWHERE a = 1) TO STDOUT"),
+        ("sqlite", "INSERT INTO t SELECT a FROM u WHERE true ON CONFLICT (a) DO UPDATE SET x = 1 WHERE x = 2",
+            "INSERT INTO t SELECT a FROM u\nWHERE true ON CONFLICT (a) DO UPDATE SET x = 1 WHERE x = 2"),
+        ("snowflake", "SELECT id FROM t AS immutable WHERE active", "SELECT id FROM t AS immutable\nWHERE active"),
+        ("databricks", "CACHE TABLE t AS SELECT v FROM s WHERE v > 2", "CACHE TABLE t AS SELECT v FROM s\nWHERE v > 2"),
+        ("bigquery", "SELECT * FROM (FROM t |> AGGREGATE COUNT(*) AS n GROUP BY a) GROUP BY a",
+            "SELECT * FROM (FROM t |> AGGREGATE COUNT(*) AS n GROUP BY a)\nGROUP BY a"),
+        ("postgres", "CREATE RULE upd AS ON UPDATE TO t DO INSTEAD DELETE FROM t WHERE id = 1",
+            "CREATE RULE upd AS ON UPDATE TO t DO INSTEAD DELETE FROM t\nWHERE id = 1"),
+        ("mysql", "SELECT * FROM t FORCE INDEX FOR ORDER BY (idx) WHERE active ORDER BY a",
+            "SELECT * FROM t FORCE INDEX FOR ORDER BY (idx)\nWHERE active\nORDER BY a"),
+        ("clickhouse", "CREATE TABLE x ENGINE = MergeTree ORDER BY k AS SELECT k FROM t WHERE active ORDER BY k",
+            "CREATE TABLE x ENGINE = MergeTree ORDER BY k AS SELECT k FROM t\nWHERE active\nORDER BY k"),
+    ] {
+        assert lt_fixed(sql, lt_test_rule(sql, dialect, .Null, code)) == fixed
+        assert lt_test_rule(fixed, dialect, .Null, code).is_empty()
+    }
+}
+
+test "LT14 uses dialect clause roles in windows, sequence calls and distribution" {
+    let code = "LINT_LT_014"
+    let query = "SELECT k FROM t DISTRIBUTE BY k SORT BY k DESC"
+    assert lt_test_rule(query, "sparksql", .Null, code).is_empty()
+    assert lt_fixed(query, lt_test_rule(query, "hive", .Null, code)) ==
+        "SELECT k FROM t\nDISTRIBUTE BY k\nSORT BY k DESC"
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"orderby_clause":{"keyword_line_position":"trailing"},"sortby_clause":{"keyword_line_position":"leading"}}}}}"#)?
+    assert lt_fixed(query, lt_test_rule(query, "hive", cfg, code)) ==
+        "SELECT k FROM t DISTRIBUTE BY\nk\nSORT BY k DESC"
+    let agg = "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) FROM t"
+    assert lt_test_rule(agg, "snowflake", .Null, code).is_empty()
+    for (dialect, sql) in [
+        ("vertica", agg),
+        ("mssql", "SELECT NEXT VALUE FOR dbo.seq OVER (ORDER BY k) FROM items"),
+        ("trino", "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x PATTERN (A) DEFINE A AS x > 0)"),
+        ("snowflake", "SELECT * FROM t PIVOT(SUM(x) FOR a IN (ANY ORDER BY a))"),
+    ] {
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 1 && lt_fixed(sql, issues) == sql.replace(" ORDER BY", "ORDER BY").replace("ORDER BY", "\nORDER BY")
+        assert lt_test_rule("SELECT sum(k) OVER (ORDER BY k) FROM t", dialect, .Null, code).is_empty()
+    }
+}
+
+test "LT14 moves adjacent indentation and leaves the first code block alone" {
+    let code = "LINT_LT_014"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "select_clause":{"keyword_line_position":"trailing:attached"},
+        "from_clause":{"keyword_line_position":"alone"},
+        "where_clause":{"keyword_line_position":"leading:attached:strict"}
+    }}}}"#)?
+    for sql in ["SELECT 1", "  SELECT 1", "\nSELECT 1", "GRANT SELECT ON t TO u", "REVOKE SELECT ON t FROM u"] {
+        assert lt_test_rule(sql, "ansi", config, code).is_empty()
+    }
+    for (sql, fixed) in [
+        ("SELECT 1;\n    SELECT DISTINCT x", "SELECT 1; SELECT DISTINCT\n    x"),
+        ("SELECT 1 UNION ALL\n   SELECT\n     2", "SELECT 1 UNION ALL SELECT\n   2"),
+        ("SELECT x FROM\r\n\tlist", "SELECT x\r\n\tFROM\r\n\tlist"),
+        ("SELECT x\n   FROM /* source */ tab", "SELECT x\n   FROM /* source */\n   tab"),
+        ("SELECT x WHERE\n\n    flag", "SELECT x\n    WHERE flag"),
+        ("SELECT x\n  WHERE\n      flag", "SELECT x\n      WHERE flag"),
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", config, code)
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "LT14 applies spacing to the joined edges of aliases, brackets and qualified names" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "where_clause":{"keyword_line_position":"trailing"},
+        "table_reference":{"spacing_after":"touch"},
+        "alias_expression":{"spacing_after":"any"},
+        "bracketed":{"spacing_after":"any"},
+        "quoted_identifier":{"spacing_after":"single"}
+    }}}}"#)?
+    for (sql, fixed) in [
+        ("SELECT x FROM sch.tab   WHERE k", "SELECT x FROM sch.tab WHERE\nk"),
+        ("SELECT x FROM sch.\"tab\"   WHERE k", "SELECT x FROM sch.\"tab\" WHERE\nk"),
+        ("SELECT x FROM sch.tab t\n   WHERE k", "SELECT x FROM sch.tab t   WHERE\n   k"),
+        ("SELECT x FROM (SELECT x FROM t)   WHERE k", "SELECT x FROM (SELECT x FROM t)   WHERE\nk"),
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", config, "LINT_LT_014")
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "ansi", config, FixOptions {}).changed
+    }
+    let leading = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "where_clause":{"keyword_line_position":"leading"},
+        "column_reference":{"spacing_before":"any"},
+        "function_name":{"spacing_before":"any"},
+        "bracketed":{"spacing_before":"touch"}
+    }}}}"#)?
+    for (sql, fixed) in [
+        ("SELECT x FROM t WHERE   t.k=1", "SELECT x FROM t\nWHERE   t.k=1"),
+        ("SELECT x FROM t WHERE\n  lib.fn(x)", "SELECT x FROM t\n  WHERE  lib.fn(x)"),
+        ("SELECT x FROM t WHERE   (x=1)", "SELECT x FROM t\nWHERE(x=1)"),
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", leading, "LINT_LT_014")
+        assert fix_sql(sql, "ansi", leading, FixOptions {}).sql == fixed
+    }
+}
+
+test "LT14 refuses an invalid wildcard join without disabling a separate statement" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "from_clause":{"keyword_line_position":"trailing","spacing_before":"touch"}
+    }}}}"#)?
+    let code = "LINT_LT_014"
+    for sql in ["SELECT * FROM t", "SELECT t.*\nFROM t", "WITH c AS (SELECT * FROM t) SELECT x FROM c WHERE k"] {
+        let issues = lt_test_rule(sql, "postgres", config, code)
+        assert !issues.is_empty() && issues.all { issue => issue.autofix.is_none() }
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    let sql = "SELECT * FROM t; SELECT x FROM u WHERE k;"
+    let fixed = "SELECT * FROM t; SELECT x FROM\nu\nWHERE k;"
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "postgres", config, FixOptions {}).changed
+    for dialect in ["mssql", "bigquery"] {
+        lt_check_reflow("SELECT * FROM t", "SELECT *FROM\nt", dialect, config, code)
+    }
+    lt_check_reflow("SELECT COUNT(*) FROM t", "SELECT COUNT(*)FROM\nt", "postgres", config, code)
+    lt_check_reflow("SELECT a * b FROM t", "SELECT a * b FROM\nt", "postgres", config, code)
+}
+
+test "LT14 can improve attached keyword layout without joining through comments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "from_clause":{"keyword_line_position":"trailing:attached"},
+        "where_clause":{"keyword_line_position":"leading:attached"}
+    }}}}"#)?
+    for (dialect, sql, fixed) in [
+        ("ansi", "SELECT x WHERE -- reason\n   k", "SELECT x\nWHERE -- reason\n   k"),
+        ("ansi", "SELECT x -- note\n   FROM t", "SELECT x -- note\n   FROM\n   t"),
+        ("mysql", "SELECT x WHERE # note\r\n   k", "SELECT x\r\nWHERE # note\r\n   k"),
+        ("snowflake", "SELECT x WHERE // note\n   k", "SELECT x\nWHERE // note\n   k"),
+        ("ansi", "SELECT x WHERE\n  /* note */ k", "SELECT x\n  WHERE\n  /* note */ k"),
+    ] {
+        let before = lt_test_rule(sql, dialect, config, "LINT_LT_014")
+        assert before.len() == 1 && before[0].autofix.is_some()
+        let after = lt_test_rule(fixed, dialect, config, "LINT_LT_014")
+        assert after.len() == 1 && after[0].autofix.is_none()
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, dialect, config, options).sql == fixed
+            assert !fix_sql(fixed, dialect, config, options).changed
+        }
+    }
+    for sql in ["SELECT x WHERE -- noqa: LT14\n    k", "SELECT x -- noqa: LT14\n    FROM\n    t"] {
+        assert !fix_sql(sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "LT14 distinguishes a from clause from a predicate, function or command" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT14":{"from_clause":{"keyword_line_position":"leading"}}}}"#)?
+    let code = "LINT_LT_014"
+    for (dialect, sql) in [
+        ("postgres", "DELETE FROM tab USING src\nWHERE tab.id = src.id"),
+        ("postgres", "COPY tab FROM STDIN"),
+        ("mysql", "DELETE FROM tab USING tab JOIN src ON tab.id = src.id"),
+        ("bigquery", "SELECT obj.where, obj.from, obj.having\nFROM tab"),
+        ("ansi", "SELECT x IS NOT DISTINCT FROM y"),
+        ("ansi", "SELECT TRIM(x FROM y), EXTRACT(YEAR FROM d), SUBSTRING(a FROM 1 FOR 2)"),
+    ] {
+        assert lt_test_rule(sql, dialect, config, code).is_empty()
+    }
+    lt_check_reflow("DELETE FROM tab", "DELETE\nFROM tab", "ansi", config, code)
+    lt_check_reflow("COPY (SELECT v FROM t) TO STDOUT", "COPY (SELECT v\nFROM t) TO STDOUT", "postgres", config, code)
+    lt_check_reflow("SELECT x FROM (SELECT y AS x FROM u) t", "SELECT x\nFROM (SELECT y AS x\nFROM u) t", "ansi", config, code)
+}
+
+test "LT14 anchors compound joins and limits ON to the join scope" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT14":{
+        "join_clause":{"keyword_line_position":"leading"},
+        "join_on_condition":{"keyword_line_position":"leading"}
+    }}}"#)?
+    let code = "LINT_LT_014"
+    for (dialect, join) in [("ansi", "NATURAL LEFT OUTER JOIN"), ("mssql", "OUTER APPLY"),
+        ("sparksql", "LEFT SEMI JOIN"), ("duckdb", "ASOF LEFT JOIN"), ("clickhouse", "GLOBAL LEFT ANY JOIN")] {
+        lt_check_reflow("SELECT * FROM a $join b", "SELECT * FROM a\n$join b", dialect, config, code)
+    }
+    let sql = "INSERT INTO t SELECT a.id FROM a JOIN b ON a.id = b.id\nWHERE valid ON CONFLICT (id) DO NOTHING"
+    lt_check_reflow(sql, sql.replace(" JOIN", "\nJOIN").replace(" ON a", "\nON a"), "postgres", config, code)
+}
+
+test "LT14 plans one edit for a gap shared by adjacent T-SQL window clauses" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "partitionby_clause":{"keyword_line_position":"alone"},
+        "orderby_clause":{"keyword_line_position":"alone","keyword_line_position_exclusions":"None"}
+    }}}}"#)?
+    let code = "LINT_LT_014"
+    let sql = "SELECT sum(v) OVER (\n  PARTITION BY a, b ORDER BY c) FROM t"
+    let fixed = "SELECT sum(v) OVER (\n  PARTITION BY a, b\n  ORDER BY\n  c) FROM t"
+    let issues = lt_test_rule(sql, "mssql", config, code)
+    assert issues.len() == 2
+    assert lt_fixed(sql, issues) == fixed
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "mssql", config, FixOptions {}).changed
+    lt_check_reflow("SELECT sum(v) OVER (PARTITION BY a) FROM t",
+        "SELECT sum(v) OVER (\nPARTITION BY a\n) FROM t", "mssql", config, code)
+    lt_check_reflow("SELECT sum(v) OVER (PARTITION BY a) FROM t",
+        "SELECT sum(v) OVER (\nPARTITION BY\na) FROM t", "ansi", config, code)
+    let note = "SELECT sum(v) OVER (PARTITION BY a /* key */ ORDER BY c) FROM t"
+    let kept = "SELECT sum(v) OVER (\nPARTITION BY a /* key */\nORDER BY\nc) FROM t"
+    lt_check_reflow(note, kept, "mssql", config, code)
+    assert fix_sql(note, "mssql", config, FixOptions {}).sql == kept
+}
+
+test "LT14 retains a required window break while moving the indent to ORDER BY arguments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "partitionby_clause":{"keyword_line_position":"trailing"},
+        "orderby_clause":{"keyword_line_position":"trailing","keyword_line_position_exclusions":"None"}
+    }}}}"#)?
+    for (start, keys, separator, expected) in [
+        ("", "id", "\n    ", "\n"),
+        ("\n  ", "id, region", "\n    ", "\n  "),
+        ("\r\n\t", "[group]", "\r\n    ", "\r\n\t")
+    ] {
+        let sql = "SELECT sum(v) OVER (${start}PARTITION BY $keys${separator}ORDER BY c) FROM t"
+        let fixed = "SELECT sum(v) OVER (PARTITION BY $keys${expected}ORDER BY${separator}c) FROM t"
+        let findings = lint_source(sql, "mssql", config, .None)
+        assert findings.len() == 1 && findings[0].message.contains("'ORDER'")
+        assert lt_fixed(sql, findings) == fixed
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "mssql", config, options).sql == fixed
+            assert !fix_sql(fixed, "mssql", config, options).changed
+        }
+    }
+    let comment = "SELECT sum(v) OVER (PARTITION BY id -- key\n  ORDER BY c) FROM t"
+    assert fix_sql(comment, "mssql", config, FixOptions {}).sql ==
+        "SELECT sum(v) OVER (PARTITION BY id -- key\n  ORDER BY\n  c) FROM t"
+    let standalone = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "partitionby_clause":{"keyword_line_position":"trailing"},
+        "orderby_clause":{"keyword_line_position":"alone","keyword_line_position_exclusions":"None"}
+    }}}}"#)?
+    let note = "SELECT sum(v) OVER (\n  PARTITION BY id /* key */ ORDER BY c) FROM t"
+    assert fix_sql(note, "mssql", standalone, FixOptions {}).sql ==
+        "SELECT sum(v) OVER (PARTITION BY id\n  /* key */\nORDER BY\nc) FROM t"
+}
+
+test "LT14 stops at the final partition expression or an earlier nested indent in T-SQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"layout":{"type":{
+        "partitionby_clause":{"keyword_line_position":"trailing"}
+    }}}}"#)?
+    for (keys, moved) in [
+        ("id, year(dt)", "id, year\n(dt)"), ("year(dt), id", "year(\ndt), id"),
+        ("id, t.value", "id, t\n.value"), ("id, a + b", "id, a\n+ b"), ("(a + b)", "(\na + b)"),
+        ("CASE WHEN ok = 1 THEN a ELSE b END", "CASE\nWHEN ok = 1 THEN a ELSE b END")
+    ] {
+        let sql = "SELECT sum(v) OVER (PARTITION BY $keys ORDER BY k) FROM t"
+        let fixed = "SELECT sum(v) OVER (PARTITION BY $moved ORDER BY k) FROM t"
+        lt_check_reflow(sql, fixed, "mssql", config, "LINT_LT_014")
+        assert fix_sql(sql, "mssql", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "mssql", config, FixOptions {}).changed
+    }
+}
+
+test "LT14 data type policy distinguishes keyword types from aliases and identifiers" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT14":{"data_type":{"keyword_line_position":"alone"}}}}"#)?
+    let code = "LINT_LT_014"
+    let sql = "CREATE TABLE t (x INT, y VARCHAR(10), z TIMESTAMP)"
+    lt_check_reflow(sql, "CREATE TABLE t (x\nINT\n, y\nVARCHAR(\n10), z TIMESTAMP)", "postgres", config, code)
+    lt_check_reflow(sql, "CREATE TABLE t (x INT, y VARCHAR(10), z\nTIMESTAMP\n)", "ansi", config, code)
+    lt_check_reflow("SELECT CAST(v AS DOUBLE PRECISION) FROM t",
+        "SELECT CAST(v AS\nDOUBLE PRECISION\n) FROM t", "postgres", config, code)
+    lt_check_reflow("CREATE TABLE t (x ARRAY<STRUCT<a INT64, b STRING>>)",
+        "CREATE TABLE t (x\nARRAY<\nSTRUCT<\na INT64, b STRING>>)", "bigquery", config, code)
+    for item in ["SELECT x AS integer, y AS int FROM t", "SELECT CAST(x AS custom_type) FROM t",
+        "SELECT x::date, y::timestamp FROM t", "SELECT text, int, t.date FROM t"] {
+        assert lt_test_rule(item, "postgres", config, code).is_empty()
+    }
+}
+
+test "LT14 confines a break to the source literal beside a template tag" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let leading = std.json.Value.parse(r#"{"enabledRules":["LT14"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT x FROM t {# λ #} WHERE x", "SELECT x FROM t {# λ #}\nWHERE x"),
+        ("SELECT x FROM t {# λ #}WHERE x", "SELECT x FROM t {# λ #}\nWHERE x"),
+        ("SELECT x FROM t WHERE\r\n  {# λ #} x", "SELECT x FROM t\r\n  WHERE  {# λ #} x"),
+        ("SELECT x FROM t {% if true %}WHERE x{% endif %}", "SELECT x FROM t {% if true %}\nWHERE x{% endif %}"),
+        ("SELECT x FROM t WHERE\n  {{ '' }} x", "SELECT x FROM t\n  WHERE  {{ '' }} x"),
+    ] {
+        let findings = lint_source(sql, "ansi", leading, template)
+        let start = sql.find("WHERE")?
+        assert findings.len() == 1 && findings[0].span == .Some(Span { start, end: start + 5 })
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "ansi", leading, options, template).sql == fixed
+            assert !fix_sql(fixed, "ansi", leading, options, template).changed
+        }
+    }
+    for protected in [
+        "SELECT x FROM t {# note #} WHERE x -- noqa: LT14\n",
+        "SELECT x FROM t {{ 'WHERE' }} x",
+        "SELECT x FROM t {% if true -%} WHERE x {% endif %}",
+        "SELECT x FROM t {{ '' }} WHERE x",
+    ] {
+        assert !fix_sql(protected, "ansi", leading, FixOptions { include_unsafe: true }, template).changed
+    }
+    let merge = "SELECT x FROM t WHERE\n{# empty #}x"
+    let separate = "SELECT x FROM t\nWHERE\n{# empty #}x"
+    assert fix_sql(merge, "ansi", leading, FixOptions {}, template).sql == separate
+    let trailing = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{
+        "layout":{"type":{"where_clause":{"keyword_line_position":"trailing"}}}}}"#)?
+    let note = "SELECT x FROM t WHERE {# why #} x"
+    assert fix_sql(note, "ansi", trailing, FixOptions {}, template).sql ==
+        "SELECT x FROM t WHERE\n {# why #} x"
+}

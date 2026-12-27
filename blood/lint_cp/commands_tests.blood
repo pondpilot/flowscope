@@ -1,0 +1,108 @@
+namespace flowscope
+
+test "CP uses the declaration boundary rather than a cursor projection alias" {
+    let sql = "declare type cur_t is ref cursor return rec_t; cursor c is select count(*) as staff from employees for update of salary; begin null; end;"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "DECLARE TYPE cur_t IS REF CURSOR RETURN rec_t; CURSOR c IS SELECT count(*) AS staff FROM employees FOR UPDATE OF salary; BEGIN NULL; END;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "declare type CUR_T is ref cursor return REC_T; cursor C is select count(*) as STAFF from EMPLOYEES for update of SALARY; begin null; end;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("count", "COUNT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+    let nested = "declare cursor c is select cursor (select e.name from emp e) from dept; begin null; end;"
+    assert cp_test_fixed(nested, cp_object_issues(nested, "oracle")?, "LINT_CP_003") ==
+        nested.replace("cursor (", "CURSOR (")
+}
+
+test "Oracle CP handles procedural literals, operands and iteration controls" {
+    let sql = "declare name varchar(25) not null := 'Smith'; begin dbms_output.put_line(name); end;"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "DECLARE name varchar(25) NOT NULL := 'Smith'; BEGIN dbms_output.put_line(name); END;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("name", "NAME")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar", "VARCHAR")
+    let loop_sql = "begin for power in 1, repeat power * 2 while power <= 64 loop dbms_output.put_line(power); end loop; end;"
+    let loop_issues = cp_object_issues(loop_sql, "oracle")?
+    assert cp_test_fixed(loop_sql, loop_issues, "LINT_CP_002") == loop_sql.replace("power", "POWER")
+    assert cp_test_fixed(loop_sql, loop_issues, "LINT_CP_001") ==
+        "BEGIN FOR power IN 1, REPEAT power * 2 WHILE power <= 64 LOOP dbms_output.put_line(power); END LOOP; END;"
+}
+
+test "CP keeps grantees and named roles separate from privileges" {
+    let sql = "grant select, update(name) on hr.t to reader, public with grant option"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "GRANT SELECT, UPDATE(name) ON hr.t TO reader, PUBLIC WITH GRANT OPTION"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "grant select, update(NAME) on HR.T to READER, public with grant option"
+    assert cp_test_upper("grant read_role to reader", "oracle")? == "grant READ_ROLE to READER"
+    assert cp_test_upper("grant select on t to &role_name", "oracle")? == "grant select on T to &ROLE_NAME"
+}
+
+test "CP treats Oracle outer joins, insert targets and error logging as references" {
+    assert cp_test_upper("select a.x from a,b where a.id=b.id(+)", "oracle")? ==
+        "select A.X from A,B where A.ID=B.ID(+)"
+    assert cp_test_upper("select * from t for update of t.name skip locked", "oracle")? ==
+        "select * from T for update of T.NAME skip locked"
+    let multi = "insert all into t1 (id) values (id) into t2 (id) values (id) with q as (select id from t) select * from q"
+    assert cp_test_upper(multi, "oracle")? ==
+        "insert all into T1 (ID) values (ID) into T2 (ID) values (ID) with Q as (select ID from T) select * from Q"
+    let log = "insert into t(id) values (1) log errors into err_log ('label') reject limit unlimited"
+    let issues = cp_object_issues(log, "oracle")?
+    assert cp_test_fixed(log, issues, "LINT_CP_001") ==
+        "INSERT INTO t(id) VALUES (1) LOG ERRORS INTO err_log ('label') REJECT LIMIT UNLIMITED"
+    assert cp_test_fixed(log, issues, "LINT_CP_002") ==
+        "insert into T(ID) values (1) log errors into ERR_LOG ('label') reject limit unlimited"
+    assert cp_test_fixed(log, issues, "LINT_CP_003") == log
+}
+
+test "CP separates nested JSON table columns from behavior clauses and literal defaults" {
+    let sql = "select * from json_table(doc, '$' columns (id for ordinality, x number path '$' default null on empty error on error, nested path '$.phones[*]' columns (name varchar2(80) path '$.name' null on error))) jt"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM json_table(doc, '$' COLUMNS (id FOR ORDINALITY, x number PATH '$' DEFAULT null ON EMPTY ERROR ON ERROR, NESTED PATH '$.phones[*]' COLUMNS (name varchar2(80) PATH '$.name' NULL ON ERROR))) jt"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from json_table(DOC, '$' columns (ID for ordinality, X number path '$' default null on empty error on error, nested path '$.phones[*]' columns (NAME varchar2(80) path '$.name' null on error))) JT"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("json_table", "JSON_TABLE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("default null", "default NULL")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("number", "NUMBER").replace("varchar2", "VARCHAR2")
+    let obj = "select json_object(key 'label' value name format json, key, value, format) from t"
+    assert cp_test_upper(obj, "oracle")? ==
+        "select json_object(key 'label' value NAME format json, KEY, VALUE, FORMAT) from T"
+}
+
+test "CP02 uses Oracle pivot and dialect-specific column alias policies" {
+    let pivot = "select * from t pivot (sum(z) as total for k in (1 as one, 2 as two))"
+    let tables = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"table_aliases"}}}"#
+    let aliases = cp_test_identifiers(cp_test_doc(pivot, "oracle", tables)?)
+    assert cp_test_fixed(pivot, aliases, "LINT_CP_002") ==
+        "select * from t pivot (sum(z) as TOTAL for k in (1 as ONE, 2 as TWO))"
+    let alter = "alter table t modify (c int, id number, v default 0)"
+    assert cp_test_fixed(alter, cp_test_upper_aliases(alter, "oracle")?, "LINT_CP_002") ==
+        "alter table t modify (C int, ID number, V default 0)"
+    assert cp_test_upper_aliases("alter table t drop column id", "oracle")?.is_empty()
+    assert cp_test_upper_aliases("create table t(id int, name varchar(32))", "exasol")?.is_empty()
+    let like = "create table t like src(c as c_new)"
+    assert cp_test_fixed(like, cp_test_upper_aliases(like, "exasol")?, "LINT_CP_002") ==
+        "create table t like src(c as C_NEW)"
+}
+
+test "CP preserves Exasol transfer options and identifies range and preference calls" {
+    let sql = "export (select id from t) into script transfer at cn with format = 'csv'"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "EXPORT (SELECT id FROM t) INTO SCRIPT transfer AT cn WITH format = 'csv'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "export (select ID from T) into script TRANSFER at CN with format = 'csv'"
+    let input = "import into (id int, name varchar(200)) from exa at cn table hr.staff"
+    assert cp_test_fixed(input, cp_object_issues(input, "exasol")?, "LINT_CP_005") ==
+        "import into (id INT, name VARCHAR(200)) from exa at cn table hr.staff"
+    let range = "select * from values between abs(-5) and days_between(current_date - 6, current_date)"
+    assert cp_test_upper(range, "exasol")? == range
+    let query = "select * from orders preferring high (amount) partition by (order_id)"
+    assert cp_test_fixed(query, cp_object_issues(query, "exasol")?, "LINT_CP_003") == query.replace("high", "HIGH")
+    let interval = "select interval '23:10:59.123' hour(2) to second(3) as elapsed"
+    assert cp_test_fixed(interval, cp_object_issues(interval, "exasol")?, "LINT_CP_001") ==
+        "SELECT INTERVAL '23:10:59.123' HOUR(2) TO SECOND(3) AS elapsed"
+}

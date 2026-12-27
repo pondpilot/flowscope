@@ -1,0 +1,166 @@
+namespace flowscope
+
+priv fn st_nested_argument_target(t: Vec<Token>, query: StSelect) -> bool {
+    for i in query.scope + 1..query.at {
+        if t[i].depth == t[query.at].depth && t[i].word("SELECT") && t[i - 1].text != "." { return true }
+    }
+    false
+}
+
+// IN tries an expression list before a complete query. A clause after
+// the first comma can force a query instead. A projection EXISTS or
+// comparison quantifier can use the more permissive function grammar.
+priv fn st_argument_predicate(t: [Token], open: u64, dialect: str, list: bool) -> bool {
+    if open + 1 >= t.len() { return false }
+    if t[open + 1].word("WITH") {
+        return !list && (dialect is "ansi" | "clickhouse" | "databricks" | "db2" | "sqlite" | "teradata")
+    }
+    if !t[open + 1].word("SELECT") && !(dialect == "duckdb" && t[open + 1].word("FROM")) { return false }
+    if list && dialect == "duckdb" { return false }
+    let first = open + 1
+    let stop = val_lint_call_query_end(t, first, t.len(), dialect)
+    // FROM may start a separate argument after a completed projection.
+    // Its order keys decide whether the call grammar can finish.
+    if dialect == "duckdb" && stop < t.len() && t[stop].text == "," {
+        for i in stop + 1..t.len() {
+            if t[i].depth <= t[open].depth { break }
+            if t[i].depth != t[stop].depth || t[i - 1].text == "." { continue }
+            if t[i].word("SELECT") { break }
+            if t[i].word("FROM") {
+                first = i
+                stop = val_lint_call_query_end(t, first, t.len(), dialect)
+                break
+            }
+        }
+    }
+    if stop >= t.len() || t[stop].text != "," { return true }
+    let ordered = false
+    for i in first + 1..stop {
+        if t[i].depth != t[stop].depth || t[i - 1].text == "." { continue }
+        if t[i].word("ORDER") && t[i + 1].word("BY") { ordered = true }
+        if (t[i].upper is "UNION" | "EXCEPT" | "INTERSECT") && t[i + 1].text != "(" { return false }
+    }
+    for i in stop + 1..t.len() {
+        if t[i].depth <= t[open].depth { break }
+        if t[i].depth != t[stop].depth || t[i - 1].text == "." { continue }
+        if t[i].word("SELECT") { break }
+        let key = t[i].upper
+        if (key is "UNION" | "EXCEPT" | "INTERSECT") || key == "MINUS" && val_at(t, i + 2) == "SELECT" {
+            if !list && val_at(t, i + 1) == "(" && (val_at(t, i + 2) != "SELECT" ||
+                val_lint_set_role(t, i + 1, dialect) != .Operator) { continue }
+            return false
+        }
+        // A second directed key cannot stand alone in an IN list.
+        // PostgreSQL's predicate grammar likewise keeps this ordering
+        // in the subquery when a function argument cannot consume it.
+        if ordered && (key is "ASC" | "DESC") && t[i - 1].text != "," &&
+            (list || dialect_family(dialect) is "postgres" | "redshift" | "duckdb" | "vertica" | "mysql") {
+            return false
+        }
+        if !(key is "FROM" | "JOIN" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "FETCH" |
+            "OFFSET" | "QUALIFY" | "ROWS" | "ONLY" | "AS") { continue }
+        if list { return false }
+        // A FROM-first expression supplies the next DuckDB argument.
+        // ORDER BY may also be the aggregate's own ordering clause.
+        if key == "FROM" && dialect == "duckdb" { return true }
+        if key == "ORDER" && val_at(t, i + 1) == "BY" || val_at(t, i + 1) == "(" { continue }
+        // An expression followed by AS type is a cast-like argument.
+        if key == "AS" && t[i - 1].text == ")" && i + 1 < t.len() &&
+            (dialect_family(dialect) == "mysql" || val_lint_literal_datatype(t[i + 1].upper, dialect, false)) {
+            continue
+        }
+        if st_reserved(t[i], dialect) && !val_lint_argument_literal(t, i, dialect) { return false }
+    }
+    true
+}
+
+// A SELECT can share its parentheses with other arguments. Parentheses
+// after WHERE EXISTS or a CTE's AS enclose the subquery itself.
+priv fn st_argument_call(t: [Token], open: u64, dialect: str) -> bool {
+    if open == 0 || open >= t.len() || t[open].text != "(" || dialect == "generic" { return false }
+    // These dialects take a complete set expression as the sole
+    // argument, including multiple targets before the first operator.
+    if open + 1 < t.len() && (t[open + 1].word("SELECT") || dialect == "duckdb" && t[open + 1].word("FROM")) &&
+        (dialect_family(dialect) is "postgres" | "redshift" | "vertica" | "duckdb") {
+        for i in open + 2..t.len() {
+            if t[i].depth <= t[open].depth { break }
+            if t[i].depth != t[open + 1].depth || t[i - 1].text == "." { continue }
+            if t[i].word("SELECT") { break }
+            if (t[i].upper is "UNION" | "EXCEPT" | "INTERSECT") ||
+                t[i].word("MINUS") && val_at(t, i + 1) == "(" && val_at(t, i + 2) == "SELECT" { return false }
+        }
+    }
+    let name = t[open - 1]
+    if name.kind == "quoted" || open > 1 && t[open - 2].text == "." && name.ident() { return true }
+    if lint_set_operator(name) && val_at(t, open + 1) == "SELECT" {
+        return st_grouped_argument(t, open, dialect) == .Function
+    }
+    match name.upper {
+        "BY" | "QUALIFY" => false,
+        "ALL" | "DISTINCT" if open > 1 && lint_set_operator(t[open - 2]) => false,
+        "IN" => st_argument_predicate(t, open, dialect, true),
+        "ARRAY" if dialect == "bigquery" => false,
+        "QUERY" if dialect == "db2" && open >= 3 && t[open - 3].word("ADD") &&
+            t[open - 2].word("MATERIALIZED") => false,
+        "EXISTS" => open > 1 && (lint_select_keyword(t[open - 2], dialect) ||
+            (t[open - 2].upper is "," | "DISTINCT")) && st_argument_predicate(t, open, dialect, false),
+        "ALL" | "ANY" | "SOME" if open > 1 && st_comparison_op(t[open - 2]) =>
+            st_argument_predicate(t, open, dialect, false),
+        _ => cp_argument_call(t, open, dialect, []),
+    }
+}
+
+// A set operand belongs to the argument that started the compound
+// query. Starting again there would split its last projection list.
+priv fn st_call_limit(t: Vec<Token>, at: u64, open: u64, end: u64, dialect: str) -> u64 {
+    if open >= at || !st_argument_call(t.view_of(), open, dialect) ||
+        st_follows_set(t, open, at) { return end }
+    st_call_query_end(t, at, open, end, dialect)
+}
+
+// In f(SELECT x, y FROM t), the FROM can be a new DuckDB query
+// argument after a completed SELECT and the separate expression y.
+priv fn st_argument_limit(t: Vec<Token>, at: u64, open: u64, end: u64, dialect: str,
+    mut from_args: Set<u64>) -> u64 {
+    let stop = st_call_limit(t, at, open, end, dialect)
+    if dialect == "duckdb" && stop < end && t[stop].text == "," {
+        for i in stop + 1..end {
+            if t[i].depth < t[at].depth { break }
+            if t[i].depth != t[at].depth || t[i - 1].text == "." { continue }
+            if t[i].word("SELECT") { break }
+            if t[i].word("FROM") {
+                let _ = from_args.insert(i)
+                break
+            }
+        }
+    }
+    stop
+}
+
+// A later bare SELECT still belongs to the call, even when it follows
+// another expression. The matched query owns its nested parentheses.
+priv fn st_argument_query_end(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    let from = dialect == "duckdb" && t[at].word("FROM")
+    if at == 0 || dialect == "generic" || t[at].depth == 0 || !(t[at].word("SELECT") || from) ||
+        at + 1 >= end || (t[at + 1].text is "." | ")" | ",") || t[at - 1].text == "." { return at }
+    let open = at
+    let previous = false
+    while open > 0 && t[open].depth >= t[at].depth {
+        open -= 1
+        if from && t[open].depth == t[at].depth && t[open].word("SELECT") { previous = true }
+    }
+    if from && !previous && !(t[at - 1].text is "(" | ",") { return at }
+    if !st_argument_call(t.view_of(), open, dialect) { return at }
+    st_call_query_end(t, at, open, end, dialect)
+}
+
+// A parenthesized subquery owns the entire pair. For a call, leave
+// other arguments visible to the surrounding SELECT's reference walk.
+priv fn st_child_query_end(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    if t[at].text == "(" && at + 1 < end && st_query_start(t, at + 1, end, dialect) {
+        if !st_argument_call(t.view_of(), at, dialect) { return matching_paren(t, at) + 1 }
+        if t[at + 1].word("WITH") { return at }
+        return st_call_query_end(t, at + 1, at, end, dialect)
+    }
+    st_argument_query_end(t, at, end, dialect)
+}

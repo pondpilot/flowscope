@@ -1,0 +1,57 @@
+namespace flowscope
+
+test "MariaDB loop ranges separate numbers on both sides of the dots" {
+    for sql in ["1..10", "1 ..10", "1.. 10", "1.0..10", "1e1..10", ".3..10", "1...10"] {
+        let t = lex(sql, "mariadb")
+        assert t.len() == 3 && t[0].kind == "number" && t[1].text == ".." && t[2].kind == "number"
+        assert t[2].text == if sql == "1...10" { ".10" } else { "10" }
+    }
+    let signed = lex("-1..-2", "mariadb")
+    assert signed.len() == 5 && signed[2].text == ".." && signed[4].text == "2"
+    for dialect in ["mysql", "mariadb"] { check_val_error("SELECT 1..10", dialect, "sql parser error") }
+}
+
+test "MariaDB backslash N preserves literal spelling and source ranges" {
+    let t = lex("SELECT \\N", "mariadb")
+    assert t.len() == 2 && t[1].text == "\\N" && t[1].upper == "NULL" && !t[1].ident()
+    assert t[1].start == 7 && t[1].end == 9
+    check_val_accept("SELECT \\N, \\N + 1, a IS \\N FROM t", "mariadb")
+    check_val_accept("INSERT INTO t VALUES (0,\\N,3)", "mariadb")
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT '\\N'", dialect)
+        check_val_error("SELECT \\n", dialect, "sql parser error")
+        check_val_error("SELECT 1 AS \\N", dialect, "sql parser error")
+    }
+    check_val_error("SELECT \\N", "mysql", "sql parser error")
+}
+
+test "MySQL digit-leading identifiers and exponent boundaries" {
+    for dialect in ["mysql", "mariadb"] {
+        for name in ["1e", "1east", "1E_2", "12END", "1eé", "1e$"] {
+            let t = lex(name, dialect)
+            assert t.len() == 1 && t[0].kind == "word" && t[0].text == name
+            check_val_accept("SELECT ($name) FROM t", dialect)
+        }
+        for name in ["123", "1e2", "1e0x", "0x12", "0b10"] {
+            let t = lex("t.$name", dialect)
+            assert t.len() == 3 && t[2].kind == "word" && t[2].text == name
+            assert expr_test_refs("t.$name", dialect) == ["t.$name"]
+        }
+        for literal in ["1e2", "1E+2", "1e-2", "1.e2", "0.1E-4", ".2e1"] {
+            let t = lex(literal, dialect)
+            assert t.len() == 1 && t[0].kind == "number" && t[0].text == literal
+        }
+        let minus = lex("t.1e-4", dialect)
+        assert minus.len() == 5 && minus[2].text == "1e" && minus[3].text == "-"
+        for sql in ["`t`.123", "t .12", "doc.`Children`.0"] {
+            check_val_error("SELECT $sql FROM t", dialect, "sql parser error")
+        }
+        for sql in ["1e0x", "1e2L", "1.2foo"] {
+            check_val_accept("SELECT $sql", dialect)
+            check_val_error("SELECT ($sql)", dialect, "sql parser error")
+        }
+        for sql in ["1.e", "1.2east", "1.23e+", "0.2E_xyz"] {
+            check_val_error("SELECT $sql", dialect, "sql parser error")
+        }
+    }
+}

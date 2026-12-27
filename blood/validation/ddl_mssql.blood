@@ -1,0 +1,146 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMssqlRoutine { Procedure, Scalar, Inline, Function, Trigger, DdlTrigger }
+
+// The database slot of a module name must be empty. A procedure
+// reference can still have a server prefix, as in srv..dbo.p.
+priv fn val_mssql_module_name(mut p: ValParser, procedure: bool = false) fails { ValError } {
+    let start = p.i
+    val_mssql_object_name(mut p, if procedure { 4 } else { 3 })?
+    if p.lint_extensions { return }
+    let i = p.i
+    let dots: u64 = 0
+    while i > start {
+        i -= 1
+        if p.t[i].text == "." { dots += 1 }
+        else if dots == 2 { p.i = i; fail val_expected(p, "a module name without a database") }
+    }
+}
+
+// DDL triggers omit OWNER. Queue activation omits CALLER.
+priv fn val_mssql_execute_as(mut p: ValParser, owner: bool, caller: bool = true) fails { ValError } {
+    val_need(mut p, "AS")?
+    if val_kind(p, "string") { val_mssql_text(mut p)? }
+    else if !val_take(mut p, "SELF") && !(owner && val_take(mut p, "OWNER")) &&
+        !(caller && val_take(mut p, "CALLER")) {
+        if !owner { fail val_expected(p, "CALLER, SELF or principal name") }
+        fail val_expected(p, val_choice(caller, "CALLER, SELF, OWNER or principal name", "SELF, OWNER or principal name"))
+    }
+}
+
+priv fn val_mssql_routine_options(mut p: ValParser, mode: ValMssqlRoutine) fails { ValError } {
+    if !val_take(mut p, "WITH") { return }
+    let function = mode is .Function | .Inline | .Scalar
+    let fabric_scalar = mode == .Scalar && p.dialect == "fabric"
+    let seen = Set.new<str>()
+    loop {
+        let execution = val_key(p) is "EXEC" | "EXECUTE"
+        if !(mode is .Trigger | .DdlTrigger) && !seen.insert(if execution { "EXECUTE" } else { val_key(p).to_owned() }) {
+            fail val_expected(p, "a distinct routine option")
+        }
+        if execution && mode != .Inline {
+            p.i += 1
+            val_mssql_execute_as(mut p, mode != .DdlTrigger)?
+        } else if function && !fabric_scalar && val_take(mut p, "INLINE") {
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else if val_take(mut p, "SCHEMABINDING") ||
+            (!fabric_scalar && (val_take(mut p, "ENCRYPTION") || val_take(mut p, "NATIVE_COMPILATION"))) ||
+            (mode == .Procedure && val_take(mut p, "RECOMPILE")) {
+        } else if !function || val_matches(p, "STRICT") || !val_function_on_null(mut p) {
+            fail val_expected(p, "routine option")
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_parameters(mut p: ValParser, procedure: bool) fails { ValError } {
+    let parens = val_take(mut p, "(")
+    if parens && (!procedure || p.lint_extensions) && val_take(mut p, ")") { return }
+    if !parens && !val_key(p).starts_with("@") { return }
+    loop {
+        // Keep named IN and OUT declarations in parenthesized procedures.
+        if procedure && parens && (val_key(p) is "IN" | "OUT" | "INOUT") {
+            p.i += 1
+            val_ident(mut p)?
+        } else if val_key(p).starts_with("@") { p.i += 1 }
+        else { fail val_expected(p, "a parameter variable") }
+        let _ = val_take(mut p, "AS")
+        if procedure && (!p.lint_extensions || val_next_is(p, "VARYING")) && val_take(mut p, "CURSOR") {
+            val_need(mut p, "VARYING")?
+            if !val_take(mut p, "OUT") { val_need(mut p, "OUTPUT")? }
+        } else {
+            let start = p.i
+            val_type(mut p)?
+            // SQLFluff permits VARYING on non-cursor parameters.
+            if p.lint_extensions && p.t[start].word("BIT") { let _ = val_take(mut p, "VARYING") }
+            let modifiers = procedure || p.dialect != "fabric" || p.lint_extensions
+            if modifiers && !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+            if val_take(mut p, "=") {
+                if !p.lint_extensions { val_mssql_constant_or_identifier(mut p)? }
+                else if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            }
+            let out = procedure && (val_take(mut p, "OUT") || val_take(mut p, "OUTPUT"))
+            if modifiers && (!out || p.lint_extensions) { let _ = val_take(mut p, "READONLY") }
+        }
+        if !val_take(mut p, ",") || (procedure && parens && val_matches(p, ")")) { break }
+    }
+    if parens { val_need(mut p, ")")? }
+}
+
+// Validation and lint need the same body boundary. EXECUTE AS and a
+// parameter's optional AS belong to the header.
+priv fn val_mssql_procedure_header(mut p: ValParser) fails { ValError } {
+    val_mssql_module_name(mut p, true)?
+    val_mssql_procedure_number(mut p)?
+    val_mssql_parameters(mut p, true)?
+    val_mssql_routine_options(mut p, .Procedure)?
+    let _ = val_pair(mut p, "FOR", "REPLICATION")
+    val_need(mut p, "AS")?
+}
+
+priv fn val_mssql_procedure(mut p: ValParser) fails { ValError } {
+    val_mssql_procedure_header(mut p)?
+    val_mssql_routine_body(mut p)?
+}
+
+// CLR routines identify exactly one assembly, class and method.
+priv fn val_mssql_method(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "EXTERNAL")?
+    val_need(mut p, "NAME")?
+    for i in 0..3 {
+        if i > 0 { val_need(mut p, ".")? }
+        val_mssql_source_ident(mut p)?
+    }
+}
+
+priv fn val_mssql_routine_body(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "EXTERNAL") { val_mssql_method(mut p)?; return }
+    if !val_pair(mut p, "BEGIN", "ATOMIC") { val_body(mut p)?; return }
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct atomic block option") }
+        if val_triple(mut p, "TRANSACTION", "ISOLATION", "LEVEL") {
+            val_need(mut p, "=")?
+            val_isolation_level(mut p)?
+        } else if val_take(mut p, "LANGUAGE") || val_take(mut p, "DATEFORMAT") {
+            let format = p.t[p.i - 1].word("DATEFORMAT")
+            val_need(mut p, "=")?
+            if format && p.lint_extensions && val_mssql_date_format(val_key(p)) {
+                p.i += 1
+            } else { val_mssql_text(mut p)? }
+        } else if val_take(mut p, "DATEFIRST") {
+            val_need(mut p, "=")?
+            val_mssql_integer(mut p)?
+        } else if val_take(mut p, "DELAYED_DURABILITY") {
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else { fail val_expected(p, "atomic block option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_mssql_statements(mut p, true)?
+}

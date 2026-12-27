@@ -1,0 +1,106 @@
+namespace flowscope
+
+test "T-SQL OPENJSON distinguishes an ordinary call from a typed rowset" {
+    let sql = "select * from openjson(@doc) with (id int, description nvarchar(max) as json)"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM OPENJSON(@doc) WITH (id int, description nvarchar(MAX) AS JSON)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from openjson(@doc) with (ID int, DESCRIPTION nvarchar(max) as json)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select * from openjson(@doc) with (id INT, description NVARCHAR(max) as json)"
+    let call = "select * from openjson(@doc)"
+    let found = cp_object_issues(call, "mssql")?
+    assert cp_test_fixed(call, found, "LINT_CP_001") == "SELECT * FROM openjson(@doc)"
+    assert cp_test_fixed(call, found, "LINT_CP_003") == "select * from OPENJSON(@doc)"
+}
+
+test "T-SQL variables keep their spelling across a list of declarations" {
+    let sql = "declare @id int, @txt nvarchar(max), @created datetime2(3)"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "DECLARE @id int, @txt nvarchar(MAX), @created datetime2(3)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "declare @id INT, @txt NVARCHAR(max), @created DATETIME2(3)"
+}
+
+test "SQL JSON returning types and NULL policies are separate from values" {
+    let sql = "select json_value(doc, '$.cost' returning numeric(10, 2) null on error) from t"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT json_value(doc, '$.cost' RETURNING numeric(10, 2) NULL ON ERROR) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("json_value", "JSON_VALUE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("numeric", "NUMERIC")
+    let object = "select json_object('name':s.label, 'active':null absent on null) from dbo.users as s"
+    let found = cp_object_issues(object, "mssql")?
+    assert cp_test_fixed(object, found, "LINT_CP_002") ==
+        "select json_object('name':S.LABEL, 'active':null absent on null) from DBO.USERS as S"
+    assert cp_test_fixed(object, found, "LINT_CP_004") == object.replace(":null", ":NULL")
+}
+
+test "Databricks CDC distinguishes stream sources and keys from expressions" {
+    let sql = "create flow f as auto cdc into target from stream source keys (id) apply as delete when operation = 'D' sequence by revision"
+    let found = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, found, "LINT_CP_001") ==
+        "CREATE FLOW f AS AUTO CDC INTO target FROM STREAM source KEYS (id) APPLY AS DELETE WHEN operation = 'D' SEQUENCE BY revision"
+    assert cp_test_fixed(sql, found, "LINT_CP_002") ==
+        "create flow F as auto cdc into TARGET from stream SOURCE keys (ID) apply as delete when OPERATION = 'D' sequence by REVISION"
+    let table = "select * from stream src"
+    assert cp_test_upper(table, "sparksql")? == "select * from STREAM SRC"
+    assert cp_test_upper(table, "databricks")? == "select * from stream SRC"
+}
+
+test "SparkSQL file formats and lambda variables retain their grammar roles" {
+    let sql = "select * from (describe history delta.`/source/Path`) as h"
+    let found = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, found, "LINT_CP_001") == "SELECT * FROM (DESCRIBE HISTORY DELTA.`/source/Path`) AS h"
+    assert cp_test_fixed(sql, found, "LINT_CP_002") == sql.replace("as h", "as H")
+    assert cp_test_upper("select array_sort(arr, (left, right) -> left - right) from tab", "sparksql")? ==
+        "select array_sort(ARR, (LEFT, RIGHT) -> LEFT - RIGHT) from TAB"
+}
+
+test "Snowflake metrics leave qualified function names intact while checking inputs" {
+    let sql = "alter table users add data metric function snowflake.core.null_count on (email) expectation no_nulls (value = 0)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER TABLE users ADD DATA METRIC FUNCTION snowflake.core.null_count ON (email) EXPECTATION no_nulls (value = 0)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table USERS add data metric function snowflake.core.null_count on (EMAIL) expectation NO_NULLS (VALUE = 0)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let refs = "alter table users modify column email set masking policy mask"
+    let roles = cp_object_issues(refs, "snowflake")?
+    assert cp_test_fixed(refs, roles, "LINT_CP_003") == "alter table users modify column email set masking policy MASK"
+}
+
+test "Snowflake expressions distinguish time travel, lambda parameters and column types" {
+    let sql = "select transform(v, elem variant -> elem:name) from t at (timestamp => '2026-01-01'::timestamp)"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT transform(v, elem variant -> elem:name) FROM t AT (TIMESTAMP => '2026-01-01'::timestamp)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select transform(V, elem variant -> ELEM:name) from T at (timestamp => '2026-01-01'::timestamp)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select transform(v, elem VARIANT -> elem:name) from t at (timestamp => '2026-01-01'::TIMESTAMP)"
+    let ddl = "alter table t add col varchar as upper(name)"
+    let found = cp_object_issues(ddl, "snowflake")?
+    assert cp_test_fixed(ddl, found, "LINT_CP_002") == "alter table T add COL varchar as upper(NAME)"
+    assert cp_test_fixed(ddl, found, "LINT_CP_003") == ddl.replace("upper", "UPPER")
+}
+
+test "CP05 finds type slots after dialect-specific prefixes" {
+    for (dialect, sql, fixed) in [
+        ("duckdb", "create type x as struct(k integer, v varchar)", "create type X as struct(k INTEGER, v VARCHAR)"),
+        ("duckdb", "create type mood as enum ('happy', 'sad')", "create type MOOD as ENUM ('happy', 'sad')"),
+        ("vertica", "select txt::!time, stamp::timestamp from src", "select txt::!TIME, stamp::TIMESTAMP from src"),
+        ("db2", "create index ix on t(doc) generate key using xmlpattern '/book/id' as sql varchar(10)",
+            "create index ix on t(doc) generate key using xmlpattern '/book/id' as sql VARCHAR(10)"),
+        ("teradata", "create table foo, map = data_map (code char(4) character set latin not casespecific not null)",
+            "create table foo, map = data_map (code CHAR(4) CHARACTER SET latin NOT CASESPECIFIC not null)"),
+    ] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == fixed
+    }
+}

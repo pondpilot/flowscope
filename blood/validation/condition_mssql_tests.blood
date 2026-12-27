@@ -1,0 +1,72 @@
+namespace flowscope
+
+test "T-SQL expression collations require an ordinary identifier and allow member access after it" {
+    for dialect in ["mssql", "fabric"] {
+        for expr in ["x", "t.x", "'a'", "f(x)", "(x+y)"] {
+            for name in ["Latin1_General_BIN2", "DATABASE_DEFAULT", "Greek.[member]", "x.abc()", "Greek.prop COLLATE Latin1_General_BIN2"] {
+                check_val_accept("SELECT $expr COLLATE $name FROM t", dialect)
+            }
+            for name in ["[greek]", "\"foo\"", "'foo'", "@name", "NULL", "DEFAULT", "schema.foo", "dbo..x", "a COLLATE b"] {
+                assert (try parse_sql_with_dialect("SELECT $expr COLLATE $name FROM t", dialect)).is_err()
+            }
+        }
+    }
+}
+
+test "T-SQL search conditions separate scalar and predicate arguments" {
+    for dialect in ["mssql", "fabric"] {
+        for condition in [
+            "((x+1)*2)>@target", "((x=1) AND (y=2 OR z IS NOT NULL))",
+            "((SELECT x FROM src)) = v", "NOT NOT EXISTS(SELECT 1 FROM s WHERE s.v=x)",
+            "NOT (a BETWEEN 1 AND 2 OR x IN (1,2)) AND b NOT LIKE 'xx%' ESCAPE '!'",
+            "a IS DISTINCT FROM ANY (SELECT x FROM s)", "x !< 0 AND x ! > 10",
+            "UPDATE([column])", "TSEQUAL(x, @ts)", "CONTAINS((a,b), N'query', LANGUAGE 1033)",
+            "IIF(x = 1, 2, 3) = CASE WHEN y = 1 THEN 2 ELSE 3 END",
+            "(MATCH(x)) = 1", "dbo.match(x)=1", "((f(x)).method() + 1) > 0",
+        ] { check_val_accept("SELECT 1 WHERE $condition", dialect) }
+        for condition in [
+            "1", "x", "NOT x", "a+b", "foo(x)", "((SELECT 1))", "(x=1)=1", "x=y=z", "x IS TRUE",
+            "x IS NOT UNKNOWN", "1 < ALL (a)", "x IN (1,2=y)", "UPDATE(x.y)", "TSEQUAL(x)",
+            "x BETWEEN 1 AND y=2", "MATCH(x)", "NOT (x LIKE @pattern AND y)", "x AND y=2",
+        ] { assert (try parse_sql_with_dialect("SELECT 1 WHERE $condition", dialect)).is_err() }
+        for sql in [
+            "SELECT IIF(x > 0, a, b), CASE a WHEN 1 THEN x WHEN 2 THEN y END FROM t",
+            "SELECT f(DISTINCT x), dbo.f(DEFAULT, x), [f](DEFAULT), dbo.f(ALL x, y), count(*) FROM t",
+            "SELECT TRIM(*), TRIM(x), TRIM(LEADING '-' FROM x), TRIM(BOTH FROM y), [trim](a,b) FROM t",
+            "SELECT N'new name' = x, 'a' = y, [id] = 2, LOCALTIME = 3, .t2::f() FROM t",
+            "SELECT NEXT VALUE FOR dbo.s OVER (ORDER BY t.key_col DESC) FROM t",
+            "SELECT LEN(\"\"), \"\" FROM t WHERE x=\"\" GROUP BY \"\" ORDER BY \"\"",
+            "SELECT * FROM t JOIN u ON t.id=u.id WHERE t.x IS NULL HAVING COUNT(*)>0",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT []", "SELECT t.[]", "SELECT t.\"\"", "SELECT \"\"(x)",
+            "SELECT CASE WHEN NULL THEN 1 END", "SELECT CASE WHEN @v THEN 1 END",
+            "SELECT IIF(x,1,0)", "SELECT IIF(x=1, y=2, 3)",
+            "SELECT IIF(x=1, y)", "SELECT CASE WHEN 1 THEN x END", "SELECT CASE x WHEN y=1 THEN 2 END",
+            "SELECT f(x=1)", "SELECT f(DISTINCT a,b)", "SELECT f(ALL *)", "SELECT [f](*)",
+            "SELECT x = y = z", "SELECT x LIKE 'a'", "SELECT x IN (1,2)", "SELECT (x=y)",
+            "SELECT TRIM(a,)", "SELECT TRIM(x=y)", "SELECT TRIM(LEADING x)", "SELECT ADD = x FROM t",
+            "SELECT * FROM t JOIN u ON x", "SELECT 1 HAVING 1",
+            "UPDATE t SET v=1 WHERE x", "DELETE FROM t WHERE x IS FALSE",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "REGEXP_LIKE as a search condition is specific to SQL Server" {
+    check_val_accept("SELECT 1 WHERE REGEXP_LIKE(x,y,'i')", "mssql")
+    check_val_accept("SELECT 1 WHERE REGEXP_LIKE(x,y)=1", "fabric")
+    assert (try parse_sql_with_dialect("SELECT 1 WHERE REGEXP_LIKE(x,y)", "fabric")).is_err()
+    assert (try parse_sql_with_dialect("SELECT 1 WHERE REGEXP_LIKE(x,y)=1", "mssql")).is_err()
+}
+
+test "SQL Server JSON aggregate ordering is inside the aggregate" {
+    for sql in [
+        "SELECT JSON_OBJECTAGG(), JSON_ARRAYAGG(), JSON_OBJECTAGG(NULL ON NULL)",
+        "SELECT JSON_OBJECTAGG(k:v RETURNING JSON) OVER (PARTITION BY a,b) FROM t",
+        "SELECT JSON_ARRAYAGG(v ORDER BY id DESC ABSENT ON NULL) OVER () FROM t",
+    ] { check_val_accept(sql, "mssql") }
+    for sql in [
+        "SELECT JSON_OBJECTAGG(RETURNING JSON)", "SELECT JSON_ARRAYAGG(NULL ON NULL)",
+        "SELECT JSON_OBJECTAGG(k:v) OVER (ORDER BY id)", "SELECT JSON_ARRAYAGG(x) WITHIN GROUP (GRAPH PATH)",
+    ] { assert (try parse_sql_with_dialect(sql, "mssql")).is_err() }
+}

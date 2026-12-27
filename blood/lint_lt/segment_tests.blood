@@ -1,0 +1,290 @@
+namespace flowscope
+
+test "LT01 labels SUBSTRING, TRIM and trigger grammar without exposing literal contents" {
+    let code = "LINT_LT_001"
+    let substring = "SELECT SUBSTRING(val FROM 1  FOR 3) FROM t"
+    for (dialect, label) in [("postgres", "'FOR' keyword"), ("vertica", "'FOR' keyword"),
+        ("ansi", "data type identifier"), ("sqlite", "data type identifier")] {
+        let issues = lt_test_rule(substring, dialect, .Null, code)
+        assert issues.len() == 1
+        assert issues[0].message == "Expected only single space before $label. Found '  '."
+    }
+    let column = lt_test_rule("SELECT SUBSTRING(val FROM k  FOR n) FROM t", "ansi", .Null, code)
+    assert column.len() == 1 && column[0].message == "Expected only single space before naked identifier. Found '  '."
+    for dialect in ["mysql", "mariadb"] {
+        let trim = lt_test_rule("SELECT TRIM(BOTH  'x' FROM val) FROM t", dialect, .Null, code)
+        assert trim.len() == 1 && trim[0].message == "Expected only single space before quoted literal. Found '  '."
+    }
+    let sql = "CREATE  TRIGGER trg  BEFORE INSERT OR UPDATE OR  DELETE ON t FOR EACH  ROW EXECUTE  FUNCTION fn()"
+    let issues = lt_test_rule(sql, "postgres", .Null, code)
+    let names = ["TRIGGER", "BEFORE", "DELETE", "ROW", "FUNCTION"]
+    assert issues.len() == names.len()
+    for i in 0..issues.len() {
+        assert issues[i].message == "Expected only single space before '${names[i]}' keyword. Found '  '."
+    }
+    let alias = lt_test_rule("SELECT v FROM foo f(a) WHERE v = 1", "ansi", .Null, code)
+    assert alias.len() == 1 && alias[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+}
+
+test "LT01 and LT06 distinguish UNIQUE calls in triggers from key declarations" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "SELECT UNIQUE (x) FROM t",
+            "SELECT x, UNIQUE (y) FROM t WHERE UNIQUE (x) > 0",
+            "CREATE TRIGGER d AFTER DELETE ON t FOR EACH ROW DELETE FROM a WHERE x NOT IN (SELECT UNIQUE (x) FROM t);",
+            "CREATE TABLE t (x INT, y INT DEFAULT (UNIQUE (x)))",
+            "CREATE TABLE t (x INT, y INT GENERATED ALWAYS AS (UNIQUE (x)))"
+        ] {
+            let fixed = sql.replace("UNIQUE (", "UNIQUE(")
+            let issues = lint_source(sql, dialect, cfg, .None)
+            assert issues.any { issue => issue.code == "LINT_LT_001" }
+            assert issues.any { issue => issue.code == "LINT_LT_006" }
+            assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == fixed
+            assert lint_source(fixed, dialect, cfg, .None).is_empty()
+        }
+        for sql in ["CREATE TABLE t (x INT, UNIQUE(x))",
+            "CREATE TABLE t (x INT, CONSTRAINT uk UNIQUE(x))", "ALTER TABLE t ADD UNIQUE(x)",
+            "ALTER TABLE t ADD CONSTRAINT uk UNIQUE(x)"] {
+            let issues = lint_source(sql, dialect, cfg, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_LT_001"
+            assert issues[0].message == "Expected single whitespace between 'UNIQUE' keyword and start bracket '('."
+            let fixed = sql.replace("UNIQUE(", "UNIQUE (")
+            assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == fixed
+            assert lint_source(fixed, dialect, cfg, .None).is_empty()
+        }
+    }
+}
+
+test "LT01 and LT06 distinguish ClickHouse engines and settings from a query call" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for (object, role) in [("DATABASE d", "'Replicated' keyword"), ("TABLE t (k Int8)", "function name identifier")] {
+        let sql = "CREATE $object ENGINE=Replicated ('a', 'b', 'c') SETTINGS a=true, b=FALSE"
+        let issues = lint_source(sql, "clickhouse", cfg, .None)
+        assert issues.len() == 7 && issues.all { issue => issue.code == "LINT_LT_001" }
+        assert issues[1].message == "Expected single whitespace between raw comparison operator '=' and $role."
+        assert issues[4].message == "Expected single whitespace between raw comparison operator '=' and naked identifier."
+        assert issues[6].message == issues[4].message
+        let fixed = "CREATE $object ENGINE = Replicated('a', 'b', 'c') SETTINGS a = true, b = FALSE"
+        assert fix_sql(sql, "clickhouse", cfg, FixOptions {}).sql == fixed
+        assert lint_source(fixed, "clickhouse", cfg, .None).is_empty()
+    }
+    let expression = "SELECT Replicated (x) FROM t WHERE engine=true SETTINGS a=true"
+    let issues = lint_source(expression, "clickhouse", cfg, .None)
+    assert issues.any { issue => issue.code == "LINT_LT_006" }
+    assert issues.any { issue => issue.message.ends_with("and 'true' keyword.") }
+    assert issues.any { issue => issue.message.ends_with("and naked identifier.") }
+}
+
+test "LT01 option names follow the enclosing dialect grammar, including nested queries" {
+    let code = "LINT_LT_001"
+    for (dialect, sql, name) in [
+        ("bigquery", "CREATE TABLE t (n INT64 OPTIONS (description='count'))", "parameter"),
+        ("bigquery", "EXPORT DATA OPTIONS (uri='gs://bucket/path') AS SELECT 1", "export option"),
+        ("postgres", "ALTER TABLE t SET (fillfactor=75)", "properties naked identifier"),
+        ("vertica", "SELECT predict_linear_reg(x USING PARAMETERS model_name='model') FROM t", "parameter"),
+        ("mysql", "CREATE TABLE t (n INT) ENGINE=InnoDB", "parameter"),
+        ("sparksql", "CREATE DATABASE d WITH DBPROPERTIES ('owner'='finance')", "quoted identifier"),
+        ("snowflake", "CREATE STAGE src URL='s3://secure/path/'", "'URL' keyword"),
+        ("exasol", "ALTER SESSION SET TIME_ZONE='Europe/Lisbon'", "session parameter"),
+    ] {
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 2
+        assert issues[0].message == "Expected single whitespace between $name and raw comparison operator '='."
+        assert lt_fixed(sql, issues) == sql.replace("=", " = ")
+    }
+    lt_check_reflow("CREATE TABLE t (n INT64 OPTIONS(description='count'))",
+        "CREATE TABLE t (n INT64 OPTIONS (description = 'count'))", "bigquery", .Null, code)
+    for dialect in ["bigquery", "postgres", "snowflake", "mysql", "mssql"] {
+        let query = "CREATE VIEW v AS SELECT * FROM t WHERE url='s3://opaque/'"
+        let issues = lt_test_rule(query, dialect, .Null, code)
+        assert issues.len() == 2
+        assert issues[0].message == "Expected single whitespace between naked identifier and raw comparison operator '='."
+        assert issues[1].message == "Expected single whitespace between raw comparison operator '=' and quoted literal."
+    }
+    let multi = "CREATE STAGE src URL='s3://a/'; SELECT * FROM s WHERE url='s3://b/'"
+    let issues = lt_test_rule(multi, "snowflake", .Null, code)
+    assert issues.len() == 4
+    assert issues[1].message.ends_with("and bucket path.")
+    assert issues[3].message.ends_with("and quoted literal.")
+}
+
+test "LT01 recognizes LOAD DATA options while LT06 still visits FILES in queries" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    let sql = "LOAD DATA INTO t PARTITIONS(a=1) FROM FILES(format='CSV',uris=['gs://b/a-b'])"
+    let fixed = "LOAD DATA INTO t PARTITIONS (a = 1) FROM FILES (format = 'CSV', uris = ['gs://b/a-b'])"
+    let gaps = lt_test_rule(sql, "bigquery", config, "LINT_LT_001")
+    assert gaps.len() == 9 && lt_fixed(sql, gaps) == fixed
+    assert gaps[3].message == "Expected single whitespace between 'FILES' keyword and start bracket '('."
+    for i in [1u64, 4u64, 7u64] {
+        assert gaps[i].message == "Expected single whitespace between parameter and raw comparison operator '='."
+    }
+    assert lt_test_rule(fixed, "bigquery", config, "LINT_LT_006").is_empty()
+    let other = "LOAD DATA OVERWRITE my-project.ds.t(id INT64) FROM FILES(format='AVRO')"
+    let spaced = "LOAD DATA OVERWRITE my-project.ds.t (id INT64) FROM FILES (format = 'AVRO')"
+    for (input, expected) in [
+        ("$sql;\nSELECT * FROM FILES (x)", "$fixed;\nSELECT * FROM FILES(x)"),
+        ("$other\n$sql", "$spaced\n$fixed")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, "bigquery", config, options).sql == expected
+            assert !fix_sql(expected, "bigquery", config, options).changed
+        }
+    }
+    lt_check_reflow("SELECT FILES (format = 1)", "SELECT FILES(format = 1)", "bigquery", config, "LINT_LT_006")
+}
+
+test "LT01 distinguishes MySQL partition and subpartition KEY option names from constraints" {
+    for dialect in ["mysql", "mariadb"] {
+        for (suffix, label) in [
+            ("PARTITION BY KEY(a)", "parameter"),
+            ("PARTITION BY HASH (a) SUBPARTITION BY KEY(a)", "'KEY' keyword"),
+            ("PARTITION BY HASH (a) SUBPARTITION BY KEY(a, b)", "parameter")
+        ] {
+            let sql = "CREATE TABLE t (a INT, b INT) $suffix"
+            let gaps = lt_test_rule(sql, dialect, .Null, "LINT_LT_001")
+            assert gaps.len() == 1 && lt_fixed(sql, gaps) == sql.replace("KEY(", "KEY (")
+            assert gaps[0].message == "Expected single whitespace between $label and start bracket '('."
+        }
+        let algorithm = "CREATE TABLE t (a INT) PARTITION BY HASH (a) SUBPARTITION BY KEY ALGORITHM=1 (a)"
+        let gaps = lt_test_rule(algorithm, dialect, .Null, "LINT_LT_001")
+        assert gaps.len() == 2
+        assert gaps[0].message == "Expected single whitespace between 'ALGORITHM' keyword and raw comparison operator '='."
+        let key = lt_test_rule("CREATE TABLE t (a INT, PRIMARY KEY(a))", dialect, .Null, "LINT_LT_001")
+        assert key.len() == 1 && key[0].message == "Expected single whitespace between 'KEY' keyword and start bracket '('."
+    }
+}
+
+test "LT01 identifies Oracle declarations without confusing a return expression" {
+    let sql = "CREATE FUNCTION twice(n  NUMBER) RETURN NUMBER IS v  VARCHAR2(10); BEGIN RETURN n*2; END;"
+    let issues = lt_test_rule(sql, "oracle", .Null, "LINT_LT_001")
+    assert issues.len() == 4
+    for i in [0u64, 1u64] {
+        assert issues[i].message == "Expected only single space before data type identifier. Found '  '."
+    }
+    assert issues[2].message == "Expected single whitespace between naked identifier and binary operator '*'."
+    let storage = "CREATE TABLE t (id NUMBER) STORAGE (INITIAL 64K NEXT 2M)"
+    let sizes = lt_test_rule(storage, "oracle", .Null, "LINT_LT_001")
+    assert sizes.len() == 2
+    for issue in sizes { assert issue.message == "Expected single whitespace between numeric literal and size prefix." }
+}
+
+test "LT01 reports opaque Spark setting gaps without editing the payload" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for dialect in ["sparksql", "databricks"] {
+        for payload in ["s3a://MyBucket/a-b", "dynamic,static", "prod-east"] {
+            let sql = "SET key = $payload"
+            let issues = lt_test_rule(sql, dialect, .Null, code)
+            assert !issues.is_empty()
+            for issue in issues { assert issue.autofix.is_none() }
+            let result = fix_sql("SET key=$payload; SELECT x-y FROM t", dialect, config, FixOptions {})
+            assert result.sql == "SET key = $payload; SELECT x - y FROM t"
+            assert !fix_sql(result.sql, dialect, config, FixOptions {}).changed
+        }
+        for (sql, fixed) in [
+            ("SET my-key=1", "SET my-key = 1"),
+            ("SET spark.sql.test=org.sample.Lib", "SET spark.sql.test = org.sample.Lib"),
+            ("SET VAR x=a-b", "SET VAR x = a - b"),
+            ("SET VARIABLE x=1+2", "SET VARIABLE x = 1 + 2"),
+        ] {
+            lt_check_reflow(sql, fixed, dialect, .Null, code)
+        }
+    }
+    lt_check_reflow("SET key=(1,2)", "SET key = (1, 2)", "databricks", .Null, code)
+    let sql = "SET key=(1,2)"
+    let issues = lt_test_rule(sql, "sparksql", .Null, code)
+    assert issues.len() == 3
+    assert issues[1].message == "Expected single whitespace between raw comparison operator '=' and start bracket '('."
+    assert issues[2].message == "Expected single whitespace between comma ',' and numeric literal."
+    assert issues[2].span == .Some(Span { start: 11, end: 12 }) && issues[2].autofix.is_none()
+    assert lt_fixed(sql, issues) == "SET key = (1,2)"
+    let residual = lint_source("SET key = (1,2)", "sparksql", config, .None)
+    assert residual.len() == 1 && residual[0].message == issues[2].message && residual[0].autofix.is_none()
+}
+
+test "LT01 leaves raw Spark SET values intact between ordinary SQL statements" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for payload in ["(1,2)", "concat(1,2)", "a  b", "1+2", "p=q", "s3a://bucket/x/*", "a 'unfinished", "é", "+"] {
+        let sql = "SET key=$payload; SET VAR v=1+2; SELECT  x-y FROM t"
+        let fixed = "SET key = $payload; SET VAR v = 1 + 2; SELECT x - y FROM t"
+        let issues = lt_test_rule(sql, "sparksql", .Null, "LINT_LT_001")
+        assert lt_fixed(sql, issues) == fixed
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "sparksql", config, options).sql == fixed
+            assert !fix_sql(fixed, "sparksql", config, options).changed
+        }
+    }
+}
+
+test "LT01 reports Spark lexical gaps without granting edits in raw SET values" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (value, last) in [
+        ("-7", "Expected single whitespace between raw comparison operator '=' and sign indicator '-'."),
+        ("a:b", "Expected single whitespace between colon and word."),
+        ("p=q", "Expected single whitespace between equals and word."),
+        ("1+2", "Expected single whitespace between plus and numeric literal."),
+        ("(1,+2)", "Expected single whitespace between comma ',' and sign indicator '+'."),
+        ("/a/b/*", "Expected single whitespace between divide and star."),
+        ("x  \r\n  y", "Unnecessary trailing whitespace.")
+    ] {
+        let sql = "SET key=$value"
+        let issues = lint_source(sql, "sparksql", config, .None)
+        assert issues.len() >= 2 && issues[issues.len() - 1].message == last
+        for i in 2..issues.len() { assert issues[i].autofix.is_none() }
+        assert fix_sql(sql, "sparksql", config, FixOptions {}).sql == "SET key = $value"
+    }
+    for text in ["'x  \r\n  y'", "\"x  \r\n  y\"", "x /* path */ y"] {
+        assert lint_source("SET key = $text", "sparksql", config, .None).is_empty()
+    }
+    let source = "SET key = a--b; SELECT x-y FROM t"
+    assert fix_sql(source, "sparksql", config, FixOptions {}).sql == "SET key = a--b; SELECT x - y FROM t"
+}
+
+test "LT01 keeps complete Spark file literals distinct from paths and comments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for dialect in ["sparksql", "databricks"] {
+        for uri in ["s3a://Bucket/folder/out.csv", "s3a://x-a/ord?a=b&c=1", "hdfs:///path/f.csv.gz"] {
+            let sql = "SET key=$uri"
+            let issues = lint_source(sql, dialect, config, .None)
+            assert issues.len() == 2
+            assert issues[1].span == .Some(Span { start: 8, end: sql.len() })
+            assert issues[1].message == "Expected single whitespace between raw comparison operator '=' and file literal."
+            assert fix_sql(sql, dialect, config, FixOptions {}).sql == "SET key = $uri"
+        }
+        for path in ["s3://bucket/dir", "s3://bucket/out.CSV", "dir/file.csv"] {
+            let sql = "SET key = $path"
+            let issues = lint_source(sql, dialect, config, .None)
+            assert !issues.is_empty() && issues.all { issue => issue.autofix.is_none() }
+        }
+    }
+}
+
+test "LT01 distinguishes T-SQL unit literals, percentages and expression aliases" {
+    let code = "LINT_LT_001"
+    let sql = "ALTER DATABASE db MODIFY FILE (NAME=f, MAXSIZE=30GB, FILEGROWTH=5%)"
+    let issues = lt_test_rule(sql, "mssql", .Null, code)
+    assert issues.len() == 7
+    let start = sql.find("30GB")?
+    assert issues[3].span == .Some(Span { start, end: start + 4 })
+    assert issues[3].message == "Expected single whitespace between raw comparison operator '=' and size literal."
+    assert issues[6].message == "Expected single whitespace between numeric literal and percent."
+    for (input, expected) in [
+        (sql, "ALTER DATABASE db MODIFY FILE (NAME = f, MAXSIZE = 30GB, FILEGROWTH = 5 %)"),
+        ("ALTER DATABASE db MODIFY (MAXSIZE=20  GB)", "ALTER DATABASE db MODIFY (MAXSIZE = 20 GB)"),
+        ("DBCC TRACEON (3205, -1)", "DBCC TRACEON (3205, - 1)"),
+        ("SELECT 1;GO;GO;;", "SELECT 1; GO; GO;;"),
+        ("SELECT x FROM t WITH (FORCESEEK(ix(a, b)))", "SELECT x FROM t WITH (FORCESEEK (ix (a, b)))"),
+        ("SELECT 0 AS c FOR XML PATH('r'), ROOT('result')", "SELECT 0 AS c FOR XML PATH ('r'), ROOT ('result')"),
+        ("IF NOT EXISTS (SELECT 1 FROM idx) CREATE INDEX ix ON dbo.t(id)",
+            "IF NOT EXISTS (SELECT 1 FROM idx) CREATE INDEX ix ON dbo.t (id)"),
+    ] {
+        lt_check_reflow(input, expected, "mssql", .Null, code)
+    }
+    for input in [r"SELECT $PARTITION.pf_order(ordered_at) FROM t", "SELECT @doc.query('a').value('b', 'int')",
+        "SELECT 10 GB, ROOT(a), ACTION(b), t.size % 2 FROM t", "SELECT 1 WHERE x !\n < 2"] {
+        assert lt_test_rule(input, "mssql", .Null, code).is_empty()
+    }
+}

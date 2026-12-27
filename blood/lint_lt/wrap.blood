@@ -1,184 +1,866 @@
 namespace flowscope
 
-// Keep the established byte-based 300/280 split for very long source lines.
-// Other LT05 rewrites use character counts instead of byte counts.
-priv fn lt_legacy_split(line: str) -> str {
-    let start = line.len() - line.trim_start_view().len()
-    let result = ""
-    while line.len() - start > 300 {
-        let probe = line.floor_char_boundary(start + 280)
-        let cut = start + (line[start..probe].rfind(" ") ?? (probe - start))
-        if !result.is_empty() { result.push("\n") }
-        result.push(line[start..cut].trim_end_view())
-        result.push("\n")
-        start = line.len() - line[cut..].trim_start_view().len()
-    }
-    result.push(line[start..])
-    result
+// LT05 plans local breaks between significant tokens. The source spelling
+// of literals, identifiers and template expressions is never reconstructed.
+priv struct LtWrap {
+    limit: u64
+    base: str
+    unit: str
+    newline: str
+    generic: bool
+    fill: bool
+    implicit: bool
+    indent_selected: bool
+    indent_on: bool
+    comma: LtPosition
+    operator: LtPosition
+    comparison: LtPosition
+    budget: u64
+    copy: bool
+    cast: bool
+    dialect: str
+    keywords: Vec<u64> = []
+    cuts: Vec<IssuePatchEdit> = []
 }
 
-priv fn lt_inline_comment(line: str) -> u64 {
-    let quote: u8 = 0
-    let i: u64 = 0
-    while i + 1 < line.len() {
-        let b = line.byte(i)
-        if quote != 0 {
-            if b == quote {
-                if line.byte(i + 1) == quote { i += 1 } else { quote = 0 }
-            }
-        } else if b == '\'' || b == '"' {
-            quote = b
-        } else if b == '-' && line.byte(i + 1) == '-' { return i }
-        i += 1
+priv fn lt_wrap_tokens(line: str, dialect: str, start: u64, paths: [Span]) -> Vec<Token> {
+    if !lt_template(line) && paths.is_empty() { return lex_with_comments(line, dialect) }
+    // One opaque operand per tag or path. Use byte widths to keep
+    // lexical offsets aligned with the original UTF-8 line.
+    let masked = std.bytes.of_str(line)
+    for path in paths {
+        if path.start < start || path.end > start + line.len() { return [] }
+        for i in path.start - start..path.end - start { masked[i] = 'x' }
     }
-    line.len()
+    for tag in lt_template_spans(line, 0, line.len()) {
+        let text = line[tag.start..tag.end]
+        if !(text.ends_with("}}") || text.ends_with("%}") || text.ends_with("#}")) { return [] }
+        for i in tag.start..tag.end { masked[i] = 'x' }
+    }
+    lex_with_comments(std.text.from_utf8(masked) ?? "", dialect)
 }
 
-priv fn lt_rewrite_line(line: str, opts: LtLongOptions) -> Option<str> {
-    let trimmed = line.trim_start_view()
-    if trimmed.starts_with("--") || trimmed.starts_with("/*") || trimmed.starts_with("*") ||
-        trimmed.starts_with("{#") { return .None }
-    if line.len() > 300 { return .Some(lt_legacy_split(line)) }
-    if line.char_count() <= opts.limit { return .None }
-    let indent = line[..lt_skip_inline(line, 0)]
-    let comment = lt_inline_comment(line)
-    if comment < line.len() {
-        let prefix = line[..lt_nonspace_end(line[..comment])]
-        if !prefix.is_empty() && prefix.trim_view() != "," {
-            let code = if prefix.char_count() > opts.limit {
-                lt_rewrite_code(prefix, indent, opts.limit) ?? prefix.clone()
-            } else { prefix.clone() }
-            let note = line[comment..comment + lt_nonspace_end(line[comment..])]
-            if opts.comments_after { return .Some("$code\n$indent$note") }
-            return .Some("$indent$note\n$code")
-        }
-    }
-    lt_rewrite_code(line, indent, opts.limit)
-}
-
-priv fn lt_line_break(line: str, cut: u64, indent: str, continuation: bool) -> Option<str> {
-    if cut == 0 || cut >= line.len() { return .None }
-    let left = line[..cut].trim_end_view()
-    let right = line[cut..].trim_start_view()
-    if left.is_empty() || right.is_empty() { return .None }
-    let extra = if continuation { "    " } else { "" }
-    .Some("$left\n$indent$extra$right")
-}
-
-priv fn lt_rewrite_code(line: str, indent: str, limit: u64) -> Option<str> {
-    let text = lower(line)
-    let over = text.find(" over (") ?? text.len()
-    if over < text.len() {
-        if lt_window_modifier(line, text, indent, over) is .Some(output) { return .Some(output) }
-        if lt_window_alias(line, indent, over) is .Some(output) { return .Some(output) }
-    }
-    if !text.contains(" over ") {
-        let marker = text.find(") as ") ?? text.len()
-        if marker < text.len() { return lt_line_break(line, marker + 1, indent, true) }
-    }
-    let equals = text.find(") = ") ?? text.len()
-    if equals < text.len() { return lt_line_break(line, equals + 1, indent, false) }
-    let alias = text.rfind(" as ") ?? text.len()
-    if lt_line_break(line, alias, indent, true) is .Some(output) { return .Some(output) }
-    let clause = text.len()
-    for keyword in [" from ", " where ", " qualify ", " order by ", " group by ", " having ", " join "] {
-        clause = std.num.min(clause, text.find(keyword) ?? text.len())
-    }
-    if lt_line_break(line, clause, indent, false) is .Some(output) { return .Some(output) }
-    lt_wrap_space(line, indent, limit)
-}
-
-priv fn lt_text_close(line: str, open: u64) -> u64 {
+// Model type parameters and collection literals as nested groups in the
+// local layout scan. The lexer counts only parentheses. Keep every byte
+// offset, including both closers in a nested type that ends with >>.
+priv fn lt_wrap_groups(line: str, mut tokens: Vec<Token>, dialect: str) {
+    if dialect == "generic" || !tokens.any({ t => t.text is "<" | "<>" | "{" | "[" }) { return }
+    let groups: Vec<Token> = []
+    let types = LtAngleRange {}
     let depth: u64 = 0
-    for i in open..line.len() {
-        if line.byte(i) == '(' { depth += 1 }
-        if line.byte(i) == ')' && depth > 0 {
-            depth -= 1
-            if depth == 0 { return i }
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let angle = lt_angle_step(line, tokens.view_of(), i, dialect, mut types)
+        let array = (dialect is "duckdb" | "clickhouse" | "bigquery") && (t.text is "[" | "]")
+        let object = dialect == "duckdb" && (t.text is "{" | "}")
+        if !angle && !array && !object {
+            let item = t.clone()
+            item.depth += depth
+            groups.push(move item)
+        } else {
+            for pos in t.start..t.end {
+                // STRUCT<> opens and closes a group in one token. A
+                // shift inside a field's OPTIONS stays an operator.
+                let open = (t.text is "<" | "[" | "{") || (t.text == "<>" && pos == t.start)
+                let mark = if open { "(" } else { ")" }
+                if !open {
+                    if depth == 0 { return }
+                    depth -= 1
+                }
+                groups.push(Token {
+                    text: mark.clone(), upper: mark.clone(), kind: "symbol",
+                    start: pos, end: pos + 1, depth: t.depth + depth,
+                })
+                if open { depth += 1 }
+            }
         }
     }
-    line.len()
+    if depth == 0 { tokens = move groups }
 }
 
-priv fn lt_window_modifier(line: str, text: str, indent: str, over: u64) -> Option<str> {
-    let at = text[..over].rfind(" ignore nulls") ?? (text[..over].rfind(" respect nulls") ?? over)
-    if at == over { return .None }
-    let func = line[..at].trim_end_view()
-    if func.is_empty() { return .None }
-    let modifier = line[at..over].trim_view()
-    let tail = line[over + 1..].trim_start_view()
-    let open = func.find("(") ?? func.len()
-    if func.ends_with(")") && open < func.len() && lt_text_close(func, open) + 1 == func.len() {
-        let head = func[..open].trim_end_view()
-        let inner = func[open + 1..func.len() - 1].trim_view()
-        if !head.is_empty() && inner.contains("(") && inner.contains(")") {
-            return .Some("$head(\n$indent    $inner\n$indent) $modifier\n$indent    $tail")
+priv fn lt_wrap_at(line: str, tokens: [Token], i: u64, level: u64, mut plan: LtWrap) {
+    if i == 0 || i >= tokens.len() { return }
+    let start = tokens[i - 1].end
+    let end = tokens[i].start
+    if !lt_whitespace(line[start..end]) { return }
+    let size = plan.newline.len() + plan.base.len() + plan.unit.len() * level
+    if size > plan.budget { return }
+    plan.budget -= size
+    let indent = plan.unit.repeat(level)
+    plan.cuts.push(lt_edit(start, end, "${plan.newline}${plan.base}$indent"))
+}
+
+priv fn lt_wrap_fits(line: str, tokens: [Token], first: u64, end: u64, level: u64, plan: LtWrap) -> bool {
+    if first >= end { return true }
+    let indent = plan.base.len() + plan.unit.len() * level
+    let body = line[tokens[first].start..tokens[end - 1].end]
+    indent + body.len() <= plan.limit || indent + body.char_count() <= plan.limit
+}
+
+priv fn lt_wrap_clause(tokens: [Token], i: u64, end: u64, dialect: str) -> bool {
+    let t = tokens[i]
+    if t.kind != "word" { return false }
+    let prev = tokens[i - 1].upper
+    let next = if i + 1 < end { tokens[i + 1].upper } else { "" }
+    match t.upper {
+        "FROM" => !(prev is "DISTINCT" | "SYSTEM_TIME" | "STARTING") && !(dialect == "redshift" && next == "DATASHARE"),
+        "PREFERRING" => dialect == "exasol",
+        "LIMIT" => dialect != "redshift" || prev != "CONNECTION",
+        "WHERE" | "HAVING" | "QUALIFY" | "WINDOW" | "UNION" | "INTERSECT" => true,
+        "ORDER" | "GROUP" | "PARTITION" => next == "BY",
+        "DISTRIBUTED" | "DISTRIBUTE" | "CLUSTER" | "SORT" => next == "BY" && dialect != "generic",
+        "MATCH_RECOGNIZE" => next == "(" && dialect != "generic",
+        "WITH" => {
+            let check = if next is "LOCAL" | "CASCADED" { i + 2 } else { i + 1 }
+            check + 1 < end && tokens[check].word("CHECK") && tokens[check + 1].word("OPTION")
+        },
+        "JOIN" => !lt_join_modifier(prev) && prev != "ASOF" && !(dialect == "clickhouse" && prev == "ARRAY"),
+        "ASOF" => next == "JOIN",
+        "CROSS" | "OUTER" if next == "APPLY" => dialect_family(dialect) == "mssql",
+        "LEFT" | "RIGHT" | "INNER" | "CROSS" | "FULL" => i + 1 < end &&
+            (tokens[i + 1].word("JOIN") || (i + 2 < end && tokens[i + 1].word("OUTER") && tokens[i + 2].word("JOIN"))),
+        _ => false,
+    }
+}
+
+// A DDL or privilege statement can contain FROM, AS and LIMIT without
+// starting a query clause. Re-enter query layout at AS SELECT or a
+// query body, including INSERT … SELECT and ALTER … MODIFY QUERY.
+priv fn lt_wrap_command(head: str) -> bool {
+    head is "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "ATTACH" | "DETACH" |
+        "COPY" | "ENGINE" | "CONSTRAINT" | "COMMENT" | "RENAME" | "TRUNCATE" | "OPTIMIZE"
+}
+
+priv fn lt_wrap_cast(t: [Token], first: u64) -> bool {
+    first >= 2 && t[first - 1].text == "(" && t[first - 2].upper is "CAST" | "SAFE_CAST" | "TRY_CAST"
+}
+
+// The parentheses in f(...) AS (x, y) list the result columns. They
+// belong to the alias, so a long expression must wrap in f's arguments.
+priv fn lt_wrap_alias_list(t: [Token], at: u64, end: u64, dialect: str) -> bool {
+    dialect is "hive" | "sparksql" | "databricks" && at >= 2 && at + 2 < end &&
+        t[at - 2].text == ")" && t[at - 1].word("AS") && t[at].text == "(" &&
+        t[at + 1].ident() && t[at + 2].text is "," | ")"
+}
+
+// Choose the last opening bracket whose first child starts within the
+// margin. The first nonempty group is the fallback for a long name.
+priv fn lt_wrap_open(line: str, tokens: [Token], first: u64, end: u64, level: u64, plan: LtWrap) -> u64 {
+    let depth = tokens[first].depth
+    let width = plan.base.char_count() + plan.unit.char_count() * level
+    let start = tokens[first].start
+    let open = end
+    for i in first..end - 1 {
+        if tokens[i].depth != depth || tokens[i].text != "(" || tokens[i + 1].text == ")" { continue }
+        if lt_wrap_alias_list(tokens, i, end, plan.dialect) { continue }
+        if plan.generic { return i }
+        let next = tokens[i + 1].start
+        width += line[start..next].char_count()
+        if width >= plan.limit && open != end { break }
+        open = i
+        start = next
+    }
+    open
+}
+
+priv fn lt_wrap_join(tokens: [Token], first: u64, end: u64) -> u64 {
+    let i = first
+    while i < end && lt_join_modifier(tokens[i].upper) { i += 1 }
+    if i < end && tokens[i].word("JOIN") { i + 1 } else { first }
+}
+
+// Return the FROM owned by the DELETE header and the first source.
+// In MySQL, DELETE FROM targets USING sources is the multi-table form.
+// A USING after JOIN is a join condition and does not affect the header.
+priv fn lt_wrap_delete(tokens: [Token], first: u64, end: u64, dialect: str) -> (u64, u64) {
+    if !tokens[first].word("DELETE") { return (end, first) }
+    let family = dialect_family(dialect)
+    let i = first + 1
+    if family is "postgres" | "mssql" | "redshift" | "duckdb" | "snowflake" | "bigquery" | "exasol" {
+        if tokens[i].word("FROM") { return (i, i + 1) }
+    } else if dialect is "mysql" | "mariadb" {
+        while i < end && (tokens[i].upper is "LOW_PRIORITY" | "QUICK" | "IGNORE") { i += 1 }
+        if i < end && tokens[i].word("FROM") {
+            for j in i + 1..end {
+                if tokens[j].word("USING") { return (i, j + 1) }
+                if lt_wrap_clause(tokens, j, end, dialect) || tokens[j].text == "(" { break }
+            }
         }
     }
-    .Some("$func $modifier\n$indent    $tail")
+    (end, first)
 }
 
-priv fn lt_window_alias(line: str, indent: str, over: u64) -> Option<str> {
-    let open = over + 6
-    let close = lt_text_close(line, open)
-    if close >= line.len() { return .None }
-    let tail = line[close + 1..].trim_start()
-    if !lower(tail).contains("as ") { return .None }
-    let prefix = line[..over].trim_end_view()
-    let keyword = line[over..open].trim_view()
-    let inside = line[open + 1..close].trim()
-    if prefix.is_empty() || inside.is_empty() { return .None }
-    let order = lower(inside).find(" order by ") ?? inside.len()
-    let result = "$prefix\n$indent    $keyword (\n$indent        ${inside[..order].trim_view()}"
-    if order < inside.len() { result.push("\n$indent        ${inside[order + 1..].trim_start_view()}") }
-    result.push("\n$indent    )\n$indent    $tail")
-    .Some(result)
+priv fn lt_wrap_header(tokens: [Token], first: u64, end: u64, dialect: str) -> u64 {
+    let next = first + 1
+    if next >= end { return first }
+    match tokens[first].upper {
+        "GROUP" | "ORDER" | "PARTITION" if tokens[next].word("BY") => next + 1,
+        "SELECT" if tokens[next].word("DISTINCT") || tokens[next].word("ALL") => next + 1,
+        "LIMIT" | "WINDOW" if dialect != "generic" => next,
+        "RETURNING" if tokens[next].word("WITH") && next + 1 < end && tokens[next + 1].text == "(" =>
+            lt_close(tokens, next + 1) + 1,
+        "DELETE" if dialect_family(dialect) == "mssql" && (tokens[next].upper is "OPENQUERY" | "OPENROWSET") => next,
+        "DECLARE" if dialect_family(dialect) == "mssql" && tokens[next].text.starts_with("@") => next,
+        "OUTPUT" if dialect_family(dialect) == "mssql" => next,
+        "ADD" | "ALTER" if dialect_family(dialect) == "databricks" && tokens[next].word("COLUMN") => next + 1,
+        "SET" if dialect != "generic" && (tokens[next].text.starts_with("@") || dialect == "snowflake" ||
+            (tokens[next].upper is "VAR" | "VARIABLE" | "EXPRESSION") ||
+            (next + 1 < end && tokens[next + 1].text == "." && dialect != "oracle")) => first,
+        "SELECT" | "WHEN" | "THEN" | "ELSE" | "WHERE" | "HAVING" | "QUALIFY" | "ON" |
+        "SET" | "VALUES" | "FROM" => next,
+        _ => lt_wrap_join(tokens, first, end),
+    }
 }
 
-// Fall back to the last whitespace before the limit outside quoted text.
-// A doubled quote leaves the scanner in its current quote mode.
-priv fn lt_wrap_cut(text: str, limit: u64) -> u64 {
-    let cut: u64 = 0
-    let quote: u8 = 0
-    let col: u64 = 0
-    let skip = false
-    for (at, ch) in text.char_indices() {
-        if col >= limit { break }
-        col += 1
-        if skip {
-            skip = false
+priv fn lt_wrap_window(line: str, tokens: [Token], first: u64, end: u64, level: u64,
+                       recursion: u64, mut plan: LtWrap) -> bool {
+    let depth = tokens[first].depth
+    for i in first + 1..end {
+        if tokens[i].depth != depth || !tokens[i].word("OVER") || i + 1 >= end || tokens[i + 1].text != "(" { continue }
+        let close = lt_close(tokens, i + 1)
+        if close >= end || close == i + 2 { return false }
+        if dialect_family(plan.dialect) == "mssql" && tokens[first].word("NEXT") &&
+            tokens[first + 1].word("VALUE") { return false }
+        // BigQuery's aggregate LIMIT ends with a dedent before the
+        // closing bracket. Prefer that break if the argument list fits.
+        if plan.dialect == "bigquery" && tokens[i - 1].text == ")" &&
+            lt_wrap_fits(line, tokens, first, i - 1, level, plan) &&
+            lt_wrap_fits(line, tokens, i - 1, end, level, plan) {
+            for j in first + 1..i - 1 {
+                if tokens[j].depth == depth + 1 && tokens[j].word("LIMIT") {
+                    lt_wrap_at(line, tokens, i - 1, level, mut plan)
+                    return true
+                }
+            }
+        }
+        let alias = close + 1 < end && (tokens[close + 1].word("AS") ||
+            (!plan.generic && tokens[close + 1].ident() &&
+                (close + 2 == end || (tokens[close + 2].text is "," | ";" | ")"))))
+        let nulls = i >= first + 2 && tokens[i - 1].word("NULLS") &&
+            (tokens[i - 2].upper is "IGNORE" | "RESPECT")
+        if !alias && !nulls && (plan.generic || !lt_wrap_fits(line, tokens, first, i, level, plan)) {
+            return false
+        }
+        if alias && !plan.generic && !lt_wrap_fits(line, tokens, first, i, level, plan) &&
+            tokens[i - 1].text == ")" && lt_wrap_fits(line, tokens, i - 1, end, level, plan) { return false }
+        if nulls && i >= first + 6 && tokens[first + 1].text == "(" &&
+            tokens[i - 3].text == ")" && lt_close(tokens, first + 1) == i - 3 {
+            for j in first + 2..i - 3 {
+                if tokens[j].text != "(" { continue }
+                lt_wrap_at(line, tokens, first + 2, level + 1, mut plan)
+                lt_wrap_at(line, tokens, i - 3, level, mut plan)
+                break
+            }
+        }
+        lt_wrap_at(line, tokens, i, level + 1, mut plan)
+        if alias || !nulls {
+            if lt_wrap_fits(line, tokens, i, close + 1, level + 1, plan) {
+                if alias { lt_wrap_at(line, tokens, close + 1, level + 1, mut plan) }
+                return true
+            }
+            lt_wrap_at(line, tokens, i + 2, level + 2, mut plan)
+            if plan.generic {
+                for j in i + 3..close {
+                    if tokens[j].depth == depth + 1 && tokens[j].word("ORDER") && tokens[j + 1].word("BY") {
+                        lt_wrap_at(line, tokens, j, level + 2, mut plan)
+                    }
+                }
+            } else {
+                lt_wrap_range(line, tokens, i + 2, close, level + 2, recursion + 1, mut plan)
+            }
+            lt_wrap_at(line, tokens, close, level + 1, mut plan)
+            if alias { lt_wrap_at(line, tokens, close + 1, level + 1, mut plan) }
+        }
+        return true
+    }
+    false
+}
+
+// Comma groups are measured in their original source coordinate space.
+// The fill policy packs complete items, including the delimiter on the
+// chosen side. An oversized item may still need its own expression breaks.
+priv fn lt_wrap_list(line: str, tokens: [Token], first: u64, end: u64, commas: [u64],
+                     level: u64, recursion: u64, mut plan: LtWrap) {
+    let head = first
+    let left = first
+    for j in 0..commas.len() {
+        let comma = commas[j]
+        let last = if j + 1 == commas.len() { end } else if plan.comma.leading || plan.comma.alone {
+            commas[j + 1]
+        } else { commas[j + 1] + 1 }
+        if plan.fill && lt_wrap_fits(line, tokens, head, last, level, plan) { continue }
+        lt_wrap_range(line, tokens, left, comma, level, recursion + 1, mut plan)
+        if plan.comma.leading || plan.comma.alone { lt_wrap_at(line, tokens, comma, level, mut plan) }
+        if !plan.comma.leading || plan.comma.alone { lt_wrap_at(line, tokens, comma + 1, level, mut plan) }
+        head = if plan.comma.leading { comma } else { comma + 1 }
+        left = comma + 1
+    }
+    lt_wrap_range(line, tokens, left, end, level, recursion + 1, mut plan)
+}
+
+priv fn lt_wrap_precedence(tokens: [Token], i: u64, dialect: str) -> u64 {
+    match tokens[i].upper {
+        "OR" => 1,
+        "AND" => 2,
+        ">" if i > 0 && val_spark_unsigned_shift(tokens, i - 1, dialect) => 0,
+        "=" | "<>" | "<" | ">" | "<=" | ">=" | "!=" | "==" | "OVERLAPS" => 3,
+        ":=" => 4,
+        "@@" | "~=" if dialect_family(dialect) == "postgres" => 4,
+        "->" if dialect is "athena" | "trino" | "presto" => 4,
+        "||" => 4,
+        "+" | "-" if lt_infix_operator(tokens, i) => 5,
+        "*" | "/" | "%" if lt_infix_operator(tokens, i, dialect) => 6,
+        _ => 0,
+    }
+}
+
+// In MERGE, WHEN [NOT] MATCHED THEN is one header. The DML action
+// wraps below it, with a further indent for the SET or VALUES body.
+priv fn lt_wrap_merge(line: str, tokens: [Token], first: u64, end: u64, level: u64,
+                      recursion: u64, mut plan: LtWrap) -> bool {
+    let branch = first
+    if tokens[first].word("MERGE") {
+        while branch < end && !(tokens[branch].depth == tokens[first].depth && tokens[branch].word("WHEN")) {
+            branch += 1
+        }
+    }
+    if branch + 2 >= end || !tokens[branch].word("WHEN") { return false }
+    let matched = if tokens[branch + 1].word("NOT") { branch + 2 } else { branch + 1 }
+    if !tokens[matched].word("MATCHED") { return false }
+    let action = matched + 1
+    while action < end && !(tokens[action].word("THEN") && tokens[action].depth == tokens[first].depth) {
+        action += 1
+    }
+    action += 1
+    if action >= end || !(tokens[action].upper is "INSERT" | "UPDATE" | "DELETE") { return false }
+    lt_wrap_at(line, tokens, action, level + 1, mut plan)
+    if lt_wrap_fits(line, tokens, action, end, level + 1, plan) { return true }
+    if tokens[action].word("UPDATE") && action + 1 < end && tokens[action + 1].word("SET") {
+        lt_wrap_at(line, tokens, action + 1, level + 2, mut plan)
+        lt_wrap_range(line, tokens, action + 1, end, level + 2, recursion + 1, mut plan)
+    } else if tokens[action].word("INSERT") {
+        for i in action + 1..end {
+            if !tokens[i].word("VALUES") || tokens[i].depth != tokens[action].depth || i + 1 >= end { continue }
+            lt_wrap_at(line, tokens, i + 1, level + 2, mut plan)
+            lt_wrap_range(line, tokens, i + 1, end, level + 2, recursion + 1, mut plan)
+            break
+        }
+    }
+    true
+}
+
+// CASE and WHEN are nested scopes even without parentheses. Split a
+// complete CASE first. On an oversized branch line use the last branch
+// whose operand starts within the margin before breaking its condition.
+priv fn lt_wrap_case(line: str, tokens: [Token], first: u64, end: u64, level: u64, recursion: u64,
+                     mut plan: LtWrap) -> bool {
+    let whole = tokens[first].word("CASE")
+    if !whole && !tokens[first].word("WHEN") { return false }
+    let depth = tokens[first].depth
+    let branch = end
+    let nested: u64 = 0
+    let then = end
+    let limit = end
+    let within = plan.base.len() + plan.unit.len() * level
+    let measured = tokens[first].start
+    for i in first..end {
+        if tokens[i].depth != depth { continue }
+        if i > first && tokens[i].word("CASE") { nested += 1; continue }
+        if tokens[i].word("END") {
+            if nested > 0 { nested -= 1; continue }
+            if !whole || branch >= i || (i + 1 < end && tokens[i + 1].kind == "operator") { return false }
+            lt_wrap_at(line, tokens, branch, level + 1, mut plan)
+            lt_wrap_range(line, tokens, branch, i, level + 1, recursion + 1, mut plan)
+            lt_wrap_at(line, tokens, i, level, mut plan)
+            return true
+        }
+        if nested > 0 { continue }
+        if tokens[i].word("THEN") { then = i; continue }
+        if i + 1 >= end || !(tokens[i].upper is "WHEN" | "ELSE") { continue }
+        if whole {
+            if branch == end { branch = i }
             continue
         }
-        if quote != 0 {
-            if text.byte(at) == quote {
-                if at + 1 < text.len() && text.byte(at + 1) == quote { skip = true }
-                else { quote = 0 }
-            }
-        } else if std.text.is_whitespace(ch) {
-            cut = at
-        } else if ch == '\'' || ch == '"' || ch == '`' {
-            quote = text.byte(at)
+        within += line[measured..tokens[i + 1].start].char_count()
+        measured = tokens[i + 1].start
+        if branch < end && within >= plan.limit {
+            limit = i
+            break
         }
+        branch = i
+        then = end
     }
-    cut
+    if whole || branch == end || (then >= limit && !tokens[branch].word("ELSE")) { return false }
+    lt_wrap_at(line, tokens, branch + 1, level + 1, mut plan)
+    lt_wrap_range(line, tokens, branch + 1, std.num.min(then, limit), level + 1, recursion + 1, mut plan)
+    if then < limit {
+        lt_wrap_at(line, tokens, then, level + 1, mut plan)
+        lt_wrap_range(line, tokens, then, limit, level + 1, recursion + 1, mut plan)
+    }
+    if limit < end {
+        lt_wrap_at(line, tokens, limit, level, mut plan)
+        lt_wrap_range(line, tokens, limit, end, level, recursion + 1, mut plan)
+    }
+    true
 }
 
-priv fn lt_wrap_space(line: str, indent: str, limit: u64) -> Option<str> {
-    if lt_comment(line) || line.contains("*/") { return .None }
-    let remaining = line[indent.len()..].trim_end()
-    let output = ""
-    let prefix = indent.clone()
-    while limit >= prefix.len() + 8 && remaining.char_count() > limit - prefix.len() {
-        let cut = lt_wrap_cut(remaining, limit - prefix.len())
-        if cut == 0 { return .None }
-        let head = remaining[..cut].trim_end_view()
-        let tail = remaining[cut..].trim_start()
-        if head.is_empty() || tail.is_empty() { return .None }
-        output.push("$prefix$head\n")
-        remaining = move tail
-        prefix = "$indent    "
+// MySQL and Spark indent ALTER TABLE actions below the qualified table
+// name. Columns and options inside an action have their own margins.
+priv fn lt_wrap_alter(tokens: [Token], first: u64, end: u64, dialect: str) -> u64 {
+    if first + 3 >= end || !tokens[first].word("ALTER") || !tokens[first + 1].word("TABLE") ||
+        (dialect != "mysql" && dialect_family(dialect) != "databricks") { return end }
+    let name = first + 2
+    if tokens[name].word("IF") && tokens[name + 1].word("EXISTS") { name += 2 }
+    if name >= end || !tokens[name].ident() { return end }
+    let i = name + 1
+    while i + 1 < end && tokens[i].text == "." && tokens[i + 1].ident() { i += 2 }
+    i
+}
+
+// A trigger body starts after the row and ordering clauses. A language
+// declaration has a single indented list of support functions.
+priv fn lt_wrap_create(t: [Token], dialect: str) -> u64 {
+    let kind = lt_create_kind(t)
+    let subject = val_at(t, kind)
+    if dialect == "snowflake" {
+        let format = subject == "FILE" && val_at(t, kind + 1) == "FORMAT"
+        if format || (subject is "USER" | "STAGE") {
+            let name = if format { kind + 2 } else { kind + 1 }
+            let options = lt_after_object_name(t, name, t.len())
+            if options < t.len() && t[options].text != ";" { return options }
+        }
     }
-    if output.is_empty() { return .None }
-    output.push("$prefix$remaining")
-    .Some(output)
+    if dialect is "mysql" | "mariadb" && subject is "TRIGGER" | "DEFINER" {
+        for i in 3..t.len() {
+            if t[i].depth != 0 || !t[i].word("ROW") || !t[i - 1].word("EACH") || !t[i - 2].word("FOR") { continue }
+            let body = if val_at(t, i + 1) is "PRECEDES" | "FOLLOWS" { i + 3 } else { i + 1 }
+            if body < t.len() && !t[body].word("BEGIN") { return body }
+            break
+        }
+    } else if dialect_family(dialect) == "postgres" && subject is "TRUSTED" | "PROCEDURAL" | "LANGUAGE" {
+        for i in 3..t.len() {
+            if t[i].word("HANDLER") && t[i - 2].word("LANGUAGE") { return i }
+        }
+    }
+    0
+}
+
+// COPY can break at the dedent of its query, or inside a later option
+// list. A simple projection or relation ends at the closing bracket.
+priv fn lt_wrap_copy(line: str, tokens: [Token], first: u64, end: u64, level: u64,
+                     recursion: u64, mut plan: LtWrap) -> bool {
+    if !tokens[first].word("COPY") || tokens[first + 1].text != "(" ||
+        !(dialect_family(plan.dialect) is "postgres" | "duckdb" | "redshift") { return false }
+    let close = lt_close(tokens, first + 1)
+    if close <= first + 2 || close + 1 >= end || !tokens[close + 1].word("TO") { return false }
+    let clause = first + 2
+    for i in first + 3..close {
+        if tokens[i].depth == tokens[first + 2].depth && lt_wrap_clause(tokens, i, close, plan.dialect) { clause = i }
+    }
+    if tokens[close - 1].text == ")" || !(tokens[clause].upper is "SELECT" | "FROM" | "WHERE" | "HAVING") {
+        return false
+    }
+    if (tokens[clause].upper is "WHERE" | "HAVING") || !lt_wrap_fits(line, tokens, first, close, level, plan) {
+        lt_wrap_at(line, tokens, first + 2, level + 1, mut plan)
+        lt_wrap_range(line, tokens, first + 2, close, level + 1, recursion + 1, mut plan)
+    }
+    lt_wrap_at(line, tokens, close, level, mut plan)
+    lt_wrap_range(line, tokens, close, end, level, recursion + 1, mut plan)
+    true
+}
+
+// A complete one-line loop can break before its closing clause. Keep
+// the optional label on END and avoid splitting semicolons in its body.
+priv fn lt_wrap_mysql_loop(line: str, t: [Token], first: u64, end: u64, level: u64, mut plan: LtWrap) -> bool {
+    let head = if t[first + 1].text == ":" && t[first].ident() { first + 2 } else { first }
+    if head + 4 >= end || !(t[head].upper is "LOOP" | "WHILE" | "REPEAT") { return false }
+    let stop = if t[end - 1].text == ";" { end - 1 } else { end }
+    if stop > head && t[stop - 1].ident() && t[stop - 1].upper != t[head].upper { stop -= 1 }
+    if stop <= head + 3 || !t[stop - 2].word("END") || t[stop - 1].upper != t[head].upper { return false }
+    let close = stop - 2
+    if t[head].word("REPEAT") {
+        while close > head + 1 && !t[close].word("UNTIL") { close -= 1 }
+    }
+    if close <= head + 1 || t[close - 1].text != ";" { return false }
+    if !lt_wrap_fits(line, t, first, close, level, plan) {
+        let body = head + 1
+        if t[head].word("WHILE") {
+            while body < close && !t[body].word("DO") { body += 1 }
+            body += 1
+        }
+        if body >= close || !lt_wrap_fits(line, t, body, close, level + 1, plan) { return false }
+        lt_wrap_at(line, t, body, level + 1, mut plan)
+    }
+    lt_wrap_at(line, t, close, level, mut plan)
+    true
+}
+
+priv fn lt_wrap_range(line: str, tokens: [Token], first: u64, end: u64, level: u64, recursion: u64, mut plan: LtWrap) {
+    if first + 1 >= end || recursion > 24 || lt_wrap_fits(line, tokens, first, end, level, plan) { return }
+    // A later keyword split in a subquery already makes its brackets
+    // multiline. Leave its interior for the next pass, when its actual
+    // width and the new query margin are known.
+    if recursion > 0 && !plan.keywords.is_empty() {
+        let at = plan.keywords.view_of().partition_point { key => key < first }
+        if at < plan.keywords.len() && plan.keywords[at] < end { return }
+    }
+    // A T-SQL control statement owns a condition and one statement.
+    // Let the predicate parser find the boundary even with subqueries
+    // and nested CASE expressions. The body may start on another line.
+    if dialect_family(plan.dialect) == "mssql" && (tokens[first].upper is "IF" | "WHILE") {
+        let p = ValParser { sql: line, dialect: plan.dialect, t: tokens[..end], i: first + 1 }
+        if (try val_mssql_condition(mut p)).is_ok() && (p.i == end || val_mssql_statement_start(p)) {
+            lt_wrap_at(line, tokens, first + 1, level + 1, mut plan)
+            lt_wrap_range(line, tokens, first + 1, p.i, level + 1, recursion + 1, mut plan)
+            if p.i < end {
+                lt_wrap_at(line, tokens, p.i, level + 1, mut plan)
+                lt_wrap_range(line, tokens, p.i, end, level + 1, recursion + 1, mut plan)
+            }
+            return
+        }
+    }
+    if (plan.dialect is "mysql" | "mariadb") && lt_wrap_mysql_loop(line, tokens, first, end, level, mut plan) { return }
+    if !plan.generic && lt_wrap_merge(line, tokens, first, end, level, recursion, mut plan) { return }
+    let action = lt_wrap_alter(tokens, first, end, plan.dialect)
+    if action < end {
+        lt_wrap_at(line, tokens, action, level + 1, mut plan)
+        lt_wrap_range(line, tokens, action, end, level + 1, recursion + 1, mut plan)
+        return
+    }
+    if lt_wrap_copy(line, tokens, first, end, level, recursion, mut plan) { return }
+    let depth = tokens[first].depth
+    let relation = lt_wrap_join(tokens, first, end)
+    let join = relation != first
+    let clauses: Vec<u64> = []
+    let commas: Vec<u64> = []
+    let operators: Vec<u64> = []
+    let rank: u64 = 0
+    let alias = end
+    let command = !plan.generic && lt_wrap_command(tokens[first].upper)
+    let rule = command && plan.dialect == "postgres" && lt_create_subject(tokens[first..end]) == "RULE"
+    let statement = first
+    let insert = !plan.generic && tokens[first].word("INSERT")
+    let (delete_from, body) = lt_wrap_delete(tokens, first, end, plan.dialect)
+    if command && tokens[first].word("CREATE") { body += lt_wrap_create(tokens[first..end], plan.dialect) }
+    let preference = plan.dialect == "exasol" && tokens[first].word("PREFERRING")
+    let query = !command && !insert
+    let name = if tokens[first].word("WITH") {
+        if tokens[first + 1].word("RECURSIVE") { first + 2 } else { first + 1 }
+    } else { first }
+    let cte = if plan.generic { end } else { lt_cte_header_open(tokens, name) }
+    if cte < end && lt_wrap_alias_list(tokens, cte, end, plan.dialect) { cte = end }
+    let open = if cte < end { cte } else { lt_wrap_open(line, tokens, first, end, level, plan) }
+    let between = tokens[first].word("BETWEEN")
+    let cast = !plan.generic && (lt_wrap_cast(tokens, first) || (first == 0 && plan.cast))
+    let limit = tokens[first].word("LIMIT")
+    let local_group = tokens[first].text == "("
+    let continued = end
+    for i in first + 1..end {
+        let t = tokens[i]
+        if t.depth != depth || (plan.copy && depth == 0 && t.word("FROM")) { continue }
+        // Line-local lexing bottoms out at depth zero. An unmatched
+        // closer ends an expression that began on a preceding line.
+        // Prefer breaks outside it even for a higher-precedence operator.
+        if t.text == "(" { local_group = true }
+        if t.text == ")" {
+            if !local_group { cast = false }
+            if !local_group && !plan.generic && recursion == 0 && depth == 0 &&
+                (i + 1 == end || tokens[i + 1].word("AS") || (i + 2 == end && tokens[i + 1].text == ";") ||
+                    lt_wrap_precedence(tokens, i + 1, plan.dialect) > 0) {
+                continued = i
+                operators.clear()
+                rank = 0
+            }
+            local_group = false
+        }
+        if rule && statement == first && t.word("DO") {
+            let action = lt_rule_action(tokens, i, end)
+            if action < end {
+                statement = action
+                insert = tokens[action].word("INSERT")
+                query = !insert
+                if tokens[action].word("DELETE") { delete_from = action + 1 }
+            }
+        }
+        if !plan.generic && ((t.word("SELECT") && (insert || tokens[i - 1].word("AS") || statement == i ||
+            tokens[i - 1].word("QUERY") || (tokens[first].word("WITH") && cte < i) ||
+            (plan.dialect == "duckdb" && tokens[first].word("FROM")) ||
+            (i >= first + 2 && tokens[i - 1].word("FOR") && tokens[i - 2].word("CURSOR")))) ||
+            ((t.word("SELECT") || t.word("VALUES")) &&
+            lt_after_set_operator(tokens, i))) {
+            query = true
+            clauses.push(i)
+        } else if !plan.generic && query && t.text == "," && i >= first + 2 && i + 1 < end &&
+            tokens[i - 2].word("JOIN") && tokens[i - 1].ident() {
+            // The indented join target ends before the following
+            // comma-separated source when it has no alias or condition.
+            clauses.push(i)
+        } else if preference && t.word("PARTITION") && i + 1 < end && tokens[i + 1].word("BY") {
+            body = i + 2
+        } else if rule && t.word("WHERE") && statement == first {
+            clauses.push(i)
+        } else if query && i != delete_from &&
+            (lt_wrap_clause(tokens, i, end, plan.dialect) || (join && !plan.generic && t.word("ON")) ||
+                (limit && t.word("FOR") && i + 1 < end && (tokens[i + 1].upper is "UPDATE" | "SHARE"))) {
+            clauses.push(i)
+            if plan.dialect == "exasol" && t.word("PREFERRING") { preference = true }
+        }
+        if t.word("LIMIT") { limit = true }
+        if !plan.generic && i + 1 < end {
+            if plan.dialect == "clickhouse" && t.word("JOIN") && tokens[i - 1].word("ARRAY") {
+                body = i + 1
+            } else if t.word("SET") && tokens[i - 1].word("UPDATE") && i > first + 1 && tokens[i - 2].word("DO") {
+                body = i
+            } else if insert && plan.dialect == "postgres" && t.word("VALUES") && statement + 2 < i &&
+                tokens[statement + 1].word("INTO") && clauses.is_empty() &&
+                !lt_wrap_fits(line, tokens, first, i + 1, level, plan) {
+                // If the VALUES header itself overflows, split the
+                // target from INTO and close that indent before VALUES.
+                lt_wrap_at(line, tokens, statement + 2, level + 1, mut plan)
+                lt_wrap_range(line, tokens, statement + 2, i, level + 1, recursion + 1, mut plan)
+                lt_wrap_at(line, tokens, i, level, mut plan)
+                lt_wrap_range(line, tokens, i, end, level, recursion + 1, mut plan)
+                return
+            } else if (insert && t.word("VALUES")) || (tokens[statement].word("UPDATE") && t.word("SET")) ||
+                (statement > first && tokens[statement].word("DELETE") && t.word("USING")) ||
+                (tokens[first].word("REPLACE") && t.word("RETURNING")) ||
+                (tokens[first].word("SELECT") && t.word("INTO") && dialect_family(plan.dialect) == "mysql") {
+                body = i + 1
+            }
+        }
+        if t.text == "," && i + 1 < end { commas.push(i) }
+        // Generated columns, type annotations and AS OF clauses have no
+        // alias boundary. Break the expression inside its brackets.
+        if query && !cast && t.word("AS") && i + 1 < end && (cte >= end || i > cte) &&
+            !(tokens[i - 1].upper is "STORED" | "CREDENTIALS") &&
+            (!(tokens[i + 1].upper is "(" | "IDENTITY" | "OF" | "SQL") ||
+                lt_wrap_alias_list(tokens, i + 1, end, plan.dialect)) { alias = i }
+        if !query && t.word("OR") && i + 1 < end &&
+            (tokens[i + 1].upper is "REPLACE" | "ALTER" | "IGNORE" | "ABORT" | "FAIL" | "ROLLBACK") { continue }
+        if t.word("BETWEEN") { between = true }
+        if t.word("AND") && between {
+            between = false
+            continue
+        }
+        let priority = lt_wrap_precedence(tokens, i, plan.dialect)
+        if priority == 0 || i + 1 >= end { continue }
+        if rank == 0 || priority < rank {
+            rank = priority
+            operators.clear()
+        }
+        if priority == rank { operators.push(i) }
+    }
+    if !clauses.is_empty() {
+        let left = first
+        let current = level
+        for i in clauses {
+            // A long JOIN has separate breaks for the relation and the ON
+            // clause. Without LT02, an alias closes the relation indent
+            // before ON. With LT02, measure the final configured margin.
+            let next = level
+            if join && !plan.generic && left == first && tokens[i].word("ON") && relation < i {
+                lt_wrap_at(line, tokens, relation, level + 1, mut plan)
+                lt_wrap_range(line, tokens, relation, i, level + 1, recursion + 1, mut plan)
+                if (plan.indent_selected && plan.indent_on) ||
+                    (!plan.indent_selected && lt_relation_alias(tokens, relation, i) == i) { next += 1 }
+            } else if !plan.generic { lt_wrap_range(line, tokens, left, i, current, recursion + 1, mut plan) }
+            lt_wrap_at(line, tokens, i, next, mut plan)
+            left = i
+            current = next
+        }
+        if !plan.generic { lt_wrap_range(line, tokens, left, end, current, recursion + 1, mut plan) }
+        return
+    }
+    let from = tokens[first].word("FROM")
+    if from && body == first && !commas.is_empty() && !plan.generic {
+        lt_wrap_list(line, tokens, first, end, commas, level + 1, recursion, mut plan)
+        return
+    }
+    if !plan.generic && !plan.implicit && tokens[first].word("WHEN") &&
+        lt_wrap_case(line, tokens, first, end, level, recursion, mut plan) { return }
+    let header = if body > first { body } else { lt_wrap_header(tokens, first, end, plan.dialect) }
+    if plan.dialect == "oracle" && tokens[first].word("INSERT") && tokens[first + 1].word("INTO") &&
+        open > first + 2 && open < end { header = first + 2 }
+    if plan.dialect == "oracle" && tokens[first].word("USING") && open == first + 1 { header = first + 1 }
+    if header > first && header < end && !(plan.copy && depth == 0 && from) {
+        if !plan.implicit || !(rank is 1 | 2) || tokens[first].word("SELECT") {
+            lt_wrap_at(line, tokens, header, level + 1, mut plan)
+        }
+        if tokens[first].word("ORDER") && tokens[first + 1].word("BY") {
+            for i in header..end {
+                if tokens[i].depth == depth && (tokens[i].upper is "ROWS" | "RANGE" | "GROUPS") &&
+                    i > header && i + 1 < end {
+                    lt_wrap_range(line, tokens, header, i, level + 1, recursion + 1, mut plan)
+                    lt_wrap_at(line, tokens, i, level, mut plan)
+                    return
+                }
+            }
+        }
+        lt_wrap_range(line, tokens, header, end, level + 1, recursion + 1, mut plan)
+        return
+    }
+    if !commas.is_empty() {
+        lt_wrap_list(line, tokens, first, end, commas, level, recursion, mut plan)
+        return
+    }
+    if !plan.generic && !plan.implicit && tokens[first].word("CASE") && lt_wrap_case(line, tokens, first, end, level, recursion, mut plan) { return }
+    if lt_wrap_window(line, tokens, first, end, level, recursion, mut plan) { return }
+    if continued < end {
+        let fits = lt_wrap_fits(line, tokens, first, continued + 1, level, plan)
+        if !fits || continued + 1 == end || tokens[continued + 1].text == ";" {
+            lt_wrap_range(line, tokens, first, continued, level, recursion + 1, mut plan)
+            lt_wrap_at(line, tokens, continued, level, mut plan)
+        }
+        if alias == continued + 1 {
+            if fits { lt_wrap_at(line, tokens, alias, level, mut plan) }
+            return
+        }
+    }
+    if !operators.is_empty() {
+        let position = if rank == 3 { plan.comparison } else { plan.operator }
+        let single = operators.len() == 1
+        if !plan.generic && open < operators[0] {
+            // A leading operator leaves the entire left operand on its
+            // own line. Split an oversized call in the same fix.
+            lt_wrap_range(line, tokens, first, operators[0], level, recursion + 1, mut plan)
+        }
+        for op in operators {
+            if position.leading || position.alone { lt_wrap_at(line, tokens, op, level, mut plan) }
+            if !position.leading || position.alone { lt_wrap_at(line, tokens, op + 1, level, mut plan) }
+            // An assignment may still be too wide on its own line. Plan
+            // breaks in its RHS in this pass so it can make progress.
+            if single && op + 2 < end && ((!plan.generic && open > op && open < end) ||
+                (tokens[op + 1].text == "(" && tokens[op + 2].word("SELECT"))) {
+                let rhs = if position.leading { op } else { op + 1 }
+                lt_wrap_range(line, tokens, rhs, end, level, recursion + 1, mut plan)
+            }
+        }
+        return
+    }
+    // Only split a trailing implicit alias after a call. A generated
+    // column can also end in a parenthesis followed by a storage keyword.
+    if query && !plan.generic && alias == end && open > first && open < end &&
+        ((tokens[open - 1].ident() && lt_name_prefix(tokens, open - 1) == first) ||
+            (open >= first + 3 && tokens[open - 2].word("WITHIN") && tokens[open - 1].word("GROUP"))) {
+        let last = if tokens[end - 1].text == ";" { end - 2 } else { end - 1 }
+        if last > first && tokens[last - 1].text == ")" && lt_implicit_alias(tokens, last) { alias = last }
+    }
+    let alias_fits = alias < end && (open == end || (if plan.generic {
+        lt_wrap_fits(line, tokens, first, alias, level, plan)
+    } else {
+        plan.base.len() + plan.unit.len() * level + line[tokens[first].start..tokens[alias].start].char_count() < plan.limit
+    }))
+    if alias_fits {
+        lt_wrap_at(line, tokens, alias, level + 1, mut plan)
+        return
+    }
+    if plan.dialect == "bigquery" && tokens[first].word("UNNEST") && first + 1 < end && tokens[first + 1].text == "(" {
+        let start = lt_close(tokens, first + 1) + 1
+        let name = if start < end && tokens[start].word("AS") { start + 1 } else { start }
+        if name + 2 < end && tokens[name].ident() && tokens[name + 1].word("WITH") &&
+            tokens[name + 2].word("OFFSET") && lt_wrap_fits(line, tokens, first, start, level, plan) {
+            lt_wrap_at(line, tokens, start, level + 1, mut plan)
+            lt_wrap_at(line, tokens, name + 1, level, mut plan)
+            return
+        }
+    }
+    if open < end {
+        let close = lt_close(tokens, open)
+        // A list can span source lines. Only its first line gains an
+        // opening break here. Remaining lines keep their own indentation.
+        if close > open + 1 && open + 1 < end && (close < end || (!plan.generic && end == tokens.len())) {
+            lt_wrap_at(line, tokens, open + 1, level + 1, mut plan)
+            lt_wrap_range(line, tokens, open + 1, std.num.min(close, end), level + 1, recursion + 1, mut plan)
+            if close < end { lt_wrap_at(line, tokens, close, level, mut plan) }
+        }
+    }
+}
+
+// Moving a comment changes what a suppression directive or a template
+// control applies to. Neither can be relocated with a safe layout fix.
+priv fn lt_wrap_line(sql: str, line_span: Span, dialect: str, opts: LtLongOptions, newline: str,
+                     paths: [Span], pending: [LtPendingLine], copy: bool, cast: bool, mut budget: u64,
+                     mut edits: Vec<IssuePatchEdit>) {
+    let line = sql[line_span.start..line_span.end]
+    let tokens = lt_wrap_tokens(line, dialect, line_span.start, paths)
+    if tokens.is_empty() || lex_failed(tokens, dialect) { return }
+    lt_wrap_groups(line, mut tokens, dialect)
+    // SQL client commands are terminated by a physical newline.
+    if val_client_start(tokens, 0, dialect) ||
+        (dialect_family(dialect) == "postgres" && tokens[0].text == "\\") { return }
+    let end = tokens.len()
+    let indent = line[..tokens[0].start]
+    if !lt_whitespace(indent) { return }
+    let comment = line.len()
+    let inline_block = false
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind != "comment" { continue }
+        if opts.comments_after && i > 0 && t.text.starts_with("/*") && t.text.ends_with("*/") &&
+            !t.text.starts_with("/*+") && !t.text.starts_with("/*m!") {
+            if lower(t.text).contains("noqa") { return }
+            inline_block = true
+            continue
+        }
+        if i == 0 || i + 1 != end || !t.text.starts_with("--") { return }
+        let note = line[t.start..].clone()
+        let body = lower(note[2..].trim_start())
+        if body.contains("noqa") || body.starts_with("+") || body.starts_with("!") ||
+            body.starts_with("sqlfluff:") || body.starts_with("fmt:") || body.starts_with("sqlfmt:") ||
+            lt_template(line) || note.char_count() + indent.len() > opts.limit ||
+            (i == 1 && tokens[0].text == ",") { return }
+        comment = t.start
+        end -= 1
+    }
+    // The source scanner does not expand these constructs. Keep their
+    // delimiters intact even if the lexer expanded an executable comment.
+    if line.contains("/*!") || line.contains("/*M!") || (!inline_block && line.contains("*/")) ||
+        lower(line.trim_start()).starts_with("{% macro") { return }
+    if inline_block {
+        // Moving a note above a block comment would change comment order.
+        // Only break after the complete SQL prefix, keeping it intact.
+        if comment == line.len() || line[..comment].trim_end_view().char_count() > opts.limit { return }
+        end = 0
+    }
+    let base = if line_span.start == 0 && tokens[0].word("SELECT") { "" } else { indent.clone() }
+    let compact = dialect == "generic" && line.len() > 300
+    let unit = if compact || opts.indent.unit > 1024 { "" } else { indent_text(opts.indent, opts.indent.unit) }
+    let plan = LtWrap {
+        limit: opts.limit, base, unit, generic: dialect == "generic", fill: opts.fill,
+        newline: if dialect == "generic" { "\n" } else { newline.clone() },
+        implicit: !(opts.indent.implicit is .Forbid), comma: opts.comma,
+        indent_selected: opts.indent_selected, indent_on: opts.indent.indented_using_on,
+        operator: opts.operator, comparison: opts.comparison, budget, copy, cast, dialect: dialect.clone(),
+    }
+    let first: u64 = 0
+    let at: u64 = 0
+    for change in pending {
+        let pos = change.span.end - line_span.start
+        while at < end && tokens[at].start < pos { at += 1 }
+        if at >= end || tokens[at].start != pos { continue }
+        if change.keyword {
+            if tokens[at].depth > 0 { plan.keywords.push(at) }
+        } else {
+            if at > first { lt_wrap_range(line, tokens, first, at, 0, 0, mut plan) }
+            plan.base = change.indent.clone()
+            first = at
+        }
+    }
+    lt_wrap_range(line, tokens, first, end, 0, 0, mut plan)
+    budget = plan.budget
+    for cut in move plan.cuts {
+        cut.span.start += line_span.start
+        cut.span.end += line_span.start
+        edits.push(move cut)
+    }
+    if comment < line.len() {
+        let last = line_span.start + lt_nonspace_end(line[..comment])
+        let note = line[comment..]
+        if opts.comments_after {
+            edits.push(lt_edit(last, line_span.start + comment, "$newline$indent"))
+        } else {
+            edits.push(lt_edit(line_span.start, line_span.start, "$indent$note$newline"))
+            edits.push(lt_edit(last, line_span.end, ""))
+        }
+    }
 }

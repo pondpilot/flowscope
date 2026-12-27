@@ -1,0 +1,190 @@
+namespace flowscope
+
+// ALTER DEFAULT PRIVILEGES names an object class instead of a specific
+// relation. Its optional owner, schema and grantee lists accept ordinary
+// identifiers (including PUBLIC), with an optional GROUP per grantee.
+priv fn cp_default_privileges(t: [Token], mut words: Map<u64, CpWord>) {
+    cp_mark_words(t, .Keyword, mut words)
+    let i: u64 = 3
+    while i < t.len() {
+        let key = t[i].upper
+        i += 1
+        if (key == "FOR" && (val_at(t, i) is "ROLE" | "USER")) ||
+            (key == "IN" && (val_at(t, i) is "SCHEMA" | "DATABASE")) {
+            i = cp_name_list(t, i + 1, mut words)
+        } else if key is "TO" | "FROM" {
+            loop {
+                if val_at(t, i) == "GROUP" { i += 1 }
+                i = cp_object_name(t, i, .Identifier, mut words)
+                if val_at(t, i) != "," { return }
+                i += 1
+            }
+        }
+    }
+}
+
+// GRANT, REVOKE and DENY can name a role or a multiword privilege.
+// The parser distinguishes those forms before the object and grantee lists.
+priv fn cp_privileges(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { sql: "", t, dialect, i: 1 }
+    let revoke = t[0].word("REVOKE")
+    if revoke && (val_key(p) is "GRANT" | "ADMIN" | "INHERIT" | "SET") &&
+        val_next(p) == "OPTION" && val_at(t, p.i + 2) == "FOR" { p.i += 3 }
+    if dialect == "snowflake" { let _ = val_take(mut p, "INHERITED") }
+    let first = p.i
+    let roles = !t[0].word("DENY") && val_grant_roles(mut p, revoke)
+    cp_mark_words(t[..first], .Keyword, mut words)
+    if dialect == "clickhouse" && cp_clickhouse_access(mut p, revoke, mut words) {
+        // The shared visitor resumes at the grantee list.
+    } else if roles {
+        for i in first..p.i {
+            if t[i].kind != "word" { continue }
+            let builtin = dialect == "oracle" && (t[i].upper is "CONNECT" | "RESOURCE")
+            words.insert(t[i].start, if builtin { .Keyword } else { .Identifier })
+        }
+    } else if val_take(mut p, "ROLE") || val_pair(mut p, "DATABASE", "ROLE") ||
+        val_pair(mut p, "APPLICATION", "ROLE") {
+        cp_mark_words(t[first..p.i], .Keyword, mut words)
+        p.i = if dialect == "snowflake" { cp_snow_name(t, p.i, mut words) }
+            else { cp_object_name(t, p.i, .Identifier, mut words) }
+    } else if (try val_privilege_list(mut p)).is_ok() {
+        for i in first..p.i {
+            if t[i].kind != "word" { continue }
+            let name = t[i].depth > 0 || (dialect == "exasol" && t[i - 1].word("CONNECTION"))
+            words.insert(t[i].start, if name { .Identifier } else { .Keyword })
+        }
+    } else { return }
+    while p.i < t.len() {
+        let at = p.i
+        if val_take(mut p, "ON") || val_take(mut p, "FOR") {
+            if dialect == "databricks" && (val_take(mut p, "METASTORE") || val_pair(mut p, "ANY", "FILE")) {
+                cp_mark_words(t[at..p.i], .Keyword, mut words)
+                continue
+            }
+            let parameter = val_key(p) == "PARAMETER"
+            let routine = val_key(p) is "FUNCTION" | "PROCEDURE" | "ROUTINE"
+            if (val_key(p) is "ALL" | "FUTURE") || (t[at].word("FOR") && dialect == "redshift") {
+                while p.i < t.len() && !(val_key(p) is "IN" | "TO" | "FROM") { p.i += 1 }
+                let _ = val_take(mut p, "IN")
+            }
+            if routine || val_key(p) == "SCRIPT" { p.i += 1 }
+            else if !(dialect_family(dialect) == "mssql" && val_mssql_securable_class(mut p)) {
+                if !val_pair(mut p, "LARGE", "OBJECT") && !val_take(mut p, "ACCOUNT") {
+                    val_privilege_target_type(mut p)
+                }
+            }
+            cp_mark_words(t[at..p.i], .Keyword, mut words)
+            while p.i < t.len() && !(val_key(p) is "TO" | "FROM") {
+                let start = p.i
+                if dialect == "bigquery" {
+                    if (try val_table_name(mut p)).is_err() { p.i = start; break }
+                } else if (try val_grant_name(mut p)).is_err() { p.i = start; break }
+                let role: CpWord = if parameter { .Protected }
+                    else if routine && val_key(p) == "(" {
+                        if p.i == start + 1 { .Function } else { .Protected }
+                    } else { .Identifier }
+                if dialect == "snowflake" && !routine && cp_snow_generated_path(t, start, false) {
+                    p.i = cp_snow_name(t, start, mut words)
+                } else { cp_mark_words(t[start..p.i], role, mut words) }
+                if val_key(p) == "(" {
+                    if routine { p.i = cp_signature(t, p.i, dialect, mut words) }
+                    else { p.i = cp_constraint_group(t, p.i, dialect, mut words) }
+                }
+                if !val_take(mut p, ",") { break }
+            }
+        } else if val_take(mut p, "TO") || val_take(mut p, "FROM") || val_pair(mut p, "IDENTIFIED", "BY") ||
+            val_pair(mut p, "GRANTED", "BY") || val_take(mut p, "AS") {
+            cp_mark_words(t[at..p.i], .Keyword, mut words)
+            loop {
+                let start = p.i
+                if ((dialect == "ansi" && (val_key(p) is "GROUP" | "USER" | "ROLE" | "SHARE")) ||
+                    (dialect == "postgres" && val_key(p) == "GROUP") ||
+                    (dialect == "db2" && (val_key(p) is "GROUP" | "USER" | "ROLE"))) &&
+                    p.i + 1 < t.len() && t[p.i + 1].ident() {
+                    p.i += 1
+                } else if dialect is "snowflake" | "redshift" | "databricks" {
+                    if dialect == "redshift" { let _ = val_take(mut p, "TO") || val_take(mut p, "FROM") }
+                    let _ = val_pair(mut p, "DATABASE", "ROLE") || val_pair(mut p, "APPLICATION", "ROLE") ||
+                        val_take(mut p, "ROLE") || val_take(mut p, "USER") || val_take(mut p, "SHARE") ||
+                        val_take(mut p, "GROUP") || val_take(mut p, "APPLICATION") || val_take(mut p, "ACCOUNT") ||
+                        val_take(mut p, "NAMESPACE") || val_take(mut p, "RECIPIENT")
+                }
+                cp_mark_words(t[start..p.i], .Keyword, mut words)
+                if dialect == "oracle" {
+                    let _ = val_take(mut p, "&&") || val_take(mut p, "&")
+                }
+                if ((dialect is "oracle" | "db2") && val_key(p) == "PUBLIC") ||
+                    (dialect_family(dialect) == "mssql" && (val_key(p) is "PUBLIC" | "NULL")) ||
+                    (dialect_family(dialect) == "mysql" && val_key(p) == "CURRENT_USER") ||
+                    (dialect == "mariadb" && val_key(p) == "CURRENT_ROLE") ||
+                    (dialect_family(dialect) == "postgres" && (dialect != "postgres" || t[at].word("GRANTED")) &&
+                        (val_key(p) is "CURRENT_USER" | "SESSION_USER" | "CURRENT_ROLE")) ||
+                    (dialect == "snowflake" && val_key(p) == "IDENTIFIER" && val_next(p) == "(") {
+                    words.insert(t[p.i].start, .Keyword)
+                    p.i += 1
+                    if val_key(p) == "(" { p.i = cp_group_end(t, p.i) }
+                } else { p.i = cp_object_name(t, p.i, .Identifier, mut words) }
+                if !val_take(mut p, ",") { break }
+            }
+        } else {
+            if t[at].kind == "word" {
+                words.insert(t[at].start, if t[at].upper is "TRUE" | "FALSE" { .Literal } else { .Keyword })
+            }
+            p.i += 1
+        }
+    }
+}
+
+priv fn cp_object_comment(t: [Token], mut words: Map<u64, CpWord>) {
+    if val_at(t, 1) != "ON" { return }
+    let first: u64 = 2
+    if val_at(t, first) is "TABLE" | "VIEW" | "COLUMN" | "INDEXTYPE" | "OPERATOR" | "SCHEMA" | "SCRIPT" {
+        first += 1
+    } else if first + 1 < t.len() && (t[first].upper is "MATERIALIZED" | "CONSUMER") { first += 2 }
+    cp_mark_words(t[..first], .Keyword, mut words)
+    let start = cp_object_name(t, first, .Identifier, mut words)
+    // Exasol can annotate individual columns inside one parenthesized list.
+    for i in start..t.len() {
+        if t[i].kind == "word" {
+            words.insert(t[i].start, if t[i - 1].text is "(" | "," { .Identifier } else { .Keyword })
+        }
+    }
+}
+
+priv fn cp_exasol_command(t: [Token], mut words: Map<u64, CpWord>) {
+    match t[0].upper {
+        "KILL" | "FLUSH" => cp_mark_words(t, .Keyword, mut words),
+        "TRUNCATE" if val_at(t, 1) == "AUDIT" => cp_mark_words(t, .Keyword, mut words),
+        "TRUNCATE" if val_at(t, 1) == "TABLE" => {
+            cp_mark_words(t[..2], .Keyword, mut words)
+            let _ = cp_object_name(t, 2, .Identifier, mut words)
+        },
+        "PRELOAD" | "RECOMPRESS" | "OPEN" | "CLOSE" if t.len() > 1 => {
+            cp_mark_words(t[..2], .Keyword, mut words)
+            let end = t.len()
+            if end > 2 && t[end - 1].word("ENFORCE") {
+                end -= 1
+                words.insert(t[end].start, .Keyword)
+            }
+            cp_mark_words(t[2..end], .Identifier, mut words)
+        },
+        "EXECUTE" if val_at(t, 1) == "SCRIPT" => {
+            cp_mark_words(t[..2], .Keyword, mut words)
+            let _ = cp_object_name(t, 2, .Identifier, mut words)
+            if t.len() >= 5 && t[t.len() - 2].word("WITH") && t[t.len() - 1].word("OUTPUT") {
+                cp_mark_words(t[t.len() - 2..], .Keyword, mut words)
+            }
+        },
+        "RENAME" => {
+            let first: u64 = if val_at(t, 1) is "TABLE" | "SCHEMA" | "VIEW" | "SCRIPT" | "FUNCTION" { 2 } else { 1 }
+            cp_mark_words(t[..first], .Keyword, mut words)
+            let to = cp_object_name(t, first, .Identifier, mut words)
+            if val_at(t, to) == "TO" {
+                words.insert(t[to].start, .Keyword)
+                let _ = cp_object_name(t, to + 1, .Identifier, mut words)
+            }
+        },
+        "IMPORT" | "EXPORT" => cp_exasol_transfer(t, mut words),
+        _ => (),
+    }
+}

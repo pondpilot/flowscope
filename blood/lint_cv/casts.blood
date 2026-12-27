@@ -12,43 +12,10 @@ priv struct CvCast {
     priv fixable: bool = true
 }
 
-// Consume the type only, leaving aliases and the next :: outside the range.
-priv fn cv_type_end(ts: Vec<Token>, start: u64, limit: u64) -> u64 {
-    if start >= limit || !ts[start].ident() { return start }
-    let i = start + 1
-    while i + 1 < limit && ts[i].text == "." && ts[i + 1].ident() { i += 2 }
-    if i < limit && ((ts[start].word("DOUBLE") && ts[i].word("PRECISION")) ||
-        ((ts[start].upper is "BIT" | "CHAR" | "CHARACTER") && ts[i].word("VARYING"))) { i += 1 }
-    if i < limit && ts[i].text == "(" {
-        let close = matching_paren(ts, i)
-        if close >= limit { return start }
-        i = close + 1
-    }
-    if i < limit && ts[i].text == "<" && (ts[start].upper is "ARRAY" | "MAP" | "STRUCT") {
-        let angle: u64 = 1
-        i += 1
-        while angle > 0 && i < limit {
-            if ts[i].text == "<" { angle += 1 }
-            if ts[i].text == ">" { angle -= 1 }
-            if ts[i].text == ">>" { angle -= std.num.min(angle, 2) }
-            i += 1
-        }
-        if angle != 0 { return start }
-    }
-    if i + 2 < limit && (ts[i].upper is "WITH" | "WITHOUT") &&
-        ts[i + 1].word("TIME") && ts[i + 2].word("ZONE") { i += 3 }
-    while i + 1 < limit && ts[i].text == "[" {
-        if ts[i + 1].text == "]" { i += 2 }
-        else if i + 2 < limit && ts[i + 1].kind == "number" && ts[i + 2].text == "]" { i += 3 }
-        else { break }
-    }
-    i
-}
-
 // sqlparser accepts custom data types with word, number and string
 // modifiers. Other argument syntax forces a regular function call.
-priv fn cv_convert_type(ts: Vec<Token>, start: u64, end: u64) -> bool {
-    if cv_type_end(ts, start, end) != end { return false }
+priv fn cv_convert_type(ts: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if fmt_type_end(ts, start, end, dialect) != end { return false }
     for i in start..end {
         if ts[i].depth <= ts[start].depth { continue }
         if !ts[i].ident() && !(ts[i].kind is "string" | "number") && ts[i].text != "," { return false }
@@ -57,14 +24,19 @@ priv fn cv_convert_type(ts: Vec<Token>, start: u64, end: u64) -> bool {
 }
 
 priv fn cv_convert_supported(doc: LintInput, cast: CvCast) -> bool {
-    if doc.dialect is "mssql" | "redshift" { return true }
+    if (doc.dialect is "mssql" | "redshift") || dialect_family(doc.dialect) == "mysql" { return true }
     let ts = doc.tokens
-    // In dialects parsing the first argument as an expression, compound
-    // type names and empty array dimensions do not form valid expressions.
-    for i in cast.sep + 1..cast.end {
-        if ts[i].depth != ts[cast.sep].depth { continue }
-        if ts[i].upper is "WITH" | "WITHOUT" | "VARYING" | "PRECISION" | "<" { return false }
-        if ts[i].text == "[" && i + 1 < cast.end && ts[i + 1].text == "]" { return false }
+    // Elsewhere CONVERT parses its first argument as an expression. Validate
+    // every generated argument, including compound LIST and OBJECT types.
+    let sep = cast.sep
+    while sep < cast.end {
+        let start = sep + 1
+        let end = fmt_type_end(ts, start, cast.end, doc.dialect)
+        if end <= start { return false }
+        let p = ValParser { t: ts.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+        if (try val_expr(mut p)).is_err() || p.i != end { return false }
+        if cast.style != .Shorthand { break }
+        sep = cv_cast_access(doc, end, cast.end)
     }
     true
 }
@@ -77,34 +49,40 @@ priv fn cv_function_cast(doc: LintInput, start: u64, limit: u64) -> Option<CvCas
     if close >= limit || close <= open + 2 { return .None }
     let convert = ts[start].word("CONVERT")
     let sep = cv_top_level(ts, open + 1, close, ts[open].depth + 1, if convert { "," } else { "AS" })
+    if !convert && sep == close && doc.dialect == "clickhouse" {
+        // CAST(value, 'Type') supplies a type expression as an argument.
+        // It establishes CAST style just like CAST(value AS Type).
+        sep = cv_top_level(ts, open + 1, close, ts[open].depth + 1, ",")
+        if sep <= open + 1 || sep + 1 >= close { return .None }
+        let second = cv_top_level(ts, sep + 1, close, ts[open].depth + 1, ",")
+        return .Some(CvCast { style: .Cast, start, sep, end: close + 1, fixable: second == close })
+    }
     if sep <= open + 1 || sep + 1 >= close { return .None }
     if convert {
-        // The Rust rule visits Expr::Function(CONVERT), not a dialect's
-        // dedicated Expr::Convert. A parsed type in the dialect's type
-        // position therefore excludes this form from CV11.
-        let extra = cv_top_level(ts, sep + 1, close, ts[open].depth + 1, ",") < close
-        if doc.dialect is "mssql" | "redshift" {
-            if cv_convert_type(ts, open + 1, sep) { return .None }
-        } else if !extra && cv_convert_type(ts, sep + 1, close) {
-            return .None
+        // USING changes the character set, and a third argument controls
+        // formatting. Neither can be expressed by a two-argument cast.
+        let second = cv_top_level(ts, sep + 1, close, ts[open].depth + 1, ",")
+        if second == sep + 1 { return .None }
+        if dialect_family(doc.dialect) == "mysql" {
+            if !cv_convert_type(ts, sep + 1, second, doc.dialect) { return .None }
+        } else {
+            if !cv_convert_type(ts, open + 1, sep, doc.dialect) { return .None }
+            // The generic grammar accepts either argument order. Do not
+            // swap an expression-first call whose type is on the right.
+            if doc.dialect == "generic" && fmt_type_name(ts[open + 1].upper, doc.dialect).is_empty() &&
+                !fmt_type_name(ts[sep + 1].upper, doc.dialect).is_empty() { return .None }
         }
-        return .Some(CvCast { style: .Convert, start, sep, end: close + 1, fixable: !extra })
+        return .Some(CvCast { style: .Convert, start, sep, end: close + 1, fixable: second == close })
     }
-    if ts[open + 1].text == "(" || !doc.sql[ts[start].end..ts[open].start].trim().is_empty() {
-        return .None
-    }
-    let first = open + 1
-    let call = first + 1 < sep && ts[first + 1].text == "("
-    if call && (ts[first].upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "TRIM" | "CEIL" | "FLOOR" |
-        "SUBSTR" | "SUBSTRING" | "EXTRACT") { return .None }
-    let fixable = ts[sep - 1].end < ts[sep].start && ts[sep].end < ts[sep + 1].start
-    if call && first + 2 < sep && ts[first + 2].text != ")" && ts[first + 2].text != "*" {
-        fixable = false
-    }
+    let fixable = fmt_type_end(ts, sep + 1, close, doc.dialect) == close
     .Some(CvCast { style: .Cast, start, sep, end: close + 1, fixable })
 }
 
-priv fn cv_shorthand_start(ts: Vec<Token>, first: u64, sep: u64) -> u64 {
+priv fn cv_cast_path_base(token: Token, dialect: str) -> bool {
+    token.ident() || (token.text is "]" | "}" | ")") || (dialect == "snowflake" && token.text.starts_with("$"))
+}
+
+priv fn cv_shorthand_start(ts: Vec<Token>, first: u64, sep: u64, dialect: str) -> u64 {
     let i = sep - 1
     if (ts[i].upper is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") && i > first &&
         (ts[i - 1].word("IS") || (i > first + 1 && ts[i - 1].word("NOT") && ts[i - 2].word("IS"))) {
@@ -118,16 +96,23 @@ priv fn cv_shorthand_start(ts: Vec<Token>, first: u64, sep: u64) -> u64 {
     // Walk postfix operations backwards. A path may mix field access,
     // multiple subscripts and calls with FILTER or OVER clauses.
     while i > first {
-        if ts[i].text == "]" {
+        if ts[i].text is "]" | "}" {
+            let close = ts[i].text
+            let open = if close == "}" { "{" } else { "[" }
             let depth: u64 = 1
             while i > first && depth > 0 {
                 i -= 1
-                if ts[i].text == "[" { depth -= 1 }
-                else if ts[i].text == "]" { depth += 1 }
+                if ts[i].text == open { depth -= 1 }
+                else if ts[i].text == close { depth += 1 }
             }
             if depth != 0 { return sep }
-            if i == first || !((ts[i - 1].text is "]" | ")") ||
-                (ts[i - 1].ident() && !cv_syntax_word(ts[i - 1].upper))) { return i }
+            if close == "}" { return if i > first && ts[i - 1].word("MAP") { i - 1 } else { i } }
+            if i >= first + 2 && ts[i - 1].text == ":" && dialect_family(dialect) == "databricks" &&
+                cv_cast_path_base(ts[i - 2], dialect) {
+                i -= 2
+                continue
+            }
+            if i == first || !cv_cast_path_base(ts[i - 1], dialect) || cv_syntax_word(ts[i - 1].upper) { return i }
             i -= 1
             continue
         }
@@ -161,167 +146,250 @@ priv fn cv_shorthand_start(ts: Vec<Token>, first: u64, sep: u64) -> u64 {
             continue
         }
         if i < first + 2 || !(ts[i - 1].text is "." | ":") { break }
-        if !ts[i - 2].ident() && !(ts[i - 2].text is "]" | ")") { break }
+        if !cv_cast_path_base(ts[i - 2], dialect) { break }
         i -= 2
     }
     i
 }
 
+// A Snowflake accessor belongs to the result of the preceding cast. A
+// second :: after it continues the same cast expression. In PostgreSQL and
+// DuckDB dimensions instead belong to the type and fmt_type_end owns them.
+priv fn cv_cast_access(doc: LintInput, at: u64, limit: u64) -> u64 {
+    if doc.dialect != "snowflake" || at >= limit || !(doc.tokens[at].text is "[" | ":") { return at }
+    let p = ValParser { t: doc.tokens.view_of()[..limit], sql: doc.sql, dialect: doc.dialect, i: at }
+    while val_key(p) is "[" | ":" {
+        let before = p.i
+        if (try val_json_path(mut p)).is_err() || p.i <= before { return before }
+    }
+    p.i
+}
+
+// Include the whole source expression in the diagnostic while keeping the
+// edit on the cast itself. The zone expression can contain independent
+// casts, e.g. ts::timestamp AT TIME ZONE 'UTC'::text.
+priv fn cv_cast_anchor(doc: LintInput, stmt: CvStatement, cast: CvCast, edit: Span) -> Span {
+    if cast.style != .Shorthand {
+        let p = ValParser { t: doc.tokens.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: cast.end }
+        if (try val_call_suffix(mut p, false, cast.start + 2, 2)).is_err() { return edit }
+        return Span { start: edit.start, end: doc.tokens[p.i - 1].end }
+    }
+    let end = cv_cast_access(doc, cast.end, stmt.end)
+    let p = ValParser { t: doc.tokens.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: end }
+    if val_triple(mut p, "AT", "TIME", "ZONE") && (try val_expr(mut p)).is_ok() { end = p.i }
+    Span { start: edit.start, end: doc.tokens[end - 1].end }
+}
+
+// ALTER AUTHORIZATION, TRANSFER and privileges qualify the object class
+// with ::. Its name may have up to three words, e.g. XML SCHEMA COLLECTION.
+priv fn cv_securable(doc: LintInput, stmt: CvStatement, at: u64) -> bool {
+    if dialect_family(doc.dialect) != "mssql" { return false }
+    let ts = doc.tokens
+    let i = at
+    while i > stmt.start + 1 && at - i < 3 {
+        i -= 1
+        if !(ts[i - 1].upper is "ON" | "TRANSFER") { continue }
+        let p = ValParser { t: ts.view_of()[..at + 1], sql: doc.sql, dialect: doc.dialect, i }
+        return val_mssql_securable_class(mut p) && p.i == at + 1
+    }
+    false
+}
+
 priv fn cv_collect_casts(doc: LintInput, stmt: CvStatement) -> Vec<CvCast> {
     let ts = doc.tokens
     let casts: Vec<CvCast> = []
+    let linked: Set<u64> = []
     let brackets: u64 = 0
     let i = stmt.start + 1
     while i < stmt.end {
-        if cv_in_brackets(ts[i], mut brackets) {
+        if doc.dialect == "generic" && cv_in_brackets(ts[i], mut brackets) {
             i += 1
             continue
         }
-        if (ts[i].upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "CONVERT") && ts[i - 1].text != "." &&
-            cv_expression_site(doc, stmt, i) && !cv_relation_position(ts, stmt, i) {
+        // A subscript, field or time zone outside a cast does not change
+        // whether that cast is eligible. TRY_CAST and SAFE_CAST do change
+        // the semantics, as do Databricks ?:: and Vertica ::!.
+        if (ts[i].upper is "CAST" | "CONVERT") && ts[i - 1].text != "." &&
+            !cv_relation_position(ts, stmt, i) {
             if cv_function_cast(doc, i, stmt.end) is .Some(cast) { casts.push(cast) }
-            else if ts[i].word("CONVERT") && i + 1 < stmt.end && ts[i + 1].text == "(" {
-                // The expression visitor does not descend into Expr::Convert.
-                i = matching_paren(ts, i + 1) + 1
+        } else if ts[i].text == "::" && !linked.contains(i) &&
+            !cv_securable(doc, stmt, i) &&
+            !(ts[i - 1].text == "?" && dialect_family(doc.dialect) == "databricks") {
+            // SQLFluff classifies type::method(...) as a shorthand cast.
+            // Keep its diagnostic, but never replace a static call with a
+            // cast to a type named after the method.
+            let method = val_mssql_static_call(ts.view_of()[..stmt.end], i, doc.dialect)
+            if method && (!ts[i - 1].ident() || cv_syntax_word(ts[i - 1].upper)) {
+                i += 1
                 continue
             }
-        } else if ts[i].text == "::" && cv_expression_site(doc, stmt, i) {
-            let start = cv_shorthand_start(ts, stmt.start, i)
-            let end = cv_type_end(ts, i + 1, stmt.end)
+            let start = cv_shorthand_start(ts, stmt.start, i, doc.dialect)
+            if start > stmt.start && ts[start].text == "(" &&
+                (ts[start - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") { start -= 1 }
+            let end = if method { std.num.min(matching_paren(ts, i + 2) + 1, stmt.end) }
+                else { fmt_type_end(ts, i + 1, stmt.end, doc.dialect) }
             if start < i && end > i + 1 {
-                let fixable = ts[i].end == ts[i + 1].start
-                while end + 1 < stmt.end && ts[end].text == "::" {
-                    let next = cv_type_end(ts, end + 1, stmt.end)
-                    if next <= end + 1 { break }
-                    if ts[end].end != ts[end + 1].start { fixable = false }
+                let fixable = !cv_has_comments(doc, i - 1, end)
+                // Visit expressions inside an accessor separately. Only
+                // later operators of this same chain have been handled.
+                let first_end = end
+                loop {
+                    let op = cv_cast_access(doc, end, stmt.end)
+                    if op + 1 >= stmt.end || ts[op].text != "::" { break }
+                    let next = fmt_type_end(ts, op + 1, stmt.end, doc.dialect)
+                    if next <= op + 1 { break }
+                    if cv_has_comments(doc, op, next) { fixable = false }
+                    let _ = linked.insert(op)
                     end = next
                 }
                 casts.push(CvCast { style: .Shorthand, start, sep: i, end, fixable })
-                i = end
+                i = if method { i + 1 } else { first_end }
                 continue
             }
         }
         i += 1
     }
-    // Outer casts own contained casts. Ordering by source, widest first,
-    // also makes the first cast determine consistent mode.
-    casts.sort_by { a, b => a.start.cmp(b.start).then(b.end.cmp(a.end)) }
-    let result: Vec<CvCast> = []
-    let covered: u64 = 0
-    for cast in casts {
-        if cast.end <= covered { continue }
-        result.push(cast)
-        covered = cast.end
+    casts.retain { cast =>
+        lint_is_literal(doc, Span { start: ts[cast.start].start, end: ts[cast.end - 1].end })
     }
-    move result
+    move casts
 }
 
-priv fn cv_complex_cast(ts: Vec<Token>, start: u64, end: u64) -> bool {
-    for i in start..end {
-        if ts[i].depth != ts[start].depth { continue }
-        if ts[i].kind == "operator" && !(ts[i].text is "::" | ":") &&
-            !(i == start && ts[i].text == "-") { return true }
-        if i > start && ts[i - 1].depth == ts[i].depth && ts[i - 1].end < ts[i].start { return true }
-    }
-    false
-}
-
-priv fn cv_wrap_cast(target: CvCastStyle, expr: str, data_type: str) -> str {
+priv fn cv_wrap_cast(target: CvCastStyle, expr: str, data_type: str, reversed: bool) -> str {
     match target {
         .Shorthand => "$expr::$data_type",
         .Cast => "cast($expr as $data_type)",
+        .Convert if reversed => "convert($expr, $data_type)",
         .Convert => "convert($data_type, $expr)",
     }
 }
 
-// Snowflake paths can contain a simple shorthand inside a parenthesized
-// expression. Rewrite only contiguous names, leaving arbitrary SQL intact.
-priv fn cv_nested_shorthand(doc: LintInput, start: u64, end: u64) -> str {
-    let ts = doc.tokens
-    let out = ""
-    let offset = ts[start].start
-    for i in start + 1..end {
-        if ts[i].text != "::" || !ts[i - 1].ident() || ts[i - 1].end != ts[i].start ||
-            i + 1 >= end || ts[i].end != ts[i + 1].start { continue }
-        let lhs = cv_shorthand_start(ts, start, i)
-        let rhs = cv_type_end(ts, i + 1, end)
-        if lhs >= i || ts[lhs].start < offset || rhs <= i + 1 { continue }
-        out.push(doc.sql[offset..ts[lhs].start])
-        out.push("cast(")
-        out.push(doc.sql[ts[lhs].start..ts[i].start])
-        out.push(" as ")
-        out.push(doc.sql[ts[i].end..ts[rhs - 1].end])
-        out.push(")")
-        offset = ts[rhs - 1].end
+// Casts close inside out. Fold contained edits into the appropriate
+// operand or accessor before committing the enclosing replacement.
+priv fn cv_cast_part(sql: str, operand: Span, edits: Vec<IssuePatchEdit>, mut i: u64) -> Option<str> {
+    let result = ""
+    let cursor = operand.start
+    while i < edits.len() && edits[i].span.start < operand.end {
+        if edits[i].span.start < cursor || edits[i].span.end > operand.end { return .None }
+        result.push(sql[cursor..edits[i].span.start])
+        result.push(edits[i].replacement)
+        cursor = edits[i].span.end
+        i += 1
     }
-    out.push(doc.sql[offset..ts[end].start])
-    out
+    result.push(sql[cursor..operand.end])
+    .Some(move result)
 }
 
-priv fn cv_convert_function(doc: LintInput, cast: CvCast, target: CvCastStyle) -> str {
+priv fn cv_cast_edit(doc: LintInput, stmt: CvStatement, cast: CvCast, span: Span,
+    target: CvCastStyle, mut edits: Vec<IssuePatchEdit>) {
     let ts = doc.tokens
-    let left = doc.sql[ts[cast.start + 1].end..ts[cast.sep].start].trim()
-    let right = doc.sql[ts[cast.sep].end..ts[cast.end - 1].start].trim()
-    if target == .Shorthand {
-        if cast.style == .Cast && cv_complex_cast(ts, cast.start + 2, cast.sep) { return "($left)::$right" }
-        if cast.style == .Convert && cv_complex_cast(ts, cast.sep + 1, cast.end - 1) { return "($right)::$left" }
-    }
-    if cast.style == .Cast { cv_wrap_cast(target, left, right) } else { cv_wrap_cast(target, right, left) }
-}
+    let reversed = dialect_family(doc.dialect) == "mysql"
+    let type_first = cast.style == .Convert && !reversed
+    let start = if cast.style == .Shorthand { cast.start } else if type_first { cast.sep + 1 } else { cast.start + 2 }
+    let end = if type_first { cast.end - 1 } else { cast.sep }
+    let operand = Span { start: ts[start].start, end: ts[end - 1].end }
+    let first = edits.view_of().partition_point { edit => edit.span.end <= span.start }
+    let cursor = first
+    let .Some(expr) = cv_cast_part(doc.sql, operand, edits, mut cursor) else { return }
 
-priv fn cv_cast_replacement(doc: LintInput, cast: CvCast, target: CvCastStyle) -> str {
-    if cast.style != .Shorthand { return cv_convert_function(doc, cast, target) }
-    let ts = doc.tokens
+    if cast.style != .Shorthand {
+        if cursor != edits.len() { return }
+        let type_start = if type_first { cast.start + 2 } else { cast.sep + 1 }
+        let type_end = if type_first { cast.sep } else { cast.end - 1 }
+        let name = doc.sql[ts[type_start].start..ts[type_end - 1].end]
+        // The postfix operator must bind to the whole value, including
+        // unary operators, function calls and qualified expressions.
+        if target == .Shorthand && end > start + 1 { expr = "($expr)" }
+        let replacement = cv_wrap_cast(target, expr, name, reversed)
+        if target == .Shorthand && cast.end < stmt.end && ts[cast.end].text == "[" {
+            replacement = "($replacement)"
+        }
+        edits.truncate(first)
+        edits.push(cv_edit(span, replacement))
+        return
+    }
+
     let sep = cast.sep
-    let result = if target == .Cast { cv_nested_shorthand(doc, cast.start, sep) }
-        else { doc.sql[ts[cast.start].start..ts[sep].start].clone() }
-    if target == .Convert && (ts[cast.start].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") {
-        if cv_function_cast(doc, cast.start, sep) is .Some(inner) {
-            result = cv_convert_function(doc, inner, target)
+    while sep < cast.end {
+        let next = fmt_type_end(ts, sep + 1, cast.end, doc.dialect)
+        if next <= sep + 1 { return }
+        let name = doc.sql[ts[sep + 1].start..ts[next - 1].end]
+        expr = cv_wrap_cast(target, expr, name, reversed)
+        sep = cv_cast_access(doc, next, cast.end)
+        if sep > next {
+            let path = Span { start: ts[next - 1].end, end: ts[sep - 1].end }
+            let .Some(part) = cv_cast_part(doc.sql, path, edits, mut cursor) else { return }
+            expr.push(part)
+        }
+        if sep < cast.end {
+            // Keep a comment between two casts after the inner call.
+            // A line comment must end before the outer AS or comma.
+            let gap = doc.sql[ts[sep - 1].end..ts[sep].start]
+            if !gap.trim().is_empty() {
+                expr.push(" ${gap.trim()}")
+                if gap.contains("--") || gap.contains("#") { expr.push(if gap.contains("\r\n") { "\r\n" } else { "\n" }) }
+            }
         }
     }
-    let offset = ts[sep].end
-    for i in sep + 1..cast.end {
-        if ts[i].text != "::" || ts[i].depth != ts[sep].depth { continue }
-        result = cv_wrap_cast(target, result, doc.sql[offset..ts[i].start].clone())
-        offset = ts[i].end
-    }
-    cv_wrap_cast(target, result, doc.sql[offset..ts[cast.end - 1].end].clone())
+    if cursor != edits.len() { return }
+    edits.truncate(first)
+    edits.push(cv_edit(span, expr))
 }
 
-priv fn cv_casts(doc: LintInput, stmt: CvStatement, policy: str, mut issues: Vec<Issue>) {
+priv fn cv_casts(doc: LintInput, stmt: CvStatement, policy: str, mut inferred: Option<CvCastStyle>, mut issues: Vec<Issue>) {
+    if doc.dialect is "teradata" | "athena" | "trino" { return }
     let casts = cv_collect_casts(doc, stmt)
     if casts.is_empty() { return }
+    if inferred.is_none() {
+        // SQLFluff visits an enclosing shorthand cast before the calls
+        // inside its operand. Generic SQL infers style in token order.
+        let first = casts[0]
+        if doc.dialect != "generic" {
+            for cast in casts {
+                if cast.start < first.start || (cast.start == first.start && cast.end > first.end) { first = cast }
+            }
+        }
+        inferred = .Some(first.style)
+    }
     let target: CvCastStyle = match policy {
         "shorthand" => .Shorthand,
         "cast" => .Cast,
         "convert" => .Convert,
-        _ => casts[0].style,
+        _ => inferred ?? casts[0].style,
     }
-    let message = match policy {
-        "shorthand" => "Use `::` shorthand casting style.",
-        "cast" => "Use `CAST(...)` style casts.",
-        "convert" => "Use `CONVERT(...)` style casts.",
-        _ => "Use consistent casting style (avoid mixing CAST styles).",
-    }
-    for cast in move casts {
+    let message = if policy is "shorthand" | "cast" | "convert" {
+        "Used type casting style is different from the preferred type casting style."
+    } else { "Inconsistent type casting styles found." }
+    let ts = doc.tokens
+    let reports: Vec<(Span, Span)> = []
+    let edits: Vec<IssuePatchEdit> = []
+    casts.sort_by { a, b => a.end.cmp(b.end).then(b.start.cmp(a.start)) }
+    for cast in casts {
         if cast.style == target { continue }
-        // CAST(a AS int)::text has two styles in source order. When the
-        // shorthand changes, its operand includes the entire CAST call.
-        // If both change, the outer edit performs both conversions.
-        if cast.style == .Shorthand && cast.start > stmt.start && doc.tokens[cast.start].text == "(" &&
-            (doc.tokens[cast.start - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") {
-            cast.start -= 1
+        let span = Span { start: ts[cast.start].start, end: ts[cast.end - 1].end }
+        let fixable = cast.fixable && (cast.style == .Shorthand || !cv_has_comments(doc, cast.start, cast.end))
+        if !fixable && (policy.is_empty() || policy == "consistent") { continue }
+        let anchor = cv_cast_anchor(doc, stmt, cast, span)
+        reports.push((span, anchor))
+        // Lint recovery can recognize :: in SQLite input. SQLite itself
+        // does not support this cast operator, even for a simple value.
+        if target == .Shorthand && doc.dialect == "sqlite" { continue }
+        // A type expression is not a type name. Rewriting it as one
+        // would yield e.g. x::'String'. A window also belongs to the call.
+        if cast.style != .Shorthand && (anchor != span || (cast.style == .Cast && ts[cast.sep].text == ",")) { continue }
+        if fixable && !val_mssql_static_call(ts.view_of()[..stmt.end], cast.sep, doc.dialect) &&
+            (target != .Convert || cv_convert_supported(doc, cast)) {
+            cv_cast_edit(doc, stmt, cast, span, target, mut edits)
         }
-        let span = Span { start: doc.tokens[cast.start].start, end: doc.tokens[cast.end - 1].end }
-        let source = doc.sql[span.start..span.end]
-        let edits: Vec<IssuePatchEdit> = []
-        let nested = target == .Convert && cast.style == .Cast && cast.end < stmt.end &&
-            doc.tokens[cast.end].text == "::"
-        if !nested && cast.fixable && (target != .Convert || cv_convert_supported(doc, cast)) &&
-            !source.contains("--") && !source.contains("/*") {
-            edits.push(cv_edit(span, cv_cast_replacement(doc, cast, target)))
+    }
+    reports.sort_by { a, b => a.0.start.cmp(b.0.start).then(b.0.end.cmp(a.0.end)) }
+    let next: u64 = 0
+    for (span, anchor) in reports {
+        let patch: Vec<IssuePatchEdit> = []
+        if next < edits.len() && edits[next].span == span {
+            patch.push(edits[next].clone())
+            next += 1
         }
-        issues.push(cv_issue(stmt.index, "LINT_CV_011", message, .None, move edits))
+        issues.push(cv_issue(stmt.index, "LINT_CV_011", message, .Some(anchor), move patch))
     }
 }

@@ -1,0 +1,96 @@
+namespace flowscope
+
+test "MySQL and MariaDB partition lists validate keys, counts and each component of a bound" {
+    let prefix = "CREATE TABLE t (a INT, b INT) PARTITION BY"
+    for dialect in ["mysql", "mariadb"] {
+        for layout in [
+            "HASH(a) PARTITIONS 0x2 (PARTITION first_p ENGINE:='InnoDB', PARTITION p1 STORAGE ENGINE=InnoDB MIN_ROWS=0x10 NODEGROUP 0 COMMENT:='q')",
+            "LINEAR KEY ALGORITHM=0x2 () PARTITIONS 2",
+            "RANGE COLUMNS(a,b) SUBPARTITION BY KEY ALGORITHM=01 (a) SUBPARTITIONS 2 (PARTITION p VALUES LESS THAN (2,MAXVALUE) (SUBPARTITION 'one', SUBPARTITION s))",
+            "LIST COLUMNS(a,b) (PARTITION p VALUES IN ((1,2),(3,4)))",
+            "RANGE(a) (PARTITION p VALUES LESS THAN (2+2), PARTITION q VALUES LESS THAN MAXVALUE)",
+        ] {
+            check_utility("$prefix $layout", dialect)?
+        }
+        for layout in [
+            "HASH(a) PARTITIONS 0", "HASH(a) PARTITIONS +1", "HASH(a) PARTITIONS 2 (PARTITION p)",
+            "KEY ALGORITHM=3 (a)", "KEY ALGORITHM:=1 (a)", "KEY (select)", "KEY ('a')",
+            "KEY(a) SUBPARTITION BY KEY()", "KEY(a) SUBPARTITION BY KEY(a) SUBPARTITIONS 0",
+            "HASH(a) (PARTITION select)", "HASH(a) (PARTITION p ENGINE=DEFAULT)",
+            "HASH(a) (PARTITION p MAX_ROWS=2.0)", "HASH(a) (PARTITION p (SUBPARTITION select))",
+            "RANGE(a) SUBPARTITION BY HASH(b) SUBPARTITIONS 2 (PARTITION p VALUES LESS THAN (10) (SUBPARTITION s))",
+            "RANGE(a) (PARTITION p VALUES LESS THAN (10) (SUBPARTITION s), PARTITION q VALUES LESS THAN MAXVALUE)",
+            "RANGE(a) (PARTITION p VALUES LESS THAN (1=2))", "RANGE(a) (PARTITION p VALUES LESS THAN (1,2))",
+            "RANGE COLUMNS(a,b) (PARTITION p VALUES LESS THAN MAXVALUE)",
+            "LIST(a) (PARTITION p VALUES IN ((1),(2)))", "LIST(a) (PARTITION p VALUES IN (MAXVALUE))",
+            "LIST(a) (PARTITION p VALUES IN (1 AND 1))", "LIST COLUMNS(a,b) (PARTITION p VALUES IN (1,2))",
+            "LIST COLUMNS(a,b) (PARTITION p VALUES IN ((1,2),(3)))",
+        ] {
+            assert (try parse_sql_input("$prefix $layout", dialect, true)).is_err()
+        }
+        check_utility("ALTER TABLE t ADD PARTITION (PARTITION p VALUES IN ((1,2),(3,4)))", dialect)?
+        assert (try parse_sql_input("ALTER TABLE t ADD PARTITION (PARTITION p VALUES IN ((1,2),(3)))", dialect, true)).is_err()
+    }
+    check_val_accept("$prefix HASH(a) PARTITIONS X'02'", "mysql")
+    check_val_error("$prefix HASH(a) PARTITIONS X'02'", "mariadb", "literal int")
+    check_val_error("ALTER TABLE t ADD PARTITION (PARTITION p VALUES IN (1), PARTITION q)", "mysql", "partition strategy")
+}
+
+test "MariaDB partitions allow engine options, optional PARTITION, inferred columns and list defaults" {
+    let prefix = "CREATE TABLE t (a INT, b INT) PARTITION BY"
+    for layout in [
+        "HASH(a) PARTITIONS 2 (p0 TABLESPACE='ts' COMPRESSION='zlib', PARTITION p1 WRAPPER=DEFAULT CONNECTION='c')",
+        "LIST(a) (p0 VALUES IN (1,2) ENCRYPTED='YES' PAGE_COMPRESSED=1, p1 DEFAULT)",
+        "LIST COLUMNS() (p0 VALUES IN (1), p1 VALUES IN (2,3))",
+        "RANGE COLUMNS() (p0 VALUES LESS THAN (1,2), p1 VALUES LESS THAN (MAXVALUE,MAXVALUE))",
+        "LIST COLUMNS(a,b) (PARTITION p VALUES IN ((1,2)), PARTITION q DEFAULT)",
+    ] {
+        check_utility("$prefix $layout", "mariadb")?
+        assert (try parse_sql_input("$prefix $layout", "mysql", true)).is_err()
+    }
+    for layout in [
+        "HASH(a) (p DEFAULT)", "RANGE(a) (p DEFAULT)", "LIST(a) (p VALUES DEFAULT)",
+        "LIST COLUMNS() (p VALUES IN (1,2))", "RANGE COLUMNS() (p VALUES LESS THAN (1), q VALUES LESS THAN (2,3))",
+        "HASH(a) (p ENCRYPTED=)", "HASH(a) (p (SUBPARTITION s ENCRYPTED='YES'))",
+    ] {
+        assert (try parse_sql_input("$prefix $layout", "mariadb", true)).is_err()
+    }
+    check_utility("ALTER TABLE t REORGANIZE PARTITION p INTO (p1 VALUES IN (1,2), p2 DEFAULT)", "mariadb")?
+    check_utility("ALTER TABLE t ADD PARTITION (p HISTORY)", "mariadb")?
+}
+
+test "MariaDB SYSTEM_TIME rotation separates interval expressions, literal starts and row limits" {
+    let prefix = "CREATE TABLE t (a INT) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME"
+    for rotation in [
+        "INTERVAL 1 + 2 SQL_TSI_DAY STARTS DATE '2020-01-01' AUTO (p0 HISTORY,p1 CURRENT)",
+        "INTERVAL '1-2' YEAR_MONTH STARTS TIMESTAMP'2020-01-01 00:00:00' AUTO",
+        "INTERVAL COLUMN_GET(COLUMN_CREATE(7,7),7 AS INT) SECOND",
+        "LIMIT +10 AUTO PARTITIONS 2", "LIMIT 3.0", "(PARTITION h HISTORY, c CURRENT)",
+    ] {
+        check_utility("$prefix $rotation", "mariadb")?
+    }
+    for rotation in [
+        "INTERVAL 1 DAYS", "INTERVAL 1 DAY STARTS CURRENT_TIMESTAMP", "INTERVAL 1 YEAR STARTS",
+        "INTERVAL (SELECT 1) DAY", "INTERVAL 1 MONTH AUTO STARTS '2024-01-01'",
+        "AUTO", "LIMIT 0", "LIMIT 0x2", "LIMIT 1 STARTS '2024-01-01'", "(p)", "(p DEFAULT)",
+    ] {
+        assert (try parse_sql_input("$prefix $rotation", "mariadb", true)).is_err()
+    }
+    assert (try parse_sql_input("CREATE TABLE t (a INT) PARTITION BY SYSTEM_TIME LIMIT 10 AUTO", "mysql", true)).is_err()
+}
+
+test "Partition field limits apply to tuple widths, independent of the number of LIST values" {
+    let first = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"
+    let second = "17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32"
+    let prefix = "ALTER TABLE t ADD PARTITION (PARTITION p VALUES IN"
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("$prefix ($first,$second,33))", dialect)
+        check_val_accept("$prefix (($first)))", dialect)
+        check_val_error("$prefix (($first,$second,33)))", dialect, "partition tuple width")
+    }
+    check_val_accept("$prefix (($first,$second)))", "mariadb")
+    check_val_error("$prefix (($first,17)))", "mysql", "partition tuple width")
+    let names = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q"
+    check_val_accept("ALTER TABLE t PARTITION BY KEY($names)", "mariadb")
+    check_val_error("ALTER TABLE t PARTITION BY KEY($names)", "mysql", "Too many partition fields")
+}

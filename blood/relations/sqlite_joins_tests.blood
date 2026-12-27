@@ -1,0 +1,21 @@
+namespace flowscope
+
+test "SQLite comma and CROSS constraints retain lineage without changing unrelated factors" {
+    let sql = "a, b ON a.id=b.id CROSS JOIN c USING (id), d"
+    let ctx = rel_from(sql, "sqlite", .Some("target"))
+    assert ctx.edges.len() == 4
+    assert ctx.edges[1].join_type == .Some("INNER")
+    assert ctx.edges[1].join_condition == .Some("a.id = b.id")
+    assert ctx.edges[2].join_type == .Some("CROSS")
+    assert ctx.edges[2].join_condition == .Some("USING (id)")
+    assert ctx.edges[3].join_type.is_none() && ctx.edges[3].join_condition.is_none()
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM $sql", "sqlite")?) == ["a", "b", "c", "d"]
+    for kind in ["LEFT RIGHT", "RIGHT LEFT", "FULL LEFT", "LEFT FULL"] {
+        let full = rel_from("a $kind JOIN b ON a.id=b.id", "sqlite", .Some("target"))
+        assert full.edges[1].join_type == .Some("FULL")
+        assert full.edges[1].join_condition == .Some("a.id = b.id")
+    }
+    let natural = rel_from("a OUTER LEFT NATURAL JOIN b", "sqlite", .Some("target"))
+    assert natural.edges[1].join_type == .Some("LEFT")
+    assert natural.edges[1].join_condition == .Some("NATURAL")
+}

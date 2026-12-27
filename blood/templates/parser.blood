@@ -11,17 +11,32 @@ priv struct TmplExpr {
 
 priv struct TmplStmt {
     kind: str
+    source_start: u64 = 0
+    loop_close: u64 = 0
     line: u64
     expr: TmplExpr = TmplExpr { op: "empty", line: 0 }
     target: TmplExpr = TmplExpr { op: "empty", line: 0 }
     filter: TmplExpr = TmplExpr { op: "empty", line: 0 }
     recursive: bool = false
+    definition: u64 = 0
     body: Vec<TmplStmt> = []
     otherwise: Vec<TmplStmt> = []
 }
 
+priv struct TmplMacro {
+    parameters: Vec<TmplExpr>
+    body: Vec<TmplStmt>
+}
+
+priv struct TmplProgram {
+    body: Vec<TmplStmt>
+    macros: Vec<TmplMacro>
+    tags: Vec<TmplTag>
+}
+
 priv struct TmplParser {
     tokens: Vec<TmplToken>
+    macros: Vec<TmplMacro> = []
     pos: u64 = 0
 }
 
@@ -353,6 +368,32 @@ priv fn TmplParser.set_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplStm
     TmplStmt { kind: "set", line, target, expr }
 }
 
+priv fn TmplParser.macro_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
+    let target = p.assign_name(false)?
+    p.expect("(", "opening parenthesis")?
+    let names: Set<str> = []
+    let parameters: Vec<TmplExpr> = []
+    let optional = false
+    while !p.accept(")") {
+        if !parameters.is_empty() {
+            p.expect(",", "comma")?
+            if p.accept(")") { break }
+        }
+        let parameter = p.assign_name(false)?
+        if names.contains(parameter.text) { fail tmpl_syntax(parameter.line, "duplicate macro parameter") }
+        names.insert(parameter.text.clone())
+        if p.accept("=") {
+            optional = true
+            parameter.args.push(p.expr(0, depth + 1)?)
+        } else if optional { fail tmpl_syntax(parameter.line, "required parameter follows default") }
+        parameters.push(parameter)
+        if parameters.len() > 2000 { fail tmpl_syntax(line, "too many macro parameters") }
+    }
+    p.expect("%}", "end of block")?
+    let expr = TmplExpr { op: "parameters", line, args: parameters }
+    TmplStmt { kind: "macro", line, target, expr }
+}
+
 priv fn TmplParser.with_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
     let body: Vec<TmplStmt> = []
     while !p.at("%}") {
@@ -372,7 +413,8 @@ priv fn TmplParser.with_stmt(mut p: TmplParser, line: u64, depth: u64) -> TmplSt
 
 priv fn TmplParser.branch(mut p: TmplParser, kind: str, line: u64, depth: u64) -> TmplStmt fails { TmplError } {
     tmpl_parse_guard(depth, line)?
-    let step = TmplStmt { kind: kind.clone(), line }
+    // The opener precedes the consumed if/elif/for keyword.
+    let step = TmplStmt { kind: kind.clone(), line, source_start: p.tokens[p.pos - 2].source_start }
     if kind == "for" {
         step.target = p.target(false, depth)?
         p.expect("in", "in")?
@@ -408,6 +450,7 @@ priv fn TmplParser.statement(mut p: TmplParser, depth: u64) -> TmplStmt fails { 
         "if" | "for" => p.branch(name, line, depth)?
         "with" => p.with_stmt(line, depth)?
         "set" => p.set_stmt(line, depth)?
+        "macro" => p.macro_stmt(line, depth)?
         "autoescape" | "filter" => {
             let expr = if name == "filter" { p.filters(depth)? } else { p.expr(0, depth)? }
             p.expect("%}", "end of block")?
@@ -430,11 +473,18 @@ priv fn TmplParser.statement(mut p: TmplParser, depth: u64) -> TmplStmt fails { 
 priv fn TmplParser.children(mut p: TmplParser, mut step: TmplStmt, depth: u64) fails { TmplError } {
     let close = match step.kind {
         "capture" => "endset"
-        "for" | "if" | "autoescape" | "filter" | "with" => "end${step.kind}"
+        "for" | "if" | "autoescape" | "filter" | "with" | "macro" => "end${step.kind}"
         _ => return
     }
     let branch = step.kind == "if" || step.kind == "for"
     let children = p.block(close, branch, depth)?
+    if step.kind == "macro" {
+        // Keep the body once. A declaration binds its index in the active
+        // scope, so calls and recursive references never copy the AST.
+        step.definition = p.macros.len()
+        p.macros.push(TmplMacro { parameters: std.mem.take(mut step.expr.args), body: children })
+        return
+    }
     // A with statement already contains the assignments from its header.
     if step.body.is_empty() { step.body = children }
     else { for item in move children { step.body.push(item) } }
@@ -448,6 +498,8 @@ priv fn TmplParser.children(mut p: TmplParser, mut step: TmplStmt, depth: u64) f
         p.children(mut next, depth + 1)?
         step.otherwise.push(next)
     }
+    // block() consumed the three tokens of the closing endfor tag.
+    if step.kind == "for" { step.loop_close = p.tokens[p.pos - 3].source_start }
 }
 
 // The parser consumes a closing statement but leaves else/elif for the
@@ -459,12 +511,14 @@ priv fn TmplParser.block(mut p: TmplParser, close: str, branch: bool, depth: u64
         tmpl_parse_guard(depth, line)?
         if p.tokens[p.pos].kind == "text" {
             let text = p.tokens[p.pos].text.clone()
+            let source_start = p.tokens[p.pos].source_start
             p.pos += 1
-            body.push(TmplStmt { kind: "text", line, expr: TmplExpr { op: "string", text, line } })
+            body.push(TmplStmt { kind: "text", line, source_start, expr: TmplExpr { op: "string", text, line } })
         } else if p.accept("{{") {
+            let source_start = p.tokens[p.pos - 1].source_start
             let expr = p.expr(0, depth + 1)?
             p.expect("}}", "end of variable block")?
-            body.push(TmplStmt { kind: "print", line, expr })
+            body.push(TmplStmt { kind: "print", line, source_start, expr })
         } else {
             p.expect("{%", "start of block")?
             if !close.is_empty() && p.accept(close) {
@@ -482,7 +536,39 @@ priv fn TmplParser.block(mut p: TmplParser, close: str, branch: bool, depth: u64
     body
 }
 
-priv fn tmpl_parse(s: str) -> Vec<TmplStmt> fails { TmplError } {
-    let parser = TmplParser { tokens: tmpl_lex(s) }
-    parser.block("", false, 0)?
+// Parse each configured source separately to keep offsets and line numbers
+// in the user's SQL intact. Only declarations belong in this section.
+priv fn TmplParser.configured_macros(mut p: TmplParser, config: std.json.Value,
+                                     mut body: Vec<TmplStmt>) fails { TmplError } {
+    let .Some(jinja) = tmpl_lint_jinja(config) else { return }
+    let .Some(macros) = jinja.get_view("macros") else { return }
+    let .Object { values, .. } = macros else { fail tmpl_invalid(1, "expected a map of Jinja macros") }
+    let size: u64 = 0
+    for i in 0..values.len() {
+        let .Str(source) = values.get(i) else { fail tmpl_invalid(1, "expected Jinja macro source") }
+        size += source.len()
+        if size > TMPL_OUTPUT_LIMIT || i >= TMPL_ITEM_LIMIT { fail tmpl_limit(1) }
+        p.tokens = tmpl_lex(source)
+        p.pos = 0
+        let steps = p.block("", false, 0)?
+        for step in move steps {
+            if step.kind == "text" && step.expr.text.trim_view().is_empty() { continue }
+            if step.kind != "macro" { fail tmpl_syntax(step.line, "expected a macro declaration") }
+            body.push(move step)
+        }
+    }
+}
+
+priv fn tmpl_parse(s: str, lint: Option<std.json.Value> = .None, track: bool = false) -> TmplProgram fails { TmplError } {
+    let parser = TmplParser { tokens: [] }
+    let body: Vec<TmplStmt> = []
+    if lint is .Some(config) { parser.configured_macros(config, mut body)? }
+    let tags: Vec<TmplTag> = []
+    parser.tokens = tmpl_lex_source(s) { source =>
+        if track && tags.len() <= TMPL_ITEM_LIMIT { tags.push(TmplTag { source }) }
+    }
+    if tags.len() > TMPL_ITEM_LIMIT { fail tmpl_limit(1) }
+    parser.pos = 0
+    body.append_move(parser.block("", false, 0)?)
+    TmplProgram { body, macros: move parser.macros, tags }
 }

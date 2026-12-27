@@ -1,0 +1,20 @@
+namespace flowscope
+
+test "MySQL connection commands accept expressions and MariaDB administration options" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE PROCEDURE stop_conn(conn_id INT) KILL QUERY conn_id + 1", dialect)?
+        check_utility("KILL CONNECTION ?; KILL 1+2; KILL QUERY @id; KILL '12'; KILL (SELECT 1)", dialect)?
+        check_utility("SHUTDOWN; SELECT 1", dialect)?
+        for sql in ["KILL", "KILL CONNECTION", "KILL QUERY", "KILL 1 +", "KILL 1, 2", "KILL SELECT", "SHUTDOWN NOWAIT"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("KILL HARD QUERY ID ?; KILL SOFT USER CURRENT_USER(); FLUSH MASTER, LOGS", "mariadb")?
+    check_utility("FLUSH TABLES .t WITH READ LOCK; SHUTDOWN WAIT FOR ALL SLAVES; SHUTDOWN WAIT FOR ALL REPLICAS", "mariadb")?
+    for sql in ["SHUTDOWN WAIT FOR ALL REPLICAS", "FLUSH MASTER", "KILL HARD QUERY ID @x"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["SHUTDOWN WAIT FOR SLAVES", "SHUTDOWN WAIT FOR ALL", "FLUSH OPTIMIZER_COSTS", "FLUSH MASTER 'ch'"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}

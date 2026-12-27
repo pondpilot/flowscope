@@ -1,0 +1,29 @@
+namespace flowscope
+
+test "BigQuery imports require a model type and path in place of a training query" {
+    check_utility("CREATE MODEL ds.m OPTIONS(model_type='ONNX', model_path=\"gs://bucket/p/*\")", "bigquery")?
+    check_utility("CREATE OR REPLACE MODEL ds.m INPUT(f1 FLOAT64, f2 FLOAT64) OUTPUT(label FLOAT64) OPTIONS(model_type='xgboost', model_path='gs://bucket/p/*')", "bigquery")?
+    check_utility("CREATE MODEL ds.m OPTIONS(model_path=r'gs://bucket/p/*', model_type='TENSORFLOW' '_LITE')", "bigquery")?
+    check_utility("CREATE MODEL ds.m OPTIONS(model_type=r'''tensorflow''', model_path='gs://bucket/p/*')", "bigquery")?
+    check_val_error("CREATE MODEL m OPTIONS(model_type='linear_reg')", "bigquery", "AS, found: EOF")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ONNX')", "bigquery", "AS, found: EOF")
+    check_val_error("CREATE MODEL m OPTIONS(model_path='gs://bucket/p/*')", "bigquery", "AS, found: EOF")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ONNX', model_path=)", "bigquery", "string literal, found: )")
+    check_val_error("CREATE MODEL m OPTIONS('model_type'='ONNX', model_path='gs://bucket/p/*')", "bigquery", "identifier, found:")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ONNX', model_path=b'bytes')", "bigquery", "string literal, found:")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ONNX', model_path='a') AS SELECT 1", "bigquery", "end of statement, found: AS")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ONNX', model_path='a')", "ansi", "AS, found: EOF")
+    check_val_error("CREATE MODEL m TRANSFORM(x) INPUT(x INT64) OUTPUT(y INT64) OPTIONS(model_type='xgboost', model_path='p')", "bigquery", "OPTIONS, found: INPUT")
+}
+
+test "BigQuery remote models and time series models can consume typed training queries" {
+    check_utility("CREATE MODEL ds.m REMOTE WITH CONNECTION DEFAULT OPTIONS(endpoint='gemini')", "bigquery")?
+    check_utility("CREATE MODEL ds.m REMOTE WITH CONNECTION proj.us.conn OPTIONS(endpoint='gemini') AS SELECT * FROM examples", "bigquery")?
+    check_utility("CREATE MODEL ds.m OPTIONS(model_type='ARIMA_PLUS_XREG') AS (SELECT x FROM series)", "bigquery")?
+    check_utility("CREATE MODEL ds.m OPTIONS(model_type='ARIMA_PLUS') AS (training_data AS (SELECT * FROM series), custom_holiday AS (SELECT * FROM calendar))", "bigquery")?
+    check_val_error("CREATE MODEL m REMOTE WITH CONNECTION DEFAULT OPTIONS(endpoint='url') AS", "bigquery", "found: EOF")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ARIMA_PLUS') AS (training_data AS (SELECT * FROM t))", "bigquery", "Expected: ,, found: )")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ARIMA_PLUS') AS (training_data AS (SELECT 1), training_data AS (SELECT 2))", "bigquery", "CUSTOM_HOLIDAY, found: training_data")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='ARIMA_PLUS') AS (training_data AS SELECT 1, custom_holiday AS (SELECT 2))", "bigquery", "Expected: (, found: SELECT")
+    check_val_error("CREATE MODEL m OPTIONS(model_type='linear_reg') AS DELETE FROM t", "bigquery", "a SELECT query, found: DELETE")
+}

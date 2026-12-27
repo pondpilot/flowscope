@@ -1,0 +1,222 @@
+namespace flowscope
+
+test "PostgreSQL family slice bounds are expressions and psql parameters stay protected" {
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        let sql = "select xs[lo:hi], xs[:param], xs[1:last_idx(n)], array[foo,nested[a]], array[int:v] from t"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select XS[LO:HI], XS[:param], XS[1:last_idx(N)], array[FOO,NESTED[A]], array[int:v] from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("last_idx", "LAST_IDX")
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int:v", "INT:v")
+        assert cp_test_alias_scope(sql, dialect, "aliases")? == sql
+        let params = "select arr[case when flag then :name else :other end], array[foo,:value], arr[lo + :bound] from src"
+        assert cp_test_upper(params, dialect)? ==
+            "select ARR[case when FLAG then :name else :other end], array[FOO,:value], ARR[LO + :bound] from SRC"
+    }
+}
+
+test "PostgreSQL array elements and subscripts resolve names independently of projection aliases" {
+    let sql = "select array[id, name] as items, arr[other], array[array[id]]::int[] from src"
+    assert cp_test_upper(sql, "postgres")? == "select array[ID, NAME] as ITEMS, ARR[OTHER], array[array[ID]]::int[] from SRC"
+    assert cp_test_alias_scope(sql, "postgres", "column_aliases")? == sql.replace("items", "ITEMS")
+    assert cp_test_upper("select arr[id + 1], array[ns.fn(id)] from t", "postgres")? ==
+        "select ARR[ID + 1], array[ns.fn(ID)] from T"
+}
+
+test "PostgreSQL parenthesized FROM items distinguish the TABLE command from a table and alias" {
+    let relation = "select * from (table t) where x=1"
+    let query = "select * from (table t) as derived"
+    assert cp_test_upper(relation, "postgres")? == "select * from (TABLE T) where X=1"
+    assert cp_test_alias_scope(relation, "postgres", "table_aliases")? == "select * from (table T) where x=1"
+    assert cp_test_upper(query, "postgres")? == "select * from (table T) as DERIVED"
+    assert cp_test_alias_scope(query, "postgres", "table_aliases")? == "select * from (table t) as DERIVED"
+}
+
+test "PostgreSQL separates projection calls, predicates and operator operands" {
+    let sql = "select exists(select 1) as present from items where exists(select 1)"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT exists(SELECT 1) AS present FROM items WHERE EXISTS(SELECT 1)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select EXISTS(select 1) as present from items where exists(select 1)"
+    let expr = "select a operator(pg_catalog.+) b, x is unknown as missing from data"
+    let ops = cp_object_issues(expr, "postgres")?
+    assert cp_test_fixed(expr, ops, "LINT_CP_002") ==
+        "select A operator(PG_CATALOG.+) B, X is unknown as MISSING from DATA"
+    assert cp_test_fixed(expr, ops, "LINT_CP_004") == expr.replace("unknown", "UNKNOWN")
+    assert cp_test_upper_aliases("select a operator(pg_catalog.+) b from data", "postgres")?.is_empty()
+    assert cp_test_upper_aliases("select null is distinct from unknown", "postgres")?.is_empty()
+}
+
+test "PostgreSQL window frame intervals are keywords while literal prefixes are types" {
+    let sql = "select sum(n) over (order by dt range between interval '1 month' preceding and current row exclude no others), interval '1 day' from events"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT sum(n) OVER (ORDER BY dt RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS), interval '1 day' FROM events"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("interval '1 day'", "INTERVAL '1 day'")
+    let prefix = "select public.account_id '123' as id, data::geometry(point,4326), point(1,2) from src"
+    let types = cp_object_issues(prefix, "postgres")?
+    assert cp_test_fixed(prefix, types, "LINT_CP_001") ==
+        "SELECT public.account_id '123' AS id, data::GEOMETRY(POINT,4326), point(1,2) FROM src"
+    assert cp_test_fixed(prefix, types, "LINT_CP_003") == prefix.replace("point(1,2)", "POINT(1,2)")
+    assert cp_test_fixed(prefix, types, "LINT_CP_005") == prefix.replace("account_id", "ACCOUNT_ID")
+}
+
+test "PostgreSQL JSON constructors distinguish VALUE separators from column names" {
+    let sql = "select json_object('k' value value + 1 returning text), json_array(value) from src"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT json_object('k' VALUE value + 1 RETURNING text), json_array(value) FROM src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select json_object('k' value VALUE + 1 returning text), json_array(VALUE) from SRC"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("text", "TEXT")
+}
+
+test "PostgreSQL JSON constructors keep format names separate from the NULL and RETURNING types" {
+    let sql = "select json_object('foo': null null on null), json_array(t.val null on null), json_objectagg(id: qty format json returning bytea format json encoding utf8) from data"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT json_object('foo': null null on null), json_array(t.val null on null), json_objectagg(id: qty format json RETURNING bytea format json encoding utf8) FROM data"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select json_object('foo': null null on null), json_array(t.val null on null), json_objectagg(ID: QTY FORMAT JSON returning bytea FORMAT JSON ENCODING UTF8) from DATA"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "select json_object('foo': null NULL on NULL), json_array(t.val NULL on NULL), json_objectagg(id: qty format json returning bytea format json encoding utf8) from data"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select json_object('foo': NULL null ON null), json_array(t.VAL null ON null), json_objectagg(id: qty format json returning BYTEA format json encoding utf8) from data"
+    let expr = "select json_array(case when a then b end null on null), json_array(f(x) null on null) from t"
+    assert cp_test_fixed(expr, cp_object_issues(expr, "postgres")?, "LINT_CP_005") == expr.replace(" on ", " ON ")
+    let formats = "select json_serialize(d returning bytea format json), json_query(d, '$' returning bytea format json) from tbl"
+    assert cp_test_upper(formats, "postgres")? ==
+        "select json_serialize(D returning bytea FORMAT JSON), json_query(D, '$' returning bytea format json) from TBL"
+}
+
+test "PostgreSQL typed literals retain precision, array brackets, and a JSON value separator" {
+    let sql = "select timestamp(3) with time zone '2024-09-01', integer[] '{1,2}', json_object('k' value character varying(9) 'x')"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select TIMESTAMP(3) WITH TIME ZONE '2024-09-01', INTEGER[] '{1,2}', json_object('k' value CHARACTER VARYING(9) 'x')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == sql.replace("select", "SELECT").replace("value", "VALUE")
+    let xml = "select xmlserialize(document false as text no indent), xmlforest(array[1,2] as label)"
+    assert cp_test_fixed(xml, cp_object_issues(xml, "postgres")?, "LINT_CP_005") ==
+        "select xmlserialize(DOCUMENT false as TEXT no indent), xmlforest(array[1,2] as LABEL)"
+}
+
+test "PostgreSQL XML labels after AS are cast targets and qualified collation names retain reserved fields" {
+    let sql = "select xmlelement(name foo, xmlattributes(current_date as stamp)), xmlforest(x as label) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "postgres")?, "LINT_CP_005") ==
+        "select xmlelement(name foo, xmlattributes(current_date as STAMP)), xmlforest(x as LABEL) from t"
+    let collate = "select a collate pg_catalog.default, b collate foo.label from tbl"
+    assert cp_test_upper(collate, "postgres")? == "select A collate PG_CATALOG.default, B collate FOO.LABEL from TBL"
+}
+
+test "PostgreSQL distinguishes type modifiers from arguments and WKT coordinates" {
+    let sql = "select f(uuid(1) 'x', a(x) 'x', a(3) 'x', x.a(y) 'x', custom(array[1,2]) 'x') from tbl"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select F(UUID(1) 'x', A(x) 'x', a(3) 'x', x.a(y) 'x', custom(array[1,2]) 'x') from tbl"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(uuid(1) 'x', a(x) 'x', A(3) 'x', x.a(y) 'x', CUSTOM(array[1,2]) 'x') from tbl"
+    let geometry = "select geometry(point,4326) 'foo', point(1,2) 'foo', point(1,2) from t"
+    let spatial = cp_object_issues(geometry, "postgres")?
+    assert cp_test_fixed(geometry, spatial, "LINT_CP_001") ==
+        "SELECT GEOMETRY(POINT,4326) 'foo', POINT(1,2) 'foo', point(1,2) FROM t"
+    assert cp_test_fixed(geometry, spatial, "LINT_CP_003") ==
+        "select geometry(point,4326) 'foo', point(1,2) 'foo', POINT(1,2) from t"
+}
+
+test "PostgreSQL nested SELECT calls require an entire expression in argument parentheses" {
+    let sql = "select exists(select (1)), (select (select a from u)) from t where exists(select (1))"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select EXISTS(SELECT (1)), (SELECT (select a from u)) from t where exists(select (1))"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT exists(select (1)), (select (SELECT a FROM u)) FROM t WHERE EXISTS(SELECT (1))"
+    let cte = "with tmp as (select (1)) select (select (select a,b from tmp)) from tmp"
+    assert cp_test_fixed(cte, cp_object_issues(cte, "postgres")?, "LINT_CP_003") == cte
+}
+
+test "PostgreSQL EXPLAIN options end before typed operands and query names" {
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        let sql = "explain (verbose true, costs false, timing off, format json) select x from data"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "EXPLAIN (VERBOSE true, COSTS false, TIMING OFF, FORMAT JSON) SELECT x FROM data"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("x from data", "X from DATA")
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE").replace("false", "FALSE")
+        assert !issues.any { issue => issue.code == "LINT_CP_005" }
+    }
+    for prefix in ["explain (verbose 1) ", "explain analyze verbose ", "explain "] {
+        let sql = "$prefix(select f(costs true), f(verbose 1) from data)"
+        let issues = cp_object_issues(sql, "postgres")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+            "$prefix(select f(COSTS true), f(VERBOSE 1) from data)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("data", "DATA")
+    }
+}
+
+test "PostgreSQL maintenance flags and object names have independent policies" {
+    for dialect in ["postgres", "greenplum"] {
+        let sql = "reindex (tablespace data, verbose true, concurrently false) table concurrently app.data"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "REINDEX (TABLESPACE data, VERBOSE true, CONCURRENTLY false) TABLE CONCURRENTLY app.data"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "reindex (tablespace DATA, verbose true, concurrently false) table concurrently APP.DATA"
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE").replace("false", "FALSE")
+        assert !issues.any { issue => issue.code == "LINT_CP_005" }
+        let cluster = "cluster (verbose 1) data using data"
+        let options = cp_object_issues(cluster, dialect)?
+        assert cp_test_fixed(cluster, options, "LINT_CP_001") == "CLUSTER (VERBOSE 1) data USING data"
+        assert cp_test_fixed(cluster, options, "LINT_CP_002") == "cluster (verbose 1) DATA using DATA"
+        assert cp_test_upper("cluster verbose idx on data", dialect)? == "cluster verbose IDX on DATA"
+    }
+    assert cp_test_upper("analyze rootpartition data", "greenplum")? == "analyze rootpartition DATA"
+}
+
+test "PostgreSQL maintenance options and COMMENT ON CAST references keep distinct roles" {
+    let vacuum = "vacuum (verbose on, index_cleanup off, analyze true) app.orders(id)"
+    let issues = cp_object_issues(vacuum, "postgres")?
+    assert cp_test_fixed(vacuum, issues, "LINT_CP_001") ==
+        "VACUUM (VERBOSE on, INDEX_CLEANUP off, ANALYZE true) app.orders(id)"
+    assert cp_test_fixed(vacuum, issues, "LINT_CP_002") ==
+        "vacuum (verbose ON, index_cleanup OFF, analyze true) APP.ORDERS(ID)"
+    assert cp_test_fixed(vacuum, issues, "LINT_CP_004") == vacuum.replace("true", "TRUE")
+    let analyze = "analyze (verbose on, skip_locked off) app.orders (id, name)"
+    assert cp_test_fixed(analyze, cp_object_issues(analyze, "postgres")?, "LINT_CP_001") ==
+        "ANALYZE (VERBOSE ON, SKIP_LOCKED OFF) app.orders (id, name)"
+    assert cp_test_upper("vacuum only (app.order) (id), only (other) (name)", "postgres")? ==
+        "vacuum only (APP.ORDER) (ID), only (OTHER) (NAME)"
+    assert cp_test_upper(r#"analyze verbose "on"(id), app.t(x)"#, "postgres")? ==
+        r#"analyze verbose "on"(ID), APP.T(X)"#
+    assert cp_test_upper("analyze verbose off(id), app.t(x)", "postgres")? ==
+        "analyze verbose OFF(ID), APP.T(X)"
+    assert cp_test_upper("analyze skip_locked.t(id)", "postgres")? == "analyze SKIP_LOCKED.T(ID)"
+    assert cp_test_upper("analyze verbose buffer_usage_limit * (id)", "postgres")? ==
+        "analyze verbose BUFFER_USAGE_LIMIT * (ID)"
+    let cast = "comment on cast (text as int4) is null"
+    assert cp_test_upper(cast, "postgres")? == "comment on cast (TEXT as INT4) is null"
+}
+
+test "PostgreSQL COPY protects inline data and its header without suppressing later statements" {
+    let data = "copy data(a,b) from stdin;\r\nMixed\tCase\r\n\\.\r\n"
+    let sql = "${data}select id from data;\r\n"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "${data}SELECT id FROM data;\r\n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "${data}select ID from DATA;\r\n"
+    for issue in issues {
+        assert issue.span.is_some()
+        if issue.span is .Some(span) { assert span.start >= data.len() }
+    }
+    assert cp_test_upper("copy data(a,b) from stdin", "postgres")? == "copy DATA(A,B) from stdin"
+}
+
+test "Greenplum distribution columns are references and partition definitions are opaque" {
+    let tail = " (partition sales values ('S'), default partition other)"
+    let sql = "create table events(id int, kind text) with (appendonly=true, orientation=column) distributed by (id) partition by list (kind)$tail"
+    let issues = cp_object_issues(sql, "greenplum")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE events(id int, kind text) WITH (appendonly=true, orientation=COLUMN) DISTRIBUTED BY (id) PARTITION BY LIST (kind)$tail"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table EVENTS(ID int, KIND text) with (appendonly=true, orientation=column) distributed by (ID) partition by list (KIND)$tail"
+    assert cp_test_upper_aliases(sql, "greenplum")?.is_empty()
+}

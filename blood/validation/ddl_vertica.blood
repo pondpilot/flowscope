@@ -1,0 +1,165 @@
+namespace flowscope
+
+priv fn val_vertica_encoding(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "AUTO" | "BLOCK_DICT" | "BLOCKDICT_COMP" | "BZIP_COMP" | "COMMONDELTA_COMP" |
+        "DELTARANGE_COMP" | "DELTAVAL" | "GCDDELTA" | "GZIP_COMP" | "RLE" | "ZSTD_COMP" |
+        "ZSTD_FAST_COMP" | "ZSTD_HIGH_COMP") { fail val_expected(p, "column encoding") }
+    p.i += 1
+}
+
+priv fn val_vertica_privileges(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "INCLUDE") && !val_take(mut p, "EXCLUDE") { val_need(mut p, "MATERIALIZE")? }
+    let _ = val_take(mut p, "SCHEMA")
+    val_need(mut p, "PRIVILEGES")?
+}
+
+priv fn val_vertica_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "ENCODING") { val_vertica_encoding(mut p)? }
+    else if val_take(mut p, "ACCESSRANK") { val_uint(mut p)? }
+    else if val_take(mut p, "IDENTITY") { val_identity(mut p)? }
+    else if val_take(mut p, "USING") || val_pair(mut p, "SET", "USING") ||
+        val_pair(mut p, "DEFAULT", "USING") { val_expr(mut p)? }
+    else { return false }
+    true
+}
+
+// CTAS output columns and projections may carry physical attributes,
+// but obtain their types from the query.
+priv fn val_vertica_projection_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if val_take(mut p, "ENCODING") { val_vertica_encoding(mut p)? }
+        if val_take(mut p, "ACCESSRANK") { val_uint(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_vertica_partition(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "GROUP" | "REORGANIZE" { fail val_expected(p, "partition expression") }
+    val_expr_list(mut p)?
+    if val_pair(mut p, "GROUP", "BY") {
+        if val_matches(p, "REORGANIZE") { fail val_expected(p, "grouping expression") }
+        val_group_by(mut p)?
+    }
+    let _ = val_take(mut p, "REORGANIZE")
+}
+
+priv fn val_vertica_segment(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SEGMENTED") {
+        val_need(mut p, "BY")?
+        if val_matches(p, "(") { val_ddl_exprs(mut p)? }
+        else {
+            val_name(mut p)?
+            val_ddl_exprs(mut p)?
+        }
+    } else { val_need(mut p, "UNSEGMENTED")? }
+    val_need(mut p, "ALL")?
+    val_need(mut p, "NODES")?
+}
+
+priv fn val_vertica_layout(mut p: ValParser, projection: bool) fails { ValError } {
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if key is "SEGMENTED" | "UNSEGMENTED" {
+            key = "SEGMENTED"
+            val_vertica_segment(mut p)?
+        } else if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+        else if val_take(mut p, "KSAFE") {
+            if val_kind(p, "number") { val_uint(mut p)? }
+        } else if projection && val_triple(mut p, "ON", "PARTITION", "RANGE") {
+            val_need(mut p, "BETWEEN")?
+            val_comment_value(mut p)?
+            val_need(mut p, "AND")?
+            val_comment_value(mut p)?
+        } else if !projection && val_pair(mut p, "PARTITION", "BY") { val_vertica_partition(mut p)? }
+        else if !projection && val_take(mut p, "DISK_QUOTA") { val_comment_value(mut p)? }
+        else if !projection && (key is "INCLUDE" | "EXCLUDE") {
+            key = "PRIVILEGES"
+            val_vertica_privileges(mut p)?
+        } else if !projection && val_pair(mut p, "ON", "COMMIT") { val_vertica_commit(mut p)? }
+        else if projection || !val_pair(mut p, "NO", "PROJECTION") { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct layout option") }
+    }
+}
+
+priv fn val_vertica_commit(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "PRESERVE") { val_need(mut p, "DELETE")? }
+    val_need(mut p, "ROWS")?
+}
+
+priv fn val_vertica_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "LIKE") {
+        val_table_name(mut p)?
+        let projections = false
+        let privileges = false
+        loop {
+            if !projections && (val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING")) {
+                projections = true
+                val_need(mut p, "PROJECTIONS")?
+            } else if !privileges && (val_key(p) is "INCLUDE" | "EXCLUDE") {
+                privileges = true
+                val_vertica_privileges(mut p)?
+            } else { break }
+        }
+        if val_take(mut p, "DISK_QUOTA") { val_comment_value(mut p)? }
+        return false
+    }
+    if val_matches(p, "(") && !val_ctas_columns(p) && !(val_at(p.t, p.i + 2) is "ENCODING" | "ACCESSRANK") {
+        if val_next_is(p, ")") { fail val_expected(p, "column definitions") }
+        val_columns(mut p)?
+        val_vertica_layout(mut p, false)?
+        return false
+    }
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_pair(mut p, "ON", "COMMIT") { val_vertica_commit(mut p)? }
+        else if key == "(" { val_vertica_projection_columns(mut p)? }
+        else if key is "INCLUDE" | "EXCLUDE" {
+            key = "PRIVILEGES"
+            val_vertica_privileges(mut p)?
+        } else if !val_pair(mut p, "NO", "PROJECTION") { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct query table option") }
+    }
+    val_need(mut p, "AS")?
+    if val_take(mut p, "AT") && !val_take(mut p, "LATEST") {
+        if val_kind(p, "number") { val_uint(mut p)? } else { val_date_field(mut p)? }
+    }
+    true
+}
+
+priv fn val_vertica_create(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "PROJECTION") {
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        if val_matches(p, "(") { val_vertica_projection_columns(mut p)? }
+        val_need(mut p, "AS")?
+        val_query(mut p)?
+        val_vertica_layout(mut p, true)?
+    } else if val_take(mut p, "SCHEMA") {
+        val_if_not_exists(mut p)
+        if !val_matches(p, "AUTHORIZATION") { val_name(mut p)? }
+        let seen: Set<str> = []
+        loop {
+            let key = val_key(p).to_owned()
+            if val_take(mut p, "AUTHORIZATION") { val_ddl_owner(mut p)? }
+            else if val_take(mut p, "DEFAULT") { val_vertica_privileges(mut p)? }
+            else if val_take(mut p, "DISK_QUOTA") { val_comment_value(mut p)? }
+            else { break }
+            if !seen.insert(move key) { fail val_expected(p, "distinct schema option") }
+        }
+    } else if val_pair(mut p, "EXTERNAL", "TABLE") { val_vertica_external(mut p)? }
+    else { return false }
+    true
+}
+
+priv fn val_vertica_drop(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "PROJECTION") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_ddl_name_list(mut p)?
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}

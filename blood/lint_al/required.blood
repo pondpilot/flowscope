@@ -1,0 +1,242 @@
+namespace flowscope
+
+// SQLFluff's ANSI grammar accepts VALUE [ROW] (...). Its Oracle grammar
+// also accepts scalar expressions. Limit lookahead to the current source
+// so the next table cannot turn VALUE and its alias into a constructor.
+priv fn lint_values_keyword(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if at >= end { return false }
+    if t[at].word("VALUES") { return true }
+    if !t[at].word("VALUE") || at + 1 >= end { return false }
+    if dialect == "oracle" {
+        if val_lint_values_start(t.view_of()[..end], at, dialect) { return true }
+        // VALUE x can name a table and its alias. A set operator after
+        // that operand, possibly parenthesized, resolves the ambiguity
+        // only when the operand itself starts a query.
+        if !t[at + 1].ident() { return false }
+        let first = at
+        let after = at + 2
+        while after < end && t[after].text == ")" && first > 0 && t[first - 1].text == "(" {
+            first -= 1
+            after += 1
+        }
+        return (first == 0 || t[first - 1].text == "(") && after < end && lint_set_operator(t[after])
+    }
+    if !(dialect is "ansi" | "bigquery" | "clickhouse" | "doris" | "fabric" | "flink" | "hive" | "mariadb" | "mssql" |
+        "mysql" | "soql" | "starrocks" | "teradata" | "vertica") { return false }
+    t[at + 1].text == "(" || t[at + 1].word("ROW") && at + 2 < end && t[at + 2].text == "("
+}
+
+priv fn al_required_query(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    (t[at].upper is "WITH" | "TABLE") || lint_select_keyword(t[at], dialect) || lint_values_keyword(t, at, end, dialect)
+}
+
+// Materialize's CREATE MATERIALIZED VIEW grammar treats its AS body
+// as raw SQL. It exposes no FROM or window clauses for semantic rules.
+priv fn lint_opaque_view(doc: LintInput, start: u64, end: u64) -> bool {
+    if doc.dialect != "materialize" { return false }
+    let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+    if !val_take(mut p, "CREATE") { return false }
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    val_pair(mut p, "MATERIALIZED", "VIEW")
+}
+
+// VALUES and TABLE are not derived tables on their own, but either can
+// start a set expression.
+priv fn al_required_source(doc: LintInput, factor: AlFactor) -> bool {
+    let t = doc.tokens
+    if !(factor.kind is .Derived | .Values | .Nested) || t[factor.start].text != "(" { return false }
+    let inner = factor.start + 1
+    while inner < factor.end && t[inner].text == "(" { inner += 1 }
+    if inner >= factor.end || !al_required_query(t, inner, factor.end, doc.dialect) { return false }
+    if !(t[inner].upper is "VALUE" | "VALUES" | "TABLE") { return factor.kind == .Derived }
+    let close = matching_paren(t, factor.start)
+    close < factor.end && lint_set_source(t, factor.start, close, doc.dialect, doc.sql)
+}
+
+// Both bounds include their parenthesis. Parse the whole left operand
+// so a UNION inside a VALUES row cannot qualify the enclosing source.
+priv fn lint_set_source(t: Vec<Token>, start: u64, close: u64, dialect: str, sql: str) -> bool {
+    if start >= close || close >= t.len() { return false }
+    let groups = st_outer_groups(t, start, close + 1)
+    if groups == 0 { return false }
+    let first = start + groups
+    let end = close + 1 - groups
+    // Oracle can continue a parenthesized scalar with an operator.
+    // Elsewhere try native rows first to preserve ClickHouse aliases,
+    // then retry for lint-only row constructors and grouped operands
+    // such as T-SQL VALUES or DuckDB MINUS.
+    let p = ValParser { t: t.view_of()[..end], sql, dialect, i: first, lint_extensions: dialect == "oracle" }
+    if (try val_set_operand(mut p)).is_err() {
+        if !(dialect is "bigquery" | "clickhouse" | "duckdb" | "fabric" | "mariadb" | "mssql" |
+            "mysql" | "postgres" | "sqlite") { return false }
+        p = ValParser { t: t.view_of()[..end], sql, dialect, i: first, lint_extensions: true }
+        if (try val_set_operand(mut p)).is_err() { return false }
+    }
+    p.i < end && (lint_set_operator(t[p.i]) || val_set_prefix(p))
+}
+
+// Each SELECT owns its FROM list. Other set operands and the joined sources
+// of a nested query do not contribute to the current ClickHouse source count.
+priv fn al_required(doc: LintInput, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    if !doc.sql.contains("(") || doc.tokenizer_fallback { return }
+    let subquery = for i in 1..t.len() {
+        if t[i - 1].text == "(" && al_required_query(t, i, t.len(), doc.dialect) { break true }
+    } else { false }
+    if !subquery { return }
+    let ranges = lint_query_ranges(doc)
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index]
+        if lint_opaque_view(doc, start, end) { continue }
+        let parents: Vec<u64> = []
+        for at in start..end {
+            if t[at].text == "(" { parents.push(at); continue }
+            if t[at].text == ")" { let _ = parents.try_pop(); continue }
+            if !lint_select_keyword(t[at], doc.dialect) && !(t[at].upper is "UPDATE" | "DELETE") { continue }
+            // Oracle permits DELETE (SELECT ...) without a FROM keyword.
+            let implicit = doc.dialect == "oracle" && t[at].word("DELETE") && at + 1 < end && t[at + 1].text == "("
+            // MySQL UPDATE has a full table list before SET. DELETE can
+            // introduce a second list with USING after the target names.
+            let mysql = dialect_family(doc.dialect) == "mysql"
+            let update = mysql && t[at].word("UPDATE")
+            let from = if implicit || update { at } else { end }
+            // In f(SELECT x FROM t, (SELECT y)) the second argument can be
+            // a scalar subquery outside the FROM list of the first one.
+            let limit = if t[at].word("SELECT") && !parents.is_empty() {
+                st_call_limit(t, at, parents[parents.len() - 1], end, doc.dialect)
+            } else { end }
+            let candidate = false
+            let condition_end = at
+            for i in at + 1..limit {
+                if t[i].depth < t[at].depth { limit = i; break }
+                if i < condition_end || t[i].depth != t[at].depth { continue }
+                if from == end && t[i].word("EXCEPT") && t[i - 1].text == "*" { continue }
+                // A clause word in the projection, a path or an alias must
+                // not hide the FROM list or cut it short before a JOIN.
+                if t[i].ident() && ((t[i - 1].text is "." | ":") || i > from && t[i - 1].word("AS")) { continue }
+                // Use the same ON boundary as the factor walk. In
+                // u.x * window = 1, the star is multiplication and
+                // WINDOW cannot end the list before the next join.
+                if i > from && t[i].word("ON") {
+                    condition_end = al_rf_join_condition(t, i, end, doc.dialect)
+                    if condition_end > i { continue }
+                }
+                if t[i].upper == ";" || (update && t[i].word("SET")) ||
+                    lint_select_keyword(t[i], doc.dialect) || lint_set_rhs(t, i, end, doc.dialect).is_some() ||
+                    (i > from && st_tail_word(t, i, end) && !am_operand_position(t, i) &&
+                        lint_table_reserved(t, i, end, doc.dialect) &&
+                        !(doc.dialect == "clickhouse" && t[i].word("OFFSET"))) {
+                    limit = i
+                    break
+                }
+                if from == end && al_table_from(t, at, i, doc.dialect) { from = i }
+                if i > from && t[i].text == "(" { candidate = true }
+            }
+            if !candidate || from >= limit { continue }
+            let factors: Vec<AlFactor> = if implicit {
+                let .Some(target) = al_factor(t, from + 1, limit, doc.dialect) else { continue }
+                [move target]
+            } else if doc.dialect == "clickhouse" || update { al_required_tables(doc, from + 1, limit) }
+            else {
+                let first = if mysql && t[at].word("DELETE") { at } else { from }
+                al_factors(t, AlQuery { start: first, end: limit }, doc.dialect)
+            }
+            for factor in factors {
+                if !al_required_source(doc, factor) { continue }
+                let .Some(span) = al_required_span(t, factor, limit, doc.dialect) else { continue }
+                if lint_ignored_anchor(doc, span) { continue }
+                issues.push(Issue {
+                    severity: "warning", code: "LINT_AL_010", message: "Derived table must have an alias.",
+                    statement_index: .Some(index), span: .Some(span),
+                })
+            }
+        }
+    }
+}
+
+// Count table factors only. ARRAY JOIN has expressions, and USING can
+// contain an unparenthesized comma list. Neither introduces another table.
+priv fn al_required_tables(doc: LintInput, start: u64, end: u64) -> Vec<AlFactor> {
+    let .Ok(tables) = try al_parse_tables(doc, start, end, false) else {
+        if !val_lint_extensions(doc.dialect) { return [] }
+        return al_parse_tables(doc, start, end, true) ?? []
+    }
+    move tables
+}
+
+// Each attempt collects its own factors so a partially visited join
+// cannot contribute a second copy of the same source on a lint retry.
+priv fn al_parse_tables(doc: LintInput, start: u64, end: u64, lint_extensions: bool) -> Vec<AlFactor> fails { ValError } {
+    let t = doc.tokens
+    let clickhouse = doc.dialect == "clickhouse"
+    let tables: Vec<AlFactor> = []
+    let pending: Vec<Span> = [Span { start, end }]
+    while pending.try_pop() is .Some(group) {
+        let p = ValParser {
+            t: t.view_of()[..group.end], sql: doc.sql, dialect: doc.dialect, i: group.start, lint_extensions,
+        }
+        if !clickhouse && group.start == start {
+            let _ = val_take(mut p, "LOW_PRIORITY")
+            let _ = val_take(mut p, "IGNORE")
+        }
+        val_visit_tables(mut p, { range =>
+            if al_factor(t, range.start, range.end, doc.dialect) is .Some(parsed) {
+                let factor = parsed
+                if factor.kind == .Nested && !al_required_source(doc, factor) {
+                    // Bracketed joins stay in the enclosing FROM scope.
+                    pending.push(Span { start: factor.start + 1, end: matching_paren(t, factor.start) })
+                } else {
+                    if clickhouse {
+                        if factor.alias is .Some(i) && t[i].word("FINAL") && !t[i - 1].word("AS") { factor.alias = .None }
+                        factor.end = range.end
+                    } else { factor.nested_member = group.start != start }
+                    tables.push(move factor)
+                }
+            }
+        })?
+        // A native scan can stop at LIMIT even when the lint grammar
+        // reads it as an alias before a further ClickHouse join.
+        if clickhouse && !lint_extensions && p.i < group.end && val_lint_query_alias(p, true, false) {
+            fail val_expected(p, "the end of the table list")
+        }
+    }
+    if clickhouse && tables.len() < 2 { return [] }
+    move tables
+}
+
+priv fn al_required_span(t: Vec<Token>, factor: AlFactor, limit: u64, dialect: str) -> Option<Span> {
+    let open = factor.start
+    let end = factor.end
+    // On the right of JOIN the enclosing brackets can be the table
+    // expression. A name inside those brackets belongs to the inner query.
+    if factor.nested_member && open >= 2 && t[open - 1].text == "(" {
+        let .Some(group) = al_factor(t, open - 1, limit, dialect) else { return .None }
+        if group.alias.is_some() { return .None }
+        if t[open - 2].word("JOIN") && !(dialect_family(dialect) is "databricks" | "hive") {
+            if dialect == "mssql" && factor.alias.is_none() { return .None }
+            return .Some(st_span(t, group.start, group.end))
+        }
+    }
+    if factor.alias.is_some() { return .None }
+    // T-SQL has neither NATURAL JOIN nor a USING clause. Both words
+    // can instead introduce the preceding source's implicit alias.
+    if dialect_family(dialect) == "mssql" && end < limit && (t[end].upper is "NATURAL" | "USING") { return .None }
+    if factor.lateral {
+        // Other grammars parse LATERAL(...) as a table function.
+        if !(dialect is "postgres" | "greenplum" | "materialize" | "redshift" | "oracle" |
+            "db2" | "flink" | "generic") { return .None }
+        open -= 1
+    } else if t[open + 1].text == "(" {
+        // A whole FROM expression may be bracketed independently from the
+        // table expression it contains. Redshift also permits a bracketed
+        // FROM-clause item. Neither wrapper is part of the lint anchor.
+        let groups = st_outer_groups(t, open, end)
+        if groups > 1 && (t[open - 1].upper is "FROM" | ",") && (end == limit || t[end].text == ",") {
+            let wrappers: u64 = if dialect == "redshift" && groups > 2 { 2 } else { 1 }
+            open += wrappers
+            end -= wrappers
+            if groups > wrappers + 2 { return .None }
+        } else if groups > 2 { return .None }
+    }
+    .Some(st_span(t, open, end))
+}

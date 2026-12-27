@@ -1,0 +1,173 @@
+namespace flowscope
+
+// JSON_TABLE's row path, column paths and nested paths have different
+// defaults. A named row or nested path belongs to the table, while a
+// column PATH cannot take an alias.
+priv fn val_json_table(mut p: ValParser) fails { ValError } {
+    let standard = val_sql_json_dialect(p.dialect)
+    if (p.dialect is "mysql" | "mariadb") && val_matches(p, ":") { fail val_expected(p, "a JSON document") }
+    val_expr(mut p)?
+    if standard { val_json_format(mut p)? }
+    if p.dialect != "oracle" || val_matches(p, ",") {
+        val_need(mut p, ",")?
+        val_json_row_path(mut p, standard)?
+    }
+    if standard { val_json_passing(mut p)? }
+    if p.dialect == "oracle" { val_oracle_json_behaviors(mut p, false)? }
+    val_json_columns(mut p, standard, { _ => () })?
+    if val_in_family(p, "trino") {
+        if val_take(mut p, "PLAN") { val_json_plan(mut p)? }
+        if val_take(mut p, "EMPTY") || val_take(mut p, "ERROR") {
+            val_need(mut p, "ON")?
+            val_need(mut p, "ERROR")?
+        } else if !val_matches(p, ")") { fail val_expected(p, "a valid ON EMPTY or ON ERROR clause") }
+    } else if standard && p.dialect != "oracle" { val_json_table_behavior(mut p, true, false)? }
+    val_need(mut p, ")")?
+}
+
+// Trino's parent/child relation (INNER or OUTER) and sibling relation
+// (CROSS or UNION) can each appear once, in either order, in a default
+// plan. A specific plan instead names paths in a tree of joins.
+priv fn val_json_plan(mut p: ValParser) fails { ValError } {
+    let default_plan = val_take(mut p, "DEFAULT")
+    val_need(mut p, "(")?
+    if default_plan {
+        let parent = val_key(p) is "INNER" | "OUTER"
+        if !parent && !(val_key(p) is "CROSS" | "UNION") { fail val_expected(p, "a JSON plan operator") }
+        p.i += 1
+        if val_take(mut p, ",") {
+            if parent {
+                if !val_take(mut p, "CROSS") { val_need(mut p, "UNION")? }
+            } else if !val_take(mut p, "INNER") { val_need(mut p, "OUTER")? }
+        }
+    } else { val_json_specific_plan(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_json_specific_plan(mut p: ValParser) fails { ValError } {
+    let path = val_json_plan_primary(mut p)?
+    if path && (val_take(mut p, "OUTER") || val_take(mut p, "INNER")) {
+        let _ = val_json_plan_primary(mut p)?
+        return
+    }
+    // Siblings must use the same operator unless a nested plan groups
+    // them. A parenthesized plan alone cannot stand for a path name.
+    let cross = val_matches(p, "CROSS")
+    if !cross && !val_matches(p, "UNION") {
+        if !path { fail val_expected(p, "CROSS or UNION") }
+        return
+    }
+    while val_take(mut p, val_choice(cross, "CROSS", "UNION")) {
+        let _ = val_json_plan_primary(mut p)?
+    }
+}
+
+priv fn val_json_plan_primary(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "(") {
+        val_enter(mut p)?
+        val_json_specific_plan(mut p)?
+        p.level -= 1
+        val_need(mut p, ")")?
+        return false
+    }
+    if !(val_kind(p, "word") || val_kind(p, "quoted")) || (val_key(p) is "OUTER" | "INNER" | "CROSS" | "UNION") ||
+        p.dialect == "trino" && val_trino_reserved(p) {
+        fail val_expected(p, "a JSON path name")
+    }
+    val_ident(mut p)?
+    true
+}
+
+priv fn val_json_row_path(mut p: ValParser, standard: bool) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_json_path(mut p)?; return }
+    val_query_string(mut p)?
+    if standard && val_take(mut p, "AS") {
+        if p.dialect == "trino" { val_trino_ident(mut p)? } else { val_ident(mut p)? }
+    }
+}
+
+// NESTED groups define paths and do not add output fields of their
+// own. Report the complete leaf definitions in projection order.
+priv fn val_json_columns(mut p: ValParser, standard: bool, field: Span -> ()) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "COLUMNS")?
+    let grouped = val_take(mut p, "(")
+    if !grouped && p.dialect != "oracle" { fail val_expected(p, "(") }
+    loop {
+        // NESTED can itself name a Trino column. A nested path starts
+        // with PATH or a quoted string, never FOR ORDINALITY or a type.
+        if p.dialect is "mysql" | "mariadb" { val_mysql_json_column(mut p, field)? }
+        else if val_matches(p, "NESTED") && (p.dialect != "trino" || val_next_is(p, "PATH") ||
+            p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string") {
+            p.i += 1
+            let _ = val_take(mut p, "PATH")
+            if p.dialect == "oracle" && !val_kind(p, "string") { val_oracle_json_path(mut p)? }
+            else { val_json_row_path(mut p, standard)? }
+            val_json_columns(mut p, standard, field)?
+        } else {
+            let start = p.i
+            if p.dialect == "trino" { val_trino_ident(mut p)? } else { val_ident(mut p)? }
+            if val_take(mut p, "FOR") { val_need(mut p, "ORDINALITY")? }
+            else { val_json_column(mut p, standard)? }
+            field(Span { start, end: p.i })
+        }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+    p.level -= 1
+}
+
+priv fn val_json_column(mut p: ValParser, standard: bool) fails { ValError } {
+    let implicit = val_key(p) is "PATH" | "FORMAT" | "EXISTS" | "," | ")"
+    if !implicit || p.dialect != "oracle" {
+        if implicit { fail val_expected(p, "a JSON column type") }
+        val_type(mut p)?
+    }
+    let exists = p.dialect != "trino" && val_take(mut p, "EXISTS")
+    let formatted = val_matches(p, "FORMAT")
+    if standard && !exists { val_json_format(mut p)? }
+    if !standard || val_matches(p, "PATH") {
+        val_need(mut p, "PATH")?
+        val_query_string(mut p)?
+    }
+    if standard && !exists && (p.dialect != "trino" || formatted) {
+        if p.dialect == "trino" && val_matches(p, "WITHOUT") && (val_next(p) is "CONDITIONAL" | "UNCONDITIONAL") {
+            fail val_expected(p, "an unconditional WITHOUT WRAPPER")
+        }
+        val_json_wrapper(mut p)?
+    }
+    val_json_table_behavior(mut p, standard, !exists, formatted)?
+}
+
+// PostgreSQL parses the full set of SQL/JSON behaviors and checks their
+// applicability during analysis. Reject duplicate targets during parsing.
+// Trino distinguishes formatted query columns from scalar value columns
+// and requires ON EMPTY before ON ERROR when both are present.
+priv fn val_json_table_behavior(mut p: ValParser, standard: bool, allow_empty: bool, formatted: bool = false) fails { ValError } {
+    let trino = p.dialect == "trino"
+    let empty = false
+    let error = false
+    loop {
+        match val_key(p) {
+            "ERROR" | "NULL" => p.i += 1,
+            "TRUE" | "FALSE" | "UNKNOWN" if standard && !trino => p.i += 1,
+            "EMPTY" if standard && (!trino || formatted) => {
+                p.i += 1
+                if val_key(p) is "ARRAY" | "OBJECT" { p.i += 1 }
+                else if trino { fail val_expected(p, "ARRAY or OBJECT") }
+            },
+            "DEFAULT" if !trino || !formatted => {
+                p.i += 1
+                if standard { val_expr(mut p)? }
+                else if p.dialect is "mysql" | "mariadb" { val_mysql_json_default(mut p)? }
+                else { val_value(mut p)? }
+            },
+            _ => break,
+        }
+        val_need(mut p, "ON")?
+        if allow_empty && !empty && (!trino || !error) && val_take(mut p, "EMPTY") { empty = true }
+        else if !error && val_take(mut p, "ERROR") { error = true }
+        else { fail val_expected(p, "a valid ON EMPTY or ON ERROR clause") }
+    }
+}

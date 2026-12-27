@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "MySQL field defaults and automatic timestamps end before the next attribute" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TABLE t (id INT SERIAL DEFAULT VALUE, a DECIMAL(7,2) DEFAULT -3.25, b BINARY(4) DEFAULT X'01', c VARCHAR(12) DEFAULT _latin1'abc')",
+            "CREATE TABLE t (stamp DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE LOCALTIMESTAMP(3), x INT DEFAULT (1 + 2))",
+            "CREATE TABLE t (a INT DEFAULT 1 CHECK (a > 0) REFERENCES r(id))",
+            "ALTER TABLE t MODIFY COLUMN a INT SERIAL DEFAULT VALUE FIRST",
+            "ALTER TABLE t ADD COLUMN v INT REFERENCES r(id)",
+            "ALTER TABLE t ALTER COLUMN x SET DEFAULT (1+2)",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for field in [
+            "INT DEFAULT", "INT DEFAULT :p", "INT DEFAULT ?17", "INT DEFAULT -x", "INT DEFAULT +0x1",
+            "INT DEFAULT 1+2", "INT DEFAULT a DIV b",
+            "INT DEFAULT DATETIME '2024-01-01 00:00:00'", "INT DEFAULT (1,)", "INT DEFAULT ()",
+            "TIMESTAMP DEFAULT CURRENT_TIMESTAMP(2,1)", "TIMESTAMP ON UPDATE CURRENT_TIMESTAMP(?)",
+            "TIMESTAMP ON UPDATE NOW (3)", "TIMESTAMP ON UPDATE CURRENT_TIME", "TIMESTAMP ON UPDATE f()",
+            "TIMESTAMP ON UPDATE CURRENT_TIMESTAMP + INTERVAL 1 DAY", "INT SERIAL DEFAULT",
+            "INT CHARACTER SET latin1", "INT GENERATED ALWAYS AS IDENTITY", "INT GENERATED AS (1)",
+            "INT NOT NULL AS (1)", "INT AS (1) DEFAULT 2", "INT AS (1) VIRTUAL STORED",
+            "INT CONSTRAINT c PRIMARY KEY", "INT REFERENCES r(x) NOT NULL", "INT REFERENCES r(x) CHECK(x)",
+        ] {
+            assert (try parse_sql_input("CREATE TABLE t (x $field)", dialect, true)).is_err()
+        }
+        for sql in [
+            "ALTER TABLE t MODIFY x INT REFERENCES p(id)", "ALTER TABLE t CHANGE x y INT REFERENCES p(id)",
+            "ALTER TABLE t ALTER x SET DEFAULT 1+2",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+        let now = "CREATE TABLE t (ts TIMESTAMP NULL DEFAULT NOW ON UPDATE NOW)"
+        assert (try parse_sql_with_dialect(now, dialect)).is_err()
+        let _ = parse_sql_input(now, dialect, true)?
+    }
+    check_val_accept("CREATE TABLE t (v INT DEFAULT ?)", "mariadb")
+    check_val_error("CREATE TABLE t (v INT DEFAULT ?)", "mysql", "a default literal")
+}
+
+test "MySQL storage and generated field options are constrained by column kind" {
+    for sql in [
+        "CREATE TABLE t (a INT NOT SECONDARY STORAGE DEFAULT, p POINT AS (POINT(a,1)) STORED SRID 4326 NOT NULL, k INT ENGINE_ATTRIBUTE='{}')",
+        "CREATE TABLE t (x INT CONSTRAINT ck CHECK (x>0) NOT ENFORCED REFERENCES u(id))",
+        "CREATE TABLE t (a INT, b INT AS (a + 1) STORED NOT NULL UNIQUE, c TIMESTAMP DEFAULT NOW() ON UPDATE NOW())",
+    ] {
+        check_utility(sql, "mysql")?
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for field in [
+        "INT DEFAULT f(1)", "INT DEFAULT a", "INT DEFAULT ?", "INT DEFAULT (SELECT 1)",
+        "POINT SRID -1", "POINT SRID x", "POINT SRID 4294967296", "INT ENGINE_ATTRIBUTE='invalid'",
+        "INT STORAGE COLD", "INT NOT SECONDARY SECONDARY", "INT COLLATE a COLLATE b",
+        "INT AS (1) AUTO_INCREMENT", "INT AS (1) COLUMN_FORMAT FIXED", "INT AS (1) ON UPDATE NOW()",
+        "TIMESTAMP DEFAULT CURRENT_TIMESTAMP(0x3)", "INT CONSTRAINT c REFERENCES r(x)",
+    ] {
+        assert (try parse_sql_input("CREATE TABLE t (x $field)", "mysql", true)).is_err()
+    }
+    let alter = "ALTER TABLE t ALTER COLUMN x SET DEFAULT CURRENT_TIMESTAMP"
+    assert (try parse_sql_with_dialect(alter, "mysql")).is_err()
+    let _ = parse_sql_input(alter, "mysql", true)?
+}
+
+test "MariaDB field attributes distinguish generated, period and serial columns" {
+    for sql in [
+        "CREATE TABLE t (id SERIAL, a INT WITH SYSTEM VERSIONING, b TEXT NOT NULL COMPRESSED=zlib, c INT WITHOUT SYSTEM VERSIONING)",
+        "CREATE TABLE t (a INT, b INT AS (a+1) PERSISTENT UNIQUE INVISIBLE, c INT DEFAULT ABS(a) CHECK (c>0) CONSTRAINT fk REFERENCES u(id))",
+        "CREATE TABLE t (start_at TIMESTAMP(6) AS ROW START NOT NULL, end_at TIMESTAMP(6) AS ROW END, PERIOD FOR SYSTEM_TIME(start_at,end_at)) WITH SYSTEM VERSIONING",
+        "CREATE TABLE t (x INT NOT NULL ENABLE, c INT custom_option=1, d INT READ_ONLY=1)",
+        "ALTER TABLE t MODIFY COLUMN a VARCHAR(32) DEFAULT UUID(), ADD COLUMN b INT DEFAULT (1 DIV 3)",
+        "CREATE TABLE t (ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP(0x3) ON UPDATE CURRENT_TIMESTAMP(0x3))",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for field in [
+        "SERIAL NULL", "SERIAL AUTO_INCREMENT", "SERIAL DEFAULT 1", "SERIAL AS (1)", "INT AS (1) PRIMARY KEY",
+        "INT AS ROW START DEFAULT 1", "TIMESTAMP AS ROW", "TIMESTAMP AS ROW CLOSE", "INT WITH VERSIONING",
+        "INT AS (1) REFERENCES p(id)", "INT AS ROW END REFERENCES p(id)", "INT CHECK(x) DEFAULT 2",
+        "TEXT COMPRESSED NOT NULL COMPRESSED", "INT SRID 4326", "INT COLUMN_FORMAT FIXED",
+    ] {
+        assert (try parse_sql_input("CREATE TABLE t (x $field)", "mariadb", true)).is_err()
+    }
+    for field in ["INT VISIBLE", "INT CONSTRAINT ck CHECK (x > 0)"] {
+        let sql = "CREATE TABLE t (x $field)"
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+        let _ = parse_sql_input(sql, "mariadb", true)?
+    }
+}

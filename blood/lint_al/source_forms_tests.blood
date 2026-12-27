@@ -1,0 +1,161 @@
+namespace flowscope
+
+test "AL01 only changes aliases that are direct children of an ANSI table element" {
+    let code = "LINT_AL_001"
+    for source in ["(my_table tt)", "(((my_table tt)))", "(my_table) tt"] {
+        let sql = "SELECT * FROM $source"
+        let issues = lint_test_findings(sql, "ansi", code)?
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == sql.replace(" tt", " AS tt")
+    }
+    let enclosed = "SELECT * FROM ((my_table tt)), ((other t2))"
+    assert lint_test_findings(enclosed, "ansi", code)?.is_empty()
+    let joined = "SELECT tt.id FROM my_table tt JOIN (other t2) ON tt.id=t2.id"
+    let issues = lint_test_findings(joined, "ansi", code)?
+    assert issues.len() == 1 && al_test_fix(joined, issues[0]) == joined.replace(" tt JOIN", " AS tt JOIN")
+}
+
+test "Exasol relation wrappers and VALUES BETWEEN delimit the real alias" {
+    for source in ["VALUES BETWEEN abs(-2) AND 10 WITH STEP 2",
+        "(EXPLAIN VIRTUAL SELECT id FROM vs.events WHERE id>1)",
+        "(IMPORT INTO (v VARCHAR(1)) FROM EXA AT my_connection TABLE sys.dual)"] {
+        let sql = "SELECT * FROM $source"
+        assert al_test_config(sql, "exasol", .Null).is_empty()
+        let alias = "$sql src"
+        let style = al_test(alias, "exasol", "LINT_AL_001")
+        assert style.len() == 1 && al_test_fix(alias, style[0]) == "$sql AS src"
+        let unused = al_test(alias, "exasol", "LINT_AL_005")
+        assert unused.len() == 1 && al_test_fix(alias, unused[0]) == sql
+    }
+    let range = "SELECT v.id FROM VALUES BETWEEN 1 AND 5 AS v(id)"
+    assert lint_test_findings(range, "exasol", "LINT_RF_001")?.is_empty()
+    assert al_test_config(range, "exasol", .Null).is_empty()
+    let nested = "SELECT * FROM (EXPLAIN VIRTUAL SELECT t.id FROM vs.events t)"
+    let style = al_test(nested, "exasol", "LINT_AL_001")
+    assert style.len() == 1 && al_test_fix(nested, style[0]) == nested.replace("events t", "events AS t")
+}
+
+test "AL05 distinguishes a FROM-only query from a projected query and SQL Server source requirements" {
+    let code = "LINT_AL_005"
+    let source = "FROM t x JOIN u y USING (id)"
+    assert al_test(source, "duckdb", code).is_empty()
+    assert al_test(source, "duckdb", "LINT_AL_001").len() == 2
+    assert al_test("$source SELECT *", "duckdb", code).len() == 2
+    let dml = "SELECT * FROM (DELETE dbo.log OUTPUT deleted.id WHERE done=1) AS d"
+    let unused = lint_test_findings(dml, "mssql", code)?
+    assert unused.len() == 1 && unused[0].autofix.is_none()
+    let json = "SELECT * FROM OPENJSON(@data) WITH (x INT) AS j"
+    let alias = lint_test_findings(json, "mssql", code)?
+    assert alias.len() == 1 && al_test_fix(json, alias[0]) == json.replace(" AS j", "")
+    assert al_test(json.replace("*", "j.x"), "mssql", code).is_empty()
+}
+
+test "ClickHouse bare GLOBAL JOIN alias diagnostics preserve join distribution" {
+    let sql = "SELECT a.x FROM a GLOBAL JOIN b ON a.x=b.x"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let issues = al_test_config(sql, "clickhouse", config)
+    assert issues.len() == 3
+    for issue in issues {
+        assert issue.span == .Some(Span { start: 18, end: 24 })
+        assert issue.autofix.is_none()
+    }
+    let refs = rf_test(sql, "clickhouse", "{}")?
+    assert rf_test_count(refs, "LINT_RF_004") == 1
+    assert rf_test_count(refs, "LINT_RF_001") == 0
+    let qualified = sql.replace("a.x", "GLOBAL.x")
+    assert al_test(qualified, "clickhouse", "LINT_AL_005").is_empty()
+    assert rf_test_count(rf_test(qualified, "clickhouse", "{}")?, "LINT_RF_001") == 0
+    for kind in ["LEFT", "INNER", "ANY", "FULL OUTER"] {
+        let typed = sql.replace("GLOBAL JOIN", "GLOBAL $kind JOIN")
+        assert al_test_config(typed, "clickhouse", config).is_empty()
+        assert rf_test(typed, "clickhouse", "{}")?.is_empty()
+    }
+    let explicit = sql.replace("GLOBAL JOIN", "AS GLOBAL JOIN")
+    let unused = al_test(explicit, "clickhouse", "LINT_AL_005")
+    assert unused.len() == 1 && al_test_fix(explicit, unused[0]) == sql.replace("GLOBAL ", "")
+}
+
+test "AL01 and RF06 leave alias delimiters that distinguish a join or table modifier" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"}}}"#)?
+    for (dialect, sql) in [
+        ("duckdb", r#"SELECT * FROM src "ASOF" JOIN events ON src.k=events.k"#),
+        ("clickhouse", "SELECT * FROM src `GLOBAL` JOIN events ON src.k=events.k"),
+        ("clickhouse", "SELECT * FROM src `FINAL`"),
+    ] {
+        let issues = rf_test(sql, dialect, "{}")?
+        assert rf_test_count(issues, "LINT_RF_006") == 1
+        assert rf_test_fix(sql, issues, "LINT_RF_006") == sql
+        let explicit = sql.replace("src ", "src AS ").replace("\"", "").replace("`", "")
+        let style = al_test_config(explicit, dialect, config)
+        assert rf_test_count(style, "LINT_AL_001") == 1
+        assert rf_test_fix(explicit, style, "LINT_AL_001") == explicit
+    }
+    let columns = r#"SELECT * FROM src "alias"(k)"#
+    assert rf_test_fix(columns, rf_test(columns, "duckdb", "{}")?, "LINT_RF_006") == "SELECT * FROM src alias(k)"
+    let explicit = "SELECT * FROM src AS `FINAL`"
+    assert rf_test_fix(explicit, rf_test(explicit, "clickhouse", "{}")?, "LINT_RF_006") == "SELECT * FROM src AS FINAL"
+}
+
+test "AL06 measures object aliases and skips derived aliases, function outputs and wrappers" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL06":{"min_alias_length":2,"max_alias_length":8}}}"#)?
+    for (dialect, sql) in [
+        ("postgres", "SELECT * FROM unnest(items) WITH ORDINALITY AS a(k,n)"),
+        ("trino", "SELECT * FROM (VALUES (1)) AS t (id)"),
+        ("hive", "SELECT * FROM data TABLESAMPLE(5 PERCENT) d"),
+        ("ansi", "SELECT * FROM (my_table) AS t"),
+        ("exasol", "SELECT * FROM VALUES ('a','b') AS x(c1,c2)"),
+    ] {
+        assert rf_test_count(al_test_config(sql, dialect, config), "LINT_AL_006") == 0
+    }
+    let sql = "SELECT * FROM (SELECT a.id FROM orders AS a) AS subquery_alias"
+    let issues = al_test_config(sql, "postgres", config)
+    let lengths = issues.filter { issue => issue.code == "LINT_AL_006" }
+    assert lengths.len() == 1 && lengths[0].span == .Some(Span { start: 42, end: 43 })
+    assert lengths[0].message == "Aliases should be at least 2 character(s) long."
+    let long = "SELECT * FROM orders AS subquery_alias"
+    assert rf_test_count(al_test_config(long, "postgres", config), "LINT_AL_006") == 1
+}
+
+test "Redshift subscripted paths and index variables have distinct alias roles" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"},"AL06":{"min_alias_length":2},"AL07":{"force_enable":true}}}"#)?
+    let path = "SELECT y.id FROM orders AS a, a.arr[1].b[2].c AS y"
+    let indexed = "SELECT y.id FROM orders AS a, a.arr AS y AT i"
+    for (sql, count, names_count) in [(path, 2u64, 9u64), (indexed, 1u64, 8u64)] {
+        let issues = al_test_config(sql, "redshift", config)
+        for code in ["LINT_AL_001", "LINT_AL_006", "LINT_AL_007"] { assert rf_test_count(issues, code) == count }
+        assert rf_test_count(issues, "LINT_AL_005") == 0
+        for issue in issues {
+            if issue.code == "LINT_AL_007" { assert issue.autofix.is_none() }
+        }
+        let refs = rf_test(sql, "redshift", r#"{"RF01":{"force_enable":true}}"#)?
+        assert rf_test_count(refs, "LINT_RF_001") == 0
+        let names = rf_test(sql, "redshift", r#"{"RF06":{"prefer_quoted_identifiers":true}}"#)?
+        assert rf_test_count(names, "LINT_RF_006") == names_count
+    }
+}
+
+test "AL07 preserves implicit array inputs and element names in BigQuery" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for source in ["o.items", "o.grouped.items", "`o.items`"] {
+        let sql = "SELECT i.id FROM orders AS o, $source AS i"
+        let issues = al_test_config(sql, "bigquery", config)
+        assert rf_test_count(issues, "LINT_AL_007") == 2
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+}
+
+test "DELETE and USING aliases are direct children while joined and nested aliases retain AL01" {
+    let rule = "LINT_AL_001"
+    for d in ["postgres", "greenplum", "materialize", "redshift", "duckdb"] {
+        let sql = "DELETE FROM dst a USING src b WHERE b.k=a.k"
+        assert lint_test_findings(sql, d, rule)?.is_empty()
+        let joined = "DELETE FROM dst USING a a JOIN b b ON b.k=a.k"
+        let issues = lint_test_findings(joined, d, rule)?
+        assert issues.len() == 1 && al_test_fix(joined, issues[0]) == joined.replace("b b ON", "b AS b ON")
+        let nested = "DELETE FROM dst USING (SELECT k FROM src q) a WHERE a.k=dst.k"
+        let aliases = lint_test_findings(nested, d, rule)?
+        assert aliases.len() == 1 && al_test_fix(nested, aliases[0]) == nested.replace("src q", "src AS q")
+    }
+    assert lint_test_findings("DELETE FROM dst a WHERE a.k=1", "exasol", rule)?.is_empty()
+    let update = "UPDATE dst SET k=a.k FROM src a WHERE a.k=dst.k"
+    assert lint_test_findings(update, "duckdb", rule)?.len() == 1
+}

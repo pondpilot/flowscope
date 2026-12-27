@@ -2,16 +2,6 @@ namespace flowscope
 
 // Positions in these structures are token indices. Ranges are half-open,
 // except for paired delimiters (open, close).
-@derive(Copy, Eq)
-priv enum StClause {
-    Query
-    Projection
-    Relation
-    JoinCondition
-    Filter
-    Other
-}
-
 @derive(Copy)
 priv struct StCte {
     priv with_at: u64
@@ -19,7 +9,6 @@ priv struct StCte {
     priv open: u64
     priv close: u64
     priv scope_end: u64
-    priv context: StClause
 }
 
 @derive(Copy)
@@ -33,6 +22,8 @@ priv struct StItem {
 
 priv struct StSource {
     priv root: u64
+    priv order_root: u64
+    priv order_visible: bool = true
     priv start: u64
     priv close: u64
     priv end: u64
@@ -40,98 +31,310 @@ priv struct StSource {
     priv limit: u64
     priv table: str = ""
     priv name: str = ""
+    priv aliased: bool = false
     priv join: bool = false
     priv outer: bool = false
     priv derived: bool = false
     priv nested: bool = false
+    priv grouped_join: bool = false
+    // A BigQuery offset can supply a lint alias, but names a column.
+    priv offset_alias: bool = false
+    // A label inside an inline VALUES clause isn't a table alias.
+    priv values_alias: bool = false
 }
 
 priv struct StSelect {
     priv at: u64
     priv scope: u64
+    priv leading_from: Option<u64> = .None
+    priv projection_end: u64
     priv from_at: u64
     priv tail: u64
     priv end: u64
+    // A bare query in a DuckDB clause owns a separate source list.
+    // Its references and ordinals can still affect the parent.
+    priv argument_end: Option<u64> = .None
     priv in_set: bool
-    priv context: StClause
     priv items: Vec<StItem> = []
     priv sources: Vec<StSource> = []
 }
 
 priv struct StScopes {
     priv ctes: Vec<StCte> = []
+    priv scalar_queries: Vec<Span> = []
+    // (query scope, relation name) for a TABLE query or a DuckDB
+    // PIVOT/UNPIVOT input. These operands have no SELECT token.
+    priv table_operands: Vec<(u64, u64)> = []
+    priv pipe_using: Vec<u64> = []
+    priv pipe_stages: Vec<Span> = []
     priv selects: Vec<StSelect> = []
+    priv dml: Vec<(u64, u64)> = []
+    priv insert_sources: Vec<Span> = []
+}
+
+priv fn st_query_word(token: Token, dialect: str) -> bool {
+    lint_select_keyword(token, dialect) || (token.upper is "WITH" | "VALUES") ||
+        (token.word("FROM") && val_from_first(dialect))
+}
+
+// BigQuery can begin an expression with WITH(name AS value, result).
+// Enclosing parentheses do not make that expression a separate query.
+priv fn st_query_start(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    st_query_word(t[at], dialect) && !(dialect == "bigquery" && t[at].word("WITH") &&
+        at + 1 < end && t[at + 1].text == "(")
+}
+
+// Several dialects trim backticks when extracting reference parts.
+// Other delimiters remain part of the implicit table name.
+priv fn st_reference_part(token: Token, dialect: str) -> str {
+    if token.text.starts_with("`") && (dialect_family(dialect) is "bigquery" | "mysql" | "databricks" | "flink") {
+        return unquote(token.text)
+    }
+    token.text.clone()
+}
+
+// Snowflake positional fields are column identifiers even though the
+// lexer uses the parameter token for both $1 and $variable. The latter
+// is a session variable on its own, but can follow a qualifier.
+priv fn st_snow_variable(t: Vec<Token>, at: u64) -> bool {
+    val_snow_parameter(ValParser { t: t.view_of(), i: at, sql: "", dialect: "snowflake" }) &&
+        !val_number_suffix(t[at].text, "$")
+}
+
+// In a dotted reference these grammars accept some string delimiters
+// for identifiers. A standalone string remains a literal.
+priv fn st_string_identifier(token: Token, dialect: str) -> bool {
+    if !fmt_plain_string(token) { return false }
+    if token.text.starts_with("\"") { return dialect_family(dialect) is "databricks" | "hive" }
+    dialect_family(dialect) is "databricks" | "sqlite"
+}
+
+// A T-SQL path may omit catalog components, as in db..table.
+// Keep the ordinary identifier boundary for a quoted output label.
+priv fn st_qualified_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let stop = std.num.min(qualified_end(t, start), end)
+    if stop > start && stop + 1 < end && t[stop].text == "." && t[stop + 1].text == "." &&
+        dialect_family(dialect) == "mssql" {
+        return al_object_end(t, start, end, dialect)
+    }
+    stop
+}
+
+priv fn st_reference_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return start }
+    if !(dialect_family(dialect) is "snowflake" | "databricks" | "hive" | "sqlite") {
+        let path = st_qualified_end(t, start, end, dialect)
+        // T-SQL lint can end a reference in a dot immediately before
+        // an ordering direction or query option. Delimited names stay.
+        if path >= start + 3 && dialect_family(dialect) == "mssql" &&
+            ((t[path - 1].upper is "ASC" | "DESC") || lint_query_option(t, path - 1, end, dialect)) {
+            return path - 2
+        }
+        return path
+    }
+    if dialect == "snowflake" && t[start].text == "@" {
+        let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+        if (try val_stage(mut p)).is_ok() { return p.i }
+        return start
+    }
+    if !t[start].ident() && !(dialect == "snowflake" && val_number_suffix(t[start].text, "$")) &&
+        !(start + 2 < end && t[start + 1].text == "." && st_string_identifier(t[start], dialect)) { return start }
+    let i = start + 1
+    while i + 1 < end && t[i].text == "." && (t[i + 1].ident() || st_string_identifier(t[i + 1], dialect) ||
+        (dialect == "snowflake" && val_snow_parameter(ValParser { t: t.view_of()[..end], i: i + 1, sql: "", dialect }))) {
+        i += 2
+    }
+    i
+}
+
+// A parenthesized set operand can have multiple pairs of brackets.
+// Count only pairs enclosing the complete query, so nested subqueries
+// retain their own scope.
+priv fn st_set_wrappers(t: Vec<Token>, start: u64, scope: u64, stop: u64, end: u64, dialect: str) -> u64 {
+    let pairs: u64 = 0
+    let open = scope
+    let close = stop
+    // A FROM-first count belongs to the SELECT inside these brackets,
+    // even though the outer source walk stops before the count.
+    if t[open].text == "(" && stop < end && am_duck_from(t, stop, end, dialect) {
+        close = matching_paren(t, open)
+    }
+    while t[open].text == "(" && close < end && t[close].text == ")" {
+        pairs += 1
+        if st_follows_set(t, start, open) && st_grouped_argument(t.view_of(), open, dialect) == .Operator ||
+            st_set_at(t, close + 1, end, dialect) { return pairs }
+        if open == start { break }
+        open -= 1
+        close += 1
+    }
+    0
+}
+
+// Locate the end of a leading FROM list before looking for SELECT.
+// Table functions may themselves contain queries. A retry for a
+// contextual MINUS or a second VALUES label must leave previous native
+// labels such as SORT in place, so only revisit the last factor.
+priv fn st_leading_end(t: Vec<Token>, from: u64, end: u64, dialect: str, sql: str = "") -> Option<u64> {
+    if from + 1 >= end { return .None }
+    let p = ValParser { t: t.view_of()[..end], sql, dialect, i: from + 1 }
+    if dialect != "duckdb" {
+        if (try val_tables(mut p)).is_err() { return .None }
+        return .Some(p.i)
+    }
+    let last = Span { start: from, end: from }
+    let parsed = (try val_visit_tables(mut p, { range => last = range })).is_ok()
+    // The native parser can consume OVER as a table alias, leaving
+    // a window name. Keep a terminal OVER in the alias slot.
+    let window = if parsed && last.end == p.i && p.i >= last.start + 2 &&
+        t[p.i - 1].word("OVER") && t[p.i - 2].text == ")" {
+        let suffix = ValParser { t: p.t, sql, dialect, i: p.i - 1, lint_extensions: true }
+        (try val_lint_duck_table_suffix(mut suffix)).is_ok() && suffix.i > p.i
+    } else { false }
+    if !parsed || window || last.end == p.i && (val_key(p) == "SELECT" && t[p.i - 1].word("MINUS") ||
+        t[last.start].word("VALUES") && val_lint_outer_label(p, p.i) > p.i) {
+        let first = if parsed { last.start } else { from + 1 }
+        p = ValParser { t: t.view_of()[..end], sql, dialect, i: first, lint_extensions: true }
+        if (try val_visit_tables(mut p, { range => last = range })).is_err() { return .None }
+        // A bare VALUES clause can take its own alias before the set
+        // grammar sees it, even when that alias is MINUS.
+        if val_key(p) == "MINUS" && val_next(p) == "SELECT" &&
+            al_rf_inline_values(t, last.start, p.i, dialect) == .Some(p.i) { p.i += 1 }
+    }
+    if (try val_using_sample(mut p)).is_err() { return .None }
+    .Some(p.i)
+}
+
+// TABLE and DuckDB's bare FROM have an implicit wildcard. Keep their
+// trailing clauses within the query that produces those columns.
+priv fn st_implicit_projection(
+    t: Vec<Token>, start: u64, at: u64, scope: u64, tail: u64, end: u64, dialect: str
+) -> StSelect {
+    let limit = if t[at].word("FROM") && dialect != "duckdb" { tail } else { end }
+    let stop = tail
+    while stop < limit && t[stop].depth >= t[at].depth {
+        if t[stop].depth == t[at].depth && ((t[stop].text is ";" | "|>") || st_set_at(t, stop, end, dialect)) { break }
+        stop += 1
+    }
+    StSelect {
+        at, scope, projection_end: at, from_at: tail, tail, end: stop,
+        in_set: st_follows_set(t, scope, at) || st_set_at(t, stop, end, dialect) ||
+            st_set_wrappers(t, start, scope, stop, end, dialect) > 0,
+    }
 }
 
 priv fn st_scopes(t: Vec<Token>, start: u64, end: u64, dialect: str) -> StScopes {
     let scopes = StScopes {}
-    let parents: Vec<(u64, StClause)> = []
+    let parents: Vec<u64> = []
     let bodies: Set<u64> = []
     let leading_from: Map<u64, u64> = Map.new()
-    let from_first = dialect is "duckdb" | "generic" | "clickhouse"
-    let clause = StClause.Query
+    let from_args: Set<u64> = []
+    let from_first = val_from_first(dialect)
     for i in start..end {
         if t[i].text == "(" {
-            parents.push((i, clause))
+            parents.push(i)
         } else if t[i].text == ")" {
-            if parents.try_pop() is .Some(parent) { clause = parent.1 }
+            let _ = parents.try_pop()
+        } else if (i > start && t[i - 1].text == ".") || (i + 1 < end && t[i + 1].text == ".") {
+            // A field such as t.select cannot start another query.
+            continue
+        } else if dialect == "bigquery" && t[i].text == "|>" {
+            // Pipe stages join against the current stream, which cannot be
+            // named in an ON replacement without introducing a new alias.
+            let p = ValParser { t: t.view_of()[..end], i: i + 1, sql: "", dialect, lint_extensions: true }
+            if (try val_pipe_operator(mut p)).is_ok() {
+                let stage = Span { start: i + 1, end: p.i }
+                if query_pipe_join(t, stage, dialect) is .Some(join) && join.clause < join.clause_end &&
+                    t[join.clause].word("USING") {
+                    scopes.pipe_using.push(join.clause)
+                }
+                if !t[stage.start].word("SELECT") { scopes.pipe_stages.push(stage) }
+            }
+        } else if ((t[i].word("TABLE") && dialect != "bigquery") ||
+            (dialect == "duckdb" && (t[i].upper is "PIVOT" | "UNPIVOT"))) &&
+            (i == start || bodies.contains(i) || t[i - 1].text == "(" || st_follows_set(t, start, i)) {
+            // TABLE and DuckDB's simplified PIVOT name relations directly,
+            // even when no SELECT or FROM appears in the statement.
+            let at = if i + 1 < end && t[i].word("TABLE") && t[i + 1].word("ONLY") { i + 2 } else { i + 1 }
+            if at < end && qualified_end(t, at) == at + 1 {
+                let scope = if parents.is_empty() { start } else { parents[parents.len() - 1] }
+                scopes.table_operands.push((scope, at))
+            }
+        } else if (t[i].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") &&
+            (i == start || bodies.contains(i) || t[i - 1].text == "(") {
+            // A data-modifying statement can be a WITH body or a CTE body.
+            // Exclude UPDATE/DELETE keywords in MERGE actions and upserts.
+            let limit = if parents.is_empty() { end }
+                else { std.num.min(matching_paren(t, parents[parents.len() - 1]), end) }
+            scopes.dml.push((i, limit))
+            // In INSERT OVERWRITE TABLE dst TABLE src only the second
+            // TABLE starts a query. Let the target grammar skip optional
+            // aliases, column lists and partition specifications.
+            if t[i].word("INSERT") && (dialect == "bigquery" || !scopes.ctes.is_empty()) &&
+                (try dml_insert_ranges(t, i + 1, limit, dialect)) is .Ok(insert) &&
+                insert.source.start < insert.source.end {
+                let first = insert.source.start
+                if dialect != "generic" { let _ = bodies.insert(first) }
+                scopes.insert_sources.push(insert.source)
+            }
         } else if t[i].word("WITH") || t[i].word("SELECT") ||
-            (from_first && t[i].word("FROM") && (i == start || bodies.contains(i) ||
-                t[i - 1].text == "(" || t[i - 1].word("AS") || st_follows_set(t, start, i))) {
-            let (scope, context) = if parents.is_empty() { (start, StClause.Query) } else { parents[parents.len() - 1] }
+            (((from_first && t[i].word("FROM")) || (dialect == "teradata" && t[i].word("SEL"))) &&
+                (i == start || bodies.contains(i) || from_args.contains(i) || t[i - 1].text == "(" || t[i - 1].word("AS") ||
+                st_follows_set(t, start, i) || am_duck_from(t, i - 1, end, dialect) ||
+                (t[i].word("SEL") && t[start].word("INSERT")))) {
+            let scope = if parents.is_empty() { start } else { parents[parents.len() - 1] }
             if t[i].word("WITH") {
-                let body = st_ctes(t, i, end, dialect, context, mut scopes.ctes)
+                if i > start && t[i - 1].text == "|>" { continue }
+                // A bare WITH in a call can be an ordinary expression
+                // followed by an alias and a separate SELECT argument.
+                if scope < i && st_argument_call(t.view_of(), scope, dialect) { continue }
+                // WITH TIES belongs to TOP. In dialects with optional
+                // AS, TIES followed by a grouped projection can otherwise
+                // resemble a CTE declaration.
+                if !scopes.selects.is_empty() {
+                    let previous = scopes.selects[scopes.selects.len() - 1]
+                    if t[previous.at].depth == t[i].depth && !previous.items.is_empty() &&
+                        i < previous.items[0].start { continue }
+                }
+                let body = st_ctes(t, i, end, dialect, mut scopes)
                 if body < end { let _ = bodies.insert(body) }
-                clause = .Query
             } else if t[i].word("FROM") {
                 // A leading table list can contain nested SELECTs, or end
                 // the query itself. Let the grammar find its boundary.
-                let p = ValParser { t: t.view_of()[..end], i: i + 1, sql: "", dialect }
-                if (try val_tables(mut p)).is_ok() {
-                    if p.i < end && t[p.i].word("SELECT") {
-                        leading_from.insert(p.i, i)
+                let stop = am_duck_argument_end(t, i, end, dialect)
+                let limit = st_argument_limit(t, i, scope, stop, dialect, mut from_args)
+                if st_leading_end(t, i, limit, dialect) is .Some(after) {
+                    if after < limit && t[after].word("INSERT") { continue }
+                    if after < limit && t[after].word("SELECT") {
+                        leading_from.insert(after, i)
                     } else {
-                        let query = StSelect {
-                            at: i, scope, from_at: p.i, tail: p.i, end: p.i, context,
-                            in_set: st_follows_set(t, scope, i) || (p.i < end && st_set_word(t[p.i])),
-                        }
-                        st_sources(t, i + 1, p.i, 0, dialect, mut query.sources)
+                        let query = st_implicit_projection(t, start, i, scope, after, limit, dialect)
+                        st_sources(t, i + 1, after, 0, dialect, mut query.sources)
                         scopes.selects.push(move query)
                     }
                 }
-                clause = .Relation
             } else {
-                let query = st_select(t, i, scope, end, dialect, context)
+                let first = leading_from.lookup(i) ?? i
+                let stop = am_duck_argument_end(t, first, end, dialect)
+                let limit = st_argument_limit(t, i, scope, stop, dialect, mut from_args)
+                let query = st_select(t, i, scope, limit, dialect, leading_from.lookup(i))
                 if leading_from.lookup(i) is .Some(from) {
-                    query.in_set = query.in_set || st_follows_set(t, scope, from)
                     st_sources(t, from + 1, i, 0, dialect, mut query.sources)
                 }
                 // Parenthesized arms of a set operation share the enclosing
                 // scope with unparenthesized arms, including wildcard flow.
-                if !parents.is_empty() && query.end < end && t[query.end].text == ")" &&
-                    (st_follows_set(t, start, scope) || (query.end + 1 < end && st_set_word(t[query.end + 1]))) {
+                let pairs = st_set_wrappers(t, start, scope, query.end, end, dialect)
+                if pairs > 0 {
                     query.in_set = true
-                    query.scope = if parents.len() == 1 { start } else { parents[parents.len() - 2].0 }
+                    query.scope = if parents.len() <= pairs { start } else { parents[parents.len() - pairs - 1] }
                 }
                 scopes.selects.push(move query)
-                clause = .Projection
-            }
-        } else if i == start || t[i - 1].text != "." {
-            clause = match t[i].upper {
-                "FROM" | "JOIN" | "USING" => .Relation,
-                "ON" if clause == .Relation => .JoinCondition,
-                "WHERE" => .Filter,
-                "SET" => .Projection,
-                "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => .Query,
-                "HAVING" | "QUALIFY" | "GROUP" | "ORDER" | "WINDOW" | "LIMIT" | "RETURNING" => .Other,
-                _ => clause,
             }
         }
     }
     move scopes
 }
 
-priv fn st_ctes(t: Vec<Token>, at: u64, end: u64, dialect: str, context: StClause, mut ctes: Vec<StCte>) -> u64 {
+priv fn st_ctes(t: Vec<Token>, at: u64, end: u64, dialect: str, mut scopes: StScopes) -> u64 {
     let scope_end = end
     if t[at].depth > 0 {
         for j in at + 1..end {
@@ -141,31 +344,61 @@ priv fn st_ctes(t: Vec<Token>, at: u64, end: u64, dialect: str, context: StClaus
             }
         }
     }
-    let (body, declarations) = query_with_ranges(t, at, scope_end, dialect)
+    let scalars: Vec<Span> = []
+    let (body, declarations) = query_with_items(t, at, scope_end, dialect, mut scalars, true)
+    for item in scalars {
+        // SQLFluff anchors a statically named ClickHouse scalar containing
+        // a subquery on the entire expression before AS.
+        let .Some(alias) = query_scalar_alias(t, item) else { continue }
+        let as_at = alias - 1
+        for i in item.start..as_at {
+            if i + 3 >= as_at || t[i].text != "(" || !st_query_word(t[i + 1], dialect) ||
+                t[i + 2].text == ")" { continue }
+            // SELECT followed only by one argument list also parses as a
+            // function. Its arguments can still contain a real subquery.
+            if t[i + 1].word("SELECT") && t[i + 2].text == "(" {
+                let after = matching_paren(t, i + 2) + 1
+                if after < as_at && t[after].text == ")" { continue }
+            }
+            scopes.scalar_queries.push(Span { start: item.start, end: as_at })
+            break
+        }
+    }
     for decl in declarations {
-        ctes.push(StCte {
-            with_at: at, name: decl.name, open: decl.query.start - 1, close: decl.query.end, scope_end, context
+        scopes.ctes.push(StCte {
+            with_at: at, name: decl.name, open: decl.query.start - 1, close: decl.query.end, scope_end
         })
     }
     body
 }
 
-priv fn st_set_word(t: Token) -> bool {
-    t.upper is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"
+priv fn st_set_at(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    at < end && (lint_set_operator(t[at]) || (dialect == "bigquery" &&
+        val_set_prefix(ValParser { t: t.view_of()[..end], i: at, sql: "", dialect })))
 }
 
 priv fn st_follows_set(t: Vec<Token>, scope: u64, at: u64) -> bool {
     let previous = at
-    while previous > scope && (t[previous - 1].upper is "ALL" | "DISTINCT" | "NAME" | "BY") {
+    // The alignment list in BY NAME ON (...) or CORRESPONDING BY (...)
+    // ends immediately before the right query, including a grouped one.
+    if previous > scope && t[previous - 1].text == ")" {
+        let open = cv_open_paren(t, scope, previous - 1)
+        if open <= scope || !(t[open - 1].upper is "ON" | "BY") { return false }
+        previous = open - 1
+    }
+    while previous > scope && (t[previous - 1].upper is "ALL" | "DISTINCT" | "NAME" | "BY" |
+        "STRICT" | "CORRESPONDING") {
         previous -= 1
     }
-    previous > scope && st_set_word(t[previous - 1])
+    // A BigQuery pipe set stage has independently bracketed query inputs.
+    previous > scope && lint_set_operator(t[previous - 1]) && (previous == scope + 1 || t[previous - 2].text != "|>")
 }
 
 priv fn st_tail_word(t: Vec<Token>, i: u64, end: u64) -> bool {
     match t[i].upper {
         "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" | "WINDOW" | "LIMIT" | "OFFSET" |
         "FETCH" | "RETURNING" => true,
+        "ORDER" if am_pair(t, i + 1, end, "SIBLINGS", "BY") => true,
         "GROUP" | "ORDER" | "SORT" | "CLUSTER" | "DISTRIBUTE" | "CONNECT" => i + 1 < end && t[i + 1].word("BY"),
         "LATERAL" => i + 1 < end && t[i + 1].word("VIEW"),
         "START" => i + 1 < end && t[i + 1].word("WITH"),
@@ -174,28 +407,132 @@ priv fn st_tail_word(t: Vec<Token>, i: u64, end: u64) -> bool {
     }
 }
 
-priv fn st_select(t: Vec<Token>, at: u64, scope: u64, limit: u64, dialect: str, context: StClause) -> StSelect {
+// A trailing INTO is distinct from a projection's INTO before FROM.
+// Locks and output clauses are siblings of WHERE and ORDER BY.
+priv fn st_select_tail(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if st_tail_word(t, i, end) { return !am_tail_name(t, i, end, dialect) }
+    if dialect == "generic" || i + 1 >= end || am_operand_position(t, i) { return false }
+    if t[i].word("INTO") { return dialect_family(dialect) == "mysql" || dialect == "clickhouse" }
+    if t[i].word("FOR") {
+        return query_tail(t, i, i, end, dialect) || dialect == "db2" && (t[i + 1].upper is "READ" | "FETCH")
+    }
+    lint_query_option(t, i, end, dialect)
+}
+
+// The lint grammar can extend a TOP modifier past the count accepted
+// by the query walker. Never attach these tokens to a movable target.
+priv fn st_top_end(t: Vec<Token>, start: u64, first: u64, end: u64, dialect: str) -> u64 {
+    if first <= start || first >= end || !t[start].word("TOP") { return first }
+    if dialect == "teradata" && t[first].text == "(" && !(t[first - 1].upper is "PERCENT" | "TIES") {
+        // A parenthesized type following the count is a postfix cast,
+        // as in TOP 2 (int) amount.
+        let p = ValParser { t: t.view_of()[..end], i: first + 1, dialect, sql: "" }
+        if (try val_type(mut p)).is_ok() && val_take(mut p, ")") { return p.i }
+    }
+    first
+}
+
+// These clauses follow the complete target list. Their commas delimit
+// names, and a preceding star is still a complete wildcard target.
+priv fn st_projection_suffix(t: Vec<Token>, select: u64, at: u64, end: u64, dialect: str) -> bool {
+    if t[at].word("INTO") {
+        let p = ValParser { t: t.view_of()[..end], sql: "", i: at, dialect, lint_extensions: true }
+        return dialect == "generic" || !val_lint_query_alias(p, false, false)
+    }
+    if dialect == "exasol" && (t[at].upper is "WITH" | "INVALID") {
+        return val_invalid_key_start(ValParser { t: t.view_of()[..end], sql: "", i: at, dialect })
+    }
+    if dialect != "redshift" || !t[at].word("EXCLUDE") || at <= select + 1 || at + 1 >= end { return false }
+    if t[at - 1].text == "*" { return lint_wildcard_option(t.view_of(), select, at) }
+    query_clause(t, select, select + 1, at, end, false, "redshift")
+}
+
+priv fn st_select(t: Vec<Token>, at: u64, scope: u64, limit: u64, dialect: str,
+    leading_from: Option<u64> = .None) -> StSelect {
     let depth = t[at].depth
     let end = limit
+    let projection_end = limit
     let from_at = limit
     let tail = limit
-    let in_set = st_follows_set(t, scope, at)
-    for i in at + 1..limit {
-        if t[i].depth < depth || t[i].text == ";" {
+    let in_set = st_follows_set(t, scope, leading_from ?? at)
+    let argument_end: Option<u64> = .None
+    let next = at + 1
+    while next < limit {
+        let i = next
+        if t[i].depth < depth || t[i].depth == depth && (t[i].text is ";" | "|>") {
             end = i
             break
         }
-        if t[i].depth != depth || (i > at && t[i - 1].text == ".") { continue }
-        if st_set_word(t[i]) && !(t[i].word("EXCEPT") && i + 1 < limit && t[i + 1].text == "(" &&
-            i > at && t[i - 1].text == "*") {
-            in_set = true
+        // Array subscripts can contain apparent clause names, including
+        // BigQuery OFFSET. Skip nested expressions as complete units.
+        next = query_step(t, i, limit, dialect)
+        if t[i].depth != depth || (t[i - 1].upper is "." | "AS") ||
+            (i + 1 < limit && t[i + 1].text == ".") { continue }
+        // T-SQL permits a bare SELECT as the last target of another
+        // SELECT argument. Its FROM belongs to that inner target.
+        if t[i].word("SELECT") && t[i - 1].text == "," && from_at == limit && tail == limit &&
+            dialect_family(dialect) == "mssql" && st_argument_call(t.view_of(), scope, dialect) {
+            end = val_lint_call_query_end(t.view_of(), i, limit, dialect)
+            break
+        }
+        if from_at == limit && tail == limit && projection_end == limit && i > at + 1 {
+            if st_projection_suffix(t, at, i, limit, dialect) {
+                projection_end = if i >= at + 3 && t[i - 2].word("BULK") && t[i - 1].word("COLLECT") {
+                    i - 2
+                } else { i }
+                continue
+            }
+        }
+        if dialect_family(dialect) == "mssql" && t[i].word("FOR") && i + 1 < limit &&
+            (t[i + 1].upper is "JSON" | "XML" | "BROWSE") {
+            tail = std.num.min(tail, i)
             end = i
             break
+        }
+        if (i == from_at + 1 || (i > from_at && (t[i - 1].upper is "JOIN" | "," | "AS"))) ||
+            (t[i].word("OFFSET") && t[i - 1].word("WITH")) { continue }
+        // Bound the FROM list by complete predicates. A column inside
+        // ON can share its name with a clause, such as WINDOW or FETCH.
+        if i > from_at && tail == limit && t[i].word("ON") {
+            let after = al_rf_join_condition(t, i, limit, dialect)
+            if after > i { next = after; continue }
+        }
+        if from_at == limit && t[i].word("RETURNING") && st_mysql_item_word(t, at, i, limit, dialect) { continue }
+        if am_duck_from(t, i, limit, dialect) {
+            let stop = am_duck_argument_end(t, i + 1, limit, dialect)
+            if st_set_at(t, stop, limit, dialect) { in_set = true }
+            if t[scope].text == "(" { stop = std.num.min(stop, matching_paren(t, scope)) }
+            argument_end = .Some(stop)
+            end = i
+            break
+        }
+        if dialect == "exasol" && t[i].word("REFERENCING") && projection_end < from_at &&
+            (t[projection_end].upper is "WITH" | "INVALID") {
+            // The foreign-key target ends the table list but can be
+            // followed by further clauses or another set operand.
+            tail = std.num.min(tail, i)
+            continue
+        }
+        if st_set_at(t, i, limit, dialect) {
+            // MINUS can be a column, and EXCEPT can be a wildcard modifier.
+            // Only stop at an operator introducing a real query operand.
+            // Several native grammars treat MINUS as a name. Match
+            // the lint visitor's right operand without changing lineage.
+            let branch = if dialect != "generic" && t[i].word("MINUS") {
+                lint_set_rhs(t, i, limit, dialect) ?? limit
+            } else { query_next_branch(t, i, limit, dialect).1 }
+            if branch < limit {
+                in_set = true
+                end = i
+                break
+            }
         }
         if t[i].word("FROM") && from_at == limit && tail == limit &&
             !(i > at + 1 && t[i - 1].word("DISTINCT")) {
             from_at = i
-        } else if tail == limit && st_tail_word(t, i, limit) {
+        } else if tail == limit && st_select_tail(t, i, limit, dialect) {
+            if dialect != "generic" && from_at == limit && (t[i].upper is "QUALIFY" | "PREWHERE" | "WINDOW") &&
+                !query_clause(t, at, at + 1, i, limit, false, dialect) { continue }
             tail = i
             if t[i].word("RETURNING") || t[i].word("ON") {
                 end = i
@@ -205,16 +542,25 @@ priv fn st_select(t: Vec<Token>, at: u64, scope: u64, limit: u64, dialect: str, 
     }
     tail = std.num.min(tail, end)
     from_at = std.num.min(from_at, tail)
-    let query = StSelect { at, scope, from_at, tail, end, in_set, context }
-    let projection = at + 1
-    while projection < from_at && (t[projection].upper is "DISTINCT" | "DISTINCTROW" | "ALL") {
+    projection_end = std.num.min(projection_end, from_at)
+    let query = StSelect { at, scope, leading_from, projection_end, from_at, tail, end, argument_end, in_set }
+    // TOP, DISTINCT ON and value-table modes belong to SELECT, not to
+    // the first expression. Keep them in place when projections move.
+    let projection = if dialect_family(dialect) == "mssql" {
+        st_mssql_modifiers(t, at + 1, projection_end, dialect).0
+    } else { query_projection_start(t, at + 1, projection_end, dialect, true) }
+    let top = st_top_end(t, at + 1, projection, projection_end, dialect)
+    if top < projection_end && t[top].text != "," { projection = top }
+    if dialect == "teradata" && projection < projection_end && t[projection].word("NORMALIZE") {
         projection += 1
+        if projection + 1 < projection_end && t[projection].word("ON") {
+            projection += 2
+            if projection + 1 < projection_end && t[projection].word("OR") { projection += 2 }
+        }
     }
-    if projection + 1 < from_at && t[projection].word("ON") && t[projection + 1].text == "(" {
-        projection = matching_paren(t, projection + 1) + 1
-    }
-    if projection < from_at {
-        st_items(t, projection, from_at, dialect, mut query.items)
+    if dialect == "oracle" && projection < projection_end && t[projection].word("UNIQUE") { projection += 1 }
+    if projection < projection_end {
+        st_items(t, projection, projection_end, dialect, mut query.items)
     }
     if from_at + 1 < tail {
         st_sources(t, from_at + 1, tail, 0, dialect, mut query.sources)
@@ -222,72 +568,248 @@ priv fn st_select(t: Vec<Token>, at: u64, scope: u64, limit: u64, dialect: str, 
     move query
 }
 
+// A DISTINCT ON list and a TOP count can themselves contain references
+// and comparisons. Leave the adjoining modifier keywords out of scope.
+priv fn st_modifier_exprs(t: Vec<Token>, query: StSelect, dialect: str) -> Vec<(u64, u64)> {
+    if query.items.is_empty() { return [] }
+    let projection = query.items[0].start
+    let ranges: Vec<(u64, u64)> = []
+    let i = query.at + 1
+    while i < projection {
+        if t[i].word("TOP") && dialect_family(dialect) == "mssql" {
+            i += 1
+            let stop = st_mssql_count_end(t, i, projection, dialect)
+            if stop > i { ranges.push((i, stop)) }
+            i = stop
+        } else if t[i].text == "(" {
+            ranges.push((i, std.num.min(projection, matching_paren(t, i) + 1)))
+            break
+        } else { i += 1 }
+    }
+    move ranges
+}
+
 priv fn st_items(t: Vec<Token>, start: u64, end: u64, dialect: str, mut items: Vec<StItem>) {
     let part = start
-    let brackets: u64 = 0
-    for i in start..=end {
-        if i < end {
-            if t[i].depth != t[start].depth { continue }
-            if t[i].text == "[" || t[i].text == "{" { brackets += 1 }
-            if (t[i].text == "]" || t[i].text == "}") && brackets > 0 { brackets -= 1 }
-            if brackets > 0 || t[i].text != "," { continue }
+    while part < end {
+        if t[part].word("SELECT") && dialect_family(dialect) == "mssql" {
+            items.push(StItem { start: part, end, expr_start: part, expr_end: end, band: 2 })
+            break
         }
+        // Commas within an ARRAY, STRUCT or MAP type move with the
+        // expression. A pair of comparisons can still delimit two items.
+        let i = am_item_end(t, part, end, dialect)
         if part < i {
-            // T-SQL permits a projection alias on the left of an equals sign.
-            let assignment = dialect == "mssql" && part + 2 < i && t[part].ident() && t[part + 1].text == "="
+            // Both T-SQL's alias = expression and DuckDB's alias: expression
+            // put the output name before the value.
+            let assignment = part + 2 < i && ((dialect_family(dialect) == "mssql" && t[part].ident() &&
+                !t[part].text.starts_with("@") && t[part + 1].text == "=" &&
+                // A system variable cannot be the type of a following
+                // value. With a trailing label this is a comparison.
+                !(i == part + 4 && t[part + 2].text.starts_with("@@") &&
+                    (t[part + 3].ident() || t[part + 3].kind == "string"))) ||
+                (dialect == "duckdb" && val_prefix_alias(ValParser { t: t.view_of()[..i], i: part, sql: "", dialect })))
             let expr_start = if assignment { part + 2 } else { part }
-            let expr_end = if assignment { i } else { st_projection_end(t, part, i) }
-            let band = st_item_band(t, expr_start, expr_end, dialect)
+            let expr_end = if assignment { i } else { st_projection_end(t, part, i, dialect) }
+            let band = if assignment && st_colon_target(t, part, expr_end, dialect) { 2 }
+                else { st_item_band(t, expr_start, expr_end, i, dialect) }
             items.push(StItem { start: part, end: i, expr_start, expr_end, band })
         }
         part = i + 1
     }
 }
 
-priv fn st_projection_end(t: Vec<Token>, start: u64, end: u64) -> u64 {
+priv fn st_projection_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
     if end < start + 2 { return end }
-    let before = t[end - 2]
-    if end > start + 2 && before.word("AS") && (t[end - 1].ident() || t[end - 1].kind == "string") { return end - 2 }
-    if !t[end - 1].ident() { return end }
-    if before.word("TO") && (t[end - 1].upper is "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND") { return end }
+    // A generator's bare (x, y) list names outputs only. Keep the
+    // last expression token unless it introduces the list.
+    if al_rf_output_list(t, start, end, dialect) is .Some(open) {
+        return if t[open - 1].word("AS") || dialect == "exasol" && t[open - 1].word("EMITS") {
+            open - 1
+        } else { open }
+    }
+    // A labelled whole row can also have output names, e.g.
+    // t.* AS row_value(x,y). Preserve genuine wildcard modifiers.
+    if al_rf_star_columns(t, start, end, dialect) is .Some(open) &&
+        !lint_wildcard_target(t, start, end, dialect) {
+        return if t[open - 2].word("AS") { open - 2 } else { open - 1 }
+    }
+    let alias = end - 1
+    if end >= start + 3 && t[end - 2].word("UESCAPE") && t[end - 3].kind == "quoted" &&
+        val_unicode_token(t[end - 3], dialect) { alias -= 2 }
+    if alias == start { return end }
+    let before = t[alias - 1]
+    if dialect == "snowflake" && before.word("AS") && lint_wildcard_target(t, start, end, dialect) { return end }
+    if before.word("EXCLUDE") && (dialect is "duckdb" | "snowflake") &&
+        al_wildcard(t, start, end, dialect) { return end }
+    if alias > start + 1 && before.word("AS") && (t[alias].ident() || t[alias].kind == "string") { return alias - 1 }
+    // A trailing bracket group also accesses an array across whitespace.
+    if dialect == "redshift" && st_redshift_array(t[alias]) { return end }
+    if dialect != "generic" && dialect_family(dialect) != "mssql" &&
+        alias >= start + 3 && before.text == "*" && t[alias - 2].text == "." &&
+        t[alias].ident() && st_qualified_end(t, start, alias, dialect) == alias - 2 { return alias }
+    if start + 2 == end && st_db2_register(t, start, end, dialect) { return end }
+    if start + 2 == end && dialect != "generic" && t[start].word("PRIOR") && t[alias].word("PRIOR") &&
+        dialect != "snowflake" { return alias }
+    if alias > start + 1 && dialect_family(dialect) == "mysql" && t[alias - 2].word("BINARY") &&
+        al_rf_prior(t, alias - 1, alias - 1, end, dialect) { return end }
+    if dialect == "snowflake" && start + 2 == end && t[start].word("CONNECT_BY_ROOT") &&
+        t[alias].ident() { return end }
+    // An operator before the last word or string still needs its
+    // operand. In particular PRIOR can be repeated in one expression.
+    if dialect != "generic" && (al_rf_prior(t, start, alias - 1, end, dialect) ||
+        alias == start + 1 && (before.word("NOT") || dialect_family(dialect) == "mysql" && before.word("BINARY") ||
+            dialect == "oracle" && before.word("CONNECT_BY_ROOT"))) { return end }
+    if dialect == "bigquery" && al_rf_parameter(t[alias], dialect) ||
+        start + 2 == end && st_bound_literal(t, start, end, dialect) { return end }
+    if dialect_family(dialect) == "mssql" && (st_mssql_typed_target(t, start, end, dialect) ||
+        st_precision_literal(t, start, end, dialect)) { return end }
+    if before.word("INTERVAL") && t[alias].text.starts_with("'") &&
+        ((dialect is "snowflake" | "athena") || dialect_family(dialect) == "mssql") { return end }
+    if end == start + 2 && st_vertica_literal(t, start, end, dialect) { return end }
+    // A literal-looking label can follow a completed column path.
+    // Keep the value with a type or character-set introducer.
+    if dialect != "generic" && (st_boolean(t[alias]) || t[alias].word("NULL") || st_numeric_label(t[alias], dialect)) &&
+        (t[start].ident() || st_string_identifier(t[start], dialect)) && !(t[start].upper is "NOT" | "INTERVAL") &&
+        (!(t[start].upper is "PRIOR" | "EXISTS") || dialect_family(dialect) == "databricks") &&
+        st_reference_end(t, start, alias, dialect) == alias {
+        let family = dialect_family(dialect)
+        let typed = !st_numeric_label(t[alias], dialect) || dialect == "athena" ||
+            (family is "databricks" | "hive" | "exasol")
+        if st_qualified_literal(t, start, alias, end, dialect) || al_rf_literal_prefix(before, t[alias], dialect) ||
+            st_date_constructor(t, start, end, dialect) || typed && family != "mssql" &&
+                al_rf_literal_type(t.view_of()[..end], start, dialect) == end {
+            return end
+        }
+        return alias
+    }
+    if !t[alias].ident() {
+        if dialect_family(dialect) == "mssql" && before.text == "." && fmt_plain_string(t[alias]) { return alias }
+        if dialect != "generic" && t[alias].kind == "string" && (t[alias].text.starts_with("'") ||
+            dialect == "bigquery" && al_rf_column_label(t[alias], dialect)) {
+            // A single-quoted label can follow a complete expression.
+            // Keep genuine type names with their value for ST06 and ST11.
+            if alias == start + 1 && before.kind == "number" && dialect != "clickhouse" { return alias }
+            if before.text == ")" && t[start].word("CAST") && t[start + 1].text == "(" &&
+                matching_paren(t, start + 1) == alias - 1 {
+                // An open type grammar accepts CAST(precision) as a
+                // type name. A CAST(value AS type) can take a label.
+                if (dialect_family(dialect) is "ansi" | "db2" | "duckdb" | "flink" | "oracle" |
+                    "postgres" | "soql" | "teradata" | "vertica") &&
+                    st_precision_literal(t, start, end, dialect) { return end }
+                return alias
+            }
+            if (t[start].ident() || st_string_identifier(t[start], dialect)) &&
+                st_reference_end(t, start, alias, dialect) == alias {
+                if alias == start + 1 {
+                    if !st_quoted_alias_type(t[start].upper, dialect) &&
+                        !al_rf_literal_prefix(t[start], t[alias], dialect) { return alias }
+                } else if st_qualified_literal(t, start, alias, end, dialect) { return end }
+                else { return alias }
+            }
+        }
+        if t[alias].kind != "string" || (!(dialect_family(dialect) is "mysql" | "mssql") &&
+            !(dialect == "oracle" && before.text == ")")) { return end }
+        if (dialect_family(dialect) is "mssql" | "oracle") && st_precision_literal(t, start, end, dialect) { return end }
+        // A quoted label on a column is an alias. A character set, cast
+        // or type prefix is part of the literal, as are continued strings.
+        if dialect_family(dialect) == "mysql" && (before.kind == "string" ||
+            (alias == start + 1 && ((before.upper is "DATE" | "TIME" | "TIMESTAMP" | "BINARY") ||
+                al_rf_literal_prefix(before, t[alias], dialect)))) { return end }
+    }
+    if dialect != "generic" && alias >= start + 2 && val_interval_field(t[alias].upper, dialect) {
+        if t[alias - 2].word("INTERVAL") {
+            if dialect_family(dialect) == "mssql" || dialect == "sqlite" { return alias }
+            if !cp_date_unit(t[alias].upper, dialect) && (dialect is "ansi" | "athena" | "flink" | "oracle" | "teradata") {
+                return alias
+            }
+            return end
+        }
+        // A sign, path or expression can separate INTERVAL and its
+        // unit. Keep the unit when the interval grammar consumed it.
+        let at = alias - 2
+        while at > start {
+            at -= 1
+            if t[at].depth != t[alias].depth || !t[at].word("INTERVAL") { continue }
+            let words: Map<u64, CpWord> = []
+            cp_interval(t.view_of()[..end], at, dialect, mut words)
+            if words.contains(t[alias].start) { return end }
+            break
+        }
+    }
+    if before.word("TO") && (t[alias].upper is "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND") { return end }
+    if before.word("TIME") && t[alias].word("ZONE") && alias >= start + 2 &&
+        (t[alias - 2].upper is "WITH" | "WITHOUT") { return end }
     if before.kind == "operator" || before.text == "." ||
         (before.upper is "IS" | "NOT" | "AND" | "OR" | "OVER" | "COLLATE" | "AT" | "THEN" | "ELSE") ||
-        (t[end - 1].upper is "END" | "NULL" | "TRUE" | "FALSE") { return end }
-    end - 1
+        (t[alias].upper is "END" | "NULL" | "TRUE" | "FALSE") { return end }
+    alias
 }
 
-priv fn st_item_band(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
-    let groups = st_outer_groups(t, start, end)
-    let a = start + groups
-    let b = end - groups
-    if a >= b { return 2 }
-    if t[a].text == "*" { return 0 }
-    let name_end = qualified_end(t, a)
-    if name_end + 1 < b && t[name_end].text == "." && t[name_end + 1].text == "*" { return 0 }
-    if a + 1 == b && (t[a].upper is "CURRENT_TIME" | "CURRENT_DATE" | "CURRENT_TIMESTAMP" |
-        "CURRENT_USER" | "CURRENT_CATALOG" | "SESSION_USER" | "LOCALTIME" | "LOCALTIMESTAMP") { return 2 }
-    if name_end == b || st_literal(t, a, b, dialect) { return 1 }
-    if name_end > a && name_end < b && t[name_end].text == "(" &&
-        (t[name_end - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") && matching_paren(t, name_end) == b - 1 {
-        return 1
+// DB2 supports both CURRENT_SCHEMA and CURRENT SCHEMA. In the latter
+// form the second word is part of a register, not an implicit alias.
+priv fn st_db2_register(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    dialect == "db2" && start + 1 < end && t[start].word("CURRENT") &&
+        (t[start + 1].upper is "DATE" | "TIME" | "TIMESTAMP" | "TIMEZONE" | "USER" | "PATH" |
+            "SCHEMA" | "SERVER" | "MEMBER" | "DEGREE" | "ISOLATION" | "CLIENT_ACCTNG" |
+            "CLIENT_APPLNAME" | "CLIENT_USERID" | "CLIENT_WRKSTNNAME" | "DBPARTITIONNUM" | "SQL_CCFLAGS")
+}
+
+// Use the dialect's bare-function set for both expression and relation
+// names. DB2 registers and Oracle pseudocolumns have separate grammars.
+priv fn st_bare_function(token: Token, dialect: str) -> bool {
+    if token.kind != "word" {
+        // A SOQL relative date is a bare function in the lint grammar.
+        return dialect == "soql" && token.kind == "string" && std.text.is_ascii_alpha(token.text.byte(0))
     }
-    // A postfix cast binds tighter than arithmetic. An operator outside the
-    // cast keeps the entire target in the calculations band.
-    let cast = false
-    for i in a..b {
-        if t[i].depth != t[a].depth { continue }
-        if t[i].text == "::" { cast = true }
-        else if t[i].word("AT") || (t[i].text == "[" && i + 1 < b && t[i + 1].text != "]") {
-            // Accessing an element of a cast value isn't itself a cast.
-            cast = false
-        }
-        else if (t[i].kind == "operator" && t[i].text != ":") || (t[i].upper is "AND" | "OR" | "IS" | "IN") { return 2 }
-    }
-    if cast { 1 } else { 2 }
+    if dialect == "db2" && (token.upper is "CURRENT_PATH" | "CURRENT_SCHEMA" | "CURRENT_SERVER" |
+        "CURRENT_TIMEZONE" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "USER") { return true }
+    if dialect == "oracle" && (token.upper is "LEVEL" | "ROWNUM" | "ANY") { return true }
+    let mask = rf_keyword_mask(RF_FUNCTION_SYNTAX, token.upper)
+    (mask & rf_dialect_bit(if dialect == "generic" { "postgres" } else { dialect })) != 0
+}
+
+// Vertica's temporal keywords can stand alone as expressions. They can
+// still name ordinary tables and qualified fields.
+priv fn st_vertica_literal(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    dialect == "vertica" && start + 1 < end && (t[start + 1].upper is "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL") &&
+        val_lint_literal_name(t.view_of()[..end], start, dialect)
+}
+
+priv fn st_special_value(token: Token, dialect: str) -> bool {
+    st_bare_function(token, dialect) ||
+        (dialect == "vertica" && (token.upper is "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL"))
+}
+
+priv fn st_reserved(token: Token, dialect: str) -> bool {
+    token.kind == "word" && (rf_keyword_mask(RF_KEYWORDS, token.upper) & (rf_dialect_bit(dialect) << 32)) != 0
+}
+
+// MySQL can use a clause keyword as the first word of an expression.
+// The previous modifier or comma distinguishes it from a query tail.
+priv fn st_mysql_item_word(t: Vec<Token>, select: u64, at: u64, end: u64, dialect: str) -> bool {
+    dialect_family(dialect) == "mysql" && t[select].word("SELECT") && at > select &&
+        (t[at - 1].text == "," || st_modifier_prefix(t, select + 1, end, dialect) == at)
+}
+
+// MySQL falls back to a local variable for words that cannot be
+// column names, including digit-and-underscore spellings such as _1.
+priv fn st_mysql_variable(token: Token, dialect: str) -> bool {
+    dialect_family(dialect) == "mysql" && token.kind == "word" &&
+        (st_reserved(token, dialect) || (token.text.contains("_") && !rf_naked_name(token.text, dialect)))
 }
 
 priv fn st_table_name(t: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, str) {
-    let i = std.num.min(qualified_end(t, start), end)
+    if start >= end { return (start, "") }
+    let i = st_qualified_end(t, start, end, dialect)
+    if (dialect_family(dialect) is "databricks" | "hive" | "sqlite" | "duckdb") {
+        if i == start && (st_string_identifier(t[start], dialect) ||
+            (dialect == "duckdb" && fmt_plain_string(t[start]))) { i += 1 }
+        while i > start && i + 1 < end && t[i].text == "." && (t[i + 1].ident() ||
+            st_string_identifier(t[i + 1], dialect) || (dialect == "duckdb" && fmt_plain_string(t[i + 1]))) {
+            i += 2
+        }
+    }
     if i == start { return (i, "") }
     let name = unquote(t[i - 1].text)
     if dialect == "bigquery" {
@@ -307,35 +829,283 @@ priv fn st_table_name(t: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64
     (i, move name)
 }
 
-priv fn st_join_modifier(t: Token) -> bool {
+priv fn st_join_modifier(t: Token, dialect: str, bare: bool) -> bool {
+    if t.word("NATURAL") && lint_natural_alias(dialect) { return false }
+    if dialect == "clickhouse" {
+        // SQLFluff reads GLOBAL immediately before a bare JOIN as an alias.
+        if bare && t.word("GLOBAL") { return false }
+        if val_click_strictness(t.upper) || t.word("PASTE") { return true }
+    }
     t.upper is "NATURAL" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "INNER" | "SEMI" | "ANTI" |
         "CROSS" | "ASOF" | "GLOBAL"
 }
 
-priv fn st_sources(t: Vec<Token>, start: u64, end: u64, nesting: u64, dialect: str, mut sources: Vec<StSource>) {
+// These grammars give both sides of a grouped join their own FROM
+// elements. Others wrap a table expression and its JOIN clauses together.
+priv fn st_nested_from(dialect: str) -> bool {
+    dialect_family(dialect) is "clickhouse" | "snowflake" | "databricks" | "hive"
+}
+
+// VALUES can open a whole query or just the first source of a joined
+// table. Preserve the latter's JOINs even under redundant parentheses.
+priv fn st_table_query(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end { return false }
+    if t[start].upper is "VALUE" | "VALUES" { return am_values_query(t, start, end, dialect) }
+    st_query_word(t[start], dialect)
+}
+
+// T-SQL permits a single JOIN after an unaliased table expression
+// inside a table expression. A second, independent JOIN or an alias
+// on the left instead requires a group of FROM elements.
+priv fn st_mssql_join_expression(t: Vec<Token>, open: u64, close: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mssql" || open + 1 >= close || close >= t.len() { return false }
+    // The left slot accepts another joined table or a derived query.
+    // A parenthesized bare table or alias needs a FROM element.
+    if t[open + 1].text == "(" {
+        let left = matching_paren(t, open + 1)
+        if left >= close || open + 2 >= left || t[open + 1].depth >= 64 { return false }
+        let groups = st_outer_groups(t, open + 2, left)
+        if !st_table_query(t, open + 2 + groups, left - groups, dialect) &&
+            !(t[open + 2].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") &&
+            !st_mssql_join_expression(t, open + 1, left, dialect) { return false }
+    }
+    let p = ValParser { t: t.view_of()[..close], i: open + 1, sql: "", dialect, lint_extensions: true }
+    if am_values_end(t, p.i, close, dialect) is .Some(after) {
+        p.i = after
+    } else {
+        let .Ok(left) = try val_factor(mut p) else { return false }
+        if left.alias.is_some() { return false }
+    }
+    if (val_join_head(mut p) ?? .None).is_none() { return false }
+    let predicate = false
+    for i in p.i..close {
+        if t[i].depth != t[open + 1].depth || t[i - 1].text == "." { continue }
+        if t[i].word("ON") { predicate = true }
+        if predicate && (t[i].upper is "JOIN" | "APPLY") { return false }
+    }
+    true
+}
+
+// A FROM element can add a single pair of brackets around a T-SQL
+// joined table before giving the result an alias.
+priv fn st_mssql_join_element(t: Vec<Token>, open: u64, close: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mssql" { return false }
+    if open + 1 < close && t[open + 1].text == "(" && matching_paren(t, open + 1) + 1 == close {
+        return st_mssql_join_expression(t, open + 1, close - 1, dialect)
+    }
+    st_mssql_join_expression(t, open, close, dialect)
+}
+
+// A table expression can occur inside brackets of its own and again
+// inside a bracketed FROM element. In T-SQL the innermost pair around
+// a joined table is already part of the table expression.
+priv fn st_table_layers(t: Vec<Token>, open: u64, close: u64, layers: u64, dialect: str) -> Option<u64> {
+    if layers == 0 || dialect == "generic" || st_nested_from(dialect) { return .None }
+    let start = open + layers
+    let end = close + 1 - layers
+    if start >= end { return .None }
+    if al_object_end(t, start, end, dialect) == end { return .Some(layers) }
+    if st_mssql_join_expression(t, start - 1, end, dialect) { return .Some(layers - 1) }
+    .None
+}
+
+// An extra pair can enclose a bare table expression. A joined or
+// aliased FROM element has a different role in a bracketed target.
+priv fn st_bracketed_table(t: Vec<Token>, open: u64, close: u64, dialect: str) -> bool {
+    if open + 1 >= close || close >= t.len() { return false }
+    let first = open + 1
+    if t[first].text == "(" {
+        if first + 1 >= close || matching_paren(t, first) + 1 != close { return false }
+        // Another pair around a query still belongs to the same table
+        // expression. An alias or adjacent JOIN ends that nesting.
+        let groups = st_outer_groups(t, first + 1, close - 1)
+        return st_table_query(t, first + 1 + groups, close - 1 - groups, dialect) ||
+            st_mssql_join_expression(t, first, close - 1, dialect)
+    }
+    let after = al_object_end(t, first, close, dialect)
+    after == close || (after > first && after < close && t[after].text == "(" && matching_paren(t, after) + 1 == close)
+}
+
+// A bracketed JOIN target can contain a FROM element followed by
+// joins, or wrap another such target. Strip only the redundant layers
+// so aliases, wildcard names and subquery anchors use the same element.
+priv fn st_join_element(t: Vec<Token>, open: u64, close: u64, dialect: str) -> u64 {
+    let at = open
+    let stop = close
+    while at + 1 < stop && t[at].text == "(" && t[at + 1].text == "(" {
+        let inner = matching_paren(t, at + 1)
+        if inner >= stop || at + 2 >= inner || st_bracketed_table(t, at + 1, inner, dialect) ||
+            st_table_query(t, at + 2, inner, dialect) || st_mssql_join_expression(t, at + 1, inner, dialect) { break }
+        let layers = st_outer_groups(t, at, stop + 1)
+        if layers == 0 || at + layers >= stop { break }
+        at += layers
+        if t[at].text != "(" { break }
+        stop = matching_paren(t, at)
+    }
+    at
+}
+
+// In ((a) JOIN b ...) the first element is the raw "(a)". In
+// ((a) x JOIN b ...) it is named x, even inside further brackets.
+priv fn st_bracketed_head(t: Vec<Token>, first: u64, stop: u64, dialect: str) -> bool {
+    if first >= stop || t[first].text != "(" { return false }
+    let inner = matching_paren(t, first)
+    if inner >= stop || inner + 1 >= stop || !st_bracketed_table(t, first, inner, dialect) { return false }
+    let p = ValParser { t: t.view_of()[..stop], sql: "", i: inner + 1, dialect, lint_extensions: true }
+    (val_join_head(mut p) ?? .None).is_some()
+}
+
+// Wildcard expansion looks up an unaliased table by its raw text.
+// Nested FROM grammars descend through joined groups, stopping at
+// a bracketed table. Others retain the first bracketed JOIN element.
+priv fn st_raw_join_head(t: Vec<Token>, open: u64, close: u64, dialect: str) -> bool {
+    if !st_nested_from(dialect) { return t[st_join_element(t, open, close, dialect)].text == "(" }
+    let layers = st_outer_groups(t, open, close + 1)
+    st_bracketed_head(t, open + layers, close + 1 - layers, dialect)
+}
+
+// ST09 sees through a nested FROM, but a bracketed table wrapped
+// inside a second bracketed element has no inferred alias.
+priv fn st_anonymous_group(t: Vec<Token>, source: StSource, end: u64, dialect: str) -> bool {
+    if dialect == "generic" || st_nested_from(dialect) { return false }
+    let start = source.start
+    let close = source.close
+    // The outermost group owns all complete pairs around the same body.
+    if start > 0 && t[start - 1].text == "(" && close + 1 < t.len() && t[close + 1].text == ")" { return false }
+    let layers = st_outer_groups(t, start, close + 1)
+    let first = start + layers
+    if layers == 0 || first >= close + 1 - layers { return false }
+    if al_rf_anonymous_target(t, first, al_object_end(t, first, close + 1 - layers, dialect), dialect) { return true }
+    if st_bracketed_head(t, first, close + 1 - layers, dialect) {
+        return al_bracketed_member(t, first, close + 1 - layers, end, dialect)
+    }
+    if source.join || layers < 2 { return false }
+    let .Some(pairs) = st_table_layers(t, start, close, layers, dialect) else { return false }
+    pairs >= 2 && !al_bracketed_member(t, start + pairs, close + 1 - pairs, end, dialect)
+}
+
+// Redundant parentheses around a JOIN target expose the enclosed
+// elements. A T-SQL joined table can itself fill the table slot.
+priv fn st_wrapped_target(t: Vec<Token>, source: StSource, dialect: str) -> bool {
+    if t[source.start].text == "{" && source.close < source.constraint { return true }
+    if !source.grouped_join { return false }
+    if st_nested_from(dialect) { return true }
+    source.join && dialect != "generic" && st_join_element(t, source.start, source.close, dialect) != source.start
+}
+
+priv fn st_table_arguments(t: Vec<Token>, source: StSource) -> Option<(u64, u64)> {
+    if source.close >= source.constraint || t[source.start].text == "(" { return .None }
+    let open = qualified_end(t, source.start)
+    if open >= source.close || t[open].text != "(" { return .None }
+    .Some((open + 1, source.close))
+}
+
+// The ASOF match predicate follows the right factor and precedes any
+// ON or USING clause. It stays attached to the join when a factor moves.
+priv fn st_match_condition(t: Vec<Token>, source: StSource) -> Option<Span> {
+    let at = source.end
+    if !source.join || at + 3 >= source.constraint || !t[at].word("MATCH_CONDITION") ||
+        t[at + 1].text != "(" || matching_paren(t, at + 1) + 1 != source.constraint { return .None }
+    .Some(Span { start: at + 2, end: source.constraint - 1 })
+}
+
+// A contextual join hint can fill a free alias slot. Resolve it only
+// after a complete factor, never after a previous join condition.
+priv fn st_join_alias(t: Vec<Token>, first: u64, at: u64, dialect: str) -> bool {
+    let factor = st_source(t, first, at, first, false, false, dialect)
+    !factor.aliased && factor.end == at && factor.constraint == at
+}
+
+priv fn st_sources(
+    t: Vec<Token>, start: u64, end: u64, nesting: u64, dialect: str, mut sources: Vec<StSource>,
+    enclosing_order: Option<u64> = .None
+) {
     if start >= end || nesting > 64 { return }
     let depth = t[start].depth
     let root = start
     let first = start
     let outer = false
+    let escape: Option<Span> = .None
+    let rows = start
+    let condition = start
     for i in start..=end {
+        // ODBC braces do not affect token depth. Consume the complete
+        // factor before testing for the next outer JOIN or predicate.
+        if i == first && i < end {
+            escape = lint_odbc_source(t, i, end, dialect)
+            rows = am_values_end(t, first, end, dialect) ?? first
+            condition = first
+        }
+        if i < rows || i < condition { continue }
+        if escape is .Some(body) && i <= body.end { continue }
+        // A final operand such as LEFT cannot modify the next join.
+        // Conversely QUALIFY cannot hide the JOIN that follows it.
+        if i > first && i < end && t[i].depth == depth && t[i].word("ON") &&
+            !(t[i - 1].upper is "." | "AS") {
+            condition = am_condition_end(t, i, end, dialect)
+            continue
+        }
         if i < end && (t[i].depth != depth || !(t[i].upper is "," | "JOIN" | "STRAIGHT_JOIN" | "APPLY")) {
             continue
         }
+        if i < end && t[i].text != "," && (i == first ||
+            (i > condition && am_operand_position(t, i) && !am_join_after_as(t, i, dialect) &&
+                (rows <= first || am_join_floor(t, first, rows, i, dialect) != i)) ||
+            (i + 1 < end && t[i + 1].text == ".")) { continue }
         let boundary = i
         let next_outer = false
         if i < end && t[i].text != "," {
-            while boundary > first && st_join_modifier(t[boundary - 1]) {
+            if lint_mssql_join_prefix(t, first, i, dialect) is .Some(head) && head >= condition {
+                boundary = head
+                next_outer = am_side(t[head].upper)
+            } else if boundary > first + 1 && boundary > condition &&
+                val_join_hint(ValParser { t: t.view_of()[..end], i: i - 1, dialect, sql: "" }) &&
+                !am_operand_position(t, i - 1) && !st_join_alias(t, first, i - 1, dialect) {
+                boundary -= 1
+            }
+            let filter_join = false
+            let floor = std.num.max(condition, am_join_floor(t, first, rows, i, dialect))
+            while boundary > first + 1 && boundary > floor && st_join_modifier(t[boundary - 1], dialect, boundary == i) &&
+                (boundary - 1 == floor || !am_operand_position(t, boundary - 1) || am_join_after_as(t, boundary - 1, dialect)) {
+                let word = t[boundary - 1]
+                if dialect != "generic" && ((boundary == i && am_bare_alias(word, dialect)) ||
+                    (boundary < i && am_join_prefix_alias(t, boundary - 1, i, dialect))) &&
+                    st_join_alias(t, first, boundary - 1, dialect) { break }
                 boundary -= 1
                 if t[boundary].upper is "LEFT" | "RIGHT" | "FULL" { next_outer = true }
-                if t[boundary].upper is "SEMI" | "ANTI" { next_outer = false }
+                if t[boundary].upper is "SEMI" | "ANTI" { filter_join = true }
             }
-            if i > first && (t[i - 1].upper is "SEMI" | "ANTI") { next_outer = false }
+            if filter_join { next_outer = false }
         }
         if first < boundary {
-            let source = st_source(t, first, boundary, root, outer, nesting > 0, dialect)
-            if t[source.start].text == "(" && !source.derived && source.close < boundary {
-                st_sources(t, source.start + 1, source.close, nesting + 1, dialect, mut sources)
+            let source = st_source(t, first, boundary, root, outer, nesting > 0, dialect, escape, rows)
+            if root == start { source.order_root = enclosing_order ?? root }
+            if escape is .Some(body) {
+                st_sources(t, body.start, body.end, nesting + 1, dialect, mut sources, .Some(source.order_root))
+            } else if t[source.start].text == "(" && !source.derived && source.close < boundary {
+                // Parentheses do not hide the order of visible aliases.
+                // USING still binds to the first join of its own group.
+                let mssql = dialect_family(dialect) == "mssql"
+                let order: Option<u64> = if (!source.aliased || mssql) && dialect != "generic" {
+                    .Some(source.order_root)
+                } else { .None }
+                let inner = sources.len()
+                st_sources(t, source.start + 1, source.close, nesting + 1, dialect, mut sources, order)
+                // Parentheses can just as easily wrap a single relation,
+                // including a table function with a scalar subquery.
+                source.grouped_join = sources.view_of()[inner..].any { child => child.join }
+                // A T-SQL alias on a joined table replaces its first
+                // reference in ST09.
+                let unnamed = st_anonymous_group(t, source, end, dialect)
+                if unnamed || (mssql && source.aliased &&
+                    (!source.grouped_join || st_mssql_join_element(t, source.start, source.close, dialect))) {
+                    let head = source.start + 1
+                    while head < source.close && t[head].text == "(" { head += 1 }
+                    for child in inner..sources.len() {
+                        if sources[child].start > head || sources[child].join { break }
+                        sources[child].order_visible = false
+                    }
+                }
             }
             sources.push(move source)
         }
@@ -345,42 +1115,85 @@ priv fn st_sources(t: Vec<Token>, start: u64, end: u64, nesting: u64, dialect: s
     }
 }
 
-priv fn st_source(t: Vec<Token>, first: u64, limit: u64, root: u64, outer: bool, nested: bool, dialect: str) -> StSource {
+priv fn st_source(
+    t: Vec<Token>, first: u64, limit: u64, root: u64, outer: bool, nested: bool, dialect: str,
+    escape: Option<Span> = .None, rows: u64 = 0
+) -> StSource {
     let start = first
-    if start + 1 < limit && (t[start].upper is "LATERAL" | "ONLY") { start += 1 }
+    if start + 1 < limit && !(t[start + 1].upper is "ON" | "USING" | "AS") &&
+        (val_lateral_prefix(t.view_of()[..limit], start, dialect) ||
+            (t[start].word("ONLY") && (dialect_family(dialect) is "generic" | "postgres" | "redshift" | "duckdb"))) {
+        start += 1
+    }
     let constraint = limit
-    for i in start + 1..limit {
-        if t[i].depth == t[start].depth && (t[i].upper is "ON" | "USING") {
-            constraint = i
-            break
-        }
+    let last = if escape is .Some(body) { body.end } else { start }
+    for i in last + 1..limit {
+        if t[i].depth != t[start].depth || !(t[i].upper is "ON" | "USING") { continue }
+        // A qualified name or explicit alias may itself end in USING.
+        // T-SQL also admits an implicit alias immediately before ON.
+        if t[i - 1].text == "." || (t[i - 1].word("AS") && am_operand_position(t, i)) { continue }
+        if t[i].word("USING") && dialect_family(dialect) == "mssql" &&
+            i + 1 < limit && (t[i + 1].upper is "ON" | "USING") { continue }
+        constraint = i
+        break
     }
     let source = StSource {
-        root, start, close: limit, end: start, constraint, limit,
+        root, order_root: root, start, close: limit, end: start, constraint, limit,
         join: first != root, outer, nested,
     }
+    // Preserve the row boundary recognized with JOIN in view. A
+    // truncated VALUES LEFT OUTER can otherwise expose LEFT as a
+    // table qualifier even though it was the scalar row expression.
+    let inline: Option<u64> = if rows > start && rows <= constraint { .Some(rows) }
+        else { am_values_end(t, start, constraint, dialect) }
     let i = start
-    if t[start].text == "(" {
+    if escape is .Some(body) {
+        source.close = body.end
+        i = body.end + 1
+    } else if t[start].text == "(" {
         source.close = std.num.min(matching_paren(t, start), constraint)
-        source.derived = start + 1 < source.close && (t[start + 1].upper is "SELECT" | "FROM" | "WITH" | "VALUES" | "TABLE")
+        source.derived = start + 1 < source.close &&
+            (st_table_query(t, start + 1, source.close, dialect) || t[start + 1].word("TABLE"))
+        if start + 1 < source.close && t[start + 1].text == "(" {
+            // ( (SELECT ...) UNION ... ) owns the entire set, whereas the
+            // first parenthesized SELECT of a join group is its own factor.
+            let next = matching_paren(t, start + 1) + 1
+            source.derived = st_set_at(t, next, source.close, dialect)
+        }
         i = std.num.min(source.close + 1, constraint)
+    } else if inline is .Some(after) {
+        i = after
+        if t[i - 1].text == ")" { source.close = i - 1 }
+        source.values_alias = am_values_standalone(dialect)
+        // A label inside VALUES leaves the external table name free.
+        // Only the second label can be the target of a join reference.
+        if source.values_alias && i + 1 < constraint {
+            let label = al_rf_values_table_alias(t, i, t.len(), dialect)
+            if label > i && label < constraint {
+                source.values_alias = false
+                i = label
+            }
+        }
     } else {
         let (name_end, table) = st_table_name(t, start, constraint, dialect)
         i = name_end
         if i > start {
-            if i < constraint && t[i].text == "(" {
-                // A table with arguments keeps its name, except when the
-                // dialect parses it as a dedicated table factor.
-                if start == first && !t[start].word("TABLE") &&
-                    !(t[start].word("UNNEST") && (dialect is "generic" | "postgres" | "bigquery")) {
+            let hint = al_rf_mssql_hint_end(t, i, constraint, dialect)
+            if i < constraint && t[i].text == "(" && hint == i {
+                // A function in FROM is not a table reference. A named
+                // dialect needs an explicit alias before we can qualify
+                // join keys or order its references against other sources.
+                if dialect == "generic" && start == first && !(t[start].upper is "TABLE" | "UNNEST") {
                     source.table = table.clone()
                     source.name = source.table.clone()
                 }
                 source.close = std.num.min(matching_paren(t, i), constraint)
                 i = std.num.min(source.close + 1, constraint)
-            } else {
+                if dialect_family(dialect) == "mssql" { i = al_rf_schema_end(t, start, i, constraint, dialect) }
+            } else if dialect == "generic" || i > start + 1 || !st_bare_function(t[start], dialect) {
                 source.table = table.clone()
                 source.name = source.table.clone()
+                if dialect_family(dialect) == "mssql" { i = al_rf_mssql_hints(t, i, constraint, dialect).end }
             }
         }
     }
@@ -388,13 +1201,42 @@ priv fn st_source(t: Vec<Token>, first: u64, limit: u64, root: u64, outer: bool,
     if i + 1 < constraint && (t[i].upper is "AT" | "BEFORE") && t[i + 1].text == "(" {
         i = std.num.min(matching_paren(t, i + 1) + 1, constraint)
     }
-    if i < constraint && t[i].word("AS") { i += 1 }
+    if i + 1 < constraint && t[i].word("WITH") && t[i + 1].word("ORDINALITY") { i += 2 }
+    if am_pair(t, i, constraint, "WITH", "OFFSET") {
+        if dialect == "redshift" && t[start].word("UNNEST") { i += 2 }
+        if dialect == "bigquery" && al_rf_offset_alias(t, i + 2, constraint, dialect).is_some() {
+            source.offset_alias = true
+            i += 2
+        }
+    }
+    if i + 1 < constraint && (t[i].upper is "PARTITION" | "SUBPARTITION") && t[i + 1].text == "(" {
+        i = std.num.min(matching_paren(t, i + 1) + 1, constraint)
+    }
+    if dialect_family(dialect) == "mssql" && i + 1 < constraint && t[i].text == "." &&
+        fmt_plain_string(t[i + 1]) { i += 1 }
+    let explicit = i < constraint && t[i].word("AS") && !(dialect == "databricks" && i + 1 == constraint)
+    if explicit { i += 1 }
     let index_hint = i + 1 < constraint && (t[i].upper is "USE" | "FORCE" | "IGNORE") &&
         (t[i + 1].upper is "INDEX" | "KEY")
-    if i < constraint && t[i].ident() && !index_hint &&
-        !(t[i].upper is "WITH" | "PIVOT" | "UNPIVOT" | "SAMPLE" | "TABLESAMPLE") {
-        source.name = unquote(t[i].text)
+    let asof_condition = !explicit && i + 1 < constraint && t[i].word("MATCH_CONDITION") &&
+        t[i + 1].text == "(" && (dialect_family(dialect) is "snowflake" | "databricks")
+    if i < constraint && (t[i].ident() || (dialect != "generic" && fmt_plain_string(t[i]))) &&
+        !index_hint && !asof_condition &&
+        (explicit || (!(t[i].upper is "WITH" | "PIVOT" | "UNPIVOT" | "SAMPLE" | "TABLESAMPLE") &&
+            !(dialect != "generic" && lint_transform_at(t, i, constraint)))) {
+        source.name = if dialect == "snowflake" && t[i].kind == "string" { t[i].text.clone() } else { unquote(t[i].text) }
+        source.aliased = true
         i += 1
+    }
+    // Without another alias, T-SQL parses USING (x, y) as a name and
+    // column list. A following ON still belongs to this joined source.
+    if !source.aliased && i == constraint && i + 1 < limit && t[i].word("USING") &&
+        t[i + 1].text == "(" && dialect_family(dialect) == "mssql" &&
+        !st_mssql_closed_element(t, start, constraint, dialect) {
+        source.name = t[i].text.clone()
+        source.aliased = true
+        i += 1
+        source.constraint = std.num.min(matching_paren(t, i) + 1, limit)
     }
     source.end = i
     move source

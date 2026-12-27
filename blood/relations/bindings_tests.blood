@@ -71,6 +71,37 @@ test "BigQuery unquoted numeric project and hyphenated table names retain the fu
     assert ctx.scopes[0].relations[0].alias == .Some("o")
 }
 
+test "BigQuery numeric table components end before a spaced or commented alias" {
+    for (from, name, tail) in [
+        ("tbl-1 t", "tbl-1", "tbl-1"), ("t-1/* spaced */t", "t-1", "t-1"),
+        ("proj.25events.logs t", "proj.25events.logs", "logs"), ("proj.25.3 t", "proj.25.3", "3"),
+        ("proj.25events t", "proj.25events", "25events"), ("proj.ds.25events t", "proj.ds.25events", "25events"),
+        ("proj.ds.t-23 t", "proj.ds.t-23", "t-23"),
+    ] {
+        let sql = "SELECT 'λ' AS note, t.x FROM $from"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == [name.clone()]
+        let ctx = query_test_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.len() == 1 && ctx.table_aliases.lookup("t") == .Some(name.clone())
+        assert query_source_flow(ctx, name, "x", "x")
+        let source = ctx.node_index.get(node_id("table", name))?
+        let at = sql.find(from)? + name.len() - tail.len()
+        assert ctx.nodes[source].name_spans == [Span { start: at, end: at + tail.len() }]
+        let doc = "SELECT 'α'; /* source */ $sql"
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: doc.clone() }, 0)
+        let tables = result.nodes.filter { n => n.node_type == "table" }
+        assert !result.summary.has_errors && tables.len() == 1 && tables[0].qualified_name == .Some(name.clone())
+        let offset = doc.find(from)? + name.len() - tail.len()
+        assert tables[0].name_spans == [Span { start: offset, end: offset + tail.len() }]
+    }
+    let joined = "SELECT a.x AS l, b.x AS r FROM proj.25events.logs a JOIN proj.25.3 b ON a.x = b.x"
+    assert extract_tables(parse_sql_with_dialect(joined, "bigquery")?) == ["proj.25events.logs", "proj.25.3"]
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, joined)
+    assert query_source_flow(ctx, "proj.25events.logs", "x", "l") && query_source_flow(ctx, "proj.25.3", "x", "r")
+    assert (try parse_sql_with_dialect("SELECT * FROM tbl-1t", "bigquery")).is_err()
+}
+
 test "BigQuery backtick paths are fully qualified before schema defaults are applied" {
     let schema = SchemaMetadata {
         default_catalog: .Some("project"), default_schema: .Some("dataset")
@@ -259,11 +290,19 @@ test "relation spans use the source scanner across backslash and doubled apostro
             assert result.issues.is_empty() && result.summary.table_count == 1
             assert result.nodes.any { node => node.node_type == "table" && node.name_spans.is_empty() }
         }
+        // BigQuery reads adjacent quotes as separate literal chunks and
+        // requires whitespace or a comment between the two tokens.
+        let doubled = "SELECT 'one''s' AS a FROM tbl t"
+        if dialect == "bigquery" {
+            let .Err(error) = try parse_sql_with_dialect(doubled, dialect) else { assert false; return }
+            assert error.message.contains("whitespace or a comment between literals")
+        }
         for text in [
             r"SELECT 'one\'s' AS a, 'two\'s' AS b FROM tbl t",
-            r"SELECT 'one''s' AS a FROM tbl t",
+            if dialect == "bigquery" { "SELECT 'one' 's' AS a FROM tbl t" } else { doubled },
             r"SELECT tbl.id, 'child\'s' FROM tbl",
         ] {
+            assert extract_tables(parse_sql_with_dialect(text, dialect)?) == ["tbl"]
             let result = analyze_at(AnalyzeRequest { sql: text.clone(), dialect: dialect.clone() }, 0)
             let start = text.find("tbl")?
             assert result.issues.is_empty() && result.summary.table_count == 1

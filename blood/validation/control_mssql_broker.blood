@@ -1,0 +1,151 @@
+namespace flowscope
+
+// These verbs are not reserved. A procedure argument, transaction
+// name or implicit alias can take precedence over a new statement.
+priv fn val_mssql_broker_start(p: ValParser, slot: ValMssqlBoundary) -> bool {
+    if val_matches(p, "SEND") {
+        return !(slot is .Projection | .Table) && val_next_is(p, "ON") && val_at(p.t, p.i + 2) == "CONVERSATION"
+    }
+    if !val_matches(p, "RECEIVE") { return slot == .Statement && val_next_is(p, "CONVERSATION") }
+    if val_next(p) is "" | ";" | "END" | "ELSE" | "," | ")" { return false }
+    if slot == .Statement { return true }
+    let next = val_next(p)
+    if next.starts_with("@") || (next is "*" | "." | "TOP" | "+" | "-" | "~") { return true }
+    let item = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if val_kind(item, "number") {
+        if slot == .Transaction { return (try val_mssql_integer(mut item)).is_err() }
+        return slot != .Argument || next.starts_with("0X")
+    }
+    if val_kind(item, "quoted") { return slot is .Argument | .Transaction }
+    if val_kind(item, "string") { return slot != .Projection }
+    if slot == .Table && (next is "LEFT" | "RIGHT") { return false }
+    val_mssql_source_reserved(next) && !val_mssql_reserved_operand(item)
+}
+
+// Service Broker names the initiating service as an identifier and the
+// target as a string. Variables can stand in for either one.
+priv fn val_mssql_begin_dialog(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    let _ = val_take(mut p, "CONVERSATION")
+    val_mssql_broker_variable(mut p)?
+    val_need(mut p, "FROM")?
+    val_need(mut p, "SERVICE")?
+    val_mssql_ident_or_variable(mut p)?
+    val_need(mut p, "TO")?
+    val_need(mut p, "SERVICE")?
+    val_mssql_string_arg(mut p)?
+    if val_take(mut p, ",") { val_mssql_string_arg(mut p)? }
+    if val_pair(mut p, "ON", "CONTRACT") { val_mssql_ident_or_variable(mut p)? }
+    if !val_take(mut p, "WITH") { return }
+    let related = false
+    let lifetime = false
+    let encryption = false
+    loop {
+        if !encryption && val_take(mut p, "ENCRYPTION") {
+            encryption = true
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else {
+            if !lifetime && val_take(mut p, "LIFETIME") { lifetime = true }
+            else if !related && (val_take(mut p, "RELATED_CONVERSATION") ||
+                val_take(mut p, "RELATED_CONVERSATION_GROUP")) { related = true }
+            else { fail val_expected(p, "a distinct dialog option") }
+            val_need(mut p, "=")?
+            val_mssql_command_value(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_broker_variable(mut p: ValParser) fails { ValError } {
+    if !val_key(p).starts_with("@") { fail val_expected(p, "local variable") }
+    p.i += 1
+}
+
+priv fn val_mssql_conversation_timer(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    val_need(mut p, "TIMER")?
+    val_need(mut p, "(")?
+    val_mssql_command_value(mut p)?
+    val_need(mut p, ")")?
+    val_need(mut p, "TIMEOUT")?
+    val_need(mut p, "=")?
+    val_mssql_command_value(mut p)?
+}
+
+priv fn val_mssql_send(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "ON")?
+    val_need(mut p, "CONVERSATION")?
+    if !val_next_is(p, "SELECT") && val_take(mut p, "(") {
+        val_mssql_command_value(mut p)?
+        while val_take(mut p, ",") { val_mssql_command_value(mut p)? }
+        val_need(mut p, ")")?
+    } else if val_key(p).starts_with("@") && val_next_is(p, "(") {
+        // A body immediately after a handle is not a function call.
+        p.i += 1
+    } else { val_mssql_command_value(mut p)? }
+    if val_pair(mut p, "MESSAGE", "TYPE") { val_mssql_ident_or_variable(mut p)? }
+    if !val_next_is(p, "SELECT") && val_take(mut p, "(") {
+        val_mssql_command_value(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_receive_item(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "*") || val_mssql_star(mut p)? { return }
+    // RECEIVE allows output variable assignments but no alias = expr.
+    if val_key(p).starts_with("@") {
+        let start = p.i
+        p.i += 1
+        if val_mssql_compound_assignment(mut p) || val_take(mut p, "=") {
+            val_mssql_command_value(mut p)?
+            return
+        }
+        p.i = start
+    }
+    val_mssql_command_value(mut p)?
+    val_alias(mut p, false)?
+}
+
+// Start at RECEIVE or GET, including inside WAITFOR. Return half-open
+// token ranges for the queue, projection and TOP expression. The INTO
+// index identifies the table variable. WAITFOR owns its closing bracket.
+priv fn val_mssql_queue(mut p: ValParser) -> (Span, Option<Span>, Option<u64>, Option<Span>) fails { ValError } {
+    let items: Option<Span> = .None
+    let into: Option<u64> = .None
+    let top: Option<Span> = .None
+    let receive = val_take(mut p, "RECEIVE")
+    if receive {
+        if val_take(mut p, "TOP") {
+            val_need(mut p, "(")?
+            let first = p.i
+            val_mssql_command_value(mut p)?
+            top = .Some(Span { start: first, end: p.i })
+            val_need(mut p, ")")?
+        }
+        let first = p.i
+        val_mssql_receive_item(mut p)?
+        while val_take(mut p, ",") { val_mssql_receive_item(mut p)? }
+        items = .Some(Span { start: first, end: p.i })
+    } else {
+        val_need(mut p, "GET")?
+        val_need(mut p, "CONVERSATION")?
+        val_need(mut p, "GROUP")?
+        val_mssql_broker_variable(mut p)?
+    }
+    val_need(mut p, "FROM")?
+    let start = p.i
+    val_mssql_object_name(mut p)?
+    let queue = Span { start, end: p.i }
+    if receive && val_take(mut p, "INTO") {
+        into = .Some(p.i)
+        val_mssql_broker_variable(mut p)?
+    }
+    if receive && val_take(mut p, "WHERE") {
+        if !val_take(mut p, "CONVERSATION_HANDLE") { val_need(mut p, "CONVERSATION_GROUP_ID")? }
+        val_need(mut p, "=")?
+        val_mssql_string_arg(mut p)?
+    }
+    (queue, items, into, top)
+}

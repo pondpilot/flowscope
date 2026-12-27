@@ -1,0 +1,79 @@
+namespace flowscope
+
+// Walk projection items with the expression parser. An equality inside
+// CASE, a subquery, or a predicate is not the alias operator. Use the
+// same lint grammar here and when checking the complete right side.
+priv fn tq_projection_items(doc: LintInput, first: u64, limit: u64, visit: (u64, u64) -> ()) {
+    let p = ValParser {
+        t: doc.tokens.view_of()[..limit], sql: doc.sql, dialect: doc.dialect, i: first, lint_extensions: true,
+    }
+    while p.i < limit {
+        let start = p.i
+        if (try val_projection_item(mut p)).is_err() { break }
+        visit(start, p.i)
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn tq_prefer_as(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback { return }
+    let t = doc.tokens
+    for i in 0..t.len() {
+        if !t[i].word("SELECT") { continue }
+        let first = query_projection_start(t, i + 1, t.len(), doc.dialect)
+        tq_projection_items(doc, first, t.len()) { start, end =>
+            if tq_assignment_alias(doc, start, end) {
+                let issue = Issue {
+                    code: "LINT_TQ_004", severity: "info", span: .Some(t[start + 1].span()),
+                    message: "Use ANSI-style `AS` aliasing instead of `alias = expression`.",
+                    autofix: tq_as_fix(doc, start, end),
+                }
+                issues.push(move issue)
+            }
+        }
+    }
+}
+
+// T-SQL allows a smaller set of names before = than after AS. Quoting
+// admits reserved words and names starting with @ or #. A quantified
+// comparison or an expression with its own trailing alias is not this form.
+priv fn tq_assignment_alias(doc: LintInput, start: u64, end: u64) -> bool {
+    let t = doc.tokens
+    if start + 2 >= end || t[start + 1].text != "=" || (t[start + 2].upper is "ANY" | "ALL" | "SOME") {
+        return false
+    }
+    let name = t[start]
+    if name.kind == "word" {
+        if !rf_naked_name(name.text, "mssql") ||
+            (rf_keyword_mask(RF_KEYWORDS, name.upper) & (rf_dialect_bit("mssql") << 32)) != 0 { return false }
+    } else if name.kind != "quoted" && !name.text.starts_with("'") { return false }
+    let p = ValParser {
+        t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start + 2, lint_extensions: true,
+    }
+    (try val_expr(mut p)).is_ok() && p.i == end
+}
+
+priv fn tq_as_fix(doc: LintInput, start: u64, end: u64) -> Option<IssueAutofix> {
+    let t = doc.tokens
+    let alias = t[start]
+    let op = t[start + 1]
+    let span = st_span(t, start, end)
+    let before = doc.sql[alias.end..op.start]
+    // Moving a comment on the alias side of the operator can swallow the
+    // comma or reorder comments. Keep the finding but decline that edit.
+    if !before.trim().is_empty() || !lint_is_literal(doc, span) ||
+        fix_has_templates(doc.sql[span.start..span.end]) { return .None }
+    let value = t[start + 2].start
+    let after = doc.sql[op.end..value]
+    let comment = !after.trim().is_empty()
+    if comment {
+        // Only the first space run or line ending belongs to the operator.
+        // Keep indentation before the comment and any following trivia.
+        value = lt_skip_inline(doc.sql, op.end)
+        if value == op.end { value = lint_after_newline(doc.sql, op.end) }
+    }
+    let left = if comment || after.is_empty() { " " } else { after.clone() }
+    let right = if before.is_empty() { " " } else { before.clone() }
+    let replacement = "${doc.sql[value..span.end]}${left}AS${right}${alias.text}"
+    .Some(IssueAutofix { applicability: "safe", edits: [st_edit(span, move replacement)] })
+}

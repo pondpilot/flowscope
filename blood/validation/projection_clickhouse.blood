@@ -1,0 +1,174 @@
+namespace flowscope
+
+// The unqualified matcher is a keyword. After a dot ClickHouse checks the
+// final identifier's value, including its case, against the name COLUMNS.
+priv fn val_click_columns_name(t: [Token], name: u64) -> bool {
+    if name >= t.len() || val_at(t, name + 1) != "(" { return false }
+    if name == 0 || t[name - 1].text != "." { return t[name].word("COLUMNS") }
+    t[name].text == "COLUMNS" || t[name].kind == "quoted" && unquote(t[name].text) == "COLUMNS"
+}
+
+// Only a single regexp or a list of compound identifiers is a matcher.
+// No expression parsing here, so trying an ordinary invocation on failure
+// cannot reparse nested expressions or leave expression state behind.
+priv fn val_click_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_kind(p, "string") { p.i += 1 }
+    else {
+        loop {
+            val_click_identifier(mut p)?
+            while val_take(mut p, ".") {
+                if val_key(p) is "@" | ":" | "^" { p.i += 1 }
+                val_click_identifier(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_click_columns_call(mut p: ValParser, name: u64) fails { ValError } {
+    let open = p.i
+    if (try val_click_columns(mut p)) is .Err(error) {
+        // COLUMNS(1) is a regular function. A parameterized qualifier
+        // is legal only for the matcher, never for a function name.
+        let i = name
+        while i >= 2 && p.t[i - 1].text == "." {
+            if p.t[i - 2].text == "}" { fail error }
+            if !p.t[i - 2].ident() { break }
+            i -= 2
+        }
+        p.i = open
+        val_arguments(mut p)?
+        return
+    }
+    val_click_transformers(mut p)?
+}
+
+// Column transformers can repeat in any order. OPTIMIZE DEDUPLICATE BY
+// uses the same grammar with only EXCEPT enabled.
+priv fn val_click_transformers(mut p: ValParser, except_only: bool = false) fails { ValError } {
+    loop {
+        if val_matches(p, "EXCEPT") {
+            if val_next_is(p, "(") && val_except_query(p) { break }
+            p.i += 1
+            let _ = val_take(mut p, "STRICT")
+            let group = val_take(mut p, "(")
+            if val_kind(p, "string") { p.i += 1 }
+            else {
+                val_click_identifier(mut p)?
+                while group && val_take(mut p, ",") { val_click_identifier(mut p)? }
+            }
+            if group { val_need(mut p, ")")? }
+        } else if !except_only && val_take(mut p, "REPLACE") {
+            let _ = val_take(mut p, "STRICT")
+            let group = val_take(mut p, "(")
+            loop {
+                val_expr(mut p)?
+                val_need(mut p, "AS")?
+                if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "a replacement name") }
+                p.i += 1
+                if !group || !val_take(mut p, ",") { break }
+            }
+            if group { val_need(mut p, ")")? }
+        } else if !except_only && val_take(mut p, "APPLY") { val_click_apply(mut p)? }
+        else { break }
+    }
+}
+
+// APPLY takes a function, optionally with parameters, or a single-input
+// lambda. The outer parentheses also permit a string prefix for the names.
+priv fn val_click_apply(mut p: ValParser) fails { ValError } {
+    let group = val_take(mut p, "(")
+    let arrow = val_identifier_lambda_arrow(p.t, p.i, true)
+    if arrow < p.t.len() {
+        if val_matches(p, "(") {
+            for i in p.i + 1..arrow - 1 {
+                if p.t[i].text == "," && i + 2 < arrow { fail val_expected(p, "a single lambda parameter") }
+            }
+            if arrow == p.i + 2 { fail val_expected(p, "a single lambda parameter") }
+        }
+        p.i = arrow + 1
+        val_subexpr(mut p, 1)?
+    } else {
+        if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "an expression") }
+        let lambda = p.t[p.i].text == "lambda" && val_next_is(p, "(")
+        p.i += 1
+        if lambda {
+            val_need(mut p, "(")?
+            if p.i >= p.t.len() || p.t[p.i].text != "tuple" { fail val_expected(p, "a lambda parameter tuple") }
+            p.i += 1
+            val_need(mut p, "(")?
+            if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "a single lambda parameter") }
+            val_name(mut p)?
+            val_need(mut p, ")")?
+            val_need(mut p, ",")?
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        } else if val_take(mut p, "(") { let _ = val_argument_list(mut p)? }
+    }
+    if group {
+        if val_take(mut p, ",") { val_query_string(mut p)? }
+        val_need(mut p, ")")?
+    }
+}
+
+// Explicit AS and quoted names bypass this list. ClickHouse shares its
+// implicit label exclusions between projections and table expressions.
+priv fn val_click_alias_reserved(p: ValParser, table: bool) -> bool {
+    let key = val_key(p)
+    if key == "COMMENT" && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string" { return true }
+    if key == "LOCAL" { return val_click_local_join(p) }
+    if table && key == "SELECT" { return val_click_from_select(p) }
+    key is "ALL" | "ANTI" | "ANY" | "ARRAY" | "ASOF" | "BETWEEN" | "CROSS" | "PASTE" | "FETCH" |
+        "FINAL" | "FORMAT" | "FROM" | "FULL" | "GLOBAL" | "GROUP" | "HAVING" | "ILIKE" | "INNER" |
+        "INTO" | "JOIN" | "LEFT" | "LIKE" | "LIMIT" | "NATURAL" | "NOT" | "OFFSET" | "ON" |
+        "ONLY" | "ORDER" | "PARALLEL" | "PREWHERE" | "RIGHT" | "SAMPLE" | "SEMI" | "SETTINGS" |
+        "SHUFFLE" | "SIMILAR" | "STREAM" | "UNION" | "USING" | "WHERE" | "WINDOW" | "QUALIFY" |
+        "WITH" | "INTERSECT" | "EXCEPT" | "ELSE"
+}
+
+// SELECT is a legal alias unless it starts the projection of a FROM-first
+// query. A following join, ON or USING keeps it inside the source list.
+priv fn val_click_from_select(p: ValParser) -> bool {
+    if val_next(p) is "ON" | "USING" | "," | "SELECT" { return false }
+    let next = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if (val_click_join(mut next) ?? .None).is_some() { return false }
+    let i = p.i
+    let from = false
+    while i > 0 {
+        i -= 1
+        if p.t[i].depth < p.t[p.i].depth { break }
+        if p.t[i].depth > p.t[p.i].depth { continue }
+        if p.t[i].upper is ";" | "UNION" | "INTERSECT" | "EXCEPT" | "|>" { break }
+        if from && p.t[i].word("SELECT") { return false }
+        if p.t[i].word("FROM") { from = true }
+    }
+    from
+}
+
+// An identifier named FROM can stand alone but requires AS for an alias.
+// This applies to quoted identifiers and redundant parentheses as well.
+priv fn val_click_from_name(t: [Token], first: u64, end: u64) -> bool {
+    let lo = first
+    let hi = end
+    // Unary plus has no node in the native syntax tree.
+    while lo < hi {
+        if t[lo].text == "+" { lo += 1; continue }
+        if hi <= lo + 2 || t[lo].text != "(" || t[hi - 1].text != ")" { break }
+        lo += 1
+        hi -= 1
+    }
+    hi == lo + 1 && (t[lo].word("FROM") ||
+        t[lo].kind == "quoted" && std.text.eq_ignore_ascii_case(unquote(t[lo].text), "FROM"))
+}
+
+// ClickHouse accepts a trailing comma after a select expression. Once
+// that expression has an alias the comma introduces another expression.
+priv fn val_click_projection_item(mut p: ValParser) -> bool fails { ValError } {
+    let first = p.i
+    if val_argument_expr(mut p)? || !val_matches(p, "AS") && val_click_from_name(p.t, first, p.i) { return false }
+    let end = p.i
+    if !val_lint_scalar_fields(mut p, first) { val_alias(mut p, false)? }
+    p.i != end
+}

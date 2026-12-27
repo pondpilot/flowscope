@@ -1,0 +1,173 @@
+namespace flowscope
+
+// A Spark FROM-first query shares one input across multiple SELECT, MAP
+// or REDUCE bodies. Each has its own filter, ordering and paging. Spark
+// combines their results by position like UNION ALL.
+priv struct QuerySparkFrom {
+    priv tables: u64
+    priv views: u64
+    priv bodies: Vec<(u64, QuerySelect)>
+}
+
+priv fn query_spark_parts(t: Vec<Token>, start: u64, end: u64) -> Option<QuerySparkFrom> {
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, dialect: "sparksql", sql: "" }
+    if (try val_tables(mut p)).is_err() { return .None }
+    let tables = p.i
+    if (try val_lateral_views(mut p)).is_err() { return .None }
+    let views = p.i
+    let bodies: Vec<(u64, QuerySelect)> = []
+    while val_key(p) is "SELECT" | "MAP" | "REDUCE" {
+        let head = p.i
+        let .Ok((script, stop)) = try val_spark_from_body(mut p) else { return .None }
+        if p.i <= head { return .None }
+        let parts = if script is .Some(transform) {
+            let first = if t[head].word("SELECT") { head + 1 } else { head }
+            let projection = QueryRange { start: first, end: transform.end }
+            let selection = if transform.end < stop { QueryRange { start: transform.end + 1, end: stop } }
+                else { QueryRange {} }
+            QuerySelect { projection, script, selection }
+        } else { query_select_parts(t, head, stop, "sparksql") }
+        let tail = ValParser { t: p.t[..p.i], i: stop, dialect: "sparksql", sql: "" }
+        if val_pair(mut tail, "ORDER", "BY") && (try val_order_list(mut tail)).is_ok() {
+            parts.ordering = QueryRange { start: stop + 2, end: tail.i }
+        }
+        parts.paging = QueryRange { start: tail.i, end: p.i }
+        bodies.push((head, move parts))
+    }
+    if bodies.is_empty() || p.i != end { return .None }
+    .Some(QuerySparkFrom { tables, views, bodies })
+}
+
+priv fn query_spark_from(mut ctx: Context, t: Vec<Token>, start: u64, input: QuerySparkFrom,
+                         target: Option<str>, relation: bool, assigned: Vec<str>) {
+    push_scope(mut ctx)
+    analyze_from(mut ctx, t, start + 1, input.tables, target)
+    if input.tables < input.views { rel_lateral_views(mut ctx, t, input.tables, input.views) }
+    let offset = ctx.query_columns.len()
+    let positions = assigned.clone()
+    for i in 0..input.bodies.len() {
+        // A shared FROM retains its source bindings across projections.
+        // Each body contributes to the same sequence of output positions.
+        if i > 0 { ctx.scopes[ctx.scopes.len() - 1].projection_slots.clear() }
+        let (head, parts) = input.bodies[i]
+        query_select_clauses(mut ctx, t, head, parts, target, [], positions)
+        if i == 0 && relation && positions.is_empty() && input.bodies.len() > 1 && ctx.query_columns.len() > offset {
+            let width = ctx.query_columns.len() - offset
+            if (input.bodies.all { body => query_projection_width(t, body.1, "sparksql") == width }) {
+                positions = query_output_names(ctx, offset)
+            }
+        }
+    }
+    pop_scope(mut ctx)
+}
+
+// A pipe sees the script's result or the combined projection, without
+// access to discarded columns from the shared FROM list.
+priv fn query_spark_pipe_input(t: Vec<Token>, start: u64, end: u64) -> bool {
+    if !t[start].word("FROM") { return query_spark_transform(t, start, end).is_some() }
+    let .Some(input) = query_spark_parts(t, start, end) else { return false }
+    input.bodies.len() > 1 || input.bodies[0].1.script.is_some()
+}
+
+// The same names can be scalar functions. Leave those to the ordinary
+// expression visitor, including TRANSFORM(array, lambda).
+priv fn query_spark_transform(t: Vec<Token>, start: u64, end: u64) -> Option<ValTransform> {
+    if start >= end || end > t.len() { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect: "sparksql", sql: "" }
+    if val_take(mut p, "SELECT") {
+        if !val_transform_start(p) { return .None }
+    } else if !(val_key(p) is "MAP" | "REDUCE") { return .None }
+    if (try val_query_transform(mut p)) is .Ok(script) { return .Some(script) }
+    .None
+}
+
+// Spark scripts without an output schema emit key and value strings.
+// The grammar owns the boundaries of nested types and column comments.
+priv fn query_script_fields(t: Vec<Token>, script: ValTransform) -> Vec<ColumnSchema> {
+    let outputs = script.outputs
+    if outputs.start == outputs.end {
+        return [ColumnSchema { name: "key", data_type: .Some("TEXT") },
+                ColumnSchema { name: "value", data_type: .Some("TEXT") }]
+    }
+    let first = outputs.start
+    if first > 0 && t[first - 1].text == "(" { first -= 1 }
+    let p = ValParser { t: t.view_of()[..script.end], i: first, dialect: "sparksql", sql: "" }
+    let fields: Vec<ColumnSchema> = []
+    let parsed = try val_transform_outputs(mut p) { at, kind =>
+        let name = expr_identifier_name(t, at, "sparksql")
+        let ty = if kind.start == kind.end { "TEXT" }
+            else { normalize_schema_type(format_data_type(t, kind.start, kind.end, "sparksql")) }
+        fields.push(ColumnSchema { name, data_type: .Some(ty) })
+    }
+    if parsed.is_err() { return [] }
+    fields
+}
+
+priv fn query_script_star(ctx: Context, t: Vec<Token>, item: ProjectionItem, end: u64,
+                          mut refs: Vec<ColumnRef>, mut sources: Vec<str>) {
+    if ctx.scopes.is_empty() { return }
+    let scope = ctx.scopes[ctx.scopes.len() - 1]
+    let qualifier = wildcard_qualifier(t, item.start, item.end, "sparksql")
+    if qualifier.is_none() && t[item.start].text != "*" { return }
+    let excluded = projection_exclusions(ctx.reg, t, item.end, end)
+    for i in column_instances(scope) {
+        if qualifier is .Some(name) && rel_range_instance(ctx, scope, name) != .Some(i) { continue }
+        let relation = scope.relations[i]
+        let fields = projection_table_fields(ctx, relation)
+        if fields.is_empty() { sources.push(relation.id.clone()) }
+        for field in fields {
+            if !excluded.contains(normalize_identifier(ctx.reg, field.name)) { refs.push(rel_column_ref(relation, field.name)) }
+        }
+    }
+}
+
+// A script can reorder, combine or discard any input. Bind each input
+// once, including scalar subqueries. Every declared output can depend on
+// any of them. A star without a schema contributes its actual table.
+priv fn query_script(mut ctx: Context, t: Vec<Token>, start: u64, script: ValTransform,
+                     target: Option<str>, positions: Vec<str>) {
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    let sources: Vec<str> = []
+    let i = script.inputs.start
+    while i < script.inputs.end {
+        let stop = projection_item_end(t, i, script.inputs.end, "sparksql")
+        if stop <= i { break }
+        if ctx.column_lineage {
+            let item = projection_item(t, i, stop, "sparksql")
+            let refs: Vec<ColumnRef> = []
+            if item.wildcard { query_script_star(ctx, t, item, stop, mut refs, mut sources) }
+            else { refs = column_refs_with_warning(mut ctx, t, item.start, item.end) }
+            for reference in column_expand_refs(ctx, move refs) {
+                let resolved = column_match(ctx, reference, false)
+                column_report(mut ctx, reference, resolved)
+                if resolved is .Bound(owner) {
+                    let (source, _) = column_bound_source(mut ctx, owner, reference)
+                    sources.push(move source)
+                }
+            }
+        }
+        for query in rel_expression_queries(t, i, stop, "sparksql") {
+            let relation = rel_derived_query(mut ctx, t, query.start, query.end, .None, false)
+            if relation.columns.is_empty() { sources.push(relation.id.clone()) }
+            for column in relation.columns { sources.push(column.node_id.clone()) }
+            if !ctx.column_lineage && sink is .Some(id) { column_flow(mut ctx, relation.id, id, .None, true) }
+        }
+        i = stop + 1
+    }
+    if !ctx.column_lineage { return }
+    let fields = query_script_fields(t, script)
+    if fields.len() > 65536 / (1 + sources.len()) {
+        rel_best_effort_issue(mut ctx, "Script transformation")
+        return
+    }
+    let expression = projection_spark_expression(t, start, script.end, fields.len() * (2 + sources.len()))
+    for j in 0..fields.len() {
+        let name = if j < positions.len() { positions[j].clone() }
+            else { normalize_identifier(ctx.reg, fields[j].name) }
+        let data_type = fields[j].data_type.clone()
+        let node_id = column_output_node(mut ctx, sink, name, expression, data_type, .None)
+        if sources.is_empty() { column_row_sources(mut ctx, node_id, expression, true) }
+        for source in sources { column_flow(mut ctx, source, node_id, expression, true) }
+        if positions.is_empty() { ctx.query_columns.push(OutputColumn { name, node_id, data_type }) }
+    }
+}

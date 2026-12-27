@@ -1,0 +1,48 @@
+namespace flowscope
+
+test "Endpoint syntax separates TCP and HTTP transports from payload options" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE ENDPOINT ep AUTHORIZATION dbo STATE=STARTED, AFFINITY=ADMIN AS TCP (LISTENER_PORT=5022, LISTENER_IP=(10.0.0.1:10.0.0.8)) FOR DATABASE_MIRRORING (ROLE=ALL, AUTHENTICATION=WINDOWS NEGOTIATE CERTIFICATE c, ENCRYPTION=REQUIRED ALGORITHM AES)",
+            "ALTER ENDPOINT ep AS TCP (LISTENER_IP=('::1'))",
+            "ALTER ENDPOINT ep FOR SERVICE_BROKER (MESSAGE_FORWARDING=ENABLED, MESSAGE_FORWARD_SIZE=20)",
+            "CREATE ENDPOINT ep AS TCP (LISTENER_PORT=4022) FOR DATA_MIRRORING (ENCRYPTION=SUPPORTED, ROLE=PARTNER)",
+            "ALTER ENDPOINT ep FOR DATA_MIRRORING (ROLE=WITNESS)",
+            "ALTER ENDPOINT ep STATE=STOPPED",
+            "CREATE ENDPOINT ep AS TCP (LISTENER_IP=ALL, LISTENER_PORT=1024) FOR TSQL ()",
+            "DROP ENDPOINT ep",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE ENDPOINT ep STATE=STOPPED",
+            "ALTER ENDPOINT ep STATE=STOPPED, STATE=DISABLED",
+            "CREATE ENDPOINT ep AS TCP (LISTENER_PORT=1023) FOR TSQL ()",
+            "ALTER ENDPOINT ep AS TCP (LISTENER_PORT=32768)",
+            "ALTER ENDPOINT ep AS TCP (LISTENER_IP=(127.0.1))",
+            "ALTER ENDPOINT ep AS TCP (LISTENER_IP=(1.2.3.4.5))",
+            "ALTER ENDPOINT ep AS TCP (LISTENER_IP=(12 3.4.5.6))",
+            "ALTER ENDPOINT ep AS HTTP (LISTENER_PORT=5022)",
+            "ALTER ENDPOINT ep FOR DATABASE_MIRRORING (ENCRYPTION=SUPPORTED)",
+            "ALTER ENDPOINT ep FOR DATA_MIRRORING (ENCRYPTION=SUPPORTED)",
+            "ALTER ENDPOINT ep FOR DATA_MIRRORING (ROLE=ALL, MESSAGE_FORWARDING=ENABLED)",
+            "ALTER ENDPOINT ep FOR SERVICE_BROKER (ROLE=ALL)",
+            "ALTER ENDPOINT ep FOR TSQL (MESSAGE_FORWARD_SIZE=1)",
+            "ALTER ENDPOINT ep FOR SERVICE_BROKER (ENCRYPTION=DISABLED ALGORITHM AES)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SOAP methods have independent name, schema and result format options" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE ENDPOINT ep AS HTTP (PATH='/tools', PORTS=(CLEAR,SSL), AUTHENTICATION=(BASIC,NTLM), SSL_PORT=443) FOR SOAP (WEBMETHOD 'ns'.'list' (NAME='dbo.list', FORMAT=ROWSETS_ONLY), WSDL=DEFAULT, SESSIONS=ENABLED, SESSION_TIMEOUT=NEVER)",
+            "ALTER ENDPOINT ep FOR SOAP (DROP WEBMETHOD 'foo', ADD WEBMETHOD 'bar' (NAME='dbo.bar', SCHEMA=NONE))",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER ENDPOINT ep AS HTTP (AUTH_REALM='')",
+            "ALTER ENDPOINT ep AS HTTP (PORTS=(SSL, SSL))",
+            "ALTER ENDPOINT ep FOR SOAP (WEBMETHOD 'x' (FORMAT=XML))",
+            "ALTER ENDPOINT ep FOR SOAP (WEBMETHOD 'x' (NAME='a', NAME='b'))",
+            "ALTER ENDPOINT ep FOR SOAP (WSDL=NONE, WSDL=DEFAULT)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

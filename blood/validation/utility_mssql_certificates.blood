@@ -1,0 +1,95 @@
+namespace flowscope
+
+priv fn val_mssql_file_literal(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FILE")?
+    val_need(mut p, "=")?
+    val_mssql_literal_string(mut p, "a file name")?
+}
+
+priv fn val_mssql_password_literal(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "PASSWORD")?
+    val_need(mut p, "=")?
+    val_mssql_literal_string(mut p, "a password literal")?
+}
+
+// CREATE, ALTER and BACKUP CERTIFICATE share the same private key
+// options. Each may occur once, in any order.
+priv fn val_mssql_private_key(mut p: ValParser, file_allowed: bool = true) fails { ValError } {
+    val_need(mut p, "PRIVATE")?
+    val_need(mut p, "KEY")?
+    val_need(mut p, "(")?
+    let file = false
+    let encrypt = false
+    let decrypt = false
+    loop {
+        if file_allowed && !file && val_matches(p, "FILE") {
+            file = true
+            val_mssql_file_literal(mut p)?
+        } else {
+            if !encrypt && val_take(mut p, "ENCRYPTION") { encrypt = true }
+            else if !decrypt && val_take(mut p, "DECRYPTION") { decrypt = true }
+            else { fail val_expected(p, "a distinct private key option") }
+            val_need(mut p, "BY")?
+            val_mssql_password_literal(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_backup_key(mut p: ValParser, backup: bool) fails { ValError } {
+    if backup && val_take(mut p, "CERTIFICATE") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "TO")?
+        val_mssql_file_literal(mut p)?
+        if val_take(mut p, "WITH") { val_mssql_private_key(mut p)? }
+        return
+    }
+    let service = val_take(mut p, "SERVICE")
+    val_need(mut p, "MASTER")?
+    val_need(mut p, "KEY")?
+    val_need(mut p, val_choice(backup, "TO", "FROM"))?
+    val_mssql_file_literal(mut p)?
+    if !backup {
+        val_need(mut p, "DECRYPTION")?
+        val_need(mut p, "BY")?
+        val_mssql_password_literal(mut p)?
+    }
+    if backup || !service {
+        val_need(mut p, "ENCRYPTION")?
+        val_need(mut p, "BY")?
+        val_mssql_password_literal(mut p)?
+    }
+    if !backup { let _ = val_take(mut p, "FORCE") }
+}
+
+// Only a named certificate or key can take a further WITH clause.
+priv fn val_mssql_encryptor(mut p: ValParser) -> bool fails { ValError } {
+    if val_matches(p, "PASSWORD") { val_mssql_password_literal(mut p)?; return false }
+    if !val_take(mut p, "CERTIFICATE") {
+        if !val_take(mut p, "ASYMMETRIC") { val_need(mut p, "SYMMETRIC")? }
+        val_need(mut p, "KEY")?
+    }
+    val_mssql_source_ident(mut p)?
+    true
+}
+
+priv fn val_mssql_signature(mut p: ValParser) fails { ValError } {
+    let add = val_matches(p, "ADD")
+    p.i += 1
+    let _ = val_take(mut p, "COUNTER")
+    val_need(mut p, "SIGNATURE")?
+    val_need(mut p, val_choice(add, "TO", "FROM"))?
+    if val_next_is(p, "::") && (val_key(p) is "OBJECT" | "ASSEMBLY" | "DATABASE") { p.i += 2 }
+    val_mssql_object_name(mut p)?
+    val_need(mut p, "BY")?
+    loop {
+        if val_mssql_encryptor(mut p)? && val_take(mut p, "WITH") {
+            if val_take(mut p, "SIGNATURE") {
+                val_need(mut p, "=")?
+                val_mssql_binary(mut p, true)?
+            } else { val_mssql_password_literal(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}

@@ -1,0 +1,122 @@
+namespace flowscope
+
+test "GoogleSQL hint and version visitors select only the value expressions" {
+    let sql = "FROM t @2 @{hash=1, proto.mode=@a, partition=(SELECT 1 FROM s), v=[1,2]} AT (ts => @ts, x => f(1, 2)) a"
+    let t = lex(sql, "bigquery")
+    let p = ValParser { t: t.view_of(), i: 2, sql: "", dialect: "bigquery" }
+    let parts: Vec<Span> = []
+    assert val_bigquery_visit_hint(mut p, { span => parts.push(span) })?
+    assert val_bigquery_hint_end(t, 2) == p.i && val_key(p) == "AT"
+    assert val_bigquery_at_version(mut p, { span => parts.push(span) })?
+    assert val_key(p) == "A" && p.level == 0
+    let values: Vec<str> = []
+    for part in parts { values.push(sql[t[part.start].start..t[part.end - 1].end].clone()) }
+    assert values == ["1", "@a", "(SELECT 1 FROM s)", "[1,2]", "@ts", "f(1, 2)"]
+    assert !val_bigquery_hint(mut p)? && !val_bigquery_at_version(mut p, { _ => () })?
+    assert val_bigquery_hint_end(t, p.i) == p.i && p.i + 1 == t.len()
+}
+
+test "GoogleSQL hint counts and key lists have independent delimiters" {
+    for sql in ["@1", "@0xFF", "@ /*gap*/ 0001", "@99999999999999999999999999999",
+        "@ {x=1}", "@1@{x=1}", "@1 @{a.b=1, a.select='}', hash=TRUE, proto=2, PARTITION=3}",
+        "@{x=@name, y=@@u.v}", "@{x=ARRAY(SELECT x FROM src), y=STRUCT(1,2)}"] {
+        let t = lex(sql, "bigquery")
+        let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+        assert val_bigquery_hint(mut p)? && p.i == t.len()
+        assert val_bigquery_hint_end(t, 0) == t.len()
+    }
+    for sql in ["@name", "@@x", "@ select", "@", "@-1", "@.5", "@1e3", "@0x"] {
+        let t = lex(sql, "bigquery")
+        let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+        assert !val_bigquery_hint(mut p)? && p.i == 0 && val_bigquery_hint_end(t, 0) == 0
+    }
+    for sql in ["@{}", "@{x}", "@{x=}", "@{x=1,}", "@{x=>a}", "@{x=1 y=2}",
+        "@{a.b.c=1}", "@{a.=1}", "@{array=1}", "@{lookup=1}", "@{x=1"] {
+        let t = lex(sql, "bigquery")
+        let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+        assert (try val_bigquery_hint(mut p)).is_err()
+    }
+}
+
+test "GoogleSQL AT requires one or more named arguments" {
+    for sql in ["AT", "AT ()", "AT (x)", "AT (x=1)", "AT (x=>1,)", "AT (x=>)", "AT (a.b=>1)", "AT (hash=>1)"] {
+        let t = lex(sql, "bigquery")
+        let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+        assert (try val_bigquery_at_version(mut p, { _ => () })).is_err()
+    }
+}
+
+test "GoogleSQL prefix hints classify the following statement and respect script boundaries" {
+    for (sql, kind) in [
+        ("@1 SELECT x FROM t", "SELECT"),
+        ("@1 @{x=(SELECT @2 @{k=1} a FROM src)} SELECT 1 UNION @1 ALL SELECT 2", "UNION"),
+        ("@{x=1} WITH c AS (SELECT 1) SELECT * FROM c", "WITH"),
+        ("@1 INSERT INTO dst SELECT * FROM t", "INSERT"),
+        ("@1 UPDATE t SET x=1 WHERE true", "UPDATE"),
+        ("@1 CREATE TABLE dst AS SELECT @2 * FROM src", "CREATE_TABLE_AS"),
+        ("@1 SET x=1", "SET"), ("@1 BEGIN TRANSACTION", "TRANSACTION"), ("@1 CALL f()", "CALL"),
+    ] {
+        let stmts = parse_sql_with_dialect(sql, "bigquery")?
+        assert stmts.len() == 1 && stmts[0].kind == kind
+        assert val_statement_type(lex(sql, "bigquery"), "bigquery") == kind
+    }
+    let script = "BEGIN @1 SELECT 1; @{hash=1} UPDATE t SET x=2 WHERE TRUE; END"
+    assert (try parse_sql_with_dialect(script, "bigquery")).is_ok()
+    for input in ["@1 @2 SELECT 1", "@1 @{x=1} @2 SELECT 1", "@{x=1} @{y=1} SELECT 1",
+        "@1 DECLARE n INT64", "@1 IF TRUE THEN SELECT 1; END IF", "@1 BEGIN SELECT 1; END",
+        "@1 label: LOOP BREAK; END LOOP label", "@1 RETURN", "@1 RAISE USING MESSAGE='no'",
+        "WITH x AS (@1 SELECT 1) SELECT 1", "SELECT (@1 SELECT 1)"] {
+        assert (try parse_sql_with_dialect(input, "bigquery")).is_err()
+    }
+    assert (try parse_sql_with_dialect("@1 SELECT 1", "postgres")).is_err()
+}
+
+test "GoogleSQL hints attach to the selected clause or table" {
+    for sql in ["SELECT @1@x", "SELECT @1@@x", "SELECT @1'foo'", "SELECT @1+1", "SELECT @0XFF 1",
+        "SELECT @{a .2=0, b. 2e3=1} 1", "SELECT @1 1", "SELECT @ /* gap */ 1 @{hash=true} @name", "SELECT @1 @ x",
+        "SELECT @{a.b=1} DISTINCT AS STRUCT x,y FROM t", "SELECT @{k. 2=3} 1",
+        "SELECT x FROM t @1 AT (version=>'v1') AS s WHERE x>0",
+        "SELECT * FROM f(TABLE s) @{x=1} a", "SELECT * FROM UNNEST(arr) @1 AS a WITH OFFSET AS n",
+        "SELECT * FROM a LEFT OUTER HASH JOIN @{x=1} b USING(k)",
+        "SELECT * FROM a NATURAL LEFT LOOKUP JOIN @1 b", "SELECT * FROM a CROSS HASH JOIN @1 b",
+        "SELECT x FROM s GROUP @1 BY x ORDER @{k=2} BY x",
+        "SELECT sum(x) @1 OVER (PARTITION @1 BY k ORDER @{x=1} BY v) FROM t",
+        "SELECT f(x GROUP @1 BY k ORDER @1 BY y) FROM s", "SELECT CURRENT_TIMESTAMP() @1",
+        "SELECT TRIM(x) @1, FLOOR(x) @1 OVER (), DATE_ADD(t, INTERVAL 1 DAY) @1, SUBSTR(s, 1) @1",
+        "SELECT x FROM s UNION @1 DISTINCT SELECT y FROM t",
+        "FROM t |> JOIN @{x=1} u ON t.k=u.k |> SELECT @1 t.x |> ORDER @1 BY x",
+        "FROM t |> AGGREGATE count(*) GROUP @{k=1} AND ORDER BY x",
+        "FROM t |> CALL f(TABLE (src PARTITION @1 BY k ORDER @1 BY id)) @1 AS a PARTITION @1 BY k",
+        "SELECT x FROM t ASOF JOIN u ON t.k=u.k"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["SELECT @1foo", "SELECT @0x1foo", "SELECT @1_", "SELECT @{a..2=0} 1",
+        "SELECT @{x .2e-3=0} 1", "SELECT @1", "SELECT @1.5 x", "SELECT @-1 x", "SELECT @@1 x", "SELECT @{x=1,} x",
+        "SELECT x FROM t AS a @1", "SELECT x FROM (SELECT 1) @1", "SELECT x FROM t JOIN @1 ON TRUE",
+        "SELECT * FROM a LEFT ANTI JOIN b ON true", "SELECT * FROM a CROSS HASH JOIN b ON true",
+        "SELECT * FROM a OUTER APPLY b", "SELECT x FROM a RIGHT SEMI JOIN b ON true",
+        "SELECT x FROM s GROUP @1 x", "SELECT x FROM s ORDER @1 BY", "SELECT 1 UNION @1 SELECT 2",
+        "SELECT sum(x) OVER () @1", "SELECT x @1", "SELECT CAST(x AS INT64) @1",
+        "SELECT * FROM f(1) AT (x=>1)", "SELECT * FROM t AS a AT (x=>1)",
+        "FROM t |> EXTEND @1 x", "FROM t |> AGGREGATE @1 COUNT(*)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    for dialect in ["postgres", "sqlite", "trino", "sparksql"] {
+        assert (try parse_sql_with_dialect("SELECT x FROM s GROUP @1 BY x", dialect)).is_err()
+    }
+}
+
+test "GoogleSQL hinted predicates require a subquery" {
+    for expr in ["EXISTS @1 (SELECT x FROM s)", "NOT EXISTS @{k=1} (SELECT x FROM s)",
+        "x NOT IN @{k=1} (SELECT x FROM s)", "x IN @1 ((SELECT x FROM s))",
+        "x LIKE ANY @1 (SELECT y FROM s)", "x NOT LIKE SOME @1 (SELECT y FROM s)",
+        "x = ANY @1 (WITH s AS (SELECT 1) SELECT * FROM s)", "x <> ALL @1 (FROM s)",
+        "x > SOME @1 ((SELECT 1) UNION ALL SELECT 2)", "x IN UNNEST(a AS x, b AS y, mode=>'PAD')"] {
+        check_val_accept("SELECT $expr", "bigquery")
+    }
+    for expr in ["EXISTS @1 (x)", "x IN @1 UNNEST(a)", "x NOT IN @1 (1,2)", "x IN @1 ((SELECT 1),2)",
+        "x LIKE ANY @1 UNNEST(a)", "x LIKE SOME @1 (1)", "x = ANY @1 ((SELECT 1))",
+        "x = ANY @1 UNNEST(a)", "x <> ALL @1 (1,2)", "x IN UNNEST(a AS)"] {
+        assert (try parse_sql_with_dialect("SELECT $expr", "bigquery")).is_err()
+    }
+}

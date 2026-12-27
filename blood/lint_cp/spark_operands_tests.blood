@@ -1,0 +1,112 @@
+namespace flowscope
+
+test "Spark distinguishes a CTE query without AS from its column list" {
+    let query = "with a (select x as y from src) select y from a"
+    let columns = "with a (select,with) as (select x,y from src) select * from a"
+    assert cp_test_fixed(query, cp_object_issues(query, "databricks")?, "LINT_CP_001") ==
+        "WITH a (SELECT x AS y FROM src) SELECT y FROM a"
+    assert cp_test_alias_scope(query, "databricks", "column_aliases")? == query.replace("as y", "as Y")
+    assert cp_test_upper(columns, "databricks")? == "with A (SELECT,WITH) as (select X,Y from SRC) select * from A"
+}
+
+test "Spark fields stay case sensitive while Databricks dynamic names preserve static components" {
+    let pivot = "select * from t pivot(first(x).field as a for y in (1))"
+    for dialect in ["sparksql", "databricks"] {
+        assert cp_test_upper(pivot, dialect)? == "select * from T pivot(first(X).field as A for Y in (1))"
+    }
+    let paths = "select a.identifier('b').col, identifier(:ns).fn(x) from identifier(:ns).src"
+    assert cp_test_upper(paths, "databricks")? ==
+        "select A.identifier('b').COL, identifier(:ns).fn(X) from identifier(:ns).SRC"
+    assert cp_test_upper("select identifier(:ns).field", "sparksql")? == "select identifier(:ns).field"
+}
+
+test "Spark pattern predicates, their operands and calls have independent styles" {
+    let sql = "select x rlike p, d not regexp q, rlike(v, q) from s"
+    for dialect in ["databricks", "sparksql"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT x RLIKE p, d NOT REGEXP q, rlike(v, q) FROM s"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select X rlike P, D not regexp Q, rlike(V, Q) from S"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select x rlike p, d not regexp q, RLIKE(v, q) from s"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+}
+
+test "Spark keyword aliases do not consume the following clauses" {
+    for dialect in ["databricks", "sparksql"] {
+        let aliases = "select x insert from t insert"
+        assert cp_test_alias_scope(aliases, dialect, "column_aliases")? == "select x INSERT from t insert"
+        assert cp_test_alias_scope(aliases, dialect, "table_aliases")? == "select x insert from t INSERT"
+        let joined = "select x from src merge join t on x=y"
+        assert cp_test_alias_scope(joined, dialect, "table_aliases")? == joined.replace("merge", "MERGE")
+        let words = "select timestamp as of, version as of from t"
+        assert cp_test_upper(words, dialect)? == "select TIMESTAMP as OF, VERSION as OF from T"
+        assert cp_test_fixed(words, cp_object_issues(words, dialect)?, "LINT_CP_001") ==
+            "SELECT timestamp AS of, version AS of FROM t"
+    }
+    for clause in ["limit", "offset"] {
+        let label = "select 1 $clause"
+        assert cp_test_alias_scope(label, "sparksql", "column_aliases")? == label.replace(clause, upper(clause))
+    }
+    let limit = "select x from t limit 3"
+    assert cp_test_fixed(limit, cp_object_issues(limit, "sparksql")?, "LINT_CP_001") == "SELECT x FROM t LIMIT 3"
+}
+
+test "Databricks time travel recognizes table aliases after a literal or bare function" {
+    for value in ["current_timestamp", "'2024-02-01'"] {
+        let sql = "select * from t timestamp as of $value a where x>0"
+        let issues = cp_object_issues(sql, "databricks")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT * FROM t TIMESTAMP AS OF $value a WHERE x>0"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("current_timestamp", "CURRENT_TIMESTAMP")
+        assert cp_test_alias_scope(sql, "databricks", "table_aliases")? == sql.replace(" a where", " A where")
+    }
+    let version = "select * from t version as of 3 x"
+    assert cp_test_upper(version, "databricks")? == "select * from T version as of 3 X"
+}
+
+test "Spark table arguments and procedural queries differ from nested calls" {
+    for dialect in ["databricks", "sparksql"] {
+        let sql = "select * from f(table(select a,b from t))"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT * FROM f(TABLE(SELECT a,b FROM t))"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select * from F(table(select a,b from t))"
+        let star = "select a.* except (a.b) from a"
+        assert cp_test_fixed(star, cp_object_issues(star, dialect)?, "LINT_CP_001") == "SELECT a.* EXCEPT (a.b) FROM a"
+        let calls = "select f(where(x)), outer(x), view(a), join(x), recursive(x) from t"
+        assert cp_test_fixed(calls, cp_object_issues(calls, dialect)?, "LINT_CP_003") ==
+            "select F(WHERE(x)), OUTER(x), VIEW(a), JOIN(x), RECURSIVE(x) from t"
+        let lateral = "select * from t cross join lateral (values (null, true)) as s(a,b)"
+        let args = cp_object_issues(lateral, dialect)?
+        assert cp_test_fixed(lateral, args, "LINT_CP_003") == lateral.replace("lateral", "LATERAL")
+        assert cp_test_fixed(lateral, args, "LINT_CP_004") == lateral.replace("null, true", "NULL, TRUE")
+        assert cp_test_fixed(lateral, args, "LINT_CP_002") == "select * from T cross join lateral (VALUES (null, true)) as S(A,B)"
+    }
+    let body = "begin if x then values (1); else values (2); end if; end;"
+    assert cp_test_fixed(body, cp_object_issues(body, "databricks")?, "LINT_CP_001") ==
+        "BEGIN IF x THEN VALUES (1); ELSE VALUES (2); END IF; END;"
+}
+
+test "Spark nested argument aliases follow their enclosing clause" {
+    let arg = "values(x as label)"
+    let select = "select f($arg) from src"
+    let from = "select * from f($arg)"
+    assert cp_test_alias_scope(select, "databricks", "column_aliases")? == select.replace("label", "LABEL")
+    assert cp_test_alias_scope(from, "databricks", "table_aliases")? == from.replace("label", "LABEL")
+    let ordinary = "select (values (x, y)) from src"
+    let rows = "select * from (values (x, y)) as t(a, b)"
+    for dialect in ["databricks", "sparksql"] {
+        assert cp_test_upper(ordinary, dialect)? == "select (VALUES (X, Y)) from SRC"
+        for source in ["1 as t", "1 t", "x as t", "null t"] {
+            let scalar = "select * from values $source"
+            assert cp_test_alias_scope(scalar, dialect, "table_aliases")? == scalar.replace(" t", " T")
+        }
+        let unnamed = "select * from values col"
+        assert cp_test_upper_aliases(unnamed, dialect)?.is_empty()
+        assert cp_test_fixed(rows, cp_object_issues(rows, dialect)?, "LINT_CP_001") ==
+            "SELECT * FROM (VALUES (x, y)) AS t(a, b)"
+    }
+    let nested = "select * from t cross join lateral (with q as (select 1 as x) select x as y from q) as s"
+    assert cp_test_fixed(nested, cp_object_issues(nested, "databricks")?, "LINT_CP_003") ==
+        "select * from t cross join LATERAL (with q AS (select 1 as x) select x as y from q) as s"
+    let later = "select * from t cross join lateral (select a,b from src) as s"
+    assert cp_test_upper(later, "databricks")? == "select * from T cross join lateral (select A,B FROM SRC) as S"
+}

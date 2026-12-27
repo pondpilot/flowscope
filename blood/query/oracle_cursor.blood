@@ -1,0 +1,21 @@
+namespace flowscope
+
+// OPEN reads a query into a cursor, without returning a client result.
+// Each query receives its own SQL scope and retains its original offsets.
+priv fn query_oracle_open_parts(t: Vec<Token>) -> Vec<ParsedStatement> {
+    let parts: Vec<ParsedStatement> = []
+    // The same declaration can be opened many times. Its graph is
+    // shared and any unconditional OPEN makes the dependency definite.
+    let seen: Map<u64, u64> = []
+    for (range, conditional) in val_oracle_opens(t.view_of()) {
+        if seen.lookup(range.start) is .Some(index) {
+            if !conditional { parts[index].kind = "SCRIPT_INPUT" }
+            continue
+        }
+        seen.insert(range.start, parts.len())
+        let part = query_statement_part(t, range.start, range.end, "oracle", true)
+        if conditional { part.kind = "CONDITIONAL_INPUT" }
+        parts.push(move part)
+    }
+    move parts
+}

@@ -1,0 +1,94 @@
+namespace flowscope
+
+test "Doris and StarRocks keep physical table clauses separate from column declarations" {
+    for d in ["doris", "starrocks"] {
+        check_val_accept("CREATE TABLE t (id INT, x DOUBLE SUM DEFAULT '0', y HLL HLL_UNION) ENGINE=olap AGGREGATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ('replication_num'='1')", d)
+        check_val_accept("CREATE TABLE t (dt DATE, city STRING) DUPLICATE KEY(dt) PARTITION BY LIST(dt, city) (PARTITION p VALUES IN (('2020-02-01','NY'), ('2020-03-01','SF'))) DISTRIBUTED BY RANDOM", d)
+        check_val_accept("CREATE TABLE t (dt DATE) PARTITION BY RANGE(dt) (PARTITION p VALUES [('2020-01-01'), ('2020-02-01')), PARTITION other VALUES LESS THAN (MAXVALUE))", d)
+        check_val_accept("CREATE TABLE t (x ARRAY<INT>, y INT, INDEX ix(y) USING BITMAP) PRIMARY KEY(y) DISTRIBUTED BY HASH(y)", d)
+        check_val_error("CREATE TABLE t (x INT) DUPLICATE KEY()", d, "identifier, found: )")
+        check_val_error("CREATE TABLE t (x INT) DISTRIBUTED BY HASH(x) BUCKETS", d, "literal int, found: EOF")
+        check_val_error("CREATE TABLE t (x INT) PARTITION BY RANGE(x) (PARTITION p VALUES IN (1))", d, "(, found: IN")
+        check_val_error("CREATE TABLE t (x INT) PROPERTIES ('k'=)", d, "an expression, found: )")
+        let sql = "CREATE EXTERNAL TABLE sink ENGINE=hive PROPERTIES ('format'='orc') AS SELECT name FROM users"
+        let stmt = parse_sql_with_dialect(sql, d)?
+        assert stmt.len() == 1 && stmt[0].kind == "CREATE_TABLE_AS"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: d.clone() }, 0)
+        assert !result.summary.has_errors
+        assert result.nodes.any { n => n.label == "users" }
+        assert result.nodes.any { n => n.label == "sink" }
+    }
+    check_val_error("CREATE TABLE t (x INT) DUPLICATE KEY (x)", "mysql", "end of statement, found: DUPLICATE")
+}
+
+test "Doris and StarRocks partition generators validate the range and interval" {
+    check_val_accept("CREATE TABLE t (dt DATE) PARTITION BY RANGE(dt) (FROM ('2020-01-01') TO ('2020-02-01') INTERVAL 1 DAY)", "doris")
+    check_val_accept("CREATE TABLE t (dt DATE) AUTO PARTITION BY RANGE(date_trunc(dt,'day')) () DISTRIBUTED BY RANDOM", "doris")
+    check_val_accept("ALTER TABLE t MODIFY COLUMN dt COMMENT 'event time'", "doris")
+    check_val_accept("CREATE TABLE t (x ARRAY NOT NULL, n INT AS array_length(x)) DISTRIBUTED BY RANDOM", "starrocks")
+    check_val_accept("ALTER TABLE t PARTITION BY date_trunc('MONTH', dt) DISTRIBUTED BY HASH(id) BUCKETS 4", "starrocks")
+    check_val_accept("CREATE TABLE t (dt DATE) PARTITION BY RANGE(dt) (START ('2020') END ('2021') EVERY (INTERVAL 2 MONTH))", "starrocks")
+    check_val_error("CREATE TABLE t (dt DATE) PARTITION BY RANGE(dt) (START ('2020') END ('2021') EVERY (INTERVAL 1))", "starrocks", "a time unit")
+    check_val_error("ALTER TABLE t MODIFY COMMENT", "doris", "string literal")
+}
+
+test "materialized view refresh policies preserve the query boundary" {
+    check_val_accept("CREATE MATERIALIZED VIEW mv BUILD DEFERRED REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE STARTS '2025-01-01' AS SELECT * FROM t", "doris")
+    check_val_accept("CREATE MATERIALIZED VIEW mv REFRESH ASYNC EVERY (INTERVAL 1 DAY) AS SELECT * FROM t", "starrocks")
+    check_val_error("CREATE MATERIALIZED VIEW mv REFRESH AUTO ON SCHEDULE EVERY 5 AS SELECT 1", "doris", "a time unit")
+    check_val_error("CREATE MATERIALIZED VIEW mv BUILD IMMEDIATE", "doris", "AS, found: EOF")
+    check_val_accept("CREATE MATERIALIZED VIEW mv PARTITION BY (dt, city) DISTRIBUTED BY HASH(city) REFRESH DEFERRED ASYNC START ('2026-01-01') EVERY (INTERVAL 5 MINUTE) AS SELECT dt, city FROM t", "starrocks")
+    check_val_accept("CREATE MATERIALIZED VIEW mv REFRESH IMMEDIATE PARTITION BY dt AS SELECT dt FROM t", "starrocks")
+    check_val_accept("CREATE MATERIALIZED VIEW mv REFRESH DEFERRED MANUAL AS SELECT 1", "starrocks")
+    for invalid in ["REFRESH", "REFRESH MANUAL REFRESH SYNC", "REFRESH ASYNC EVERY ()",
+        "REFRESH DEFERRED START ()", "REFRESH ASYNC EVERY (INTERVAL 1)", "REFRESH MANUAL EVERY (INTERVAL 1 DAY)"] {
+        assert (try parse_sql_with_dialect("CREATE MATERIALIZED VIEW mv $invalid AS SELECT 1", "starrocks")).is_err()
+    }
+    for dialect in ["doris", "starrocks"] {
+        check_val_accept("ALTER TABLE db.old_name RENAME new_name", dialect)
+        check_val_error("ALTER TABLE t RENAME", dialect, "identifier, found: EOF")
+        check_val_error("CREATE TABLE t (x INT) REFRESH ASYNC", dialect, "end of statement")
+    }
+}
+
+test "Doris and StarRocks refresh different units of a materialized view" {
+    for tail in ["AUTO", "COMPLETE", "PARTITION p1", "PARTITION (p1, p2)", "PARTITIONS (p1, p2)"] {
+        check_utility("REFRESH MATERIALIZED VIEW db.mv $tail", "doris")?
+        assert (try parse_sql_with_dialect("REFRESH MATERIALIZED VIEW db.mv $tail", "starrocks")).is_err()
+    }
+    for tail in ["", "PARTITIONS()", "PARTITION", "PARTITIONS p1", "PARTITIONS(p1,)", "AUTO COMPLETE", "FORCE"] {
+        assert (try parse_sql_with_dialect("REFRESH MATERIALIZED VIEW db.mv $tail", "doris")).is_err()
+    }
+    check_utility("REFRESH MATERIALIZED VIEW db.mv PARTITION START ('a') END ('b') FORCE WITH SYNC MODE", "starrocks")?
+    check_utility("REFRESH MATERIALIZED VIEW db.mv", "starrocks")?
+    check_val_error("REFRESH MATERIALIZED VIEW db.mv WITH SYNC", "starrocks", "MODE, found: EOF")
+}
+
+test "StarRocks index options and view security are scoped by dialect" {
+    check_val_accept("CREATE INDEX ix ON articles (body) USING GIN (\"parser\"=\"english\") COMMENT 'indexed terms'", "starrocks")
+    check_val_accept("CREATE INDEX ix ON embeddings (vec) USING VECTOR ('dim'='8','index_type'='hnsw')", "starrocks")
+    check_val_accept("CREATE VIEW v (title) SECURITY NONE AS SELECT title FROM articles", "starrocks")
+    check_val_accept("CREATE VIEW v SECURITY INVOKER AS SELECT 1", "starrocks")
+    check_val_error("CREATE VIEW v SECURITY NONE AS SELECT 1", "mysql", "AS, found: SECURITY")
+    check_val_error("CREATE VIEW v SECURITY AS SELECT 1", "starrocks", "INVOKER, found: AS")
+    check_val_error("CREATE INDEX ix ON t (x) USING GIN ('parser'=)", "starrocks", "string literal")
+    for d in ["doris", "starrocks"] {
+        check_val_accept("DROP TABLE IF EXISTS db.t FORCE", d)
+        check_val_error("DROP VIEW v FORCE", d, "end of statement, found: FORCE")
+    }
+}
+
+test "broker loads validate each source, destination, mapping and property" {
+    for d in ["doris", "starrocks"] {
+        check_utility("LOAD LABEL db.job (DATA INFILE ('s3://bucket/a','s3://bucket/b') INTO TABLE target FORMAT AS 'parquet' (id, raw) SET (id=id+1), DATA INFILE ('s3://bucket/c') INTO TABLE other) WITH BROKER ('region'='eu') PROPERTIES ('timeout'='10')", d)?
+        check_utility("CREATE ROUTINE LOAD db.job ON log COLUMNS (ts, day=date(ts)) PROPERTIES ('format'='json') FROM KAFKA ('kafka_topic'='events')", d)?
+        check_utility("PAUSE ROUTINE LOAD FOR db.job", d)?
+        check_utility("RESUME ROUTINE LOAD FOR db.job", d)?
+        check_utility("STOP ROUTINE LOAD FOR db.job", d)?
+        check_val_error("LOAD LABEL job (DATA INFILE () INTO TABLE t) WITH BROKER ('a'='b')", d, "string literal")
+        check_val_error("LOAD LABEL db.job (DATA INFILE ('x') INTO t) WITH BROKER ('a'='b')", d, "TABLE, found: t")
+        check_val_error("CREATE ROUTINE LOAD job ON t COLUMNS (a=) FROM KAFKA ('a'='b')", d, "an expression")
+        check_val_error("CREATE ROUTINE LOAD job ON t FROM KAFKA ('a'=1)", d, "string literal")
+        check_val_error("RESUME ROUTINE LOAD job", d, "FOR, found: job")
+    }
+}

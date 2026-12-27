@@ -1,0 +1,56 @@
+namespace flowscope
+
+test "DuckDB PREPARE recognizes query and data-changing bodies" {
+    check_utility(r"PREPARE p AS INSERT INTO t SELECT $1; PREPARE u AS UPDATE t SET a=$1", "duckdb")?
+    check_utility(r"PREPARE p AS COPY (SELECT * FROM t WHERE id=$1) TO $2; PREPARE q AS TRUNCATE TABLE t", "duckdb")?
+    check_utility("PREPARE 'my query' AS SHOW TABLES; EXECUTE 'my query'; DEALLOCATE PREPARE 'my query'", "duckdb")?
+    check_utility("PREPARE p AS WITH rows AS (FROM t) SELECT * FROM rows; EXECUTE p()", "duckdb")?
+    check_val_error("PREPARE p AS DEALLOCATE q", "duckdb", "preparable statement, found: DEALLOCATE")
+    check_val_error("PREPARE p AS PREPARE q AS SELECT 42", "duckdb", "preparable statement, found: PREPARE")
+    check_val_error("PREPARE p AS UPDATE EXTENSIONS", "duckdb", "preparable statement, found: UPDATE")
+    check_val_error("PREPARE p AS COPY FROM DATABASE s TO d", "duckdb", "preparable statement, found: COPY")
+    check_val_error("PREPARE p AS CREATE TABLE t(a int)", "duckdb", "preparable statement, found: CREATE")
+    let head = "PREPARE p AS WITH src AS (SELECT 1 AS id) "
+    check_utility("${head}INSERT INTO t SELECT id FROM src", "duckdb")?
+    check_utility("${head}UPDATE t SET id=src.id FROM src", "duckdb")?
+    check_utility("${head}DELETE FROM t USING src WHERE t.id=src.id", "duckdb")?
+    check_val_error("${head}MERGE INTO t USING src ON TRUE WHEN MATCHED THEN DELETE", "duckdb", "preparable statement, found: MERGE")
+    check_val_error("DEALLOCATE ALL", "duckdb", "prepared statement name, found: ALL")
+    check_utility("DEALLOCATE ALL", "postgres")?
+}
+
+test "DuckDB bind parameters share a mode only within a prepared statement" {
+    check_utility(r"PREPARE q AS SELECT $1, ?, $2; PREPARE r AS SELECT $x, $y, $x", "duckdb")?
+    check_utility(r"PREPARE q AS SELECT $0_1, ?0_1; PREPARE save AS COPY t TO $0_1", "duckdb")?
+    check_utility(r#"PREPARE p AS SELECT $var, $"full name", '?', $$ $1 $$, $t$ $2 $t$"#, "duckdb")?
+    check_val_error(r"PREPARE q AS SELECT $1, $name", "duckdb", "Cannot mix named and positional parameters")
+    check_val_error(r"PREPARE q AS SELECT $name, ?", "duckdb", "Cannot mix named and positional parameters")
+    check_val_error(r"PREPARE q AS SELECT $name, ?0_1", "duckdb", "Cannot mix named and positional parameters")
+    check_val_error(r"PREPARE q AS SELECT $0_0", "duckdb", "a positive parameter number")
+    check_val_error("PREPARE q AS SELECT ?0_0", "duckdb", "a positive parameter number")
+    check_val_error(r"PREPARE q AS SELECT $0", "duckdb", "a positive parameter number")
+    check_val_error("PREPARE q AS SELECT ?0", "duckdb", "a positive parameter number")
+}
+
+test "DuckDB PREPARE distinguishes split bind positions from names and column references" {
+    check_utility(r"PREPARE q AS SELECT $ /*x*/ 2, ? 1, ?, $3, # 2; PREPARE r AS SELECT $ n, $x, # 1", "duckdb")?
+    check_utility(r#"PREPARE q AS SELECT $ name, $$ ? 1 $$, $tag$ $ 1 $tag$, $ /*c*/ "1""#, "duckdb")?
+    check_val_error(r"PREPARE p AS SELECT $ 1, $ named", "duckdb", "Cannot mix named and positional parameters")
+    check_val_error(r#"PREPARE p AS SELECT $ "1", ? 2"#, "duckdb", "Cannot mix named and positional parameters")
+}
+
+test "DuckDB EXECUTE accepts positional or named scalar arguments" {
+    check_utility("EXECUTE q(a := 1, b => sqrt(4), c := NULL); EXECUTE q('s', TRUE, DATE '2024-01-01', [1,2],)", "duckdb")?
+    check_utility("EXECUTE q(\"a\" := 4, b := 1+2); EXECUTE q(NULL::VARCHAR, 5::INTEGER)", "duckdb")?
+    check_val_error("EXECUTE q(a := 1, 2)", "duckdb", "Cannot mix named and positional arguments")
+    check_val_error("EXECUTE q(2, a => 1)", "duckdb", "Cannot mix named and positional arguments")
+    check_val_error("EXECUTE q(a,2,0)", "duckdb", "a scalar EXECUTE argument, found: a")
+    check_utility("EXECUTE q(ns.f(2), 3.14)", "duckdb")?
+    check_val_error("EXECUTE q(col.x)", "duckdb", "a scalar EXECUTE argument, found: col")
+    check_val_error("EXECUTE q(1 := 2)", "duckdb", "argument name, found: 1")
+    check_val_error("EXECUTE q(a=1)", "duckdb", "a scalar EXECUTE argument, found: a")
+    check_val_error("EXECUTE q((SELECT 1))", "duckdb", "a scalar EXECUTE argument")
+    check_val_error("EXECUTE q(a := )", "duckdb", "an expression, found: )")
+    check_val_error("EXECUTE q(1,,2)", "duckdb", "an expression, found: ,")
+    check_val_error("EXECUTE q.tail(1)", "duckdb", "end of statement, found: .")
+}

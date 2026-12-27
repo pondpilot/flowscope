@@ -12,12 +12,13 @@ test "noqa combines rule lists and covers the full lines of block comments" {
     assert lint_noqa_suppressed(ranges, sql.len(), "LINT_ST_001")
 }
 
-test "noqa disable and enable ranges include both boundary lines" {
+test "noqa switches start on the line containing the directive" {
     let sql = "/* -- noqa: disable=all */\nSELECT 1 -- noqa: disable=all\n/* noqa: enable=all */ SELECT 2\nSELECT 3\nSELECT 4 -- noqa: disable=ALL"
     let ranges = lint_noqa_ranges(sql, lex_with_comments(sql, "generic"))
-    for needle in ["/* --", "SELECT 1", "SELECT 2", "SELECT 4"] {
+    for needle in ["/* --", "SELECT 1", "SELECT 4"] {
         assert lint_noqa_suppressed(ranges, sql.find(needle)?, "LINT_LT_005")
     }
+    assert !lint_noqa_suppressed(ranges, sql.find("SELECT 2")?, "LINT_LT_005")
     assert !lint_noqa_suppressed(ranges, sql.find("SELECT 3")?, "LINT_LT_005")
     assert lint_noqa_suppressed(ranges, sql.len(), "LINT_AL_001")
 }
@@ -27,13 +28,398 @@ test "noqa honors comment syntax, valid markers and known codes only" {
         "SELECT '-- noqa' AS text",
         "/* This won't work: noqa: disable=all */\nSELECT 1",
         "/* -- noqa: disable=all Invalid declaration */\nSELECT 1",
-        "SELECT 1 -- noqa: all,AL55,XX99",
+        "SELECT 1 -- noqa: AL55,XX99",
+        "SELECT 1 -- noqabc",
         "SELECT 1 -- noqa: enable=all",
     ] {
-        assert lint_noqa_ranges(sql, lex_with_comments(sql, "generic")).is_empty()
+        assert lint_noqa_empty(lint_noqa_ranges(sql, lex_with_comments(sql, "generic")))
     }
-    for sql in ["SELECT 1 -- noqa:", "SELECT 1 # noqa", "SELECT 1 -- mentions noqa -- noqa: LT05"] {
+    for sql in ["SELECT 1 -- noqa: all,AL55,XX99", "SELECT 1 -- noqa:", "SELECT 1 # noqa", "SELECT 1 -- mentions noqa -- noqa: LT05"] {
         let ranges = lint_noqa_ranges(sql, lex_with_comments(sql, "mysql"))
         assert lint_noqa_suppressed(ranges, 0, "LINT_LT_005")
+    }
+}
+
+test "noqa line masks and section switches compose independently per rule" {
+    let sql = "SELECT 1 -- noqa: disable=LT0[1-5], aliasing
+SELECT 2 /* noqa: enable=L001 */ /* noqa: CP01 */
+SELECT 3 -- noqa: enable=aliasing.*
+SELECT 4 -- noqa: disable=all
+SELECT 5 -- noqa: enable=layout
+SELECT 6 -- noqa: enable=all"
+    let mask = lint_noqa_ranges(sql, lex_with_comments(sql, "generic"))
+    for (name, al, lt, lt2, cp) in [
+        ("SELECT 1", true, true, true, false),
+        ("SELECT 2", true, false, true, true),
+        ("SELECT 3", false, false, true, false),
+        ("SELECT 4", true, true, true, true),
+        ("SELECT 5", true, false, false, true),
+        ("SELECT 6", false, false, false, false),
+    ] {
+        let offset = sql.find(name)?
+        assert lint_noqa_suppressed(mask, offset, "LINT_AL_002") == al
+        assert lint_noqa_suppressed(mask, offset, "LINT_LT_001") == lt
+        assert lint_noqa_suppressed(mask, offset, "LINT_LT_002") == lt2
+        assert lint_noqa_suppressed(mask, offset, "LINT_CP_001") == cp
+    }
+}
+
+test "noqa repeated switches and overlapping comments do not hide unrelated findings" {
+    let sql = "/* noqa: LT01,\n AL02 */ SELECT 1 /* noqa: disable=CP01 */
+SELECT 2 /* noqa: disable=AL01 */ /* noqa: enable=AL01 */
+SELECT 3 -- noqa: no_such_rule"
+    let mask = lint_noqa_ranges(sql, lex_with_comments(sql, "generic"))
+    assert lint_noqa_suppressed(mask, sql.find("SELECT 1")?, "LINT_LT_001")
+    assert !lint_noqa_suppressed(mask, sql.find("SELECT 2")?, "LINT_AL_001")
+    assert !lint_noqa_suppressed(mask, sql.find("SELECT 2")?, "LINT_LT_001")
+    assert lint_noqa_suppressed(mask, sql.len(), "LINT_CP_001")
+    assert !lint_noqa_suppressed(mask, sql.len(), "LINT_AL_002")
+}
+
+test "noqa exceptions expand aliases, names, groups and globs before filtering controls" {
+    let sql = "SELECT  a b from t -- noqa: aliasing,layout,cp01\n"
+    for (except, expected) in [
+        ("", "SELECT a AS b FROM t"),
+        ("unknown", "SELECT a AS b FROM t"),
+        ("AL02", "SELECT a b FROM t"),
+        ("L012, capitalisation", "SELECT a b from t"),
+        ("ALIASING.COLUMN, CP0[1-3]", "SELECT a b from t"),
+        ("L00*, capitalisation.keywords", "SELECT  a AS b from t"),
+        ("core", "SELECT  a b from t"),
+    ] {
+        let config = std.json.Value.parse("{\"enabledRules\":[\"AL02\",\"CP01\",\"LT01\"],\"ruleConfigs\":{\"core\":{\"disable_noqa\":true,\"disable_noqa_except\":\"$except\"}}}")?
+        let result = fix_sql(sql, "ansi", config, FixOptions {})
+        assert result.sql == "$expected -- noqa: aliasing,layout,cp01\n"
+        assert !fix_sql(result.sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "bare noqa and all bypass selector exceptions while named and wildcard lists respect them" {
+    let except = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"disable_noqa_except":"AL02"}}}"#)?
+    let off = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"disable_noqa":true}}}"#)?
+    for (marker, all) in [
+        ("noqa", true), ("noqa:", true), ("noqa: all", true), ("noqa: disable=ALL", true),
+        ("noqa: *", false), ("noqa: all, CP01", false), ("noqa: disable=*", false),
+    ] {
+        let sql = "SELECT  a b from t -- $marker"
+        let tokens = lex_primary(sql, "ansi")
+        let mask = lint_noqa_ranges(sql, tokens, except)
+        assert lint_noqa_suppressed(mask, 0, "LINT_AL_002")
+        assert lint_noqa_suppressed(mask, 0, "LINT_CP_001") == all
+        assert lint_noqa_empty(lint_noqa_ranges(sql, tokens, off))
+    }
+    let sql = "-- noqa: disable=all\nSELECT  a b FROM t -- noqa: enable=layout\nSELECT  a b FROM t -- noqa: enable=all"
+    let mask = lint_noqa_ranges(sql, lex_primary(sql, "ansi"), except)
+    assert lint_noqa_suppressed(mask, sql.find("SELECT")?, "LINT_LT_001")
+    assert !lint_noqa_suppressed(mask, sql.len(), "LINT_LT_001")
+}
+
+test "noqa supports the final inline marker inside a dialect comment" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","CP01"]}"#)?
+    for (dialect, marker) in [
+        ("ansi", "-- noqa: CP01 -- noqa: LT01"),
+        ("ansi", "/* explanation -- noqa: LT01 */"),
+        ("bigquery", "# explanation -- noqa: L001"),
+        ("snowflake", "// noqa: layout.spacing"),
+        ("mysql", "# noqa: L00[12]"),
+    ] {
+        let sql = "SELECT  a from t $marker\n"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CP_001"
+    }
+    for text in ["'-- noqa?'", "'/* noqa: disable */'", "1 -- noqa -- ordinary comment"] {
+        let issues = lint_source("SELECT  $text\n", "ansi", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_LT_001"
+    }
+}
+
+test "noqa errors do not suppress rule fixes, parser errors or template errors" {
+    let config = lint_test_selection("LINT_LT_001")?
+    let off = lint_test_selection("LINT_LT_001", r#"{"core":{"disable_noqa":true}}"#)?
+    for marker in ["noqa?", "noqa missing colon", "noqa : LT01", "noqa: disable", "noqa: enable", "noqa: ignore=LT01"] {
+        let sql = "SELECT  1 -- $marker\n"
+        let issues = lint_source(sql, "ansi", config, .None)
+        assert issues.len() == 2 && issues[0].code == "LINT_LT_001"
+        assert issues[1].code == "NOQA_ERROR" && issues[1].severity == "error"
+        assert issues[1].span == .Some(Span { start: sql.find("--")?, end: sql.len() - 1 })
+        assert issues[1].autofix.is_none() && issues[1].sqlfluff_name.is_none()
+        assert lint_source(sql, "ansi", off, .None).len() == 1
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == "SELECT 1 -- $marker\n"
+    }
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for marker in ["noqa", "noqa: PRS,TMP,LXR", "noqa: disable=all"] {
+        assert fix_errors(lint_source("SELECT * FROM -- $marker", "ansi", config, .None), "PARSE_ERROR")
+        assert fix_errors(lint_source("SELECT {{ missing }} -- $marker", "ansi", config, template), "TEMPLATE_ERROR")
+    }
+}
+
+test "noqa reports only unused active directives and prioritizes line masks over switches" {
+    let warn = lint_test_selection("LINT_LT_001", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    let quiet = lint_test_selection("LINT_LT_001")?
+    let sql = "-- noqa: disable=LT01\nSELECT  1; /* noqa: LT01 */ /* noqa: L001 */\nSELECT 2; -- noqa: unknown\n"
+    assert lint_source(sql, "ansi", quiet, .None).is_empty()
+    let warnings = lint_source(sql, "ansi", warn, .None)
+    assert warnings.len() == 3
+    for i in 0..warnings.len() {
+        let marker = ["noqa: disable=LT01", "noqa: L001", "noqa: unknown"][i]
+        assert warnings[i].code == "NOQA" && warnings[i].severity == "warning"
+        assert warnings[i].message == "Unused noqa: '$marker'"
+        assert warnings[i].span is .Some(span) && span.start == sql.find(marker)? - 3
+        assert warnings[i].autofix.is_none() && warnings[i].sqlfluff_name.is_none()
+    }
+    let range = "-- noqa: disable=layout\nSELECT  1;\n-- noqa: enable=L001\nSELECT  2;\n"
+    let active = lint_source(range, "ansi", warn, .None)
+    assert active.len() == 1 && active[0].code == "LINT_LT_001"
+    assert fix_sql(range, "ansi", warn, FixOptions {}).sql == range.replace("SELECT  2", "SELECT 2")
+}
+
+test "noqa uses original source positions for template tags, SQL, and alternate branches" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let warn = std.json.Value.parse(r#"{"enabledRules":["JJ01","LT01","CV04"],"ruleConfigs":{"core":{"warn_unused_ignores":true}}}"#)?
+    let off = std.json.Value.parse(r#"{"enabledRules":["JJ01","LT01","CV04"],"ruleConfigs":{"core":{"disable_noqa":true,"warn_unused_ignores":true}}}"#)?
+    let sql = "{% set n = 1 -%}\nSELECT  a, {{n}} FROM t -- noqa: JJ01,LT01\n"
+    assert lint_source(sql, "ansi", warn, template).is_empty()
+    assert lint_source(sql, "ansi", off, template).len() == 2
+    assert fix_sql(sql, "ansi", off, FixOptions { include_unsafe: true }, template).sql ==
+        sql.replace("  a, {{n}}", " a, {{ n }}")
+    let unused = sql.replace("JJ01,LT01", "CP01")
+    let issues = lint_source(unused, "ansi", warn, template)
+    assert issues.len() == 3 && issues[2].code == "NOQA"
+    assert issues[2].span is .Some(span) && span.start == unused.find("--")?
+    let same = "{% if false %}SELECT COUNT(1) {% else %}SELECT 1 -- noqa: CV04\n{% endif %}"
+    assert lint_source(same, "ansi", warn, template).is_empty()
+    let found = lint_source(same, "ansi", off, template)
+    assert found.len() == 1 && found[0].code == "LINT_CV_004" && found[0].autofix.is_none()
+}
+
+test "noqa uses rendered comment text, skips literal SQL strings and deduplicates loop directives" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let warn = lint_test_selection("LINT_LT_001", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    for sql in [
+        "SELECT  1 -- noqa: {{ 'LT01' }}\n",
+        "SELECT  1 {{ '-- noqa: LT01' }}\n",
+        "SELECT '{{ \"-- noqa?\" }}' AS txt\n",
+        "{% for i in [1,2] %}\nSELECT  1; -- noqa: LT01\n{% endfor %}",
+    ] {
+        assert lint_source(sql, "ansi", warn, template).is_empty()
+    }
+    let repeated = "{% for i in [1,2] %}\nSELECT 1; -- noqa: LT01\n{% endfor %}"
+    let issues = lint_source(repeated, "ansi", warn, template)
+    assert issues.len() == 1 && issues[0].code == "NOQA"
+    assert issues[0].span is .Some(s) && s.start == repeated.find("--")?
+}
+
+test "noqa diagnostics on comment-only input respect rule selection and disabled lint" {
+    let warn = lint_test_selection("LINT_AL_002", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    let off = std.json.Value.parse(r#"{"enabled":false,"ruleConfigs":{"core":{"warn_unused_ignores":true}}}"#)?
+    let none = std.json.Value.parse(r#"{"enabledRules":[],"ruleConfigs":{"core":{"warn_unused_ignores":true}}}"#)?
+    let jinja: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for template in [jinja, .None] {
+        let sql = "-- noqa: 'unknown'\n-- noqa?\n"
+        let issues = lint_source(sql, "ansi", warn, template)
+        assert issues.len() == 2 && issues[0].code == "NOQA" && issues[1].code == "NOQA_ERROR"
+        assert issues[0].message == "Unused noqa: \"noqa: 'unknown'\""
+        assert lint_source(sql, "ansi", off, template).is_empty()
+        assert lint_source(sql, "ansi", none, template).is_empty()
+    }
+}
+
+test "noqa reports malformed directives once across shared and alternate template branches" {
+    let config = lint_test_selection("LINT_AL_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for sql in [
+        "{% if true %}SELECT 1{% else %}SELECT 2{% endif %} -- noqa?\n",
+        "{% if true %}SELECT 1{% else %}SELECT 2 -- noqa?\n{% endif %}",
+    ] {
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1 && issues[0].code == "NOQA_ERROR"
+        assert issues[0].span is .Some(span) && span.start == sql.find("--")?
+    }
+}
+
+test "noqa projects directives ending in placeholder and Python fields" {
+    let placeholder = r#"{"core":{"templater":"placeholder","warn_unused_ignores":true},
+        "templater":{"placeholder":{"param_style":"colon","rule":"LT01","other":"AL02","bad":"noqa?"}}}"#
+    let python = r#"{"core":{"templater":"python","warn_unused_ignores":true},
+        "templater":{"python":{"context":{"rule":"LT01","other":"AL02","bad":"noqa?","marker":"-- noqa: "}}}}"#
+    for (options, rule, other, bad) in [
+        (placeholder, ":rule", ":other", ":bad"),
+        (python.clone(), "{rule}", "{other}", "{bad}"),
+    ] {
+        let config = lint_test_selection("LINT_LT_001", options)?
+        for eol in ["", "\n"] {
+            let sql = "SELECT  1 -- noqa: $rule$eol"
+            assert lint_source(sql, "ansi", config, .None).is_empty()
+            assert !fix_sql(sql, "ansi", config, FixOptions {}).changed
+            for (marker, code) in [("noqa: $other", "NOQA"), (bad.clone(), "NOQA_ERROR")] {
+                let raw = "SELECT 1 -- $marker"
+                let issues = lint_source("$raw$eol", "ansi", config, .None)
+                assert issues.len() == 1 && issues[0].code == code
+                assert issues[0].span == .Some(Span { start: 9, end: raw.len() })
+            }
+        }
+    }
+    let config = lint_test_selection("LINT_LT_001", python)?
+    assert lint_source("SELECT  1 {marker}{rule}", "ansi", config, .None).is_empty()
+    let sql = "SELECT 1 {marker}{other}"
+    let issues = lint_source(sql, "ansi", config, .None)
+    assert issues.len() == 1 && issues[0].code == "NOQA"
+    assert issues[0].span == .Some(Span { start: 9, end: sql.len() })
+}
+
+test "generated SQL uses the producing field for line controls and stays read-only" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let options = r#"{"core":{"ignore_templated_areas":false,"warn_unused_ignores":true}}"#
+    for (rule, code, value) in [
+        ("LINT_LT_001", "LT01", "a  b"),
+        ("LINT_CV_004", "CV04", "COUNT(1)"),
+        ("LINT_AL_002", "AL02", "a b"),
+    ] {
+        let config = lint_test_selection(rule, options)?
+        let tag = "{{ '$value' }}"
+        let same = "SELECT\n  $tag -- noqa: $code\nFROM t\n"
+        assert lint_source(same, "ansi", config, template).is_empty()
+        let prior = "SELECT -- noqa: $code\n  $tag\nFROM t\n"
+        let issues = lint_source(prior, "ansi", config, template)
+        assert issues.len() == 2 && issues[0].code == "NOQA" && issues[1].code == rule
+        let start = prior.find(tag)?
+        assert issues[1].span == .Some(Span { start, end: start + tag.len() }) && issues[1].autofix.is_none()
+        assert !fix_sql(prior, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+    let config = lint_test_selection("LINT_CV_004", r#"{"core":{"ignore_templated_areas":false,
+        "templater":"placeholder"},"templater":{"placeholder":{"param_style":"colon","expr":"COUNT(1)"}}}"#)?
+    assert lint_source("SELECT\n  :expr -- noqa: CV04\n", "ansi", config, .None).is_empty()
+    let issues = lint_source("SELECT\n  :expr\n", "ansi", config, .None)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 9, end: 14 })
+    assert issues[0].autofix.is_none()
+}
+
+test "noqa covers generated findings first emitted on later loop iterations" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_CV_004", r#"{"core":{"ignore_templated_areas":false,
+        "warn_unused_ignores":true}}"#)?
+    for values in ["['COUNT(*)', 'COUNT(1)']", "['COUNT(1)', 'COUNT(1)']"] {
+        let head = "SELECT\n{% for item in $values %}\n  "
+        let tail = "\n{% endfor %}\n  a FROM t\n"
+        let sql = "$head{{ item }},$tail"
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_004"
+        assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + "{{ item }}".len() })
+        assert issues[0].autofix.is_none()
+        assert lint_source("$head{{ item }}, -- noqa: CV04$tail", "ansi", config, template).is_empty()
+    }
+}
+
+test "noqa line controls stop on CR, CRLF and LF without hiding adjacent batches" {
+    for (dialect, separator, code, rule) in [
+        ("mssql", "GO", "LINT_TQ_003", "TQ03"),
+        ("oracle", "/", "LINT_OR_001", "OR01"),
+    ] {
+        let config = lint_test_selection(code)?
+        for eol in ["\r", "\r\n", "\n"] {
+            let first = "$separator$eol"
+            let kept = "$separator -- noqa: $rule$eol"
+            let sql = "$first$kept$first"
+            let issues = lint_test_findings(sql, dialect, code)?
+            assert issues.len() == 2
+            assert issues[0].span == .Some(Span { start: 0, end: separator.len() })
+            let start = first.len() + kept.len()
+            assert issues[1].span == .Some(Span { start, end: start + separator.len() })
+            assert fix_sql(sql, dialect, config, FixOptions {}).sql == kept
+        }
+    }
+}
+
+test "noqa switches respect CR boundaries in raw SQL and rendered SQL" {
+    let code = "LINT_CV_005"
+    let config = lint_test_selection(code)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for mode in [template, .None] {
+        let setting = if mode.is_some() { "{{ 'CV05' }}" } else { "CV05" }
+        let first = "SELECT 1 = NULL;\r"
+        let middle = "SELECT 2 = NULL; -- noqa: disable=$setting\rSELECT 3 = NULL;\r\n"
+        let last = "SELECT 4 = NULL; -- noqa: enable=$setting\n"
+        let sql = "$first$middle$last"
+        let issues = lint_source(sql, "postgres", config, mode)
+        assert issues.len() == 2 && issues[0].code == code && issues[1].code == code
+        let start = first.len() + middle.len() + 9
+        assert issues[0].span == .Some(Span { start: 9, end: 10 })
+        assert issues[1].span == .Some(Span { start, end: start + 1 })
+        let expected = sql.replace("1 = NULL", "1 IS NULL").replace("4 = NULL", "4 IS NULL")
+        assert fix_sql(sql, "postgres", config, FixOptions {}, mode).sql == expected
+    }
+}
+
+test "noqa limits inline controls to one physical line when a bare CR stays in the comment" {
+    let code = "LINT_AL_010"
+    let config = lint_test_selection(code, r#"{"core":{"warn_unused_ignores":true}}"#)?
+    let base = "SELECT 1 FROM q JOIN (SELECT 1) ON 1=1"
+    for marker in ["--", "//", "#"] {
+        let kept = "$base $marker noqa: AL10\rthis=opaque\n"
+        assert lint_source(kept, "clickhouse", config, .None).is_empty()
+        let extra = "$base $marker note\r-- noqa: AL10\rthis=opaque\n"
+        let issues = lint_source(extra, "clickhouse", config, .None)
+        assert issues.len() == 1 && issues[0].code == code
+        assert issues[0].span == .Some(Span { start: 21, end: 31 })
+        let bad = "SELECT 1 $marker noqa?"
+        let malformed = lint_source("$bad\rtext ignored\n", "clickhouse", config, .None)
+        assert malformed.len() == 1 && malformed[0].code == "NOQA_ERROR"
+        assert malformed[0].span == .Some(Span { start: 9, end: bad.len() })
+    }
+    let block = "$base /* noqa:\r AL10 */"
+    assert lint_source(block, "clickhouse", config, .None).is_empty()
+}
+
+test "noqa maps a rendered line ending before interpreting an inline control" {
+    let mode: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_AL_010", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    let sql = "SELECT 1 FROM q JOIN (SELECT 1) ON 1=1 -- noqa: {{ 'AL10' }}\rignored=1\n"
+    assert lint_source(sql, "clickhouse", config, mode).is_empty()
+    let head = "SELECT 1 -- noqa: {{ 'AL10' }}"
+    let unused = lint_source("$head\rignored=1\n", "clickhouse", config, mode)
+    assert unused.len() == 1 && unused[0].code == "NOQA"
+    assert unused[0].span == .Some(Span { start: 9, end: head.len() })
+}
+
+test "noqa directives in opaque CR comment tails cannot suppress visible SQL or expose hidden SQL to fixes" {
+    let config = lint_test_selection("LINT_CV_005")?
+    for dialect in ["clickhouse", "sqlite", "mysql"] {
+        let tail = " -- note\rSELECT 2 = NULL; -- noqa: disable=CV05\n"
+        let sql = "SELECT 1 = NULL;${tail}SELECT 3 = NULL;\n"
+        let expected = "SELECT 1 IS NULL;${tail}SELECT 3 IS NULL;\n"
+        let corrected = fix_sql(sql, dialect, config, FixOptions {})
+        assert corrected.sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "noqa only reads comment markers outside escaped identifiers" {
+    let config = lint_test_selection("LINT_CV_005", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    for (dialect, name) in [
+        ("clickhouse", r#"`c\` -- noqa: CV05`"#),
+        ("clickhouse", r#""c\" -- noqa?""#),
+        ("bigquery", r#"`c\` -- noqa: disable=all`"#),
+    ] {
+        let sql = "SELECT 1 = NULL AS $name"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_005"
+        assert al_test_fix(sql, issues[0]) == "SELECT 1 IS NULL AS $name"
+        assert lint_source("$sql -- noqa: CV05", dialect, config, .None).is_empty()
+        assert lint_source("$sql /* noqa: CV05 */", dialect, config, .None).is_empty()
+    }
+}
+
+test "noqa warnings in expanded MySQL comments keep their original UTF-8 byte range" {
+    let config = lint_test_selection("LINT_CV_005", r#"{"core":{"warn_unused_ignores":true}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for mode in [template, .None] {
+        let rule = if mode.is_some() { "{{ 'CV05' }}" } else { "CV05" }
+        let notice = "-- noqa: $rule"
+        let sql = "SELECT /*!50110 'π🐟' $notice\n */;"
+        let at = sql.find("--")?
+        let issues = lint_source(sql, "mysql", config, mode)
+        assert issues.len() == 1 && issues[0].code == "NOQA"
+        assert issues[0].span == .Some(Span { start: at, end: at + notice.len() })
+        assert lint_source(sql.replace("'π🐟'", "'π🐟' = NULL"), "mysql", config, mode).is_empty()
     }
 }

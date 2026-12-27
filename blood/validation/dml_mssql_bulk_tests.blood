@@ -1,0 +1,36 @@
+namespace flowscope
+
+test "T-SQL bulk file and client input have distinct option lists" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "BULK INSERT ..t FROM 11 WITH (ROWS_PER_BATCH=100.0, BATCHSIZE=512, KEEPIDENTITY)",
+            "BULK INSERT [db]..[t] FROM fileName WITH (ORDER (k ASC, id DESC), NO_TRIGGERS)",
+            "BULK INSERT t FROM N'file.csv' WITH (FORMAT='csv', ESCAPECHAR=N'#', FIELDQUOTE='*', CODEPAGE=866)",
+            "BULK INSERT dbo.t FROM 'f' WITH (INCLUDE_HIDDEN, FIRSTROW=1, MAXERRORS=0, HEADER_ROW=TRUE)",
+            "BULK INSERT t FROM 'f' WITH (DATAFILETYPE='dts_buffers')",
+            "INSERT OVER dbo.t DEFAULT VALUES",
+            "BULK INSERT t FROM [file] WITH (DATA_COMPRESSION='GZIP', PARSER_VERSION=N'2.0', CODEPAGE='RAW')",
+            r#"BULK INSERT t FROM 'f' WITH (ROWSET_OPTIONS='{"READ_OPTIONS": ["ALLOW_INCONSISTENT_READS"]}')"#,
+            "BULK INSERT t FROM 'f' WITH (ROWSET_OPTIONS='{\n   \"read_options\": [\"allow_inconsistent_reads\"]\n}')",
+            "INSERT BULK dbo.t (a INT, b NVARCHAR(10) COLLATE foo NOT NULL) WITH (ORDER (a), ROWS_PER_BATCH=52)",
+            "INSERT BULK dbo.t (a INT, b CHAR, TIMESTAMP)", "INSERT BULK t (TIMESTAMP NOT NULL)",
+            "INSERT BULK t WITH (NO_TRIGGERS, CHECK_CONSTRAINTS, KILOBYTES_PER_BATCH=1.5, TABLOCK)",
+            "INSERT BULK t"
+        ] {
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1 && rows[0].kind == "INSERT"
+        }
+        for sql in [
+            "BULK INSERT t", "BULK INSERT t FROM @name", "BULK INSERT a.b.c.d FROM 'f'",
+            "BULK INSERT t FROM 'f' WITH (TABLOCK, tablock)", "BULK INSERT t FROM 'f' WITH (BATCHSIZE=-1)",
+            "BULK INSERT t FROM 'f' WITH (ORDER(a + 1))", "BULK INSERT t FROM 'f' WITH (ORDER (t.a))",
+            "BULK INSERT t FROM 'f' WITH (ORDER (a) UNIQUE)", "BULK INSERT t FROM 'f' WITH (FORMAT='unknown')",
+            "BULK INSERT t FROM 'f' WITH (CODEPAGE='utf8')", "BULK INSERT t FROM 'f' WITH (ROWS_PER_BATCH=1e3)",
+            "BULK INSERT t FROM 'f' WITH (DATAFILETYPE='xml')", "BULK INSERT t FROM 'f' WITH (DATA_COMPRESSION='zip')",
+            r#"BULK INSERT t FROM 'f' WITH (ROWSET_OPTIONS='{"READ_OPTIONS":["OTHER"]}')"#,
+            "INSERT BULK t ()", "INSERT BULK t (a INT DEFAULT 1)", "INSERT BULK t (a INT) VALUES(1)",
+            "INSERT BULK t WITH (KEEPIDENTITY)", "INSERT BULK t WITH (FIRSTROW=2)", "INSERT BULK t FROM 'f'",
+            "INSERT BULK t WITH (TABLOCK, TABLOCK)", "INSERT BULK t ([timestamp])", "INSERT BULK t (rowversion)"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}

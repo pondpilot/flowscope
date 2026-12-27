@@ -1,0 +1,309 @@
+namespace flowscope
+
+// ALTER TABLE, VIEW and database objects share these metadata operations.
+priv fn val_spark_metadata(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "RENAME", "TO") { val_spark_object(mut p)? }
+    else if val_pair(mut p, "SET", "OWNER") || val_take(mut p, "OWNER") {
+        if !val_in_family(p, "hive") || (!val_take(mut p, "USER") && !val_take(mut p, "ROLE")) {
+            val_need(mut p, "TO")?
+        }
+        val_ident(mut p)?
+    } else if (val_key(p) is "SET" | "UNSET") && (val_next(p) is "TAGS" | "TBLPROPERTIES" | "DBPROPERTIES") {
+        let unset = val_matches(p, "UNSET")
+        p.i += 2
+        if unset { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_spark_properties(mut p, false, unset)?
+    } else if val_pair(mut p, "SET", "LOCATION") || val_pair(mut p, "SET", "MANAGEDLOCATION") ||
+        val_triple(mut p, "SET", "MANAGED", "LOCATION") {
+        val_ddl_quoted(mut p)?
+    } else if val_pair(mut p, "DEFAULT", "COLLATION") {
+        val_name(mut p)?
+    } else if (val_key(p) is "ENABLE" | "INHERIT" | "DISABLE") && val_next_is(p, "PREDICTIVE") {
+        p.i += 2
+        val_need(mut p, "OPTIMIZATION")?
+    } else if val_pair(mut p, "SET", "RETAIN") || val_take(mut p, "RETAIN") {
+        val_need(mut p, "DROPPED")?
+        val_need(mut p, "TO")?
+        val_uint(mut p)?
+        if !(val_key(p) is "DAY" | "DAYS" | "HOUR" | "HOURS") { fail val_expected(p, "DAY or HOUR") }
+        p.i += 1
+    } else if (val_key(p) is "ADD" | "ALTER") && (val_next(p) is "SCHEDULE" | "TRIGGER") {
+        p.i += 1
+        val_spark_schedule(mut p)?
+    } else if val_pair(mut p, "DROP", "TRIGGER") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "UPDATE")?
+    } else if !val_pair(mut p, "DROP", "SCHEDULE") { return false }
+    true
+}
+
+priv fn val_spark_alter_object(mut p: ValParser) fails { ValError } {
+    let view = val_key(p) is "MATERIALIZED" | "VIEW"
+    let database = val_key(p) is "DATABASE" | "SCHEMA" | "NAMESPACE"
+    if val_take(mut p, "MATERIALIZED") { val_need(mut p, "VIEW")? }
+    else { p.i += 1 }
+    val_spark_object(mut p)?
+    if database && val_in_family(p, "databricks") && (val_key(p) is "SET" | "UNSET") &&
+        (val_next_is(p, "PROPERTIES") || p.dialect == "sparksql" && val_next_is(p, "DBPROPERTIES")) {
+        let unset = val_matches(p, "UNSET")
+        p.i += 2
+        val_spark_properties(mut p, false, unset)?
+        return
+    }
+    if database && p.dialect == "sparksql" &&
+        !(val_has_pair(p, "SET", "LOCATION") || val_has_pair(p, "DEFAULT", "COLLATION")) {
+        fail val_expected(p, "SET LOCATION, namespace properties or DEFAULT COLLATION")
+    }
+    if val_spark_metadata(mut p)? { return }
+    if view {
+        if val_take(mut p, "WITH") { val_spark_schema_binding(mut p)? }
+        else if val_pair(mut p, "ALTER", "COLUMN") { val_spark_change(mut p, false)? }
+        else {
+            if val_take(mut p, "(") {
+                loop {
+                    val_ident(mut p)?
+                    if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+                    if !val_take(mut p, ",") { break }
+                }
+                val_need(mut p, ")")?
+            }
+            val_need(mut p, "AS")?
+            if val_in_family(p, "databricks") { val_query(mut p, .ReadOnly)? }
+            else { val_query(mut p)? }
+        }
+    } else if val_take(mut p, "OPTIONS") { val_spark_properties(mut p, true)? }
+    else { fail val_expected(p, "object property or rename") }
+}
+
+// A nested column path is static in Spark. Databricks additionally
+// permits computed expressions for each IDENTIFIER component.
+priv fn val_spark_column_path(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" { val_spark_static_name(mut p)? }
+    else if p.dialect == "databricks" { val_spark_relation_name(mut p)? }
+    else { val_name(mut p)? }
+}
+
+priv fn val_spark_columns(mut p: ValParser, plural: bool, replace: bool) fails { ValError } {
+    let parens = val_take(mut p, "(")
+    loop {
+        if p.dialect == "sparksql" && replace { val_spark_name_part(mut p)? }
+        else { val_spark_column_path(mut p)? }
+        val_type(mut p)?
+        if p.dialect == "sparksql" {
+            if replace {
+                if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+            } else { val_spark_descriptors(mut p, .Added)? }
+        } else {
+            val_column_options(mut p)?
+            val_column_position(mut p)?
+        }
+        if (!plural && p.dialect != "sparksql") || !val_take(mut p, ",") { break }
+    }
+    if parens { val_need(mut p, ")")? }
+    if p.dialect == "sparksql" { return }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+}
+
+// CHANGE repeats only the last component of the original column path.
+// The column parser has already checked any static IDENTIFIER clause.
+priv fn val_spark_column_leaf(p: ValParser) -> str {
+    let last = p.i - 1
+    if p.t[last].text != ")" { return unquote(p.t[last].upper) }
+    let open = last - 1
+    while open > 0 && p.t[open].text != "(" { open -= 1 }
+    let parts = val_spark_literal_parts(p.t, open, last, p.dialect, true)
+    if parts.is_empty() { return "" }
+    unquote(parts[parts.len() - 1].upper)
+}
+
+priv fn val_spark_change(mut p: ValParser, rename: bool) fails { ValError } {
+    val_spark_column_path(mut p)?
+    let native = p.dialect == "sparksql" && !p.lint_extensions
+    if val_pair(mut p, "SET", "MASK") {
+        val_name(mut p)?
+        if val_pair(mut p, "USING", "COLUMNS") { val_ddl_exprs(mut p)? }
+        return
+    }
+    if val_pair(mut p, "DROP", "MASK") || val_triple(mut p, "DROP", "NOT", "NULL") ||
+        val_triple(mut p, "SET", "NOT", "NULL") || val_pair(mut p, "DROP", "DEFAULT") { return }
+    if val_pair(mut p, "SET", "DEFAULT") {
+        val_spark_stored_expression(mut p)?
+        return
+    }
+    if val_next_is(p, "TAGS") && val_spark_metadata(mut p)? { return }
+    let start = p.i
+    if val_take(mut p, "TYPE") {
+        val_type(mut p)?
+        if native { return }
+    } else if rename && !(val_key(p) is "COMMENT" | "FIRST" | "AFTER") {
+        let old = if native { val_spark_column_leaf(p) } else { "" }
+        if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
+        else { val_ident(mut p)? }
+        if native && old != val_spark_column_leaf(p) { fail val_expected(p, "the same column name in CHANGE COLUMN") }
+        val_type(mut p)?
+    }
+    let standalone = p.i == start
+    if val_take(mut p, "COMMENT") {
+        val_ddl_quoted(mut p)?
+        if native && standalone { return }
+    }
+    val_column_position(mut p)?
+    if p.i == start { fail val_expected(p, "column modification") }
+    if p.dialect == "sparksql" { return }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+}
+
+// ADD associates a location with each partition. DROP instead separates
+// partitions with commas and has at most one PURGE for the entire list.
+priv fn val_spark_partition_action(mut p: ValParser) -> bool fails { ValError } {
+    if !(val_key(p) is "ADD" | "DROP") { return false }
+    let start = p.i
+    let adding = val_matches(p, "ADD")
+    p.i += 1
+    if adding { val_if_not_exists(mut p) }
+    else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if !val_matches(p, "PARTITION") || !val_next_is(p, "(") {
+        p.i = start
+        return false
+    }
+    loop {
+        val_spark_partition_spec(mut p)?
+        if adding && val_take(mut p, "LOCATION") { val_ddl_quoted(mut p)? }
+        if !adding && !val_take(mut p, ",") { break }
+        if !val_matches(p, "PARTITION") {
+            if !adding { fail val_expected(p, "PARTITION") }
+            break
+        }
+    }
+    if !adding { let _ = val_take(mut p, "PURGE") }
+    true
+}
+
+priv fn val_spark_write(mut p: ValParser) fails { ValError } {
+    if val_triple(mut p, "DISTRIBUTED", "BY", "PARTITION") && !val_matches(p, "LOCALLY") { return }
+    let _ = val_take(mut p, "LOCALLY")
+    val_need(mut p, "ORDERED")?
+    val_need(mut p, "BY")?
+    val_order_list(mut p)?
+}
+
+priv fn val_spark_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_in_family(p, "databricks") && val_spark_partition_action(mut p)? { return true }
+    if val_take(mut p, "PARTITION") {
+        if p.dialect == "sparksql" { let _ = val_spark_partitions(mut p, false)? }
+        else { val_ddl_exprs(mut p)? }
+        if val_pair(mut p, "RENAME", "TO") {
+            val_need(mut p, "PARTITION")?
+            if p.dialect == "sparksql" { let _ = val_spark_partitions(mut p, false)? }
+            else { val_ddl_exprs(mut p)? }
+            return true
+        }
+        if p.dialect == "sparksql" && !(val_matches(p, "SET") &&
+            (val_next(p) is "LOCATION" | "SERDE" | "SERDEPROPERTIES" | "FILEFORMAT")) {
+            fail val_expected(p, "RENAME TO PARTITION or SET partition storage")
+        }
+    }
+    if val_spark_metadata(mut p)? { return true }
+    if (val_key(p) is "ADD" | "REPLACE") && (val_next(p) is "COLUMNS" | "COLUMN") {
+        let plural = val_next_is(p, "COLUMNS")
+        let replace = val_matches(p, "REPLACE")
+        p.i += 2
+        val_spark_columns(mut p, plural, replace)?
+    } else if (val_key(p) is "DROP" | "ADD" | "REPLACE") && val_next_is(p, "PARTITION") &&
+        val_at(p.t, p.i + 2) == "FIELD" {
+        let replace = val_matches(p, "REPLACE")
+        let drop = val_matches(p, "DROP")
+        p.i += 3
+        val_expr(mut p)?
+        if replace {
+            val_need(mut p, "WITH")?
+            val_expr(mut p)?
+        }
+        if !drop && val_take(mut p, "AS") { val_ident(mut p)? }
+    } else if val_pair(mut p, "DROP", "COLUMNS") || val_pair(mut p, "DROP", "COLUMN") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        let parens = val_take(mut p, "(")
+        loop {
+            val_spark_column_path(mut p)?
+            if !parens && (val_next(p) is "ADD" | "DROP" | "ALTER" | "RENAME") { break }
+            if !val_take(mut p, ",") { break }
+        }
+        if parens { val_need(mut p, ")")? }
+    } else if val_pair(mut p, "RENAME", "COLUMN") {
+        val_spark_column_path(mut p)?
+        val_need(mut p, "TO")?
+        if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
+        else { val_ident(mut p)? }
+    } else if val_matches(p, "CHANGE") || (val_matches(p, "ALTER") && (p.dialect == "sparksql" || val_next_is(p, "COLUMN"))) {
+        let rename = val_matches(p, "CHANGE")
+        p.i += 1
+        let _ = val_take(mut p, "COLUMN")
+        val_spark_change(mut p, rename)?
+        while val_matches(p, ",") && (p.dialect == "sparksql" || !(val_next(p) is "ADD" | "DROP" | "ALTER" | "RENAME")) {
+            p.i += 1
+            val_spark_change(mut p, false)?
+        }
+    } else if p.dialect != "sparksql" && val_pair(mut p, "EXCHANGE", "PARTITION") {
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "WITH")?
+        val_need(mut p, "TABLE")?
+        val_name(mut p)?
+    } else if val_pair(mut p, "SET", "SERDE") {
+        val_ddl_quoted(mut p)?
+        if val_pair(mut p, "WITH", "SERDEPROPERTIES") { val_spark_properties(mut p)? }
+    } else if val_pair(mut p, "SET", "SERDEPROPERTIES") { val_spark_properties(mut p)? }
+    else if val_pair(mut p, "SET", "FILEFORMAT") {
+        if p.dialect != "sparksql" && val_take(mut p, "INPUTFORMAT") {
+            val_ddl_quoted(mut p)?
+            val_need(mut p, "OUTPUTFORMAT")?
+            val_ddl_quoted(mut p)?
+        } else {
+            // Hive also permits a registered storage format by name.
+            if (!val_kind(p, "word") && !val_kind(p, "quoted")) || val_reserved(p, false) {
+                fail val_expected(p, "fileformat")
+            }
+            val_name(mut p)?
+        }
+    }
+    else if val_pair(mut p, "RECOVER", "PARTITIONS") { return true }
+    else if val_take(mut p, "WRITE") { val_spark_write(mut p)? }
+    else if val_triple(mut p, "SET", "IDENTIFIER", "FIELDS") || val_triple(mut p, "DROP", "IDENTIFIER", "FIELDS") {
+        val_ddl_name_list(mut p)?
+    } else if val_pair(mut p, "DROP", "FEATURE") {
+        val_ident(mut p)?
+        let _ = val_pair(mut p, "TRUNCATE", "HISTORY")
+    } else if val_pair(mut p, "SET", "EXTERNAL") {
+        let _ = val_pair(mut p, "DRY", "RUN")
+    } else if val_pair(mut p, "SET", "MANAGED") || val_pair(mut p, "UNSET", "MANAGED") {
+        if !val_triple(mut p, "TRUNCATE", "UNIFORM", "HISTORY") && !val_take(mut p, "MOVE") {
+            let _ = val_take(mut p, "COPY")
+        }
+    } else if val_triple(mut p, "SET", "ROW", "FILTER") { val_spark_row_filter(mut p)? }
+    else if val_triple(mut p, "DROP", "ROW", "FILTER") { return true }
+    else if val_triple(mut p, "DROP", "FOREIGN", "KEY") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if val_matches(p, "(") { val_names(mut p)? }
+        else { val_ident(mut p)? }
+    } else if val_triple(mut p, "REPLACE", "PARTITIONED", "BY") {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "CLUSTER")?
+        val_need(mut p, "BY")?
+        val_spark_cluster(mut p)?
+    } else if val_pair(mut p, "CLUSTER", "BY") { val_spark_cluster(mut p)? }
+    else { return false }
+    true
+}
+
+priv fn val_trino_table_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "SET", "AUTHORIZATION") {
+        if !val_take(mut p, "USER") { let _ = val_take(mut p, "ROLE") }
+        val_ident(mut p)?
+    } else if val_pair(mut p, "SET", "PROPERTIES") {
+        val_assignments(mut p)?
+    } else if val_take(mut p, "EXECUTE") {
+        val_ident(mut p)?
+        if val_matches(p, "(") { val_arguments(mut p)? }
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    } else { return false }
+    true
+}

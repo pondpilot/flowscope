@@ -1,0 +1,113 @@
+namespace flowscope
+
+// A direct cast exempts the projection from AL03 unless the operand of
+// one of its casts is a function. A cast nested in a CASE, parenthesized
+// expression, subscript or another call belongs to that inner expression.
+priv fn al_simple_cast(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    let cast = false
+    let call = false
+    let cases: u64 = 0
+    let brackets: u64 = 0
+    let i = start
+    while i < end {
+        let t = tokens[i]
+        if t.depth != tokens[start].depth || rf_bracketed(t, mut brackets, dialect) {
+            i += 1
+            continue
+        }
+        if t.word("CASE") { cases += 1 }
+        if cases > 0 {
+            if t.word("END") { cases -= 1 }
+            i += 1
+            continue
+        }
+        if t.text == "::" && i + 1 < end {
+            if call { return false }
+            cast = true
+            i = fmt_type_end(tokens, i + 1, end, dialect)
+            continue
+        }
+        if t.text == "(" && i > start {
+            // Teradata converts literals and complete expressions with
+            // postfix type attributes. An identifier followed by the
+            // same parentheses parses as a function in the rule tree.
+            if dialect == "teradata" && !tokens[i - 1].ident() &&
+                val_teradata_postfix(tokens.view_of()[..end], i) { cast = true }
+            else if tokens[i - 1].ident() && !(tokens[i - 1].upper is "NOT" | "IN" | "IS" | "AND" | "OR") {
+                call = true
+            }
+        } else if (t.kind == "operator" && t.text != ":") ||
+            (t.upper is "AND" | "OR" | "IS" | "BETWEEN" | "IN" | "LIKE" | "ILIKE") {
+            call = false
+        }
+        i += 1
+    }
+    cast
+}
+
+// Datatype methods have case-sensitive names. A similarly spelled
+// schema-qualified function does not give its first component a column role.
+priv fn al_rf_method(tokens: Vec<Token>, start: u64, open: u64, dialect: str) -> bool {
+    dialect_family(dialect) == "mssql" && open >= start + 3 && tokens[open - 2].text == "." &&
+        tokens[open - 1].kind == "word" && (rf_keyword_mask(RF_METHODS, tokens[open - 1].text) &
+            rf_dialect_bit(dialect)) != 0
+}
+
+// Return the start of the last accessor and the end of the complete
+// reference. RF uses the complete reference for diagnostics while edits
+// touch only the receiver, leaving other method arguments independent.
+priv fn al_rf_accessor(tokens: Vec<Token>, start: u64, path: u64, end: u64, dialect: str) -> Option<(u64, u64)> {
+    if path <= start || path >= end { return .None }
+    if dialect == "clickhouse" {
+        // SQLFluff includes only adjacent tuple indices in the
+        // reference. A separated .1 belongs to the next expression.
+        let stop = path
+        while stop + 1 < end && tokens[stop].text == "." && tokens[stop + 1].kind == "number" &&
+            tokens[stop - 1].end == tokens[stop].start && tokens[stop].end == tokens[stop + 1].start {
+            stop += 2
+        }
+        if stop > path { return .Some((stop - 2, stop)) }
+        return .None
+    }
+    if tokens[path].text != "(" || !al_rf_method(tokens, start, path, dialect) { return .None }
+    let open = path
+    loop {
+        let stop = matching_paren(tokens, open) + 1
+        if stop > end { return .None }
+        if stop + 2 >= end || tokens[stop + 2].text != "(" || !al_rf_method(tokens, start, stop + 2, dialect) {
+            return .Some((open - 2, stop))
+        }
+        open = stop + 2
+    }
+}
+
+// AL09 tests the last identifier of a column reference, even when its
+// output label is an accessor. The edit guard preserves accessor aliases.
+priv fn al_self_column(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    let simple = al_column_name(tokens, start, end, dialect, dialect == "generic")
+    if simple.is_some() || (dialect != "clickhouse" && dialect_family(dialect) != "mssql") { return simple }
+    let path = qualified_end(tokens, start)
+    if path >= end || al_rf_parameter(tokens[start], dialect) { return .None }
+    if al_rf_accessor(tokens, start, path, end, dialect) is .Some((_, stop)) && stop == end {
+        return .Some(if dialect == "clickhouse" { path - 1 } else { path - 3 })
+    }
+    .None
+}
+
+// Some column references end in an accessor instead of an identifier.
+// AL08 compares the final component, including its original spelling.
+priv fn al_extended_label(doc: LintInput, start: u64, end: u64) -> Option<Token> {
+    let tokens = doc.tokens
+    if end < start + 3 || !tokens[start].ident() { return .None }
+    let at = tokens[start].start
+    if doc.dialect == "clickhouse" || dialect_family(doc.dialect) == "mssql" {
+        let path = qualified_end(tokens, start)
+        let .Some((last, stop)) = al_rf_accessor(tokens, start, path, end, doc.dialect) else { return .None }
+        if stop != end { return .None }
+        at = tokens[last].start
+    } else if doc.dialect != "databricks" || !tokens[start].word("IDENTIFIER") || tokens[start + 1].text != "(" ||
+        matching_paren(tokens, start + 1) != end - 1 { return .None }
+    let finish = tokens[end - 1].end
+    let text = doc.sql[at..finish].clone()
+    .Some(Token { text, upper: upper(text), kind: "word", start: at, end: finish, depth: tokens[start].depth })
+}

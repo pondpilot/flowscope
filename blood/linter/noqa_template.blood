@@ -1,0 +1,34 @@
+namespace flowscope
+
+// A comment may include the output of a tag (e.g. a generated rule list).
+// Map the bytes at its two edges independently, retaining the rendered text
+// for directive parsing. Only comments lexed in this rendering participate.
+priv fn lint_noqa_template(raw: str, tokens: Vec<Token>, mapping: TemplateSourceMap,
+                           config: std.json.Value) -> LintNoqa {
+    if !(tokens.any { token => token.kind == "comment" && token.upper.contains("NOQA") }) { return LintNoqa {} }
+    let comments: Vec<Token> = []
+    for token in tokens {
+        if token.kind != "comment" || !token.upper.contains("NOQA") || token.start >= token.end { continue }
+        let text = lint_noqa_text(token.text).to_owned()
+        if text.is_empty() { continue }
+        let .Some(start) = lint_source_byte(mapping, token.start, raw.len()) else { continue }
+        let .Some(end) = lint_source_byte(mapping, token.start + text.len() - 1, raw.len()) else { continue }
+        if start.start >= end.end || end.end > raw.len() { continue }
+        comments.push(Token {
+            kind: "comment", upper: upper(text), text: move text, start: start.start, end: end.end,
+        })
+    }
+    if comments.is_empty() { return LintNoqa {} }
+    comments.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    comments.dedup_by { a, b => a.start == b.start && a.end == b.end && a.text == b.text }
+    lint_noqa_ranges(raw, comments, config)
+}
+
+priv fn lint_apply_template_noqa(mask: LintNoqa, originals: Vec<Option<Span>>,
+                                 first_index: u64, source: Option<str>,
+                                 mut issues: Vec<Issue>, report_unused: bool = true) {
+    if lint_noqa_empty(mask) && mask.diagnostics.is_empty() { return }
+    let spans = originals.map { span => span ?? Span { start: 0, end: 0 } }
+    lint_apply_noqa(mask, spans, first_index, source, mut issues, report_unused)
+    if !mask.diagnostics.is_empty() { issues.sort_by(lint_issue_order) }
+}

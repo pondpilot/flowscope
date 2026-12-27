@@ -1,0 +1,125 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMysqlSpace {
+    Create,
+    Alter,
+    CreateLog,
+    AlterLog,
+    Undo,
+    Drop,
+}
+
+// The server tokenizes a size with a unit as a single identifier. The
+// integer prefix of a K, M or G size must fit in 31 bits before scaling.
+priv fn val_mysql_size(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") || val_mysql_hex_literal(p) {
+        val_mysql_bounded_uint(mut p, std.u64.MAX)?
+        return
+    }
+    if !val_mysql_identifier_at(p) { fail val_expected(p, "storage size") }
+    let size = unquote(p.t[p.i].text)
+    let end = lex_digits(size, 0, 10, false)
+    if end + 1 != size.len() || !(std.text.ascii_lower(size.byte(end)) is 'k' | 'm' | 'g') ||
+        (end > 0 && (std.num.parse_u64(size[..end]) ?? std.u64.MAX) > 2147483647) {
+        fail val_expected(p, "storage size")
+    }
+    p.i += 1
+}
+
+// SQLFluff treats table and index engine attributes as quoted text.
+// The native server checks JSON in these slots as well as on fields.
+priv fn val_mysql_engine_attribute(mut p: ValParser, plain_text: bool = false) fails { ValError } {
+    val_mysql_equal(mut p)
+    let text = val_mysql_string_value(mut p)?
+    if !plain_text && !text.is_empty() && (try std.json.Value.parse(text)).is_err() {
+        p.i -= 1
+        fail val_expected(p, "JSON engine attribute")
+    }
+}
+
+priv fn val_mysql_space_options(mut p: ValParser, kind: ValMysqlSpace, required: bool = false) fails { ValError } {
+    let seen: Set<str> = Set.new()
+    let need = required
+    loop {
+        let key = val_key(p).to_owned()
+        if key is "STORAGE" | "ENGINE" {
+            if !seen.insert("ENGINE") { fail val_error(p, "Duplicate tablespace engine") }
+            let _ = val_take(mut p, "STORAGE")
+            val_need(mut p, "ENGINE")?
+            val_mysql_equal(mut p)
+            val_mysql_ident_or_text(mut p)?
+        } else if kind != .Undo && (key is "WAIT" | "NO_WAIT") {
+            p.i += 1
+        } else if (kind == .Create || kind == .Alter) && key == "ENGINE_ATTRIBUTE" {
+            p.i += 1
+            val_mysql_engine_attribute(mut p)?
+        } else {
+            let allowed = match key {
+                "INITIAL_SIZE" => kind != .Drop && kind != .Undo,
+                "AUTOEXTEND_SIZE" | "MAX_SIZE" | "ENCRYPTION" => kind == .Create || kind == .Alter,
+                "NODEGROUP" | "COMMENT" => kind == .Create || kind == .CreateLog,
+                "FILE_BLOCK_SIZE" | "EXTENT_SIZE" => kind == .Create,
+                "UNDO_BUFFER_SIZE" | "REDO_BUFFER_SIZE" => kind == .CreateLog,
+                _ => false,
+            }
+            if !allowed {
+                if need { fail val_expected(p, "tablespace option") }
+                return
+            }
+            if (key is "NODEGROUP" | "COMMENT" | "FILE_BLOCK_SIZE") && !seen.insert(key.clone()) {
+                fail val_error(p, "Duplicate tablespace option $key")
+            }
+            p.i += 1
+            val_mysql_equal(mut p)
+            if key == "NODEGROUP" { val_mysql_bounded_uint(mut p, std.u64.MAX)? }
+            else if key is "COMMENT" | "ENCRYPTION" { val_ddl_quoted(mut p)? }
+            else { val_mysql_size(mut p)? }
+        }
+        need = val_take(mut p, ",")
+    }
+}
+
+priv fn val_mysql_storage(mut p: ValParser, verb: str) -> bool fails { ValError } {
+    if p.dialect != "mysql" || !(val_key(p) is "TABLESPACE" | "UNDO" | "LOGFILE") { return false }
+    let undo = val_take(mut p, "UNDO")
+    let log = !undo && val_take(mut p, "LOGFILE")
+    if log { val_need(mut p, "GROUP")? }
+    else { val_need(mut p, "TABLESPACE")? }
+    val_mysql_identifier(mut p)?
+    if verb == "DROP" {
+        val_mysql_space_options(mut p, if undo { .Undo } else { .Drop })?
+    } else if log {
+        val_need(mut p, "ADD")?
+        val_need(mut p, "UNDOFILE")?
+        val_ddl_quoted(mut p)?
+        val_mysql_space_options(mut p, if verb == "CREATE" { .CreateLog } else { .AlterLog })?
+    } else if undo {
+        if verb == "CREATE" {
+            val_need(mut p, "ADD")?
+            val_need(mut p, "DATAFILE")?
+            val_ddl_quoted(mut p)?
+        } else {
+            val_need(mut p, "SET")?
+            if !val_take(mut p, "ACTIVE") { val_need(mut p, "INACTIVE")? }
+        }
+        val_mysql_space_options(mut p, .Undo)?
+    } else if verb == "CREATE" {
+        if val_take(mut p, "ADD") {
+            val_need(mut p, "DATAFILE")?
+            val_ddl_quoted(mut p)?
+        }
+        if val_triple(mut p, "USE", "LOGFILE", "GROUP") { val_mysql_identifier(mut p)? }
+        val_mysql_space_options(mut p, .Create)?
+    } else if val_pair(mut p, "RENAME", "TO") {
+        val_mysql_identifier(mut p)?
+    } else {
+        let file = val_take(mut p, "ADD") || val_take(mut p, "DROP")
+        if file {
+            val_need(mut p, "DATAFILE")?
+            val_ddl_quoted(mut p)?
+        }
+        val_mysql_space_options(mut p, .Alter, !file)?
+    }
+    true
+}

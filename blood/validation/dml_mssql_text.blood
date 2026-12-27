@@ -1,0 +1,64 @@
+namespace flowscope
+
+// A legacy text command names a column. The final dot separates the
+// column from the complete table path, including any omitted schema.
+priv fn val_mssql_text_column(mut p: ValParser) -> (Span, u64) fails { ValError } {
+    let start = p.i
+    let _ = val_mssql_search_column(mut p, true, false)?
+    if p.i < start + 3 { fail val_expected(p, "a table-qualified column") }
+    (Span { start, end: p.i - 2 }, p.i - 1)
+}
+
+priv fn val_mssql_text_pointer(mut p: ValParser, write: bool = false) fails { ValError } {
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else if write && !val_key(p).starts_with("0X") { val_mssql_integer(mut p)? }
+    else { val_mssql_binary(mut p, true)? }
+}
+
+// A nonreserved command can also be the first part of a source name.
+// A following identifier or pointer makes the column grammar take
+// precedence, even when that column lacks the required table qualifier.
+priv fn val_mssql_text_source(p: ValParser) -> bool {
+    if val_matches(p, ".") || val_next_is(p, ".") { return true }
+    if !val_kind(p, "word") || val_mssql_source_reserved(val_key(p)) || val_key(p).starts_with("@") ||
+        p.i + 1 >= p.t.len() { return false }
+    let next = p.i + 1
+    p.t[next].kind == "quoted" || p.t[next].kind == "word" && !val_mssql_source_reserved(val_next(p)) ||
+        val_next(p).starts_with("0X")
+}
+
+// UPDATETEXT may copy from a second text column, replace with literal
+// data, or delete bytes without a replacement. WRITETEXT requires data.
+priv fn val_mssql_text_command(mut p: ValParser) -> (Span, u64, Option<(Span, u64)>) fails { ValError } {
+    let read = val_matches(p, "READTEXT")
+    let update = val_matches(p, "UPDATETEXT")
+    p.i += 1
+    if !read { let _ = val_take(mut p, "BULK") }
+    let (table, column) = val_mssql_text_column(mut p)?
+    val_mssql_text_pointer(mut p, !read)?
+    if read {
+        val_mssql_integer_arg(mut p)?
+        val_mssql_integer_arg(mut p)?
+        let _ = val_take(mut p, "HOLDLOCK")
+        return (table, column, .None)
+    }
+    if val_take(mut p, "TIMESTAMP") {
+        val_need(mut p, "=")?
+        val_mssql_binary(mut p, true)?
+    }
+    if update {
+        if !val_take(mut p, "NULL") { val_mssql_integer_arg(mut p, true)? }
+        if !val_take(mut p, "NULL") { val_mssql_integer_arg(mut p, true)? }
+    }
+    if val_take(mut p, "WITH") { val_need(mut p, "LOG")? }
+    if update && val_mssql_text_source(p) {
+        let source = val_mssql_text_column(mut p)?
+        val_mssql_text_pointer(mut p)?
+        return (table, column, .Some(source))
+    }
+    if val_kind(p, "number") { val_mssql_binary(mut p, true)? }
+    else if !val_take(mut p, "NULL") && (!update || val_kind(p, "string") || val_key(p).starts_with("@")) {
+        val_mssql_string_arg(mut p)?
+    }
+    (table, column, .None)
+}

@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "ANSI UNNEST WITH OFFSET declares two aliases and cannot lose either label" {
+    let sql = "SELECT id FROM UNNEST(vals) v WITH OFFSET pos"
+    let aliases = lint_test_findings(sql, "ansi", "LINT_AL_005")?
+    assert aliases.len() == 2
+    assert aliases[0].autofix.is_none() && aliases[1].autofix.is_none()
+    let ids = lint_test_findings(sql, "ansi", "LINT_RF_002")?
+    assert ids.len() == 2
+    rf_write_names(sql, "ansi", "id vals v pos")?
+    for projection in ["v, pos", "v.*, pos.*", "v.x, pos.n"] {
+        let used = sql.replace("SELECT id", "SELECT $projection")
+        assert lint_test_findings(used, "ansi", "LINT_AL_005")?.is_empty()
+        assert lint_test_findings(used, "ansi", "LINT_RF_001")?.is_empty()
+    }
+    let duplicate = sql.replace("OFFSET pos", "OFFSET v")
+    let duplicates = lint_test_findings(duplicate, "ansi", "LINT_AL_004")?
+    assert duplicates.len() == 1 && duplicates[0].span == .Some(Span { start: 42, end: 43 })
+    let partial = lint_test_findings("$sql WHERE pos > 0", "ansi", "LINT_AL_005")?
+    assert partial.len() == 1 && partial[0].span == .Some(Span { start: 28, end: 29 })
+}
+
+test "BigQuery WITH OFFSET binds value table columns and implicit array range names" {
+    let q = r#"{"RF02":{"force_enable":true}}"#
+    let value = "SELECT item FROM UNNEST(arr) item WITH OFFSET AS item"
+    assert lint_test_findings(value, "bigquery", "LINT_AL_004")?.is_empty()
+    assert lint_test_findings(value, "bigquery", "LINT_RF_002", q)?.is_empty()
+    rf_write_names(value, "bigquery", "item arr item item")?
+    let implicit = "SELECT pos FROM t, t.arr item WITH OFFSET pos"
+    let styles = lint_test_findings(implicit, "bigquery", "LINT_AL_001")?
+    assert styles.len() == 2 && al_test_fix(implicit, styles[1]) == implicit.replace("OFFSET pos", "OFFSET AS pos")
+    rf_write_names(implicit, "bigquery", "pos t t arr item pos")?
+    assert lint_test_findings(implicit, "bigquery", "LINT_AL_005")?.is_empty()
+    let duplicate = "SELECT id FROM t item WITH OFFSET item"
+    assert lint_test_findings(duplicate, "bigquery", "LINT_AL_004")?.len() == 1
+    assert lint_test_findings(duplicate, "bigquery", "LINT_RF_002", q)?.len() == 1
+    let limit = "SELECT item FROM UNNEST(arr) item WITH OFFSET OFFSET 3"
+    rf_write_names(limit, "bigquery", "item arr item")?
+}
+
+test "BigQuery call offsets remain independent of the input alias and value tables" {
+    let style = "LINT_AL_001"
+    let unused = "LINT_AL_005"
+    let refs = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for call in ["fn(o.id)", "ds.fn(o.id)", "TABLE(fn(o.id))"] {
+        let sql = "SELECT u.id FROM orders AS o LEFT JOIN $call AS u WITH OFFSET pos ON u.k=o.id"
+        let aliases = lint_test_findings(sql, "bigquery", style)?
+        assert aliases.len() == 1 && al_test_fix(sql, aliases[0]) == sql.replace("OFFSET pos", "OFFSET AS pos")
+        let issues = lint_test_findings(sql, "bigquery", unused)?
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == sql.replace("OFFSET pos", "OFFSET")
+        let used = sql.replace("SELECT u.id", "SELECT u.id, pos")
+        assert lint_test_findings(used, "bigquery", unused)?.is_empty()
+        let star = sql.replace("SELECT u.id", "SELECT *")
+        let protected = lint_test_findings(star, "bigquery", unused)?
+        assert protected.len() == 1 && protected[0].autofix.is_none()
+    }
+    let sole = "SELECT col FROM fn(1) WITH OFFSET AS idx"
+    let findings = lint_test_findings(sole, "bigquery", "LINT_RF_003", refs)?
+    assert findings.len() == 1 && findings[0].autofix.is_none()
+    assert lint_test_findings("SELECT idx FROM fn(1) WITH OFFSET idx", "bigquery", unused)?.is_empty()
+    assert lint_test_findings("SELECT * FROM fn(1) idx WITH OFFSET idx", "bigquery", "LINT_AL_004")?.len() == 1
+    assert lint_test_findings("SELECT * FROM UNNEST(arr) WITH OFFSET idx", "bigquery", unused)?.is_empty()
+}
+
+test "Redshift WITH OFFSET precedes a single alias and its column list" {
+    let sql = "SELECT o.id FROM orders AS o, UNNEST(o.arr) WITH OFFSET up(product, idx)"
+    assert (try parse_sql_with_dialect(sql, "redshift")).is_ok()
+    let style = lint_test_findings(sql, "redshift", "LINT_AL_001")?
+    assert style.len() == 1 && al_test_fix(sql, style[0]) == sql.replace("OFFSET up", "OFFSET AS up")
+    assert lint_test_findings(sql, "redshift", "LINT_AL_005")?.is_empty()
+    rf_write_names(sql, "redshift", "o id orders o o arr up product idx")?
+    let grouped = "SELECT v.id FROM orders AS o, UNPIVOT (o.arr[ix]) v(name)"
+    let implicit = lint_test_findings(grouped, "redshift", "LINT_AL_001")?
+    assert implicit.len() == 1 && al_test_fix(grouped, implicit[0]) == grouped.replace(") v(", ") AS v(")
+    rf_write_names(grouped, "redshift", "v id orders o o arr ix v name")?
+}

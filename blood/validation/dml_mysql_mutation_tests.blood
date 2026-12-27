@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "MySQL and MariaDB DELETE distinguish a single table from explicit alias targets" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("DELETE FROM t2, t1.* USING t2, t1 WHERE t1.id=t2.id", dialect)?
+        check_utility("DELETE QUICK LOW_PRIORITY IGNORE a.*, b FROM t AS a JOIN u AS b ON a.id=b.id", dialect)?
+        check_utility("DELETE FROM db.t.* USING db.t JOIN u ON db.t.id=u.id", dialect)?
+        check_utility("DELETE `` FROM t AS ``; DELETE FROM ``.* USING t AS ``", dialect)?
+        check_val_error("DELETE FROM ``", dialect, "table name")
+        check_utility("DELETE FROM db.t PARTITION(p1, p2) WHERE x=1 ORDER BY id LIMIT ?", dialect)?
+        for sql in ["DELETE FROM t1 alias USING t1, t2 alias", "DELETE FROM t AS a USING t AS a",
+            "DELETE FROM t,u", "DELETE FROM t JOIN u USING(id)", "DELETE FROM t.*",
+            "DELETE FROM (SELECT * FROM t) AS x", "DELETE FROM t PARTITION(p) USING t",
+            "DELETE FROM db.t.u USING db.t", "DELETE a FROM t a ORDER BY id", "DELETE FROM t USING t LIMIT 1",
+            "DELETE t FROM t RETURNING *", "DELETE FROM t LIMIT 1 OFFSET 2", "DELETE FROM t LIMIT 1,2"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("DELETE FROM db.t AS x PARTITION(p) WHERE x.id=1", "mysql")?
+    check_val_error("DELETE FROM lateral", "mysql", "table name")
+    check_utility("DELETE FROM t FORCE INDEX (idx) WHERE a > 5 ORDER BY id", "mysql")?
+    check_utility("DELETE FROM .t WHERE id>0 ORDER BY id LIMIT 1 RETURNING id, (SELECT i FROM s)", "mariadb")?
+    check_val_error("DELETE FROM t RETURNING *", "mysql", "end of statement")
+}
+
+test "MariaDB single-table DELETE aliases and hints precede the partition and period" {
+    for alias in ["a", "AS a", "= a"] {
+        check_utility("DELETE FROM dst $alias WHERE a.k=1 RETURNING a.k", "mariadb")?
+        check_utility("DELETE FROM db.dst $alias USE INDEX (idx) PARTITION(p) FOR PORTION OF app_time FROM 1 TO 2 WHERE a.k=1", "mariadb")?
+        check_utility("DELETE HISTORY FROM dst $alias FORCE INDEX (idx) PARTITION(p) BEFORE SYSTEM_TIME TIMESTAMP 1", "mariadb")?
+    }
+    check_utility("DELETE FROM .dst IGNORE INDEX (idx) WHERE k=1", "mariadb")?
+    for sql in ["DELETE FROM dst AS", "DELETE FROM dst = WHERE k=1", "DELETE FROM dst AS a b WHERE k=1",
+        "DELETE FROM dst PARTITION(p) a", "DELETE FROM dst AS a PARTITION(p) USE INDEX (idx)",
+        "DELETE FROM dst FORCE INDEX ()", "DELETE FROM dst USE INDEX (idx) AS a",
+        "DELETE HISTORY FROM dst AS BEFORE SYSTEM_TIME 1", "DELETE HISTORY FROM dst AS a WHERE k=1",
+        "DELETE FROM dst = a USING dst a"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    assert (try parse_sql_with_dialect("DELETE FROM dst = a WHERE a.k=1", "mysql")).is_err()
+}
+
+test "MySQL and MariaDB updates retain joined targets and one row count" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("UPDATE LOW_PRIORITY IGNORE t AS a JOIN u b ON a.id=b.id SET a.x:=b.y, b.z=DEFAULT WHERE b.v ORDER BY a.id LIMIT ?", dialect)?
+        check_utility("UPDATE (t a) SET a.x=1", dialect)?
+        for sql in ["UPDATE t SET x=1 FROM u", "UPDATE t FROM u SET x=1", "UPDATE OR IGNORE t SET x=1",
+            "UPDATE t SET x=1 RETURNING x", "UPDATE t SET x=1 LIMIT @n", "UPDATE t SET x=1 LIMIT -1",
+            "UPDATE t SET x=1 LIMIT 1+1", "UPDATE t SET x=1 LIMIT 2 OFFSET 1",
+            "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DELETE"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "MariaDB mutation period bounds and history units are confined to their target" {
+    check_utility("DELETE HISTORY FROM t PARTITION(p) BEFORE SYSTEM_TIME TIMESTAMP @ts", "mariadb")?
+    check_utility("DELETE HISTORY FROM t BEFORE SYSTEM_TIME TRANSACTION 1 + 2", "mariadb")?
+    check_utility("DELETE HISTORY FROM t BEFORE SYSTEM_TIME TIMESTAMP('2000-01-01')", "mariadb")?
+    check_utility("DELETE FROM t FOR PORTION OF app_time FROM @start TO @end WHERE id=1 RETURNING *", "mariadb")?
+    check_utility("UPDATE t PARTITION(p) FOR PORTION OF app_time FROM 1 TO 2 AS x SET x.col=1", "mariadb")?
+    for sql in ["DELETE HISTORY FROM t WHERE id=1", "DELETE HISTORY FROM t BEFORE SYSTEM_TIME TRANSACTION",
+        "DELETE HISTORY FROM t BEFORE SYSTEM_TIME 1>2", "DELETE FROM t FOR PORTION OF SYSTEM_TIME FROM 1 TO 2",
+        "DELETE FROM t FOR PORTION OF `system_time` FROM 1 TO 2", "DELETE t FROM t FOR PORTION OF p FROM 1 TO 2",
+        "UPDATE t AS x FOR PORTION OF p FROM 1 TO 2 SET col=1", "UPDATE t,u FOR PORTION OF p FROM 1 TO 2 SET col=1",
+        "UPDATE t FOR PORTION OF p FROM 1=1 TO 2 SET col=1", "DELETE FROM t RETURNING x LIMIT 1"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}

@@ -1,0 +1,70 @@
+namespace flowscope
+
+priv fn val_oracle_object_type(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    let _ = val_take(mut p, "FORCE")
+    if val_take(mut p, "OID") { val_comment_value(mut p)? }
+    val_oracle_sharing(mut p)?
+    if val_pair(mut p, "DEFAULT", "COLLATION") { val_ident(mut p)? }
+    while val_oracle_rights(mut p)? {}
+    // UNDER introduces a subtype directly, without AS or IS.
+    let defined = val_take(mut p, "AS") || val_take(mut p, "IS")
+    if !defined && (val_key(p) is "" | ";") { return }
+    if val_take(mut p, "UNDER") {
+        val_name(mut p)?
+        val_oracle_type_members(mut p)?
+    } else if val_take(mut p, "OBJECT") {
+        val_oracle_type_members(mut p)?
+    } else {
+        if !val_take(mut p, "TABLE") {
+            if !val_take(mut p, "VARRAY") && !val_take(mut p, "ARRAY") && !val_pair(mut p, "VARYING", "ARRAY") {
+                fail val_expected(p, "OBJECT, UNDER, VARRAY or TABLE")
+            }
+            val_need(mut p, "(")?
+            val_uint(mut p)?
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "OF")?
+        let wrapped = val_take(mut p, "(")
+        val_oracle_pl_type(mut p)?
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if wrapped { val_need(mut p, ")")? }
+        if !val_take(mut p, "PERSISTABLE") { let _ = val_pair(mut p, "NOT", "PERSISTABLE") }
+    }
+}
+
+priv fn val_oracle_type_members(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if val_key(p) is "MEMBER" | "STATIC" | "OVERRIDING" | "MAP" | "ORDER" | "FINAL" |
+            "INSTANTIABLE" | "NOT" | "CONSTRUCTOR" {
+            val_oracle_type_method(mut p)?
+        } else {
+            val_ident(mut p)?
+            val_oracle_pl_type(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    loop {
+        let negative = val_take(mut p, "NOT")
+        if val_take(mut p, "FINAL") || val_take(mut p, "INSTANTIABLE") || val_take(mut p, "PERSISTABLE") { continue }
+        if negative { fail val_expected(p, "FINAL, INSTANTIABLE or PERSISTABLE") }
+        break
+    }
+}
+
+priv fn val_oracle_type_method(mut p: ValParser) fails { ValError } {
+    while val_key(p) is "NOT" | "OVERRIDING" | "FINAL" | "INSTANTIABLE" {
+        let _ = val_take(mut p, "NOT")
+        if !val_take(mut p, "OVERRIDING") && !val_take(mut p, "FINAL") { val_need(mut p, "INSTANTIABLE")? }
+    }
+    let mapped = val_take(mut p, "MAP") || val_take(mut p, "ORDER")
+    let constructor = !mapped && val_take(mut p, "CONSTRUCTOR")
+    if !constructor && (mapped || !val_take(mut p, "STATIC")) { val_need(mut p, "MEMBER")? }
+    let function = !val_take(mut p, "PROCEDURE")
+    if function { val_need(mut p, "FUNCTION")? }
+    else if mapped || constructor { fail val_expected(p, "FUNCTION") }
+    let _ = val_oracle_signature(mut p, function, constructor)?
+}

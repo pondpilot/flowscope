@@ -1,0 +1,48 @@
+namespace flowscope
+
+test "Spark stored expressions reject parameters through nested subqueries" {
+    for expr in [
+        ":value", "?", "coalesce(: /* gap */ value, 'ok')", "CAST(? AS INT)",
+        "CASE WHEN TRUE THEN :p ELSE 1 END", "(SELECT ?)", "(SELECT x FROM IDENTIFIER(:tbl))",
+        "EXISTS (SELECT 1 FROM t WHERE id = :p)", "concat('?', upper(:v))",
+    ] {
+        for sql in [
+            "DECLARE name DEFAULT $expr", "DECLARE var x INT = $expr",
+            "CREATE TABLE t (x INT DEFAULT $expr)", "CREATE TABLE t (x INT GENERATED ALWAYS AS ($expr))",
+            "ALTER TABLE t ALTER COLUMN x SET DEFAULT $expr", "ALTER TABLE t ADD COLUMNS (x INT DEFAULT $expr)",
+        ] { assert (try check_utility(sql, "sparksql")).is_err() }
+    }
+    check_val_error("DECLARE x DEFAULT ?", "sparksql", "an expression without parameter markers")
+    check_val_error("DECLARE var DEFAULT IDENTIFIER('value')", "sparksql", "a Spark SQL data type")
+}
+
+test "Spark defaults distinguish parameter positions from paths and field separators" {
+    for sql in [
+        "DECLARE name DEFAULT CAST(NULL AS STRUCT<a: INT, b: STRING>)",
+        "DECLARE IDENTIFIER(:var) DEFAULT (SELECT v:path FROM t); SELECT ?",
+        "DECLARE VAR DEFAULT TIMESTAMP(6) WITH LOCAL TIME ZONE DEFAULT current_timestamp()",
+        "DECLARE VAR DEFAULT GEOMETRY(ANY) DEFAULT NULL", "DECLARE VAR DEFAULT abs(3.2)",
+        "CREATE TABLE IDENTIFIER(:t) (y INT, x INT GENERATED ALWAYS AS (y + 1))",
+        "ALTER TABLE t ADD COLUMNS (x STRING DEFAULT ':name ?')",
+        "CREATE TABLE t (x INT DEFAULT input:field)", "CREATE TABLE t (x INT CHECK (x > :n))",
+        "CREATE FUNCTION f(x INT DEFAULT :n) RETURNS INT RETURN x",
+        "BEGIN DECLARE n INT DEFAULT 1; SET n=: /* gap */ p; END",
+    ] { check_utility(sql, "sparksql")? }
+    check_utility("DECLARE x INT DEFAULT :x", "databricks")?
+}
+
+test "Spark parameter scope unwinds on failure and query probes respect its boundary" {
+    let sql = "(SELECT 1 + :v)"
+    let t = lex(sql, "sparksql")
+    let p = ValParser { t: t.view_of(), sql, dialect: "sparksql" }
+    assert (try val_spark_stored_expression(mut p)).is_err()
+    assert !p.spark_no_parameters
+    p.i = 1
+    p.level = 0
+    p.spark_no_parameters = true
+    assert (try val_query_alternative(mut p, true)).is_err()
+    assert p.i == 1 && p.spark_no_parameters && !p.failed_queries.is_empty()
+    p.spark_no_parameters = false
+    val_query_alternative(mut p, true)?
+    assert p.i == t.len()
+}

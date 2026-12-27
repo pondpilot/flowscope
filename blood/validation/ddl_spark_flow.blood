@@ -1,0 +1,155 @@
+namespace flowscope
+
+priv fn val_spark_cdc_columns(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "*") {
+        if val_take(mut p, "EXCEPT") { val_names(mut p)? }
+    } else { val_ddl_name_list(mut p)? }
+}
+
+priv fn val_spark_scd_type(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "SCD")?
+    val_need(mut p, "TYPE")?
+    if !val_take(mut p, "1") && !val_take(mut p, "2") { fail val_expected(p, "1 or 2") }
+}
+
+// APPLY CHANGES INTO, CREATE FLOW and an inline streaming-table FLOW
+// all start the change feed after their optional target table.
+priv fn val_spark_cdc(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FROM")?
+    val_need(mut p, "STREAM")?
+    let parens = val_take(mut p, "(")
+    val_spark_object(mut p)?
+    if parens { val_need(mut p, ")")? }
+    val_need(mut p, "KEYS")?
+    val_names(mut p)?
+    let _ = val_triple(mut p, "IGNORE", "NULL", "UPDATES")
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    let deleted = false
+    let truncated = false
+    while val_pair(mut p, "APPLY", "AS") {
+        if !deleted && val_take(mut p, "DELETE") { deleted = true }
+        else if !truncated && val_take(mut p, "TRUNCATE") { truncated = true }
+        else { fail val_expected(p, "DELETE or TRUNCATE") }
+        val_need(mut p, "WHEN")?
+        val_expr(mut p)?
+    }
+    val_need(mut p, "SEQUENCE")?
+    val_need(mut p, "BY")?
+    val_expr(mut p)?
+    if val_take(mut p, "COLUMNS") { val_spark_cdc_columns(mut p)? }
+    if val_pair(mut p, "STORED", "AS") { val_spark_scd_type(mut p)? }
+    if val_triple(mut p, "TRACK", "HISTORY", "ON") { val_spark_cdc_columns(mut p)? }
+}
+
+priv fn val_spark_auto_columns(mut p: ValParser, keys: bool = false) fails { ValError } {
+    if !keys && val_take(mut p, "*") { val_need(mut p, "EXCEPT")? }
+    val_need(mut p, "(")?
+    loop {
+        val_spark_static_identifier(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Spark checks the streaming property of the source relation. Bound a
+// grouped query or join at its closing parenthesis so the ordinary table
+// alias grammar cannot consume the following KEYS(column, ...) clause.
+priv fn val_spark_auto_source(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FROM")?
+    let grouped = val_matches(p, "(")
+    let end = if grouped { val_spark_group_end(p.t, p.i) } else { p.t.len() }
+    let source = ValParser { t: p.t[..end], sql: p.sql, dialect: p.dialect, i: p.i, level: p.level,
+        lint_extensions: p.lint_extensions, spark_no_parameters: p.spark_no_parameters }
+    if grouped { let _ = val_factor(mut source)? }
+    else { val_spark_stream(mut source)? }
+    p.i = source.i
+    if !source.spark_streaming { fail val_expected(p, "a streaming source in the AUTO CDC query") }
+    if grouped { val_spark_source_suffix(mut p, false, false, true)? }
+    let keys = val_has_pair(p, "KEYS", "(") &&
+        val_at(p.t, val_spark_group_end(p.t, p.i + 1)) != "KEYS"
+    if !keys && (val_take(mut p, "AS") || val_ident_at(p)) {
+        val_spark_static_identifier(mut p)?
+        val_alias_columns(mut p, true)?
+    }
+    val_need(mut p, "KEYS")?
+    val_spark_auto_columns(mut p, true)?
+}
+
+// Spark 4.3 permits these clauses in any order, at most once each.
+// Databricks APPLY CHANGES uses its own ordering and additional actions.
+priv fn val_spark_auto_cdc(mut p: ValParser) fails { ValError } {
+    val_spark_auto_source(mut p)?
+    let deleted = false
+    let sequenced = false
+    let columns = false
+    let stored = false
+    let tracked = false
+    loop {
+        if !deleted && val_pair(mut p, "APPLY", "AS") {
+            deleted = true
+            val_need(mut p, "DELETE")?
+            val_need(mut p, "WHEN")?
+            val_expr(mut p)?
+        } else if !sequenced && val_take(mut p, "SEQUENCE") {
+            sequenced = true
+            val_need(mut p, "BY")?
+            val_expr(mut p)?
+        } else if !columns && val_take(mut p, "COLUMNS") {
+            columns = true
+            val_spark_auto_columns(mut p)?
+        } else if !stored && val_pair(mut p, "STORED", "AS") {
+            stored = true
+            val_spark_scd_type(mut p)?
+        } else if !tracked && val_triple(mut p, "TRACK", "HISTORY", "ON") {
+            tracked = true
+            val_spark_auto_columns(mut p)?
+        } else { break }
+    }
+    if !sequenced { fail val_expected(p, "SEQUENCE BY") }
+}
+
+priv fn val_spark_flow_replace(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    else {
+        val_need(mut p, "USING")?
+        val_names(mut p)?
+        if val_pair(mut p, "SEQUENCE", "BY") { val_expr(mut p)? }
+    }
+}
+
+// Return true exactly when the caller must consume the source query.
+priv fn val_spark_flow(mut p: ValParser, inline: bool) -> bool fails { ValError } {
+    if val_pair(mut p, "AUTO", "CDC") {
+        if !inline {
+            if p.dialect == "databricks" { let _ = val_take(mut p, "ONCE") }
+            val_need(mut p, "INTO")?
+            if p.dialect == "sparksql" { val_spark_static_name(mut p)? }
+            else { val_spark_object(mut p)? }
+        }
+        if p.dialect == "sparksql" { val_spark_auto_cdc(mut p)? }
+        else { val_spark_cdc(mut p)? }
+        return false
+    }
+    if !inline && p.dialect == "sparksql" {
+        val_need(mut p, "INSERT")?
+        if !(val_key(p) is "INTO" | "OVERWRITE" | "WITH") { fail val_expected(p, "INTO or OVERWRITE") }
+        val_insert(mut p)?
+        return false
+    }
+    if p.dialect == "sparksql" { fail val_expected(p, "AUTO CDC") }
+    if inline && val_take(mut p, "REPLACE") { val_spark_flow_replace(mut p)? }
+    else {
+        val_need(mut p, "INSERT")?
+        let once = val_take(mut p, "ONCE")
+        if !inline {
+            val_need(mut p, "INTO")?
+            // ONCE can itself be the name of the target.
+            if !once && !val_next_is(p, "BY") { let _ = val_take(mut p, "ONCE") }
+            val_spark_object(mut p)?
+        }
+    }
+    val_need(mut p, "BY")?
+    val_need(mut p, "NAME")?
+    if !inline && val_take(mut p, "REPLACE") { val_spark_flow_replace(mut p)? }
+    true
+}

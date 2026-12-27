@@ -1,0 +1,47 @@
+namespace flowscope
+
+// A SQL*Plus command ends at the parser's line boundary. Prompt text and
+// parameter values are client data, even when they contain SQL words.
+priv fn cp_sqlplus(t: [Token], mut words: Map<u64, CpWord>) {
+    let value = false
+    for i in 0..t.len() {
+        if t[i].kind == "word" {
+            words.insert(t[i].start, cp_sqlplus_role(t, i, value))
+        }
+        value = !value && (t[i].upper is "SUFFIX" | "SUF" | "NULL")
+    }
+}
+
+// Spacing and capitalisation use the same command keywords. A status
+// variable or parameter name may itself look like a keyword.
+priv fn cp_sqlplus_role(t: [Token], i: u64, value: bool) -> CpWord {
+    match t[0].upper {
+        "WHENEVER" => {
+            let option = i < 3 || ((t[i].upper is "SUCCESS" | "FAILURE" | "WARNING" | "COMMIT" |
+                "ROLLBACK" | "NONE") && !(t[i - 1].text is ":" | "."))
+            if option { .Keyword } else { .Protected }
+        },
+        "SET" => if value { .Protected } else { .Keyword },
+        "SHOW" | "SHO" => {
+            let end: u64 = 2
+            let tail: CpWord = .Identifier
+            match val_at(t, 1) {
+                "ERR" | "ERRORS" => {
+                    end = 3
+                    if (val_at(t, 2) is "ANALYTIC" | "ATTRIBUTE" | "JAVA") ||
+                        ((val_at(t, 2) is "PACKAGE" | "TYPE") && val_at(t, 3) == "BODY") { end = 4 }
+                },
+                "CONNECTION" | "CONN" => end = 3,
+                "PARAMETER" | "PARAMETERS" | "SPPARAMETER" | "SPPARAMETERS" => tail = .Protected,
+                "RECYC" | "RECYCLEBIN" | "ALL" | "USER" | "SGA" | "PDBS" | "EDITION" | "HISTORY" |
+                "LNO" | "PNO" | "SQLCODE" | "CON_ID" | "CON_NAME" | "XQUERY" | "RELEASE" | "REL" |
+                "BTITLE" | "BTI" | "TTITLE" | "TTI" | "REPFOOTER" | "REPF" | "REPHEADER" | "REPH" |
+                "LOBPREFETCH" | "LOBPREF" | "ROWPREFETCH" | "ROWPREF" | "SPOOL" | "SPOO" |
+                "STATEMENTCACHE" | "STATEMENTC" => (),
+                _ => end = 1,
+            }
+            if i < end { .Keyword } else { tail }
+        },
+        _ => .Protected,
+    }
+}

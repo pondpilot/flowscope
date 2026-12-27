@@ -88,6 +88,68 @@ test('lint validates options before file edits and keeps parallel output determi
   assert.equal(stdin.stdout, 'SELECT COUNT(*) FROM t\n');
 });
 
+test('template-aware lint reports both branches and file fixes preserve inactive SQL', (t) => {
+  const { dir } = scratch(t);
+  const sql = '{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(1) AS b{% endif %}\n';
+  const file = write(dir, 'count.sql', sql);
+  const args = ['--lint', '--template', 'jinja', '--template-var', 'enabled=false', '-q'];
+  const before = JSON.parse(run(dir, [...args, '-f', 'json', 'count.sql'], '', 1).stdout);
+  const counts = before[0].violations.filter((issue) => issue.code === 'CV04');
+  assert.deepEqual(
+    counts.map((issue) => issue.column),
+    [sql.indexOf('COUNT(1)') + 1, sql.lastIndexOf('COUNT(1)') + 1]
+  );
+  const primary = JSON.stringify({ core: { render_variant_limit: 1 } });
+  const single = [...args, '--rules', 'CV04', '--rule-configs', primary, '-f', 'json', 'count.sql'];
+  const selected = JSON.parse(run(dir, single, '', 1).stdout);
+  assert.deepEqual(selected[0].violations, [counts[1]]);
+  run(dir, [...args, '--fix', '--fix-only', 'count.sql']);
+  assert.equal(readFileSync(file, 'utf8'), sql.replace('COUNT(1) AS b', 'COUNT(*) AS b'));
+  const defaults = JSON.stringify({ templater: { jinja: { context: { enabled: false } } } });
+  const configured = [
+    '--lint',
+    '--rules',
+    'CV04',
+    '--rule-configs',
+    defaults,
+    '--fix',
+    '--fix-only',
+    '-q',
+  ];
+  assert.equal(run(dir, configured, sql).stdout, readFileSync(file, 'utf8'));
+  const override = [...configured, '--template', 'jinja', '--template-var', 'enabled=true'];
+  assert.equal(run(dir, override, sql).stdout, sql.replace('COUNT(1) AS a', 'COUNT(*) AS a'));
+  const macros = { relations: '{% macro tables() %}orders{% endmacro %}' };
+  const options = JSON.stringify({ templater: { jinja: { macros } } });
+  const query = 'SELECT COUNT(1) AS n FROM {{ tables() }}\n';
+  const fixed = run(dir, [...args, '--rule-configs', options, '--fix', '--fix-only'], query);
+  assert.equal(fixed.stdout, query.replace('COUNT(1)', 'COUNT(*)'));
+  assert.deepEqual(
+    JSON.parse(run(dir, ['--lint', '-q', '-f', 'json'], '').stdout)[0].violations,
+    []
+  );
+});
+
+test('parameter templaters preserve marker bytes during lint fixes', (t) => {
+  const { dir } = scratch(t);
+  for (const [mode, settings, marker] of [
+    ['placeholder', { param_style: 'colon', tbl: 'orders' }, ':tbl'],
+    ['python', { context: { tbl: 'orders' } }, '{tbl}'],
+  ]) {
+    const options = JSON.stringify({ core: { templater: mode }, templater: { [mode]: settings } });
+    const args = ['--lint', '--rule-configs', options, '-q'];
+    const sql = 'SELECT COUNT(1) AS n FROM ' + marker + '\n';
+    const fixed = run(dir, [...args, '--fix', '--fix-only'], sql);
+    assert.equal(fixed.stdout, sql.replace('COUNT(1)', 'COUNT(*)'));
+    if (mode === 'python') {
+      const invalid = sql.replace(marker, '{tbl.upper()}');
+      const lint = JSON.parse(run(dir, [...args, '-f', 'json'], invalid, 1).stdout);
+      assert.ok(lint[0].violations.some((issue) => issue.code === 'TEMPLATE_ERROR'));
+      assert.equal(run(dir, [...args, '--fix', '--fix-only'], invalid).stdout, invalid);
+    }
+  }
+});
+
 test(
   'explicit symlink fixes preserve the link and permissions',
   { skip: process.platform === 'win32' },

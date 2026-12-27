@@ -1,0 +1,61 @@
+namespace flowscope
+
+priv fn expr_mariadb_column(t: Vec<Token>, start: u64, end: u64) -> bool {
+    start + 3 < end && t[start].text == "." && t[start + 1].ident() && t[start + 2].text == "."
+}
+
+// NOT.s.a is a qualified name. In NOT .s.a the unary operator is
+// separate and the leading dot denotes the current database.
+priv fn expr_mariadb_unary(t: Vec<Token>, start: u64, end: u64) -> bool {
+    expr_mariadb_column(t, start + 1, end) && ((t[start].text is "-" | "+" | "~" | "!") ||
+        (t[start].upper is "BINARY" | "NOT") && !mysql_qualifier_at(t.view_of()[..end], start))
+}
+
+// Only visit value arguments. A unit, sequence name, trim direction or
+// collation level isn't a field of a table in the surrounding query.
+priv fn expr_mysql_args(mut scan: ExprScan, t: Vec<Token>, start: u64, open: u64,
+                        end: u64, dialect: str, depth: u64) -> bool {
+    let token = t[open - 1]
+    let name = token.upper
+    let qualified = open != start + 1
+    if token.kind != "word" || token.end != t[open].start && val_mysql_adjacent_function(name, dialect) {
+        return false
+    }
+    if qualified && (dialect != "mariadb" || !(name is "TRIM" | "SUBSTR" | "SUBSTRING")) { return false }
+    let first = open + 1
+    match name {
+        "NEXTVAL" | "LASTVAL" | "SETVAL" if dialect == "mariadb" => return true,
+        "GET_FORMAT" | "TIMESTAMPADD" | "TIMESTAMPDIFF" if first + 1 < end && t[first + 1].text == "," => {
+            expr_list(mut scan, t, first + 2, end, dialect, depth, "")
+        },
+        "WEIGHT_STRING" if dialect == "mariadb" => {
+            let level = infer_separator(t, first, end, "LEVEL", dialect)
+            if level == end { return false }
+            expr_visit(mut scan, t, first, infer_separator(t, first, level, "AS", dialect), dialect, depth)
+        },
+        "TRIM" | "TRIM_ORACLE" if name == "TRIM" || dialect == "mariadb" => {
+            if (t[first].upper is "LEADING" | "TRAILING" | "BOTH") &&
+                !mysql_qualifier_at(t.view_of()[..end], first) { first += 1 }
+            let from = if first < end && t[first].word("FROM") { first }
+                else { infer_separator(t, first, end, "FROM", dialect) }
+            if qualified && from == end { return false }
+            expr_visit(mut scan, t, first, from, dialect, depth)
+            if from < end { expr_visit(mut scan, t, from + 1, end, dialect, depth) }
+        },
+        "SUBSTR" | "SUBSTRING" | "MID" | "POSITION" => {
+            let sep = if name == "POSITION" { "IN" } else { "FROM" }
+            let middle = infer_separator(t, first, end, sep, dialect)
+            if middle == end {
+                if qualified || name == "POSITION" { return false }
+                expr_list(mut scan, t, first, end, dialect, depth, "")
+            } else {
+                let last = infer_separator(t, middle + 1, end, "FOR", dialect)
+                expr_visit(mut scan, t, first, middle, dialect, depth)
+                expr_visit(mut scan, t, middle + 1, last, dialect, depth)
+                if last < end { expr_visit(mut scan, t, last + 1, end, dialect, depth) }
+            }
+        },
+        _ => return false,
+    }
+    true
+}

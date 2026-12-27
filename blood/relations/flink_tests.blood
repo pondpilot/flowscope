@@ -1,0 +1,93 @@
+namespace flowscope
+
+test "Flink window TVFs append timestamp fields and bind their source on one input" {
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "events", columns: [
+        ColumnSchema { name: "ts", data_type: .Some("TIMESTAMP_LTZ") }, ColumnSchema { name: "region" },
+    ] }] }
+    let step = "INTERVAL '1' MINUTE"
+    let size = "INTERVAL '5' MINUTE"
+    let calls = [
+        "TABLE(TUMBLE(TABLE events, DESCRIPTOR(ts), $size))",
+        "HOP(TABLE events, DESCRIPTOR(ts), $step, $size)",
+        "CUMULATE(DATA => TABLE events, TIMECOL => DESCRIPTOR(ts), STEP => $step, SIZE => $size)",
+        "SESSION(TABLE events PARTITION BY region, DESCRIPTOR(ts), $size)",
+    ]
+    for call in calls {
+        for select in ["*", "w.*", "window_start, w.window_end, w.window_time"] {
+            let sql = "SELECT $select FROM $call AS w WHERE w.window_end > CURRENT_TIMESTAMP"
+            assert extract_tables(parse_sql_with_dialect(sql, "flink")?) == ["events"]
+            let ctx = query_test_context("flink")
+            ctx.reg = schema_new(.Some(schema.clone()), "flink", mut ctx.issues)
+            let outputs = query_test_sql(mut ctx, sql)
+            let expected: Vec<str> = if select.contains("*") {
+                ["ts", "region", "window_start", "window_end", "window_time"]
+            } else { ["window_start", "window_end", "window_time"] }
+            assert outputs.map { field => field.name.clone() } == expected
+            assert outputs[outputs.len() - 3].data_type == .Some("TIMESTAMP")
+            assert outputs[outputs.len() - 2].data_type == .Some("TIMESTAMP")
+            assert outputs[outputs.len() - 1].data_type == .Some("TIMESTAMP_LTZ")
+            for field in ["window_start", "window_end", "window_time"] {
+                assert query_source_flow(ctx, "events", "ts", field)
+                assert !query_source_flow(ctx, "events", field, field)
+            }
+            assert ctx.issues.is_empty()
+        }
+    }
+    let ctx = query_test_context("flink")
+    let join = "SELECT a.window_start, b.window_end FROM TUMBLE(TABLE events, DESCRIPTOR(ts), $size) a JOIN SESSION(TABLE other, DESCRIPTOR(ot), $step) b ON a.region=b.region"
+    let _ = query_test_sql(mut ctx, join)
+    assert query_source_flow(ctx, "events", "ts", "window_start")
+    assert query_source_flow(ctx, "other", "ot", "window_end")
+    assert !query_source_flow(ctx, "other", "ot", "window_start")
+    let ambiguous = "SELECT window_start FROM TUMBLE(TABLE events, DESCRIPTOR(ts), $size) a JOIN SESSION(TABLE other, DESCRIPTOR(ot), $step) b ON a.region=b.region"
+    let result = analyze_at(AnalyzeRequest { dialect: "flink", sql: ambiguous }, 0)
+    assert result.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" && issue.message.contains("ambiguous") }
+    for call in ["my_ptf(TABLE events, DESCRIPTOR(ts))", "other.TUMBLE(TABLE events, DESCRIPTOR(ts), $size)"] {
+        let control = query_test_context("flink")
+        control.reg = schema_new(.Some(schema.clone()), "flink", mut control.issues)
+        let outputs = query_test_sql(mut control, "SELECT * FROM $call")
+        assert outputs.map { field => field.name.clone() } == ["ts", "region"]
+    }
+}
+
+test "Flink window completion carries generated columns through aliases and wildcards" {
+    let size = "INTERVAL '5' MINUTE"
+    let calls = ["TABLE(TUMBLE(TABLE users, DESCRIPTOR(id), $size))",
+        "HOP(TABLE (SELECT id, email FROM users), DESCRIPTOR(id), INTERVAL '1' MINUTE, $size)",
+        "SESSION(DATA => TABLE users PARTITION BY email, TIMECOL => DESCRIPTOR(id), GAP => $size)"]
+    for call in calls {
+        let names = ["email", "id", "window_end", "window_start", "window_time"]
+        assert items_scoped_names("flink", "SELECT w.| FROM $call w") == names
+        assert items_scoped_names("flink", "SELECT q.| FROM (SELECT w.* FROM $call w) q") == names
+        assert items_scoped_names("flink", "SELECT o.| FROM $call w JOIN orders o ON o.id=w.id") == ["id", "total"]
+    }
+    let sql = "WITH q AS (SELECT * FROM users) SELECT w.| FROM TUMBLE(TABLE q, DESCRIPTOR(id), $size) w"
+    assert items_scoped_names("flink", sql) == ["email", "id", "window_end", "window_start", "window_time"]
+}
+
+test "Flink TABLE and DESCRIPTOR completions use the explicit input only" {
+    let base = "SELECT * FROM TABLE(TUMBLE("
+    assert items_scoped_names("flink", "SELECT * FROM TABLE(cumul|") == ["CUMULATE("]
+    assert items_scoped_names("flink", "SELECT * FROM TABLE(ho|p(TABLE users, DESCRIPTOR(id), 1, 2))") == ["HOP"]
+    assert items_scoped_names("flink", "${base}tab|") == ["TABLE"]
+    assert items_scoped_names("flink", "${base}TABLE users, desc|") == ["DESCRIPTOR("]
+    assert items_scoped_names("flink", "${base}TABLE users, desc|riptor(id), 1))") == ["DESCRIPTOR"]
+    assert items_scoped_names("flink", "${base}TABLE users, DESCRIPTOR(id), inter|") == ["INTERVAL"]
+    for marked in ["${base}TABLE public.users, DESCRIPTOR(|",
+        "${base}DATA => TABLE users, TIMECOL => DESCRIPTOR(|))",
+        "SELECT * FROM orders o, LATERAL TABLE(VECTOR_SEARCH(TABLE users, o.total, DESCRIPTOR(|), 10))",
+        "SELECT * FROM my_ptf(input => TABLE users PARTITION BY id ORDER BY email, on_time => DESCRIPTOR(|))"] {
+        assert items_scoped_names("flink", marked) == ["email", "id"]
+    }
+    let cte = "WITH x AS (SELECT id AS event_time FROM users) ${base}TABLE x, DESCRIPTOR(|"
+    assert items_scoped_names("flink", cte) == ["event_time"]
+    let sibling = "SELECT * FROM (WITH users AS (SELECT total FROM orders) SELECT * FROM users) a JOIN TUMBLE(TABLE users, DESCRIPTOR(|"
+    assert items_scoped_names("flink", sibling) == ["email", "id"]
+    let derived = "${base}TABLE (SELECT id AS ts FROM users), DESCRIPTOR(|"
+    assert items_scoped_names("flink", derived) == ["ts"]
+    let model = "SELECT * FROM ML_PREDICT(TABLE users, MODEL sentiment, DESCRIPTOR(email, |))"
+    assert items_scoped_names("flink", model) == ["id"]
+    assert !items_scoped_names("flink", "SELECT TUMBLE(tab|").contains("TABLE")
+    assert !items_scoped_names("flink", "SELECT cumula|").contains("CUMULATE(")
+    assert !items_scoped_names("postgres", "SELECT * FROM cumul|").contains("CUMULATE(")
+}

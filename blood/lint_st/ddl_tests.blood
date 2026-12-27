@@ -1,0 +1,123 @@
+namespace flowscope
+
+test "ST rules visit model queries and distinguish Materialize raw view bodies" {
+    let select = "SELECT SUM(n), k FROM t GROUP BY k"
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, prefix) in [
+        ("ansi", "CREATE MODEL m AS "),
+        ("bigquery", "CREATE MODEL m OPTIONS(model_type='linear_reg') AS "),
+        ("materialize", "CREATE VIEW v AS "),
+        ("postgres", "CREATE MATERIALIZED VIEW v AS "),
+    ] {
+        let sql = "$prefix$select"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: prefix.len(), end: sql.find(" FROM")? })
+        let expected = sql.replace("SUM(n), k", "k, SUM(n)")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+    let raw = "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT DISTINCT(a.name), SUM(n), k FROM a JOIN b USING(id)"
+    for code in ["LINT_ST_006", "LINT_ST_007", "LINT_ST_008"] {
+        assert lint_test_findings(raw, "materialize", code)?.is_empty()
+        assert !fix_sql(raw, "materialize", fix_config([code.clone()]), FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST rules give each PostgreSQL rule action a local query scope and retain the outer statement index" {
+    let first = "SELECT 'é'; CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO ("
+    let query = "SELECT SUM(n), k FROM x GROUP BY k"
+    let sql = "$first$query; INSERT INTO dest $query; NOTIFY complete)"
+    let issues = lint_test_findings(sql, "postgres", "LINT_ST_006")?
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert issues[0].span == .Some(Span { start: first.len(), end: sql.find(" FROM")? })
+    let expected = "${first}SELECT k, SUM(n) FROM x GROUP BY k; INSERT INTO dest $query; NOTIFY complete)"
+    let config = fix_config(["LINT_ST_006"])
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == expected
+    assert !fix_sql(expected, "postgres", config, FixOptions { include_unsafe: true }).changed
+    let cte = "CREATE RULE r AS ON DELETE TO t DO ALSO (WITH x AS (SELECT 1) SELECT 1; SELECT * FROM x)"
+    let unused = lint_test_findings(cte, "postgres", "LINT_ST_003")?
+    let at = cte.find("x AS")?
+    assert unused.len() == 1 && unused[0].span == .Some(Span { start: at, end: at + 1 })
+    let join = "CREATE RULE r AS ON SELECT TO v DO INSTEAD SELECT a.name FROM a JOIN b USING(id)"
+    let fixed = fix_sql(join, "postgres", fix_config(["LINT_ST_007"]), FixOptions {})
+    assert fixed.sql == join.replace("USING(id)", "ON a.id = b.id")
+}
+
+test "ST10 checks PostgreSQL row filters, rule conditions, constraints and defaults independently" {
+    for (sql, first, second) in [
+        ("ALTER PUBLICATION p SET TABLE t WHERE (id=id), t2 WHERE (v=v)", "id=id", "v=v"),
+        ("CREATE DOMAIN d AS boolean DEFAULT 1=2 CHECK (VALUE=VALUE)", "1=2", "VALUE=VALUE"),
+        ("CREATE TABLE t (a int CHECK (a=a), b boolean DEFAULT (1=2))", "a=a", "1=2"),
+        ("CREATE RULE q AS ON UPDATE TO t WHERE OLD.x=OLD.x DO ALSO UPDATE u SET v=0 WHERE id=id", "OLD.x=OLD.x", "id=id"),
+        ("CREATE RULE q AS ON DELETE TO t DO INSTEAD (UPDATE u SET v=0 WHERE id=id; DELETE FROM u WHERE y=y)", "id=id", "y=y"),
+    ] {
+        let issues = lint_test_findings(sql, "postgres", "LINT_ST_010")?
+        let a = sql.find(first)? + first.find("=")?
+        let b = sql.find(second)? + second.find("=")?
+        assert issues.len() == 2 && issues[0].autofix.is_none() && issues[1].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: a, end: a + 1 })
+        assert issues[1].span == .Some(Span { start: b, end: b + 1 })
+    }
+    let create = "CREATE PUBLICATION p FOR TABLE t WHERE (id=id) WITH (publish=publish)"
+    let filters = lint_test_findings(create, "postgres", "LINT_ST_010")?
+    let op = create.find("=")?
+    assert filters.len() == 1 && filters[0].span == .Some(Span { start: op, end: op + 1 })
+    assert lint_test_findings("ALTER DOMAIN d SET DEFAULT 1=2", "postgres", "LINT_ST_010")?.len() == 1
+    assert lint_test_findings("CREATE TABLE dest AS SELECT * FROM t WHERE k=k", "postgres", "LINT_ST_010")?.len() == 1
+    let domain = "CREATE DOMAIN d AS boolean CHECK (CASE WHEN VALUE THEN TRUE ELSE FALSE END)"
+    assert lint_test_findings(domain, "postgres", "LINT_ST_002")?.len() == 1
+}
+
+test "ST01 avoids changing the behavior of an Oracle CASE statement in a trigger" {
+    let body = "CASE WHEN INSERTING THEN NULL; ELSE NULL; END CASE"
+    let sql = "CREATE OR REPLACE TRIGGER tr AFTER INSERT ON t BEGIN $body; END;\n/"
+    let issues = lint_test_findings(sql, "oracle", "LINT_ST_001")?
+    let at = sql.find(body)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + body.len() })
+    assert issues[0].autofix.is_none()
+    let config = fix_config(["LINT_ST_001"])
+    assert !fix_sql(sql, "oracle", config, FixOptions { include_unsafe: true }).changed
+    let expression = "BEGIN x := CASE WHEN a=1 THEN 2 ELSE NULL END; END;\n/"
+    assert fix_sql(expression, "oracle", config, FixOptions {}).sql == expression.replace(" ELSE NULL", "")
+}
+
+test "ST rules separate trigger events, conditions and body statements" {
+    for (dialect, sql) in [
+        ("mssql", "CREATE TRIGGER tr ON t AFTER INSERT AS SELECT sum(n), k FROM x GROUP BY k;"),
+        ("sqlite", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT sum(n), k FROM x GROUP BY k; END;"),
+    ] {
+        let fixed = fix_sql(sql, dialect, fix_config(["LINT_ST_006"]), FixOptions {})
+        assert fixed.sql == sql.replace("sum(n), k", "k, sum(n)")
+        assert lint_test_findings(fixed.sql, dialect, "LINT_ST_006")?.is_empty()
+    }
+    let join = "CREATE TRIGGER tr ON t AFTER INSERT AS IF EXISTS (SELECT 1 FROM inserted AS i JOIN x AS v ON v.id=i.id) BEGIN RETURN END;"
+    assert fix_sql(join, "mssql", fix_config(["LINT_ST_009"]), FixOptions {}).sql == join.replace("v.id=i.id", "i.id=v.id")
+    for (dialect, sql, comparison) in [
+        ("postgres", "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW WHEN (NEW.id=NEW.id) EXECUTE FUNCTION f()", "NEW.id=NEW.id"),
+        ("oracle", "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW WHEN (new.id=new.id) BEGIN NULL; END;\n/", "new.id=new.id"),
+        ("sqlite", "CREATE TRIGGER tr AFTER UPDATE ON t WHEN new.id=new.id BEGIN SELECT 1; END;", "new.id=new.id"),
+        ("mssql", "CREATE TRIGGER tr ON t AFTER UPDATE AS IF (x=x) BEGIN RETURN END;", "x=x"),
+        ("oracle", "CREATE OR REPLACE PACKAGE BODY p AS PROCEDURE run IS BEGIN UPDATE employees SET salary = salary + 1 WHERE id=id; END run; END p;\n/", "id=id"),
+    ] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        let op = sql.find(comparison)? + comparison.find("=")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: op, end: op + 1 })
+    }
+}
+
+test "ST rules visit policy expressions and leave null-distinct constraints intact" {
+    for (dialect, sql) in [
+        ("redshift", "ALTER MASKING POLICY mask USING (CASE WHEN x=x THEN amount ELSE NULL END)"),
+        ("snowflake", "CREATE MASKING POLICY mask AS (v STRING) RETURNS STRING -> CASE WHEN x=x THEN v ELSE NULL END"),
+    ] {
+        assert lint_test_findings(sql, dialect, "LINT_ST_010")?.len() == 1
+        assert fix_sql(sql, dialect, fix_config(["LINT_ST_001"]), FixOptions {}).sql == sql.replace(" ELSE NULL", "")
+    }
+    let policy = "CREATE POLICY p ON t USING (id=id) WITH CHECK (code=code)"
+    assert lint_test_findings(policy, "postgres", "LINT_ST_010")?.len() == 2
+    for modifier in ["NULLS DISTINCT", "NULLS NOT DISTINCT"] {
+        let sql = "CREATE TABLE t (col UUID, UNIQUE $modifier (col))"
+        assert lint_test_findings(sql, "postgres", "LINT_ST_008")?.is_empty()
+        assert !fix_sql(sql, "postgres", fix_config(["LINT_ST_008"]), FixOptions { include_unsafe: true }).changed
+    }
+}

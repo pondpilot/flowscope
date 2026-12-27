@@ -1,0 +1,64 @@
+namespace flowscope
+
+test "T-SQL distinguishes bare aliases from typed join hints and recognizes FOR PATH" {
+    for d in ["mssql", "fabric"] {
+        for label in ["HASH", "LOOP", "REMOTE", "ASOF", "ANTI", "SEMI", "GLOBAL"] {
+            let sql = "SELECT $label.k FROM tab $label JOIN u ON u.k=$label.k"
+            rf_write_names(sql, d, "$label k tab $label u u k $label k")?
+            assert lint_test_findings(sql, d, "LINT_RF_001")?.is_empty()
+            let issue = lint_test_findings(sql, d, "LINT_AL_001")?
+            assert issue.len() == 1 && al_test_fix(sql, issue[0]) == sql.replace("tab ", "tab AS ")
+            assert lint_test_findings(sql, d, "LINT_AL_005")?.is_empty()
+        }
+        let path = "SELECT t.k FROM tab FOR PATH t JOIN u ON t.k=u.k"
+        rf_write_names(path, d, "t k tab t u t k u k")?
+        assert lint_test_findings(path, d, "LINT_RF_001")?.is_empty()
+        let issue = lint_test_findings(path, d, "LINT_AL_001")?
+        assert issue.len() == 1 && al_test_fix(path, issue[0]) == path.replace("PATH t", "PATH AS t")
+        let temporal = "SELECT t.k FROM tab FOR SYSTEM_TIME AS OF '2020-01-01' FOR PATH AS t WITH (NOLOCK)"
+        rf_write_names(temporal, d, "t k tab t")?
+        assert lint_test_findings(temporal, d, "LINT_AL_005")?.is_empty()
+    }
+    for (d, hint) in [("mssql", "LOCAL HASH"), ("mssql", "REMOTE"), ("mssql", "LOCAL LOOP"),
+        ("fabric", "REDISTRIBUTE(2)"), ("fabric", "REPLICATE")] {
+        let sql = "SELECT a.k FROM a JOIN b ON a.k=b.k LEFT OUTER $hint JOIN c ON b.k=c.k"
+        rf_write_names(sql, d, "a k a b a k b k c b k c k")?
+        assert lint_test_findings(sql, d, "LINT_AL_001")?.is_empty()
+        assert lint_test_findings(sql, d, "LINT_RF_002")?.is_empty()
+    }
+}
+
+test "RF separates a completed T-SQL join predicate from a following pivot" {
+    for d in ["mssql", "fabric"] {
+        let src = "a LEFT JOIN b ON b.k=a.k PIVOT (SUM(b.v) FOR b.k IN (x,y)) AS p"
+        let sql = "SELECT p.x FROM $src LEFT JOIN c ON c.id=p.id"
+        rf_write_names(sql, d, "p x a b b k a k b v b k x y p c c id p id")?
+        for rule in ["LINT_RF_001", "LINT_RF_002"] {
+            assert lint_test_findings(sql, d, rule)?.is_empty()
+        }
+        let missing = sql.replace("c.id=p.id", "c.id=absent.id")
+        assert lint_test_findings(missing, d, "LINT_RF_001")?.len() == 1
+        let up = "SELECT p.k FROM a JOIN b ON a.k=b.k UNPIVOT (v FOR k IN (a.v,b.v)) p"
+        rf_write_names(up, d, "p k a b a k b k v k a v b v p")?
+        assert lint_test_findings(up, d, "LINT_RF_002")?.is_empty()
+        // The alias is required by the aggregate and FOR inputs.
+        let used = "SELECT * FROM t AS a PIVOT (SUM(a.v) FOR a.k IN ([1],[2])) AS p"
+        assert lint_test_findings(used, d, "LINT_AL_005")?.is_empty()
+    }
+}
+
+test "AL and RF see the sources inside ODBC escapes and the following source" {
+    for d in ["mssql", "fabric", "mysql", "mariadb"] {
+        let sql = "SELECT t.k,u.k,c.k FROM {OJ tab t LEFT JOIN uu AS u ON t.k=u.k}, c"
+        rf_write_names(sql, d, "t k u k c k tab t uu u t k u k c")?
+        assert lint_test_findings(sql, d, "LINT_RF_001")?.is_empty()
+        let unknown = sql.replace("u.k,c.k", "z.k,c.k")
+        assert lint_test_findings(unknown, d, "LINT_RF_001")?.len() == 1
+        let alias = lint_test_findings(sql, d, "LINT_AL_001")?
+        assert alias.len() == 1 && al_test_fix(sql, alias[0]) == sql.replace("tab t", "tab AS t")
+        assert lint_test_findings(sql, d, "LINT_AL_005")?.is_empty()
+    }
+    let nested = "SELECT a.k FROM {OJ a JOIN {oj b LEFT JOIN c ON b.k=c.k} ON a.k=b.k}"
+    rf_write_names(nested, "mssql", "a k a b c b k c k a k b k")?
+    assert lint_test_findings(nested, "mssql", "LINT_RF_001")?.is_empty()
+}

@@ -1,0 +1,98 @@
+namespace flowscope
+
+test "DuckDB joins can continue after transforming a completed join" {
+    for source in ["a JOIN b ON a.k=b.k", "(a JOIN b ON a.k=b.k)", "a JOIN b USING(k)"] {
+        for transform in ["PIVOT (SUM(v) FOR k IN (1,2)) p", "UNPIVOT (v FOR k IN (x,y)) p"] {
+            check_val_accept("SELECT * FROM $source $transform LEFT JOIN c ON c.k=p.k", "duckdb")
+            assert (try parse_sql_with_dialect("SELECT * FROM $source $transform LEFT JOIN c", "duckdb")).is_err()
+        }
+    }
+    check_val_error("SELECT * FROM (a) PIVOT (SUM(v) FOR k IN (1))", "duckdb", "joined table")
+}
+
+test "SQLFluff can transform a joined source before the next join" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["bigquery", "databricks", "redshift", "snowflake", "oracle"] {
+        for source in ["a LEFT JOIN b ON a.k=b.k", "(a JOIN b ON a.k=b.k)"] {
+            let sql = "SELECT p.k FROM $source UNPIVOT (v FOR k IN (x,y)) p LEFT JOIN c ON c.k=p.k"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            let pivot = "SELECT * FROM $source PIVOT (SUM(v) FOR k IN (1,2)) LEFT JOIN c ON c.k=a.k"
+            assert !fix_errors(lint_source(pivot, dialect, config, .None), "PARSE_ERROR")
+            for tail in ["PIVOT (SUM(v) FOR k IN ())", "UNPIVOT (v FOR k IN (x,))",
+                "UNPIVOT (v FOR k IN (x,y)) p LEFT JOIN c ON"] {
+                assert fix_errors(lint_source("SELECT * FROM $source $tail", dialect, config, .None), "PARSE_ERROR")
+            }
+        }
+    }
+}
+
+test "the join visitor reports pivot inputs and leaves factor suffixes inside their own span" {
+    for (dialect, lint) in [("duckdb", false), ("mssql", false), ("oracle", true), ("bigquery", true)] {
+        let sql = "a JOIN b ON a.k=b.k PIVOT (SUM(v) FOR k IN (x,y)) p LEFT JOIN c ON c.k=p.k"
+        let t = lex(sql, dialect)
+        let p = ValParser { t: t.view_of(), sql, dialect, lint_extensions: lint }
+        let factors: Vec<Span> = []
+        let pivots: Vec<Span> = []
+        let inputs: Vec<u64> = []
+        let _ = val_walk_join_pivots(mut p, { factor, _ => factors.push(factor) }, false, false, { start, suffix =>
+            inputs.push(start)
+            pivots.push(suffix)
+        })?
+        assert p.i == t.len() && factors.len() == 3 && pivots.len() == 1 && inputs[0] == 0
+        assert t[factors[2].start].word("C")
+        assert t[pivots[0].start].word("PIVOT") && t[pivots[0].end - 1].word("P")
+        let grouped = "(a JOIN b ON a.k=b.k) PIVOT (SUM(v) FOR k IN (x,y)) p"
+        let tokens = lex(grouped, dialect)
+        let group = ValParser { t: tokens.view_of(), sql: grouped, dialect, lint_extensions: lint }
+        let _ = val_walk_join_pivots(mut group, { factor, _ => factors.push(factor) }, false, false,
+            { _, suffix => pivots.push(suffix) })?
+        assert group.i == tokens.len() && factors.len() == 4 && factors[3].end == group.i && pivots.len() == 1
+    }
+}
+
+test "table pivot callbacks preserve comma ownership and source order" {
+    let sql = "x, a JOIN b ON a.k=b.k PIVOT (SUM(v) FOR k IN (y)) p, z"
+    let t = lex(sql, "duckdb")
+    let p = ValParser { t: t.view_of(), sql, dialect: "duckdb" }
+    let factors: Vec<Span> = []
+    let pivots: Vec<(u64, Span)> = []
+    val_walk_table_pivots(mut p, { factor, _ => factors.push(factor) },
+        { start, suffix => pivots.push((start, suffix)) })?
+    assert p.i == t.len() && factors.len() == 4 && pivots.len() == 1
+    let (owner, suffix) = pivots[0]
+    assert owner == factors[1].start && t[owner].word("A")
+    assert t[factors[2].start].word("B") && t[suffix.start].word("PIVOT") && t[factors[3].start].word("Z")
+    assert factors[2].end < suffix.start && suffix.end + 1 == factors[3].start
+}
+
+test "SQLFluff groups a complete table factor and still validates the surrounding join" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["postgres", "duckdb", "oracle", "clickhouse", "bigquery", "databricks", "teradata", "athena",
+        "greenplum", "hive", "impala", "flink", "exasol", "materialize", "soql", "vertica", "db2", "doris", "starrocks"] {
+        for group in ["(a)", "(a x) JOIN b ON b.k=x.k", "((a) JOIN b ON b.k=a.k)", "u JOIN (a) ON a.k=u.k"] {
+            let sql = "SELECT a.k FROM $group"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        // PostgreSQL permits an empty SELECT target list in a subquery.
+        let empty = "SELECT * FROM (SELECT)"
+        assert fix_errors(lint_source(empty, dialect, config, .None), "PARSE_ERROR") == (dialect != "postgres")
+        for group in ["()", "(a,)", "(a JOIN)", "(a JOIN b ON)", "(a) JOIN"] {
+            assert fix_errors(lint_source("SELECT a.k FROM $group", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "SQLFluff permits MATCH_RECOGNIZE after a completed Trino join" {
+    let config = fix_config(["LINT_LT_001"])
+    let pattern = "MATCH_RECOGNIZE (PARTITION BY id ORDER BY v PATTERN (A+) DEFINE A AS v > 0) p"
+    for join in ["a JOIN b ON a.k=b.k", "a JOIN b USING(k)"] {
+        let sql = "SELECT p.k FROM $join $pattern"
+        assert (try parse_sql_with_dialect(sql, "trino")).is_err()
+        assert !fix_errors(lint_source(sql, "trino", config, .None), "PARSE_ERROR")
+        check_val_accept("SELECT p.k FROM ($join) $pattern", "trino")
+        let bad = "SELECT * FROM $join MATCH_RECOGNIZE (PATTERN (A+) DEFINE A AS) p"
+        assert fix_errors(lint_source(bad, "trino", config, .None), "PARSE_ERROR")
+    }
+}

@@ -1,0 +1,271 @@
+namespace flowscope
+
+// These slots take names, not Snowflake's single-quoted output labels.
+priv fn val_snow_source_ident(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"") ||
+        val_kind(p, "word") && !val_snow_table_end(p) && !(val_key(p) is "TRUE" | "FALSE") {
+        p.i += 1
+    } else { fail val_expected(p, "a Snowflake identifier") }
+}
+
+priv fn val_snow_field(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    val_snow_source_ident(mut p)?
+    while val_take(mut p, ".") { val_snow_source_ident(mut p)? }
+    Span { start, end: p.i }
+}
+
+// Keep months separate from elapsed seconds. Their relative length
+// depends on the date to which a RANGE frame applies. RESAMPLE further
+// separates whole weeks and disallows units smaller than a second.
+@derive(Copy)
+priv struct ValSnowDuration {
+    priv months: f64 = 0.0
+    priv seconds: f64 = 0.0
+}
+
+priv fn val_snow_interval_unit(unit: view str) -> (u64, f64) {
+    match unit {
+        "YEAR" | "Y" | "YY" | "YYY" | "YYYY" | "YR" | "YEARS" | "YRS" => (1, 12.0),
+        "QUARTER" | "Q" | "QTR" | "QTRS" | "QUARTERS" => (1, 3.0),
+        "MONTH" | "MM" | "MON" | "MONS" | "MONTHS" => (1, 1.0),
+        "WEEK" | "W" | "WK" | "WEEKOFYEAR" | "WOY" | "WY" | "WEEKS" => (2, 604800.0),
+        "DAY" | "D" | "DD" | "DAYS" | "DAYOFMONTH" => (3, 86400.0),
+        "HOUR" | "H" | "HH" | "HR" | "HOURS" | "HRS" => (3, 3600.0),
+        "MINUTE" | "M" | "MI" | "MIN" | "MINUTES" | "MINS" => (3, 60.0),
+        "" | "SECOND" | "S" | "SEC" | "SECONDS" | "SECS" => (3, 1.0),
+        "MILLISECOND" | "MS" | "MSEC" | "MILLISECONDS" => (4, 0.001),
+        "MICROSECOND" | "US" | "USEC" | "MICROSECONDS" => (4, 0.000001),
+        "NANOSECOND" | "NS" | "NSEC" | "NANOSEC" | "NSECOND" | "NANOSECONDS" | "NANOSECS" | "NSECONDS" =>
+            (4, 0.000000001),
+        _ => (0, 0.0),
+    }
+}
+
+priv fn val_snow_duration(text: view str, resample: bool) -> Option<ValSnowDuration> {
+    if text.len() < 3 || !text.starts_with("'") || !text.ends_with("'") { return .None }
+    let end = text.len() - 1
+    let group: u64 = 0
+    let total = ValSnowDuration {}
+    let at: u64 = 1
+    loop {
+        let start = lex_skip_whitespace(text, at)
+        let digits = if text.byte(start) is '+' | '-' { start + 1 } else { start }
+        let number = lex_digits(text, digits, 10, false)
+        if digits == number { return .None }
+        let parsed: Option<f64> = try std.num.parse_f64(text[start..number])
+        let .Some(n) = parsed else { return .None }
+        let unit = lex_skip_whitespace(text, number)
+        at = unit
+        while at < end && std.text.is_ascii_alpha(text.byte(at)) { at += 1 }
+        let (kind, scale) = val_snow_interval_unit(text[unit..at])
+        if kind == 0 || resample && (kind == 4 || group != 0 && group != kind) { return .None }
+        group = kind
+        if kind == 1 { total.months += n * scale }
+        else { total.seconds += n * scale }
+        at = lex_skip_whitespace(text, at)
+        if at == end {
+            if total.months <= 0.0 && total.seconds <= 0.0 { return .None }
+            return .Some(total)
+        }
+        if text.byte(at) != ',' { return .None }
+        at += 1
+    }
+}
+
+// The alias belongs to the input. Metadata is appended to that same
+// source, so keep both the function and its optional replacement name.
+priv fn val_snow_resample(mut p: ValParser, column: Span -> (), metadata: (u64, u64) -> ()) fails { ValError } {
+    val_need(mut p, "RESAMPLE")?
+    val_need(mut p, "(")?
+    val_need(mut p, "USING")?
+    column(val_snow_field(mut p)?)
+    val_need(mut p, "INCREMENT")?
+    val_need(mut p, "BY")?
+    if val_take(mut p, "INTERVAL") {
+        if !val_kind(p, "string") || val_snow_duration(val_key(p), true).is_none() {
+            fail val_expected(p, "a positive RESAMPLE interval in months, weeks or seconds")
+        }
+    } else {
+        let _ = val_take(mut p, "+")
+        if !val_kind(p, "number") || (std.num.parse_f64(p.t[p.i].text) ?? 0.0) <= 0.0 {
+            fail val_expected(p, "a positive numeric constant or INTERVAL")
+        }
+    }
+    p.i += 1
+    if val_take(mut p, "PARTITION") {
+        val_need(mut p, "BY")?
+        loop {
+            column(val_snow_field(mut p)?)
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "METADATA_COLUMNS") {
+        let generated = false
+        let bucket = false
+        loop {
+            let function = p.i
+            if !generated && val_take(mut p, "IS_GENERATED") { generated = true }
+            else if !bucket && val_take(mut p, "BUCKET_START") { bucket = true }
+            else { fail val_expected(p, "a distinct IS_GENERATED() or BUCKET_START()") }
+            val_need(mut p, "(")?
+            val_need(mut p, ")")?
+            let label = function
+            if val_take(mut p, "AS") || !(val_key(p) is "," | ")") {
+                label = p.i
+                val_snow_source_ident(mut p)?
+            }
+            metadata(function, label)
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+// FIRST and LAST can also be aliases, including with a column list.
+// Only consume the read order after a directed join's ON or USING.
+priv fn val_snow_join_order(mut p: ValParser) -> u64 fails { ValError } {
+    if !val_take(mut p, "FIRST") { val_need(mut p, "LAST")? }
+    val_need(mut p, "(")?
+    let name = p.i
+    val_snow_source_ident(mut p)?
+    val_need(mut p, ")")?
+    name
+}
+
+// MATCH_CONDITION takes one inequality. ON takes a conjunction of
+// equalities, with parentheses around individual comparisons or groups.
+priv fn val_snow_asof(mut p: ValParser, time: bool) fails { ValError } {
+    val_enter(mut p)?
+    loop {
+        if val_take(mut p, "(") {
+            val_snow_asof(mut p, time)?
+            val_need(mut p, ")")?
+        } else {
+            let _ = val_snow_field(mut p)?
+            if !time { val_need(mut p, "=")? }
+            else if val_key(p) is "<" | "<=" | ">" | ">=" { p.i += 1 }
+            else { fail val_expected(p, "an ASOF inequality") }
+            let _ = val_snow_field(mut p)?
+        }
+        if time || !val_take(mut p, "AND") { break }
+    }
+    p.level -= 1
+}
+
+priv fn val_snow_view_variables(mut p: ValParser) fails { ValError } {
+    loop {
+        val_snow_source_ident(mut p)?
+        if !val_take(mut p, "=>") { val_need(mut p, "=")? }
+        let start = p.i
+        val_expr(mut p)?
+        // Values can use CASE, binds, session variables and arbitrary
+        // scalar calls. Even a nested call cannot contain a subquery.
+        for i in start..p.i {
+            if p.t[i].text == "(" && (val_at(p.t, i + 1) is "SELECT" | "WITH" | "VALUES") {
+                p.i = i + 1
+                fail val_expected(p, "a semantic variable value without a subquery")
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// Dynamic PIVOT reads one output column. ORDER BY requires DISTINCT.
+// Only consider the query's own list, skipping CTE bodies, calls and
+// window clauses. The width of a star requires schema information.
+priv fn val_snow_pivot_query(mut p: ValParser, start: u64) fails { ValError } {
+    let depth = p.t[start].depth
+    let projection = false
+    let distinct = false
+    for i in start..p.i {
+        if p.t[i].depth != depth { continue }
+        let key = p.t[i].upper
+        if key == "SELECT" {
+            projection = true
+            distinct = val_at(p.t, i + 1) == "DISTINCT"
+        } else if key == "ORDER" && val_at(p.t, i + 1) == "BY" && !distinct {
+            p.i = i
+            fail val_expected(p, "DISTINCT in an ordered PIVOT subquery")
+        } else if key is "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT" |
+            "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" { projection = false }
+        else if projection && key == "," && i + 1 < p.i {
+            let next = ValParser { t: p.t[..p.i], sql: p.sql, i: i + 1, dialect: p.dialect }
+            if !val_list_end(next) {
+                p.i = i
+                fail val_expected(p, "one column in a PIVOT subquery")
+            }
+        }
+    }
+}
+
+// Snowflake accepts session variables and bind parameters in all three
+// sample slots. Range checks apply only to literal arguments.
+priv fn val_snow_sample_amount(mut p: ValParser) -> bool fails { ValError } {
+    if val_snow_bind(mut p) {
+        if val_take(mut p, "PERCENT") { return false }
+        return val_take(mut p, "ROWS")
+    }
+    if !val_kind(p, "number") { fail val_expected(p, "a sample size or probability") }
+    // The existing PERCENT spelling also accepts numeric arithmetic.
+    if val_next(p) is "+" | "-" | "*" | "/" {
+        let start = p.i
+        val_expr(mut p)?
+        for i in start..p.i {
+            if p.t[i].kind != "number" && !(p.t[i].text is "+" | "-" | "*" | "/") {
+                p.i = i
+                fail val_expected(p, "a numeric PERCENT expression")
+            }
+        }
+        val_need(mut p, "PERCENT")?
+        return false
+    }
+    let number = p.t[p.i].text
+    if val_next_is(p, "ROWS") {
+        if !p.lint_extensions && (std.num.parse_u64(number) ?? 1000001) > 1000000 {
+            fail val_expected(p, "an integer from 0 to 1000000")
+        }
+        p.i += 2
+        return true
+    }
+    if !p.lint_extensions && (std.num.parse_f64(number) ?? 101.0) > 100.0 {
+        fail val_expected(p, "a sample probability from 0 to 100")
+    }
+    p.i += 1
+    let _ = val_take(mut p, "PERCENT")
+    false
+}
+
+priv fn val_snow_sample(mut p: ValParser, derived: bool) fails { ValError } {
+    let repeated = false
+    while val_take(mut p, "SAMPLE") || val_take(mut p, "TABLESAMPLE") {
+        let row = val_matches(p, "ROW")
+        let named = row || val_matches(p, "BERNOULLI")
+        let block = val_key(p) is "SYSTEM" | "BLOCK"
+        if block || named { p.i += 1 }
+        val_need(mut p, "(")?
+        let rows = val_snow_sample_amount(mut p)?
+        if block && rows && !p.lint_extensions { fail val_expected(p, "a block sampling probability") }
+        val_need(mut p, ")")?
+        if val_key(p) is "SEED" | "REPEATABLE" {
+            // Preserve SQLGlot's methodless SAMPLE (n ROWS) SEED and
+            // BERNOULLI (p) SEED spellings for physical tables.
+            if !p.lint_extensions && (derived || row || rows && named) {
+                fail val_expected(p, "an unseeded sample")
+            }
+            p.i += 1
+            val_need(mut p, "(")?
+            if !val_snow_bind(mut p) {
+                if !val_kind(p, "number") || !p.lint_extensions &&
+                    (std.num.parse_u64(p.t[p.i].text) ?? 2147483648) > 2147483647 {
+                    fail val_expected(p, "an integer seed from 0 to 2147483647")
+                }
+                p.i += 1
+            }
+            val_need(mut p, ")")?
+        }
+        // SQLFluff has a second sampling slot after the table factor.
+        if !p.lint_extensions || repeated { break }
+        repeated = true
+    }
+}

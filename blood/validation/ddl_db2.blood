@@ -1,0 +1,118 @@
+namespace flowscope
+
+priv fn val_db2_alias(mut p: ValParser, creating: bool) -> bool fails { ValError } {
+    if val_matches(p, "PUBLIC") && (val_next(p) is "ALIAS" | "SYNONYM") { p.i += 1 }
+    if !val_take(mut p, "ALIAS") && !val_take(mut p, "SYNONYM") { return false }
+    val_name(mut p)?
+    if creating { val_need(mut p, "FOR")? }
+    else if !val_take(mut p, "FOR") { return true }
+    if val_key(p) is "MODULE" | "SEQUENCE" | "TABLE" { p.i += 1 }
+    else if !creating { fail val_expected(p, "TABLE, MODULE or SEQUENCE") }
+    if creating { val_name(mut p)? }
+    true
+}
+
+priv fn val_db2_signed(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+    val_uint(mut p)?
+}
+
+priv fn val_db2_restart(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WITH") || val_kind(p, "number") || (val_key(p) is "+" | "-") {
+        val_db2_signed(mut p)?
+    }
+}
+
+// Sequence and identity clauses share the same unordered option names.
+// In particular, NO CACHE and NOCACHE represent one option.
+priv fn val_db2_sequence(mut p: ValParser, alter: bool, identity: bool = false) fails { ValError } {
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if !alter && !identity && val_take(mut p, "AS") { val_type(mut p)? }
+        else if !alter && val_take(mut p, "START") {
+            if identity { val_need(mut p, "WITH")? } else { let _ = val_take(mut p, "WITH") }
+            val_db2_signed(mut p)?
+        } else if alter && val_take(mut p, "RESTART") { val_db2_restart(mut p)? }
+        else if val_take(mut p, "INCREMENT") {
+            val_need(mut p, "BY")?
+            val_db2_signed(mut p)?
+        } else if !identity && val_take(mut p, "CACHE") { val_uint(mut p)? }
+        else if val_take(mut p, "MINVALUE") || val_take(mut p, "MAXVALUE") || val_take(mut p, "CACHE") {
+            val_db2_signed(mut p)?
+        } else if val_take(mut p, "NO") {
+            key = val_key(p).to_owned()
+            if !(key is "MINVALUE" | "MAXVALUE" | "CACHE" | "CYCLE" | "ORDER") {
+                fail val_expected(p, "sequence option after NO")
+            }
+            p.i += 1
+        } else if key is "NOMINVALUE" | "NOMAXVALUE" | "NOCACHE" | "NOCYCLE" | "NOORDER" {
+            key = key[2..].clone()
+            p.i += 1
+        } else if !val_take(mut p, "ORDER") && !val_take(mut p, "CYCLE") { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct sequence option") }
+    }
+    if (alter || identity) && seen.is_empty() { fail val_expected(p, "sequence option") }
+}
+
+priv fn val_db2_xml_index(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "KEY") { val_need(mut p, "KEYS")? }
+    val_need(mut p, "USING")?
+    val_need(mut p, "XMLPATTERN")?
+    val_comment_value(mut p)?
+    val_need(mut p, "AS")?
+    val_need(mut p, "SQL")?
+    val_type(mut p)?
+    if val_take(mut p, "IGNORE") || val_take(mut p, "REJECT") {
+        val_need(mut p, "INVALID")?
+        val_need(mut p, "VALUES")?
+    }
+}
+
+// Called after the opening parenthesis of the index key list.
+priv fn val_db2_index(mut p: ValParser) fails { ValError } {
+    loop {
+        if !val_triple(mut p, "BUSINESS_TIME", "WITHOUT", "OVERLAPS") {
+            val_expr(mut p)?
+            if val_key(p) is "ASC" | "DESC" | "RANDOM" { p.i += 1 }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if key is "GENERATE" | "CLUSTER" | "EXTEND" { key = "index type" }
+        if val_take(mut p, "IN") { val_name(mut p)? }
+        else if val_take(mut p, "GENERATE") { val_db2_xml_index(mut p)? }
+        else if val_pair(mut p, "EXTEND", "USING") {
+            let wrapped = val_take(mut p, "(")
+            val_name(mut p)?
+            val_ddl_exprs(mut p)?
+            if wrapped { val_need(mut p, ")")? }
+        } else if val_take(mut p, "PCTFREE") || val_take(mut p, "MINPCTUSED") || val_pair(mut p, "LEVEL2", "PCTFREE") {
+            val_uint(mut p)?
+        } else if val_take(mut p, "ALLOW") || val_take(mut p, "DISALLOW") {
+            key = "REVERSE"
+            val_need(mut p, "REVERSE")?
+            val_need(mut p, "SCANS")?
+        } else if val_pair(mut p, "PAGE", "SPLIT") {
+            if !val_take(mut p, "HIGH") && !val_take(mut p, "LOW") { val_need(mut p, "SYMMETRIC")? }
+        } else if val_take(mut p, "COLLECT") {
+            if val_take(mut p, "SAMPLED") || val_take(mut p, "UNSAMPLED") { val_need(mut p, "DETAILED")? }
+            else { let _ = val_take(mut p, "DETAILED") }
+            val_need(mut p, "STATISTICS")?
+        } else if val_take(mut p, "COMPRESS") {
+            if !val_take(mut p, "YES") { val_need(mut p, "NO")? }
+        } else if key == "INCLUDE" && val_next_is(p, "(") {
+            p.i += 1
+            val_ddl_exprs(mut p)?
+        } else if val_take(mut p, "INCLUDE") || val_take(mut p, "EXCLUDE") {
+            key = "NULL"
+            val_need(mut p, "NULL")?
+            val_need(mut p, "KEYS")?
+        } else if val_take(mut p, "PARTITIONED") || val_pair(mut p, "NOT", "PARTITIONED") { key = "PARTITIONED" }
+        else if !val_take(mut p, "CLUSTER") && !val_pair(mut p, "SPECIFICATION", "ONLY") { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct index option") }
+    }
+}

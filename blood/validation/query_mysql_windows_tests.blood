@@ -1,0 +1,81 @@
+namespace flowscope
+
+test "MySQL and MariaDB window names use identifier rules in definitions and references" {
+    for dialect in ["mysql", "mariadb"] {
+        for name in ["first", "preceding", "unbounded", "time", "json", "`rows`", "`order`"] {
+            check_val_accept("SELECT SUM(v) OVER $name FROM t WINDOW $name AS (PARTITION BY k)", dialect)
+            check_val_accept("SELECT SUM(v) OVER ($name ORDER BY k) FROM t WINDOW $name AS ()", dialect)
+        }
+        for name in ["select", "order", "rows", "range", "t.w", "@w", "'w'", "_utf8mb4"] {
+            assert (try parse_sql_with_dialect("SELECT SUM(v) OVER ($name) FROM t", dialect)).is_err()
+            assert (try parse_sql_with_dialect("SELECT v FROM t WINDOW $name AS ()", dialect)).is_err()
+        }
+        check_val_accept("SELECT SUM(v) OVER w FROM t WINDOW base AS (PARTITION BY k), w AS (base ORDER BY ts ROWS CURRENT ROW)", dialect)
+        check_val_error("SELECT v FROM t WINDOW w AS () WINDOW w2 AS ()", dialect, "found: WINDOW")
+    }
+    check_val_accept("SELECT SUM(1) OVER w WINDOW w AS ()", "mysql")
+    check_val_error("SELECT SUM(1) OVER w WINDOW w AS ()", "mariadb", "found: w")
+    check_val_accept("SELECT SUM(1) OVER w AS n WINDOW w AS ()", "mariadb")
+    check_val_accept("SELECT t.* WINDOW w AS ()", "mariadb")
+    check_val_accept("SELECT SUM(v) OVER (groups ORDER BY k) FROM t WINDOW groups AS ()", "mariadb")
+    check_val_accept("SELECT SUM(v) OVER (PARTITION BY k DESC, y ASC ORDER BY ts) FROM t", "mariadb")
+    check_val_error("SELECT SUM(v) OVER (PARTITION BY k DESC) FROM t", "mysql", "found: DESC")
+}
+
+test "MySQL window offsets require a number, marker or unit and MariaDB takes a literal" {
+    for dialect in ["mysql", "mariadb"] {
+        for frame in ["ROWS 1 PRECEDING", "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CURRENT ROW AND 2.5 FOLLOWING", "ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING"] {
+            check_val_accept("SELECT SUM(v) OVER (ORDER BY k $frame) FROM t", dialect)
+        }
+        for frame in ["ROWS 1 FOLLOWING", "ROWS UNBOUNDED FOLLOWING", "RANGE 1 + 2 PRECEDING",
+            "ROWS -1 PRECEDING", "ROWS +1 PRECEDING", "ROWS (1) PRECEDING", "RANGE (SELECT 1) PRECEDING",
+            "ROWS amount PRECEDING", "ROWS @n PRECEDING", "ROWS :x PRECEDING", "ROWS 1 PRECEDING EXCLUDE TIES",
+            "ROWS BETWEEN 1 PRECEDING AND ?1 FOLLOWING", "RANGE INTERVAL 1 DAYS PRECEDING",
+            "RANGE INTERVAL 1 DAY TO SECOND PRECEDING", "RANGE INTERVAL(n,1) PRECEDING"] {
+            assert (try parse_sql_with_dialect("SELECT SUM(v) OVER (ORDER BY k $frame) FROM t", dialect)).is_err()
+        }
+    }
+    for frame in ["ROWS ? PRECEDING", "RANGE INTERVAL 2 DAY PRECEDING", "RANGE INTERVAL (n*2) HOUR PRECEDING",
+        "RANGE BETWEEN INTERVAL ? MONTH PRECEDING AND INTERVAL '2:00' HOUR_MINUTE FOLLOWING"] {
+        let sql = "SELECT SUM(v) OVER (ORDER BY ts $frame) FROM t"
+        check_val_accept(sql, "mysql")
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for value in ["'1'", "'1' '2'", "_utf8mb4'2'", "N'1'", "0x10", "B'10'", "TRUE", "NULL", "DATE '2024-04-12'"] {
+        let sql = "SELECT SUM(v) OVER (ORDER BY k ROWS $value PRECEDING) FROM t"
+        check_val_accept(sql, "mariadb")
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    check_val_accept("SELECT SUM(1) OVER (ROWS 1 PRECEDING EXCLUDE NO OTHERS)", "mariadb")
+    check_val_error("SELECT SUM(1) OVER (ORDER BY 1 GROUPS 1 PRECEDING)", "mariadb", "ROWS or RANGE")
+}
+
+test "MySQL and MariaDB group keys, sort options and lint-only window syntax" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT k, COUNT(*) FROM t GROUP BY all.k, u.k WITH ROLLUP", dialect)
+        check_val_accept("SELECT SUM(k) OVER () FROM t WHERE k>0 GROUP BY k HAVING k>0 WINDOW w AS () ORDER BY k DESC LIMIT 2", dialect)
+        for tail in ["QUALIFY x=1", "CLUSTER BY x", "DISTRIBUTE BY x", "SORT BY x", "CONNECT BY x",
+            "START WITH x CONNECT BY x", "WINDOW w AS () QUALIFY x", "GROUP BY ALL", "ORDER BY x NULLS LAST"] {
+            assert (try parse_sql_with_dialect("SELECT x FROM t AS q $tail", dialect)).is_err()
+        }
+        for sql in ["SELECT k FROM t ORDER BY k DESC NULLS FIRST", "SELECT SUM(k) OVER (ORDER BY k NULLS LAST) FROM t",
+            "SELECT SUM(k) OVER w FROM t WINDOW w AS base", "SELECT SUM(k) OVER (ROWS n PRECEDING) FROM t",
+            "SELECT SUM(k) OVER (ROWS 1 FOLLOWING) FROM t"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for frame in ["ROWS @x PRECEDING", "ROWS 1+2 PRECEDING", "ROWS -1 PRECEDING", "RANGE INTERVAL 1 DAYS PRECEDING"] {
+            assert fix_errors(lint_source("SELECT SUM(k) OVER ($frame) FROM t", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("SELECT x FROM t GROUP BY x DESC, y ASC WITH ROLLUP", "mariadb")
+    check_val_error("SELECT x FROM t GROUP BY x DESC", "mysql", "found: DESC")
+    for clause in ["ALL", "GROUPING SETS ((k),())"] {
+        let sql = "SELECT k FROM t GROUP BY $clause"
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+        assert !fix_errors(lint_source(sql, "mysql", config, .None), "PARSE_ERROR")
+        assert fix_errors(lint_source(sql, "mariadb", config, .None), "PARSE_ERROR")
+    }
+}

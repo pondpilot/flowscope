@@ -1,0 +1,379 @@
+namespace flowscope
+
+test "MySQL query limits accept counts, parameter markers and routine variables" {
+    for dialect in ["mysql", "mariadb"] {
+        for tail in ["LIMIT 0", "LIMIT 18446744073709551615", "LIMIT ?, ?", "LIMIT 5 OFFSET ?",
+            "LIMIT local_count", "LIMIT ? OFFSET local_offset"] {
+            check_val_accept("SELECT x FROM t ORDER BY x $tail", dialect)
+        }
+        for value in ["-1", "+2", "1.5", "1e3", "0x20", "18446744073709551616",
+            "ALL", "@x", "NULL", "'1'", "(1)", "1+1", "?1", "1,2 OFFSET 3"] {
+            assert (try parse_sql_with_dialect("SELECT x FROM t LIMIT $value", dialect)).is_err()
+        }
+        check_val_error("SELECT 1 LIMIT 2,", dialect, "literal int, found: EOF")
+        check_val_accept("CREATE PROCEDURE p(IN n INT) SELECT * FROM t LIMIT n", dialect)
+    }
+    for tail in ["LIMIT rec.n", "LIMIT ROWS EXAMINED ?", "LIMIT 1,3 ROWS EXAMINED 100",
+        "LIMIT ? OFFSET 0 ROWS EXAMINED 20", "OFFSET 2 ROWS", "FETCH FIRST ROW ONLY",
+        "OFFSET 1 ROW FETCH NEXT ? ROWS WITH TIES"] {
+        check_val_accept("SELECT x FROM t ORDER BY x $tail", "mariadb")
+        assert (try parse_sql_with_dialect("SELECT x FROM t ORDER BY x $tail", "mysql")).is_err()
+    }
+    for tail in ["LIMIT ROWS EXAMINED", "LIMIT 3 ROW EXAMINED 1", "LIMIT 1 ROWS EXAMINED 2 OFFSET 0",
+        "OFFSET 2", "OFFSET 1 ROW LIMIT 2", "FETCH 1 ROW ONLY", "FETCH NEXT 1 ROW", "FETCH NEXT -1 ROWS ONLY"] {
+        assert (try parse_sql_with_dialect("SELECT 1 $tail", "mariadb")).is_err()
+    }
+}
+
+test "MySQL and MariaDB locking clauses have different targets and wait policies" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT id FROM t LIMIT 1 FOR UPDATE SKIP LOCKED", dialect)
+        check_val_accept("SELECT * FROM (SELECT x FROM t FOR UPDATE NOWAIT) q", dialect)
+        check_val_accept("SELECT 1 LOCK IN SHARE MODE", dialect)
+        for tail in ["FOR KEY SHARE", "FOR UPDATE NOWAIT SKIP LOCKED", "FOR UPDATE WAIT ?",
+            "FOR UPDATE OF a.b.c", "FOR UPDATE OF a,", "FOR JSON AUTO"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM t $tail", dialect)).is_err()
+        }
+    }
+    for tail in ["FOR SHARE", "FOR UPDATE OF t,db.u SKIP LOCKED", "FOR UPDATE OF t FOR SHARE OF u NOWAIT"] {
+        check_val_accept("SELECT * FROM t JOIN db.u $tail", "mysql")
+        assert (try parse_sql_with_dialect("SELECT * FROM t JOIN db.u $tail", "mariadb")).is_err()
+    }
+    for tail in ["LOCK IN SHARE MODE WAIT 2", "FOR UPDATE WAIT +2", "FOR UPDATE WAIT 1.2",
+        "LOCK IN SHARE MODE SKIP LOCKED", "FOR UPDATE INTO @x FOR UPDATE"] {
+        check_val_accept("SELECT x FROM t $tail", "mariadb")
+        assert (try parse_sql_with_dialect("SELECT x FROM t $tail", "mysql")).is_err()
+    }
+}
+
+test "MySQL and MariaDB scope INTO to the final statement or permitted source" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in ["SELECT x INTO @v FROM t", "SELECT x FROM t ORDER BY x LIMIT 1 INTO @v FOR UPDATE",
+            "SELECT 1 UNION SELECT 2 INTO @v", "SELECT 1 UNION SELECT x FROM t INTO @v",
+            "WITH q AS (SELECT x FROM t) SELECT x INTO @v FROM q", "CREATE PROCEDURE p() BEGIN SELECT 1 INTO @v; END"] {
+            check_val_accept(sql, dialect)
+        }
+        for sql in ["SELECT x INTO @v FROM t INTO @w", "SELECT 1 INTO @v UNION SELECT 2",
+            "(SELECT 1 INTO @v) INTO @w", "SELECT (SELECT 1 INTO @v)", "CALL p((SELECT 1 INTO @v))",
+            "SELECT * FROM (SELECT x FROM t INTO @v) s", "WITH q AS (SELECT 1 INTO @v) SELECT 1",
+            "CREATE VIEW v AS SELECT 1 INTO @v", "INSERT INTO dst SELECT x FROM t INTO @v",
+            "SELECT 1 UNION ALL (SELECT 1 INTO @v) INTO @w"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    for sql in ["(SELECT 1 INTO @v)", "SELECT 1 UNION (SELECT 2 INTO @v)",
+        "SELECT 1 UNION SELECT x INTO @v FROM t", "INSERT INTO dst SELECT x INTO @v FROM t",
+        "CREATE TABLE dst AS SELECT x INTO @v FROM t"] {
+        check_val_accept(sql, "mysql")
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}
+
+test "Query output and procedure argument scopes restore their caller even on failure" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in ["SELECT x INTO @v FROM t", "SELECT x INTO @v FROM t INTO @w"] {
+            let tokens = lex(sql, dialect)
+            let p = ValParser { t: tokens.view_of(), sql, dialect, mysql_output: .Forbidden }
+            let result = try val_query(mut p, .Statement)
+            assert result.is_ok() == !sql.ends_with("@w")
+            assert p.mysql_output == .Forbidden
+        }
+    }
+    for sql in ["SELECT 1 PROCEDURE analyse()", "SELECT x FROM t PROCEDURE analyse(1+2, ?)",
+        "SELECT x FROM t FOR UPDATE PROCEDURE analyse() FOR UPDATE"] {
+        check_val_accept(sql, "mariadb")
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["SELECT 1 PROCEDURE analyse((SELECT 1))", "SELECT 1 PROCEDURE analyse(1,)",
+        "SELECT 1 PROCEDURE analyse() INTO @v", "SELECT (SELECT 1 PROCEDURE analyse())",
+        "INSERT INTO dst SELECT x FROM t PROCEDURE analyse()"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}
+
+test "Query VALUES, TABLE and CTE bodies use their dialect's query forms" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("INSERT INTO t VALUES (1), (2)", dialect)
+        for sql in ["VALUE (1)", "VALUES ROW(1),(2)", "VALUES (1),ROW(2)", "SELECT 1 UNION BY NAME SELECT 2",
+            "SELECT 1 MINUS SELECT 2", "WITH q(a INT) AS (SELECT 1) SELECT * FROM q",
+            "WITH q AS (SELECT 1) INSERT INTO dst SELECT * FROM q"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    for sql in ["VALUES ROW(1), ROW(2) ORDER BY 1 LIMIT 1", "SELECT (VALUES ROW(1))",
+        "WITH q AS (TABLE db.t) TABLE q", "SELECT x FROM t WHERE x IN (TABLE u)",
+        "TABLE t UNION ALL VALUES ROW(2)", "WITH q AS (SELECT 1) UPDATE t SET x=1"] {
+        check_val_accept(sql, "mysql")
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for sql in ["VALUES (1), (2)", "SELECT 1 UNION VALUES (2)", "WITH q AS (VALUES (1)) SELECT * FROM q",
+        "WITH RECURSIVE q(id) AS (SELECT 1) CYCLE id RESTRICT, z AS (SELECT 2) SELECT * FROM q"] {
+        check_val_accept(sql, "mariadb")
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["TABLE t AS tt", "TABLE t WHERE x=1", "TABLE db.t.column", "VALUES ROW(1), ROW(2,)"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for suffix in ["CYCLE id", "CYCLE q.id RESTRICT", "CYCLE (id) RESTRICT", "CYCLE id RESTRICT CYCLE x RESTRICT"] {
+        assert (try parse_sql_with_dialect("WITH RECURSIVE q AS (SELECT 1) $suffix SELECT * FROM q", "mariadb")).is_err()
+    }
+    let sql = "q(id) AS (SELECT 1) CYCLE id, x RESTRICT SELECT * FROM q"
+    let t = lex(sql, "mariadb")
+    for validated in [true, false] {
+        let p = ValParser { t: t.view_of(), sql, dialect: "mariadb" }
+        assert val_cte_item(mut p, true, validated)? == .Some(Span { start: 6, end: 8 })
+        assert val_key(p) == "SELECT"
+    }
+}
+
+test "MySQL SELECT modifiers distinguish synonyms, qualifiers and labels" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in ["SELECT ALL ALL 1", "SELECT DISTINCT HIGH_PRIORITY DISTINCTROW x FROM t",
+            "SELECT ALL.k, DISTINCTROW.k, SQL_BIG_RESULT.k FROM t", "SELECT DISTINCT ALL.k FROM t",
+            "SELECT SQL_NO_CACHE.k FROM t", "SELECT 1 end, x AS `` FROM t", "SELECT * FROM t AS ``",
+            "WITH `` AS (SELECT 1) SELECT 1", "WITH q(``) AS (SELECT 1) SELECT 1",
+            "SELECT x 'name' FROM t", "SELECT 1 top FROM t sample", "SELECT 1 AS `order`"] {
+            check_val_accept(sql, dialect)
+        }
+        for sql in ["SELECT ALL DISTINCT x FROM t", "SELECT DISTINCTROW ALL x FROM t",
+            "SELECT DISTINCT ON (x) x FROM t", "SELECT high_priority .k FROM t", "SELECT ALL.* FROM t",
+            "SELECT 1 AS order", "SELECT @ FOR", "SELECT x FROM t AS window", "WITH order AS (SELECT 1) SELECT 1"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_val_accept("SELECT 1 OFFSET FROM t OFFSET", "mysql")
+    check_val_accept("SELECT SQL_CACHE FROM t", "mysql")
+    check_val_accept("SELECT UNIQUE x FROM t", "mariadb")
+    check_val_accept("SELECT UNIQUE(x) FROM t", "mariadb")
+    check_val_accept("SELECT x window FROM t lateral", "mariadb")
+    check_val_error("SELECT UNIQUE x FROM t", "mysql", "a SELECT expression")
+}
+
+test "SQLFluff MySQL names, row constructors and lock extensions stay lint-only" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb"] {
+        for sql in ["SELECT * FROM t AS 'alias'", "SELECT * FROM t \"alias\"", "VALUE ROW(1)",
+            "VALUES ROW(1),(2)", "SELECT 1 LIMIT @n", "SELECT 1 LIMIT -1", "SELECT 1 LIMIT 0+1",
+            "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for sql in ["SELECT * FROM t AS 'a' x", "SELECT 1 AS order", "VALUES (1,)", "VALUES ROW(1),",
+            "SELECT 1 LIMIT 0+", "SELECT * FROM t FOR UPDATE OF a,"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for (dialect, sql) in [("mysql", "SELECT 1 AS row"), ("mysql", "SELECT UNIQUE(x) FROM t"),
+        ("mysql", "WITH cube AS (SELECT 1) SELECT 1"), ("mariadb", "SELECT x portion FROM t"),
+        ("mariadb", "SELECT x FROM t FOR SHARE OF t, u NOWAIT"), ("mariadb", "SELECT x FROM t FOR UPDATE OF t"),
+        ("mariadb", "VALUES ROW(1), ROW(2)")] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "MariaDB history points own a unit and a bit expression before the alias" {
+    for clause in ["AS OF TIMESTAMP @t", "AS OF TRANSACTION ?", "AS OF TIMESTAMP NOW(6)",
+        "AS OF TIMESTAMP('2020-01-01', '12:00:00')", "AS OF TRANSACTION (SELECT x FROM history)",
+        "AS OF (1 OR 2)", "FROM TIMESTAMP @lo TO TIMESTAMP @hi",
+        "BETWEEN TRANSACTION 1+2 AND TRANSACTION @current"] {
+        check_val_accept("SELECT * FROM t FOR SYSTEM_TIME $clause AS v FOR UPDATE", "mariadb")
+        assert (try parse_sql_with_dialect("SELECT * FROM t FOR SYSTEM_TIME $clause AS v", "mysql")).is_err()
+    }
+    check_val_accept("SELECT * FROM (SELECT * FROM t) FOR SYSTEM_TIME AS OF TIMESTAMP @ts AS v", "mariadb")
+    for clause in ["AS OF TRANSACTION", "AS OF TIMESTAMP", "AS OF 1 = 2", "AS OF a OR b",
+        "AS OF x IS NULL", "FROM TRANSACTION 2 TO", "BETWEEN 1 AND x AND y", "ALL FOR SYSTEM_TIME ALL"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t FOR SYSTEM_TIME $clause", "mariadb")).is_err()
+    }
+}
+
+test "MySQL outfile and load statements share separators and charset syntax" {
+    for dialect in ["mysql", "mariadb"] {
+        for prefix in ["SELECT 1 INTO OUTFILE 'path'", "LOAD DATA INFILE 'path' INTO TABLE t",
+            "LOAD XML INFILE 'path' INTO TABLE t"] {
+            for suffix in ["CHARSET utf8mb4 COLUMNS TERMINATED BY ',' TERMINATED BY '|'",
+                "CHARACTER SET BINARY FIELDS ENCLOSED BY X'22' OPTIONALLY ENCLOSED BY ':'",
+                "FIELDS ESCAPED BY 0x5c TERMINATED BY ',' LINES TERMINATED BY X'0a' STARTING BY '>>'",
+                "LINES STARTING BY B'01' TERMINATED BY 'x' TERMINATED BY 'y'"] {
+                if prefix.starts_with("LOAD") { check_utility("$prefix $suffix", dialect)? }
+                else { check_val_accept("$prefix $suffix", dialect) }
+            }
+            for suffix in ["FIELDS", "LINES", "FIELDS OPTIONALLY TERMINATED BY 'x'", "FIELDS ESCAPED BY @s",
+                "LINES TERMINATED BY N'x'", "LINES STARTING BY 'x' FIELDS TERMINATED BY ','",
+                "COLUMNS ENCLOSED BY _utf8mb4 'x'", "FIELDS TERMINATED BY 'x' FIELDS ESCAPED BY 'y'"] {
+                assert (try parse_sql_with_dialect("$prefix $suffix", dialect)).is_err()
+            }
+        }
+        check_val_accept("SELECT * INTO OUTFILE 'file' CHARSET 'utf8' FIELDS TERMINATED BY ',' FROM t", dialect)
+        check_val_accept("SELECT 1 INTO DUMPFILE 'file'", dialect)
+        for file in ["OUTFILE N'file'", "DUMPFILE X'66'", "OUTFILE @file", "DUMPFILE 'f' CHARSET utf8",
+            "DUMPFILE 'f' FIELDS TERMINATED BY ','", "OUTFILE 'f' ROWS IDENTIFIED BY 'x'"] {
+            assert (try parse_sql_with_dialect("SELECT 1 INTO $file", dialect)).is_err()
+        }
+    }
+}
+
+test "MySQL star lists require qualification after the first item" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb"] {
+        for list in ["*, x", "*, t.*, 1", "x, d.t.*", "x, t.*, u.*", "x, COUNT(*)", "x.select.*", "select.t.*"] {
+            check_val_accept("SELECT $list FROM t", dialect)
+        }
+        for list in ["*, *", "x, *", "*, x, *", "(*), x", "COUNT(t.*)", "COUNT((*))", "db.s.t.*",
+            "x. select.*", "db.'t'.*"] {
+            assert (try parse_sql_with_dialect("SELECT $list FROM t", dialect)).is_err()
+        }
+        for sql in ["SELECT x, * FROM t", "SELECT DISTINCT ALL(x) FROM t", "SELECT ALL DISTINCT(x) FROM t"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("DELETE FROM t RETURNING *, x, t.*", "mariadb")
+    check_val_error("DELETE FROM t RETURNING x, *", "mariadb", "a qualified wildcard or an expression")
+}
+
+test "SQLFluff accepts lock clauses following variable targets and Redshift lock strengths" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, tail) in [("redshift", "FOR KEY SHARE OF t SKIP LOCKED"), ("redshift", "FOR NO KEY UPDATE"),
+        ("doris", "INTO @a FOR UPDATE"), ("starrocks", "INTO @a, @b FOR SHARE NOWAIT")] {
+        let sql = "SELECT t.k FROM t LEFT JOIN u ON u.k=t.k $tail"
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    for tail in ["FOR KEY UPDATE", "FOR NO KEY SHARE", "FOR KEY SHARE OF", "FOR NO KEY UPDATE OF a,"] {
+        assert fix_errors(lint_source("SELECT * FROM t $tail", "redshift", config, .None), "PARSE_ERROR")
+    }
+    for dialect in ["doris", "starrocks"] {
+        for tail in ["INTO @a FOR", "INTO @a FOR KEY SHARE", "INTO @a FOR UPDATE OF", "INTO OUTFILE 'x' FOR UPDATE"] {
+            assert fix_errors(lint_source("SELECT * FROM t $tail", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "MariaDB history points distinguish timestamp calls from arithmetic on an explicit unit" {
+    for value in ["TIMESTAMP 1", "TIMESTAMP @ts", "TIMESTAMP now() - INTERVAL 2 DAY",
+        "TIMESTAMP ('2023-06-01','01:23:45')", "TIMESTAMP ((SELECT ts FROM src))",
+        "TRANSACTION (SELECT id FROM txn)", "TRANSACTION TIMESTAMP(1)+1", "to.x", "as.x",
+        "INTERVAL 2 DAY + now()", "TIMESTAMP INTERVAL(1,2)", "(INTERVAL 2 HOUR + now())"] {
+        check_val_accept("SELECT * FROM t FOR SYSTEM_TIME AS OF $value AS old_t", "mariadb")
+        check_utility("DELETE HISTORY FROM t BEFORE SYSTEM_TIME $value", "mariadb")?
+    }
+    for value in ["TIMESTAMP ()", "TIMESTAMP(1,2,3)", "TIMESTAMP(1) - INTERVAL 1 DAY",
+        "TIMESTAMP '2024-01-01 00:00:00' + 1", "TIMESTAMP (SELECT ts FROM src)",
+        "TRANSACTION TIMESTAMP 1", "TIMESTAMP TIMESTAMP 1", "TIMESTAMP + INTERVAL 1 DAY",
+        "TRANSACTION (INTERVAL 1 DAY)", "INTERVAL 1 DAY - NOW()", "NOT x", "TIMESTAMP :x"] {
+        for prefix in ["SELECT * FROM t FOR SYSTEM_TIME AS OF", "DELETE HISTORY FROM t BEFORE SYSTEM_TIME"] {
+            assert (try parse_sql_with_dialect("$prefix $value", "mariadb")).is_err()
+        }
+    }
+    check_val_accept("SELECT * FROM t FOR SYSTEM_TIME FROM to.k TO as.k AS v", "mariadb")
+}
+
+test "MariaDB cursor procedures are local to a single query and still forbid INTO" {
+    let prefix = "CREATE PROCEDURE p() BEGIN DECLARE c CURSOR FOR"
+    for query in ["SELECT * FROM t PROCEDURE analyse()", "WITH q AS (SELECT 1) SELECT * FROM q PROCEDURE analyse()",
+        "VALUES (1) PROCEDURE analyse()", "SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE PROCEDURE p(1,2) FOR UPDATE"] {
+        check_utility("$prefix $query; END", "mariadb")?
+        assert (try parse_sql_with_dialect("$prefix $query; END", "mysql")).is_err()
+    }
+    for query in ["SELECT x INTO @v FROM t", "SELECT x FROM t INTO @v", "SELECT x INTO @v FROM t PROCEDURE analyse()",
+        "SELECT 1 PROCEDURE analyse() INTO @v", "SELECT (SELECT 1 PROCEDURE analyse())",
+        "SELECT 1 UNION SELECT 2 PROCEDURE analyse()", "SELECT 1 PROCEDURE analyse((SELECT 1))"] {
+        for dialect in ["mariadb", "mysql"] {
+            assert (try parse_sql_with_dialect("$prefix $query; END", dialect)).is_err()
+        }
+    }
+}
+
+test "SQLFluff local variable projections leave ordinary unary expressions and calls intact" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        for word in ["BINARY", "NOT", "EXISTS", "INTERVAL"] {
+            let sql = "SELECT c, $word FROM tab AS t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for item in ["BINARY, BINARY", "NOT, EXISTS", "EXISTS AS x", "INTERVAL AS x", "INTERVAL x", "EXISTS short_name"] {
+            let sql = "SELECT $item FROM tab t JOIN other u ON t.k=u.k"
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mysql", "mariadb"] {
+        for item in ["NOT k", "BINARY k", "EXISTS (SELECT 1 FROM src)", "INTERVAL n DAY"] {
+            check_val_accept("SELECT $item FROM tab AS t", dialect)
+        }
+        for item in ["NOT +", "BINARY +", "EXISTS AS", "INTERVAL 1", "EXISTS x y", "SUM(NOT)", "k + BINARY"] {
+            assert fix_errors(lint_source("SELECT $item FROM tab AS t", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "Doris lint retains RETURNING as a first argument without a following type" {
+    let config = fix_config(["LINT_LT_001"])
+    for expr in ["SUM(returning)", "CONCAT(returning,x)"] {
+        let sql = "SELECT $expr FROM tab AS t"
+        assert (try parse_sql_with_dialect(sql, "doris")).is_err()
+        assert !fix_errors(lint_source(sql, "doris", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT JSON_ARRAY(RETURNING VARCHAR(32))", "SELECT JSON_ARRAY(1, 2 RETURNING VARCHAR(20))",
+        "SELECT JSON_OBJECT('k' VALUE v RETURNING VARCHAR(10)) FROM t"] {
+        check_val_accept(sql, "doris")
+    }
+    for sql in ["SELECT JSON_ARRAY(1 RETURNING)", "SELECT SUM(returning,)", "SELECT CONCAT(,returning)"] {
+        assert fix_errors(lint_source(sql, "doris", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff distinguishes CASE, MATCH and TRIM labels from incomplete calls" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        for name in ["CASE", "MATCH", "TRIM"] {
+            if (name == "TRIM") != (dialect is "doris" | "starrocks") { continue }
+            for item in ["t.c, $name", "$name AS z, t.x AS z", "$name lab, t.c AS lab"] {
+                let sql = "SELECT $item FROM tab AS t"
+                assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+                assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            }
+        }
+        for name in ["SOME", "ANY"] {
+            let sql = "SELECT v + $name, SUM($name) FROM tab AS t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            check_val_accept("SELECT v FROM t WHERE v < $name (SELECT k FROM s)", dialect)
+        }
+        for item in ["CASE WHEN", "CASE WHEN x THEN 1", "TRIM(", "TRIM(1,)", "TRIM(FROM)", "k + ALL", "k + SOME(", "x = SOME +"] {
+            assert fix_errors(lint_source("SELECT $item FROM tab AS t", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mysql", "mariadb"] {
+        for item in ["CASE THEN", "CASE END", "MATCH AGAINST", "MATCH(a) AGAINST"] {
+            assert fix_errors(lint_source("SELECT $item FROM tab AS t", dialect, config, .None), "PARSE_ERROR")
+        }
+        check_val_accept("SELECT CASE WHEN MATCH(a) AGAINST('q') THEN TRIM(a) END FROM tab", dialect)
+    }
+}
+
+test "SQLFluff permits RETURNING as a JSON expression label without weakening native paths" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "doris"] {
+        for arg in ["RETURNING", "k+RETURNING", "t.returning", "v RETURNING y", "k RETURNING DECIMAL(3,1)"] {
+            let sql = "SELECT JSON_VALUE($arg) FROM tab AS t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for arg in ["", "k", "k,", "k RETURNING", "k RETURNING RETURNING", "k RETURNING y RETURNING x",
+            "k RETURNING 1", "k RETURNING f(x)", "k RETURNING DECIMAL(2,)", "k RETURNING SELECT", "k, '$' RETURNING"] {
+            let sql = "SELECT JSON_VALUE($arg) FROM tab AS t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["SELECT JSON_VALUE(v RETURNING CHAR) FROM t", "SELECT JSON_OBJECTAGG(RETURNING) FROM t"] {
+        let dialect = if sql.contains("OBJECTAGG") { "mysql" } else { "doris" }
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT JSON_VALUE(doc, '$.a' RETURNING CHAR(4) ERROR ON EMPTY) FROM t", "mysql")
+    check_val_accept("SELECT JSON_OBJECTAGG(k, v) FROM t", "mysql")
+    assert fix_errors(lint_source("SELECT JSON_OBJECTAGG(RETURNING,) FROM t", "mysql", config, .None), "PARSE_ERROR")
+}

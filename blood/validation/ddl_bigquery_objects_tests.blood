@@ -1,0 +1,82 @@
+namespace flowscope
+
+test "BigQuery dataset, external schema, database and sequence actions keep distinct boundaries" {
+    check_utility("CREATE DATABASE d OPTIONS(k=1)", "bigquery")?
+    check_utility("CREATE OR REPLACE SEQUENCE IF NOT EXISTS s OPTIONS(start_with=1)", "bigquery")?
+    check_utility("CREATE EXTERNAL SCHEMA s", "bigquery")?
+    check_utility("CREATE TEMP EXTERNAL SCHEMA s WITH CONNECTION DEFAULT OPTIONS(k=1)", "bigquery")?
+    check_utility("ALTER SCHEMA IF EXISTS s SET DEFAULT COLLATE @c, SET OPTIONS(k=1)", "bigquery")?
+    check_utility("ALTER EXTERNAL SCHEMA s RENAME TO d.newname", "bigquery")?
+    check_utility("ALTER DATABASE d SET OPTIONS(k=1)", "bigquery")?
+    check_utility("ALTER SEQUENCE s SET OPTIONS(k=1)", "bigquery")?
+    check_utility("DROP SEQUENCE IF EXISTS s", "bigquery")?
+    check_utility("DROP TABLE FUNCTION proj-id.ds.f", "bigquery")?
+    check_utility("DROP SNAPSHOT TABLE proj-id.ds.t", "bigquery")?
+    check_val_error("CREATE TEMP EXTERNAL SCHEMA s", "bigquery", "OPTIONS, found: EOF")
+    check_val_error("ALTER SEQUENCE s SET OPTIONS(k=1),", "bigquery", "SET, found: EOF")
+    check_val_error("ALTER SCHEMA s ADD REPLICA", "bigquery", "identifier, found: EOF")
+    check_val_error("ALTER EXTERNAL SCHEMA s RENAME TO", "bigquery", "identifier, found: EOF")
+}
+
+test "BigQuery rejects foreign object forms and partial clauses in both parser modes" {
+    for sql in [
+        "CREATE OR REPLACE DATABASE db",
+        "CREATE TEMP SCHEMA ds",
+        "CREATE DOMAIN d AS INT64",
+        "CREATE EXTENSION hstore",
+        "CREATE SECRET x (TYPE S3)",
+        "CREATE USER IF NOT EXISTS x",
+        "CREATE OR REPLACE ROLE r",
+        "CREATE ROLE x.y",
+        "CREATE CONNECTION a-b.t OPTIONS(k=1)",
+        "CREATE DATA_POLICY a-b.t OPTIONS(k=1)",
+        "CREATE EXTERNAL SCHEMA p-d.ds OPTIONS(k=1)",
+        "ALTER EXTERNAL SCHEMA s ADD REPLICA r",
+        "ALTER ICEBERG TABLE x DROP COLUMN y",
+        "ALTER USER u RENAME TO a",
+        "ALTER INDEX i RENAME TO j",
+        "DROP TRIGGER x",
+        "DROP SEQUENCE x, y",
+        "DROP DATABASE x, y",
+        "DROP SCHEMA p-d.ds",
+        "DROP VIEW x, y",
+        "DROP EXTERNAL TABLE x,",
+        "DROP TABLE x CASCADE",
+        "DROP MATERIALIZED VIEW v CASCADE",
+        "DROP USER x CASCADE",
+        "DROP ROLE x.y",
+    ] {
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery SQLFluff extensions for object names and drop targets stay in lint" {
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS db",
+        "CREATE USER u",
+        "CREATE ROLE IF NOT EXISTS r",
+        "CREATE SCHEMA p-d.ds",
+        "ALTER SCHEMA p-d.ds SET OPTIONS(a=1)",
+        "ALTER VIEW p-d.ds.v ALTER COLUMN a SET OPTIONS(k=2)",
+        "DROP VIEW p-d.ds.v",
+        "DROP EXTERNAL TABLE a.b-c",
+        "CREATE INDEX idx ON p-d.ds.t(x)",
+        "CREATE SEARCH INDEX idx ON p-d.ds.t(x)",
+        "CREATE ROW ACCESS POLICY p ON a-b.t FILTER USING (true)",
+        "DROP ROW ACCESS POLICY p ON a-b.t",
+        "DROP ROLE IF EXISTS r",
+        "DROP USER IF EXISTS u",
+        "DROP TYPE x.y CASCADE",
+        "DROP DATABASE d RESTRICT",
+        "DROP INDEX i CASCADE",
+        "DROP VIEW v RESTRICT",
+        "DROP TABLE x,y",
+        "DROP SNAPSHOT TABLE x,y",
+        "DROP EXTERNAL TABLE x,y",
+        "DROP TABLE FUNCTION x,y",
+        "CREATE TABLE t CLUSTER BY lower(x),a,b,c,d",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        let _ = parse_sql_input(sql, "bigquery", true)?
+    }
+}

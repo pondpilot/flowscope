@@ -1,0 +1,38 @@
+namespace flowscope
+
+test "BQ01 selects WITH expressions, including array bindings, without flagging CTEs" {
+    let code = "LINT_BQ_001"
+    let options = r#"{"bigquery.forbid_with_expressions":{"forbid_with_expressions":true}}"#
+    let expr = "WITH(a AS [1, 2], b AS a[OFFSET(0)], b + 1)"
+    let sql = "SELECT '🐟'; SELECT CONCAT($expr, 'x')"
+    let issues = lint_test_findings(sql, "bigquery", code, options)?
+    let start = sql.find("WITH")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + expr.len() })
+    assert issues[0].autofix.is_none()
+    let assignment = "SET n = WITH(x AS 1, x);"
+    let value = lint_test_findings(assignment, "bigquery", code, options)?
+    assert value.len() == 1 && value[0].span == .Some(Span { start: 8, end: assignment.len() - 1 })
+    assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+    assert lint_test_findings(sql, "bigquery", code, r#"{"BQ01":{"force_enable":true}}"#)?.is_empty()
+    for query in [
+        "WITH c AS (SELECT 1) SELECT * FROM c",
+        "SELECT 'WITH(a AS 1, a)' /* WITH(a AS 1, a) */",
+        "SELECT WITH(a AS [1, 2])",
+        "SELECT WITH(a AS 1, b AS 2)",
+    ] {
+        assert lint_test_findings(query, "bigquery", code, options)?.is_empty()
+    }
+}
+
+test "BQ01 uses the full binding and result expressions accepted by standalone lint" {
+    let code = "LINT_BQ_001"
+    let config = lint_test_selection(code, r#"{"BQ01":{"forbid_with_expressions":true}}"#)?
+    for expr in ["WITH(k AS f(SELECT 1), k)", "WITH(k AS t.* + 1, k)", "WITH(k AS 1, f(0, SELECT k))"] {
+        let sql = "-- λ😄\nSELECT f($expr);"
+        let issues = lint_source(sql, "bigquery", config, .None)
+        let start = sql.find("WITH")?
+        assert issues.len() == 1 && issues[0].code == code
+        assert issues[0].span == .Some(Span { start, end: start + expr.len() })
+        assert issues[0].autofix.is_none()
+    }
+}

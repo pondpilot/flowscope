@@ -1,0 +1,45 @@
+namespace flowscope
+
+test "SQLFluff legacy aliases resolve in selectors and rule configuration" {
+    let count: u64 = 0
+    for rule in LINT_RULES {
+        if rule.aliases.is_empty() { continue }
+        for alias in rule.aliases.split(",") {
+            count += 1
+            assert canonicalize_rule_code(alias) == .Some(rule.code.clone())
+        }
+    }
+    assert count == 70
+    assert canonicalize_rule_code("l071") == .Some("LINT_LT_001")
+    assert canonicalize_rule_code("layout.end-of-file") == .Some("LINT_LT_012")
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"L014":{"extended_capitalisation_policy":"upper"}}}"#)?
+    let doc = LintInput { sql: "", dialect: "generic", tokens: [], spans: [], config }
+    assert lint_options(doc, "CP02").get("extended_capitalisation_policy")?.as_str() == .Some("upper")
+}
+
+test "SQLFluff group selectors, patterns and exclusions combine before scheduling" {
+    let settings = std.json.Value.parse(r#"{"enabledRules":["aliASing.unique","layout.*","L010","RF0[1-3]"],"disabledRules":["LT0?","aliasing.unique.table","L029","L027","RF0[!12]"]}"#)?
+    let plan = lint_schedule(settings, "postgres", true)
+    assert plan.rules.len() == 9
+    for code in ["LINT_AL_008", "LINT_LT_010", "LINT_LT_015", "LINT_CP_001", "LINT_RF_001"] {
+        assert plan.rules.contains(code)
+    }
+    for code in ["LINT_AL_004", "LINT_LT_009", "LINT_RF_002", "LINT_RF_003"] {
+        assert !plan.rules.contains(code)
+    }
+    let core = lint_schedule(std.json.Value.parse(r#"{"enabledRules":["core"]}"#)?, "ansi", true)
+    assert core.rules.len() == 32
+    assert core.rules.contains("LINT_LT_001") && !core.rules.contains("LINT_LT_003")
+    for json in [r#"{"enabledRules":[]}"#, r#"{"enabledRules":["bad"]}"#, r#"{"disabledRules":["all"]}"#] {
+        assert lint_schedule(std.json.Value.parse(json)?, "postgres", true).rules.is_empty()
+    }
+}
+
+test "selector globs have bounded retries and cannot match malformed classes" {
+    assert lint_selector_glob("*i*n*g.*[tu]*", "aliasing.table")
+    assert lint_selector_glob("a*[!a-h]0?", "AL01")
+    assert lint_selector_glob("**?**", "LT02")
+    assert !lint_selector_glob("**???**???*", "LT01")
+    assert !lint_selector_glob("lt[2-4", "LT2")
+    assert !lint_selector_glob("lt[]", "LT1")
+}

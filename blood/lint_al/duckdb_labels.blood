@@ -1,0 +1,39 @@
+namespace flowscope
+
+// DuckDB names unaliased expressions after their rendered SQL. Changing
+// k to t.k in a sum can invalidate a later reference to "sum(k)". A
+// reference can be in an outer SELECT or a later CTE, so consider all
+// quoted names in the statement. Never carry them into another statement.
+priv fn al_rf_duck_named_inputs(t: Vec<Token>, first: u64, end: u64) -> Set<u64> {
+    let names: Set<str> = []
+    let inputs: Set<u64> = []
+    for i in first..end {
+        if t[i].kind != "quoted" || !(t[i].text.contains("(") || t[i].text.contains("[")) ||
+            i > first && t[i - 1].word("AS") { continue }
+        // The generated spelling can normalize a cast or function
+        // name. A quoted operand still has DuckDB identifier folding.
+        for part in lex(unquote(t[i].text), "duckdb") {
+            if part.ident() { let _ = names.insert(al_rf_lookup_key(part, "duckdb")) }
+        }
+    }
+    if names.is_empty() { return move inputs }
+    for i in first..end {
+        if !t[i].word("SELECT") { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: "", dialect: "duckdb",
+            i: query_projection_start(t, i + 1, end, "duckdb") }
+        while p.i < end {
+            let start = p.i
+            if (try val_projection_item(mut p)).is_err() || p.i <= start { break }
+            let item = projection_item(t, start, p.i, "duckdb")
+            if !item.wildcard && item.alias.is_none() && !projection_simple(t, start, p.i, "duckdb") {
+                for at in start..p.i {
+                    if t[at].ident() && names.contains(al_rf_lookup_key(t[at], "duckdb")) {
+                        let _ = inputs.insert(t[at].start)
+                    }
+                }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    move inputs
+}

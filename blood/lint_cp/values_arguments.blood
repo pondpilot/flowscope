@@ -1,0 +1,107 @@
+namespace flowscope
+
+// The predicate grammar tries a VALUES clause first. Some dialects
+// permit scalar rows, aliases or paging there. Otherwise EXISTS can
+// still be a regular call containing an expression named VALUES.
+priv fn cp_values_predicate(t: [Token], tail: u64, dialect: str) -> bool {
+    let family = dialect_family(dialect)
+    let scalar = (family is "db2" | "databricks" | "trino") || (dialect is "oracle" | "exasol")
+    if val_at(t, 1) != "(" { return scalar }
+    if tail >= t.len() { return true }
+    if lint_set_operator(t[tail]) { return true }
+    match t[tail].upper {
+        "AS" => (family is "postgres" | "databricks") || (dialect is "duckdb" | "redshift" | "exasol"),
+        "ORDER" | "LIMIT" | "OFFSET" => {
+            if family == "databricks" {
+                for i in tail..t.len() {
+                    if t[i].depth == t[tail].depth && t[i].word("OFFSET") { return false }
+                }
+                return true
+            }
+            (family is "postgres" | "db2") || (dialect is "duckdb" | "redshift")
+        },
+        _ => scalar && t[tail].kind == "operator",
+    }
+}
+
+priv fn cp_values_argument(t: [Token], open: u64, close: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let name = t[open - 1]
+    let rows = t[open + 1..close]
+    if rows.len() < 2 { return }
+    let family = dialect_family(dialect)
+    // A T-SQL batch can put a bracketed VALUES statement directly
+    // after the last column of a SELECT without a semicolon.
+    if family == "mssql" {
+        if rows[1].text == "(" && (val_at(t, close + 1) is "" | ";") && (t[open - 2].upper is "SELECT" | ",") &&
+            !name.word("EXISTS") && !cp_reserved_word(name.upper, dialect) { words.insert(name.start, .Identifier) }
+        if name.word("EXISTS") { words.insert(name.start, .Keyword) }
+        return
+    }
+    let literal = (rows[1].kind is "number" | "string") || (rows[1].upper is "TRUE" | "FALSE" | "NULL")
+    // A routine parameter may be named VALUES followed by its declared
+    // datatype. Only consider row constructors or literal operands here.
+    if !literal && !(rows[1].text is "(" | "-" | "+") { return }
+    let typed = literal && family != "postgres" && dialect != "duckdb" && cp_literal_datatype("VALUES", dialect, false)
+    if name.word("IN") {
+        if typed { words.insert(rows[0].start, .Type) }
+        return
+    }
+    if dialect == "bigquery" && name.word("ARRAY") { return }
+    let tail: u64 = 1
+    while tail < rows.len() && rows[tail].text == "(" {
+        let end = cp_group_end(rows, tail)
+        if end <= tail { return }
+        tail = end
+        if val_at(rows, tail) == "," && val_at(rows, tail + 1) == "(" { tail += 1 }
+        else { break }
+    }
+    let exists = name.word("EXISTS")
+    let comparison = cp_quantified_call(t, open)
+    let call = typed || family == "mysql" || !cp_reserved_word("VALUES", dialect)
+    if exists && words.lookup(name.start) != .Some(CpWord.Function) && cp_values_predicate(rows, tail, dialect) {
+        return
+    }
+    let clause = for i in tail..rows.len() {
+        if rows[i].depth != rows[0].depth || rows[i - 1].text == "." { continue }
+        let key = rows[i].upper
+        if lint_set_operator(rows[i]) && (val_at(rows, i + 1) is "SELECT" | "VALUES" | "ALL" | "DISTINCT") {
+            // Only profiles with a set-expression argument can keep
+            // the function interpretation across a set operator.
+            call = family == "postgres" || (dialect is "duckdb" | "redshift" | "vertica")
+            break true
+        }
+        if key is "LIMIT" | "OFFSET" {
+            if family != "databricks" && !val_lint_literal_datatype(key, dialect, false) { call = false }
+        }
+        if key == "AS" && i + 1 < rows.len() && (dialect is "redshift" | "sparksql") &&
+            !cp_literal_datatype(rows[i + 1].upper, dialect, val_at(rows, i + 2) == "(") { call = false }
+    } else { false }
+    if exists || comparison { words.insert(name.start, if call { .Function } else { .Keyword }) }
+    if !call || clause {
+        words.insert(rows[0].start, .Keyword)
+        return
+    }
+    if typed { words.insert(rows[0].start, .Type) }
+    else if family != "mysql" { words.insert(rows[0].start, .ArgumentName) }
+    // Teradata can cast an unreserved column using a parenthesized
+    // type. A dotted name or arithmetic expression keeps its operands.
+    if dialect == "teradata" && rows[1].text == "(" && rows.len() > 3 && rows[2].ident() {
+        let end = if val_at(rows, 3) == "(" { cp_group_end(rows, 3) } else { 3 }
+        if val_at(rows, end) == ")" { words.insert(rows[2].start, .Type) }
+    }
+    if rows[1].text != "(" { return }
+    for i in tail..rows.len() {
+        if rows[i].depth != rows[0].depth || rows[i - 1].text == "." || i + 1 >= rows.len() { continue }
+        if (rows[i].upper is "LIMIT" | "OFFSET") && rows[i + 1].kind == "number" {
+            words.insert(rows[i].start, if family == "databricks" { .ArgumentName } else { .Type })
+        }
+        if rows[i].word("AS") && rows[i + 1].ident() {
+            if dialect == "databricks" && !cp_spark_argument_type(rows, i + 1, dialect) {
+                cp_spark_index_argument(rows, i, mut words)
+            } else {
+                words.insert(rows[i].start, .Keyword)
+                let _ = cp_declared_type(rows, i + 1, dialect, mut words)
+            }
+        }
+    }
+}

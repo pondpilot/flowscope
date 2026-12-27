@@ -62,29 +62,37 @@ priv fn cv_replace(index: u64, code: str, message: str, span: Span, replacement:
     cv_issue(index, code, message, .Some(span), [cv_edit(span, replacement)])
 }
 
-priv fn cv_has_expressions(ts: Vec<Token>, stmt: CvStatement) -> bool {
+// Expressions also occur in procedural bodies, column defaults, constraints
+// and partial indexes. The lexer keeps dynamic SQL and quoted bodies opaque.
+priv fn cv_has_expressions(doc: LintInput, stmt: CvStatement) -> bool {
+    let ts = doc.tokens
+    if am_opaque_command(doc, stmt.start, stmt.end) ||
+        val_client_start(ts.view_of(), stmt.start, doc.dialect) || ts[stmt.start].text == "\\" { return false }
     match ts[stmt.start].upper {
-        "SELECT" | "FROM" | "(" | "WITH" | "VALUES" | "UPDATE" | "DELETE" | "MERGE" => true,
-        "INSERT" => {
-            // Hive directory writes have their own statement variant. The
-            // expression and table visitors only descend into table inserts.
-            let i = stmt.start + 1
-            if i < stmt.end && ts[i].word("OVERWRITE") { i += 1 }
-            if i < stmt.end && ts[i].word("LOCAL") { i += 1 }
-            !(i + 1 < stmt.end && ts[i].word("DIRECTORY") && ts[i + 1].kind == "string")
+        "SEL" | "DEL" | "UPD" => doc.dialect == "teradata",
+        "PIVOT" | "UNPIVOT" => doc.dialect == "duckdb",
+        "SELECT" | "FROM" | "(" | "WITH" | "VALUES" | "UPDATE" | "DELETE" | "MERGE" | "INSERT" |
+        "BEGIN" | "DECLARE" | "IF" | "WHILE" | "LOOP" | "REPEAT" | "FOR" | "RETURN" | "SET" |
+        "EXPLAIN" | "PREPARE" | "ASSERT" | "CALL" | "PRINT" => true,
+        "GRANT" | "REVOKE" | "DENY" => false,
+        "CREATE" | "ALTER" | "REPLACE" | "DEFINE" => {
+            let kind = lint_create_kind(doc, stmt.start, stmt.end)
+            kind < stmt.end && !(ts[kind].upper is "OPERATOR" | "CAST") &&
+                !am_pair(ts, kind, stmt.end, "DEFAULT", "PRIVILEGES")
         },
-        "CREATE" => {
+        _ => {
+            // A utility command or labelled block can contain an ordinary
+            // query even when the command itself has no expressions.
             for i in stmt.start + 1..stmt.end {
-                if ts[i].word("SELECT") || ts[i].word("VALUES") { return true }
+                if lint_select_keyword(ts[i], doc.dialect) { return true }
             }
             false
         },
-        _ => false,
     }
 }
 
-// Token depth tracks parentheses. Array elements and subscripts also
-// delimit syntax and the expression visitor does not inspect their contents.
+// Token depth tracks parentheses. Callers that search one expression level
+// also need to skip separators inside array literals and subscripts.
 priv fn cv_in_brackets(token: Token, mut depth: u64, backwards: bool = false) -> bool {
     if token.text is "[" | "]" {
         if (token.text == "]") == backwards { depth += 1 }
@@ -103,6 +111,20 @@ priv fn cv_enclosing_paren(ts: Vec<Token>, stmt: CvStatement, at: u64) -> u64 {
     let open = at
     while open > stmt.start && ts[open].depth >= ts[at].depth { open -= 1 }
     open
+}
+
+priv fn cv_syntax_word(word: str) -> bool {
+    word is "SELECT" | "WITH" | "RECURSIVE" | "FROM" | "WHERE" | "AS" | "AND" | "OR" | "NOT" |
+        "NULL" | "TRUE" | "FALSE" | "IS" | "DISTINCT" | "ALL" | "IN" | "BETWEEN" | "LIKE" |
+        "ILIKE" | "RLIKE" | "SIMILAR" | "ESCAPE" | "EXISTS" | "ANY" | "SOME" | "GROUP" | "BY" |
+        "HAVING" | "ORDER" | "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST" | "LIMIT" | "OFFSET" |
+        "FETCH" | "ONLY" | "TOP" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "JOIN" |
+        "INNER" | "LEFT" | "RIGHT" | "OUTER" | "FULL" | "CROSS" | "NATURAL" | "ON" | "USING" |
+        "SEMI" | "ANTI" | "LATERAL" | "APPLY" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" |
+        "OVER" | "PARTITION" | "WINDOW" | "QUALIFY" | "FILTER" | "ROWS" | "RANGE" | "PRECEDING" |
+        "FOLLOWING" | "UNBOUNDED" | "CURRENT" | "ROW" | "INTO" | "INSERT" | "UPDATE" | "SET" |
+        "DELETE" | "VALUES" | "RETURNING" | "MERGE" | "MATCHED" | "CREATE" | "TABLE" | "VIEW" |
+        "CAST" | "TRY_CAST" | "SAFE_CAST" | "INTERVAL" | "COLLATE" | "AT" | "ZONE" | "DEFAULT" | "RETURN"
 }
 
 // PostgreSQL and SQL Server visit both expressions of a named argument.
@@ -144,53 +166,17 @@ priv fn cv_relation_position(ts: Vec<Token>, stmt: CvStatement, at: u64) -> bool
     false
 }
 
-// These operators are leaves in the expression walker. Their immediate
-// operands and any calls nested in those operands are skipped.
-priv fn cv_unvisited_prefix(ts: Vec<Token>, start: u64, at: u64) -> bool {
-    if at <= start { return false }
-    let prev = ts[at - 1]
-    if prev.upper is "LIMIT" | "OFFSET" | "LIKE" | "ILIKE" | "RLIKE" | "COLLATE" { return true }
-    if at >= start + 2 && prev.word("FROM") && ts[at - 2].word("DISTINCT") { return true }
-    at >= start + 3 && prev.word("ZONE") && ts[at - 2].word("TIME") && ts[at - 3].word("AT")
-}
-
-priv fn cv_unvisited_suffix(ts: Vec<Token>, after: u64, limit: u64) -> bool {
-    if after >= limit { return false }
-    let i = after
-    if ts[i].word("NOT") && i + 1 < limit { i += 1 }
-    if ts[i].upper is "LIKE" | "ILIKE" | "RLIKE" | "SIMILAR" | "COLLATE" { return true }
-    if i + 2 < limit && ts[i].word("AT") && ts[i + 1].word("TIME") && ts[i + 2].word("ZONE") { return true }
-    if !ts[i].word("IS") || i + 1 >= limit { return false }
-    i += 1
-    if ts[i].word("NOT") && i + 1 < limit { i += 1 }
-    ts[i].upper is "TRUE" | "FALSE" | "UNKNOWN" | "DISTINCT"
-}
-
-// A cast's input is visited, but field access and subscripts are leaves.
-// In Snowflake even a numeric suffix on a cast (v::array[0]) is a subscript.
-priv fn cv_unvisited_postfix(doc: LintInput, after: u64, limit: u64) -> bool {
-    let ts = doc.tokens
-    let i = after
-    while i + 1 < limit && ts[i].text == "::" && ts[i + 1].ident() {
-        i = fmt_type_end(ts, i + 1, limit, doc.dialect)
-        if doc.dialect == "snowflake" && ts[i - 1].text == "]" { return true }
-    }
-    if i < limit && (ts[i].text is "[" | ".") { return true }
-    if i < limit && ts[i].text == ":" && !(doc.dialect is "postgres" | "mssql") { return true }
-    cv_unvisited_suffix(ts, i, limit)
-}
-
 // Only a projection wildcard owns EXCEPT/REPLACE arguments. In particular
 // a scalar REPLACE after multiplication still has ordinary arguments.
-priv fn cv_wildcard_option(ts: Vec<Token>, stmt: CvStatement, at: u64) -> bool {
+priv fn lint_wildcard_option(ts: [Token], start: u64, at: u64) -> bool {
     if !(ts[at].upper is "EXCEPT" | "EXCLUDE" | "REPLACE" | "RENAME") { return false }
     let i = at
-    while i > stmt.start + 1 {
+    while i > start + 1 {
         i -= 1
         if ts[i].depth > ts[at].depth { continue }
         if ts[i].depth < ts[at].depth || (ts[i].upper is "," | "FROM" | "SELECT" | "WHERE") { break }
         if ts[i].text == "*" {
-            if ts[i - 1].upper is "STRUCT" | "VALUE" { return i >= stmt.start + 2 && ts[i - 2].word("AS") }
+            if ts[i - 1].upper is "STRUCT" | "VALUE" { return i >= start + 2 && ts[i - 2].word("AS") }
             return ts[i - 1].upper is "SELECT" | "," | "." | "DISTINCT" | "ALL"
         }
     }
@@ -202,61 +188,15 @@ priv fn cv_ends_value(token: Token) -> bool {
         (token.kind is "string" | "number") || (token.ident() && !cv_syntax_word(token.upper))
 }
 
-// A single-quoted alias is an identifier with no parser span. Adjacent
-// strings can instead form one literal, depending on dialect and trivia.
-priv fn cv_string_alias(doc: LintInput, at: u64) -> bool {
-    let prev = doc.tokens[at - 1]
-    if prev.word("AS") { return true }
-    if prev.kind == "string" { return !fmt_join_literals(prev, doc.tokens[at], doc.dialect) }
-    cv_ends_value(prev) && fmt_type_name(prev.upper, doc.dialect).is_empty()
-}
-
-// Follow the expression visitor's boundaries. Window specifications,
-// table-function arguments and specialized SQL operators have no visited
-// argument list. A scalar subquery also depends on its outer expression.
-priv fn cv_expression_site(doc: LintInput, stmt: CvStatement, at: u64, alias: bool = false) -> bool {
-    let ts = doc.tokens
-    if at <= stmt.start { return false }
-    if ts[at - 1].word("OVER") || cv_unvisited_prefix(ts, stmt.start, at) { return false }
-    if ts[at].ident() {
-        let after = qualified_end(ts, at)
-        if after < stmt.end && ts[after].text == "(" { after = matching_paren(ts, after) + 1 }
-        if cv_unvisited_postfix(doc, after, stmt.end) { return false }
-    }
-    let depth = ts[at].depth
-    let i = at
-    let select_alias = false
-    while depth > ts[stmt.start].depth && i > stmt.start {
-        i -= 1
-        if alias && ts[i].depth == depth && ts[i].word("SELECT") { select_alias = true }
-        if ts[i].text != "(" || ts[i].depth >= depth { continue }
-        if i <= stmt.start { break }
-        let parent = ts[i - 1]
-        // The SELECT visitor follows FILTER and OVER subqueries for aliases
-        // even though the expression visitor skips their arguments.
-        if (parent.upper is "OVER" | "FILTER") && !select_alias { return false }
-        // A JOIN key list contains no expressions. MERGE and DELETE can
-        // instead introduce a derived relation with USING (SELECT ...).
-        if parent.word("USING") && !(ts[i + 1].upper is "SELECT" | "WITH" | "VALUES" | "(") { return false }
-        if parent.upper is "EXTRACT" | "TRIM" | "SUBSTRING" |
-            "SUBSTR" | "CEIL" | "FLOOR" | "POSITION" | "OVERLAY" { return false }
-        if cv_wildcard_option(ts, stmt, i - 1) { return false }
-        if parent.ident() && !cv_syntax_word(parent.upper) {
-            let first = cv_name_start(ts, stmt, i - 1)
-            if cv_relation_position(ts, stmt, first) || cv_unvisited_prefix(ts, stmt.start, first) { return false }
-        } else if cv_unvisited_prefix(ts, stmt.start, i) { return false }
-        if cv_unvisited_postfix(doc, matching_paren(ts, i) + 1, stmt.end) { return false }
-        depth = ts[i].depth
-    }
-    true
-}
-
 pub fn lint_cv(doc: LintInput, mut issues: Vec<Issue>) {
-    // The primary tokenizer projects executable MySQL comments onto the
-    // start of the comment. Recover their real byte positions for edits.
-    if (doc.dialect is "mysql" | "generic") && doc.sql.contains("/*!") {
+    // A direct caller may supply completion tokens projected onto the
+    // comment opener. The dispatcher already records physical positions.
+    if doc.executable.is_empty() && lex_has_executable(doc.sql, doc.dialect) {
         let original = doc.clone()
-        original.tokens = lex(doc.sql, doc.dialect)
+        let executable: Vec<Span> = []
+        original.tokens = lint_source_stream(doc.sql, doc.dialect) { span => executable.push(span) }
+        original.executable = move executable
+        original.tokens.retain { t => t.kind != "comment" }
         cv_document(original, mut issues)
     } else {
         cv_document(doc, mut issues)
@@ -264,7 +204,11 @@ pub fn lint_cv(doc: LintInput, mut issues: Vec<Issue>) {
 }
 
 priv fn cv_document(doc: LintInput, mut issues: Vec<Issue>) {
+    let terminator = lint_options(doc, "LINT_CV_006")
+    cv_client_terminators(doc, mut issues)
+    cv_empty_terminators(doc, cv_bool(terminator, "multiline_newline", false), mut issues)
     let neq = cv_string(lint_options(doc, "LINT_CV_001"), "preferred_not_equal_style")
+    let inferred_neq: Option<bool> = .None
     if doc.spans.is_empty() {
         if !doc.sql.contains("<") && !doc.sql.contains("!") { return }
         let span = Span { start: 0, end: doc.sql.len() }
@@ -272,36 +216,41 @@ priv fn cv_document(doc: LintInput, mut issues: Vec<Issue>) {
             sql: doc.sql.clone(), dialect: doc.dialect.clone(), tokens: lex(doc.sql, doc.dialect), spans: []
         }
         let stmt = CvStatement { start: 0, end: fallback.tokens.len(), index: 0, span }
-        cv_not_equal(fallback, stmt, neq, false, mut issues)
+        cv_not_equal(fallback, stmt, neq, false, mut inferred_neq, mut issues)
         return
     }
-    let require_comma = cv_string(lint_options(doc, "LINT_CV_003"), "select_clause_trailing_comma") == "require"
+    let comma_policy = cv_string(lint_options(doc, "LINT_CV_003"), "select_clause_trailing_comma")
     let count = lint_options(doc, "LINT_CV_004")
     let count_arg = if cv_bool(count, "prefer_count_1", false) { "1" }
         else if cv_bool(count, "prefer_count_0", false) { "0" } else { "*" }
-    let terminator = lint_options(doc, "LINT_CV_006")
-    let blocked = cv_blocked_options(doc)
+    cv_blocked_words(doc, mut issues)
     let quotes = lint_options(doc, "LINT_CV_010")
+    let preferred_quote = match cv_string(quotes, "preferred_quoted_literal_style") {
+        "double" | "double_quotes" => "\"",
+        "single" | "single_quotes" => "'",
+        _ => "",
+    }
+    let quote_literals = cv_double_literals(doc.dialect) || cv_bool(quotes, "force_enable", false)
     let cast = cv_string(lint_options(doc, "LINT_CV_011"), "preferred_type_casting_style")
+    let inferred_cast: Option<CvCastStyle> = .None
     let ranges = lint_query_ranges(doc)
     let cursor: u64 = 0
     for index in 0..doc.spans.len() {
         let .Some(slice) = cv_statement(doc.tokens, doc.spans[index], index, mut cursor) else { continue }
         let (start, end) = ranges[index]
         let stmt = CvStatement { start, end, index, span: slice.span }
-        let expressions = start < end && cv_has_expressions(doc.tokens, stmt)
-        cv_not_equal(doc, stmt, neq, expressions, mut issues)
+        let expressions = start < end && cv_has_expressions(doc, stmt)
+        let selects = if expressions { cv_selects(doc.tokens, stmt, doc.dialect) } else { [] }
+        cv_not_equal(doc, stmt, neq, expressions, mut inferred_neq, mut issues)
         if expressions {
             cv_functions(doc, stmt, count_arg, mut issues)
-            cv_null_comparisons(doc, stmt, mut issues)
-            cv_casts(doc, stmt, cast, mut issues)
-            let selects = cv_selects(doc.tokens, stmt)
-            cv_trailing_comma(doc, stmt, selects, require_comma, mut issues)
+            cv_null_comparisons(doc, stmt, selects, mut issues)
+            cv_casts(doc, stmt, cast, mut inferred_cast, mut issues)
+            cv_trailing_comma(doc, stmt, selects, comma_policy, mut issues)
             cv_joins(doc, stmt, selects, mut issues)
         }
         cv_terminator(doc, slice, terminator, mut issues)
         cv_brackets(doc, slice, mut issues)
-        cv_blocked_words(doc, slice, blocked, mut issues)
-        cv_quotes(doc, slice, quotes, mut issues)
+        if quote_literals { cv_quotes(doc, slice, selects, mut preferred_quote, mut issues) }
     }
 }

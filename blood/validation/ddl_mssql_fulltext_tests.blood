@@ -1,0 +1,68 @@
+namespace flowscope
+
+test "T-SQL full-text catalogs and lists constrain source names and actions" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE FULLTEXT CATALOG docs ON FILEGROUP fg IN PATH N'dir' WITH ACCENT_SENSITIVITY=OFF AS DEFAULT AUTHORIZATION u",
+            "ALTER FULLTEXT CATALOG docs REBUILD WITH ACCENT_SENSITIVITY=ON",
+            "ALTER FULLTEXT CATALOG docs REORGANIZE",
+            "ALTER FULLTEXT CATALOG docs AS DEFAULT",
+            "CREATE FULLTEXT STOPLIST s FROM SYSTEM STOPLIST AUTHORIZATION u",
+            "CREATE FULLTEXT STOPLIST s FROM db.source_list",
+            "ALTER FULLTEXT STOPLIST s ADD N'the' LANGUAGE English",
+            "ALTER FULLTEXT STOPLIST s DROP 'a' LANGUAGE 0x0409",
+            "ALTER FULLTEXT STOPLIST s DROP ALL LANGUAGE N'English'",
+            "ALTER FULLTEXT STOPLIST s DROP ALL",
+            "DROP FULLTEXT STOPLIST s",
+            "CREATE SEARCH PROPERTY LIST properties FROM .source_list AUTHORIZATION u",
+            "ALTER SEARCH PROPERTY LIST properties ADD N'title' WITH (PROPERTY_SET_GUID='00000000-0000-0000-0000-000000000000', PROPERTY_INT_ID=2, PROPERTY_DESCRIPTION=N'document title')",
+            "ALTER SEARCH PROPERTY LIST properties DROP N'title'",
+            "DROP SEARCH PROPERTY LIST properties",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE FULLTEXT CATALOG public",
+            "ALTER FULLTEXT CATALOG docs REORGANIZE WITH ACCENT_SENSITIVITY=ON",
+            "ALTER FULLTEXT CATALOG docs REBUILD WITH ACCENT_SENSITIVITY=1",
+            "CREATE FULLTEXT STOPLIST s FROM .bad",
+            "CREATE FULLTEXT STOPLIST s FROM x.y.z",
+            "ALTER FULLTEXT STOPLIST s ADD ALL LANGUAGE English",
+            "ALTER FULLTEXT STOPLIST s DROP 'word'",
+            "ALTER FULLTEXT STOPLIST s ADD 'word' LANGUAGE @lang",
+            "ALTER FULLTEXT STOPLIST s DROP ALL LANGUAGE 1.5",
+            "CREATE SEARCH PROPERTY LIST properties FROM x.y.z",
+            "ALTER SEARCH PROPERTY LIST properties DROP ALL",
+            "ALTER SEARCH PROPERTY LIST p ADD 'x' WITH (PROPERTY_SET_GUID='guid', PROPERTY_INT_ID=2147483648)",
+            "ALTER SEARCH PROPERTY LIST p ADD 'x' WITH (PROPERTY_INT_ID=1, PROPERTY_SET_GUID='guid')",
+            "ALTER SEARCH PROPERTY LIST p ADD 'x' WITH (PROPERTY_SET_GUID='guid', PROPERTY_INT_ID=2, DESCRIPTION='bad')",
+            "DROP SEARCH PROPERTY LIST x,y",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL full-text index options keep population modifiers in their own clauses" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE FULLTEXT INDEX ON ...t (a TYPE COLUMN ext LANGUAGE 0x0409, b LANGUAGE N'French', c LANGUAGE English STATISTICAL_SEMANTICS) KEY INDEX uk ON (ft, FILEGROUP fg)",
+            "CREATE FULLTEXT INDEX ON t KEY INDEX uk ON FILEGROUP WITH STOPLIST SYSTEM, SEARCH PROPERTY LIST p, CHANGE_TRACKING OFF, NO POPULATION",
+            "CREATE FULLTEXT INDEX ON t KEY INDEX uk ON (FILEGROUP fg) WITH (CHANGE_TRACKING OFF, STOPLIST OFF)",
+            "ALTER FULLTEXT INDEX ON db..t ADD (a, b LANGUAGE 1033) WITH NO POPULATION",
+            "ALTER FULLTEXT INDEX ON t SET SEARCH PROPERTY LIST OFF WITH NO POPULATION",
+            "ALTER FULLTEXT INDEX ON t DROP (a, b) WITH NO POPULATION",
+            "DROP FULLTEXT INDEX ON db..t",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE FULLTEXT INDEX ON t (x LANGUAGE @lcid) KEY INDEX uk",
+            "CREATE FULLTEXT INDEX ON t (x LANGUAGE 2147483648) KEY INDEX uk",
+            "CREATE FULLTEXT INDEX ON t (x TYPE COLUMN 'ext') KEY INDEX uk",
+            "CREATE FULLTEXT INDEX ON t (x) KEY INDEX SELECT",
+            "CREATE FULLTEXT INDEX ON t KEY INDEX uk ON (ft, fg)",
+            "CREATE FULLTEXT INDEX ON t KEY INDEX uk WITH (STOPLIST SYSTEM, STOPLIST OFF)",
+            "CREATE FULLTEXT INDEX ON t KEY INDEX uk WITH CHANGE_TRACKING MANUAL, NO POPULATION",
+            "ALTER FULLTEXT INDEX ON t SET CHANGE_TRACKING=OFF, NO POPULATION",
+            "ALTER FULLTEXT INDEX ON t SET CHANGE_TRACKING AUTO WITH NO POPULATION",
+            "ALTER FULLTEXT INDEX ON t SET STOPLIST = 's'",
+            "ALTER FULLTEXT INDEX ON t DROP (a.b)",
+            "DROP FULLTEXT INDEX ON server1.db.dbo.t",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

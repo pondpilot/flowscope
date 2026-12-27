@@ -1,0 +1,166 @@
+namespace flowscope
+
+// A spacing_within policy normally belongs only to a segment's own
+// children. An explicit "any" extends to descendants. Save this small
+// amount of state with the existing parenthesis stack.
+@derive(Copy)
+priv struct LtSpacingScope {
+    priv inherited: Option<LtSpace> = .None
+    priv brackets: Option<LtSpace> = .None
+    priv clause: Option<LtSpace> = .None
+    priv target: Option<LtSpace> = .None
+    priv head: u64 = 0
+    priv select: bool = false
+    priv commas: bool = true
+    priv arguments: bool = false
+    priv expression: bool = false
+}
+
+priv fn lt_scoped_styles(styles: Map<str, LtStyle>) -> bool {
+    for name in styles.keys_view() {
+        if (name is "bracketed" | "bracketed_arguments" | "function_contents" | "function_parameter_list" |
+            "select_clause" | "select_clause_element" | "from_clause" | "where_clause" | "having_clause" |
+            "qualify_clause" | "alias_expression" | "expression") &&
+            (styles.lookup(name) ?? LtStyle {}).within.is_some() { return true }
+    }
+    false
+}
+
+priv fn lt_any_space(mode: Option<LtSpace>) -> bool {
+    mode is .Some(.Skip) || mode is .Some(.KeepInline)
+}
+
+priv fn lt_inherited_space(scope: LtSpacingScope) -> Option<LtSpace> {
+    if lt_any_space(scope.target) { return scope.target }
+    if lt_any_space(scope.clause) { return scope.clause }
+    if lt_any_space(scope.brackets) { return scope.brackets }
+    scope.inherited
+}
+
+priv fn lt_style_clause(t: [Token], i: u64, ctx: LtNameContext) -> view str {
+    if i > 0 && ((t[i - 1].upper is "." | ":") || (t[i - 1].word("AS") && !t[i].word("SELECT"))) { return "" }
+    if t[i].depth == t[0].depth && (t[0].upper is "GRANT" | "REVOKE" | "DENY") { return "" }
+    match t[i].upper {
+        "SELECT" if i == 0 || !t[i - 1].word("CACHE") => "select_clause",
+        "FROM" if i > 0 && !t[i - 1].word("DISTINCT") && !ctx.spacing.arguments => "from_clause",
+        "WHERE" if ctx.open > 0 && t[ctx.open - 1].word("FILTER") => "other",
+        "WHERE" => "where_clause",
+        "HAVING" => "having_clause",
+        "QUALIFY" => "qualify_clause",
+        "GROUP" | "ORDER" if val_at(t, i + 1) == "BY" => "other",
+        "UNION" | "INTERSECT" | "EXCEPT" | "LIMIT" | "FETCH" | "WINDOW" | "INTO" | ";" => "other",
+        _ => "",
+    }
+}
+
+priv fn lt_expression_part(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || i + 1 >= t.len() { return false }
+    if t[i].upper is "IS" | "IN" | "LIKE" | "ILIKE" | "AND" | "OR" | "BETWEEN" | "EXISTS" | "NOT" { return true }
+    if (t[i].word("DISTINCT") && t[i + 1].word("FROM")) || (t[i].word("FROM") && t[i - 1].word("DISTINCT")) {
+        return true
+    }
+    (lt_binary(t[i].text) || lt_comparison(t[i].text, dialect) || t[i].text == "*" ||
+        lt_binary_word(t, i, dialect) || lt_comparison_word(t, i, dialect) ||
+        lt_dialect_infix(t, i, dialect)) && lt_infix_operator(t, i, dialect)
+}
+
+// A bare function target is a function, while f(x) + 1 has an
+// enclosing expression. Match closing brackets once for expression.any
+// so nested calls need no repeated scan forwards from their names.
+priv fn lt_expression_calls(t: [Token], dialect: str, config: LtSpacing) -> Set<u64> {
+    let calls: Set<u64> = []
+    if !config.scoped || !lt_any_space((config.styles.lookup("expression") ?? LtStyle {}).within) { return calls }
+    let opens: Vec<u64> = []
+    for i in 0..t.len() {
+        if t[i].text == "(" { opens.push(i) }
+        if t[i].text == ")" && opens.try_pop() is .Some(open) && open > 0 &&
+            (lt_expression_part(t, i + 1, dialect) || val_at(t, i + 1) == "::") {
+            let _ = calls.insert(open - 1)
+        }
+    }
+    move calls
+}
+
+// Preserve MULTISET UNION and wildcard EXCEPT as expressions. Include
+// modifiers (e.g. ALL BY NAME) in the same segment as the set keyword.
+priv fn lt_set_end(t: [Token], i: u64, dialect: str) -> u64 {
+    if t[i - 1].upper is "." | ":" | "AS" | "MULTISET" { return 0 }
+    let p = ValParser { t, i, sql: "", dialect, lint_extensions: dialect == "duckdb" }
+    if (!lint_set_operator(t[i]) && !val_set_prefix(p)) || (val_set_operator(mut p) ?? .None).is_none() { return 0 }
+    let start = p.i
+    while start < t.len() && t[start].text == "(" { start += 1 }
+    if start == t.len() { return 0 }
+    if lint_select_keyword(t[start], dialect) || (t[start].upper is "VALUES" | "WITH" | "TABLE") ||
+        (t[start].word("FROM") && val_from_first(dialect)) { return p.i }
+    0
+}
+
+priv fn lt_spacing_scope(t: [Token], i: u64, dialect: str, ctx: LtNameContext,
+                          config: LtSpacing, cte_open: u64, operands: Set<u64>) -> LtSpacingScope {
+    let styles = config.styles
+    let scope = ctx.spacing
+    if t[i].text == "(" {
+        let group = lt_group_style(t, i, dialect, ctx)
+        let parent = (styles.lookup(group) ?? LtStyle {}).within
+        let inherited = lt_inherited_space(scope)
+        let expression = (styles.lookup("expression") ?? LtStyle {}).within
+        if lt_any_space(expression) && (scope.arguments || (scope.expression && i > scope.head + 1) ||
+            (group == "bracketed" && scope.select && lt_operand_position(t, i)) ||
+            (i > 0 && lt_expression_part(t, i - 1, dialect)) ||
+            (i > 1 && group == "function_contents" && lt_expression_part(t, i - 2, dialect))) {
+            inherited = expression
+        }
+        if lt_any_space(parent) { inherited = parent }
+        return LtSpacingScope {
+            inherited
+            brackets: (styles.lookup("bracketed") ?? LtStyle {}).within
+            arguments: group == "function_contents"
+            // CTE column names and window clauses have their own lists.
+            commas: i >= cte_open && (i == 0 || !t[i - 1].word("OVER"))
+        }
+    }
+    let clause = lt_style_clause(t, i, ctx)
+    if !clause.is_empty() {
+        scope.head = i
+        scope.arguments = false
+        scope.expression = t[i].upper is "WHERE" | "HAVING" | "QUALIFY" | "ORDER" | "GROUP"
+        scope.select = clause == "select_clause"
+        scope.clause = (styles.lookup(clause) ?? LtStyle {}).within
+        scope.target = if scope.select { (styles.lookup("select_clause_element") ?? LtStyle {}).within } else { .None }
+    } else if scope.select {
+        if (t[i].text == "," && ctx.subscripts == 0) || t[i].word("AS") { scope.expression = false }
+        if t[i].word("CASE") || operands.contains(i) { scope.expression = true }
+    } else if t[scope.head].word("FROM") {
+        if t[i].word("ON") { scope.expression = true }
+        if t[i].upper is "JOIN" | "," { scope.expression = false }
+    }
+    scope
+}
+
+priv fn lt_scope_space(t: [Token], i: u64, dialect: str, ctx: LtNameContext, config: LtSpacing) -> Option<LtSpace> {
+    let scope = ctx.spacing
+    let a = t[i - 1]
+    let b = t[i]
+    let nested = if lt_any_space(scope.brackets) { scope.brackets } else { scope.inherited }
+    if a.text == "(" || b.text == ")" { return if nested.is_some() { nested } else { scope.brackets } }
+    if !lt_style_clause(t, i, ctx).is_empty() { return nested }
+    let comma = (a.text == "," || b.text == ",") && ctx.subscripts == 0
+    if i - 1 == scope.head || (scope.select && comma) {
+        return if nested.is_some() && !lt_any_space(scope.clause) { nested } else { scope.clause }
+    }
+    if lt_inherited_space(scope) is .Some(mode) { return .Some(mode) }
+    if dialect == "bigquery" && b.word("AS") && ctx.open > 0 &&
+        (t[ctx.open - 1].upper is "STRUCT" | ">" | ">>") { return scope.brackets }
+    if comma && scope.commas && !scope.select { return scope.brackets }
+    if a.word("AS") && lt_style_alias(t, i - 1, ctx) {
+        return (config.styles.lookup("alias_expression") ?? LtStyle {}).within
+    }
+    if scope.select && lt_style_alias(t, i, ctx) { return scope.target }
+    if config.styles.lookup("expression") is .Some(expr) {
+        if a.word("ON") || (a.word("BY") && (t[scope.head].upper is "ORDER" | "GROUP")) { return .None }
+        if lt_any_space(expr.within) && (scope.expression || (scope.arguments && b.text == "(") ||
+            (a.text == "." && a.end < b.start && !(dialect is "mssql" | "fabric" | "oracle"))) { return expr.within }
+        if lt_expression_part(t, i - 1, dialect) || lt_expression_part(t, i, dialect) { return expr.within }
+    }
+    .None
+}

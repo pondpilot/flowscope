@@ -6,10 +6,30 @@ priv fn val_show_kind(mut p: ValParser) -> view str fails { ValError } {
     val_need(mut p, "SHOW")?
     let _ = val_take(mut p, "TERSE")
     if p.dialect == "snowflake" && val_take(mut p, "OBJECTS") { return "OBJECTS" }
+    if p.dialect == "singlestore" && (val_key(p) is "AGGREGATES" | "CDC" | "DATABASE" |
+        "DISTRIBUTED_PLANCACHE" | "FULLTEXT" | "FUNCTIONS" | "GROUPS" | "LINKS" | "LOAD" |
+        "PARTITIONS" | "PIPELINES" | "PLAN" | "PLANCACHE" | "PROCEDURES" | "PROJECTIONS" |
+        "REPLICATION" | "REPRODUCTION" | "RESOURCE" | "ROLES" | "USERS") { return "SINGLESTORE" }
+    if p.dialect == "materialize" {
+        if val_pair(mut p, "CLUSTER", "REPLICAS") { return "OBJECTS" }
+        if val_key(p) is "CLUSTERS" | "CONNECTIONS" | "INDEXES" | "OBJECTS" | "SECRETS" |
+            "SINKS" | "SOURCES" | "TYPES" { p.i += 1; return "OBJECTS" }
+    }
     let extended = val_take(mut p, "EXTENDED")
     let full = val_take(mut p, "FULL")
-    let _ = val_take(mut p, "SESSION")
-    let _ = val_take(mut p, "GLOBAL")
+    if val_in_family(p, "mysql") {
+        if (val_key(p) is "INDEX" | "INDEXES" | "KEYS") && !full { p.i += 1; return "INDEXES" }
+        if !extended && val_take(mut p, "PROCESSLIST") { return "PROCESSLIST" }
+    }
+    if p.dialect is "mysql" | "mariadb" {
+        if val_key(p) is "SESSION" | "GLOBAL" | "LOCAL" {
+            p.i += 1
+            if !(val_key(p) is "VARIABLES" | "STATUS") { fail val_expected(p, "VARIABLES or STATUS") }
+        }
+    } else {
+        let _ = val_take(mut p, "SESSION")
+        let _ = val_take(mut p, "GLOBAL")
+    }
     let external = val_take(mut p, "EXTERNAL")
     if val_take(mut p, "COLUMNS") || val_take(mut p, "FIELDS") { return "COLUMNS" }
     if val_take(mut p, "TABLES") {
@@ -25,7 +45,7 @@ priv fn val_show_kind(mut p: ValParser) -> view str fails { ValError } {
     if val_take(mut p, "COLLATION") { return "COLLATION" }
     // sqlparser consumes these keywords even when the active dialect
     // continues on to a different SHOW form.
-    let mysql = p.dialect == "mysql" || p.dialect == "generic"
+    let mysql = dialect_family(p.dialect) is "mysql" | "generic"
     if val_take(mut p, "VARIABLES") && mysql { return "VARIABLES" }
     if val_take(mut p, "STATUS") && mysql { return "STATUS" }
     if val_take(mut p, "DATABASES") {
@@ -41,37 +61,203 @@ priv fn val_show_kind(mut p: ValParser) -> view str fails { ValError } {
 }
 
 priv fn val_show(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if p.dialect == "snowflake" { val_snow_show(mut p)?; return }
+    if p.dialect == "duckdb" {
+        if val_next(p) is "" | ";" { p.i += 1; return }
+        let external = p.i + if val_next_is(p, "ALL") { 2 } else { 1 }
+        if val_at(p.t, external) == "EXTERNAL" && (val_at(p.t, external + 1) is "RESOURCE" | "RESOURCES") {
+            p.i = external
+            val_duck_show_resources(mut p)?
+            return
+        }
+        if val_next_is(p, "''") { p.i += 1; fail val_expected(p, "a table name") }
+        if val_next_is(p, "ALL") || val_query_statement(val_next(p), p.dialect) {
+            val_duck_describe(mut p)?
+            return
+        }
+    }
     match val_show_kind(mut p)? {
-        "CREATE" => {
-            if !(val_key(p) is "TABLE" | "TRIGGER" | "FUNCTION" | "PROCEDURE" | "EVENT" | "VIEW") {
-                fail val_expected(p, "one of TABLE or TRIGGER or FUNCTION or PROCEDURE or EVENT or VIEW")
-            }
-            p.i += 1
+        "CREATE" => val_show_create(mut p)?,
+        "SINGLESTORE" => val_singlestore_show(mut p)?,
+        "PROCESSLIST" => (),
+        "COLUMNS" if val_in_family(p, "trino") => {
+            if !val_take(mut p, "FROM") { val_need(mut p, "IN")? }
             val_name(mut p)?
+            if p.dialect == "athena" && (val_take(mut p, "FROM") || val_take(mut p, "IN")) {
+                val_ident(mut p)?
+            }
+            val_trino_show_pattern(mut p)?
+        },
+        "COLUMNS" if val_in_family(p, "mysql") => {
+            if !val_take(mut p, "FROM") { val_need(mut p, "IN")? }
+            val_name(mut p)?
+            if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_ident(mut p)? }
+            val_show_filter(mut p)?
+        },
+        "INDEXES" => {
+            if !val_take(mut p, "FROM") { val_need(mut p, "IN")? }
+            val_show_in(mut p)?
+            val_show_filter(mut p)?
+        },
+        "FUNCTIONS" | "TABLES" | "SCHEMAS" | "VIEWS" if val_in_family(p, "trino") => {
+            let athena_tables = p.dialect == "athena" && p.t[p.i - 1].word("TABLES")
+            if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_name(mut p)? }
+            if athena_tables && val_plain_literal(p) { val_comment_value(mut p)? }
+            else { val_trino_show_pattern(mut p)? }
         },
         "OBJECTS" | "COLUMNS" | "TABLES" | "VIEWS" | "DATABASES" | "SCHEMAS" => {
-            if p.dialect == "snowflake" { val_show_filter(mut p)? }
             if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_show_in(mut p)? }
-            if p.dialect != "snowflake" { val_show_filter(mut p)? }
+            if val_in_family(p, "trino") { val_trino_show_pattern(mut p)? }
+            else { val_show_filter(mut p)? }
             if val_pair(mut p, "STARTS", "WITH") { val_value(mut p)? }
             if val_take(mut p, "LIMIT") && !val_take(mut p, "ALL") { val_expr(mut p)? }
             if val_take(mut p, "FROM") { val_value(mut p)? }
         },
         "VARIABLE" => {
-            // The variable form collects words and ignores intervening
-            // punctuation until an assignment, pipe or statement boundary.
-            while p.i < p.t.len() && !(val_key(p) is ";" | "=") {
-                if val_key(p) == "|>" && (p.dialect == "generic" || p.dialect == "bigquery") { break }
-                p.i += 1
+            // The classifier may already have read SESSION or STATUS.
+            // Revisit the object from its first word to validate the
+            // dialect-specific form, including all operands and filters.
+            p.i = start + 1
+            if val_in_family(p, "trino") { val_trino_show(mut p)? }
+            else if val_in_family(p, "mysql") { val_mysql_show(mut p)? }
+            else if p.dialect == "redshift" && val_take(mut p, "DATASHARES") { val_show_filter(mut p)? }
+            else if p.dialect == "redshift" && (val_take(mut p, "MODEL") || val_take(mut p, "TABLE")) {
+                val_name(mut p)?
+            } else if !val_pair(mut p, "TIME", "ZONE") && !val_pair(mut p, "SESSION", "AUTHORIZATION") &&
+                !val_pair(mut p, "SESSION", "STATUS") && !val_triple(mut p, "TRANSACTION", "ISOLATION", "LEVEL") {
+                val_name(mut p)?
             }
         },
         _ => val_show_filter(mut p)?,
     }
 }
 
+priv fn val_trino_show_pattern(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "LIKE") { return }
+    if !val_kind(p, "string") { fail val_expected(p, "string literal") }
+    val_literal_string(mut p)?
+    val_uescape(mut p)?
+    if val_take(mut p, "ESCAPE") {
+        if !val_plain_literal(p) { fail val_expected(p, "escape character") }
+        val_copy_char(mut p)?
+    }
+}
+
+priv fn val_trino_show(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "CATALOGS") || val_take(mut p, "SESSION") { val_trino_show_pattern(mut p)? }
+    else if val_take(mut p, "STATS") {
+        val_need(mut p, "FOR")?
+        if val_take(mut p, "(") { val_derived(mut p)? }
+        else { val_name(mut p)? }
+    } else if val_take(mut p, "GRANTS") {
+        if val_take(mut p, "ON") { let _ = val_take(mut p, "TABLE"); val_name(mut p)? }
+    } else if p.dialect == "athena" && val_take(mut p, "PARTITIONS") { val_name(mut p)? }
+    else if p.dialect == "athena" && val_take(mut p, "TBLPROPERTIES") {
+        val_name(mut p)?
+        if val_take(mut p, "(") { val_comment_value(mut p)?; val_need(mut p, ")")? }
+    } else {
+        if !val_pair(mut p, "ROLE", "GRANTS") { let _ = val_take(mut p, "CURRENT"); val_need(mut p, "ROLES")? }
+        if val_take(mut p, "IN") || val_take(mut p, "FROM") { val_ident(mut p)? }
+    }
+}
+
+priv fn val_show_create(mut p: ValParser) fails { ValError } {
+    let trino = val_in_family(p, "trino")
+    if p.dialect == "mariadb" {
+        if val_take(mut p, "SEQUENCE") { val_mysql_table_name(mut p)?; return }
+        if val_take(mut p, "PACKAGE") {
+            let _ = val_take(mut p, "BODY")
+            val_mysql_object_name(mut p)?
+            return
+        }
+    }
+    if p.dialect == "singlestore" {
+        if val_take(mut p, "AGGREGATE") || val_take(mut p, "PIPELINE") { val_name(mut p)?; return }
+        if val_take(mut p, "PROJECTION") {
+            val_ident(mut p)?
+            val_need(mut p, "FOR")?
+            val_need(mut p, "TABLE")?
+            val_name(mut p)?
+            return
+        }
+    }
+    if val_in_family(p, "mysql") {
+        if val_matches(p, "TABLE") && val_at(p.t, p.i + 2) == "FROM" {
+            p.i += 1
+            val_ident(mut p)?
+            val_need(mut p, "FROM")?
+            val_ident(mut p)?
+            return
+        }
+        if (p.dialect is "mysql" | "mariadb") && val_take(mut p, "TABLE") { val_mysql_table_name(mut p)?; return }
+        if val_take(mut p, "USER") {
+            if p.dialect != "mariadb" || !(val_key(p) is "" | ";") { val_mysql_principal(mut p)? }
+            return
+        }
+        if val_take(mut p, "DATABASE") || val_take(mut p, "SCHEMA") {
+            val_if_not_exists(mut p)
+            val_ident(mut p)?
+            return
+        }
+        if val_take(mut p, "LIBRARY") || val_pair(mut p, "MASKING", "POLICY") { val_name(mut p)?; return }
+    }
+    if (trino || p.dialect == "materialize") && val_pair(mut p, "MATERIALIZED", "VIEW") {
+        val_name(mut p)?
+        return
+    }
+    if (trino && val_matches(p, "SCHEMA")) ||
+        (p.dialect == "materialize" && (val_key(p) is "CONNECTION" | "INDEX" | "SINK" | "SOURCE")) ||
+        (val_key(p) is "TABLE" | "TRIGGER" | "FUNCTION" | "PROCEDURE" | "EVENT" | "VIEW") {
+        p.i += 1
+        val_name(mut p)?
+    } else { fail val_expected(p, "one of TABLE or TRIGGER or FUNCTION or PROCEDURE or EVENT or VIEW") }
+}
+
+priv fn val_singlestore_show(mut p: ValParser) fails { ValError } {
+    let head = p.i
+    p.i += 1
+    match val_at(p.t, head) {
+        "AGGREGATES" | "FUNCTIONS" | "PROCEDURES" | "PIPELINES" => {
+            if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_ident(mut p)? }
+            if val_take(mut p, "LIKE") { val_comment_value(mut p)? }
+        },
+        "CDC" => { val_need(mut p, "EXTRACTOR")?; val_need(mut p, "POOL")? },
+        "DATABASE" | "DISTRIBUTED_PLANCACHE" | "REPLICATION" => val_need(mut p, "STATUS")?,
+        "FULLTEXT" => {
+            val_need(mut p, "SERVICE")?
+            if val_take(mut p, "STATUS") { return }
+            val_need(mut p, "METRICS")?
+            if !val_take(mut p, "LOCAL") && val_take(mut p, "FOR") { val_need(mut p, "NODE")?; val_uint(mut p)? }
+        },
+        "GROUPS" | "ROLES" | "USERS" => {
+            if val_take(mut p, "FOR") {
+                if !(val_key(p) is "GROUP" | "USER" | "ROLE") { fail val_expected(p, "GROUP, USER or ROLE") }
+                p.i += 1
+                val_mysql_principal(mut p)?
+            } else if val_take(mut p, "LIKE") { val_comment_value(mut p)? }
+        },
+        "LINKS" | "PARTITIONS" => { val_need(mut p, "ON")?; val_name(mut p)? },
+        "LOAD" => { if !val_take(mut p, "ERRORS") { val_need(mut p, "WARNINGS")? } },
+        "PLAN" => { let _ = val_take(mut p, "JSON"); val_uint(mut p)? },
+        "PLANCACHE" => (),
+        "PROJECTIONS" => { if val_take(mut p, "ON") { val_need(mut p, "TABLE")?; val_name(mut p)? } },
+        "REPRODUCTION" => { if val_take(mut p, "INTO") { val_need(mut p, "OUTFILE")?; val_comment_value(mut p)? } },
+        _ => val_need(mut p, "POOLS")?,
+    }
+}
+
 priv fn val_show_filter(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mysql") {
+        if val_take(mut p, "LIKE") { val_ddl_quoted(mut p)? }
+        else if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        return
+    }
     if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") { val_literal_string(mut p)? }
-    else if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    else if val_take(mut p, "WHERE") {
+        if p.dialect == "materialize" && val_take(mut p, "LIKE") { val_comment_value(mut p)? }
+        else { val_expr(mut p)? }
+    }
     else {
         // Without a filter keyword the literal is optional. Leave the next
         // clause untouched if it cannot be read as a string.
@@ -81,8 +267,9 @@ priv fn val_show_filter(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_show_in(mut p: ValParser) fails { ValError } {
+    if p.dialect == "materialize" && val_take(mut p, "CLUSTER") { val_ident(mut p)?; return }
     if val_take(mut p, "DATABASE") || val_take(mut p, "SCHEMA") {
-        if val_key(p) == "LIMIT" || (val_key(p) == "STARTS" && val_next(p) == "WITH") { return }
+        if val_matches(p, "LIMIT") || (val_has_pair(p, "STARTS", "WITH")) { return }
     } else if !val_take(mut p, "ACCOUNT") && !val_take(mut p, "TABLE") && !val_take(mut p, "VIEW") {
         val_name(mut p)?
         if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_ident(mut p)? }

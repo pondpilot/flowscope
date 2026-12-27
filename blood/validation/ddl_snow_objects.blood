@@ -1,0 +1,139 @@
+namespace flowscope
+
+// Resolve multi-word object kinds before the common DATABASE, ROLE,
+// EXTERNAL and SESSION rules. A non-match leaves the cursor unchanged.
+priv fn val_snow_object_kind(mut p: ValParser) -> str {
+    if val_pair(mut p, "DATABASE", "ROLE") || val_pair(mut p, "APPLICATION", "ROLE") { return "ROLE" }
+    if val_pair(mut p, "INTERACTIVE", "WAREHOUSE") { return "WAREHOUSE" }
+    if val_pair(mut p, "STORAGE", "INTEGRATION") { return "STORAGE INTEGRATION" }
+    if val_pair(mut p, "EXTERNAL", "VOLUME") { return "EXTERNAL VOLUME" }
+    if val_triple(mut p, "EXTERNAL", "ACCESS", "INTEGRATION") { return "EXTERNAL ACCESS INTEGRATION" }
+    if (val_key(p) is "API" | "CATALOG" | "NOTIFICATION") && val_next_is(p, "INTEGRATION") {
+        p.i += 2
+        return "${p.t[p.i - 2].upper} INTEGRATION"
+    }
+    if val_pair(mut p, "COMPUTE", "POOL") { return "COMPUTE POOL" }
+    if val_pair(mut p, "RESOURCE", "MONITOR") { return "RESOURCE MONITOR" }
+    if val_pair(mut p, "MCP", "SERVER") { return "MCP SERVER" }
+    if val_pair(mut p, "DBT", "PROJECT") { return "DBT PROJECT" }
+    if val_pair(mut p, "DCM", "PROJECT") { return "DCM PROJECT" }
+    if val_triple(mut p, "CORTEX", "SEARCH", "SERVICE") { return "CORTEX SEARCH SERVICE" }
+    if val_pair(mut p, "GIT", "REPOSITORY") { return "GIT REPOSITORY" }
+    if val_pair(mut p, "IMAGE", "REPOSITORY") { return "IMAGE REPOSITORY" }
+    if val_pair(mut p, "NETWORK", "RULE") { return "NETWORK RULE" }
+    if val_triple(mut p, "ROW", "ACCESS", "POLICY") { return "ROW ACCESS POLICY" }
+    if val_triple(mut p, "STORAGE", "LIFECYCLE", "POLICY") { return "STORAGE LIFECYCLE POLICY" }
+    if (val_key(p) is "MASKING" | "AGGREGATION" | "PROJECTION" | "SESSION" | "PASSWORD" |
+        "AUTHENTICATION" | "NETWORK" | "JOIN") && val_next_is(p, "POLICY") {
+        p.i += 2
+        return "${p.t[p.i - 2].upper} POLICY"
+    }
+    if val_key(p) is "TASK" | "TAG" | "WAREHOUSE" | "STREAMLIT" | "STREAM" | "ROLE" | "ALERT" |
+        "SHARE" | "PIPE" | "NOTEBOOK" | "SECRET" {
+        p.i += 1
+        return p.t[p.i - 1].upper.clone()
+    }
+    ""
+}
+
+priv fn val_snow_object_reference_kind(mut p: ValParser) -> bool {
+    if val_snow_object_kind(mut p) == "" {
+        if (val_key(p) is "PRIVACY" | "PACKAGES") && val_next_is(p, "POLICY") { p.i += 2 }
+        else if val_key(p) is "INTEGRATION" | "CONNECTION" { p.i += 1 }
+        else if !val_pair(mut p, "SECURITY", "INTEGRATION") && !val_pair(mut p, "MANAGED", "ACCOUNT") &&
+            !val_pair(mut p, "FILE", "FORMAT") { return false }
+    }
+    true
+}
+
+priv fn val_snow_drop_object(mut p: ValParser) -> bool fails { ValError } {
+    if !val_snow_object_reference_kind(mut p) { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_name(mut p)?
+    true
+}
+
+priv fn val_snow_allowed_values(mut p: ValParser) fails { ValError } {
+    val_comment_value(mut p)?
+    while val_take(mut p, ",") { val_comment_value(mut p)? }
+}
+
+priv fn val_snow_tag_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "ADD") || val_take(mut p, "DROP") {
+        val_need(mut p, "ALLOWED_VALUES")?
+        val_snow_allowed_values(mut p)?
+    } else if (val_key(p) is "SET" | "UNSET") && val_next_is(p, "MASKING") {
+        p.i += 1
+        loop {
+            val_need(mut p, "MASKING")?
+            val_need(mut p, "POLICY")?
+            val_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        let _ = val_take(mut p, "FORCE")
+    } else if !val_pair(mut p, "UNSET", "ALLOWED_VALUES") { return false }
+    true
+}
+
+priv fn val_snow_compute_action(mut p: ValParser, pool: bool) -> bool fails { ValError } {
+    if val_take(mut p, "SUSPEND") { return true }
+    if val_take(mut p, "RESUME") {
+        if !pool { let _ = val_pair(mut p, "IF", "SUSPENDED") }
+        return true
+    }
+    if pool {
+        if !val_pair(mut p, "STOP", "ALL") { return false }
+        if val_pair(mut p, "OF", "TYPE") { val_ddl_ident_list(mut p)? }
+    } else if val_pair(mut p, "ADD", "TABLES") || val_pair(mut p, "DROP", "TABLES") {
+        val_need(mut p, "(")?
+        val_ddl_name_list(mut p)?
+        val_need(mut p, ")")?
+    } else if !val_triple(mut p, "ABORT", "ALL", "QUERIES") && !val_triple(mut p, "UNSET", "DCM", "PROJECT") &&
+        !val_take(mut p, "ENABLE") && !val_take(mut p, "DISABLE") { return false }
+    true
+}
+
+priv fn val_snow_object(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    let define = p.i > 0 && p.t[p.i - 1].word("DEFINE")
+    let kind = val_snow_object_kind(mut p)
+    if kind == "" { return false }
+    if alter { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else { val_if_not_exists(mut p) }
+    // Omitting the name addresses the current warehouse.
+    if !(alter && kind == "WAREHOUSE" && (val_key(p) is "SUSPEND" | "RESUME" | "ABORT" | "SET" | "UNSET")) {
+        val_name(mut p)?
+    }
+    if alter && val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+    else if kind.ends_with(" POLICY") { val_snow_policy(mut p, kind, alter)? }
+    else if kind is "TASK" | "ALERT" { val_snow_task(mut p, kind, alter, define)? }
+    else if kind == "PIPE" { val_snow_pipe(mut p, alter)? }
+    else if kind == "STREAM" && !alter { val_snow_stream(mut p)? }
+    else if kind == "SECRET" { val_snow_secret(mut p, alter)? }
+    else if kind == "EXTERNAL VOLUME" { val_snow_volume(mut p, alter)? }
+    else if kind == "RESOURCE MONITOR" { val_snow_monitor(mut p, alter)? }
+    else if kind == "DBT PROJECT" { val_snow_dbt(mut p, alter)? }
+    else if kind == "CORTEX SEARCH SERVICE" { val_snow_cortex(mut p, alter)? }
+    else if kind == "MCP SERVER" && !alter {
+        val_need(mut p, "FROM")?
+        val_need(mut p, "SPECIFICATION")?
+        val_comment_value(mut p)?
+    }
+    else if kind == "GIT REPOSITORY" && alter && val_take(mut p, "FETCH") { return true }
+    else if kind == "TAG" && alter && val_snow_tag_action(mut p)? { return true }
+    else if (kind is "WAREHOUSE" | "COMPUTE POOL") && alter && val_snow_compute_action(mut p, kind == "COMPUTE POOL")? {
+        return true
+    } else if kind == "SHARE" && alter && (val_take(mut p, "ADD") || val_take(mut p, "REMOVE")) {
+        val_need(mut p, "ACCOUNTS")?
+        val_need(mut p, "=")?
+        val_ddl_name_list(mut p)?
+        if val_take(mut p, "SHARE_RESTRICTIONS") {
+            val_need(mut p, "=")?
+            val_snow_boolean(mut p)?
+        }
+    } else {
+        if !alter && kind == "COMPUTE POOL" && val_pair(mut p, "FOR", "APPLICATION") { val_ident(mut p)? }
+        if !alter && kind == "TAG" && val_take(mut p, "ALLOWED_VALUES") { val_snow_allowed_values(mut p)? }
+        val_snow_object_options(mut p, kind, alter)?
+    }
+    true
+}

@@ -8,7 +8,7 @@ priv fn al_self_match(source: Token, target: Token, mode: str, dialect: str) -> 
 priv fn al_self_names(left: str, lq: bool, right: str, rq: bool, mode: str, dialect: str) -> bool {
     if mode != "dialect" { return al_fold(left, lq, mode) == al_fold(right, rq, mode) }
     if lq != rq { return false }
-    if lq || dialect == "clickhouse" || dialect == "mysql" { return left == right }
+    if lq || dialect == "clickhouse" { return left == right }
     std.text.eq_ignore_ascii_case(left, right)
 }
 
@@ -18,7 +18,7 @@ priv fn al_self_issue(stmt: AlStatement) -> Issue {
 
 priv fn al_self_removal(doc: LintInput, stmt: AlStatement, at: u64) -> Option<(Span, IssuePatchEdit)> {
     if at <= stmt.first || at >= stmt.end || doc.tokens[at].kind == "string" ||
-        stmt.tokenizer_failed || al_batch_go(doc, at) { return .None }
+        stmt.tokenizer_failed { return .None }
     if stmt.original.is_empty() {
         return al_self_candidate(doc.sql, doc.tokens, stmt.first, at, doc.tokens[at].span())
     }
@@ -51,7 +51,7 @@ priv fn al_self_candidate(sql: str, tokens: Vec<Token>, first: u64,
     .Some((alias, al_patch(start, alias.end, "")))
 }
 
-priv fn al_emit_self(doc: LintInput, options: AlOptions, stmt: AlStatement,
+priv fn al_emit_self(doc: LintInput, stmt: AlStatement,
                      aliases: Vec<u64>, mut issues: Vec<Issue>) {
     let edits: Vec<(Span, IssuePatchEdit)> = []
     for at in aliases {
@@ -60,15 +60,6 @@ priv fn al_emit_self(doc: LintInput, options: AlOptions, stmt: AlStatement,
     // Incomplete candidates cannot be paired reliably with the semantic
     // findings. Keep all diagnostics, but omit partial or comment-eating fixes.
     let aligned = edits.len() == aliases.len()
-    let fallback = aliases.is_empty() || !aligned
-    let lines = al_self_lines(doc, stmt, options.self_case, fallback)
-    if !lines.is_empty() {
-        let issue = al_self_issue(stmt)
-        issue.span = .Some(lines[0].span)
-        issue.autofix = al_safe(move lines)
-        issues.push(move issue)
-        return
-    }
     edits.sort_by_key { edit => edit.0.start }
     for i in 0..aliases.len() {
         let issue = al_self_issue(stmt)
@@ -80,94 +71,38 @@ priv fn al_emit_self(doc: LintInput, options: AlOptions, stmt: AlStatement,
     }
 }
 
-// The fragment fallback works on one projection per line and groups the
-// changes into one patch. T-SQL assignment lists can mix all alias styles.
-priv fn al_self_lines(doc: LintInput, stmt: AlStatement, mode: str, fallback: bool) -> Vec<IssuePatchEdit> {
-    let first = stmt.first
-    while first < stmt.end && !doc.tokens[first].word("SELECT") { first += 1 }
-    if first == stmt.end { return [] }
-    let last = first + 1
-    while last < stmt.end && !doc.tokens[last].word("FROM") { last += 1 }
-    if last == stmt.end { return [] }
-    let start = doc.tokens[first].end
-    let end = doc.tokens[last].start
-    let clause = doc.sql[start..end]
-    if !clause.contains("=") && !clause.contains("``") && !fallback { return [] }
-    let edits: Vec<IssuePatchEdit> = []
-    let assignment = false
-    let pos = start
-    while pos < end {
-        let stop = std.num.min(doc.sql.find_from("\n", pos) ?? end, end)
-        let lo = pos
-        let hi = stop
-        while lo < hi && std.text.is_ascii_space(doc.sql.byte(lo)) { lo += 1 }
-        while lo < hi && std.text.is_ascii_space(doc.sql.byte(hi - 1)) { hi -= 1 }
-        if lo < hi && doc.sql.byte(hi - 1) == ',' { hi -= 1 }
-        while lo < hi && std.text.is_ascii_space(doc.sql.byte(hi - 1)) { hi -= 1 }
-        if lo < hi {
-            let content = doc.sql[lo..hi].clone()
-            if pos != start && stop != end && content.contains("=") {
-                let parts = content.split("=")
-                if parts.len() == 2 && al_raw_name(parts[0].trim(), false) &&
-                    al_raw_name(parts[1].trim(), false) { assignment = true }
+// An assignment projection in T-SQL has its alias on the left. All
+// other aliases follow the column. Keep the full reference, including
+// qualifiers and quoting, and remove only the alias and separator.
+priv fn al_named_self(doc: LintInput, stmt: AlStatement, start: u64, source: u64, at: u64,
+                      assignment: bool, mut issues: Vec<Issue>) {
+    let tokens = doc.tokens
+    let column = tokens[source]
+    let alias = tokens[at]
+    let raw = doc.sql[column.start..column.end]
+    let target = doc.sql[alias.start..alias.end]
+    let ambiguous = raw != target
+    if ambiguous && (column.kind != "word" || alias.kind != "word") { return }
+    let issue = al_issue(stmt, "LINT_AL_009", if ambiguous {
+        "Ambiguous self alias. Either remove unnecessary alias, or quote alias/reference to make case change explicit."
+    } else { "Column should not be self-aliased." })
+    issue.span = .Some(tokens[start].span())
+    if !ambiguous && !lex_split_number(column.text, doc.dialect) &&
+        lint_is_literal(doc, column.span()) && lint_is_literal(doc, alias.span()) {
+        if assignment {
+            let rhs = tokens[start + 2].start
+            if doc.sql[alias.end..rhs].trim() == "=" {
+                issue.autofix = al_safe([al_patch(alias.start, rhs, "")])
             }
-            if al_self_replacement(doc, content, mode) is .Some(replacement) {
-                edits.push(al_patch(lo, hi, replacement))
+        } else if doc.dialect == "bigquery" && column.end == alias.start && column.kind == "quoted" {
+            issue.autofix = al_safe([al_patch(alias.start, alias.end, "")])
+        } else {
+            let candidate = if stmt.reparsed { al_self_removal(doc, stmt, at) }
+                else { al_self_candidate(doc.sql, tokens, stmt.first, at, alias.span()) }
+            if candidate is .Some((span, edit)) && span == alias.span() && edit.span.start == column.end {
+                issue.autofix = al_safe([move edit])
             }
         }
-        pos = stop + 1
     }
-    if fallback || assignment { move edits } else { [] }
-}
-
-priv fn al_raw_name(s: str, legacy_table: bool) -> bool {
-    if s.is_empty() { return false }
-    let first = s.byte(0)
-    if !std.text.is_ascii_alpha(first) && first != '_' && !(legacy_table && first == '#') { return false }
-    for i in 1..s.len() {
-        let b = s.byte(i)
-        if !std.text.is_ascii_alnum(b) && b != '_' && !(!legacy_table && b == '$') { return false }
-    }
-    true
-}
-
-priv fn al_legacy_quoted(s: str) -> bool {
-    s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) ||
-        (s.starts_with("`") && s.ends_with("`")) || (s.starts_with("[") && s.ends_with("]")))
-}
-
-priv fn al_legacy_match(doc: LintInput, left: str, right: str, mode: str) -> bool {
-    let lq = al_legacy_quoted(left)
-    let rq = al_legacy_quoted(right)
-    if (!lq && !al_raw_name(left, false)) || (!rq && !al_raw_name(right, false)) { return false }
-    let a = if lq { left[1..left.len() - 1].clone() } else { left.clone() }
-    let b = if rq { right[1..right.len() - 1].clone() } else { right.clone() }
-    al_self_names(a, lq, b, rq, mode, doc.dialect)
-}
-
-priv fn al_self_replacement(doc: LintInput, content: str, mode: str) -> Option<str> {
-    if doc.dialect == "bigquery" && content.starts_with("`") && content.ends_with("`") && content.len() >= 6 {
-        let inner = content[1..content.len() - 1]
-        let split = inner.find("``") ?? inner.len()
-        if split > 0 && split < inner.len() && inner[..split] == inner[split + 2..] {
-            return .Some(content[..split + 2].clone())
-        }
-    }
-    let eq = content.find("=") ?? content.len()
-    if eq < content.len() {
-        let alias = content[..eq].trim()
-        let source = content[eq + 1..].trim()
-        if al_legacy_match(doc, source, alias, mode) { return .Some(move source) }
-    }
-    let at = upper(content).find(" AS ") ?? content.len()
-    if at < content.len() {
-        let source = content[..at].trim()
-        let alias = content[at + 4..].trim()
-        if al_legacy_match(doc, source, alias, mode) { return .Some(move source) }
-    }
-    let parts = content.split_whitespace()
-    if parts.len() == 2 && al_legacy_match(doc, parts[0], parts[1], mode) {
-        return .Some(parts[0].clone())
-    }
-    .None
+    issues.push(move issue)
 }

@@ -1,0 +1,116 @@
+namespace flowscope
+
+priv fn val_click_rename(mut p: ValParser) fails { ValError } {
+    let exchange = val_matches(p, "EXCHANGE")
+    p.i += 1
+    if !exchange && val_take(mut p, "DATABASE") {
+        loop {
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_click_identifier(mut p)?
+            val_need(mut p, "TO")?
+            val_click_identifier(mut p)?
+            // SQLFluff applies the same repeated-pair grammar to
+            // databases as to tables. ClickHouse renames one database.
+            if !p.lint_extensions || !val_take(mut p, ",") { break }
+        }
+    } else {
+        if exchange {
+            if !val_take(mut p, "TABLES") { val_need(mut p, "DICTIONARIES")? }
+        } else if !val_take(mut p, "TABLE") { let _ = val_take(mut p, "DICTIONARY") }
+        loop {
+            if !exchange { let _ = val_pair(mut p, "IF", "EXISTS") }
+            val_click_table(mut p)?
+            val_need(mut p, val_choice(exchange, "AND", "TO"))?
+            val_click_table(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_click_cluster(mut p)?
+    val_click_output(mut p)?
+}
+
+priv fn val_click_undrop(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "TABLE")?
+    val_click_table(mut p)?
+    if val_take(mut p, "UUID") { val_clickhouse_uuid(mut p, false)? }
+    val_click_cluster(mut p)?
+    val_click_output(mut p)?
+}
+
+// TABLES is a possible table name unless the complete TABLES FROM
+// introduction is present. Only TRUNCATE accepts the database-wide form.
+priv fn val_click_detach_or_truncate(mut p: ValParser, detach: bool) fails { ValError } {
+    if !detach && (val_triple(mut p, "ALL", "TABLES", "FROM") || val_pair(mut p, "TABLES", "FROM")) {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_click_identifier(mut p)?
+        let _ = val_take(mut p, "NOT")
+        if val_take(mut p, "LIKE") {
+            if !val_kind(p, "string") { fail val_expected(p, "table pattern") }
+            p.i += 1
+        }
+        if val_take(mut p, "ILIKE") {
+            if !val_kind(p, "string") { fail val_expected(p, "table pattern") }
+            p.i += 1
+        }
+    } else {
+        let database = val_take(mut p, "DATABASE")
+        if !database {
+            let _ = val_take(mut p, "TEMPORARY")
+            if val_key(p) is "TABLE" | "VIEW" | "DICTIONARY" { p.i += 1 }
+            else if detach { fail val_expected(p, "TABLE, VIEW, DATABASE or DICTIONARY") }
+        }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        let _ = val_pair(mut p, "IF", "EMPTY")
+        if val_key(p) is "ON" | "PERMANENTLY" | "SYNC" { fail val_expected(p, "identifier") }
+        if database { val_click_identifier(mut p)? } else { val_click_table(mut p)? }
+    }
+    val_click_cluster(mut p)?
+    if detach { let _ = val_take(mut p, "PERMANENTLY") }
+    if !val_take(mut p, "SYNC") { let _ = val_pair(mut p, "NO", "DELAY") }
+    val_click_output(mut p)?
+}
+
+priv fn val_click_kill(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "QUERY" | "MUTATION" | "TRANSACTION" | "PART_MOVE_TO_SHARD") {
+        fail val_expected(p, "a ClickHouse KILL target")
+    }
+    p.i += 1
+    val_click_cluster(mut p)?
+    val_need(mut p, "WHERE")?
+    val_expr(mut p)?
+    if val_key(p) is "SYNC" | "ASYNC" | "TEST" { p.i += 1 }
+    val_click_output(mut p)?
+}
+
+priv fn val_click_deduplicate(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "*") { val_click_transformers(mut p, true)? }
+        else if val_has_pair(p, "COLUMNS", "(") {
+            p.i += 1
+            val_click_columns(mut p)?
+            val_click_transformers(mut p, true)?
+        } else {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "an expression") }
+            val_ident(mut p)?
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_click_optimize(mut p: ValParser) fails { ValError } {
+    val_click_table(mut p)?
+    val_click_cluster(mut p)?
+    if val_take(mut p, "PARTITION") { val_clickhouse_partition(mut p)? }
+    if val_pair(mut p, "DRY", "RUN") {
+        val_need(mut p, "PARTS")?
+        val_query_string(mut p)?
+        while val_take(mut p, ",") { val_query_string(mut p)? }
+    }
+    if !val_take(mut p, "FINAL") { let _ = val_take(mut p, "FORCE") }
+    let deduplicate = val_take(mut p, "DEDUPLICATE")
+    let _ = val_take(mut p, "CLEANUP")
+    let _ = val_take(mut p, "MANIFEST")
+    if deduplicate && val_take(mut p, "BY") { val_click_deduplicate(mut p)? }
+    val_click_output(mut p)?
+}

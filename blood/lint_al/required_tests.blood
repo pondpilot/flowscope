@@ -1,0 +1,425 @@
+namespace flowscope
+
+test "AL10 locates the exact nested source and leaves values, aliases and subquery expressions alone" {
+    let code = "LINT_AL_010"
+    let missing = "(SELECT 1 UNION ALL SELECT 2)"
+    let sql = "SELECT 'λ'; SELECT * FROM (SELECT id FROM $missing) AS outer_q"
+    let issues = lint_test_findings(sql, "ansi", code)?
+    let start = sql.find(missing)?
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1)
+    assert issues[0].span == .Some(Span { start, end: start + missing.len() })
+    assert issues[0].sqlfluff_name == .Some("aliasing.required") && issues[0].autofix.is_none()
+    for dialect in ["bigquery", "duckdb", "snowflake", "sqlite"] {
+        assert lint_test_findings(sql, dialect, code)?.is_empty()
+    }
+    for query in [
+        "WITH c AS (SELECT 1) SELECT * FROM c",
+        "SELECT (SELECT 1) FROM t WHERE EXISTS (SELECT 1 FROM t)",
+        "SELECT * FROM (VALUES (1))",
+        "SELECT * FROM ((SELECT 1)) implicit_alias",
+        "SELECT * FROM (SELECT 1) -- noqa: aliasing.required",
+    ] {
+        assert lint_test_findings(query, "ansi", code)?.is_empty()
+    }
+}
+
+test "AL10 follows a JOIN past clause words in names and aliases" {
+    let config = lint_test_selection("LINT_AL_010")?
+    for (dialect, projection, alias) in [
+        ("ansi", "x AS window", "AS /* λ */ qualify"),
+        ("ansi", "t.window", "returning"),
+        ("ansi", "x offset", "AS prewhere"),
+        ("ansi", "t.from", "AS limit"),
+        ("postgres", "x", "prewhere"),
+        ("trino", "x minus", "minus"),
+        ("mssql", "x minus", "minus"),
+        ("mssql", "t.limit", "offset"),
+        ("databricks", "x AS offset", "fetch"),
+        ("clickhouse", "t.window", "AS offset"),
+    ] {
+        let sql = "SELECT $projection FROM (SELECT 1) $alias JOIN (SELECT 2) ON 1=1"
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find("(SELECT 2)")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start, end: start + 10 })
+        assert lint_source(sql.replace(") ON", ") AS q ON"), dialect, config, .None).is_empty()
+    }
+}
+
+test "AL10 separates actual clauses and set operands from projection labels" {
+    let config = lint_test_selection("LINT_AL_010")?
+    for sql in [
+        "SELECT x prewhere FROM (SELECT 1) WINDOW w AS (ORDER BY x)",
+        "SELECT x IS DISTINCT FROM 1 FROM (SELECT 1) WHERE x IS DISTINCT FROM (SELECT 2)",
+        "SELECT x AS window FROM (SELECT 1) UNION ALL SELECT * FROM (SELECT 2) AS q",
+    ] {
+        let issues = lint_source(sql, "ansi", config, .None)
+        let start = sql.find("(SELECT 1)")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start, end: start + 10 })
+    }
+    // VALUES names a column in the wildcard exclusion list.
+    let wildcard = "SELECT * EXCEPT (values) FROM (SELECT 1) JOIN u ON 1=1"
+    for dialect in ["databricks", "sparksql", "clickhouse"] {
+        let issues = lint_source(wildcard, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start: 30, end: 40 })
+    }
+}
+
+test "AL10 keeps joined sources after ON predicates and ClickHouse paging aliases" {
+    let config = lint_test_selection("LINT_AL_010")?
+    for (dialect, sql) in [
+        ("ansi", "SELECT * FROM u JOIN v ON u.window=v.x JOIN (SELECT 2) ON 1=1"),
+        ("ansi", "SELECT * FROM u JOIN v ON window=v.x CROSS JOIN (SELECT 2)"),
+        ("ansi", "SELECT * FROM u JOIN v ON u.x * window = 1 CROSS JOIN (SELECT 2)"),
+        ("ansi", "SELECT * FROM u JOIN v ON u.x NOT LIKE window CROSS JOIN (SELECT 2)"),
+        ("clickhouse", "SELECT * FROM u JOIN v ON u.x REGEXP having CROSS JOIN (SELECT 2)"),
+        ("databricks", "SELECT * FROM u JOIN v ON u.x REGEXP having CROSS JOIN (SELECT 2)"),
+        ("databricks", "SELECT * FROM u JOIN v ON u.x RLIKE having CROSS JOIN (SELECT 2)"),
+        ("db2", "SELECT * FROM u JOIN v ON u.x RLIKE having CROSS JOIN (SELECT 2)"),
+        ("ansi", "SELECT * FROM u JOIN v ON EXISTS (SELECT 1 FROM (SELECT 2)) WHERE v.x=1"),
+        ("teradata", "SELECT * FROM u JOIN v ON u.x EQ window CROSS JOIN (SELECT 2)"),
+        ("trino", "SELECT * FROM u JOIN v ON u.x LIKE v.x ESCAPE window CROSS JOIN (SELECT 2)"),
+        ("postgres", "SELECT * FROM u JOIN v ON u.x IS NOT DISTINCT FROM (SELECT 42) CROSS JOIN (SELECT 2)"),
+        ("clickhouse", "SELECT * FROM (SELECT 1) limit CROSS JOIN (SELECT 2)"),
+    ] {
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find("(SELECT 2)")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start, end: start + 10 })
+        assert lint_source(sql.replace("(SELECT 2)", "(SELECT 2) AS q"), dialect, config, .None).is_empty()
+    }
+}
+
+test "AL10 counts only real ClickHouse sources in the same FROM clause" {
+    let code = "LINT_AL_010"
+    for sql in [
+        "SELECT * FROM (SELECT 1) ARRAY JOIN a, b",
+        "SELECT * FROM (SELECT * FROM a JOIN (SELECT 1) AS b USING id)",
+        "SELECT * FROM (SELECT 1) UNION ALL SELECT * FROM x, y",
+    ] {
+        assert lint_test_findings(sql, "clickhouse", code)?.is_empty()
+    }
+    let sql = "SELECT * FROM (SELECT * FROM x JOIN (SELECT 1 AS id) USING id)"
+    let issues = lint_test_findings(sql, "clickhouse", code)?
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: sql.find("(SELECT 1")?, end: sql.find(" USING")? })
+    for joined in ["SELECT * FROM (SELECT 1), (SELECT 2)", "SELECT * FROM (SELECT 1) PASTE JOIN (SELECT 2)"] {
+        assert lint_test_findings(joined, "clickhouse", code)?.len() == 2
+    }
+    let sampled = "SELECT * FROM (SELECT 1) FINAL SAMPLE 1/10 OFFSET 1/20 JOIN x USING id"
+    let sample = lint_test_findings(sampled, "clickhouse", code)?
+    assert sample.len() == 1
+    assert sample[0].span == .Some(Span { start: sampled.find("(")?, end: sampled.find(" JOIN")? })
+    let group = "SELECT * FROM ((SELECT 1) JOIN t ON 1=1)"
+    let inside = lint_test_findings(group, "clickhouse", code)?
+    assert inside.len() == 1 && inside[0].span == .Some(Span { start: 15, end: 25 })
+}
+
+test "AL10 distinguishes a LATERAL source from a table function and anchors bracketed FROM expressions" {
+    let code = "LINT_AL_010"
+    let lateral = "SELECT * FROM LATERAL (SELECT 1)"
+    let issues = lint_test_findings(lateral, "postgres", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: lateral.find("LATERAL")?, end: lateral.len() })
+    assert lint_test_findings(lateral, "ansi", code)?.is_empty()
+    let grouped = "SELECT * FROM (((SELECT 1)))"
+    let nested = lint_test_findings(grouped, "postgres", code)?
+    assert nested.len() == 1 && nested[0].span == .Some(Span { start: grouped.find("(")? + 1, end: grouped.len() - 1 })
+    assert lint_test_findings("SEL * FROM (SELECT 1)", "teradata", code)?.len() == 1
+    let abbreviated = "SEL * FROM ((SEL 1))"
+    let missing = lint_test_findings(abbreviated, "teradata", code)?
+    assert missing.len() == 1 && missing[0].span == .Some(Span { start: 12, end: 19 })
+    assert lint_test_findings("SELECT * FROM (SEL 1) x", "teradata", code)?.is_empty()
+}
+
+test "AL10 locates derived sources within grouped joins and Oracle DELETE targets" {
+    let code = "LINT_AL_010"
+    let grouped = "SELECT * FROM t LEFT JOIN ((SELECT 1) x JOIN t2 ON x.a=t2.a) ON 1=1"
+    let group = lint_test_findings(grouped, "ansi", code)?
+    assert group.len() == 1
+    assert group[0].span == .Some(Span { start: grouped.find("((")?, end: grouped.find(" ON 1")? })
+    let joined = "SELECT * FROM (t JOIN (SELECT 1) ON 1=1)"
+    for dialect in ["ansi", "clickhouse", "postgres", "mssql"] {
+        let result = lint_test_findings(joined, dialect, code)?
+        assert result.len() == 1
+        assert result[0].span == .Some(Span { start: joined.find("(SELECT")?, end: joined.find(" ON")? })
+    }
+    let delete = "DELETE (SELECT x FROM t) WHERE x=1"
+    let target = lint_test_findings(delete, "oracle", code)?
+    assert target.len() == 1
+    assert target[0].span == .Some(Span { start: delete.find("(")?, end: delete.find(" WHERE")? })
+    assert lint_test_findings("DELETE (SELECT x FROM t) e WHERE e.x=1", "oracle", code)?.is_empty()
+    assert lint_test_findings("UPDATE (SELECT x FROM t) SET x=1", "oracle", code)?.is_empty()
+}
+
+test "AL10 distinguishes a set with a VALUES or TABLE left operand from a standalone relation" {
+    let code = "LINT_AL_010"
+    for (dialect, source) in [
+        ("ansi", "(VALUES (1) UNION ALL VALUES (2))"),
+        ("ansi", "(VALUE ROW (1) UNION ALL SELECT 2)"),
+        ("postgres", "(TABLE q EXCEPT SELECT id FROM t)"),
+        ("postgres", "((TABLE q) UNION TABLE r)"),
+        ("postgres", "((TABLE q MINUS SELECT 2) UNION ALL SELECT 3)"),
+        ("postgres", "(((VALUES (1)) MINUS SELECT 2) UNION ALL SELECT 3)"),
+        ("mysql", "((VALUES (1)) UNION SELECT 2)"),
+        ("mysql", "(VALUES ROW (1) UNION SELECT 2)"),
+        ("mysql", "((VALUE (1) MINUS SELECT 2) UNION ALL SELECT 3)"),
+        ("mariadb", "(VALUES (1) UNION SELECT 2)"),
+        ("mariadb", "((VALUES (1)) MINUS SELECT 2)"),
+        ("clickhouse", "(VALUE (1) UNION ALL SELECT 2)"),
+        ("clickhouse", "(VALUES (1) UNION ALL SELECT 2)"),
+        ("clickhouse", "((VALUES (1 AS id)) UNION ALL SELECT 2)"),
+        ("clickhouse", "((VALUES (1)) UNION ALL SELECT 2)"),
+        ("clickhouse", "(((VALUES (1)) MINUS SELECT 2) UNION ALL SELECT 3)"),
+        ("clickhouse", "(SELECT 1 UNION ALL VALUES (2))"),
+    ] {
+        let sql = "SELECT * FROM q JOIN $source ON k=v"
+        let issues = lint_test_findings(sql, dialect, code)?
+        let start = sql.find(source)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + source.len() })
+        assert lint_test_findings("SELECT * FROM $source AS z", dialect, code)?.is_empty()
+        assert lint_test_findings("SELECT * FROM q JOIN $source AS z ON k=v", dialect, code)?.is_empty()
+    }
+    for source in ["(VALUE (1))", "(VALUES (1))", "(VALUES ((SELECT 1 UNION SELECT 2)))"] {
+        assert lint_test_findings("SELECT * FROM q JOIN $source ON k=v", "clickhouse", code)?.is_empty()
+    }
+    for source in ["(VALUES (1))", "(VALUES ((SELECT 1 UNION SELECT 2)))", "(TABLE t)"] {
+        assert lint_test_findings("SELECT * FROM $source", "postgres", code)?.is_empty()
+    }
+}
+
+test "Oracle VALUE recognizes scalar rows within the current source only" {
+    for rows in ["1, 2", "-1, +2", "'a', 'b'", "NULL, DEFAULT", "x.id, y.id", "f(1), 2"] {
+        let tokens = lex_primary("SELECT * FROM VALUE $rows", "oracle")
+        assert lint_values_keyword(tokens, 3, tokens.len(), "oracle")
+        assert !lint_values_keyword(tokens, 3, tokens.len(), "ansi")
+    }
+    let named = lex_primary("SELECT * FROM value v, t", "oracle")
+    assert !lint_values_keyword(named, 3, 5, "oracle")
+    for (source, at) in [("value v", 3u64), ("(value v)", 4u64), ("((value v))", 5u64)] {
+        let tokens = lex_primary("SELECT * FROM $source UNION ALL SELECT * FROM t", "oracle")
+        assert !lint_values_keyword(tokens, at, tokens.len(), "oracle")
+    }
+    for source in ["value", "value AS v", "value v", "value v JOIN t", "value.x", "value()", "\"VALUE\" 1"] {
+        let tokens = lex_primary(source, "oracle")
+        assert !lint_values_keyword(tokens, 0, tokens.len(), "oracle")
+    }
+    for source in ["VALUE (1)", "VALUE ROW(1)", "VALUES (1)"] {
+        let tokens = lex_primary(source, "oracle")
+        assert lint_values_keyword(tokens, 0, tokens.len(), "oracle")
+    }
+}
+
+test "AL10 checks joined subqueries after inline rows and relations or functions named VALUES" {
+    let config = lint_test_selection("LINT_AL_010")?
+    for (dialect, left) in [
+        ("oracle", "VALUE 1, 2 AS z(k)"), ("oracle", "VALUES (1) AS z(k)"),
+        ("oracle", "value z"), ("oracle", "values z"), ("oracle", "value"),
+        ("ansi", "values z"), ("postgres", "values z"), ("clickhouse", "values z"),
+        ("ansi", "VALUES"), ("postgres", "VALUES AS z"), ("clickhouse", "VALUES() z"),
+        ("oracle", "values()"), ("ansi", "value()"), ("postgres", "values.some_func(1) z"),
+        ("postgres", "values() z"), ("trino", "values()"),
+    ] {
+        let sql = "SELECT * FROM ($left JOIN (SELECT k FROM q) ON 1=1)"
+        // The native parser also supports an unaliased table named VALUE.
+        if left == "value" { assert parse_sql_with_dialect(sql, dialect)?.len() == 1 }
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find("(SELECT")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start, end: sql.find(" ON")? })
+        assert lint_source(sql.replace(") ON", ") d ON"), dialect, config, .None).is_empty()
+    }
+}
+
+test "AL10 distinguishes Oracle scalar row sets from subqueries inside a row" {
+    let config = lint_test_selection("LINT_AL_010")?
+    let aliased = fix_config(["LINT_AL_005", "LINT_AL_010"])
+    for word in ["VALUE", "VALUES"] {
+        for left in ["$word 1, 2", "($word 1, 2)", "$word x", "($word x)", "$word (1) + 2, 3"] {
+            let sql = "SELECT * FROM ($left UNION ALL SELECT 3 FROM dual)"
+            let issues = lint_source(sql, "oracle", config, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+            assert issues[0].span == .Some(Span { start: 14, end: sql.len() }) && issues[0].autofix.is_none()
+            assert lint_source("$sql z", "oracle", aliased, .None).is_empty()
+            assert lint_source("$sql -- noqa: AL10", "oracle", config, .None).is_empty()
+        }
+        let inner = "SELECT 2 FROM dual UNION ALL SELECT 3 FROM dual"
+        for source in ["$word 1, 2", "($word 1, 2)", "$word 1, ($inner)", "($word 1, ($inner))"] {
+            assert lint_source("SELECT * FROM $source", "oracle", config, .None).is_empty()
+        }
+    }
+}
+
+test "AL10 anchors an unaliased MySQL derived table through the lint grammar" {
+    let sql = "SELECT *\nFROM (\n    SELECT 1 AS a\n)\n"
+    let config = lint_test_selection("LINT_AL_010")?
+    for dialect in ["mysql", "mariadb"] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start: 14, end: 35 }) && issues[0].autofix.is_none()
+        assert lint_source(sql.replace(")\n", ") AS q\n"), dialect, config, .None).is_empty()
+        assert lint_source(sql.replace("(\n", "( -- noqa: AL10\n"), dialect, config, .None).is_empty()
+    }
+}
+
+test "AL10 revisits lint-only MySQL and MariaDB rows in derived sets and DML" {
+    let code = "LINT_AL_010"
+    let config = lint_test_selection(code)?
+    for (dialect, rows) in [
+        ("mysql", "VALUE /* λ */ (1)"), ("mysql", "VALUES (1)"), ("mariadb", "VALUES ROW (1)"),
+    ] {
+        let source = "($rows UNION ALL SELECT 2)"
+        let aliased = "SELECT * FROM $source AS q"
+        assert (try parse_sql_with_dialect(aliased, dialect)).is_err()
+        let scalar = rows.replace("(1)", "((SELECT 1 UNION SELECT 2))")
+        for sql in [aliased, "SELECT * FROM ($scalar)"] {
+            let issues = lint_source(sql, dialect, config, .None)
+            assert !fix_errors(issues, "PARSE_ERROR") && !fix_errors(issues, code)
+        }
+        for sql in ["SELECT * FROM $source", "UPDATE t JOIN $source ON t.id=2 SET x=(SELECT 2)",
+            "DELETE FROM t USING $source WHERE t.id=2"] {
+            let issues = lint_test_findings(sql, dialect, code)?
+            let start = sql.find(source)?
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + source.len() })
+        }
+    }
+    let grouped = "DELETE FROM t USING ((VALUES (1)) UNION SELECT 2) WHERE t.id=2"
+    let issues = lint_test_findings(grouped, "mysql", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 20, end: grouped.find(" WHERE")? })
+}
+
+test "AL10 checks grouped T-SQL row constructors only when they start a set" {
+    let config = fix_config(["LINT_AL_005", "LINT_AL_010"])
+    for dialect in ["mssql", "fabric"] {
+        for left in ["(VALUES (1))", "(VALUE ROW(1))", "(VALUES (1) EXCEPT SELECT 2)"] {
+            let sql = "SELECT * FROM ($left UNION ALL SELECT 3)"
+            assert (try parse_sql_with_dialect("$sql v", dialect)).is_err()
+            let issues = lint_source(sql, dialect, config, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+            assert issues[0].span == .Some(Span { start: 14, end: sql.len() }) && issues[0].autofix.is_none()
+            assert lint_source("$sql v", dialect, config, .None).is_empty()
+        }
+        let scalar = "SELECT * FROM ((VALUES ((SELECT 1 UNION ALL SELECT 2))))"
+        assert lint_source(scalar, dialect, config, .None).is_empty()
+    }
+}
+
+test "DuckDB and SQLite keep aliases on sets with lint-only grouped operands" {
+    let config = fix_config(["LINT_AL_005", "LINT_AL_010"])
+    for (dialect, op) in [("duckdb", "MINUS"), ("sqlite", "EXCEPT")] {
+        let sql = "SELECT * FROM (((VALUES (1)) $op SELECT 2) UNION ALL SELECT 3) v"
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert lint_source(sql, dialect, config, .None).is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+
+        // A set inside a scalar row leaves the relation alias optional.
+        let scalar = "SELECT * FROM (VALUES ((SELECT 1 $op SELECT 2)))"
+        let unused = lint_source("$scalar v", dialect, config, .None)
+        assert unused.len() == 1 && unused[0].code == "LINT_AL_005"
+        assert al_test_fix("$scalar v", unused[0]) == scalar
+    }
+}
+
+test "PostgreSQL keeps both wrappers when a nested VALUES operand uses MINUS" {
+    let config = fix_config(["LINT_AL_005", "LINT_AL_010"])
+    let sql = "SELECT * FROM ((((VALUES (1)) MINUS SELECT 2) UNION ALL SELECT 3)) v"
+    assert (try parse_sql_with_dialect(sql, "postgres")).is_err()
+    assert lint_source(sql, "postgres", config, .None).is_empty()
+    assert !fix_sql(sql, "postgres", config, FixOptions {}).changed
+    assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "BigQuery keeps set aliases even though AL10 is disabled" {
+    for word in ["VALUE", "VALUES"] {
+        let sql = "SELECT x FROM ($word (1) UNION ALL SELECT y FROM sales s) v"
+        let unused = lint_test_findings(sql, "bigquery", "LINT_AL_005")?
+        assert unused.len() == 1 && al_test_fix(sql, unused[0]) == sql.replace("sales s", "sales")
+        let single = "SELECT x FROM ($word (1)) v"
+        let optional = lint_test_findings(single, "bigquery", "LINT_AL_005")?
+        assert optional.len() == 1 && al_test_fix(single, optional[0]) == "SELECT x FROM ($word (1))"
+    }
+}
+
+test "AL10 keeps native ClickHouse row aliases when revisiting a joined set" {
+    let sql = "SELECT * FROM (VALUES (1 AS id), (2)) AS t JOIN (SELECT 1) ON t.id=1"
+    assert parse_sql_with_dialect(sql, "clickhouse")?.len() == 1
+    let issues = lint_test_findings(sql, "clickhouse", "LINT_AL_010")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: sql.find("(SELECT")?, end: sql.find(" ON")? })
+}
+
+test "AL10 checks MySQL DML table lists independently of SET expressions" {
+    let code = "LINT_AL_010"
+    for sql in [
+        "UPDATE (SELECT 1) SET x=1",
+        "UPDATE LOW_PRIORITY IGNORE t, (SELECT 1) SET x=1",
+        "UPDATE t JOIN (SELECT 1) ON t.id=2 SET x=(SELECT 2)",
+        "DELETE FROM t USING (SELECT 1) WHERE t.id=1",
+        "DELETE FROM t.* USING (SELECT 1) WHERE t.id=1",
+    ] {
+        let issues = lint_test_findings(sql, "mysql", code)?
+        let start = sql.find("(SELECT 1)")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 10 })
+    }
+    assert lint_test_findings("UPDATE t SET a=(SELECT 1), b=(SELECT 2)", "mysql", code)?.is_empty()
+    assert lint_test_findings("DELETE FROM t USING (SELECT 1) AS d WHERE t.a=1", "mysql", code)?.is_empty()
+    assert lint_test_findings("DELETE FROM t USING (SELECT 1) WHERE t.a=1", "postgres", code)?.is_empty()
+}
+
+test "AL10 follows dialect-specific grouped joins and SQL Server alias names" {
+    let code = "LINT_AL_010"
+    let sql = "SELECT * FROM t LEFT JOIN ((SELECT 1) a LEFT JOIN (SELECT 2) ON x=y) ON p=q"
+    for dialect in ["sparksql", "databricks", "hive"] {
+        let issues = lint_test_findings(sql, dialect, code)?
+        let start = sql.find("(SELECT 2)")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 10 })
+    }
+    let joined = "SELECT * FROM (SELECT 1) NATURAL JOIN (SELECT 2)"
+    let found = lint_test_findings(joined, "mssql", code)?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: joined.find("(SELECT 2)")?, end: joined.len() })
+    assert lint_test_findings(joined, "ansi", code)?.len() == 2
+    assert lint_test_findings("SELECT * FROM q JOIN (SELECT 1) USING (id)", "mssql", code)?.is_empty()
+}
+
+test "AL10 and RF07 distinguish Materialize opaque view definitions from query bodies" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let body = "SELECT t.x AS id, SUM(u.y) OVER (ORDER BY id) FROM (SELECT 1), t, u"
+    for code in ["LINT_AL_010", "LINT_RF_007"] {
+        assert lint_test_findings("CREATE VIEW v AS $body", "materialize", code, options)?.len() == 1
+        assert lint_test_findings("CREATE MATERIALIZED VIEW v AS $body", "materialize", code, options)?.is_empty()
+        assert lint_test_findings("CREATE MATERIALIZED VIEW v AS $body", "postgres", code, options)?.len() == 1
+    }
+}
+
+test "AL10 separates a call's scalar arguments from derived tables inside a SELECT argument" {
+    let config = lint_test_selection("LINT_AL_010")?
+    for (dialect, body) in [
+        ("ansi", "f(SELECT a.x FROM src, (SELECT 1))"),
+        ("ansi", "f(0, SELECT a.x FROM src, (SELECT 1))"),
+        ("ansi", "a.id IN(SELECT a.x FROM src, (SELECT 1))"),
+        ("ansi", "EXISTS(SELECT COUNT(*) UNION (SELECT 1 FROM src, (SELECT 1)))"),
+        ("ansi", "a.x = ANY(SELECT COUNT(*) UNION (SELECT 1 FROM src, (SELECT 1)))"),
+        ("clickhouse", "f(SELECT a.x FROM (SELECT 1), (SELECT 2))"),
+    ] {
+        assert lint_source("SELECT $body FROM a,b", dialect, config, .None).is_empty()
+    }
+    for (dialect, body) in [
+        ("ansi", "f(SELECT a.x FROM (SELECT 1), (SELECT 2))"),
+        ("ansi", "EXISTS(SELECT a.x FROM (SELECT 1), (SELECT 2))"),
+        ("ansi", "EXISTS(SELECT COUNT(*) UNION (SELECT 1 FROM (SELECT 1), (SELECT 2)))"),
+        ("ansi", "a.x IN(SELECT COUNT(*) UNION (SELECT 1 FROM src, (SELECT 1)))"),
+        ("ansi", "NOT EXISTS(SELECT COUNT(*) UNION (SELECT 1 FROM src, (SELECT 1)))"),
+        ("ansi", "f(WITH q AS (SELECT 1 FROM (SELECT 1)) SELECT id FROM src, (SELECT 2))"),
+        ("ansi", "f((SELECT a.x FROM src, (SELECT 1)), 1)"),
+        ("mssql", "f(SELECT a.x FROM src, (SELECT 1))"),
+        ("postgres", "f(SELECT x FROM src UNION ALL SELECT y FROM u, (SELECT 1))"),
+    ] {
+        let sql = "SELECT $body FROM a,b"
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find("(SELECT 1)")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AL_010"
+        assert issues[0].span == .Some(Span { start, end: start + 10 })
+    }
+}

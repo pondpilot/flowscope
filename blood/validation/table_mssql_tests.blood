@@ -1,0 +1,101 @@
+namespace flowscope
+
+test "SQL Server rowset providers own only their internal delimiters" {
+    let sql = "SELECT * FROM OPENROWSET('provider', 'data';'user';'pwd', catalog.dbo.t) a; SELECT 2"
+    assert parse_sql_with_dialect(sql, "mssql")?.len() == 2
+    check_val_accept("SELECT x FROM OPENROWSET('provider', 'connection', 'SELECT x FROM t') q", "fabric")
+    check_val_accept("SELECT * FROM OPENROWSET(BULK (N'a.csv', N'b.csv'), FORMAT='CSV', FIRSTROW=2, HEADER_ROW=true) WITH (id INT 1, name VARCHAR(10) COLLATE Latin1_General_BIN2 '$.name') t", "mssql")
+    check_val_accept("SELECT * FROM OPENROWSET(BULK 't', FORMAT='PARQUET', ORDER (x ASC,y DESC) UNIQUE) t(x,y)", "mssql")
+    check_val_error("SELECT * FROM OPENROWSET('p','s';'u', t)", "mssql", "Expected: ;")
+    check_val_error("SELECT * FROM OPENROWSET(BULK 'file', FIRSTROW='bad')", "mssql", "Expected: literal int")
+    check_val_error("SELECT * FROM OPENROWSET(BULK 'file', FORMAT='CSV', FORMAT='TEXT')", "mssql", "Duplicate BULK option")
+    check_val_error("SELECT * FROM OPENROWSET(BULK 'file', UNKNOWN='CSV')", "mssql", "Expected: a BULK option")
+}
+
+test "SQL Server XML, prediction and full-text rowsets keep distinct column grammars" {
+    check_val_accept("SELECT * FROM OPENXML(@doc, N'/root/person', 1) WITH (id INT '@id', name VARCHAR(50)) q", "mssql")
+    check_val_accept("SELECT * FROM OPENXML(@doc, '/root/person') WITH dbo.people", "mssql")
+    check_val_accept("SELECT p.* FROM t d CROSS APPLY PREDICT(MODEL=@m, DATA=d AS input) WITH (x FLOAT NOT NULL, label VARCHAR(5) COLLATE latin) p", "mssql")
+    check_val_accept("SELECT * FROM CONTAINSTABLE(t,(a,b),@q,LANGUAGE N'English',5) f", "mssql")
+    check_val_accept("SELECT * FROM FREETEXTTABLE(t,*,@q,LANGUAGE 1033,10) f", "mssql")
+    check_val_error("SELECT * FROM PREDICT(MODEL=@m,DATA=d AS x)", "mssql", "Expected: WITH")
+    check_val_error("SELECT * FROM OPENXML(@doc,'/r') WITH (id)", "mssql", "Expected: a data type name")
+    check_val_error("SELECT * FROM CONTAINSTABLE(t,*,@q,LANGUAGE)", "mssql", "Expected: a full-text language")
+}
+
+test "WITH XMLNAMESPACES is a leading declaration and FOR XML checks its trailing options" {
+    check_val_accept("WITH XMLNAMESPACES (DEFAULT N'urn:default','urn:o' AS o), q AS (SELECT k FROM t) SELECT k FROM q FOR XML PATH, ELEMENTS XSINIL, ROOT", "mssql")
+    check_val_accept("WITH XMLNAMESPACES ('urn:o' AS o) SELECT OrderXml.query('/o:Order') AS item FROM t", "mssql")
+    check_val_error("WITH XMLNAMESPACES (DEFAULT 'a',DEFAULT 'b') SELECT 1", "mssql", "Duplicate default XML namespace")
+    check_val_error("WITH q AS (SELECT 1), XMLNAMESPACES ('a' AS x) SELECT 1", "mssql", "Expected: XMLNAMESPACES at the start")
+    check_val_error("SELECT a FROM t FOR XML AUTO,", "mssql", "Expected: a FOR XML option")
+    check_val_error("SELECT a FROM t FOR JSON AUTO, TYPE", "mssql", "Expected: WITHOUT_ARRAY_WRAPPER")
+    check_val_accept(r"SELECT testdb.$PARTITION.[pf_orders](order_date) FROM ...[#orders]", "mssql")
+    check_val_error("SELECT * FROM ....[#orders]", "mssql", "Expected: identifier")
+}
+
+test "SQL Server remote rowsets preserve omitted catalog and schema components" {
+    let prefix = "SELECT * FROM OPENDATASOURCE(N'provider', 'connection')."
+    for suffix in ["db.dbo.t", "db..t AS d", ".dbo.t AS d", "..[my t] d", "dbo.t", "t"] {
+        check_val_accept("$prefix$suffix", "mssql")
+    }
+    for suffix in ["", "db.dbo.", "db.dbo.t.s", "...t", "t(1)", "t WITH (NOLOCK)"] {
+        assert (try parse_sql_with_dialect("$prefix$suffix", "mssql")).is_err()
+    }
+    check_val_error("SELECT * FROM OPENDATASOURCE(@driver, 'db').dbo.t", "mssql", "a string literal")
+    check_val_error("SELECT * FROM OPENDATASOURCE('driver', 'db')", "mssql", "Expected: .")
+}
+
+test "predict input aliases are optional and XML paths follow collations" {
+    for data in ["dbo.src", "dbo.src d", "dbo.src AS d", "@input", "dbo.src d, RUNTIME=ONNX"] {
+        check_val_accept("SELECT p.score FROM PREDICT(MODEL=@m, DATA=$data) WITH (score float) p", "mssql")
+    }
+    for data in ["dbo.src AS", "dbo.src @d", "dbo.src, RUNTIME=", "dbo.src, RUNTIME='ONNX'", "dbo.src,"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM PREDICT(MODEL=@m, DATA=$data) WITH (x float)", "mssql")).is_err()
+    }
+    check_val_accept("SELECT * FROM OPENXML(@idoc, '/row') WITH (c varchar(12) COLLATE Latin1_General_CI_AS '@c') t", "mssql")
+    check_val_error("SELECT * FROM OPENXML(@idoc, '/row') WITH (c int '@c' COLLATE Latin1_General_CI_AS)", "mssql", "found: COLLATE")
+}
+
+test "OPENDATASOURCE distinguishes named targets from opaque remote commands" {
+    for dialect in ["mssql", "fabric"] {
+        let provider = "OPENDATASOURCE('driver', N'connection')."
+        for target in ["'select x from remote_t'", "N'command'", "''"] {
+            let sql = "$provider$target AS q"
+            let t = lex(sql, dialect)
+            let p = ValParser { t: t.view_of(), sql, dialect }
+            assert (val_mssql_data_source(mut p)?).is_none() && val_key(p) == "AS"
+            check_val_accept("SELECT * FROM $sql", dialect)
+            check_val_accept("INSERT INTO $provider$target (id) VALUES (1)", dialect)
+            p.i = 0
+            assert (try val_mssql_data_source(mut p, true)).is_err()
+        }
+        let sql = "${provider}catalog..[object] AS q"
+        let t = lex(sql, dialect)
+        let p = ValParser { t: t.view_of(), sql, dialect }
+        let .Some(path) = val_mssql_data_source(mut p)? else { fail val_expected(p, "a named source") }
+        assert sql[t[path.start].start..t[path.end - 1].end] == "catalog..[object]"
+        assert val_key(p) == "AS"
+    }
+}
+
+test "SQL Server graph FOR PATH belongs to the source before its alias" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["people FOR PATH", "people FOR PATH AS p WITH (NOLOCK)",
+            "db..people FOR SYSTEM_TIME ALL FOR PATH AS p", "people FOR PATH (NOLOCK) p",
+            "(SELECT id FROM people) FOR PATH p", "(VALUES (1)) FOR PATH AS p(id)"] {
+            check_val_accept("SELECT * FROM $source", dialect)
+        }
+        check_val_accept("SELECT * FROM people FOR PATH AS p FOR XML AUTO", dialect)
+        for source in ["people AS p FOR PATH", "people FOR PATH FOR PATH p",
+            "people FOR PATH FOR SYSTEM_TIME ALL p", "dbo.f(1) FOR PATH p", "@people FOR PATH p",
+            "(SELECT id FROM people) FOR PATH", "(DELETE people OUTPUT deleted.id) FOR PATH p"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+        let sql = "SELECT * FROM (SELECT 1 AS id) FOR PATH AS p(id)"
+        let t = lex(sql, dialect)
+        let p = ValParser { t: t.view_of(), sql, dialect, i: 3 }
+        let info = val_factor(mut p)?
+        assert info.alias == .Some(Span { start: 11, end: 16 })
+    }
+}

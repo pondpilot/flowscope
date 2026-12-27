@@ -1,0 +1,69 @@
+namespace flowscope
+
+// A direct sort or grouping key matches a column reference before it
+// matches an expression. The same bare function or literal in arithmetic
+// keeps its expression role. Snowflake tries booleans first in ORDER BY.
+priv fn cp_direct_key(t: [Token], at: u64, clause: str, dialect: str, mut words: Map<u64, CpWord>) {
+    if t[at].kind != "word" { return }
+    let key = t[at].upper
+    if clause == "PARTITION" && !(key is "ALL" | "DISTINCT") &&
+        !(dialect_family(dialect) == "mssql" && (key is "TRUE" | "FALSE")) { return }
+    if clause == "ORDER" && dialect == "snowflake" && (key is "TRUE" | "FALSE") { return }
+    if (dialect is "vertica" | "teradata") && clause != "ROLLUP" && (key is "DATE" | "TIME" | "TIMESTAMP") {
+        words.insert(t[at].start, .Identifier)
+    } else if ((key is "TRUE" | "FALSE" | "NULL" | "ALL" | "DISTINCT") || cp_bare_function(key, dialect) ||
+        (dialect == "redshift" && key == "MAX") ||
+        (dialect == "snowflake" && (key == "RETURNING" || cp_syntax_word(t, at) || cp_keyword_at(t, at, dialect)) &&
+            !(key == "GROUPING" && val_at(t, at + 1) == "SETS")) ||
+        (dialect == "db2" && val_db2_register_end(t, at) == at + 1)) && !cp_reserved_word(key, dialect) {
+        words.insert(t[at].start, .Identifier)
+    }
+}
+
+priv fn cp_key_list(t: [Token], start: u64, clause: str, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        let at = p.i
+        let key = t[at].upper
+        let next = val_at(t, at + 1)
+        if clause == "GROUP" && at == start && key == "ALL" &&
+            (next is "" | ";" | ")" | "HAVING" | "QUALIFY" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" |
+                "FETCH" | "UNION" | "INTERSECT" | "EXCEPT") {
+            words.insert(t[at].start, .Keyword)
+            return
+        }
+        if next == "(" {
+            if clause == "GROUP" && (key is "ROLLUP" | "CUBE") {
+                cp_key_list(t, at + 2, "ROLLUP", dialect, mut words)
+            } else if ((key is "ALL" | "DISTINCT") && (clause != "GROUP" || at != start ||
+                !(dialect_family(dialect) is "mssql" | "postgres"))) ||
+                (clause == "ORDER" && dialect == "snowflake" && (key is "ROLLUP" | "CUBE")) {
+                words.insert(t[at].start, .Function)
+            }
+        }
+        if (try val_expr(mut p)).is_err() || p.i == at { break }
+        if p.i == at + 1 { cp_direct_key(t, at, clause, dialect, mut words) }
+        else if dialect == "vertica" && (key is "DATE" | "TIME" | "TIMESTAMP") && !(next is "." | "(") {
+            words.insert(t[at].start, .Keyword)
+        }
+        else if (key is "ALL" | "DISTINCT") && (next is "+" | "-") && !cp_reserved_word(key, dialect) {
+            words.insert(t[at].start, .Identifier)
+        }
+        let order = p.i
+        val_order_options(mut p)
+        if dialect_family(dialect) == "mssql" && clause == "ORDER" && p.i >= order + 2 &&
+            t[p.i - 2].word("NULLS") && (t[p.i - 1].upper is "FIRST" | "LAST") {
+            cp_mark_words(t[p.i - 2..p.i], .Identifier, mut words)
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn cp_clause_keys(t: [Token], by: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if by == 0 || (dialect is "generic" | "soql") { return }
+    let clause = t[by - 1].upper
+    if (clause is "GROUP" | "ORDER" | "PARTITION") ||
+        ((clause is "SORT" | "DISTRIBUTE" | "CLUSTER") && (dialect_family(dialect) is "databricks" | "hive")) {
+        cp_key_list(t, by + 1, clause, dialect, mut words)
+    }
+}

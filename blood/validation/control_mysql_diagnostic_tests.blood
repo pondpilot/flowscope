@@ -1,0 +1,44 @@
+namespace flowscope
+
+test "MySQL diagnostics and signals accept literal and variable sources but no full expressions" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("SIGNAL SQLSTATE VALUE '45000' SET MESSAGE_TEXT='a' 'b', MYSQL_ERRNO=1051", dialect)?
+        check_utility("RESIGNAL; RESIGNAL SET CLASS_ORIGIN=@@version, MESSAGE_TEXT=@'reason'", dialect)?
+        check_utility("CREATE PROCEDURE p() BEGIN DECLARE e CONDITION FOR SQLSTATE '45000'; SIGNAL e SET MESSAGE_TEXT=msg; END", dialect)?
+        check_utility("GET DIAGNOSTICS CONDITION @n @msg=MESSAGE_TEXT, @`sqlstate`=RETURNED_SQLSTATE", dialect)?
+        check_utility("GET CURRENT DIAGNOSTICS CONDITION @@session.sql_mode @'message'=MESSAGE_TEXT", dialect)?
+        for value in ["1.5", "0x01", "B'1'", "N'hello' 'world'", "_utf8 'text'", "DATE '2020-03-04'",
+            "TRUE", "NULL", "x.y", "schema_name.t.c", "@`x`", "@@global.sql_mode"] {
+            check_utility("SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=$value", dialect)?
+            check_utility("GET DIAGNOSTICS CONDITION $value @v=MESSAGE_TEXT", dialect)?
+        }
+        for value in ["+1", "-1", "(1)", "1+2", "x+1", "a=b", "CONCAT('x',y)", "?", "DEFAULT", "CURRENT_USER",
+            "@a:=1", "(SELECT 1)", "X'AA' 'x'", "1 OR 2", "x.y.z.w"] {
+            assert (try parse_sql_with_dialect("SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=$value", dialect)).is_err()
+            assert (try parse_sql_with_dialect("GET DIAGNOSTICS CONDITION $value @v=MESSAGE_TEXT", dialect)).is_err()
+        }
+        for sql in ["SIGNAL '45000'", "SIGNAL SQLWARNING", "RESIGNAL @e", "SIGNAL SQLSTATE '00ABC'",
+            "SIGNAL SQLSTATE 'ab123'", "RESIGNAL SET MESSAGE_TEXT=1, message_text=2",
+            "SIGNAL SQLSTATE '45000' SET RETURNED_SQLSTATE='HY000'", "GET DIAGNOSTICS @@x=NUMBER",
+            "GET DIAGNOSTICS 'x'=NUMBER", "GET DIAGNOSTICS CONDITION 1 @a=CLASS_ORIGIN, @@b=COLUMN_NAME",
+            "GET DIAGNOSTICS @x:=ROW_COUNT", "GET DIAGNOSTICS CONDITION 1 @x:=MESSAGE_TEXT"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("RESIGNAL SET ROW_NUMBER=2; GET DIAGNOSTICS CONDITION 1 @row_num=ROW_NUMBER", "mariadb")?
+    check_val_error("RESIGNAL SET ROW_NUMBER=2", "mysql", "condition information item")
+}
+
+test "MySQL routine names and CALL arguments use stored procedure grammar" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CALL p; CALL p(); CALL db.select(1 + 2, @out_value, ?); CALL db.count((SELECT 1))", dialect)?
+        check_utility("CALL count (1); CALL `count`(@arg:=1)", dialect)?
+        for sql in ["CALL @p", "CALL 'p'", "CALL procedure", "CALL count()", "CALL db. select()",
+            "CALL p(*)", "CALL p(1 AS x)", "CALL p(DEFAULT)", "CALL p(a=>a)", "CALL p(SELECT 1)",
+            "CALL p(1,)", "CALL p(1 ORDER BY x)", "CALL db.pkg.x.p()"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("CALL db.pkg.p(1)", "mariadb")?
+    check_val_error("CALL db.pkg.p(1)", "mysql", "end of statement, found: .")
+}

@@ -1,0 +1,23 @@
+namespace flowscope
+
+// Entries are sorted ASCII lines of WORD:HEX. A single read-only string
+// avoids thousands of string headers and relocations in the WASM module.
+priv fn rf_keyword_mask(table: str, word: str) -> u64 {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let start = lo + (hi - lo) / 2
+        while start > lo && table.byte(start - 1) != '\n' { start -= 1 }
+        let sep = std.bytes.find_byte(table, start, hi, ':')
+        if sep == hi { return 0 }
+        let key = table[start..sep]
+        if key > word {
+            hi = start
+        } else {
+            let end = std.bytes.find_byte(table, sep + 1, hi, '\n')
+            if key == word { return std.num.parse_u64_radix(table[sep + 1..end], 16) ?? 0 }
+            lo = end + 1
+        }
+    }
+    0
+}

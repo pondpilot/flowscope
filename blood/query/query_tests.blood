@@ -35,6 +35,10 @@ test "query projection ranges skip only SELECT modifiers" {
         ("redshift", "SELECT TOP 5 DISTINCT x FROM t"),
         ("postgres", "SELECT DISTINCT ON (x, f(y)) x FROM t"),
         ("mysql", "SELECT HIGH_PRIORITY DISTINCTROW SQL_NO_CACHE x FROM t"),
+        ("mysql", "SELECT SQL_CACHE x FROM t"),
+        ("oracle", "SELECT x BULK COLLECT INTO ids FROM t"),
+        ("redshift", "SELECT INTO value_var x FROM t"),
+        ("teradata", "SEL NORMALIZE ON OVERLAPS OR MEETS x FROM t"),
         ("bigquery", "SELECT AS STRUCT x FROM t"),
         ("redshift", "SELECT x EXCLUDE secret FROM t"),
         ("duckdb", "FROM t SELECT ALL x"),
@@ -50,6 +54,44 @@ test "query projection ranges skip only SELECT modifiers" {
     let tokens = lex(sql, "postgres")
     let parts = query_select_parts(tokens, 0, tokens.len(), "postgres")
     assert query_test_text(sql, tokens, parts.projection) == "DISTINCT x"
+}
+
+test "dialect SELECT modifiers do not become projections or sources" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT SQL_CACHE * FROM table1"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["table1"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("table1") }
+        assert !(result.nodes.any { n => n.node_type == "column" })
+    }
+    for (dialect, sql) in [
+        ("oracle", "SELECT x, y BULK COLLECT INTO ids,names FROM t"),
+        ("redshift", "SELECT INTO low,high x,y FROM t"),
+        ("teradata", "SEL NORMALIZE ON MEETS OR OVERLAPS x, y FROM t"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => lower(c.name) } == ["x", "y"]
+        assert ctx.tracker.consumed.map { c => lower(c.canonical) } == ["t"]
+        assert ctx.tracker.produced.is_empty()
+    }
+}
+
+test "PostgreSQL zero-column SELECTs keep sources and filters without projecting clause names" {
+    for sql in ["SELECT", "SELECT UNION SELECT", "SELECT WHERE false", "SELECT ORDER BY 1", "SELECT LIMIT 1"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?).is_empty()
+        let ctx = query_test_context("postgres")
+        assert query_test_sql(mut ctx, sql).is_empty() && ctx.issues.is_empty()
+    }
+    let sql = "SELECT INTO LOCAL TEMP TABLE dest FROM src WHERE ready"
+    let result = analyze_at(AnalyzeRequest { dialect: "postgres", sql }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 2
+    assert !(result.nodes.any { n => n.node_type == "output" || n.node_type == "column" })
+    assert result.nodes.any { n => n.qualified_name == .Some("src") &&
+        n.filters == [FilterPredicate { expression: "ready", clause_type: "WHERE" }] }
+    assert (try parse_sql_with_dialect("SELECT DISTINCT WHERE false", "postgres")).is_err()
 }
 
 test "query Redshift EXCLUDE on a wildcard does not swallow the next projection" {
@@ -115,13 +157,22 @@ test "query explicit aliases after keyword columns and angle casts retain the re
 
 test "query JSON existence takes a keyword operand before an explicit alias" {
     for dialect in ["postgres", "redshift", "generic"] {
-        let result = analyze_at(AnalyzeRequest {
-            dialect: dialect.clone(), sql: "SELECT x ? AS AS FROM, t.id FROM tbl t"
-        }, 0)
-        assert result.issues.is_empty() && result.summary.table_count == 1
-        assert result.nodes.any { node => node.qualified_name == .Some("tbl.AS") }
-        assert result.nodes.any { node => node.label == "from" && node.expression == .Some("x ? AS") }
-        assert result.nodes.any { node => node.qualified_name == .Some("tbl.id") }
+        for (operand, name) in [("AS", "AS"), ("t.as", "as"), ("\"AS\"", "AS")] {
+            let sql = "SELECT x ? $operand AS FROM, t.id FROM tbl t"
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+            // A generic JSON-existence expression retries PostgreSQL,
+            // where AS requires quoting or a qualifying relation.
+            if operand == "AS" && dialect != "redshift" {
+                assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+                assert result.summary.has_errors && result.issues.any { issue => issue.code == "PARSE_ERROR" }
+                continue
+            }
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["tbl"]
+            assert result.issues.is_empty() && result.summary.table_count == 1
+            assert result.nodes.any { node => node.qualified_name == .Some("tbl.$name") }
+            assert result.nodes.any { node => node.label == "from" && node.expression == .Some("x ? $operand") }
+            assert result.nodes.any { node => node.qualified_name == .Some("tbl.id") }
+        }
     }
     let ctx = query_test_context("generic")
     let cols = query_test_sql(mut ctx, "SELECT ? AS FROM, t.id FROM tbl t")
@@ -162,8 +213,29 @@ test "query clause boundaries skip type fields and lambda parameters" {
     assert ctx.node_index.contains(node_id("table", "dst"))
 }
 
+test "query angle type fields and closing brackets keep set operand boundaries" {
+    for (dialect, type_name) in [
+        ("risingwave", "MAP<VARCHAR,INT>"),
+        ("hive", "UNIONTYPE<INT,STRING>"),
+        ("flink", "ROW<x INT, where STRING>"),
+        ("flink", "STRUCTURED<'example.Row', x INT, from STRING>"),
+        ("bigquery", "RANGE<DATE>"),
+        ("databricks", "MAP<STRING,STRUCT<x:INT,from:STRING>>"),
+    ] {
+        let sql = "SELECT x::$type_name FROM src UNION ALL SELECT y FROM dst"
+        let tokens = lex(sql, dialect)
+        let parts = query_select_parts(tokens, 0, tokens.len() - 6, dialect)
+        assert query_test_text(sql, tokens, parts.projection) == "x::$type_name"
+        assert query_test_text(sql, tokens, parts.source) == "src"
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 2
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src", "dst"]
+    }
+}
+
 test "query angle comparisons after dialect-specific casts still require an operand" {
-    for pair in [("postgres", "STRUCT"), ("snowflake", "ARRAY")] {
+    for pair in [("postgres", "STRUCT"), ("snowflake", "ARRAY"), ("duckdb", "MAP"), ("postgres", "ROW")] {
         let expr = "x::${pair.1} < a > where"
         let sql = "SELECT $expr FROM src"
         let tokens = lex(sql, pair.0)

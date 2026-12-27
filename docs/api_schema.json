@@ -90,18 +90,42 @@
         "enum": [
           "generic",
           "ansi",
+          "athena",
           "bigquery",
           "clickhouse",
           "databricks",
+          "db2",
+          "doris",
+          "dremio",
+          "drill",
+          "druid",
           "duckdb",
+          "dune",
+          "exasol",
+          "fabric",
+          "flink",
+          "greenplum",
           "hive",
+          "impala",
+          "mariadb",
+          "materialize",
           "mssql",
           "mysql",
           "oracle",
           "postgres",
+          "presto",
           "redshift",
+          "risingwave",
+          "singlestore",
           "snowflake",
-          "sqlite"
+          "solr",
+          "soql",
+          "sparksql",
+          "sqlite",
+          "starrocks",
+          "teradata",
+          "trino",
+          "vertica"
         ]
       },
       "AnalysisOptions": {
@@ -162,7 +186,7 @@
         ]
       },
       "LintConfig": {
-        "description": "Configuration for the SQL linter.\n\nControls which lint rules are enabled/disabled. By default, all rules are enabled.",
+        "description": "Configuration for the SQL linter.\n\nBy default, linting includes all rules applicable to the selected dialect and configuration.",
         "type": "object",
         "properties": {
           "enabled": {
@@ -170,8 +194,15 @@
             "type": "boolean",
             "default": true
           },
+          "enabledRules": {
+            "description": "Limit linting and fixes to these rule codes, names, SQLFluff groups or glob patterns. Omit to include all applicable rules. An empty list includes none.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "disabledRules": {
-            "description": "List of rule codes to disable (e.g., [\"LINT_AM_008\"]).",
+            "description": "Exclude matching rule selectors, taking precedence over enabledRules.",
             "type": "array",
             "items": {
               "type": "string"

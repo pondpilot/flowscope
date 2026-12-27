@@ -1,0 +1,85 @@
+namespace flowscope
+
+test "ClickHouse lint preserves quoted composite types without widening native casts" {
+    let sql = "SELECT (1, 'a')::`Tuple(c Int64, name String)` FROM t"
+    check_val_error(sql, "clickhouse", "a ClickHouse type name")
+    let ranges: Vec<Span> = []
+    let tokens = lex(sql, "clickhouse")
+    val_parse_attempt(sql, tokens.view_of(), "clickhouse", mut ranges, true)?
+    assert ranges == [Span { start: 0, end: tokens.len() }]
+}
+
+test "ClickHouse delimited type names survive unquoted display and nested parsing" {
+    for name in ["`UInt64`", "\"UInt64\"", "`_value2`", r"`x$y`", r"`a\x62`", "`Array`(Nullable(UInt64))"] {
+        check_val_accept("SELECT CAST(x AS $name)", "clickhouse")
+    }
+    for name in ["`a.b`", "`Null`", "`true`", "\"False\"", "`a b`", "`1x`", "`ø`", "`NAN`",
+        r"`a\x2eb`", r"`n\x75ll`", "Array(`a.b`)", "Nullable(`false`)", "`Array`(`true`)"] {
+        check_val_error("CREATE TABLE t (x $name)", "clickhouse", "a ClickHouse type name")
+    }
+    check_val_accept("CREATE TABLE t (`a.b` Array(NULL), y Tuple(`false` Int32))", "clickhouse")
+    check_val_accept("SELECT x::foo.bar FROM t", "postgres")
+    check_val_error("SELECT CAST(x AS foo.bar)", "clickhouse", "found: .")
+}
+
+test "ClickHouse tuples, nested fields and variants share the type list grammar" {
+    check_val_accept("SELECT CAST(1 AS Tuple()), (1,2)::Tuple(Int, Int,), (1,2)::Tuple(a Int, b String,)", "clickhouse")
+    check_val_accept("SELECT (1, (2, 'foo'))::Tuple(Int, Tuple(Int, String,),)", "clickhouse")
+    check_val_accept("CREATE TABLE t (x Array(Tuple()), y Nested(id UInt32, label String,), z Variant(), d Dynamic())", "clickhouse")
+    check_val_accept("SELECT CAST(x AS Map(String, Array(Tuple(),),)), CAST(y AS Variant(Int32, Date,))", "clickhouse")
+    check_val_error("SELECT CAST(x AS Tuple(,))", "clickhouse", "a data type name")
+    check_val_error("SELECT CAST(x AS Nested(a Int,,b UInt8))", "clickhouse", "identifier")
+    check_val_error("SELECT CAST(x AS Tuple(a Int,))", "generic", "a data type name")
+    assert expr_test_refs("t.x::Tuple(a UInt32, b String,)", "clickhouse") == ["t.x"]
+}
+
+test "ClickHouse SHARED applies to a path and can also be the name of a typed path" {
+    check_val_accept("CREATE TABLE logs (body JSON(SHARED a.b UInt64, SHARED c Array(String), SKIP d.e, max_dynamic_types=3,))", "clickhouse")
+    check_val_accept("SELECT x::JSON(shared String, SHARED meta JSON(SHARED day UInt8), shared.x String)", "clickhouse")
+    check_val_accept("SELECT x::JSON(shared DOUBLE PRECISION, SHARED `a.b` UInt8, SKIP REGEXP 'foo.*'), y::JSON()", "clickhouse")
+    check_val_error("SELECT x::JSON(SHARED)", "clickhouse", "a data type name")
+    check_val_error("SELECT x::JSON(SHARED a.b)", "clickhouse", "a data type name")
+    check_val_error("SELECT x::JSON(SKIP REGEXP 3)", "clickhouse", "a regular expression")
+    check_val_error("SELECT x::JSON(SHARED k String,, SKIP a)", "clickhouse", "identifier")
+    assert expr_test_refs("t.x::JSON(SHARED a.b UInt64, SHARED day Date)", "clickhouse") == ["t.x"]
+}
+
+test "ClickHouse aggregate state versions precede the function and its input types" {
+    check_val_accept("SELECT x::AggregateFunction(1, uniq, UInt64), c::AggregateFunction(1, count)", "clickhouse")
+    check_val_accept("CREATE TABLE t (s AggregateFunction(0, sumMap, Array(UInt8), Array(Bool)))", "clickhouse")
+    check_val_accept("SELECT CAST(x AS AggregateFunction(1, quantile(0.95), Float64,))", "clickhouse")
+    check_val_error("SELECT x::SimpleAggregateFunction(1, sum, UInt8)", "clickhouse", "identifier")
+    check_val_error("SELECT x::AggregateFunction(0 sum, UInt64)", "clickhouse", "Expected: ,")
+    check_val_error("SELECT x::AggregateFunction(1, uniq,, UInt64)", "clickhouse", "a data type name")
+}
+
+test "ClickHouse time precision takes a sign in either position" {
+    check_val_accept("SELECT dt::DateTime64(-1), CAST(dt AS Time(+2,'UTC')), dt::DateTime64('UTC',−3)", "clickhouse")
+    check_val_error("SELECT CAST(dt AS Time(-))", "clickhouse", "literal int")
+    check_val_error("SELECT CAST(dt AS DateTime64('UTC',+x))", "clickhouse", "literal int")
+}
+
+test "ClickHouse Bool and FixedString accept ordinary data type parameters" {
+    check_val_accept("SELECT 0::Bool(T), a::Boolean(a,b,3), b::Bool(true), c::FixedString()", "clickhouse")
+    check_val_accept("CREATE TABLE t (v LowCardinality(FixedString), s FixedString(12))", "clickhouse")
+    check_val_error("SELECT CAST(x AS Bool(,x))", "clickhouse", "data type name")
+    check_val_error("SELECT CAST(x AS Bool(a = 3))", "clickhouse", "Expected: )")
+    check_val_error("SELECT CAST(x AS Bool(1))", "postgres", "Expected: )")
+}
+
+test "ClickHouse multiword types and DateTime parameters keep complete cast boundaries" {
+    check_val_accept("CREATE TABLE t (a INT(), b INT() SIGNED, c INTEGER UNSIGNED(11), d Time('UTC'))", "clickhouse")
+    check_val_error("SELECT CAST(x AS INT(,))", "clickhouse", "literal int")
+    check_val_error("SELECT CAST(x AS INT(8,))", "clickhouse", "Expected: )")
+    check_val_error("SELECT CAST(x AS INT())", "mysql", "literal int")
+    check_val_accept("CREATE TABLE t (a DateTime(), b DateTime(0), c DateTime(3, 'UTC'), d DateTime32('Europe/Paris'))", "clickhouse")
+    check_val_accept("SELECT dt::DateTime64(6,'UTC',), e::Enum('a','b',NULL), x::Tuple(Int SIGNED, UInt32 UNSIGNED)", "clickhouse")
+    check_val_accept("CREATE TABLE t (a TINYINT SIGNED, b INT1 UNSIGNED, c INT(3) SIGNED, d NCHAR VARYING(42))", "clickhouse")
+    check_val_accept("CREATE TABLE t (a BINARY LARGE OBJECT, b BINARY VARYING, c NATIONAL CHARACTER LARGE OBJECT, d NATIONAL CHAR VARYING)", "clickhouse")
+    check_val_error("SELECT CAST(dt AS DateTime(3, zone))", "clickhouse", "time zone string")
+    check_val_error("SELECT CAST(x AS NATIONAL CHAR LARGE OBJECT)", "clickhouse", "found: LARGE")
+    assert fmt_test_type("national character large object, b", "clickhouse") == "NATIONAL CHARACTER LARGE OBJECT"
+    assert fmt_test_type("int1 signed, b", "clickhouse") == "INT1 SIGNED"
+    assert fmt_test_type("Enum('a','b',NULL)", "clickhouse") == "ENUM('a', 'b', NULL)"
+    assert fmt_test_type("Tuple()", "clickhouse") == "Tuple()"
+}

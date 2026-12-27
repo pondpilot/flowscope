@@ -39,12 +39,17 @@ test "RF04 and RF06 group replacements and preserve statement offsets" {
         "SELECT 1; -- é\nSELECT good, other FROM sch.users AS sum JOIN sales AS date ON true"
 }
 
-test "RF04 checks CTE names in COPY queries without collecting their table aliases" {
-    let sql = "COPY (WITH sum AS (SELECT 1) SELECT * FROM sum AS count) TO STDOUT"
+test "RF04 applies alias policy inside a COPY query without treating CTE names as table aliases" {
+    let sql = "COPY (WITH name AS (SELECT 1) SELECT * FROM name AS source) TO STDOUT"
     let issues = rf_test(sql, "postgres", "{}")?
     assert issues.len() == 1 && issues[0].code == "LINT_RF_004"
-    let ignore = r#"{"RF04":{"ignore_words":"sum"}}"#
+    let start = sql.find("source")?
+    assert issues[0].span == .Some(Span { start, end: start + 6 })
+    let ignore = r#"{"RF04":{"ignore_words":"source"}}"#
     assert rf_test(sql, "postgres", ignore)?.is_empty()
+    let all = r#"{"RF04":{"unquoted_identifiers_policy":"all"}}"#
+    assert rf_test_count(rf_test(sql, "postgres", all)?, "LINT_RF_004") == 3
+    assert rf_test(sql.replace("name", "sum").replace("source", "count"), "postgres", "{}")?.is_empty()
 }
 
 test "RF04 distinguishes aliases from contextual SQL syntax" {
@@ -52,14 +57,16 @@ test "RF04 distinguishes aliases from contextual SQL syntax" {
     assert rf_test("SELECT t.id, * RENAME col AS alias FROM t", "snowflake", "{}")?.is_empty()
     assert rf_test("SELECT * FROM t VERSION AS OF 123", "databricks", "{}")?.is_empty()
     assert rf_test("SELECT * FROM t SETTINGS max_threads = 1", "clickhouse", "{}")?.is_empty()
-    assert rf_test_count(rf_test("SELECT 1 DAY", "hive", "{}")?, "LINT_RF_004") == 1
+    // A bare unit belongs to the Hive duration. AS forces an alias.
+    assert rf_test("SELECT 1 DAY", "hive", "{}")?.is_empty()
+    assert rf_test_count(rf_test("SELECT 1 AS DAY", "hive", "{}")?, "LINT_RF_004") == 1
     let dynamic = "CREATE DYNAMIC TABLE data_t (date TIMESTAMP) TARGET_LAG = '20 minutes' WAREHOUSE = w AS SELECT d FROM src"
     assert rf_test_count(rf_test(dynamic, "snowflake", "{}")?, "LINT_RF_004") == 1
 }
 
 test "RF04 distinguishes parenthesized set operands from aliased join factors" {
     let query = "SELECT id FROM ((SELECT id FROM a) UNION ALL (SELECT id FROM b)) src"
-    let joined = "SELECT * FROM ((SELECT id FROM a) AS sum JOIN b ON sum.id = b.id)"
+    let joined = "SELECT * FROM ((SELECT id FROM a) AS date JOIN b ON date.id = b.id)"
     for dialect in ["generic", "postgres", "snowflake"] {
         assert rf_test_count(rf_test(query, dialect, "{}")?, "LINT_RF_004") == 0
         assert rf_test_count(rf_test(joined, dialect, "{}")?, "LINT_RF_004") == 1
@@ -70,49 +77,60 @@ test "RF04 through RF06 find table definitions after dialect-specific table name
     let config = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
     let code = "LINT_RF_006"
     let bq = "CREATE TABLE project-123.dataset.tbl (x INT64)"
-    assert rf_test_count(rf_test(bq, "bigquery", config)?, code) == 1
+    assert rf_test_count(rf_test(bq, "bigquery", config)?, code) == 5
     let click = "CREATE TABLE t ON CLUSTER 'c' (x Int32) ENGINE = Log"
-    assert rf_test_count(rf_test(click, "clickhouse", config)?, code) == 1
+    assert rf_test_count(rf_test(click, "clickhouse", config)?, code) == 2
     let snow = "CREATE VOLATILE TABLE t CLUSTER BY (date) (x NUMBER)"
     let issues = rf_test(snow, "snowflake", config)?
-    assert issues.len() == 1 && issues[0].code == code
+    assert issues.len() == 3 && rf_test_count(issues, code) == 3
     let dynamic = "CREATE TABLE IDENTIFIER(:name) (date NUMBER)"
     assert rf_test_count(rf_test(dynamic, "snowflake", "{}")?, "LINT_RF_004") == 1
     let grants = r#"CREATE TABLE t COPY GRANTS ("bad-name" NUMBER)"#
     assert rf_test_count(rf_test(grants, "snowflake", "{}")?, "LINT_RF_005") == 1
     assert rf_test("CREATE TABLE IDENTIFIER(:name) AS SELECT 1", "snowflake", config)?.is_empty()
-    assert rf_test("CREATE TABLE t CLUSTER BY (date) AS SELECT 1", "snowflake", config)?.is_empty()
+    let ctas = "CREATE TABLE t CLUSTER BY (date) AS SELECT 1"
+    assert rf_test_count(rf_test(ctas, "snowflake", config)?, code) == 2
 }
 
-test "RF06 visits INSERT partition expressions and skips target column lists" {
+test "RF06 distinguishes INSERT target names, column lists and partition expressions" {
     let config = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
     let code = "LINT_RF_006"
     let spark = "INSERT OVERWRITE students PARTITION (birthday = DATE '2019-01-02') VALUES ('Amy')"
-    assert rf_test_count(rf_test(spark, "databricks", config)?, code) == 1
+    assert rf_test_count(rf_test(spark, "databricks", config)?, code) == 2
     let replace = "REPLACE students PARTITION (partition_name) VALUES (1)"
-    assert rf_test_count(rf_test(replace, "mysql", config)?, code) == 1
+    assert rf_test_count(rf_test(replace, "mysql", config)?, code) == 2
     let column = "INSERT INTO partition (col) VALUES (1)"
-    assert rf_test(column, "mysql", config)?.is_empty()
-    assert rf_test("INSERT HIGH_PRIORITY partition (date) VALUES (1)", "mysql", config)?.is_empty()
-    assert rf_test_count(rf_test("INSERT INTO ignore PARTITION (date) VALUES (1)", "mysql", config)?, code) == 1
+    assert rf_test_count(rf_test(column, "mysql", config)?, code) == 2
+    let priority = "INSERT HIGH_PRIORITY partition (date) VALUES (1)"
+    assert rf_test_count(rf_test(priority, "mysql", config)?, code) == 2
+    assert rf_test_count(rf_test("INSERT INTO ignore PARTITION (date) VALUES (1)", "mysql", config)?, code) == 2
     let literal = "INSERT INTO t PARTITION (1) VALUES (1)"
-    assert rf_test(literal, "mysql", config)?.is_empty()
+    assert rf_test_count(rf_test(literal, "mysql", config)?, code) == 1
 }
 
 test "RF05 and RF06 distinguish quoted relation names from concatenated string literals" {
     assert rf_test_count(rf_test("SELECT * FROM 'data/file.parquet'", "duckdb", "{}")?, "LINT_RF_005") == 1
     let sql = "SELECT 'foo' 'bar'"
     assert rf_test(sql, "mysql", "{}")?.is_empty()
-    assert rf_test_count(rf_test(sql, "redshift", "{}")?, "LINT_RF_006") == 1
+    assert rf_test(sql, "redshift", "{}")?.is_empty()
+    let alias = r#"SELECT 'foo' AS "bar""#
+    assert rf_test_fix(alias, rf_test(alias, "redshift", "{}")?, "LINT_RF_006") == "SELECT 'foo' AS bar"
     assert rf_test("SELECT 'foo'\n'bar'", "redshift", "{}")?.is_empty()
     let named = "SELECT JSON_OBJECT('NAME' VALUE first_name) FROM a, b"
     let issues = rf_test(named, "oracle", "{}")?
-    assert issues.len() == 2 && issues[0].code == "LINT_RF_002" && issues[1].code == "LINT_RF_006"
+    assert issues.len() == 1 && issues[0].code == "LINT_RF_002"
+    assert rf_test_fix(named, issues, "LINT_RF_006") == named
     assert rf_test(named, "postgres", "{}")?.len() == 1
 }
 
-test "Recovered statements share quote edit ranges but retain separate lint indices" {
-    let sql = r#"SELECT "x" FROM #a; SELECT "y" FROM b AS sum"#
+test "Recovered statements keep quote edits inside each statement's range" {
+    let lower = r#"SELECT "x" FROM #a; SELECT "y" FROM b AS sum"#
+    let all = Span { start: 0, end: lower.len() }
+    let recovered = LintInput { sql: lower.clone(), dialect: "mssql", tokens: lex(lower, "mssql"), spans: [all, all] }
+    let ignored: Vec<Issue> = []
+    lint_rf(recovered, mut ignored)
+    assert ignored.is_empty()
+    let sql = r#"SELECT "X", [bad-name] FROM #a; SELECT "Y" FROM b AS name"#
     let span = Span { start: 0, end: sql.len() }
     let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"), spans: [span, span] }
     let issues: Vec<Issue> = []
@@ -127,8 +145,11 @@ test "Recovered statements share quote edit ranges but retain separate lint indi
             assert false
             return
         }
-        assert fix.edits.len() == 2
-        assert fix.edits[0].replacement == "x" && fix.edits[1].replacement == "y"
+        assert fix.edits.len() == 1
+        let name = if index == 0 { "X" } else { "Y" }
+        let start = sql.find(name)? - 1
+        assert fix.edits[0].replacement == name
+        assert fix.edits[0].span == Span { start, end: start + 3 }
     }
 }
 
@@ -151,12 +172,21 @@ test "RF05 handles dialect-specific stage, wildcard, file and property syntax" {
     assert rf_test_count(rf_test("SHOW TBLPROPERTIES t ('created.*')", "databricks", "{}")?, code) == 1
     assert rf_test_count(rf_test("SHOW TBLPROPERTIES t ('created.date')", "databricks", "{}")?, code) == 0
     assert rf_test_count(rf_test(r"SELECT METADATA$FILENAME FROM t", "snowflake", "{}")?, code) == 0
-    assert rf_test_count(rf_test("COPY INTO load_table FROM @my_stage/input/", "snowflake", "{}")?, code) == 1
-    let load = "COPY INTO db.t (id, code) FROM (SELECT $1, $2 FROM @stage/path/)"
-    assert rf_test_count(rf_test(load, "snowflake", "{}")?, code) == 1
-    assert rf_test_count(rf_test("COPY INTO db.t (id) FROM @stage/file", "snowflake", "{}")?, code) == 1
-    assert rf_test_count(rf_test("COPY INTO t FROM 's3://bucket/key'", "snowflake", "{}")?, code) == 1
-    assert rf_test("COPY INTO t (\"col-name\") FROM foo", "snowflake", "{}")?.is_empty()
+    // Stage names and paths are not SQL identifiers. The destination
+    // relation and optional output columns are checked independently.
+    for sql in [
+        "COPY INTO load_table FROM @my_stage/input/",
+        "COPY INTO db.t (id, code) FROM (SELECT $1, $2 FROM @stage/path/)",
+        "COPY INTO db.t (id) FROM @stage/file",
+        "COPY INTO t FROM 's3://bucket/key'",
+    ] {
+        assert rf_test_count(rf_test(sql, "snowflake", "{}")?, code) == 0
+    }
+    let copy = r#"COPY INTO "load-table" ("col-name") FROM @stage/file"#
+    let issues = rf_test(copy, "snowflake", "{}")?
+    assert rf_test_count(issues, code) == 2
+    assert issues[0].span == .Some(Span { start: 10, end: 22 })
+    assert issues[1].span == .Some(Span { start: 24, end: 34 })
 }
 
 test "RF05 distinguishes typed strings and dialect-specific prefixes from implicit aliases" {
@@ -187,7 +217,8 @@ test "RF06 preserves keywords, literals and case-sensitive names when removing q
 
 test "RF06 recovers Spark directory option keys even without a parsed statement" {
     let sql = r#"INSERT OVERWRITE DIRECTORY '/dest' USING PARQUET OPTIONS ("col" = "value", "user" = "x") SELECT * FROM t"#
-    let doc = LintInput { sql: sql.clone(), dialect: "databricks", tokens: lex(sql, "databricks"), spans: [] }
+    let doc = LintInput { sql: sql.clone(), dialect: "sparksql", tokens: lex(sql, "sparksql"), spans: [] }
+    assert rf_test_count(rf_test(sql, "databricks", "{}")?, "LINT_RF_006") == 0
     let issues: Vec<Issue> = []
     lint_rf(doc, mut issues)
     assert issues.len() == 1
@@ -195,17 +226,14 @@ test "RF06 recovers Spark directory option keys even without a parsed statement"
         r#"INSERT OVERWRITE DIRECTORY '/dest' USING PARQUET OPTIONS (col = "value", "user" = "x") SELECT * FROM t"#
 }
 
-test "RF06 uses original bytes for edits after escaped identifier recovery" {
-    let sql = r#"SELECT `\`a`.col1 FROM tab1 AS `\`A`"#
+test "RF06 leaves escaped delimiters intact and edits only adjacent identifiers" {
+    let sql = r#"SELECT `\`a`.col1, `X` FROM tab1 AS `\`A`"#
     let issues = rf_test(sql, "bigquery", "{}")?
-    assert issues.len() == 1 && issues[0].code == "LINT_RF_006"
-    let .Some(fix) = issues[0].autofix else {
-        assert false
-        return
-    }
-    assert fix.edits == [IssuePatchEdit {
-        span: Span { start: sql.len() - 3, end: sql.len() }, replacement: "A",
-    }]
+    assert rf_test_count(issues, "LINT_RF_005") == 2
+    assert rf_test_count(issues, "LINT_RF_006") == 1
+    assert rf_test_fix(sql, issues, "LINT_RF_006") == sql.replace("`X`", "X")
+    let escaped = sql.replace(", `X`", "")
+    assert rf_test_count(rf_test(escaped, "bigquery", "{}")?, "LINT_RF_006") == 0
     let raw = r#"SELECT r"Not-so-tricky \"quote""#
     assert rf_test(raw, "bigquery", "{}")?.is_empty()
 }

@@ -1,62 +1,70 @@
 namespace flowscope
 
+priv fn extract_destination(s: ParsedStatement, name: Option<Span>, mut tables: Vec<str>) {
+    if name is .Some(span) { let _ = extract_object(s, span.start, span.end, mut tables) }
+}
+
 priv fn extract_insert(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
-    let t = s.tokens
-    let p = extract_cursor(s, start, end)
-    val_insert_prefix(mut p)
-    if val_key(p) == "DIRECTORY" { return }
-    let _ = val_take(mut p, "TABLE")
-    let i = if s.dialect == "clickhouse" && val_take(mut p, "FUNCTION") {
-        let function = p.i
-        if (try val_name(mut p)).is_err() || (try val_arguments(mut p)).is_err() { return }
-        tables.push("FUNCTION ${format_sql(t, function, p.i, s.dialect)}")
-        p.i
-    } else {
-        extract_object(s, p.i, end, mut tables)
-    }
-    if s.dialect == "postgres" && extract_key(t, i, end) == "AS" { i += 2 }
-    // Only (SELECT ...) starts a subquery in the column-list position.
-    // Once the list is consumed, the source can begin with any query.
-    let columns = extract_key(t, i, end) == "(" && extract_key(t, i + 1, end) != "SELECT"
-    if columns { i = extract_after_group(t, i, end) }
-    let partition = extract_key(t, i, end) == "PARTITION"
-    if partition { i = extract_after_group(t, i + 1, end) }
-    if s.dialect == "hive" && (columns || partition) && extract_key(t, i, end) == "(" {
-        i = extract_after_group(t, i, end)
-    }
-    extract_body(s, i, end, mut tables)
-}
-
-priv fn extract_update(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
-    let t = s.tokens
-    let p = extract_cursor(s, start, end)
-    val_conflict(mut p)
-    let i = extract_sources(s, p.i, end, mut tables)
-    // UPDATE can place its FROM list on either side of SET.
-    if extract_key(t, i, end) == "SET" { i = extract_find_from(s, i, end) }
-    if extract_key(t, i, end) == "FROM" { let _ = extract_sources(s, i + 1, end, mut tables) }
-}
-
-priv fn extract_delete(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
-    let t = s.tokens
-    let i = start
-    // Explicit targets before FROM are object names, not table factors.
-    // Generic, BigQuery and Oracle instead allow omitting FROM entirely.
-    if extract_key(t, i, end) != "FROM" && !(s.dialect is "generic" | "bigquery" | "oracle") {
-        loop {
-            i = extract_object(s, i, end, mut tables)
-            if extract_key(t, i, end) != "," { break }
-            i += 1
+    let .Ok(ranges) = try dml_insert_ranges(s.tokens, start, end, s.dialect) else { return }
+    for name in ranges.targets {
+        if s.dialect == "clickhouse" && s.tokens[name.start].word("FUNCTION") {
+            tables.push("FUNCTION ${format_sql(s.tokens, name.start + 1, name.end, s.dialect)}")
+        } else if s.tokens[name.start].text == "(" {
+            extract_body(s, name.start + 1, name.end - 1, mut tables)
+        } else {
+            let _ = extract_object(s, name.start, name.end, mut tables)
         }
     }
-    if extract_key(t, i, end) == "FROM" { i += 1 }
-    i = extract_sources(s, i, end, mut tables)
-    if extract_key(t, i, end) == "USING" { let _ = extract_sources(s, i + 1, end, mut tables) }
+    extract_destination(s, ranges.output, mut tables)
+    extract_body(s, ranges.source.start, ranges.source.end, mut tables)
+}
+
+priv fn extract_mutation(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    let delete = s.tokens[start].upper is "DELETE" | "DEL"
+    let parsed = if delete { try dml_delete_ranges(s.tokens, start + 1, end, s.dialect) }
+        else { try dml_update_ranges(s.tokens, start + 1, end, s.dialect) }
+    let .Ok(ranges) = parsed else { return }
+    let target = ranges.target
+    let source = ranges.source
+    if ranges.explicit && !(dialect_family(s.dialect) is "generic" | "mssql" | "teradata") {
+        // Legacy MySQL extraction includes explicitly named targets in
+        // addition to the FROM list. A trailing .* is not part of the name.
+        for (a, b) in dml_list(s.tokens, target.start, target.end) {
+            let last = if s.tokens[b - 1].text == "*" { b - 2 } else { b }
+            // These spans have already been parsed as DELETE targets.
+            // An explicit alias such as MySQL's legacy LATERAL need
+            // not be legal as an unquoted FROM table.
+            if s.dialect is "mysql" | "mariadb" {
+                tables.push(rel_table_name(s.tokens, a, last, s.dialect))
+            } else { let _ = extract_object(s, a, last, mut tables) }
+        }
+    } else if s.dialect == "oracle" && s.tokens[target.start].text == "(" {
+        extract_body(s, target.start + 1, matching_paren(s.tokens, target.start), mut tables)
+    } else if (dialect_family(s.dialect) is "databricks" | "bigquery") ||
+        delete && (s.dialect is "mysql" | "mariadb") {
+        // These targets are single named objects. Their write options
+        // (such as MySQL DELETE alias before PARTITION) differ from FROM.
+        let _ = extract_object(s, target.start, target.end, mut tables)
+    } else if !ranges.function && dml_alias_target(s.tokens, ranges, s.dialect).is_none() {
+        let _ = extract_sources(s, target.start, target.end, mut tables)
+    }
+    extract_destination(s, ranges.output, mut tables)
+    let _ = extract_sources(s, source.start, source.end, mut tables)
 }
 
 priv fn extract_merge(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
-    let t = s.tokens
-    let target = if extract_key(t, start, end) == "INTO" { start + 1 } else { start }
-    let using = extract_sources(s, target, end, mut tables)
-    if extract_key(t, using, end) == "USING" { let _ = extract_sources(s, using + 1, end, mut tables) }
+    let .Ok(ranges) = try dml_merge_ranges(s.tokens, start, end, s.dialect) else { return }
+    if dialect_family(s.dialect) == "databricks" {
+        let _ = extract_object(s, ranges.target.start, ranges.target.end, mut tables)
+        let source = ranges.source
+        if s.tokens[source.start].text == "(" { extract_factor(s, source.start, source.end, mut tables) }
+        else { let _ = extract_object(s, source.start, source.end, mut tables) }
+    } else if s.dialect == "bigquery" {
+        let _ = extract_object(s, ranges.target.start, ranges.target.end, mut tables)
+        extract_factor(s, ranges.source.start, ranges.source.end, mut tables)
+    } else {
+        if !ranges.function { extract_factor(s, ranges.target.start, ranges.target.end, mut tables) }
+        let _ = extract_sources(s, ranges.source.start, ranges.source.end, mut tables)
+    }
+    extract_destination(s, ranges.output, mut tables)
 }

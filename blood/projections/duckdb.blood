@@ -1,0 +1,177 @@
+namespace flowscope
+
+// EXCLUDE and RENAME can target a single source in a join. Replacement
+// expressions bind to the original row, before any wildcard renames.
+priv enum DuckStarAction {
+    Exclude
+    Rename(str)
+    Replace(ProjectionItem, Option<str>)
+}
+
+priv struct DuckStarRule {
+    priv owner: Vec<str>
+    priv action: DuckStarAction
+}
+
+priv struct DuckStarOptions {
+    priv alias: Option<str> = .None
+    priv qualifier: Option<str> = .None
+    priv selector: DuckSelector = .All
+    priv interpolate: bool = false
+    priv rules: Map<str, Vec<DuckStarRule>> = []
+}
+
+priv fn projection_duck_options(t: Vec<Token>, item: ProjectionItem, end: u64) -> DuckStarOptions {
+    let options = DuckStarOptions {}
+    if item.alias is .Some(i) { options.alias = .Some(projection_alias_name(t[i], "duckdb")) }
+    let interpolate = options.alias is .Some(label) && label.contains("\\")
+    let star = item
+    let stop = end
+    if t[item.start].word("COLUMNS") {
+        options.interpolate = interpolate
+        let arg = query_unwrap(t, item.start + 2, item.end - 1)
+        let .Some(inner) = projection_duck_star(t, arg.start, arg.end) else {
+            options.selector = projection_duck_columns(t, arg.start, arg.end, interpolate)
+            return move options
+        }
+        star = inner
+        stop = arg.end
+    }
+    options.qualifier = wildcard_qualifier(t, star.start, star.end, "duckdb")
+    if star.end >= stop { return move options }
+    let p = ValParser { t: t.view_of()[..stop], i: star.end, sql: "", dialect: "duckdb" }
+    let parsed = try val_duck_star_options(mut p) { clause, column, value =>
+        let name = lower(projection_alias_name(t[column.end - 1], "duckdb"))
+        let owner: Vec<str> = []
+        let i = column.start
+        while i + 1 < column.end {
+            owner.push(lower(projection_alias_name(t[i], "duckdb")))
+            i += 2
+        }
+        let action: DuckStarAction = match clause {
+            "RENAME" => .Rename(projection_alias_name(t[value.start], "duckdb")),
+            "REPLACE" => {
+                // COLUMNS binds \0 to the replacement's source identifier.
+                // A computed replacement keeps the alias verbatim.
+                let label = options.alias.clone()
+                if options.interpolate && options.alias is .Some(alias) &&
+                    projection_simple(t, value.start, value.end, "duckdb") {
+                    label = projection_duck_interpolate(alias, projection_alias_name(t[value.end - 1], "duckdb"), [])
+                }
+                .Replace(ProjectionItem { start: value.start, end: value.end, alias: .Some(column.start) }, move label)
+            },
+            _ => .Exclude,
+        }
+        let rules = options.rules.remove(name) ?? []
+        // RENAME assigns to the original key when a later item names
+        // the same column with more or fewer qualifier components.
+        let at = rules.len()
+        while at > 0 && !projection_duck_path(rules[at - 1].owner, owner) { at -= 1 }
+        if at > 0 { rules[at - 1].action = move action }
+        else { rules.push(DuckStarRule { owner, action }) }
+        options.rules.insert(name, rules)
+    }
+    if parsed is .Ok(.Some(pattern)) {
+        options.interpolate = interpolate
+        options.selector = projection_duck_pattern(t, pattern, interpolate)
+    } else if parsed.is_err() { options.selector = .Unknown }
+    move options
+}
+
+priv fn projection_duck_path(owner: Vec<str>, parts: Vec<str>) -> bool {
+    // The catalog and schema can be implicit. Compare each supplied
+    // component from the table name outwards, preserving quoted dots.
+    for i in 0..std.num.min(parts.len(), owner.len()) {
+        if owner[owner.len() - 1 - i] != parts[parts.len() - 1 - i] { return false }
+    }
+    true
+}
+
+priv fn projection_duck_action(options: DuckStarOptions, source: str, name: str) -> Option<DuckStarAction> {
+    if options.rules.is_empty() { return .None }
+    let .Some(rules) = options.rules.get_view(lower(name)) else { return .None }
+    let parts = split_qualified_identifiers(source).map { part => lower(unquote(part)) }
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let owner = rules[i].owner
+        if owner.is_empty() || owner[owner.len() - 1] == lower(unquote(source)) ||
+            !parts.is_empty() && projection_duck_path(owner, parts) { return .Some(rules[i].action.clone()) }
+    }
+    .None
+}
+
+priv fn projection_duck_expand(mut ctx: Context, t: Vec<Token>, item: ProjectionItem, end: u64,
+                               target: Option<str>, groups: Set<str>, selected: Set<str>) -> Vec<OutputColumn> {
+    let outputs: Vec<OutputColumn> = []
+    if ctx.scopes.is_empty() { return outputs }
+    let options = projection_duck_options(t, item, end)
+    if options.selector is .Unknown {
+        query_clause_queries(mut ctx, t, QueryRange { start: item.start, end }, target)
+        return outputs
+    }
+    let qualifier = options.qualifier
+    let depth = ctx.scopes.len() - 1
+    let replaced: Set<u64> = []
+    for i in column_instances(ctx.scopes[depth]) {
+        let relation = ctx.scopes[depth].relations[i].clone()
+        let source = relation.alias ?? relation.canonical.clone()
+        if qualifier is .Some(q) && lower(unquote(q)) != lower(unquote(source)) &&
+            (relation.alias.is_some() || lower(unquote(q)) != lower(unquote(simple_name(source)))) { continue }
+        let fields = projection_table_fields(ctx, relation)
+        if fields.is_empty() {
+            let pending = ctx.wildcards.len()
+            wildcard_unknown(mut ctx, t, relation, target, options.selector is .All && !options.interpolate)
+            // An explicitly changed name cannot flow backwards through a
+            // pending wildcard as a same-named physical column.
+            if ctx.wildcards.len() > pending {
+                if options.alias is .Some(alias) {
+                    let _ = ctx.wildcards[pending].generated.insert(normalize_identifier(ctx.reg, alias))
+                }
+                for name in options.rules.keys_view() {
+                    let .Some(action) = projection_duck_action(options, source, name) else { continue }
+                    let _ = ctx.wildcards[pending].generated.insert(name.clone())
+                    if action is .Rename(label) {
+                        let _ = ctx.wildcards[pending].generated.insert(normalize_identifier(ctx.reg, label))
+                    }
+                }
+            }
+            continue
+        }
+        for field in fields {
+            let key = rel_field_key(ctx.reg, field.name)
+            let merged: Option<Vec<ColumnRef>> = if qualifier.is_none() { ctx.scopes[depth].duck_join_keys.lookup((i, key.clone())) }
+                else { .None }
+            if merged is .Some(inputs) && inputs.is_empty() { continue }
+            let .Some(name) = projection_duck_label(options, field.name) else { continue }
+            if projection_duck_action(options, source, field.name) is .Some(action) {
+                match action {
+                    .Exclude => continue,
+                    .Rename(label) => if options.alias.is_none() { name = label.clone() },
+                    .Replace(value, label) => {
+                        if !replaced.insert(value.start) { continue }
+                        let aliases: Map<str, Vec<ColumnRef>> = []
+                        if projection_column(mut ctx, t, value, outputs.len(), target, groups,
+                            mut aliases, false, selected, label) is .Some(output) { outputs.push(move output) }
+                        continue
+                    },
+                }
+            }
+            if !selected.is_empty() && !selected.contains(normalize_identifier(ctx.reg, name)) { continue }
+            let refs = merged ?? [rel_column_ref(relation, field.name)]
+            let data_type = field.data_type.map { move ty => normalize_schema_type(ty) }
+            if add_output(mut ctx, target, name, refs, .None, data_type, .None, false) is .Some(output) {
+                outputs.push(move output)
+            }
+        }
+    }
+    // Preserve reads in a replacement even when the input width is unknown.
+    for rules in options.rules.values_view() {
+        for rule in rules.view_of() {
+            if rule.action is .Replace(expr, _) && !replaced.contains(expr.start) {
+                query_clause_queries(mut ctx, t, QueryRange { start: expr.start, end: expr.end }, target)
+            }
+        }
+    }
+    move outputs
+}

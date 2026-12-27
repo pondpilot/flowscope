@@ -1,7 +1,6 @@
 namespace flowscope
 
-// The masked view preserves line numbers. SQLFluff masks one character per
-// code point, so the original and masked byte offsets can differ for Unicode.
+// Mask byte-for-byte so a multibyte tag never shifts a later edit.
 priv fn lint_mask_template(sql: str) -> str {
     let out = ""
     let start: u64 = 0
@@ -20,8 +19,8 @@ priv fn lint_mask_template(sql: str) -> str {
         }
         out.push(sql[start..i])
         let end = std.num.min(sql.len(), (sql.find_from(close, i + 2) ?? sql.len()) + 2)
-        for ch in sql[i..end].chars() {
-            out.push(if ch == '\n' { "\n" } else { " " })
+        for at in i..end {
+            out.push(if sql.byte(at) == '\n' { "\n" } else { " " })
         }
         i = end
         start = end
@@ -35,11 +34,36 @@ priv enum LintView { Rendered, Mapped, Original, Masked }
 
 priv struct LintSourceMap {
     priv ignore: Option<bool>
+    priv parameters: bool
+    priv track: bool
+    priv alternate: bool = false
+    priv render_spacing: bool = false
+    priv source_indent: bool = false
+    priv indent_starts: Vec<(u64, u64)> = []
     priv mapped: Vec<bool> = []
     priv indices: Vec<u64> = []
 }
 
-priv fn lint_source_view(rule: LintRule, ignore: Option<bool>, mapped: bool) -> LintView {
+priv fn lint_source_view(rule: LintRule, mapping: LintSourceMap, mapped: bool) -> LintView {
+    // LT15 measures the parsed gap. Only line endings copied from one source literal count.
+    if mapping.track && rule.code == "LINT_LT_015" { return .Rendered }
+    // A loop or conditional can change the statement count. A
+    // single source visit still owns all physical indentation gaps.
+    if rule.code == "LINT_LT_002" && mapping.source_indent { return .Original }
+    // With no active statement a source walk can otherwise rewrite the
+    // SQL inside a skipped branch or an empty loop.
+    if mapping.track && rule.code == "LINT_LT_001" &&
+        (mapping.mapped.is_empty() || mapping.alternate || mapping.render_spacing) { return .Rendered }
+    // Parameter styles contain no Jinja control flow. Evaluate rules on
+    // the substituted text, then project only literal edits back to source.
+    if mapping.parameters && rule.source != .Whole { return .Rendered }
+    // The source visitor needs an active comma to establish where a
+    // loop would move it. Alternate destinations are diagnostic only.
+    if mapping.alternate && rule.code == "LINT_LT_004" { return .Rendered }
+    // A rendered document can contain only batch separators and comments.
+    // Keep checking source layout even when there are no statements to map.
+    if mapping.mapped.is_empty() && (rule.source is .Mapped | .TrailingWhitespace) { return .Original }
+    let ignore = mapping.ignore
     match rule.source {
         .Rendered => .Rendered,
         .Whole | .OriginalDocument => .Original,
@@ -51,12 +75,19 @@ priv fn lint_source_view(rule: LintRule, ignore: Option<bool>, mapped: bool) -> 
 
 // The original and masked views can tokenize differently from the rendered
 // document. A failure here affects rule inputs, not the reported provenance.
-priv fn lint_template_input(rendered: LintInput, move sql: str, move spans: Vec<Span>) -> LintInput {
-    let tokens = lex_primary(sql, rendered.dialect)
-    let tokenizer_fallback = lex_failed(tokens, rendered.dialect)
+priv fn lint_template_tokens(sql: str, dialect: str) -> (Vec<Token>, Vec<Span>, bool) {
+    let executable: Vec<Span> = []
+    let tokens = lint_source_stream(sql, dialect) { span => executable.push(span) }
+    let failed = lex_failed(tokens, dialect)
     tokens.retain { token => token.kind != "comment" }
+    (move tokens, move executable, failed)
+}
+
+priv fn lint_template_input(rendered: LintInput, move sql: str, move spans: Vec<Span>,
+                            move lexed: (Vec<Token>, Vec<Span>, bool)) -> LintInput {
+    let (tokens, executable, tokenizer_fallback) = move lexed
     LintInput {
-        sql, dialect: rendered.dialect.clone(), tokens: move tokens, spans,
+        sql, dialect: rendered.dialect.clone(), tokens: move tokens, executable: move executable, spans,
         config: rendered.config.clone(), is_templated: true, tokenizer_fallback,
     }
 }
@@ -73,7 +104,8 @@ priv fn lint_template_findings(
     let groups: Set<str> = []
     for code in plan.rules.keys_view() {
         let .Some(rule) = plan.rules.get_view(code) else { continue }
-        if lint_source_view(rule, mapping.ignore, mapped) == pass {
+        if (mapping.parameters || mapping.track) && code == "LINT_JJ_001" { continue }
+        if lint_source_view(rule, mapping, mapped) == pass {
             let _ = groups.insert(code[5..7].clone())
         }
     }
@@ -82,18 +114,28 @@ priv fn lint_template_findings(
     for issue in move results {
         let .Some(rule) = plan.rules.get_view(issue.code) else { continue }
         let local = lint_statement_index(issue, rule, doc.spans)
-        let index = if pass == .Mapped {
+        let index = if pass == .Original && issue.code == "LINT_LT_002" &&
+            !mapping.indent_starts.is_empty() && issue.span is .Some(anchor) {
+            let at = mapping.indent_starts.view_of().partition_point { start => start.0 <= anchor.end }
+            mapping.indent_starts[if at == 0 { 0 } else { at - 1 }].1
+        } else if pass == .Mapped {
             if local >= mapping.indices.len() { continue }
             mapping.indices[local]
         } else { local }
         let has_span = index < mapping.mapped.len() && mapping.mapped[index]
-        if lint_source_view(rule, mapping.ignore, has_span) != pass { continue }
-        if rule.source == .Whole && rule.code == "LINT_LT_012" {
-            // In a template every statement sees the entire unrendered file.
-            for i in 0..mapping.mapped.len() {
-                let per_statement = issue.clone()
-                per_statement.statement_index = .Some(i)
-                findings.push(move per_statement)
+        if lint_source_view(rule, mapping, has_span) != pass { continue }
+        if rule.source == .Whole && rule.code == "LINT_LT_012" && !mapping.mapped.is_empty() {
+            // File endings belong to the last statement. Preserve the
+            // generic profile's per-statement whole-source findings.
+            if doc.dialect == "generic" {
+                for i in 0..mapping.mapped.len() {
+                    let per_statement = issue.clone()
+                    per_statement.statement_index = .Some(i)
+                    findings.push(move per_statement)
+                }
+            } else {
+                issue.statement_index = .Some(mapping.mapped.len() - 1)
+                findings.push(move issue)
             }
         } else {
             issue.statement_index = .Some(index)
@@ -102,21 +144,41 @@ priv fn lint_template_findings(
     }
 }
 
-/// Route template-aware rules to the appropriate SQL text. Suppression and
-/// fallback provenance always belong to the rendered document.
+/// Route template-aware rules to the appropriate SQL text. Active comments
+/// apply to all visitors on the same source line, including Jinja tags.
 pub fn lint_template_document(
     sql: str, dialect: str, config: std.json.Value, spans: Vec<Span>, first_index: u64,
     source: Option<str>, original_sql: str, original_spans: Vec<Option<Span>>,
-    statement_local_positions: bool = false,
+    statement_local_positions: bool = false, source_map: TemplateSourceMap = TemplateSourceMap {},
 ) -> Vec<Issue> {
-    if spans.is_empty() { return lint_document(original_sql, dialect, config, [], first_index, source) }
-    let plan = lint_schedule(config, dialect, true)
-    if plan.rules.is_empty() { return [] }
-    let doc = lint_prepare(sql, dialect, config, spans, true)
+    let (issues, mask) = lint_template_pass(sql, dialect, config, spans, first_index, source, original_sql,
+        original_spans, statement_local_positions, source_map, false)
+    lint_apply_template_noqa(mask, original_spans, first_index, source, mut issues)
+    move issues
+}
+
+priv fn lint_template_pass(
+    sql: str, dialect: str, config: std.json.Value, spans: Vec<Span>, first_index: u64,
+    source: Option<str>, original_sql: str, original_spans: Vec<Option<Span>>,
+    statement_local_positions: bool, source_map: TemplateSourceMap, rendered_only: bool,
+    move regions: LintTemplateRegions = LintTemplateRegions {},
+) -> (Vec<Issue>, LintNoqa) {
+    let plan = lint_schedule(config, dialect, !spans.is_empty())
+    if !plan.active { return ([], LintNoqa {}) }
+    let doc = lint_prepare(sql, dialect, config, spans, true, original_sql, source_map)
+    let mask = if source_map.track { std.mem.replace(mut doc.noqa, LintNoqa {}) } else { LintNoqa {} }
     doc.input.statement_local_positions = statement_local_positions
+    doc.input.source_map = source_map.clone()
+    if std.mem.replace(mut doc.recovered, .None) is .Some(recovered) {
+        recovered.source_map = source_map.clone()
+        doc.recovered = .Some(move recovered)
+    }
     let core = lint_options(doc.input, "core")
     let ignore = (core.get("ignore_templated_areas") ?? .Null).as_bool()
-    let mapping = LintSourceMap { ignore }
+    let mapping = LintSourceMap {
+        ignore, parameters: source_map.parameters, track: source_map.track, alternate: rendered_only
+    }
+    let generated = lint_generated_names(doc.input)
     let mapped: Vec<Span> = []
     for i in 0..spans.len() {
         if i < original_spans.len() && original_spans[i] is .Some(span) &&
@@ -130,30 +192,167 @@ pub fn lint_template_document(
         }
     }
     let findings: Vec<Issue> = []
-    // CV09 checks rendered identifiers, but match_source runs once against
-    // the original SQL if the first statement has a mapped source range.
-    if mapping.mapped[0] && plan.rules.contains("LINT_CV_009") {
+    // A print can generate additional statements. Its token boundaries
+    // are still mapped even if there is no one-to-one statement range.
+    // Preserve the first-statement check for legacy unmapped sources.
+    if mapping.mapped.is_empty() || mapping.mapped[0] || (mapping.track && !mapping.parameters && dialect != "generic") {
         doc.input.source_sql = .Some(original_sql.clone())
     }
+    // A print can supply a quote or end a comment with a delimiter
+    // or newline. Only the valid render then locates the following SQL.
+    let lexed: (Vec<Token>, Vec<Span>, bool) = if rendered_only { ([], [], false) }
+        else { lint_template_tokens(original_sql, dialect) }
+    let spacing = mapping.track && !mapping.parameters && dialect != "generic" && plan.rules.contains("LINT_LT_001")
+    mapping.render_spacing = spacing && !doc.provenance.tokenizer_fallback &&
+        (lexed.2 || lt_rendered_spacing(sql, source_map))
+    let indent = mapping.track && !mapping.parameters && dialect != "generic" &&
+        !doc.provenance.tokenizer_fallback && plan.rules.contains("LINT_LT_002") && indent_marker(original_sql)
+    mapping.source_indent = indent && !statement_local_positions
+    if mapping.source_indent && !rendered_only {
+        // A source line inside a loop belongs to its first occurrence.
+        // Later statements keep their actual rendered indices.
+        for i in 0..spans.len() {
+            if lint_source_byte(source_map, spans[i].start, original_sql.len()) is .Some(first) {
+                mapping.indent_starts.push((first.start, i))
+            }
+        }
+        mapping.indent_starts.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+        mapping.indent_starts.dedup_by { a, b => a.0 == b.0 }
+    }
     lint_template_findings(doc.input, doc.recovered, plan, mapping, .Rendered, mut findings)
-    // The remaining passes need the rendered ranges for suppression, but
-    // can take ownership of the original text and rendered function tokens.
-    let source_text = std.mem.replace(mut doc.input.source_sql, .None) ?? original_sql.clone()
-    let original = lint_template_input(doc.input, move source_text, move mapped)
-    if !doc.provenance.tokenizer_fallback { original.rendered_sql = .Some(sql.clone()) }
-    if !original.spans.is_empty() {
-        lint_template_findings(original, .None, plan, mapping, .Mapped, mut findings)
+    let projected: Vec<Issue> = []
+    if source_map.track && !source_map.parameters && plan.rules.contains("LINT_LT_015") {
+        lt_loop_minimum(doc.input, original_sql, mut findings)
+        if lt_template_final_blank(doc.input, original_sql) is .Some(last) {
+            projected = lint_finish(doc.input, plan, doc.provenance, LintNoqa {}, first_index, source, [move last])
+        }
     }
-    original.spans = [Span { start: 0, end: original_sql.len() }]
-    if !doc.provenance.tokenizer_fallback && !(ignore ?? false) && plan.rules.contains("LINT_CP_003") {
-        original.rendered_tokens = std.mem.take(mut doc.input.tokens)
+    if spacing && ignore == .Some(false) && !doc.provenance.tokenizer_fallback {
+        let extra = lt_printed_duplicates(doc.input, original_sql)
+        if !extra.is_empty() {
+            projected.append_move(lint_finish(doc.input, plan, doc.provenance, LintNoqa {}, first_index, source, move extra))
+        }
     }
-    lint_template_findings(original, .None, plan, mapping, .Original, mut findings)
-    if ignore ?? false {
-        let masked = lint_mask_template(original_sql)
-        let whole = Span { start: 0, end: masked.len() }
-        let masked_doc = lint_template_input(doc.input, move masked, [whole])
-        lint_template_findings(masked_doc, .None, plan, mapping, .Masked, mut findings)
+    if !rendered_only {
+        // The remaining passes can take ownership of the original text
+        // and rendered function tokens until source projection.
+        let source_text = std.mem.replace(mut doc.input.source_sql, .None) ?? original_sql.clone()
+        let original = lint_template_input(doc.input, move source_text, move mapped, move lexed)
+        if source_map.track && !source_map.parameters && plan.rules.contains("LINT_JJ_001") {
+            let tags = jj_template(sql, dialect, source_map, original_sql)
+            if !tags.is_empty() {
+                projected.append_move(lint_finish(original, plan, doc.provenance, LintNoqa {}, first_index, source, move tags))
+            }
+        }
+        if !doc.provenance.tokenizer_fallback {
+            original.rendered_sql = .Some(sql.clone())
+            if source_map.track && !source_map.parameters && plan.rules.contains("LINT_LT_005") {
+                original.rendered_lengths = lt_template_lengths(doc.input, original_sql)
+            }
+        }
+        // Only valid alternates have contributed source ranges so far.
+        // LT02 needs the primary mapping when both arms are visible.
+        let branches = mapping.source_indent && regions.track
+        let mapped_spacing = spacing && (ignore ?? true) && original.rendered_sql.is_some()
+        let coverage = indent || (mapped_spacing && !mapping.render_spacing &&
+            !original.spans.is_empty() && indent_marker(original_sql))
+        if coverage {
+            lint_visible_regions(sql, dialect, original_sql, source_map, config, mut regions)
+            lint_quoted_regions(doc.input.tokens, source_map, original_sql, mut regions)
+            lint_merge_regions(original_sql, mut regions)
+            regions.primary = std.mem.replace(mut mask, LintNoqa {})
+            original.template_regions = move regions
+        }
+        if !original.spans.is_empty() {
+            // LT01 can check the literal gap beside a rendered tag. Its
+            // neighbours are in rendered space, while edits stay in source.
+            if mapped_spacing { original.source_map = std.mem.replace(mut doc.input.source_map, TemplateSourceMap {}) }
+            lint_template_findings(original, .None, plan, mapping, .Mapped, mut findings)
+            if mapped_spacing { doc.input.source_map = std.mem.replace(mut original.source_map, TemplateSourceMap {}) }
+        }
+        original.spans = [Span { start: 0, end: original_sql.len() }]
+        if !doc.provenance.tokenizer_fallback && !(ignore ?? false) && plan.rules.contains("LINT_CP_003") {
+            original.rendered_tokens = std.mem.take(mut doc.input.tokens)
+        }
+        // An expression at EOF can print the last SQL token, a complete
+        // terminator, or nothing. LT12 needs that distinction in source
+        // coordinates. Both visitors can share the original map.
+        let ending = mapping.track && !mapping.parameters && dialect != "generic" &&
+            plan.rules.contains("LINT_LT_012") && original.rendered_sql.is_some() &&
+            original_sql.trim_end_view().ends_with("}")
+        let borrow_map = ending || branches
+        if borrow_map { original.source_map = std.mem.replace(mut doc.input.source_map, TemplateSourceMap {}) }
+        lint_template_findings(original, .None, plan, mapping, .Original, mut findings)
+        if coverage { mask = std.mem.replace(mut original.template_regions.primary, LintNoqa {}) }
+        if borrow_map { doc.input.source_map = std.mem.replace(mut original.source_map, TemplateSourceMap {}) }
+        if !original.rendered_tokens.is_empty() {
+            doc.input.tokens = std.mem.take(mut original.rendered_tokens)
+        }
+        if ignore ?? false {
+            let masked = lint_mask_template(original_sql)
+            let whole = Span { start: 0, end: masked.len() }
+            let tokens = lint_template_tokens(masked, dialect)
+            let masked_doc = lint_template_input(doc.input, move masked, [whole], move tokens)
+            lint_template_findings(masked_doc, .None, plan, mapping, .Masked, mut findings)
+        }
     }
-    lint_finish(doc.input, plan, doc.provenance, doc.noqa, first_index, source, move findings)
+    let finished = lint_finish(doc.input, plan, doc.provenance, doc.noqa, first_index, source, move findings)
+    let joins: Set<u64> = if spacing && !source_map.outputs.is_empty() {
+        lint_template_joins(sql, finished)
+    } else { [] }
+    let loops = !source_map.loop_jumps.is_empty()
+    let targets: Map<u64, u64> = []
+    let literals: Vec<(Span, u64)> = []
+    let spacing_end = if spacing {
+        lt_spacing_end(source_map, original_sql)
+    } else { original_sql.len() }
+    for issue in move finished {
+        let .Some(rule) = plan.rules.get_view(issue.code) else {
+            // Public calls without a source map can only supply rendered positions.
+            issue.span = .None
+            projected.push(move issue)
+            continue
+        }
+        let index = (issue.statement_index ?? first_index) - first_index
+        let has_span = index < mapping.mapped.len() && mapping.mapped[index]
+        let space_issue = spacing && issue.code == "LINT_LT_001"
+        let target: u64 = 0
+        if lint_source_view(rule, mapping, has_span) == .Rendered {
+            if space_issue && !lt_spacing_projection(doc.input, original_sql[..spacing_end], ignore ?? true, mut issue) { continue }
+            if space_issue && lint_template_whitespace(doc.input, original_sql[..spacing_end], issue,
+                joins, ignore ?? true, mut projected) { continue }
+            if loops { target = lint_loop_target(doc.input, original_sql.len(), issue) }
+            if !lint_project_rendered(doc.input, original_sql, generated, ignore ?? true, mut issue) { continue }
+        }
+        if space_issue && !lt_template_padding(doc.input, original_sql, ignore ?? true, mut literals, mut issue) {
+            continue
+        }
+        if target > 0 && issue.autofix.is_none() { targets.insert(projected.len(), target) }
+        projected.push(move issue)
+    }
+    if source_map.track && !source_map.parameters && dialect != "generic" && plan.rules.contains("LINT_LT_012") &&
+        (plan.rules.contains("LINT_LT_001") || plan.rules.contains("LINT_LT_015")) {
+        lt_template_final_edits(source_map, original_sql, mut projected)
+    }
+    if loops { lint_loop_layout(dialect, targets, mut projected) }
+    if !doc.protected.is_empty() {
+        if source_map.track {
+            let protected: Vec<Span> = []
+            for range in doc.protected {
+                let .Some(first) = lint_source_byte(source_map, range.start, original_sql.len()) else { continue }
+                let .Some(last) = lint_source_byte(source_map, range.end - 1, original_sql.len()) else { continue }
+                if first.start < last.end { protected.push(Span { start: first.start, end: last.end }) }
+            }
+            protected.sort_by { a, b => a.start.cmp(b.start) }
+            lint_protect_scripts(protected, original_sql.len(), mut projected)
+        } else {
+            lint_protect_scripts(doc.protected, sql.len(), mut projected)
+        }
+    }
+    if !loops { lint_normalize(mut projected) }
+    if !doc.provenance.tokenizer_fallback && plan.rules.contains("LINT_LT_004") &&
+        source_map.track && !source_map.parameters && dialect != "generic" && original_sql.contains("{%") {
+        lint_template_commas(doc.input, mut projected)
+    }
+    (move projected, move mask)
 }

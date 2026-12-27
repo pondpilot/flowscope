@@ -1,0 +1,89 @@
+namespace flowscope
+
+test "ClickHouse parallel CTAS and INSERT keep each input with its own destination" {
+    for (first, second) in [("CREATE TABLE a AS", "CREATE TABLE b AS"), ("INSERT INTO a", "INSERT INTO b")] {
+        let sql = "$first SELECT x FROM src PARALLEL WITH $second SELECT y FROM other"
+        let parsed = parse_sql_with_dialect(sql, "clickhouse")?
+        assert parsed.len() == 1 && extract_tables(parsed) == ["a", "src", "b", "other"]
+        let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql }, 0)
+        assert !result.summary.has_errors && result.statements.len() == 1
+        let a = node_id("table", "a")
+        let b = node_id("table", "b")
+        let src = node_id("table", "src")
+        let other = node_id("table", "other")
+        assert result.edges.any { e => e.source == src && e.target == a && e.statement_ids == [0] }
+        assert result.edges.any { e => e.source == other && e.target == b && e.statement_ids == [0] }
+        assert !(result.edges.any { e => e.source == src && e.target == b || e.source == other && e.target == a })
+        assert !(result.edges.any { e => e.edge_type == "cross_statement" })
+    }
+    assert (try parse_sql_with_dialect("SELECT 1 PARALLEL WITH SELECT 2", "postgres")).is_err()
+}
+
+test "ClickHouse parallel CTEs retain local identity and absolute name spans" {
+    let prefix = "SELECT 'λ'; "
+    let left = "WITH c AS (SELECT s.x FROM src s) SELECT x FROM c"
+    let right = "WITH c AS (SELECT s.y FROM src s) SELECT y FROM c"
+    let gap = " PARALLEL WITH /* λ */ "
+    let sql = "$prefix$left$gap$right"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["c", "c"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 2
+    let outputs = result.nodes.filter { n => n.node_type == "output" && n.statement_ids == [1] }
+    let ctes = result.nodes.filter { n => n.node_type == "cte" && n.label == "c" }
+    assert outputs.len() == 2 && ctes.len() == 2
+    let second = prefix.len() + left.len() + gap.len()
+    assert ctes[0].span == .Some(Span { start: prefix.len() + 5, end: prefix.len() + 6 })
+    assert ctes[1].span == .Some(Span { start: second + 5, end: second + 6 })
+    let sources = result.nodes.filter { n => n.node_type == "table" }
+    let first_src = prefix.len() + left.find("src")?
+    let second_src = second + right.find("src")?
+    assert sources.len() == 1 && sources[0].statement_ids == [1]
+    assert sources[0].name_spans == [Span { start: first_src, end: first_src + 3 },
+        Span { start: second_src, end: second_src + 3 }]
+    let schema = result.resolved_schema.get()?
+    assert schema.tables.len() == 1 && schema.tables[0].columns.len() == 2
+}
+
+test "ClickHouse parallel changes become visible together to the next statement" {
+    let sql = "SELECT 'λ'; CREATE TABLE a AS SELECT 1 AS x PARALLEL WITH CREATE TABLE b AS SELECT 2 AS y; SELECT a.*, b.* FROM a JOIN b ON a.x=b.y"
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 3
+    let cross = result.edges.filter { e => e.edge_type == "cross_statement" }
+    assert cross.len() == 2
+    for edge in cross { assert edge.statement_ids == [1, 2] }
+    let schema = result.resolved_schema.get()?
+    assert schema.tables.len() == 2
+    for table in schema.tables { assert table.source_statement_index == .Some(1) }
+    let sibling = analyze_at(AnalyzeRequest {
+        dialect: "clickhouse", sql: "CREATE TABLE a AS SELECT 1 AS x PARALLEL WITH SELECT * FROM a"
+    }, 0)
+    assert !sibling.summary.has_errors && !(sibling.edges.any { e => e.edge_type == "cross_statement" })
+    assert sibling.issues.any { i => i.code == "APPROXIMATE_LINEAGE" && i.statement_index == .Some(0) }
+}
+
+test "ClickHouse unsupported parallel commands retain exact diagnostics and no source edits" {
+    let prefix = "SELECT 'λ'; "
+    let command = "ATTACH TABLE db.t FROM 'detached/t  v'"
+    let sql = "$prefix$command PARALLEL WITH CREATE VIEW out_v AS SELECT x FROM src"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["out_v", "src"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: sql.clone() }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 2
+    let issues = result.issues.filter { i => i.code == "UNSUPPORTED_SYNTAX" }
+    assert issues.len() == 1 && issues[0].statement_index == .Some(1) && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + command.len() })
+    assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("view", "out_v") }
+    assert !(result.nodes.any { n => n.qualified_name == .Some("db.t") })
+    let fixed = fix_sql(sql, "clickhouse", fix_config(["LINT_LT_001"]), FixOptions {})
+    assert fixed.sql == sql
+    for plain in ["SELECT 'PARALLEL WITH' AS v FROM src", "SELECT parallel FROM src"] {
+        assert extract_tables(parse_sql_with_dialect(plain, "clickhouse")?) == ["src"]
+    }
+}
+
+test "ClickHouse set operands can own independent WITH declarations" {
+    let sql = "SELECT x FROM src UNION ALL WITH c AS (SELECT x FROM dim) SELECT x FROM c UNION ALL SELECT x FROM tail"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src", "c", "tail"]
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["src", "dim", "tail"]
+}

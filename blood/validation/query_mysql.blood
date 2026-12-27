@@ -1,0 +1,197 @@
+namespace flowscope
+
+priv fn val_mysql_paging(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "LIMIT") {
+        if p.lint_extensions && !(p.dialect == "mariadb" && val_matches(p, "ROWS")) {
+            val_lint_query_limit(mut p)?
+        } else { val_mysql_limit(mut p)? }
+        return
+    }
+    if p.dialect != "mariadb" { return }
+    if val_take(mut p, "OFFSET") {
+        val_mysql_limit_value(mut p)?
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+    }
+    if val_take(mut p, "FETCH") {
+        if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+        if !(val_key(p) is "ROW" | "ROWS") { val_mysql_limit_value(mut p)? }
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+        if !val_take(mut p, "ONLY") {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "TIES")?
+        }
+    }
+}
+
+// MariaDB keeps leading INTO on a single SELECT. Both engines allow
+// a trailing target on a complete set. A MySQL INSERT or CTAS query
+// only admits the leading form, even inside a parenthesized operand.
+@derive(Copy, Eq)
+priv enum ValMysqlOutput { Statement, Compound, Cursor, Source, Forbidden, Used, Procedure }
+
+priv fn val_mysql_output_scope(p: ValParser, context: ValQueryContext) -> ValMysqlOutput {
+    match context {
+        .Statement => .Statement,
+        .MysqlCursor if p.dialect == "mariadb" => .Cursor,
+        .ReadOnly if p.dialect == "mysql" => .Source,
+        .MysqlGroup if p.mysql_output == .Compound => .Source,
+        .MysqlGroup => p.mysql_output,
+        _ => .Forbidden,
+    }
+}
+
+priv fn val_mysql_claim_output(mut p: ValParser) fails { ValError } {
+    if p.mysql_output == .Used { fail val_expected(p, "a single INTO clause") }
+    if p.mysql_output is .Forbidden | .Cursor { fail val_expected(p, "a query without INTO") }
+    p.mysql_output = .Used
+}
+
+// MySQL allows multiple lock clauses, each with its own table list.
+// MariaDB permits one lock at each position and a numeric WAIT timeout.
+priv fn val_mysql_query_locks(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "LOCK") {
+            val_need(mut p, "IN")?
+            val_need(mut p, "SHARE")?
+            val_need(mut p, "MODE")?
+            if p.dialect == "mysql" { continue }
+        } else if val_take(mut p, "FOR") {
+            if p.dialect == "mariadb" {
+                if !p.lint_extensions || !val_take(mut p, "SHARE") { val_need(mut p, "UPDATE")? }
+                if p.lint_extensions && val_take(mut p, "OF") { val_mysql_name_list(mut p)? }
+            } else {
+                if !val_take(mut p, "UPDATE") { val_need(mut p, "SHARE")? }
+                if val_take(mut p, "OF") {
+                    val_mysql_object_name(mut p)?
+                    while val_take(mut p, ",") { val_mysql_object_name(mut p)? }
+                }
+                val_lock_wait(mut p)?
+                continue
+            }
+        } else { break }
+        if !val_pair(mut p, "SKIP", "LOCKED") { val_mariadb_lock_wait(mut p)? }
+        break
+    }
+}
+
+priv fn val_mysql_query_tail(mut p: ValParser) fails { ValError } {
+    val_mysql_paging(mut p)?
+    let start = p.i
+    val_mysql_query_locks(mut p)?
+    let locked = p.i != start
+    if p.dialect == "mariadb" && (p.mysql_output is .Statement | .Cursor) && val_take(mut p, "PROCEDURE") {
+        val_mysql_identifier(mut p)?
+        val_need(mut p, "(")?
+        let output = p.mysql_output
+        p.mysql_output = .Procedure
+        defer { p.mysql_output = output }
+        if !val_take(mut p, ")") {
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+        }
+    } else if val_matches(p, "INTO") && p.mysql_output != .Source {
+        val_mysql_claim_output(mut p)?
+        p.i += 1
+        val_into_targets(mut p)?
+    } else { return }
+    if !locked || p.dialect == "mariadb" { val_mysql_query_locks(mut p)? }
+}
+
+// SQLFluff's identifier lists differ from the server keyword lists in
+// these positions. Keep the extra names out of ordinary SQL analysis.
+priv fn val_mysql_lint_name(p: ValParser) -> bool {
+    if !p.lint_extensions { return false }
+    if p.dialect == "mysql" { return val_key(p) is "CUBE" | "FUNCTION" | "ROW" | "ROWS" }
+    val_key(p) is "MASTER_DEMOTE_TO_REPLICA" | "MASTER_DEMOTE_TO_SLAVE" | "PORTION" |
+        "SQL_AFTER_GTIDS" | "SQL_BEFORE_GTIDS"
+}
+
+// SQLFluff recognizes these words as local variables in a SELECT
+// item. Only the projection can end here, possibly with one alias.
+// Otherwise BINARY and NOT still take operands and INTERVAL a unit.
+priv fn val_mysql_lint_projection(p: ValParser) -> bool {
+    let word = val_key(p)
+    let builtin = (p.dialect is "mysql" | "mariadb") && (word is "CASE" | "MATCH") ||
+        (p.dialect is "doris" | "starrocks") && word == "TRIM"
+    if !builtin && !(word is "BINARY" | "NOT" | "INTERVAL" | "EXISTS" | "ANY" | "SOME") { return false }
+    if word == "CASE" && (val_next(p) is "WHEN" | "THEN" | "ELSE" | "END") ||
+        word == "MATCH" && val_next_is(p, "AGAINST") { return false }
+    let next = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1, lint_extensions: true }
+    if (val_key(next) is "," | "AS") || val_list_end(next) { return true }
+    if word == "INTERVAL" && val_kind(next, "string") && next.t[next.i].text.starts_with("'") {
+        next.i += 1
+        return val_key(next) == "," || val_list_end(next) && !val_interval_unit(next)
+    }
+    if !builtin && !(word is "EXISTS" | "INTERVAL") || !val_ident_at(next) || val_kind(next, "string") { return false }
+    next.i += 1
+    val_key(next) == "," || val_list_end(next)
+}
+
+// Empty quoted identifiers are valid labels, including on a CTE,
+// even though they cannot name a physical table.
+priv fn val_mysql_label_at(p: ValParser) -> bool {
+    val_mysql_identifier_at(p) || val_matches(p, "``") || val_mysql_lint_name(p)
+}
+
+priv fn val_mysql_label(mut p: ValParser) fails { ValError } {
+    if !val_mysql_label_at(p) { fail val_expected(p, "identifier") }
+    p.i += 1
+}
+
+priv fn val_mysql_alias_label(mut p: ValParser, explicit: bool, table: bool) fails { ValError } {
+    // Leave a SQLFluff MINUS between two queries for the set parser.
+    // The native path still allows MINUS as an ordinary alias.
+    if p.lint_extensions && !explicit && val_matches(p, "MINUS") { return }
+    // MariaDB consumes WINDOW as an implicit column label even before
+    // name AS (...). A table alias cannot consume the window clause.
+    let window = table && val_matches(p, "WINDOW")
+    // Before MySQL 8.0.14 LATERAL could be a DELETE target alias.
+    // An explicit AS disambiguates it from a lateral table factor.
+    let legacy = p.dialect == "mysql" && table && explicit && val_matches(p, "LATERAL")
+    if legacy || !window && val_mysql_label_at(p) || (!table || p.lint_extensions) && val_plain_literal(p) {
+        p.i += 1
+    } else if explicit { fail val_expected(p, "an identifier after AS") }
+}
+
+// Start after SELECT. MySQL and MariaDB allow equivalent quantifiers
+// more than once, interspersed with optimizer options. An adjacent
+// qualifier such as ALL.k starts the projection instead.
+priv fn val_mysql_select_modifiers(mut p: ValParser) fails { ValError } {
+    let all_rows = false
+    let distinct = false
+    loop {
+        if val_mysql_qualifier(p) { break }
+        // SQLFluff reads a second quantifier followed by parentheses
+        // as a function name. Keep conflicting bare modifiers invalid.
+        if p.lint_extensions && (all_rows || distinct) && val_next_is(p, "(") &&
+            (val_key(p) is "ALL" | "DISTINCT" | "DISTINCTROW" | "UNIQUE") { break }
+        match val_key(p) {
+            "ALL" => {
+                if distinct { fail val_error(p, "Cannot specify DISTINCT then ALL") }
+                all_rows = true
+            },
+            "DISTINCT" | "DISTINCTROW" | "UNIQUE" => {
+                if val_matches(p, "UNIQUE") && p.dialect != "mariadb" && !p.lint_extensions {
+                    fail val_expected(p, "a SELECT expression")
+                }
+                if all_rows { fail val_error(p, "Cannot specify ALL then DISTINCT") }
+                distinct = true
+            },
+            "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
+            "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" => (),
+            "SQL_CACHE" => {
+                // Retain the legacy MySQL modifier in SQL_CACHE * and
+                // SQL_CACHE expr. A bare name or empty call is a column
+                // or function in MySQL 8, where the modifier was removed.
+                if p.dialect == "mysql" && ((val_next(p) is "" | ";" | ")" | "," | "." | "AS" | "INTO" |
+                    "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "UNION" | "INTERSECT" | "EXCEPT") ||
+                    val_next_is(p, "(") && val_at(p.t, p.i + 2) == ")") { break }
+            },
+            _ => break,
+        }
+        p.i += 1
+    }
+    if distinct && val_matches(p, "ON") && !val_mysql_qualifier(p) && !val_lint_on_call(p) {
+        fail val_expected(p, "a SELECT expression")
+    }
+}

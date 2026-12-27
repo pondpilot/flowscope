@@ -1,39 +1,130 @@
 namespace flowscope
 
-// Preserve the complete source text and span for the editor, but compare
-// against the geometric operator that sqlparser actually passes to its AST.
+// Redshift retains its original geometric operator spellings in source spans.
 priv fn lex_operator_key(text: str, dialect: str) -> str {
-    if dialect == "postgres" || dialect == "redshift" {
+    if dialect == "clickhouse" && text == "−" { return "-" }
+    if dialect == "solr" && text == "||" { return "OR" }
+    if dialect == "redshift" {
         if text.starts_with("&>") { return "&>" }
         if text.starts_with("<|") { return "<$text" }
     }
     upper(text)
 }
 
-// PostgreSQL allows extensions of certain operators. A complete built-in,
-// including a geometric operator or a unary square root, is never custom.
-// Reject the four incomplete prefixes here too, before grammar probing.
+// Built-ins have their own prefix, postfix or infix grammar. A named
+// extension such as pg_trgm, pgvector or a user-defined operator can use
+// the rest of PostgreSQL's operator alphabet.
 priv fn lex_pg_custom_operator(token: Token) -> bool {
     if token.kind != "operator" || token.upper.len() < 2 { return false }
     let op = token.upper
     match op.byte(0) {
+        '+' | '%' | '*' | '/' | '`' => true,
         '-' => !(op is "->" | "->>"),
-        '%' => true,
+        '=' => !(op is "==" | "=>"),
+        '!' => !(op is "!=" | "!!" | "!~" | "!~*" | "!~~" | "!~~*"),
+        '^' => op != "^@",
+        '?' => !(op is "?|" | "?&" | "?-" | "?#" | "?||" | "?-|"),
         '|' => !(op is "|/" | "||" | "||/" | "|&" | "|>" | "|&>" | "|>>"),
-        '<' => !(op is "<=" | "<=>" | "<>" | "<<" | "<<|" | "<-" | "<->" | "<^" | "<@"),
+        '<' => !(op is "<=" | "<=>" | "<>" | "<<" | "<<|" | "<->" | "<^" | "<@"),
         '>' => !(op is ">=" | ">>" | ">^"),
         '&' => !(op is "&>" | "&<" | "&<|" | "&&"),
         '~' => !(op is "~*" | "~=" | "~~" | "~~*"),
         '#' => !(op is "#-" | "#>" | "#>>" | "##"),
-        '@' => op.starts_with("@-") && op.len() > 2 && op != "@-@",
+        '@' => !(op is "@>" | "@?" | "@@" | "@-@" | "@-"),
         _ => false,
     }
+}
+
+// Psycopg placeholders can touch the preceding operator. Do not split a
+// genuine extension operator ending in % before an unrelated identifier.
+priv fn lex_pg_percent_param(sql: str, at: u64) -> bool {
+    let i = at + 1
+    if i < sql.len() && sql.byte(i) == '(' {
+        i += 1
+        if i == sql.len() { return false }
+        if sql.byte(i) == '"' { i = lex_quoted(sql, i, false).end }
+        else if lex_word_start(sql, i, "postgres") { i = lex_word_end(sql, i, "postgres") }
+        else { return false }
+        if i == sql.len() || sql.byte(i) != ')' { return false }
+        i += 1
+    }
+    i < sql.len() && sql.byte(i) == 's' && lex_word_tail(sql, i + 1, "postgres") == i + 1
+}
+
+// DuckDB reserves # for positions, ? for parameters and backticks
+// for neither operator names nor identifiers.
+priv fn lex_duck_symbol(b: u8) -> bool {
+    b is '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '%' | '^' | '&' | '|'
+}
+
+// An operator ends before a comment. A trailing arithmetic sign
+// stays attached only after a non-SQL symbol, so <=-1 splits at -.
+priv fn lex_symbol_end(sql: str, start: u64, duckdb: bool = false) -> u64 {
+    let i = start
+    let end = start
+    let custom = false
+    // PostgreSQL needs only one extra byte to diagnose an overlong
+    // operator. DuckDB has no such byte limit.
+    while i < sql.len() && (duckdb || i - start < 64) {
+        let b = sql.byte(i)
+        if !duckdb && i > start && b == '%' && lex_pg_percent_param(sql, i) { break }
+        if i + 1 < sql.len() && ((b == '-' && sql.byte(i + 1) == '-') ||
+            (b == '/' && sql.byte(i + 1) == '*')) { break }
+        match b {
+            '+' | '-' => {
+                // A preceding standalone sign already scanned this run
+                // and found no more symbols. Avoid rescanning every suffix.
+                if duckdb && i == start && i > 0 && (sql.byte(i - 1) is '+' | '-') { return i + 1 }
+            },
+            '*' | '/' | '<' | '>' | '=' => (),
+            '#' | '`' | '?' if !duckdb => custom = true,
+            _ if lex_duck_symbol(b) => custom = true,
+            _ => break,
+        }
+        i += 1
+        if custom || i == start + 1 || (b != '+' && b != '-') { end = i }
+    }
+    end
+}
+
+// Lint can expose separate tokens inside one native operator.
+// Callers visit adjacent tokens in source order and keep the end
+// offset so even a long run of symbols is scanned only once.
+priv fn lex_duck_operator_gap(sql: str, left: Token, right: Token, mut end: u64) -> bool {
+    if left.end != right.start || left.kind != "operator" || right.kind != "operator" { return false }
+    if end <= left.start { end = lex_symbol_end(sql, left.start, true) }
+    end > right.start
+}
+
+// SQLFluff separates a comparison following a whole-row reference.
+// Preserve schema-qualified operator names in both OPERATOR(ns.*~)
+// and CREATE OPERATOR ns.*~. Native tokenization always uses the full run.
+priv fn lex_lint_pg_star(t: [Token], op: view str) -> bool {
+    if !(op is "*~" | "*~*" | "*!~" | "*!~*" | "*<" | "*>" | "*<=" | "*>=" | "*<>" | "*=" | "*!=") {
+        return false
+    }
+    let i = t.len()
+    let seen: u64 = 0
+    while i > 0 {
+        i -= 1
+        if t[i].kind == "comment" { continue }
+        if seen == 0 && t[i].text != "." { return false }
+        if seen == 1 && !t[i].ident() && t[i].text != ")" { return false }
+        if seen == 2 && t[i].text == "." { return false }
+        if seen == 2 && t[i].text != "(" || seen == 3 { return !t[i].word("OPERATOR") }
+        seen += 1
+    }
+    seen >= 2
 }
 
 priv fn lex_operator_end(sql: str, start: u64, dialect: str) -> u64 {
     let geometric = dialect == "postgres" || dialect == "redshift"
     let b = sql.byte(start)
-    if b == '?' && !geometric {
+    // SQLite has unary complement. Repeated tildes are separate operators.
+    if dialect == "sqlite" && b == '~' { return start + 1 }
+    if b == '?' && !geometric && dialect != "clickhouse" {
+        if dialect == "generic" && sql[start..].starts_with("??") { return start + 2 }
+        if dialect == "duckdb" { return lex_duck_parameter_end(sql, start) }
         let i = start + 1
         while i < sql.len() {
             let digit = std.text.decode_char(sql, i)
@@ -42,47 +133,47 @@ priv fn lex_operator_end(sql: str, start: u64, dialect: str) -> u64 {
         }
         return i
     }
-    // sqlparser 0.61 advances by one additional scalar for the geometric
-    // &> token. Completion uses that source span verbatim.
-    if geometric && b == '&' && start + 2 < sql.len() && sql.byte(start + 1) == '>' {
-        return start + 2 + std.text.decode_char(sql, start + 2).len
-    }
-    // PostgreSQL lets a custom operator extend these operator families.
     if dialect == "postgres" {
-        if b == '&' && sql[start..sql.len()].starts_with("&<|") { return start + 3 }
-        let at_dash = b == '@' && sql[start..sql.len()].starts_with("@-")
-        if at_dash && sql[start..sql.len()].starts_with("@-@") { return start + 3 }
-        if at_dash || (b is '-' | '%' | '|' | '<' | '>' | '&' | '~' | '#') {
-            let i = start + 1
-            while i < sql.len() {
-                match sql.byte(i) {
-                    '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' |
-                    '%' | '^' | '&' | '|' | '`' | '?' => i += 1,
-                    _ => break,
-                }
-            }
-            return i
-        }
+        let end = lex_symbol_end(sql, start)
+        if end > start { return end }
+    }
+    if dialect == "duckdb" && start + 2 < sql.len() {
+        let tail: view str = sql[start..]
+        if tail.starts_with("<->") { return start + 3 }
+        // The second byte starts a comment even if SQLFluff could
+        // otherwise read //, |/ or #- as a single operator.
+        if tail.starts_with("//*") || tail.starts_with("|/*") || tail.starts_with("#--") { return start + 1 }
+    }
+    if dialect == "redshift" && b == '&' && start + 2 < sql.len() && sql.byte(start + 1) == '>' {
+        return start + 2 + std.text.decode_char(sql, start + 2).len
     }
     if start + 3 < sql.len() && sql.is_char_boundary(start + 4) && sql[start..start + 4] == "!~~*" {
         return start + 4
     }
     if start + 2 < sql.len() && sql.is_char_boundary(start + 3) {
         match sql[start..start + 3] {
+            // In x ||/* ... */ y the slash starts a block comment.
+            "||/" if start + 3 < sql.len() && sql.byte(start + 3) == '*' => return start + 2,
             "->>" | "#>>" | "<=>" | "!~*" | "||/" | "!~~" | "~~*" => return start + 3,
+            "||=" if dialect == "mssql" => return start + 3,
+            "-|-" if dialect == "generic" => return start + 3,
             "|&>" | "|>>" | "<<|" | "<->" | "&<|" | "@-@" | "?||" | "?-|" if geometric => return start + 3,
             _ => (),
         }
     }
     if start + 1 < sql.len() && sql.is_char_boundary(start + 2) {
         match sql[start..start + 2] {
+            "<@" | "^@" if dialect == "bigquery" => return start + 1,
+            // DuckDB reads a positional parameter after the @ operator.
+            "@?" if dialect == "duckdb" => return start + 1,
             "<=" | ">=" | "!=" | "<>" | "==" | "||" | "&&" | "::" | "->" | "=>" |
             ":=" | "<<" | ">>" | "#>" | "!~" | "~*" | "@>" | "<@" | "|/" | "~~" |
             "^@" | "@@" | "@?" | "!!" | "#-" => return start + 2,
             "?|" | "?&" | "?-" | "?#" | "&<" | "&>" | "~=" | "##" |
             "<^" | ">^" | "<|" | "@-" | "|&" | "|>" | "<-" if geometric => return start + 2,
+            "**" if dialect is "duckdb" | "oracle" | "teradata" => return start + 2,
             "//" if dialect == "duckdb" || dialect == "generic" => return start + 2,
-            "|>" if dialect == "bigquery" || dialect == "generic" => return start + 2,
+            "|>" if dialect is "bigquery" | "generic" | "databricks" | "clickhouse" => return start + 2,
             _ => (),
         }
     }

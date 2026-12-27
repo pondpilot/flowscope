@@ -1,0 +1,82 @@
+namespace flowscope
+
+test "CP02 and CP04 distinguish truth values from qualified names and UNKNOWN" {
+    for dialect in ["mssql", "oracle", "postgres"] {
+        let sql = "select p.id from p where p.active = true or p.false = unknown"
+        let issues = cp_object_issues(sql, dialect)?
+        let field = if dialect == "postgres" { "false" } else { "FALSE" }
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select P.ID from P where P.ACTIVE = true or P.$field = UNKNOWN"
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+            "select p.id from p where p.active = TRUE or p.false = unknown"
+    }
+}
+
+test "capitalisation gives each word one role across CTEs and view bodies" {
+    let config = fix_config(["LINT_CP_001", "LINT_CP_002", "LINT_CP_003", "LINT_CP_004", "LINT_CP_005"])
+    for (dialect, sql, expected) in [
+        ("ansi", "SELECT user_id, from Table", "SELECT user_id, FROM table"),
+        ("ansi", "WITH c AS (select foo FROM src) insert INTO dst (col) VALUES (1)",
+            "WITH c AS (SELECT foo FROM src) INSERT INTO dst (col) VALUES (1)"),
+        ("postgres", "CREATE MATERIALIZED VIEW tally AS select count(*) AS n FROM src with no data",
+            "CREATE MATERIALIZED VIEW tally AS SELECT count(*) AS n FROM src WITH NO DATA"),
+    ] {
+        let fixed = fix_sql(sql, dialect, config, FixOptions {}, .None)
+        assert fixed.sql == expected
+        assert lint_source(fixed.sql, dialect, config, .None).is_empty()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}, .None).changed
+    }
+}
+
+test "capitalisation distinguishes function signatures from casts and qualified calls" {
+    let sql = "create cast (int as text) with function convert_value(int)"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "CREATE CAST (int AS text) WITH FUNCTION convert_value(int)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("convert_value", "CONVERT_VALUE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "create cast (INT as TEXT) with function convert_value(INT)"
+    let routine = "create function app.f(x int) returns int as 'select 1' language sql"
+    let found = cp_object_issues(routine, "postgres")?
+    assert cp_test_fixed(routine, found, "LINT_CP_002") == routine.replace("sql", "SQL")
+    assert cp_test_fixed(routine, found, "LINT_CP_003") == routine
+    assert cp_test_fixed(routine, found, "LINT_CP_005") == routine.replace("int", "INT")
+}
+
+test "capitalisation keeps nested type arguments, column names and constraints distinct" {
+    let sql = "create table t (s struct<field: string>, d map<string, array<int>>)"
+    let found = cp_object_issues(sql, "sparksql")?
+    assert cp_test_fixed(sql, found, "LINT_CP_001") == "CREATE TABLE t (s STRUCT<field: string>, d map<string, ARRAY<int>>)"
+    assert cp_test_fixed(sql, found, "LINT_CP_002") == "create table T (S struct<FIELD: string>, D map<string, array<int>>)"
+    assert cp_test_fixed(sql, found, "LINT_CP_005") == "create table t (s struct<field: STRING>, d MAP<STRING, array<INT>>)"
+    let alter = "alter table t add column if not exists id varchar(20) not null"
+    let issues = cp_object_issues(alter, "snowflake")?
+    assert cp_test_fixed(alter, issues, "LINT_CP_001") == "ALTER TABLE t ADD COLUMN IF NOT EXISTS id varchar(20) NOT NULL"
+    assert cp_test_fixed(alter, issues, "LINT_CP_002") == "alter table T add column if not exists ID varchar(20) not null"
+    assert cp_test_fixed(alter, issues, "LINT_CP_004") == alter
+    assert cp_test_fixed(alter, issues, "LINT_CP_005") == alter.replace("varchar", "VARCHAR")
+}
+
+test "CP05 edits bracketed T-SQL types while preserving variables and precision" {
+    let sql = "declare @d as [varchar](30); declare @b as [INT]"
+    let config = fix_config(["LINT_CP_005"])
+    let issues = lint_source(sql, "mssql", config, .None)
+    issues.retain { issue => issue.code == "LINT_CP_005" }
+    let at = sql.find("[INT]")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 5 })
+    assert fix_sql(sql, "mssql", config, FixOptions {}, .None).sql == sql.replace("[INT]", "[int]")
+}
+
+test "CP01 and CP02 distinguish row patterns from SQL expressions and table properties" {
+    let sql = "select * from trades match_recognize(order by ts pattern (a+) define a as amount > 0)"
+    let issues = cp_object_issues(sql, "trino")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM trades MATCH_RECOGNIZE(ORDER BY ts PATTERN (a+) DEFINE a AS amount > 0)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from TRADES match_recognize(order by TS pattern (A+) define A as AMOUNT > 0)"
+    let ctas = "create table demo with (format = 'PARQUET', external_location = 's3://Bucket/') as select n from src"
+    let properties = cp_object_issues(ctas, "athena")?
+    assert cp_test_fixed(ctas, properties, "LINT_CP_001") ==
+        "CREATE TABLE demo WITH (format = 'PARQUET', external_location = 's3://Bucket/') AS SELECT n FROM src"
+    assert cp_test_fixed(ctas, properties, "LINT_CP_002") ==
+        "create table DEMO with (format = 'PARQUET', external_location = 's3://Bucket/') as select N from SRC"
+}

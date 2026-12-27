@@ -1,0 +1,177 @@
+namespace flowscope
+
+// A known output position has both a visible field and an original source
+// name. Without a schema the declaration still supplies a visible field,
+// but only its relation can be identified as an upstream dependency.
+priv struct RelField {
+    priv name: str
+    priv source: Option<str> = .None
+    // A projected field can share its original name with another field.
+    // Preserve the slot across subsequent aliases and CTE instances.
+    priv position: Option<u64> = .None
+    priv data_type: Option<str> = .None
+}
+
+priv fn rel_positional_dialect(dialect: str) -> bool {
+    dialect is "postgres" | "duckdb" | "trino" | "sparksql" | "databricks"
+}
+
+// MySQL, MariaDB and ClickHouse apply positional lists at a projection
+// boundary, without renaming fields of a physical FROM table.
+priv fn rel_projection_positions(dialect: str) -> bool {
+    rel_positional_dialect(dialect) || (dialect is "clickhouse" | "mysql" | "mariadb")
+}
+
+priv fn rel_alias_width(dialect: str, labels: u64, width: u64) -> bool {
+    labels == width || (dialect is "postgres" | "duckdb") && labels < width
+}
+
+// DuckDB compares projected identifiers using ASCII folding. Keep the
+// registry's separate catalog normalization and explicit case modes.
+priv fn rel_field_key(reg: Registry, name: str) -> str {
+    if reg.dialect == "duckdb" && reg.case_sensitivity == "lower" && !std.text.is_ascii(name) {
+        return lower(name)
+    }
+    normalize_identifier(reg, name)
+}
+
+// DuckDB assigns suffixes in source order after applying each alias
+// list. Names already used at this boundary include generated suffixes.
+// ASCII case is ignored for comparison but preserved in the display name.
+priv fn rel_duck_unique(mut used: Map<str, u64>, name: str) -> str {
+    let key = lower(name)
+    let .Some(n) = used.lookup(key) else {
+        used.insert(key, 1)
+        return name.clone()
+    }
+    loop {
+        let candidate = "${key}_$n"
+        if !used.contains(candidate) {
+            used.insert(candidate, 1)
+            used.insert(key, n + 1)
+            return "${name}_$n"
+        }
+        n += 1
+    }
+}
+
+priv fn rel_table_columns(t: Vec<Token>, alias: Option<u64>, end: u64, dialect: str) -> Vec<str> {
+    let .Some(index) = alias else { return [] }
+    if end == 0 || !rel_positional_dialect(dialect) { return [] }
+    // An alias outside a parenthesized single table follows its inner span.
+    let limit = if index >= end { t.len() } else { end }
+    let open = expr_identifier_end(t, index, limit, dialect, true)
+    rel_alias_columns(t, open, limit, dialect)
+}
+
+priv fn rel_alias_conflict(mut ctx: Context, name: str, labels: u64, width: u64) {
+    ctx.issues.push(Issue {
+        severity: "warning", code: "SCHEMA_CONFLICT", statement_index: .Some(ctx.index)
+        message: "Alias '$name' declares $labels columns for a relation with $width columns"
+    })
+}
+
+// An unaligned set can contribute several projections to the lineage
+// buffer. Only check arity for a single projection or a fixed-width set.
+priv fn rel_projection_labels(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, mut relation: Relation,
+                              labels: Vec<str>) {
+    let dialect = ctx.reg.dialect
+    if !rel_projection_positions(dialect) || !ctx.column_lineage || relation.columns.is_empty() || start >= end ||
+        (ctx.wildcards.any { star => star.target_id == relation.id }) { return }
+    if labels.is_empty() {
+        if dialect != "duckdb" { return }
+        let seen: Set<str> = []
+        if !(relation.columns.any { c => !std.text.is_ascii(c.name) || !seen.insert(lower(c.name)) }) { return }
+    }
+    if dialect is "duckdb" | "postgres" {
+        let body = query_unwrap(t, start, end)
+        let (first, _) = query_with_ranges(t, body.start, body.end, dialect)
+        let p = ValParser { t: t.view_of()[..body.end], i: first, dialect, sql: "" }
+        if first >= body.end || (try val_set_operand(mut p)).is_err() { return }
+        if (val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") &&
+            !query_fixed_set(t, first, p.i, body.end, relation.columns.len(), dialect) { return }
+        relation.exposed = .Some(rel_exposed_fields(mut ctx, relation, labels))
+        return
+    }
+    if !(t[start].upper is "SELECT" | "(" || dialect == "sparksql" && t[start].word("VALUES")) { return }
+    for i in start + 1..end {
+        if t[i].word("SELECT") || t[i].depth == t[start].depth && (t[i].upper is "UNION" | "INTERSECT" | "EXCEPT" |
+            "MINUS" | "|>" | "|") {
+            let body = query_unwrap(t, start, end)
+            let p = ValParser { t: t.view_of()[..body.end], i: body.start, dialect: ctx.reg.dialect, sql: "" }
+            if (try val_set_operand(mut p)).is_err() ||
+                !query_fixed_set(t, body.start, p.i, body.end, relation.columns.len(), ctx.reg.dialect) { return }
+            break
+        }
+    }
+    relation.exposed = .Some(rel_exposed_fields(mut ctx, relation, labels))
+}
+
+priv fn rel_exposed_fields(mut ctx: Context, relation: Relation, labels: Vec<str>) -> Vec<RelField> {
+    let fields: Vec<RelField> = []
+    let known = false
+    if relation.exposed is .Some(declared) {
+        // A local table alias list renames a CTE declaration by position
+        // without losing the original projected field names.
+        if declared.is_empty() { return [] }
+        known = true
+        fields = declared.clone()
+    } else if relation.kind == "cte" {
+        if !relation.columns.is_empty() && !(ctx.wildcards.any { w => w.target_id == relation.id }) {
+            known = true
+            for i in 0..relation.columns.len() {
+                let column = relation.columns[i]
+                fields.push(RelField {
+                    name: column.name.clone(), source: .Some(column.name.clone()), data_type: column.data_type.clone()
+                    position: if ctx.reg.dialect is "sparksql" | "postgres" | "duckdb" { .Some(i) } else { .None }
+                })
+            }
+        }
+    } else if (schema_is_imported(ctx.reg, relation.canonical) || schema_is_ddl_seeded(ctx.reg, relation.canonical)) &&
+        ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+        known = true
+        for column in table.columns {
+            fields.push(RelField {
+                name: rel_field_key(ctx.reg, column.name), source: .Some(column.name.clone())
+                data_type: column.data_type.clone().map { move ty => normalize_schema_type(ty) }
+            })
+        }
+    }
+    if known && !rel_alias_width(ctx.reg.dialect, labels.len(), fields.len()) {
+        let name = relation.alias ?? relation.canonical.clone()
+        rel_alias_conflict(mut ctx, name, labels.len(), fields.len())
+        return []
+    }
+    let seen: Set<str> = []
+    for i in 0..labels.len() {
+        let name = rel_field_key(ctx.reg, labels[i])
+        if ctx.reg.dialect == "clickhouse" && !seen.insert(name.clone()) {
+            ctx.issues.push(Issue {
+                severity: "warning", code: "SCHEMA_CONFLICT", statement_index: .Some(ctx.index)
+                message: "Duplicate column alias '$name' in column alias list"
+            })
+            return []
+        }
+        if known { fields[i].name = move name }
+        else { fields.push(RelField { name }) }
+    }
+    if known && ctx.reg.dialect == "duckdb" && fields.len() > 1 {
+        let used: Map<str, u64> = []
+        for field in mut fields { field.name = rel_duck_unique(mut used, field.name) }
+    }
+    fields
+}
+
+priv fn rel_field_node(relation: Relation, field: RelField) -> Option<str> {
+    let .Some(i) = field.position else { return .None }
+    if i < relation.columns.len() { .Some(relation.columns[i].node_id.clone()) } else { .None }
+}
+
+priv fn rel_field(relation: Relation, normalized: str) -> Option<view RelField> {
+    if relation.exposed is .Some(fields) {
+        for i in 0..fields.len() {
+            if fields[i].name == normalized { return fields.get_view(i) }
+        }
+    }
+    .None
+}

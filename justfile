@@ -192,26 +192,36 @@ parity-blood-wasm *ARGS: build-wasm
 bench-blood *ARGS: build-wasm build-blood-lib
     node blood/benchmark/run.mjs "$@"
 
-# Run SQLFluff parity comparison report
-sqlfluff-parity SQLFLUFF_DIR="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -n "{{SQLFLUFF_DIR}}" ]; then
-        dir="{{SQLFLUFF_DIR}}"
-    elif [ -n "${SQLFLUFF_DIR:-}" ]; then
-        dir="$SQLFLUFF_DIR"
-    else
-        echo "Usage: just sqlfluff-parity /path/to/sqlfluff"
-        echo "  or:  SQLFLUFF_DIR=/path/to/sqlfluff just sqlfluff-parity"
-        exit 1
-    fi
-    venv="$dir/.venv/bin/python"
-    if [ ! -x "$venv" ]; then
-        echo "SQLFluff venv not found at $venv"
-        echo "Expected a SQLFluff source checkout with .venv containing PyYAML."
-        exit 1
-    fi
-    uv run --no-project --python "$venv" scripts/sqlfluff-parity-report.py "$dir"
+# Compare the native parser with the SQLGlot and SQLFluff fixture trees.
+[positional-arguments]
+dialect-parity *ARGS: build-blood
+    uv run scripts/dialect-parity.py "$@"
+
+# Exercise the fixture readers and result comparisons without external checkouts.
+test-parity-tools:
+    uv run scripts/test_dialect_parity.py
+    uv run scripts/test_sqlfluff_parity_report.py
+    uv run scripts/test_sqlfluff_diagnostics.py
+
+# Export SQLFluff top-level statements independently of FlowScope's splitter.
+[positional-arguments]
+sqlfluff-statements *ARGS:
+    uv run scripts/sqlfluff-statements.py "$@"
+
+# Check SQLGlot function coverage and optional cursor edits on upstream inputs.
+[positional-arguments]
+completion-parity *ARGS: build-blood
+    uv run --script blood/hints/measure.py "$@"
+
+# Compare CLI verdicts and exact fixes with SQLFluff's standard rule fixtures.
+[positional-arguments]
+sqlfluff-parity *ARGS:
+    uv run scripts/sqlfluff-parity-report.py "$@"
+
+# Verify fixture expectations and compare every diagnostic with live SQLFluff.
+[positional-arguments]
+sqlfluff-diagnostics *ARGS:
+    uv run scripts/sqlfluff-diagnostics.py "$@"
 
 # Compare FlowScope vs SQLFluff lint/fix behavior on a real SQL corpus
 sql-corpus-parity SQL_DIR="" SQLFLUFF_BIN="" DIALECT="postgres":

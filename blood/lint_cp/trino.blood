@@ -1,0 +1,110 @@
+namespace flowscope
+
+// Athena's external function list precedes a query. The declaration
+// uses named parameters and a quoted Lambda binding.
+priv fn cp_athena_functions(t: [Token], mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    let i: u64 = 1
+    while val_at(t, i) == "EXTERNAL" && val_at(t, i + 1) == "FUNCTION" {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        i = cp_object_name(t, i + 2, .Function, mut words)
+        i = cp_signature(t, i, "athena", mut words, true)
+        if val_at(t, i) != "RETURNS" { return }
+        words.insert(t[i].start, .Keyword)
+        i = cp_declared_type(t, i + 1, "athena", mut words)
+        if val_at(t, i) != "LAMBDA" || i + 1 >= t.len() { return }
+        words.insert(t[i].start, .Keyword)
+        i += 2
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+    cp_query_names(t[i..], "athena", mut words)
+}
+
+priv fn cp_trino_alter(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let properties = false
+    for i in 2..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        let prev = t[i - 1].upper
+        if dialect == "athena" {
+            if key == "PARTITION" && next == "(" {
+                words.insert(t[i].start, .Keyword)
+                cp_option_keys(t, i + 1, .Identifier, mut words)
+            }
+            continue
+        }
+        if key == "PROPERTIES" && prev == "SET" { properties = true }
+        else if properties && t[i].depth == 0 && next == "=" && (prev is "PROPERTIES" | ",") {
+            words.insert(t[i].start, .Protected)
+        } else if properties && prev == "=" && key == "DEFAULT" { words.insert(t[i].start, .Identifier) }
+        else if key == "EXECUTE" && t[i].depth == 0 {
+            words.insert(t[i].start, .Keyword)
+            let open = cp_object_name(t, i + 1, .Function, mut words)
+            if val_at(t, open) == "(" {
+                let end = cp_group_end(t, open)
+                for k in open + 1..end {
+                    if t[k].kind == "word" && val_at(t, k + 1) == "=>" { words.insert(t[k].start, .Protected) }
+                }
+                cp_ddl_expression(t, open + 1, end, dialect, mut words)
+            }
+        } else if key == "AUTHORIZATION" && prev == "SET" {
+            let name = if next is "USER" | "ROLE" { i + 2 } else { i + 1 }
+            cp_mark_words(t[i..name], .Keyword, mut words)
+            let _ = cp_object_name(t, name, .Identifier, mut words)
+        }
+    }
+}
+
+priv fn cp_trino_statement(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let kind = val_at(t, 1)
+    if head == "ALTER" && kind == "TABLE" { cp_trino_alter(t, dialect, mut words) }
+    if head == "USING" && kind == "EXTERNAL" && dialect == "athena" { cp_athena_functions(t, mut words) }
+    if head == "SHOW" && kind == "CREATE" && val_at(t, 2) == "FUNCTION" {
+        cp_mark_words(t[..3], .Keyword, mut words)
+        let _ = cp_object_name(t, 3, .Function, mut words)
+    } else if (head is "SET" | "RESET") && kind == "SESSION" {
+        let _ = cp_object_name(t, 2, .Protected, mut words)
+    } else if head is "PREPARE" | "EXECUTE" {
+        let end = cp_object_name(t, 1, .Identifier, mut words)
+        if val_at(t, end) == "FROM" { cp_query_names(t[end + 1..], dialect, mut words) }
+    } else if head == "ANALYZE" { let _ = cp_object_name(t, 1, .Identifier, mut words) }
+    let brackets: u64 = 0
+    for i in 0..t.len() {
+        let key = t[i].upper
+        if key == "[" { brackets += 1; continue }
+        if key == "]" && brackets > 0 { brackets -= 1; continue }
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if t[i].kind != "word" { continue }
+        if dialect == "athena" && i > 0 && (t[i - 1].kind is "number" | "string") {
+            cp_hive_interval(t, i - 1, i, dialect, mut words)
+        }
+        if prev == "." {
+            if i > 1 && (t[i - 2].text is ")" | "]") && val_at(t, cp_path_end(t, i)) != "(" {
+                let _ = cp_object_name(t, i, .Identifier, mut words)
+            }
+            continue
+        }
+        if key == "ARRAY" && next == "[" {
+            words.insert(t[i].start, .Keyword)
+        } else if dialect == "athena" && head == "CREATE" && t[i].depth == 0 &&
+            (key == "ROW" && next == "FORMAT" || key == "STORED" && next == "AS") {
+            let p = ValParser { t, sql: "", dialect, i, lint_extensions: true }
+            if (try val_hive_formats(mut p)).is_ok() { cp_mark_words(t[i..p.i], .Keyword, mut words) }
+        } else if key == "UNLOAD" && next == "(" && dialect == "athena" {
+            let end = cp_group_end(t, i + 1)
+            if end > i + 2 { cp_query_names(t[i + 2..end - 1], dialect, mut words) }
+        } else if key == "WITH" && next == "ORDINALITY" && prev == ")" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            if i + 2 < t.len() && t[i + 2].ident() && val_at(t, i + 3) == "(" && !cp_syntax_word(t, i + 2) {
+                words.insert(t[i + 2].start, .TableAlias)
+            }
+        } else if dialect == "athena" && (key is "LOCALTIME" | "LOCALTIMESTAMP") && next != "(" &&
+            !words.contains(t[i].start) {
+            words.insert(t[i].start, .Identifier)
+        } else if brackets > 0 { cp_expression_names(t, i, i + 1, dialect, mut words) }
+    }
+}

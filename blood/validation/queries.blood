@@ -4,156 +4,408 @@ namespace flowscope
 // be a subquery or a grouped join. Replaying every alternative at each
 // nesting level is exponential. Reuse failed probes only at the same
 // recursion depth and with the same enclosing grammar.
-priv fn val_query_alternative(mut p: ValParser, close: bool) fails { ValError } {
-    let probe = ValQueryProbe { start: p.i, level: p.level, connect_by: p.connect_by, close }
+priv fn val_query_alternative(mut p: ValParser, close: bool, mssql_source: bool = false) fails { ValError } {
+    let probe = ValQueryProbe { start: p.i, level: p.level, connect_by: p.connect_by, mssql_source,
+        spark_no_parameters: p.spark_no_parameters, bigquery_definition: p.bigquery_definition,
+        expression_context: p.expression_context, duck_stored_query: p.duck_stored_query, close }
     if p.failed_queries.get_cloned(probe) is .Some(error) { fail error }
     let filters = p.partial_filters.len()
-    let result = if close { try val_derived(mut p) } else { try val_query(mut p) }
+    let windows = p.duck_windows.len()
+    let streaming = p.spark_streaming
+    let result = if close { try val_derived(mut p, mssql_source) } else { try val_query(mut p) }
     let .Err(error) = result else { return }
+    p.spark_streaming = streaming
     if error.text == "recursion limit exceeded" { fail error }
     if p.i > probe.start + 2 { p.failed_queries.insert(probe, error.clone()) }
     p.i = probe.start
     p.level = probe.level
     p.connect_by = probe.connect_by
     p.partial_filters.truncate(filters)
+    p.duck_windows.truncate(windows)
     fail error
 }
 
-priv fn val_query(mut p: ValParser) fails { ValError } {
+// Ordinary read-only query inputs such as INSERT ... SELECT can lock
+// rows. Only a stored definition forbids locks throughout its subtree.
+priv fn val_bigquery_definition(mut p: ValParser, scalar: bool = false) fails { ValError } {
+    let previous = p.bigquery_definition
+    p.bigquery_definition = true
+    defer { p.bigquery_definition = previous }
+    if scalar { val_expr(mut p)? }
+    else { val_query(mut p, .ReadOnly)? }
+}
+
+// DuckDB permits DML in a nonrecursive CTE but not in a derived
+// relation. PREPARE accepts only some top-level DML statements.
+// Nested operands always start with a fresh context.
+@derive(Copy, Eq)
+priv enum ValQueryContext {
+    Ordinary, Cte, RecursiveCte, Prepared, ReadOnly, Statement,
+    MysqlGroup, MysqlCursor, MariaInsert, MssqlInsert, MssqlCursor, MssqlDerived, MssqlCtas, MssqlFunction,
+}
+
+priv fn val_query(mut p: ValParser, context: ValQueryContext = .Ordinary) fails { ValError } {
+    if p.expression_context != .Ordinary {
+        if p.expression_context is .DuckPivotKey | .DuckPivotNonconstant {
+            fail val_expected(p, "a pivot key without a subquery")
+        }
+        if p.dialect == "oracle" { fail val_expected(p, "an expression without a subquery") }
+        fail val_expected(p, "a column expression without a subquery")
+    }
+    let table = p.click_table
+    p.click_table = false
+    let output = p.mysql_output
+    let mssql_output = p.mssql_output
+    let oracle_as_of = p.oracle_as_of
+    p.oracle_as_of = false
+    // Both entry points of val_query_alternative reset predicate
+    // syntax here, so the enclosing predicate cannot affect its cache.
+    let predicate = p.lint_predicate
+    p.lint_predicate = false
+    defer {
+        p.lint_predicate = predicate
+        p.oracle_as_of = oracle_as_of
+        p.click_table = table
+        p.mysql_output = output
+        p.mssql_output = mssql_output
+    }
+    if p.dialect is "mysql" | "mariadb" {
+        if output == .Procedure { fail val_expected(p, "a procedure argument without a subquery") }
+        p.mysql_output = val_mysql_output_scope(p, context)
+    }
     val_enter(mut p)?
-    if val_take(mut p, "WITH") {
-        let _ = val_take(mut p, "RECURSIVE")
-        loop {
-            val_ident(mut p)?
-            val_alias_columns(mut p)?
-            val_need(mut p, "AS")?
-            if p.dialect == "postgres" && !val_take(mut p, "MATERIALIZED") {
-                let _ = val_pair(mut p, "NOT", "MATERIALIZED")
-            }
-            val_need(mut p, "(")?
-            val_query(mut p)?
-            val_need(mut p, ")")?
-            if val_take(mut p, "FROM") { val_ident(mut p)? }
-            if !val_take(mut p, ",") { break }
-            if p.dialect == "duckdb" && val_list_end(p) { break }
+    let start = p.i
+    // ClickHouse recognizes EXPLAIN and VALUES as complete parenthesized
+    // subqueries. EXISTS expects a SELECT directly and can wrap one of
+    // these subqueries in another pair of parentheses.
+    if p.dialect == "clickhouse" && start > 0 && p.t[start - 1].text == "(" &&
+        !(start > 1 && p.t[start - 2].word("EXISTS")) &&
+        (val_matches(p, "EXPLAIN") || val_matches(p, "VALUES") && !p.lint_extensions) {
+        if val_take(mut p, "VALUES") {
+            if !val_matches(p, "(") { fail val_expected(p, "(") }
+            val_expr_list(mut p)?
+            if !val_matches(p, ")") { fail val_expected(p, ")") }
+        } else { val_click_explain(mut p, true)? }
+        p.level -= 1
+        return
+    }
+    // Spark has two FROM-first productions. Only a statement can
+    // contain INSERT bodies. A view, CTE or subquery must return rows.
+    let read_only = (context is .ReadOnly | .MariaInsert) || val_in_family(p, "databricks") &&
+        (context != .Ordinary || start < p.t.len() && p.t[start].depth > 0)
+    let mssql = val_in_family(p, "mssql") && !p.lint_extensions
+    if mssql && (!(context is .Statement | .MssqlInsert | .MssqlDerived) || mssql_output != .Available) {
+        p.mssql_output = .Forbidden
+    }
+    let with_clause = val_take(mut p, "WITH")
+    if with_clause {
+        // Fabric permits nested WITH in a CTE definition. A derived
+        // table or scalar subquery still starts with a SELECT term.
+        if mssql && ((context is .MssqlInsert | .MssqlDerived) ||
+            context == .Cte && p.dialect != "fabric" || context == .Ordinary && p.t[start].depth > 0) {
+            fail val_expected(p, "a SELECT without a nested WITH")
+        }
+        if val_snow_procedure(p) {
+            let name = p.i
+            let _ = val_cte_item(mut p, false)?
+            val_need(mut p, "CALL")?
+            if val_key(p) != p.t[name].upper { fail val_expected(p, "the anonymous procedure name") }
+            p.i += 1
+            val_arguments(mut p)?
+            p.level -= 1
+            return
+        }
+        val_with_items(mut p)?
+        if p.dialect == "clickhouse" && !(val_key(p) is "SELECT" | "FROM" | "INSERT") {
+            fail val_expected(p, "SELECT or FROM after WITH")
+        }
+        // SQLGlot can attach the outer CTE list to a CREATE TABLE AS
+        // statement. A derived query, INSERT source or CTAS body must
+        // still begin with a query, even at the same parenthesis depth.
+        if p.dialect == "generic" && p.t[start].depth == 0 &&
+            (start == 0 || p.t[start - 1].text == ";") && val_pair(mut p, "CREATE", "TABLE") {
+            if !val_create_table_head(mut p)? { fail val_expected(p, "AS and a query after CREATE TABLE") }
+            if val_take(mut p, "WITH") { val_with_items(mut p)? }
+            if !val_query_statement(val_key(p), p.dialect) { fail val_expected(p, "a query after CREATE TABLE AS") }
         }
     }
     match val_key(p) {
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" => val_dml(mut p)?,
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "MERGE" if p.dialect == "sqlite" => {
+            if !with_clause || context != .Ordinary || val_matches(p, "MERGE") || !val_sqlite_with_statement(p, start) {
+                fail val_expected(p, "a SELECT query")
+            }
+            val_dml(mut p)?
+        },
+        "VALUES" if mssql && context == .MssqlDerived => val_mssql_derived_values(mut p)?,
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" if mssql && context == .MssqlDerived =>
+            val_mssql_derived_dml(mut p)?,
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
+            // Only a statement can attach a ClickHouse WITH list to
+            // INSERT. A derived query and a CTE must both return rows.
+            // GoogleSQL puts the WITH clause on the input query, after
+            // INSERT's target. Only SQLFluff also permits WITH before DML.
+            if read_only || mssql && (context != .Statement || !with_clause) ||
+                p.dialect == "trino" || p.dialect == "bigquery" && !(with_clause && p.lint_extensions) ||
+                (p.dialect is "mysql" | "mariadb") &&
+                !(with_clause && context == .Statement && (p.dialect == "mysql" && (val_key(p) is "UPDATE" | "DELETE") ||
+                    p.lint_extensions && !val_matches(p, "MERGE"))) ||
+                p.dialect == "clickhouse" &&
+                (!with_clause || context != .Statement || !val_matches(p, "INSERT") || val_at(p.t, start + 1) == "RECURSIVE") {
+                fail val_expected(p, "a SELECT query")
+            }
+            if p.dialect == "duckdb" {
+                if context == .Prepared && val_matches(p, "MERGE") { fail val_expected(p, "preparable statement") }
+                if context == .RecursiveCte { fail val_expected(p, "a SELECT in a recursive CTE") }
+                if context == .Cte && val_matches(p, "MERGE") {
+                    fail val_expected(p, "a SELECT, INSERT, UPDATE, DELETE or COPY TO in a CTE")
+                }
+                if context == .Ordinary && (!with_clause || p.t[p.i].depth > 0) {
+                    fail val_expected(p, "a SELECT query")
+                }
+            }
+            val_dml(mut p, with_clause)?
+        },
+        _ if mssql => val_mssql_query_set(mut p, context, context == .Statement)?,
         _ => {
-            let _ = val_set_body(mut p)?
-            val_query_tail(mut p)?
+            let first = p.i
+            // Only a direct MariaDB CTAS or INSERT input can open with
+            // singular VALUE. WITH restores the ordinary query grammar.
+            // SQL Server gives only the first operand of the outer
+            // statement a destination, including through parentheses.
+            let operand_input = if val_in_family(p, "mssql") { context != .Statement }
+                else { read_only && !(with_clause && p.dialect == "mariadb") }
+            let root = val_set_body(mut p, operand_input, context == .MariaInsert)?
+            // Only the UNION at the root of the recursive definition is
+            // restricted. A parenthesized term can order or limit itself.
+            if p.dialect == "duckdb" && context == .RecursiveCte && root != first && p.t[root].word("UNION") &&
+                (val_key(p) is "ORDER" | "LIMIT" | "OFFSET" | "FETCH") {
+                fail val_expected(p, "a recursive UNION without ORDER BY or a row limit")
+            }
+            if root != first && val_matches(p, "OFFSET") && val_lint_duck_query(p, p.i + 1) {
+                fail val_expected(p, "a scalar offset after a set operation")
+            }
+            if p.dialect == "duckdb" && with_clause && root == first && val_duck_metadata(p.t, first, p.i) {
+                fail val_expected(p, "a SELECT around a metadata query after WITH")
+            }
+            // In lint mode SQLFluff can attach ORDER BY to a TOP branch.
+            if root == first && val_in_family(p, "mssql") && val_matches(p, "OFFSET") {
+                fail val_expected(p, "ORDER BY without TOP before OFFSET")
+            }
+            let windows = p.duck_windows.len()
+            if p.dialect == "sparksql" { val_spark_organization(mut p)? }
+            else if p.dialect == "bigquery" && val_at(p.t, first) == "FROM" {
+                // A FROM query accepts a lock and pipe operators. To
+                // order, limit or combine it directly, group it first.
+                let _ = val_query_for(mut p)?
+            } else if p.dialect is "redshift" | "snowflake" {
+                // TOP belongs to a SELECT, while LIMIT following a set
+                // operation or grouped query applies to the whole result.
+                let direct = root == first && val_at(p.t, first) == "SELECT"
+                let modifier = first + 1
+                if p.dialect == "snowflake" && (val_at(p.t, modifier) is "ALL" | "DISTINCT") { modifier += 1 }
+                let head = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: modifier }
+                let top = direct && val_select_top(head)
+                val_query_tail(mut p, context, top)?
+                if p.dialect == "snowflake" && val_matches(p, "FOR") {
+                    val_snow_for_update(mut p, first, direct && context == .Statement)?
+                }
+            } else if p.dialect == "oracle" { val_oracle_query_tail(mut p, .Some(root))? }
+            else if context == .MssqlCursor { val_query_tail(mut p, context)? }
+            else if p.dialect != "clickhouse" && !val_lint_duck_set_filter(p, first) { val_query_tail(mut p)? }
+            // A set's ORDER BY cannot inherit an operand's WINDOW clause.
+            if p.duck_windows.len() > windows { val_duck_windows(mut p, windows)? }
+            // ClickHouse attaches ORDER BY and LIMIT to individual set
+            // operands, but a pipe transforms the completed set.
+            if p.dialect is "generic" | "bigquery" | "clickhouse" {
+                while val_take(mut p, "|>") { val_pipe_operator(mut p)? }
+            }
+            if p.dialect == "clickhouse" && !read_only && p.t[start].depth == 0 {
+                val_click_output(mut p)?
+            }
         },
     }
+    // A grouped set operand shares its output with the surrounding
+    // statement. Propagate only a successfully consumed target.
+    if context == .MysqlGroup && p.mysql_output == .Used { output = .Used }
     p.level -= 1
 }
 
 // Return the first operand's index for a plain query, otherwise the
 // rightmost set operator with the weakest binding power.
-priv fn val_set_body(mut p: ValParser) -> u64 fails { ValError } {
+priv fn val_set_body(mut p: ValParser, read_only: bool = false, maria_insert: bool = false) -> u64 fails { ValError } {
     let first = p.i
     let root = first
-    val_set_operand(mut p)?
-    while val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" {
-        if root == first || val_key(p) != "INTERSECT" { root = p.i }
-        p.i += 1
-        if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
-        let _ = val_pair(mut p, "BY", "NAME")
-        val_set_operand(mut p)?
+    let windows = p.duck_windows.len()
+    // Only the first direct VALUE(S) list of a MariaDB INSERT or
+    // REPLACE can request default rows. Nested queries and subsequent
+    // operands use the ordinary table value constructor grammar.
+    val_set_operand(mut p, read_only, maria_insert)?
+    // In SQLFluff Oracle, ORDER BY can apply to the complete set
+    // expression, but a bare VALUE list has no ordering clause.
+    if p.dialect == "oracle" && p.lint_extensions && (p.t[first].upper is "VALUE" | "VALUES") &&
+        val_matches(p, "ORDER") { fail val_expected(p, "a set operation before ORDER BY") }
+    if p.dialect == "bigquery" && p.t[first].word("FROM") { return first }
+    if p.duck_windows.len() > windows { val_duck_windows(mut p, windows)? }
+    // The next set operator belongs to the surrounding SELECT, not
+    // to the unparenthesized argument of LIMIT, OFFSET or QUALIFY.
+    if val_lint_duck_query(p, first) { return first }
+    loop {
+        // Spark combines pipe operators and set operators in one query
+        // term. A final ORDER BY or LIMIT still belongs to the result.
+        if val_in_family(p, "databricks") && val_pipe_start(p.t, p.i, p.dialect) {
+            p.i += 1
+            val_pipe_operator(mut p)?
+            continue
+        }
+        let .Some(op) = val_set_operator(mut p)? else { break }
+        if p.dialect is "mysql" | "mariadb" {
+            if p.t[op].word("MINUS") && (p.t[first].word("TABLE") || val_matches(p, "TABLE")) {
+                fail val_expected(p, "SELECT or VALUES on either side of MINUS")
+            }
+            if p.mysql_output == .Used { fail val_expected(p, "INTO only in the final query block") }
+            if p.mysql_output == .Statement { p.mysql_output = .Compound }
+            else if p.mysql_output == .Cursor { p.mysql_output = .Forbidden }
+        }
+        if root == first || p.dialect == "sqlite" || !p.t[op].word("INTERSECT") { root = op }
+        if p.dialect == "clickhouse" && val_take(mut p, "WITH") {
+            val_with_items(mut p)?
+            if !(val_key(p) is "SELECT" | "FROM") { fail val_expected(p, "SELECT or FROM after WITH") }
+        }
+        if p.dialect == "bigquery" {
+            if p.i == op + 1 { fail val_expected(p, "ALL or DISTINCT after a set operator") }
+            if val_matches(p, "FROM") { fail val_expected(p, "parentheses around a FROM query after a set operation") }
+            // The lint-only VALUE(S) operand follows SQLFluff's narrower
+            // set grammar. GoogleSQL also parses ordinary INTERSECT ALL
+            // and EXCEPT ALL queries.
+            if p.lint_extensions && !p.t[op].word("UNION") && val_at(p.t, op + 1) == "ALL" &&
+                (val_bigquery_values_operand(p.t, first) || val_bigquery_values_operand(p.t, p.i)) {
+                fail val_expected(p, "DISTINCT before a VALUES set operand")
+            }
+        }
+        val_set_operand(mut p, dialect_family(p.dialect) is "databricks" | "mssql" | "oracle")?
+        if p.duck_windows.len() > windows { val_duck_windows(mut p, windows)? }
     }
     root
 }
 
-priv fn val_set_operand(mut p: ValParser) fails { ValError } {
-    let from_first = val_key(p) == "FROM" &&
-        (p.dialect == "generic" || p.dialect == "duckdb" || p.dialect == "clickhouse")
-    if from_first {
-        p.i += 1
-        val_tables(mut p)?
-        if val_key(p) != "SELECT" { return }
-    }
-    if val_take(mut p, "SELECT") {
-        val_select(mut p, from_first)?
-    } else if val_take(mut p, "(") {
-        val_query(mut p)?
-        val_need(mut p, ")")?
-    } else if val_take(mut p, "VALUES") || val_take(mut p, "VALUE") {
-        val_values(mut p)?
-    } else if val_take(mut p, "TABLE") {
-        val_table_operand(mut p)?
-    } else {
-        fail val_expected(p, "SELECT, VALUES, or a subquery in the query body")
-    }
-}
-
-// sqlparser's TABLE set operand reads a fixed name / dot / name triple.
-// Even an unqualified table consumes the two lookahead tokens when present.
-priv fn val_table_operand(mut p: ValParser) fails { ValError } {
-    let qualified = val_next(p) == "."
-    if !val_kind(p, "word") && !val_kind(p, "quoted") {
-        fail val_expected(p, if qualified { "Schema name" } else { "Table name" })
-    }
-    if qualified {
-        p.i += 2
-        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "Table name") }
-        p.i += 1
-    } else { p.i = std.num.min(p.i + 3, p.t.len()) }
-}
-
-priv fn val_values(mut p: ValParser) fails { ValError } {
-    loop {
-        let _ = val_take(mut p, "ROW")
-        val_need(mut p, "(")?
-        if p.dialect != "mysql" || val_key(p) != ")" { val_expr_list(mut p)? }
-        val_need(mut p, ")")?
-        if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
-    }
-}
-
 priv fn val_top(mut p: ValParser) fails { ValError } {
     if !val_take(mut p, "TOP") { return }
+    if val_in_family(p, "mssql") {
+        let select = p.i < 2 || (p.t[p.i - 2].upper is "SELECT" | "ALL" | "DISTINCT")
+        let _ = val_mssql_top(mut p, select)?
+        return
+    }
+    if p.dialect == "clickhouse" { val_click_top(mut p)?; return }
+    // Keep projection recovery available while a parenthesized TOP is
+    // being edited. Native Redshift requires a plain row count.
+    if p.dialect == "redshift" && !(p.editing && val_matches(p, "(")) {
+        val_redshift_count(mut p, true)?
+        return
+    }
+    if p.dialect == "snowflake" {
+        let grouped = val_take(mut p, "(")
+        val_snow_count(mut p, true)?
+        if grouped { val_need(mut p, ")")? }
+        return
+    }
     if val_take(mut p, "(") {
-        val_expr(mut p)?
+        if p.dialect == "teradata" && p.lint_extensions { val_expr_list(mut p)? }
+        else { val_expr(mut p)? }
         val_need(mut p, ")")?
+    } else if p.dialect == "teradata" && p.lint_extensions && (!val_kind(p, "number") || p.t[p.i].text.contains(".")) {
+        if val_reserved(p, false) || (val_key(p) is "AS" | "ALL" | "DISTINCT" | "PERCENT" | "WITH") {
+            fail val_expected(p, "a TOP expression")
+        }
+        if (val_key(p) is "+" | "-") && (p.i + 1 >= p.t.len() || p.t[p.i + 1].kind != "number") {
+            fail val_expected(p, "a signed TOP count")
+        }
+        val_lint_top_count(mut p)?
+        if val_matches(p, "AS") { fail val_expected(p, "a projection after TOP") }
+    } else if p.dialect == "teradata" && val_kind(p, "number") && p.t[p.i].text.contains(".") {
+        p.i += 1
+        val_need(mut p, "PERCENT")?
+        let _ = val_pair(mut p, "WITH", "TIES")
+        return
     } else { val_uint(mut p)? }
     let _ = val_take(mut p, "PERCENT")
     let _ = val_pair(mut p, "WITH", "TIES")
 }
 
+// A bare ALL can be a Trino column name. If another projection
+// cannot follow, leave it for the expression and its optional alias.
+priv fn val_trino_all_name(t: [Token], i: u64) -> bool {
+    val_at(t, i) == "ALL" && (val_trino_query_suffix(t, i + 1) ||
+        (val_at(t, i + 1) is "" | ";" | ")" | "," | "." | "[" | "AS" |
+            "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "UNION" | "INTERSECT" | "EXCEPT"))
+}
+
 priv fn val_distinct(mut p: ValParser) fails { ValError } {
-    if val_key(p) == "DISTINCT" && val_next(p) == "ALL" {
+    if p.dialect == "sparksql" {
+        if !val_spark_quantifier_name(p.t, p.i) && (val_key(p) is "ALL" | "DISTINCT") { p.i += 1 }
+        return
+    }
+    if p.dialect == "trino" {
+        // ALL after DISTINCT is a name, including in ALL+1.
+        if !val_trino_all_name(p.t, p.i) && !val_take(mut p, "DISTINCT") { let _ = val_take(mut p, "ALL") }
+        return
+    }
+    if val_has_pair(p, "DISTINCT", "ALL") {
         fail val_error(p, "Cannot specify DISTINCT then ALL")
     }
-    if val_key(p) == "ALL" && val_next(p) == "DISTINCT" {
+    if val_has_pair(p, "ALL", "DISTINCT") {
         fail val_error(p, "Cannot specify ALL then DISTINCT")
     }
+    if val_next_is(p, ".") { return }
     if val_take(mut p, "ALL") { return }
-    if val_take(mut p, "DISTINCT") && val_take(mut p, "ON") {
+    if val_take(mut p, "DISTINCT") && !(p.dialect is "sqlite" | "bigquery" | "mssql" | "fabric") &&
+        !val_lint_on_call(p) && val_take(mut p, "ON") {
         val_need(mut p, "(")?
-        if val_key(p) != ")" { val_expr_list(mut p)? }
+        if !val_matches(p, ")") || (p.dialect is "postgres" | "duckdb") { val_expr_list(mut p)? }
         val_need(mut p, ")")?
+    }
+}
+
+// WITH (name AS expression, ...) starts a scalar expression. A modifier
+// instead names the operation and can supply query-local OPTIONS.
+priv fn val_bigquery_modifier(mut p: ValParser) fails { ValError } {
+    if val_next_is(p, "(") || !val_take(mut p, "WITH") { return }
+    val_bigquery_identifier(mut p)?
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+}
+
+// A SELECT pipe uses the same output modifiers as a regular SELECT,
+// without introducing its own FROM or INTO clause.
+priv fn val_bigquery_output(mut p: ValParser, pipe: bool = false) fails { ValError } {
+    let _ = val_bigquery_hint(mut p)?
+    val_bigquery_modifier(mut p)?
+    val_distinct(mut p)?
+    if val_take(mut p, "AS") && !val_take(mut p, "STRUCT") {
+        // AS VALUE is the single-component mode. Other paths name an
+        // output type. Preserve the SELECT pipe diagnostic for AS ROW.
+        if !val_bigquery_identifier_at(p) || pipe && val_matches(p, "ROW") && !val_next_is(p, ".") {
+            fail val_expected(p, "VALUE or STRUCT")
+        }
+        val_bigquery_path(mut p)?
     }
 }
 
 // The cursor starts immediately after SELECT. The extractor uses the same
 // grammar to locate FROM without guessing where the projection ends.
-priv fn val_select_head(mut p: ValParser) fails { ValError } {
-    if p.dialect == "bigquery" {
-        if (val_key(p) == "ALL" || val_key(p) == "DISTINCT") && val_next(p) == "AS" &&
-            (val_at(p.t, p.i + 2) == "VALUE" || val_at(p.t, p.i + 2) == "STRUCT") {
-            p.i += 1
-        }
-        if val_take(mut p, "AS") && !val_take(mut p, "STRUCT") && !val_take(mut p, "VALUE") {
-            fail val_expected(p, "VALUE or STRUCT")
-        }
-    }
+priv fn val_select_head(mut p: ValParser, read_only: bool = false) -> ValSelectMode fails { ValError } {
+    let projection = p.i
     let distinct = false
-    if p.dialect == "mysql" {
+    let pg_distinct = p.dialect == "postgres" && val_matches(p, "DISTINCT")
+    if p.dialect == "bigquery" {
+        val_bigquery_output(mut p)?
+        distinct = true
+    } else if p.dialect is "mysql" | "mariadb" {
+        val_mysql_select_modifiers(mut p)?
+        distinct = true
+    } else if val_in_family(p, "mysql") {
         loop {
             match val_key(p) {
                 "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
-                "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" => p.i += 1,
+                "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CACHE" | "SQL_CALC_FOUND_ROWS" => p.i += 1,
                 "ALL" | "DISTINCT" | "DISTINCTROW" => {
                     if distinct {
                         fail val_expected(p, "HIGH_PRIORITY, STRAIGHT_JOIN, or other MySQL select modifier")
@@ -165,84 +417,233 @@ priv fn val_select_head(mut p: ValParser) fails { ValError } {
             }
         }
     }
-    if p.dialect == "redshift" { val_top(mut p)? }
-    if !distinct { val_distinct(mut p)? }
-    if p.dialect != "redshift" { val_top(mut p)? }
-    if val_key(p) != "FROM" || (p.dialect != "generic" && p.dialect != "postgres") {
-        val_projection(mut p)?
+    if p.dialect == "redshift" && val_select_top(p) { val_top(mut p)? }
+    let mssql = val_in_family(p, "mssql")
+    if mssql && p.lint_extensions {
+        let _ = val_mssql_lint_modifiers(mut p)?
+        distinct = true
     }
+    if !distinct && !(p.dialect == "oracle" && val_take(mut p, "UNIQUE")) { val_distinct(mut p)? }
+    let approximate = false
+    let top = false
+    let ties = false
+    if mssql {
+        if val_take(mut p, "TOP") {
+            approximate = val_mssql_top(mut p)?
+            ties = p.t[p.i - 1].word("TIES")
+        }
+        if val_key(p) is "ALL" | "DISTINCT" | "TOP" { fail val_expected(p, "a SELECT expression") }
+    } else if val_lint_top_literal(p) { p.i += 1 }
+    else if !(p.dialect is "redshift" | "postgres") && val_select_top(p) {
+        val_top(mut p)?
+        top = p.dialect == "clickhouse"
+        ties = top && p.t[p.i - 1].word("TIES")
+    }
+    if p.dialect == "teradata" && val_take(mut p, "NORMALIZE") && val_take(mut p, "ON") {
+        let meets = val_take(mut p, "MEETS")
+        if !meets { val_need(mut p, "OVERLAPS")? }
+        if val_take(mut p, "OR") { val_need(mut p, val_choice(meets, "OVERLAPS", "MEETS"))? }
+    }
+    // Redshift procedural SELECT can put the target variables before
+    // the result expressions. A second INTO would be ambiguous.
+    let early_into = p.dialect == "redshift" && val_take(mut p, "INTO")
+    if early_into {
+        val_into_targets(mut p)?
+        if val_reserved(p, false) { fail val_expected(p, "an expression after the INTO target") }
+    }
+    if val_transform_start(p) {
+        if p.dialect == "sparksql" && p.i > 0 && (p.t[p.i - 1].upper is "DISTINCT" | "ALL") {
+            fail val_expected(p, "TRANSFORM without a select quantifier")
+        }
+        let _ = val_query_transform(mut p)?
+    }
+    else if !(p.dialect == "exasol" && val_invalid_key_start(p)) &&
+        (pg_distinct || !val_empty_projection(p)) { val_projection(mut p, true)? }
     if p.dialect == "redshift" && val_take(mut p, "EXCLUDE") {
-        if val_key(p) == "(" { val_names(mut p)? } else { val_ident(mut p)? }
+        let group = val_take(mut p, "(")
+        loop {
+            if val_reserved(p, false) { fail val_expected(p, "a column to exclude") }
+            val_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        if group { val_need(mut p, ")")? }
     }
-    if val_take(mut p, "INTO") {
-        if !val_take(mut p, "TEMP") { let _ = val_take(mut p, "TEMPORARY") }
-        let _ = val_take(mut p, "UNLOGGED")
-        let _ = val_take(mut p, "TABLE")
-        val_name(mut p)?
+    let key = if p.dialect == "exasol" { val_invalid_key(mut p)? }
+        else if approximate { ValSelectMode.Approximate }
+        else if ties { ValSelectMode.Ties }
+        else if top { ValSelectMode.Top } else { ValSelectMode.None }
+    let bulk = p.dialect == "oracle" && val_pair(mut p, "BULK", "COLLECT")
+    // ClickHouse only supports INTO OUTFILE after the complete query.
+    if bulk || val_matches(p, "INTO") && p.dialect != "clickhouse" &&
+        !(p.dialect == "mariadb" && p.mysql_output == .Compound) {
+        // A PL/SQL query can assign to variables. A reference model,
+        // cursor expression or nested query must return its rows.
+        let oracle_input = p.dialect == "oracle" && (read_only || p.i < p.t.len() && p.t[p.i].depth > 0)
+        if (p.dialect is "duckdb" | "trino" | "sqlite" | "sparksql" | "bigquery") ||
+            oracle_input && !val_lint_oracle_into(p, projection, bulk) ||
+            read_only && val_in_family(p, "mssql") {
+            fail val_expected(p, "a SELECT without INTO")
+        }
+        if early_into { fail val_expected(p, "a single INTO clause") }
+        if p.dialect is "mysql" | "mariadb" { val_mysql_claim_output(mut p)? }
+        val_need(mut p, "INTO")?
+        if val_in_family(p, "mssql") { let _ = val_mssql_into(mut p)? }
+        else if oracle_input { val_lint_oracle_targets(mut p, bulk, projection)? }
+        else if dialect_family(p.dialect) is "mysql" | "oracle" | "snowflake" | "db2" {
+            val_into_targets(mut p)?
+        } else {
+            val_into_table_prefix(mut p)
+            if val_reserved_relation(p) || val_matches(p, "FROM") && !val_next_is(p, ".") &&
+                (p.dialect is "ansi" | "databricks" | "soql" | "teradata") {
+                fail val_expected(p, "a relation name")
+            }
+            val_name(mut p)?
+        }
     }
+    key
 }
 
-priv fn val_select(mut p: ValParser, from_first: bool) fails { ValError } {
-    val_select_head(mut p)?
-    if !from_first && val_take(mut p, "FROM") { val_tables(mut p)? }
+priv fn val_select(mut p: ValParser, from_first: bool, read_only: bool = false, subquery: bool = false) fails { ValError } {
+    let _ = val_select_body(mut p, from_first, read_only, subquery)?
+}
+
+priv fn val_select_body(mut p: ValParser, from_first: bool, read_only: bool, subquery: bool = false) -> ValSelectMode fails { ValError } {
+    let script = p.dialect == "sparksql" && val_transform_start(p)
+    let key = val_select_head(mut p, read_only)?
+    if !from_first && val_take(mut p, "FROM") {
+        // A bare DUAL stands for an empty FROM clause, while dual.t
+        // is an ordinary schema-qualified table.
+        if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions && !val_mysql_qualifier(p) && val_matches(p, "DUAL") {
+            p.i += 1
+        } else { val_tables(mut p)? }
+    } else if key is .Unique | .Foreign { fail val_expected(p, "FROM") }
+    if key == .Foreign {
+        val_need(mut p, "REFERENCING")?
+        val_name(mut p)?
+        if val_matches(p, "(") { val_names(mut p)? }
+    }
+    val_lateral_views(mut p)?
+    val_select_clauses(mut p, script)?
+    if subquery && key == .Ties && !(val_has_pair(p, "ORDER", "BY")) {
+        fail val_expected(p, "ORDER BY after TOP WITH TIES")
+    }
+    if key == .Approximate && !(val_has_pair(p, "ORDER", "BY")) {
+        fail val_expected(p, "ORDER BY after TOP WITH APPROXIMATE")
+    }
+    key
+}
+
+priv fn val_lateral_views(mut p: ValParser) fails { ValError } {
+    if p.dialect is "trino" | "sqlite" | "mysql" | "mariadb" { return }
     while val_pair(mut p, "LATERAL", "VIEW") {
         let _ = val_take(mut p, "OUTER")
         val_expr(mut p)?
-        val_name(mut p)?
-        loop {
-            if val_take(mut p, "AS") {
-                if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
-                p.i += 1
-            } else if val_ident_at(p) && !(val_key(p) is "WHERE" | "GROUP" | "CLUSTER" | "HAVING" | "LATERAL") {
-                p.i += 1
+        if !val_matches(p, "AS") && !(p.dialect == "generic" && val_list_end(p)) {
+            if p.dialect == "sparksql" { val_spark_static_identifier(mut p)? } else { val_name(mut p)? }
+        }
+        let lateral_alias = val_in_family(p, "databricks") &&
+            val_matches(p, "LATERAL") && !val_next_is(p, "VIEW")
+        if val_take(mut p, "AS") || lateral_alias || val_ident_at(p) && !val_reserved(p, true) {
+            if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+            loop {
+                if p.dialect == "sparksql" { val_spark_static_identifier(mut p)? } else { val_ident(mut p)? }
+                if !val_take(mut p, ",") || p.dialect == "duckdb" && val_list_end(p) { break }
             }
-            if !val_take(mut p, ",") { break }
-            if p.dialect == "duckdb" && val_list_end(p) { break }
         }
     }
-    if (p.dialect == "clickhouse" || p.dialect == "generic") &&
-        val_take(mut p, "PREWHERE") { val_expr(mut p)? }
-    if val_take(mut p, "WHERE") { val_expr(mut p)? }
-    while val_key(p) == "START" || val_key(p) == "CONNECT" {
+}
+
+priv fn val_select_clauses(mut p: ValParser, script: bool = false) fails { ValError } {
+    if p.dialect == "clickhouse" { val_click_select_clauses(mut p)?; return }
+    if p.dialect == "generic" && val_take(mut p, "PREWHERE") { val_expr(mut p)? }
+    if val_take(mut p, "WHERE") && !val_lint_duck_argument(mut p)? { val_search_condition(mut p, true)? }
+    let mssql = val_in_family(p, "mssql")
+    let window_last = mssql || (p.dialect is "trino" | "sqlite" | "mysql" | "mariadb")
+    let started = false
+    let connected = false
+    while !window_last && !(p.dialect is "sparksql" | "duckdb") && (val_key(p) is "START" | "CONNECT") {
         if val_pair(mut p, "START", "WITH") {
+            if started { fail val_expected(p, "a single START WITH") }
+            started = true
             val_expr(mut p)?
             continue
         }
         if !val_pair(mut p, "CONNECT", "BY") { break }
+        if connected { fail val_expected(p, "a single CONNECT BY") }
+        connected = true
         let previous = p.connect_by
         p.connect_by = true
         let _ = val_take(mut p, "NOCYCLE")
         val_expr_list(mut p)?
         p.connect_by = previous
     }
-    if val_pair(mut p, "GROUP", "BY") { val_group_by(mut p)? }
+    if p.dialect == "exasol" && val_take(mut p, "PREFERRING") { val_preferring(mut p)? }
+    if val_hinted_by(mut p, "GROUP")? { val_group_by(mut p)? }
+    let spark = dialect_family(p.dialect) is "databricks" | "hive"
+    let start = p.i
+    if !spark && !window_last && p.dialect != "duckdb" { val_distribute(mut p)? }
+    let distributed = p.i != start
+    if val_take(mut p, "HAVING") && !val_lint_duck_argument(mut p)? { val_search_condition(mut p)? }
+    if val_oracle_model_start(p) {
+        val_oracle_model(mut p, { _, _ => () }, { _, _, _ => () }, { _ => () }, { _, _ => () })?
+        if val_take(mut p, "QUALIFY") { val_expr(mut p)? }
+        return
+    }
+    if mssql && val_mssql_clause_start(p, false) { fail val_expected(p, "WINDOW") }
+    let window_first = val_take(mut p, "WINDOW")
+    if window_first { val_windows(mut p)? }
+    if window_last || script {
+        if mssql && p.lint_extensions && val_take(mut p, "QUALIFY") { val_expr(mut p)? }
+        return
+    }
+    if val_take(mut p, "QUALIFY") && !val_lint_duck_argument(mut p)? { val_expr(mut p)? }
+    if p.dialect == "sparksql" { return }
+    if !window_first && p.dialect != "duckdb" && val_take(mut p, "WINDOW") { val_windows(mut p)? }
+    if spark || p.dialect == "generic" && !distributed { val_distribute(mut p)? }
+}
+
+priv fn val_distribute(mut p: ValParser) fails { ValError } {
     if val_pair(mut p, "CLUSTER", "BY") { val_expr_list(mut p)? }
     if val_pair(mut p, "DISTRIBUTE", "BY") { val_expr_list(mut p)? }
     if val_pair(mut p, "SORT", "BY") { val_order_list(mut p)? }
-    if val_take(mut p, "HAVING") { val_expr(mut p)? }
-    let window_first = val_take(mut p, "WINDOW")
-    if window_first { val_windows(mut p)? }
-    if val_take(mut p, "QUALIFY") { val_expr(mut p)? }
-    if !window_first && val_take(mut p, "WINDOW") { val_windows(mut p)? }
 }
 
 priv fn val_group_by(mut p: ValParser) fails { ValError } {
-    let grouping = p.dialect is "generic" | "bigquery" | "clickhouse" | "databricks" |
-        "duckdb" | "oracle" | "postgres" | "snowflake"
-    if !val_take(mut p, "ALL") {
+    // SQLite's expression grammar already excludes unquoted ALL and
+    // DISTINCT. Neither is a grouping modifier.
+    if p.dialect == "sqlite" { val_expr_list(mut p)?; return }
+    if p.dialect == "clickhouse" { val_click_group(mut p, true)?; return }
+    if p.dialect == "sparksql" { val_spark_group_by(mut p)?; return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_group_by(mut p)?; return }
+    if val_in_family(p, "mssql") && !p.lint_extensions { val_mssql_group_by(mut p)?; return }
+    let grouping = dialect_family(p.dialect) is "generic" | "bigquery" | "databricks" |
+        "duckdb" | "oracle" | "postgres" | "snowflake" | "trino" | "mssql" | "exasol" | "redshift" |
+        "db2" | "flink" | "vertica" | "teradata"
+    let all = !(p.dialect == "trino" && val_trino_all_name(p.t, p.i)) && val_take(mut p, "ALL")
+    let modifier = dialect_family(p.dialect) is "postgres" | "trino"
+    let sets = false
+    if !all || modifier || val_in_family(p, "mssql") ||
+        p.dialect == "generic" && !val_list_end(p) && !val_reserved(p, true) {
+        if !all && modifier { let _ = val_take(mut p, "DISTINCT") }
+        let count: u64 = 1
         loop {
             if grouping && val_pair(mut p, "GROUPING", "SETS") {
-                val_group_tuples(mut p, true)?
-            } else if grouping && (val_take(mut p, "CUBE") || val_take(mut p, "ROLLUP")) {
-                val_group_tuples(mut p, false)?
-            } else if !grouping || !val_pair(mut p, "(", ")") {
+                sets = true
+                count *= val_group_tuples(mut p, true)?
+            } else if grouping && val_next_is(p, "(") && (val_take(mut p, "CUBE") || val_take(mut p, "ROLLUP")) {
+                count *= val_group_tuples(mut p, false)?
+            } else if !(p.dialect == "trino" && val_take(mut p, "AUTO")) && (!grouping || !val_pair(mut p, "(", ")")) {
                 val_expr(mut p)?
             }
+            if count > 65535 { fail val_error(p, "Maximum grouping set count of 65535 exceeded") }
             if !val_take(mut p, ",") { break }
             if p.dialect == "duckdb" && val_list_end(p) { break }
         }
     }
-    if p.dialect is "generic" | "databricks" | "clickhouse" | "hive" {
+    if val_in_family(p, "mysql") { let _ = val_pair(mut p, "WITH", "ROLLUP") }
+    else if val_in_family(p, "mssql") && val_matches(p, "WITH") && (val_next(p) is "ROLLUP" | "CUBE") {
+        p.i += 2
+    } else if dialect_family(p.dialect) is "generic" | "databricks" | "hive" {
         while val_take(mut p, "WITH") {
             match val_key(p) {
                 "ROLLUP" | "CUBE" | "TOTALS" => p.i += 1,
@@ -250,31 +651,74 @@ priv fn val_group_by(mut p: ValParser) fails { ValError } {
             }
         }
     }
-    if val_pair(mut p, "GROUPING", "SETS") { val_group_tuples(mut p, false)? }
+    if !sets && (dialect_family(p.dialect) is "hive" | "databricks" | "generic") &&
+        val_pair(mut p, "GROUPING", "SETS") { let _ = val_group_tuples(mut p, false)? }
 }
 
-priv fn val_group_tuples(mut p: ValParser, require_tuple: bool) fails { ValError } {
+// DuckDB bounds the expanded grouping sets. Count alternatives without
+// generating any of them. GROUPING SETS adds its children, CUBE doubles
+// per key, ROLLUP adds one per key and comma-separated groups multiply.
+// Other dialects return 1 so their lists do not inherit DuckDB's limit.
+priv fn val_group_tuples(mut p: ValParser, sets: bool) -> u64 fails { ValError } {
+    let duck = p.dialect == "duckdb"
+    let cube = !sets && p.i > 0 && p.t[p.i - 1].word("CUBE")
+    let count: u64 = if duck && sets { 0 } else { 1 }
     val_need(mut p, "(")?
     loop {
-        if require_tuple || val_key(p) == "(" {
-            val_need(mut p, "(")?
+        let added: u64 = 1
+        if sets && (dialect_family(p.dialect) is "generic" | "postgres" | "duckdb") && val_pair(mut p, "GROUPING", "SETS") {
+            val_enter(mut p)?
+            added = val_group_tuples(mut p, true)?
+            p.level -= 1
+        } else if sets && p.dialect != "trino" && val_next_is(p, "(") &&
+            (val_take(mut p, "ROLLUP") || val_take(mut p, "CUBE")) {
+            added = val_group_tuples(mut p, false)?
+        } else if duck || p.dialect == "trino" {
+            // A parenthesized scalar can continue outside the group.
+            if !val_pair(mut p, "(", ")") { val_expr(mut p)? }
+        } else if val_take(mut p, "(") {
             if !val_take(mut p, ")") {
                 val_expr_list(mut p)?
                 val_need(mut p, ")")?
             }
         } else { val_expr(mut p)? }
+        if duck {
+            if cube { count *= 2 } else { count += added }
+            if count > 65535 { fail val_error(p, "Maximum grouping set count of 65535 exceeded") }
+        }
         if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
+        if duck && val_list_end(p) { break }
     }
     val_need(mut p, ")")?
+    count
 }
 
 priv fn val_windows(mut p: ValParser) fails { ValError } {
+    if (p.dialect is "snowflake" | "redshift") && !p.lint_extensions && !p.editing {
+        fail val_expected(p, "inline window specifications")
+    }
+    if p.dialect == "sparksql" && !p.lint_extensions { val_spark_windows(mut p)?; return }
     loop {
-        val_ident(mut p)?
+        if val_lint_window_name(p) { p.i += 1 }
+        else if p.dialect == "duckdb" {
+            if val_duck_colid_reserved(p) { fail val_expected(p, "a window name") }
+            val_duck_ident(mut p)?
+        } else if p.dialect == "postgres" { val_pg_colid(mut p)? }
+        else if p.dialect == "bigquery" && !p.lint_extensions { val_bigquery_identifier(mut p)? }
+        else if p.dialect == "sqlite" { val_sqlite_ident(mut p)? }
+        else if p.dialect == "trino" { val_trino_ident(mut p)? }
+        else if p.dialect is "mysql" | "mariadb" { val_mysql_label(mut p)? }
+        else if val_in_family(p, "mssql") { val_mssql_window_name(mut p)? }
+        else { val_ident(mut p)? }
         val_need(mut p, "AS")?
-        if val_key(p) == "(" { val_window(mut p)? }
-        else if p.dialect == "generic" || p.dialect == "bigquery" { val_ident(mut p)? }
+        if val_matches(p, "(") {
+            if p.dialect == "duckdb" { p.duck_windows.push(p.i) }
+            val_window(mut p, .Definition)?
+        }
+        else if (p.dialect is "mysql" | "mariadb") && p.lint_extensions { val_mysql_label(mut p)? }
+        else if val_in_family(p, "mssql") && p.lint_extensions { val_mssql_window_name(mut p)? }
+        else if p.dialect == "bigquery" && !p.lint_extensions { val_bigquery_identifier(mut p)? }
+        else if dialect_family(p.dialect) is "generic" | "bigquery" | "databricks" { val_ident(mut p)? }
         else { fail val_expected(p, "(") }
         if !val_take(mut p, ",") { break }
         if p.dialect == "duckdb" && val_list_end(p) { break }
@@ -286,42 +730,68 @@ priv fn val_order_list(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_order_options(mut p: ValParser) {
-    if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+    if (p.dialect is "clickhouse" | "duckdb") && (val_key(p) is "ASCENDING" | "DESCENDING") { p.i += 1 }
+    else if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+    if (p.dialect is "mysql" | "mariadb" | "mssql" | "fabric") && !p.lint_extensions { return }
     if !val_pair(mut p, "NULLS", "FIRST") { let _ = val_pair(mut p, "NULLS", "LAST") }
 }
 
-priv fn val_order_terms(mut p: ValParser, index: bool) fails { ValError } {
+priv fn val_order_terms(mut p: ValParser, index: bool, query: bool = false) fails { ValError } {
     loop {
-        val_expr(mut p)?
+        if !index && p.dialect == "clickhouse" { let _ = val_click_aliased(mut p)? }
+        else if !index && val_in_family(p, "mssql") { val_mssql_key_expr(mut p)? }
+        else { val_expr(mut p)? }
+        if !index && p.dialect == "bigquery" && val_take(mut p, "COLLATE") {
+            val_bigquery_text_or_parameter(mut p)?
+        }
         // Index expressions may be followed by a qualified operator class.
-        if index && val_ident_at(p) && val_key(p) != "ASC" && val_key(p) != "DESC" &&
-            val_key(p) != "NULLS" && val_key(p) != "WITH" {
+        if index && val_ident_at(p) && !val_matches(p, "ASC") && !val_matches(p, "DESC") &&
+            !val_matches(p, "NULLS") && !val_matches(p, "WITH") {
             val_name(mut p)?
         }
-        val_order_options(mut p)
+        if !index && val_in_family(p, "postgres") && val_take(mut p, "USING") {
+            let qualified = val_take(mut p, "OPERATOR")
+            if qualified {
+                val_need(mut p, "(")?
+                while val_ident_at(p) && val_next_is(p, ".") { p.i += 2 }
+            }
+            if !val_pg_operator_part(p) { fail val_expected(p, "a sort operator") }
+            val_operator_name(mut p)
+            if qualified { val_need(mut p, ")")? }
+            if !val_pair(mut p, "NULLS", "FIRST") { let _ = val_pair(mut p, "NULLS", "LAST") }
+        } else { val_order_options(mut p) }
+        if p.dialect == "clickhouse" && val_take(mut p, "COLLATE") { val_query_string(mut p)? }
         if (p.dialect == "generic" || p.dialect == "clickhouse") && val_pair(mut p, "WITH", "FILL") {
-            if val_take(mut p, "FROM") { val_expr(mut p)? }
-            if val_take(mut p, "TO") { val_expr(mut p)? }
-            if val_take(mut p, "STEP") { val_expr(mut p)? }
+            if val_take(mut p, "FROM") { val_fill_expr(mut p)? }
+            if val_take(mut p, "TO") { val_fill_expr(mut p)? }
+            if val_take(mut p, "STEP") { val_fill_expr(mut p)? }
+            if p.dialect == "clickhouse" && val_take(mut p, "STALENESS") { val_fill_expr(mut p)? }
         }
         if !val_take(mut p, ",") { break }
         if p.dialect == "duckdb" && val_list_end(p) { break }
+        if query && p.dialect == "generic" && (val_key(p) is "" | ";" | ")") { break }
     }
 }
 
+priv fn val_fill_expr(mut p: ValParser) fails { ValError } {
+    if p.dialect == "clickhouse" { let _ = val_click_aliased(mut p)? }
+    else { val_expr(mut p)? }
+}
+
 priv fn val_offset(mut p: ValParser) fails { ValError } {
+    if val_lint_duck_argument(mut p)? { return }
     val_expr(mut p)?
     if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
 }
 
 priv fn val_query_order(mut p: ValParser) fails { ValError } {
-    // ORDER BY ALL applies one direction to every column. It cannot
-    // be followed by another expression, WITH FILL, or INTERPOLATE.
-    if (p.dialect == "clickhouse" || p.dialect == "duckdb") && val_take(mut p, "ALL") {
+    // ClickHouse interprets ALL as a column when a comma follows its
+    // direction and null ordering. DuckDB and Fabric reserve it for the whole list.
+    if (p.dialect is "clickhouse" | "duckdb" | "fabric") && val_take(mut p, "ALL") {
         val_order_options(mut p)
-        return
+        if p.dialect != "clickhouse" || !val_take(mut p, ",") { return }
     }
-    val_order_list(mut p)?
+    val_order_terms(mut p, false, true)?
     if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "INTERPOLATE") &&
         val_take(mut p, "(") && !val_take(mut p, ")") {
         loop {
@@ -330,82 +800,5 @@ priv fn val_query_order(mut p: ValParser) fails { ValError } {
             if !val_take(mut p, ",") { break }
         }
         val_need(mut p, ")")?
-    }
-}
-
-priv fn val_query_tail(mut p: ValParser) fails { ValError } {
-    let click = p.dialect == "generic" || p.dialect == "clickhouse"
-    if val_pair(mut p, "ORDER", "BY") { val_query_order(mut p)? }
-    let offset = val_take(mut p, "OFFSET")
-    if offset { val_offset(mut p)? }
-    if val_take(mut p, "LIMIT") {
-        let comma = false
-        if !val_take(mut p, "ALL") {
-            val_expr(mut p)?
-            if !offset && (p.dialect == "generic" || p.dialect == "mysql" ||
-                p.dialect == "sqlite" || p.dialect == "clickhouse") && val_take(mut p, ",") {
-                comma = true
-                val_expr(mut p)?
-            }
-        }
-        if !comma && click && val_take(mut p, "BY") { val_expr_list(mut p)? }
-        if !comma && !offset && val_take(mut p, "OFFSET") { val_offset(mut p)? }
-    }
-    let _ = val_settings(mut p)?
-    if val_take(mut p, "FETCH") {
-        if !val_take(mut p, "FIRST") { let _ = val_take(mut p, "NEXT") }
-        if !val_take(mut p, "ROW") && !val_take(mut p, "ROWS") {
-            val_value(mut p)?
-            let _ = val_take(mut p, "PERCENT")
-            if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
-        }
-        if !val_take(mut p, "ONLY") { let _ = val_pair(mut p, "WITH", "TIES") }
-    }
-    while val_take(mut p, "FOR") {
-        if val_take(mut p, "BROWSE") { break }
-        if val_key(p) == "XML" || val_key(p) == "JSON" {
-            val_for_output(mut p)?
-            break
-        }
-        if !val_take(mut p, "UPDATE") && !val_take(mut p, "SHARE") {
-            fail val_expected(p, "one of UPDATE or SHARE")
-        }
-        if val_take(mut p, "OF") { val_name(mut p)? }
-        if !val_take(mut p, "NOWAIT") { let _ = val_pair(mut p, "SKIP", "LOCKED") }
-    }
-    if click && val_take(mut p, "FORMAT") { val_ident(mut p)? }
-    if p.dialect == "generic" || p.dialect == "bigquery" {
-        while val_take(mut p, "|>") { val_pipe_operator(mut p)? }
-    }
-}
-
-priv fn val_for_output(mut p: ValParser) fails { ValError } {
-    let xml = val_take(mut p, "XML")
-    if xml {
-        if val_take(mut p, "PATH") || val_take(mut p, "RAW") {
-            if val_take(mut p, "(") {
-                val_literal_string(mut p)?
-                val_need(mut p, ")")?
-            }
-        } else if !val_take(mut p, "AUTO") && !val_take(mut p, "EXPLICIT") {
-            fail ValError { text: "Expected FOR XML [RAW | AUTO | EXPLICIT | PATH ]" }
-        }
-    } else {
-        val_need(mut p, "JSON")?
-        if !val_take(mut p, "AUTO") && !val_take(mut p, "PATH") {
-            fail ValError { text: "Expected FOR JSON [AUTO | PATH ]" }
-        }
-    }
-    while val_take(mut p, ",") {
-        if val_take(mut p, "ROOT") {
-            val_need(mut p, "(")?
-            val_literal_string(mut p)?
-            val_need(mut p, ")")?
-        } else if xml {
-            if val_take(mut p, "BINARY") { val_need(mut p, "BASE64")? }
-            else if !val_take(mut p, "ELEMENTS") { let _ = val_take(mut p, "TYPE") }
-        } else if !val_take(mut p, "INCLUDE_NULL_VALUES") {
-            let _ = val_take(mut p, "WITHOUT_ARRAY_WRAPPER")
-        }
     }
 }

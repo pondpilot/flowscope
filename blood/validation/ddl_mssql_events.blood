@@ -1,0 +1,151 @@
+namespace flowscope
+
+priv fn val_mssql_event_option(mut p: ValParser) fails { ValError } {
+    let key = val_mssql_option_key(mut p)?
+    match p.t[key].upper {
+        "MAX_MEMORY" | "MAX_EVENT_SIZE" => {
+            val_mssql_integer(mut p)?
+            if !val_take(mut p, "KB") && !val_take(mut p, "MB") { fail val_expected(p, "KB or MB") }
+        },
+        "EVENT_RETENTION_MODE" => {
+            if !(val_key(p) is "ALLOW_SINGLE_EVENT_LOSS" | "ALLOW_MULTIPLE_EVENT_LOSS" | "NO_EVENT_LOSS") {
+                fail val_expected(p, "event retention mode")
+            }
+            p.i += 1
+        },
+        "MEMORY_PARTITION_MODE" => {
+            if !(val_key(p) is "NONE" | "PER_NODE" | "PER_CPU") { fail val_expected(p, "memory partition mode") }
+            p.i += 1
+        },
+        "MAX_DISPATCH_LATENCY" => {
+            if !val_take(mut p, "INFINITE") {
+                val_mssql_integer(mut p)?
+                val_need(mut p, "SECONDS")?
+            }
+        },
+        // SQL Server 2025 also accepts an explicit session duration.
+        "MAX_DURATION" => {
+            if !val_take(mut p, "UNLIMITED") {
+                val_mssql_integer(mut p)?
+                if !(val_key(p) is "SECONDS" | "MINUTES" | "HOURS" | "DAYS") { fail val_expected(p, "duration unit") }
+                p.i += 1
+            }
+        },
+        "TRACK_CAUSALITY" | "STARTUP_STATE" => val_mssql_ddl_switch(mut p)?,
+        _ => {
+            p.i = key
+            fail val_expected(p, "event session option")
+        },
+    }
+}
+
+// A package-qualified object can have a module prefix. Only predicate
+// fields may omit their package. A comparison function needs its package.
+priv fn val_mssql_event_name(mut p: ValParser, field: bool = false) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    if (field && !val_matches(p, "(") || p.lint_extensions) && !val_matches(p, ".") { return }
+    val_need(mut p, ".")?
+    val_mssql_local_name(mut p)?
+}
+
+priv fn val_mssql_event_value(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_enter(mut p)?
+        defer { p.level -= 1 }
+        val_mssql_event_value(mut p)?
+        val_need(mut p, ")")?
+    } else if val_kind(p, "string") { val_mssql_text(mut p)? }
+    else {
+        let _ = val_take(mut p, "-")
+        val_mssql_numeric(mut p, true, "a numeric or string event value")?
+    }
+}
+
+// SQL Server 2025 documents LIKE for SERVER AUDIT. ScriptDom 170 and
+// FabricDW recognize only NOT LIKE in the shared native predicate rule.
+priv fn val_mssql_event_filter(mut p: ValParser, audit: bool = false) fails { ValError } {
+    val_enter(mut p)?
+    defer { p.level -= 1 }
+    loop {
+        while val_take(mut p, "NOT") {}
+        if val_take(mut p, "(") {
+            val_mssql_event_filter(mut p, audit)?
+            val_need(mut p, ")")?
+        } else {
+            val_mssql_event_name(mut p, true)?
+            if val_take(mut p, "(") {
+                val_mssql_event_name(mut p, true)?
+                val_need(mut p, ",")?
+                val_mssql_event_value(mut p)?
+                val_need(mut p, ")")?
+            } else if audit && val_take(mut p, "LIKE") { val_mssql_text(mut p)? }
+            else {
+                if !val_pair(mut p, "NOT", "LIKE") { val_mssql_comparison(mut p, "an event predicate")? }
+                val_mssql_event_value(mut p)?
+            }
+        }
+        if !val_take(mut p, "AND") && !val_take(mut p, "OR") { break }
+    }
+}
+
+priv fn val_mssql_event_source(mut p: ValParser, target: bool) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    if target || val_matches(p, "SET") {
+        val_need(mut p, "SET")?
+        loop {
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, "=")?
+            if p.lint_extensions { val_expr(mut p)? }
+            else { val_mssql_event_value(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if !target && val_take(mut p, "ACTION") {
+        val_need(mut p, "(")?
+        val_mssql_event_name(mut p)?
+        while val_take(mut p, ",") { val_mssql_event_name(mut p)? }
+        val_need(mut p, ")")?
+    }
+    if !target && val_take(mut p, "WHERE") {
+        if p.lint_extensions { val_expr(mut p)? }
+        else { val_mssql_event_filter(mut p)? }
+    }
+    val_need(mut p, ")")?
+}
+
+// Commas join like operations. CREATE alone can follow its ADD EVENT
+// list with a separate ADD TARGET list, without an intervening comma.
+priv fn val_mssql_event_list(mut p: ValParser, drop: bool, target: bool) fails { ValError } {
+    loop {
+        val_need(mut p, val_choice(drop, "DROP", "ADD"))?
+        val_need(mut p, val_choice(target, "TARGET", "EVENT"))?
+        val_mssql_event_name(mut p)?
+        if !drop { val_mssql_event_source(mut p, target)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_event_session(mut p: ValParser, operation: view str) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "ON")?
+    if !val_take(mut p, "SERVER") && !val_take(mut p, "DATABASE") { fail val_expected(p, "SERVER or DATABASE") }
+    if operation == "DROP" { return }
+    if operation == "CREATE" {
+        val_mssql_event_list(mut p, false, false)?
+        if val_matches(p, "ADD") { val_mssql_event_list(mut p, false, true)? }
+    } else if val_take(mut p, "STATE") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "START") && !val_take(mut p, "STOP") { fail val_expected(p, "START or STOP") }
+        return
+    } else if !val_matches(p, "WITH") {
+        let drop = val_matches(p, "DROP")
+        let target = val_next_is(p, "TARGET")
+        val_mssql_event_list(mut p, drop, target)?
+    }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_mssql_event_option(mut p)?
+        while val_take(mut p, ",") { val_mssql_event_option(mut p)? }
+        val_need(mut p, ")")?
+    }
+}

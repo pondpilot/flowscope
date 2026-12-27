@@ -1,0 +1,74 @@
+namespace flowscope
+
+test "MySQL key lists expose each index name without qualifying it as a column" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT k FROM tab t USE INDEX FOR JOIN (idx) FORCE KEY FOR ORDER BY (ord)"
+        rf_write_names(sql, dialect, "k tab t idx ord")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", q)?
+        assert issues.len() == 1 && rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT k", "SELECT t.k")
+        rf_write_names("SELECT * FROM t USE INDEX () IGNORE KEY (PRIMARY)", dialect, "t")?
+        rf_write_names("SELECT k FROM t IGNORE KEY FOR GROUP BY (idx, other_idx)", dialect, "k t idx other_idx")?
+        let bad = "SELECT * FROM t USE KEY (`bad-index`)"
+        assert lint_test_findings(bad, dialect, "LINT_RF_005")?.len() == 1
+    }
+}
+
+test "MySQL MOD, CONVERT and MariaDB aggregate limits retain expression boundaries" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT a MOD b, MOD(c,d), CONVERT(e USING utf8mb4), CONVERT(f USING binary) FROM t"
+        rf_write_names(sql, dialect, "a b c d e utf8mb4 f t")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", q)?
+        assert issues.len() == 6
+        assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+            "SELECT t.a MOD t.b, MOD(t.c,t.d), CONVERT(t.e USING utf8mb4), CONVERT(t.f USING binary) FROM t"
+        rf_write_names("SELECT t.MOD, t.CONVERT FROM t", dialect, "t MOD t CONVERT t")?
+    }
+    let aggregate = "SELECT JSON_ARRAYAGG(v ORDER BY sort_key LIMIT n OFFSET b) FROM tab"
+    rf_write_names(aggregate, "mariadb", "v sort_key tab")?
+    let issues = lint_test_findings(aggregate, "mariadb", "LINT_RF_003", q)?
+    assert rf_test_fix(aggregate, issues, "LINT_RF_003") ==
+        "SELECT JSON_ARRAYAGG(tab.v ORDER BY tab.sort_key LIMIT n OFFSET b) FROM tab"
+}
+
+test "RF06 recognizes character sets and SQL JSON encodings in the declaring dialect" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT JSON_VALUE(src,'$.a' RETURNING CHAR(10) CHARACTER SET utf8mb4) FROM t"
+        rf_write_names(sql, dialect, "src utf8mb4 t")?
+        let found = lint_test_findings(sql, dialect, "LINT_RF_003", q)?
+        assert rf_test_fix(sql, found, "LINT_RF_003") == sql.replace("src", "t.src")
+    }
+    let query = "SELECT JSON_QUERY(src FORMAT JSON ENCODING UTF8, '$' RETURNING bytea FORMAT JSON ENCODING UTF16) FROM t"
+    rf_write_names(query, "postgres", "src UTF8 UTF16 t")?
+    let table = "SELECT * FROM JSON_TABLE(src FORMAT JSON ENCODING UTF8, '$' COLUMNS (n TEXT FORMAT JSON ENCODING UTF8)) jt"
+    rf_write_names(table, "postgres", "src UTF8 n UTF8 jt")?
+}
+
+test "Databricks collations are names and the ALL grouping modifier cannot receive qualifiers" {
+    let q = r#"{"RF03":{"single_table_references":"qualified","force_enable":true}}"#
+    let sql = "SELECT x COLLATE UTF8_BINARY FROM t"
+    rf_write_names(sql, "databricks", "x UTF8_BINARY t")?
+    let issues = lint_test_findings(sql, "databricks", "LINT_RF_003", q)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT t.x COLLATE UTF8_BINARY FROM t"
+    let group = "SELECT k FROM t GROUP BY ALL GROUPING SETS ((x), y)"
+    rf_write_names(group, "databricks", "k t ALL x y")?
+    let labels = lint_test_findings(group, "databricks", "LINT_RF_003", q)?
+    assert labels.len() == 4
+    assert rf_test_fix(group, labels, "LINT_RF_003") == "SELECT t.k FROM t GROUP BY ALL GROUPING SETS ((t.x), t.y)"
+}
+
+test "AL02 keeps native interval units intact when the lint grammar sees aliases" {
+    for (d, value) in [("oracle", "'1' MINUTES"), ("oracle", "-1 DAY"), ("oracle", "(x) MONTH"),
+                       ("flink", "(x) WEEK"), ("flink", "-1 EPOCH")] {
+        let sql = "SELECT INTERVAL $value FROM t"
+        let issues = lint_test_findings(sql, d, "LINT_AL_002")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    for dialect in ["oracle", "flink"] {
+        let literal = "SELECT INTERVAL '1' DAY FROM t"
+        rf_write_names(literal, dialect, "t")?
+        assert lint_test_findings(literal, dialect, "LINT_AL_002")?.is_empty()
+    }
+}

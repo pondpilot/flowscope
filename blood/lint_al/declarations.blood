@@ -8,21 +8,24 @@ priv struct AlDeclaration {
     priv has_previous: bool = true
 }
 
-priv fn al_batch_go(doc: LintInput, at: u64) -> bool {
-    doc.dialect == "mssql" && at < doc.tokens.len() && doc.tokens[at].word("GO") &&
-        lex_batch_line(doc.sql, doc.tokens[at].start).is_some()
-}
-
 // Significant tokens outside the parsed ranges indicate that the parser
 // retried each statement independently after failing to parse the document.
-// A final GO can be consumed as an alias by a successful whole-file parse
-// even when the range splitter excludes the batch separator.
 priv fn al_separate_statements(doc: LintInput) -> bool {
     let i: u64 = 0
+    let resume: u64 = 0
     for pos in 0..doc.tokens.len() {
-        if pos + 1 == doc.tokens.len() && al_batch_go(doc, pos) { break }
+        if pos < resume { continue }
         let token = doc.tokens[pos]
-        if token.text == ";" { continue }
+        if token.upper == ";" { continue }
+        // A psql buffer command terminates SQL and sits outside the
+        // statement ranges. It does not restart the following SQL's offsets.
+        if token.text == "\\" {
+            let p = ValParser { t: doc.tokens.view_of(), sql: doc.sql, dialect: doc.dialect, i: pos }
+            if val_psql_buffer(p) {
+                resume = val_client_bounds(p).1
+                continue
+            }
+        }
         while i < doc.spans.len() && token.start >= doc.spans[i].end { i += 1 }
         if i == doc.spans.len() || token.start < doc.spans[i].start { return true }
     }
@@ -64,10 +67,10 @@ priv fn al_recovered_span(doc: LintInput, stmt: AlStatement, alias: u64) -> Opti
     .Some(Span { start, end })
 }
 
-priv fn al_declaration(doc: LintInput, stmt: AlStatement, alias: u64) -> Option<AlDeclaration> {
+priv fn al_declaration(doc: LintInput, stmt: AlStatement, alias: u64, string_alias: bool = false) -> Option<AlDeclaration> {
+    if alias <= stmt.first || alias >= stmt.end || stmt.tokenizer_failed { return .None }
     let token = doc.tokens[alias]
-    // SQLParser synthesizes string aliases without a source span.
-    if alias <= stmt.first || alias >= stmt.end || token.kind == "string" || stmt.tokenizer_failed { return .None }
+    if token.kind == "string" && !string_alias { return .None }
     // A dialect retry changes the spelling and length of an escaped alias.
     // Its recovered tokens still point at the complete source identifiers.
     // A second pass over the original SQL may split one at an escaped quote
@@ -96,51 +99,169 @@ priv fn al_declaration(doc: LintInput, stmt: AlStatement, alias: u64) -> Option<
     .Some(AlDeclaration { span, leading, explicit })
 }
 
-// The table and column rules report absolute alias spans, but their insertion
-// and replacement edits are relative to the statement being linted.
-priv fn al_style(doc: LintInput, stmt: AlStatement, alias: u64, table: bool, implicit: bool, mut issues: Vec<Issue>) {
-    let .Some(decl) = al_declaration(doc, stmt, alias) else { return }
+// A quoted string can be an alias, a typed literal or part of a
+// concatenated literal. Only the first role permits inserting AS.
+priv fn al_string_alias(doc: LintInput, alias: u64, table: bool) -> bool {
+    if alias == 0 || doc.dialect == "generic" { return false }
+    let token = doc.tokens[alias]
+    let prev = doc.tokens[alias - 1]
+    let family = dialect_family(doc.dialect)
+    if token.text.starts_with("\"") { return doc.dialect != "bigquery" }
+    if family is "postgres" | "redshift" | "hive" { return false }
+    if table || prev.word("AS") { return true }
+    if prev.kind == "string" && (family is "mysql" | "sqlite" | "duckdb") { return false }
+    if family is "bigquery" | "databricks" | "exasol" | "mysql" | "snowflake" | "trino" { return true }
+    if prev.text == ")" { return true }
+    if alias >= 2 && (doc.tokens[alias - 2].text is "." | "::") { return true }
+    if family == "mssql" { return true }
+    !prev.ident()
+}
+
+// Delete the AS keyword and the first horizontal whitespace token in
+// the alias expression. Never absorb adjacent comments or line endings.
+priv fn al_remove_operator(doc: LintInput, operator: Token, alias: u64) -> Option<IssueAutofix> {
+    let edits: Vec<IssuePatchEdit> = [al_patch(operator.start, operator.end, "")]
+    if operator.start > 0 && alias < doc.sql.len() {
+        let left = doc.sql.byte(operator.start - 1)
+        let right = doc.sql.byte(alias)
+        // Adjacent equal delimiters can turn two names into one escaped
+        // identifier when the only space between them is deleted.
+        if left == right && (left == '"' || left == '\'' || left == '`') {
+            if operator.end == alias { return .None }
+            return al_safe(move edits)
+        }
+    }
+    let i = operator.end
+    while i < alias {
+        let b = doc.sql.byte(i)
+        if b == '\r' || b == '\n' {
+            i += 1
+        } else if lex_ascii_space(b) {
+            let start = i
+            while i < alias && lex_ascii_space(doc.sql.byte(i)) && doc.sql.byte(i) != '\n' && doc.sql.byte(i) != '\r' {
+                i += 1
+            }
+            edits.push(al_patch(start, i, ""))
+            break
+        } else {
+            let (stop, kind) = lex_read(doc.sql, i, doc.dialect, 0, true)
+            if kind != "comment" || stop <= i || stop > alias { return .None }
+            i = stop
+        }
+    }
+    al_safe(move edits)
+}
+
+// Insertions and generic replacements use the enclosing statement's byte
+// offsets. A deletion is anchored directly to the absolute AS token.
+priv fn al_style(doc: LintInput, stmt: AlStatement, alias: u64, table: bool, implicit: bool, mut issues: Vec<Issue>,
+                 required_as: bool = false, preserve: bool = false, as_value: bool = false) {
+    if table && doc.dialect == "oracle" { return }
+    let string_alias = doc.tokens[alias].kind == "string" && al_string_alias(doc, alias, table)
+    let .Some(decl) = al_declaration(doc, stmt, alias, string_alias) else { return }
+    // In SELECT AS label the first word can be a local variable.
+    // Report its implicit alias without inserting a second AS.
+    if as_value { decl.explicit = false }
     if !decl.has_previous || implicit != decl.explicit { return }
     let at = decl.span.start - stmt.offset
     let subject = if table { "tables" } else { "columns" }
     let code = if table { "LINT_AL_001" } else { "LINT_AL_002" }
-    let message = if decl.explicit {
+    let message = if doc.dialect != "generic" {
+        if table { "Implicit/explicit aliasing of table." } else { "Implicit/explicit aliasing of columns." }
+    } else if decl.explicit {
         "Use implicit aliasing when aliasing $subject (omit AS)."
     } else {
         "Use explicit AS when aliasing $subject."
     }
     let issue = al_issue(stmt, code, message)
     issue.span = .Some(decl.span)
-    let edit = if decl.explicit {
-        al_patch(decl.leading - stmt.offset, at, " ")
-    } else {
-        al_patch(at, at, if table && decl.leading == decl.span.start { " AS " } else { "AS " })
+    // ARRAY JOIN and a multi-column alias list require AS in the
+    // engine grammar. Databricks also excludes clause introducers
+    // from its implicit aliases, even at the end of a statement.
+    if decl.explicit && (required_as || dialect_family(doc.dialect) == "databricks" && doc.tokens[alias].kind == "word" &&
+        ((doc.tokens[alias].upper is "PIVOT" | "WINDOW") || doc.dialect == "databricks" && doc.tokens[alias].word("KEYS"))) {
+        issue.span = .Some(doc.tokens[alias - 1].span())
+        issues.push(move issue)
+        return
     }
-    if !al_batch_go(doc, alias) { issue.autofix = al_safe([move edit]) }
+    // Removing AS must leave a genuine alias. An unquoted join hint,
+    // table modifier, or clause keyword can otherwise be consumed as syntax.
+    if decl.explicit && doc.dialect != "generic" && doc.tokens[alias].kind == "word" {
+        let p = ValParser { t: doc.tokens.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: alias }
+        // SQL Server may follow a table alias with (INDEX(...)).
+        // The opening parenthesis belongs to the hint in that case.
+        let hint = table && alias + 1 < stmt.end && doc.tokens[alias + 1].text == "(" &&
+            al_rf_mssql_hint_end(doc.tokens, alias + 1, stmt.end, doc.dialect, true) > alias + 1
+        let parsed = if hint { try val_alias_label(mut p, false, true) } else { try val_alias(mut p, table) }
+        if parsed.is_err() || p.i == alias {
+            issue.span = .Some(doc.tokens[alias - 1].span())
+            issues.push(move issue)
+            return
+        }
+    }
+    if preserve || as_value || lex_split_number(doc.tokens[alias].text, doc.dialect) ||
+        table && al_join_modifier(doc.tokens, alias, stmt.end, doc.dialect) {
+        if decl.explicit { issue.span = .Some(doc.tokens[alias - 1].span()) }
+        else if doc.tokens[alias].text == ":" && alias + 1 < stmt.end {
+            issue.span = .Some(Span { start: doc.tokens[alias].start, end: doc.tokens[alias + 1].end })
+        }
+        issues.push(move issue)
+        return
+    }
+    if decl.span != doc.tokens[alias].span() || decl.leading < stmt.offset || decl.leading > decl.span.start {
+        issues.push(move issue)
+        return
+    }
+    let edit = if decl.explicit {
+        let operator = doc.tokens[alias - 1]
+        if operator.start < decl.leading || operator.end > decl.span.start || !operator.word("AS") {
+            issues.push(move issue)
+            return
+        }
+        if doc.dialect != "generic" {
+            issue.span = .Some(operator.span())
+            issue.autofix = al_remove_operator(doc, operator, decl.span.start)
+            issues.push(move issue)
+            return
+        }
+        let before = doc.sql[decl.leading..operator.start]
+        let after = doc.sql[operator.end..decl.span.start]
+        // Removing AS must leave the alias on its own line and preserve
+        // comments on either side. The edit still ends at the alias.
+        let keep_before = before.contains("\n") || !before.trim().is_empty()
+        let keep_after = after.contains("\n") || !after.trim().is_empty()
+        let gap = if keep_before && keep_after { "$before$after" } else if keep_before {
+            before.clone()
+        } else if keep_after { after.clone() } else { " " }
+        al_patch(decl.leading - stmt.offset, at, gap)
+    } else {
+        // Missing AS is anchored to the entire alias expression, including
+        // its optional column list. The insertion remains at its first
+        // token. For an anonymous Spark alias that token is the opening "(".
+        if table && doc.dialect != "generic" {
+            let open = if doc.tokens[alias].text == "(" { alias } else { alias + 1 }
+            if open < stmt.end && doc.tokens[open].text == "(" &&
+                al_rf_mssql_hint_end(doc.tokens, open, stmt.end, doc.dialect, true) == open {
+                let close = matching_paren(doc.tokens, open)
+                if close < stmt.end { issue.span = .Some(Span { start: decl.span.start, end: doc.tokens[close].end }) }
+            }
+        }
+        let gap = doc.sql[decl.leading..decl.span.start]
+        let adjacent = if doc.dialect == "generic" { table && gap.is_empty() } else {
+            gap.trim_end_view().len() == gap.len()
+        }
+        al_patch(at, at, if adjacent { " AS " } else { "AS " })
+    }
+    issue.autofix = al_safe([move edit])
     issues.push(move issue)
 }
 
 // The BigQuery and ClickHouse parser retry rewrites escaped delimiters to
 // underscores. Keep the semantic spelling beside the original byte range.
 priv fn al_escaped(t: Token, retry: bool) -> bool {
-    if t.kind != "quoted" || t.text.len() < 3 { return false }
+    // ClickHouse also accepts multi-byte curly quotes. Only ASCII
+    // backticks or double quotes have the escaped-delimiter retry.
+    if t.kind != "quoted" || t.text.len() < 3 || !(t.text.byte(0) is '`' | '"') { return false }
     let quote = t.text[..1]
     t.text.contains("\\$quote") || (retry && t.text.contains("$quote$quote"))
-}
-
-priv fn al_recover_identifier(raw: str) -> str {
-    let value = unquote(raw)
-    let normalized = std.bytes.Bytes.new()
-    let alnum = false
-    for c in value.chars() {
-        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
-            normalized.push_byte(std.text.ascii_lower(c.to_u8()))
-            alnum = true
-        } else {
-            normalized.push_byte('_')
-        }
-    }
-    let name = if alnum { normalized.to_str() ?? "" } else { "escaped_identifier" }
-    let delimiter = raw[..1]
-    "$delimiter$name$delimiter"
 }

@@ -1,0 +1,282 @@
+namespace flowscope
+
+// DuckDB only reserves these words at the start of an identifier. A
+// qualified suffix and a provider's secret option key may use any word.
+priv fn val_duck_reserved(p: ValParser) -> bool {
+    p.i < p.t.len() && val_duck_reserved_token(p.t[p.i])
+}
+
+priv fn val_duck_reserved_token(token: Token) -> bool {
+    token.kind == "word" && (token.upper is
+        "ALL" | "ANALYSE" | "ANALYZE" | "AND" | "ANY" | "ARRAY" | "AS" | "ASC" | "ASYMMETRIC" |
+        "BOTH" | "CASE" | "CAST" | "CHECK" | "COLLATE" | "COLUMN" | "CONSTRAINT" | "CREATE" |
+        "DEFAULT" | "DEFERRABLE" | "DESC" | "DESCRIBE" | "DISTINCT" | "DO" | "ELSE" | "END" |
+        "EXCEPT" | "FALSE" | "FETCH" | "FOR" | "FOREIGN" | "FROM" | "GROUP" | "HAVING" | "IN" |
+        "INITIALLY" | "INTERSECT" | "INTO" | "LAMBDA" | "LATERAL" | "LEADING" | "LIMIT" | "NOT" |
+        "NULL" | "OFFSET" | "ON" | "ONLY" | "OR" | "ORDER" | "PIVOT" | "PIVOT_LONGER" |
+        "PIVOT_WIDER" | "PLACING" | "PRIMARY" | "QUALIFY" | "REFERENCES" | "RETURNING" | "SELECT" |
+        "SHOW" | "SOME" | "SUMMARIZE" | "SYMMETRIC" | "TABLE" | "THEN" | "TO" | "TRAILING" |
+        "TRUE" | "UNION" | "UNIQUE" | "UNPIVOT" | "USING" | "VARIADIC" | "WHEN" | "WHERE" | "WINDOW" | "WITH")
+}
+
+// The lexer uses the same token kind for dollar strings and parameters.
+priv fn val_duck_string_at(t: [Token], i: u64) -> bool {
+    i < t.len() && t[i].kind == "string" &&
+        (!t[i].text.starts_with("$") || lex_dollar(t[i].text, 0, true, true).end != 0)
+}
+
+// DDL string slots treat bit and hex spellings as text. Only scalar
+// expressions decode their contents. A newline can join literal parts.
+priv fn val_duck_string(mut p: ValParser, nonempty: bool = false) fails { ValError } {
+    if !val_duck_string_at(p.t, p.i) { fail val_expected(p, "string literal") }
+    let first = p.i
+    if p.t[first].text.starts_with("$") {
+        let s = p.t[first].text
+        if nonempty && s.len() == ((s.find_from("$", 1) ?? s.len()) + 1) * 2 {
+            fail val_expected(p, "a nonempty string")
+        }
+        p.i += 1
+        return
+    }
+    p.i += 1
+    val_concat_literals(mut p)
+    if !nonempty { return }
+    for i in first..p.i {
+        let s = p.t[i].text
+        if s.len() > 3 || s.starts_with("'") && s.len() > 2 { return }
+    }
+    p.i = first
+    fail val_expected(p, "a nonempty string")
+}
+
+// A host-only repository definition may omit PREFIX entirely. Public
+// keys belong to the explicit prefix alternative and are opaque strings.
+priv fn val_duck_repository(mut p: ValParser, replace: bool) fails { ValError } {
+    val_need(mut p, "REPOSITORY")?
+    if val_triple(mut p, "IF", "NOT", "EXISTS") && replace {
+        fail val_error(p, "Cannot combine OR REPLACE with IF NOT EXISTS")
+    }
+    val_duck_provider(mut p)?
+    if !val_take(mut p, "WITH") && !val_matches(p, "PREFIX") { return }
+    val_need(mut p, "PREFIX")?
+    val_duck_string(mut p, true)?
+    if !val_take(mut p, "USING") && !val_matches(p, "PUBLIC") { return }
+    val_need(mut p, "PUBLIC")?
+    if !val_take(mut p, "KEYS") { val_need(mut p, "KEY")? }
+    val_duck_string(mut p)?
+    while val_take(mut p, ",") && !(val_key(p) is "" | ";") { val_duck_string(mut p)? }
+}
+
+priv fn val_duck_create(mut p: ValParser, replace: bool, modifiers: u64) -> bool fails { ValError } {
+    if val_matches(p, "EXTENSION") {
+        if modifiers != p.i { fail val_expected(p, "an object allowing a storage modifier") }
+        p.i += 1
+        val_duck_repository(mut p, replace)?
+        return true
+    }
+    if !replace && modifiers == p.i && val_has_pair(p, "EXTERNAL", "RESOURCE") {
+        val_duck_resource(mut p, false)?
+        return true
+    }
+    if val_matches(p, "DATABASE") || !p.lint_extensions && val_matches(p, "MATERIALIZED") {
+        fail val_expected(p, "a DuckDB object type")
+    }
+    if !(val_key(p) is "MACRO" | "FUNCTION" | "TYPE" | "SECRET" | "TRIGGER" | "SCHEMA" | "SEQUENCE" |
+        "TABLE" | "VIEW" | "SECURE" | "RECURSIVE" | "UNIQUE" | "INDEX") { return false }
+    if modifiers < p.i {
+        let prefix = p.t[modifiers].upper
+        if modifiers + 1 != p.i || !(prefix is "TEMP" | "TEMPORARY" | "PERSISTENT") {
+            p.i = modifiers
+            fail val_expected(p, "TEMPORARY or PERSISTENT")
+        }
+        if prefix == "PERSISTENT" && !val_matches(p, "SECRET") { fail val_expected(p, "SECRET") }
+        if val_matches(p, "TRIGGER") { fail val_error(p, "Temporary triggers are not supported") }
+        if val_key(p) is "UNIQUE" | "INDEX" { fail val_error(p, "Temporary indexes are not supported") }
+    }
+    if val_take(mut p, "TABLE") {
+        if replace && val_triple(mut p, "IF", "NOT", "EXISTS") {
+            fail val_error(p, "Cannot specify both OR REPLACE and IF NOT EXISTS")
+        }
+        val_create_table(mut p)?
+        return true
+    }
+    let secure = val_take(mut p, "SECURE")
+    let recursive = val_take(mut p, "RECURSIVE")
+    if (secure || recursive) && !val_matches(p, "VIEW") { fail val_expected(p, "VIEW") }
+    if val_take(mut p, "UNIQUE") && !val_matches(p, "INDEX") { fail val_expected(p, "INDEX") }
+    let obj = p.i
+    p.i += 1
+    if p.t[obj].word("INDEX") { let _ = val_take(mut p, "CONCURRENTLY") }
+    if (val_next(p) is "NOT" | "EXISTS") && val_take(mut p, "IF") {
+        val_need(mut p, "NOT")?
+        val_need(mut p, "EXISTS")?
+        if replace { fail val_error(p, "Cannot specify both OR REPLACE and IF NOT EXISTS") }
+    }
+    let previous = p.duck_stored_query
+    if p.t[obj].upper is "VIEW" | "MACRO" | "FUNCTION" { p.duck_stored_query = true }
+    defer { p.duck_stored_query = previous }
+    match p.t[obj].upper {
+        "SECRET" => val_duck_secret(mut p)?,
+        "TRIGGER" => val_duck_trigger(mut p)?,
+        "SCHEMA" => val_duck_schema(mut p)?,
+        "VIEW" => val_duck_view(mut p, recursive)?,
+        "INDEX" => val_duck_index(mut p)?,
+        "SEQUENCE" => {
+            val_duck_qualified(mut p)?
+            val_duck_sequence(mut p, false)?
+        },
+        "TYPE" => {
+            val_duck_qualified(mut p)?
+            val_need(mut p, "AS")?
+            val_duck_type_definition(mut p)?
+        },
+        _ => {
+            val_duck_qualified(mut p)?
+            let table = val_create_macro(mut p)?
+            while val_take(mut p, ",") && !(val_key(p) is "" | ";") {
+                if val_create_macro(mut p)? != table { fail val_error(p, "Cannot mix table and scalar macro definitions") }
+            }
+        },
+    }
+    true
+}
+
+// DuckDB shares one grammar for CREATE MACRO and CREATE FUNCTION.
+// Overloads have separate signatures but must agree on the body kind.
+priv fn val_duck_macro_parameters(mut p: ValParser) fails { ValError } {
+    let seen = Set.new<str>()
+    let defaults = false
+    loop {
+        if val_duck_reserved(p) || !val_kind(p, "word") && !val_kind(p, "quoted") {
+            fail val_expected(p, "macro parameter name")
+        }
+        if !seen.insert(upper(unquote(p.t[p.i].text))) { fail val_expected(p, "distinct macro parameter") }
+        p.i += 1
+        if val_kind(p, "word") || val_kind(p, "quoted") {
+            val_type(mut p)?
+        }
+        if val_take(mut p, ":=") || val_take(mut p, "=>") {
+            defaults = true
+            val_expr(mut p)?
+        } else if defaults { fail val_expected(p, "a default for each remaining macro parameter") }
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+}
+
+priv fn val_duck_type_definition(mut p: ValParser) fails { ValError } {
+    if !val_next_is(p, "(") || !val_take(mut p, "ENUM") {
+        val_type(mut p)?
+        return
+    }
+    val_need(mut p, "(")?
+    if val_query_statement(val_key(p), p.dialect) || val_duck_relation_head(val_key(p)) {
+        let group = val_matches(p, "(")
+        let .Err(error) = try val_query_alternative(mut p, true) else {
+            let _ = val_duck_dimensions(mut p)?
+            return
+        }
+        if !group || error.text == "recursion limit exceeded" { fail error }
+    }
+    while !val_matches(p, ")") {
+        val_duck_modifier(mut p, .Label)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    let _ = val_duck_dimensions(mut p)?
+}
+
+priv fn val_duck_ident(mut p: ValParser, allow_reserved: bool = false) fails { ValError } {
+    if val_kind(p, "string") || !allow_reserved && val_duck_reserved(p) { fail val_expected(p, "identifier") }
+    val_ident(mut p)?
+}
+
+// The secret name and store are optional. Providers define the option
+// names and may take any expression, including a MAP or list literal.
+priv fn val_duck_secret(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "(" | "IN") { val_duck_command_name(mut p)? }
+    if val_take(mut p, "IN") { val_duck_command_name(mut p)? }
+    val_need(mut p, "(")?
+    let first = p.i
+    let options = Set.new<str>()
+    loop {
+        let key = p.i
+        val_duck_ident(mut p, true)?
+        if !options.insert(upper(unquote(p.t[key].text))) {
+            p.i = key
+            fail val_expected(p, "distinct secret option")
+        }
+        let _ = val_take(mut p, "=>")
+        val_expr(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    if !options.contains("TYPE") { p.i = first; fail val_expected(p, "TYPE") }
+    val_need(mut p, ")")?
+}
+
+// Trigger names are local to their table. The table, unlike the trigger,
+// can be qualified by a catalog and schema.
+priv fn val_duck_trigger_table(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ON")?
+    if val_duck_reserved(p) { fail val_expected(p, "trigger table") }
+    val_duck_qualified(mut p, .Relation)?
+}
+
+priv fn val_duck_transition(mut p: ValParser) -> u64 fails { ValError } {
+    if !val_take(mut p, "OLD") { val_need(mut p, "NEW")? }
+    val_need(mut p, "TABLE")?
+    val_need(mut p, "AS")?
+    let name = p.i
+    val_duck_command_name(mut p)?
+    name
+}
+
+// DuckDB allows one trigger event and an optional pair of transition
+// tables. A WITH clause belongs to the single DML body that follows it.
+priv fn val_duck_trigger(mut p: ValParser) fails { ValError } {
+    val_duck_command_name(mut p)?
+    if !val_take(mut p, "BEFORE") && !val_take(mut p, "AFTER") && !val_pair(mut p, "INSTEAD", "OF") {
+        fail val_expected(p, "trigger timing")
+    }
+    if val_take(mut p, "UPDATE") {
+        if val_take(mut p, "OF") {
+            val_duck_command_name(mut p)?
+            while val_take(mut p, ",") && !val_matches(p, "ON") { val_duck_command_name(mut p)? }
+        }
+    } else if !val_take(mut p, "INSERT") && !val_take(mut p, "DELETE") {
+        fail val_expected(p, "INSERT, UPDATE or DELETE")
+    }
+    val_duck_trigger_table(mut p)?
+    if val_take(mut p, "REFERENCING") {
+        let first = p.i
+        let name = val_duck_transition(mut p)?
+        if val_key(p) is "OLD" | "NEW" {
+            if val_key(p) == p.t[first].upper { fail val_error(p, "duplicate transition table") }
+            let other = val_duck_transition(mut p)?
+            if std.text.eq_ignore_ascii_case(unquote(p.t[name].text), unquote(p.t[other].text)) {
+                p.i = other
+                fail val_expected(p, "distinct transition table aliases")
+            }
+        }
+    }
+    if val_take(mut p, "FOR") {
+        val_need(mut p, "EACH")?
+        if !val_take(mut p, "ROW") { val_need(mut p, "STATEMENT")? }
+    }
+    if val_take(mut p, "WITH") { val_with_items(mut p)? }
+    if !(val_key(p) is "INSERT" | "UPDATE" | "DELETE" | "MERGE") { fail val_expected(p, "DML trigger body") }
+    val_dml(mut p)?
+}
+
+priv fn val_duck_view_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if !val_ident_at(p) || upper(unquote(p.t[p.i].text)) != "DEFER_BINDING" {
+        fail val_expected(p, "DEFER_BINDING")
+    }
+    p.i += 1
+    if val_take(mut p, "=") {
+        if !(val_key(p) is "TRUE" | "FALSE" | "NULL" | "NONE") { fail val_expected(p, "a boolean") }
+        p.i += 1
+    }
+    let _ = val_take(mut p, ",")
+    val_need(mut p, ")")?
+}

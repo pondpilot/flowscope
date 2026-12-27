@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "standalone lint accepts additional complete identifier and declaration forms" {
+    let ranges: Vec<Span> = []
+    for (dialect, sql) in [
+        ("bigquery", "SELECT * FROM abc-123x.dataset.t"),
+        ("bigquery", "SELECT a FROM proj-1.ds-2x.tbl-3a t JOIN d.t-4d USING (a)"),
+        ("databricks", "DECLARE var"),
+        ("databricks", "DECLARE OR REPLACE VARIABLE v"),
+        ("databricks", "DECLARE x, y"),
+        ("oracle", "SELECT CASE WHEN x = 1 THEN 1 ELSE 0 END CASE AS flag FROM t"),
+        ("oracle", "SELECT CASE x WHEN 1 THEN 1 ELSE 0 END check_x AS flag FROM t"),
+        ("oracle", "SELECT CASE WHEN a THEN CASE WHEN b THEN c END END AS x, CASE WHEN d THEN e END CASE AS y FROM t"),
+        ("oracle", "DECLARE x := 1; BEGIN NULL; END"),
+        ("snowflake", "ALTER DATABASE db UNSET EVENT_TABLE = db.schema.events"),
+        ("snowflake", "ALTER EXTERNAL TABLE t UNSET TAG team = 'blue', db.schema.tag = 'tag'"),
+        ("snowflake", "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS(flag)"),
+    ] {
+        let tokens = lex(sql, dialect)
+        assert (try val_parse_document(sql, tokens.view_of(), dialect)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, tokens.view_of(), dialect, mut ranges, true)?
+        assert ranges == [Span { start: 0, end: tokens.len() }]
+    }
+    let sql = "SELECT COUNT(1) FROM abc-42a.ds.t"
+    let fixed = fix_sql(sql, "bigquery", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert fixed.sql == "SELECT COUNT(*) FROM abc-42a.ds.t"
+}
+
+test "lint extensions preserve identifier boundaries and require complete assignments" {
+    let ranges: Vec<Span> = []
+    for (dialect, sql) in [
+        ("bigquery", "SELECT * FROM t-"),
+        ("bigquery", "SELECT * FROM t- 5"),
+        ("bigquery", "SELECT * FROM t-1a."),
+        ("bigquery", "SELECT * FROM t-1.5"),
+        ("databricks", "DECLARE OR REPLACE"),
+        ("databricks", "DECLARE VARIABLE x ="),
+        ("databricks", "DECLARE x,"),
+        ("sparksql", "DECLARE var"),
+        ("oracle", "SELECT CASE WHEN x THEN 1 END CASE AS"),
+        ("oracle", "SELECT CASE WHEN x THEN END CASE AS flag FROM t"),
+        ("oracle", "DECLARE x := ; BEGIN NULL; END"),
+        ("oracle", "DECLARE x := 2; BEGIN NULL;"),
+        ("snowflake", "ALTER DATABASE db UNSET EVENT_TABLE ="),
+        ("snowflake", "ALTER DATABASE db UNSET COMMENT = 'bad'"),
+        ("snowflake", "ALTER EXTERNAL TABLE t UNSET TAG team ="),
+        ("snowflake", "ALTER TABLE t UNSET TAG team = 'bad'"),
+        ("snowflake", "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS()"),
+        ("snowflake", "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS(SELECT)"),
+    ] {
+        let tokens = lex(sql, dialect)
+        assert (try val_parse_ranges_with_dialect(sql, tokens.view_of(), dialect, mut ranges, true)).is_err()
+        assert ranges.is_empty()
+    }
+}

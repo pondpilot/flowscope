@@ -1,0 +1,148 @@
+namespace flowscope
+
+// ScriptDom 170 and FabricDW both recognize the original federation
+// range syntax and the original availability group and replica options.
+// SQL Server also has distributed groups, routing lists and listeners.
+priv fn val_mssql_federation(mut p: ValParser, verb: view str) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    if verb == "DROP" { return }
+    if verb == "CREATE" {
+        val_need(mut p, "(")?
+        val_mssql_source_ident(mut p)?
+        val_type(mut p)?
+        val_need(mut p, "RANGE")?
+    } else {
+        let drop = val_take(mut p, "DROP")
+        if !drop { val_need(mut p, "SPLIT")? }
+        val_need(mut p, "AT")?
+        val_need(mut p, "(")?
+        if drop && !val_take(mut p, "LOW") { val_need(mut p, "HIGH")? }
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "=")?
+        val_mssql_scalar(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_cluster_type(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "WSFC") && !val_take(mut p, "EXTERNAL") { val_need(mut p, "NONE")? }
+}
+
+priv fn val_mssql_availability_options(mut p: ValParser, create: bool) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    let mode = false
+    let distributed = false
+    let sql_server = p.dialect == "mssql"
+    loop {
+        if create && sql_server && !mode && (val_key(p) is "BASIC" | "DISTRIBUTED" | "CONTAINED") {
+            mode = true
+            distributed = val_matches(p, "DISTRIBUTED")
+            if val_take(mut p, "CONTAINED") {
+                if !val_take(mut p, "REUSE_SYSTEM_DATABASES") { let _ = val_take(mut p, "AUTOSEEDING_SYSTEM_DATABASES") }
+            } else { p.i += 1 }
+        } else {
+            let key = val_mssql_setting(mut p, mut seen)?
+            if p.t[key].word("REQUIRED_COPIES_TO_COMMIT") { val_mssql_integer(mut p)? }
+            else if !sql_server { fail val_expected(p, "REQUIRED_COPIES_TO_COMMIT") }
+            else {
+                match p.t[key].upper {
+                    "HEALTH_CHECK_TIMEOUT" | "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT" => val_mssql_integer(mut p)?,
+                    "FAILURE_CONDITION_LEVEL" => { let _ = val_mssql_bounded_integer(mut p, 1, 5)? },
+                    "AUTOMATED_BACKUP_PREFERENCE" => {
+                        if !val_take(mut p, "PRIMARY") && !val_take(mut p, "SECONDARY") && !val_take(mut p, "SECONDARY_ONLY") {
+                            val_need(mut p, "NONE")?
+                        }
+                    },
+                    "DB_FAILOVER" => val_mssql_ddl_switch(mut p)?,
+                    "DTC_SUPPORT" => { if !val_take(mut p, "PER_DB") { val_need(mut p, "NONE")? } },
+                    "CLUSTER_CONNECTION_OPTIONS" => val_mssql_text(mut p)?,
+                    "CLUSTER_TYPE" if create => val_mssql_cluster_type(mut p)?,
+                    "WRITE_LEASE_VALIDITY" if create => val_mssql_integer(mut p)?,
+                    "ROLE" if !create => val_need(mut p, "SECONDARY")?,
+                    _ => fail val_expected(p, "an availability group option"),
+                }
+            }
+        }
+        if !create || !sql_server || !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    distributed
+}
+
+priv fn val_mssql_availability_databases(mut p: ValParser) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    while val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_alter_availability(mut p: ValParser) fails { ValError } {
+    let sql_server = p.dialect == "mssql"
+    if val_take(mut p, "SET") { let _ = val_mssql_availability_options(mut p, false)?; return }
+    if val_take(mut p, "FAILOVER") {
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "(")?
+            val_need(mut p, "TARGET")?
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+            val_need(mut p, ")")?
+        }
+        return
+    }
+    if val_take(mut p, "JOIN") {
+        if sql_server && val_pair(mut p, "AVAILABILITY", "GROUP") { val_mssql_replicas(mut p, true, false)? }
+        else if sql_server && val_take(mut p, "WITH") {
+            // Linux availability groups specify the cluster type on JOIN.
+            val_need(mut p, "(")?
+            val_need(mut p, "CLUSTER_TYPE")?
+            val_need(mut p, "=")?
+            val_mssql_cluster_type(mut p)?
+            val_need(mut p, ")")?
+        }
+        return
+    }
+    if val_key(p) is "ONLINE" | "OFFLINE" | "FORCE_FAILOVER_ALLOW_DATA_LOSS" { p.i += 1; return }
+    if sql_server && (val_take(mut p, "GRANT") || val_take(mut p, "DENY")) {
+        val_need(mut p, "CREATE")?
+        val_need(mut p, "ANY")?
+        val_need(mut p, "DATABASE")?
+        return
+    }
+    if sql_server && val_take(mut p, "RESTART") {
+        val_need(mut p, "LISTENER")?
+        val_mssql_text(mut p)?
+        return
+    }
+    let remove = val_take(mut p, "REMOVE")
+    let modify = !remove && val_take(mut p, "MODIFY")
+    if !remove && !modify { val_need(mut p, "ADD")? }
+    if !modify && val_take(mut p, "DATABASE") { val_mssql_availability_databases(mut p)? }
+    else if sql_server && modify && val_pair(mut p, "AVAILABILITY", "GROUP") {
+        val_mssql_replicas(mut p, true, true)?
+    } else if sql_server && val_take(mut p, "LISTENER") {
+        if remove { val_mssql_text(mut p)? } else { val_mssql_ag_listener(mut p, modify)? }
+    } else {
+        val_need(mut p, "REPLICA")?
+        val_mssql_replicas(mut p, false, modify, remove)?
+    }
+}
+
+priv fn val_mssql_availability(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    if val_take(mut p, "FEDERATION") { val_mssql_federation(mut p, verb)?; return true }
+    if !val_pair(mut p, "AVAILABILITY", "GROUP") { return false }
+    val_mssql_source_ident(mut p)?
+    if verb == "ALTER" { val_mssql_alter_availability(mut p)? }
+    else if verb == "CREATE" {
+        let distributed = val_take(mut p, "WITH") && val_mssql_availability_options(mut p, true)?
+        if distributed {
+            val_need(mut p, "AVAILABILITY")?
+            val_need(mut p, "GROUP")?
+        } else {
+            val_need(mut p, "FOR")?
+            if val_take(mut p, "DATABASE") { val_mssql_availability_databases(mut p)? }
+            val_need(mut p, "REPLICA")?
+        }
+        val_mssql_replicas(mut p, distributed, false)?
+        if !distributed && p.dialect == "mssql" && val_take(mut p, "LISTENER") { val_mssql_ag_listener(mut p, false)? }
+    }
+    true
+}

@@ -1,0 +1,214 @@
+namespace flowscope
+
+// A joined input consumes its own ON or USING. Commas in the following
+// PIVOT/UNPIVOT lists separate expressions, never additional sources.
+priv fn query_duck_pivot(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                         target: Option<str>) {
+    let p = ValParser { t: tokens.view_of()[..end], i: start + 1, sql: "", dialect: "duckdb" }
+    if (try val_joins(mut p)).is_err() { return }
+    push_scope(mut ctx)
+    analyze_from(mut ctx, tokens, start + 1, p.i, target)
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    if tokens[start].upper is "PIVOT" | "PIVOT_WIDER" { rel_pivot_sources(mut ctx, tokens, p.i, end, sink) }
+    if sink is .Some(id) && ctx.column_lineage {
+        let complete = if tokens[start].upper is "UNPIVOT" | "PIVOT_LONGER" {
+            query_duck_unpivot(mut ctx, tokens, mut p, sink)
+        } else {
+            query_duck_keys(mut ctx, tokens, mut p, sink)
+        }
+        // Dynamic keys depend on data values. Keep the table dependency
+        // without inventing one output column per expression.
+        let last = ctx.scopes.len() - 1
+        for i in column_instances(ctx.scopes[last]) {
+            let source = ctx.scopes[last].relations[i].id.clone()
+            column_flow(mut ctx, source, id, .None, true)
+        }
+        if !complete { rel_best_effort_issue(mut ctx, tokens[start].upper) }
+    }
+    pop_scope(mut ctx)
+}
+
+priv fn query_pivot_values(tokens: Vec<Token>, open: u64, close: u64, dialect: str,
+                          prefixed: bool = false) -> Vec<str> {
+    let names: Vec<str> = []
+    let i = open + 1
+    if i >= close || tokens[i].word("ANY") || rel_pivot_query(tokens, i, close, dialect) { return names }
+    while i < close {
+        let stop = projection_item_end(tokens, i, close, dialect)
+        let item = projection_item(tokens, i, stop, dialect)
+        if item.alias is .Some(alias) {
+            let name = if dialect == "sparksql" { projection_spark_label(tokens, alias) }
+                else { projection_alias_name(tokens[alias], dialect) }
+            if name.is_empty() && dialect == "sparksql" { return [] }
+            names.push(move name)
+        }
+        else if dialect == "duckdb" && query_pivot_literal(tokens, i, stop, dialect) is .Some(value) {
+            names.push(value.1.clone())
+        }
+        else if dialect == "sparksql" && query_spark_pivot_tuple(tokens, i, stop) is .Some(label) {
+            names.push(move label)
+        }
+        else if dialect == "bigquery" && query_bigquery_pivot_name(tokens, i, stop, prefixed) is .Some(name) {
+            names.push(move name)
+        } else if i + 1 == stop && tokens[i].kind is "string" | "number" | "quoted" | "word" {
+            if dialect is "snowflake" | "starrocks" && tokens[i].kind == "string" {
+                names.push(tokens[i].text.clone())
+            } else { names.push(projection_alias_name(tokens[i], dialect)) }
+        } else if i + 2 == stop && tokens[i].text == "-" && tokens[i + 1].kind == "number" {
+            names.push("-${tokens[i + 1].text}")
+        } else { return [] }
+        i = stop + 1
+    }
+    names
+}
+
+// Dynamic pivots can still expose their explicit grouping keys.
+priv fn query_duck_keys(mut ctx: Context, tokens: Vec<Token>, mut p: ValParser, sink: Option<str>) -> bool {
+    let keys: Vec<ColumnRef> = []
+    let labels: Vec<str> = []
+    let single = true
+    let known_empty = false
+    if val_take(mut p, "ON") {
+        loop {
+            let first = p.i
+            if (try val_duck_pivot_key(mut p)).is_err() { return false }
+            let refs = column_refs_with_warning(mut ctx, tokens, first, p.i)
+            keys.append_move(move refs)
+            if val_take(mut p, "IN") {
+                let open = p.i
+                if (try val_pivot_in(mut p)).is_err() { return false }
+                if single && tokens[open].text == "(" {
+                    if query_duck_pivot_labels(tokens, open + 1, p.i - 1) is .Some(values) {
+                        known_empty = values.is_empty()
+                        labels = move values
+                    } else { labels = query_pivot_values(tokens, open, p.i - 1, "duckdb") }
+                }
+            }
+            if !val_take(mut p, ",") || val_key(p) is "USING" | "GROUP" | "" { break }
+            single = false
+        }
+    }
+    let measures = QueryRange {}
+    if val_take(mut p, "USING") {
+        let first = p.i
+        if (try val_pivot_aggregates(mut p)).is_err() { return false }
+        measures = QueryRange { start: first, end: p.i }
+    }
+    let grouping = if val_pair(mut p, "GROUP", "BY") { QueryRange { start: p.i, end: p.t.len() } }
+        else { QueryRange {} }
+    if !single { labels.clear() }
+    query_pivot_outputs(mut ctx, tokens, keys, measures, labels, grouping, sink) || single && known_empty
+}
+
+priv fn query_standard_pivot(mut ctx: Context, t: Vec<Token>, first: u64, end: u64, sink: Option<str>) -> bool {
+    let p = ValParser { t: t.view_of()[..end], i: first, sql: "", dialect: ctx.reg.dialect }
+    if (try val_pivot_aggregates(mut p)).is_err() || !val_take(mut p, "FOR") { return false }
+    let measures = QueryRange { start: first, end: p.i - 1 }
+    let stop = dml_find(t, p.i + 1, end, "IN")
+    if stop >= end { return false }
+    let refs = column_refs_with_warning(mut ctx, t, p.i, stop)
+    let keys = column_expand_refs(ctx, move refs)
+    let open = stop + 1
+    let labels: Vec<str> = []
+    let grouping = QueryRange {}
+    if open < end && t[open].text == "(" {
+        let close = matching_paren(t, open)
+        if close >= end { return false }
+        if close + 1 == end || t[close + 1].upper is "GROUP" | "DEFAULT" {
+            let prefixed = ctx.reg.dialect == "bigquery" &&
+                projection_item(t, first, projection_item_end(t, first, measures.end, "bigquery"), "bigquery").alias.is_some()
+            labels = query_pivot_values(t, open, close, ctx.reg.dialect, prefixed)
+        }
+        if close + 3 < end && t[close + 1].word("GROUP") && t[close + 2].word("BY") {
+            grouping = QueryRange { start: close + 3, end }
+        }
+    }
+    query_pivot_outputs(mut ctx, t, keys, measures, labels, grouping, sink)
+}
+
+priv struct PivotMeasure {
+    priv name: str
+    priv expression: Option<str>
+    priv inputs: Vec<ColumnRef>
+}
+
+priv fn query_pivot_label(label: str, measure: str, dialect: str) -> str {
+    if measure.is_empty() { return label.clone() }
+    if dialect == "bigquery" { "${measure}_$label" } else { "${label}_$measure" }
+}
+
+// Emit one group of measures per IN value. The pivot key feeds every
+// generated column, but a measure never draws on another measure's fields.
+priv fn query_pivot_outputs(mut ctx: Context, tokens: Vec<Token>, keys: Vec<ColumnRef>, measures: QueryRange,
+                           labels: Vec<str>, grouping: QueryRange, sink: Option<str>) -> bool {
+    let fields: Vec<PivotMeasure> = []
+    let exclude: Set<str> = []
+    for key in keys { let _ = exclude.insert(normalize_identifier(ctx.reg, key.column)) }
+    let multiple = projection_item_end(tokens, measures.start, measures.end, ctx.reg.dialect) + 1 < measures.end
+    let i = measures.start
+    let edges: u64 = 0
+    while i < measures.end {
+        let next = projection_item_end(tokens, i, measures.end, ctx.reg.dialect)
+        let item = projection_item(tokens, i, next, ctx.reg.dialect)
+        let refs = column_refs_with_warning(mut ctx, tokens, item.start, item.end)
+        let inputs = column_expand_refs(ctx, move refs)
+        for ref in inputs { let _ = exclude.insert(normalize_identifier(ctx.reg, ref.column)) }
+        // A scalar subquery has its own scope. Even if its result shares
+        // a name with a grouping field, it cannot remove that field.
+        if ctx.reg.dialect == "redshift" {
+            rel_scalar_inputs(mut ctx, tokens, item.start, item.end, mut inputs, sink)
+        }
+        edges += 1 + keys.len() + inputs.len()
+        let expr = format_sql(tokens, item.start, item.end, ctx.reg.dialect)
+        let name = if !multiple && (dialect_family(ctx.reg.dialect) == "databricks" || ctx.reg.dialect == "starrocks") {
+            ""
+        } else if ctx.reg.dialect == "sparksql" && item.alias is .Some(alias) {
+            let label = projection_spark_label(tokens, alias)
+            if label.is_empty() { return false }
+            move label
+        } else if item.alias is .Some(alias) { projection_alias_name(tokens[alias], ctx.reg.dialect) }
+        else if multiple { expr.clone() } else { "" }
+        fields.push(PivotMeasure { name, expression: .Some(expr), inputs })
+        i = next + 1
+    }
+    if fields.is_empty() {
+        fields.push(PivotMeasure { name: "", expression: .Some("COUNT(*)"), inputs: [] })
+        edges = keys.len() + 1
+    }
+    let checkpoint = ctx.query_columns.len()
+    if grouping.start < grouping.end {
+        let group = grouping
+        if ctx.reg.dialect == "duckdb" && tokens[group.start].text == "(" &&
+            matching_paren(tokens, group.start) == group.end - 1 {
+            group.start += 1
+            group.end -= 1
+        }
+        let groups: Set<str> = []
+        for j in group.start..group.end {
+            if tokens[j].ident() { let _ = groups.insert(projection_group_key(ctx.reg, tokens, j, j + 1)) }
+        }
+        let outputs = analyze_projection_grouped(mut ctx, tokens, group.start, group.end, groups, sink)
+        ctx.query_columns.append_move(move outputs)
+    } else {
+        let outputs = projection_filtered_star(mut ctx, tokens, .None, exclude, false, sink)
+        ctx.query_columns.append_move(move outputs)
+    }
+    // A small query can describe a huge Cartesian product of measures
+    // and values. Retain the grouping and row dependencies in that case.
+    if labels.is_empty() || labels.len() > 65536 / edges { return false }
+    for field in mut fields { field.inputs.append_move(keys.clone()) }
+    let used: Map<str, u64> = Map.new()
+    if ctx.reg.dialect == "duckdb" {
+        for j in checkpoint..ctx.query_columns.len() { used.insert(lower(ctx.query_columns[j].name), 0) }
+    }
+    for label in labels {
+        for field in fields {
+            let name = query_pivot_label(label, field.name, ctx.reg.dialect)
+            if ctx.reg.dialect == "duckdb" { name = query_duck_pivot_output(move name, mut used) }
+            if add_output(mut ctx, sink, name, field.inputs, field.expression, .None, .None, false) is .Some(column) {
+                ctx.query_columns.push(move column)
+            }
+        }
+    }
+    true
+}

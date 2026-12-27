@@ -1,0 +1,92 @@
+namespace flowscope
+
+test "T-SQL FOR clauses accept Unicode labels and complete output directives" {
+    for dialect in ["mssql", "fabric"] {
+        for clause in ["XML PATH(N'注文'), ROOT(N'文書'), TYPE", "XML RAW(n'row'), XMLSCHEMA(N'urn:x')",
+            "XML AUTO, ELEMENTS ABSENT, BINARY BASE64, ROOT('all')", "XML EXPLICIT, XMLDATA, TYPE",
+            "XML PATH(''), ELEMENTS XSINIL, ROOT", "JSON PATH, ROOT(N'Δ'), INCLUDE_NULL_VALUES",
+            "JSON AUTO, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER", "BROWSE"] {
+            check_val_accept("SELECT a FROM t FOR $clause OPTION (RECOMPILE)", dialect)
+            check_val_accept("SELECT (SELECT a FROM t ORDER BY a FOR $clause)", dialect)
+        }
+        for clause in ["XML PATH(@tag)", "XML RAW(1)", "XML EXPLICIT('r')", "XML AUTO, XMLSCHEMA(NULL)",
+            "XML AUTO, ROOT(@x)", "JSON PATH('j')", "JSON AUTO, ROOT(123)", "JSON PATH, ROOT()",
+            "XML PATH, TYPE, type", "XML AUTO, XMLSCHEMA('a'), XMLSCHEMA('b')",
+            "XML RAW, ELEMENTS ABSENT, ELEMENTS XSINIL", "XML RAW, BINARY BASE64, BINARY BASE64",
+            "JSON AUTO, ROOT('a'), ROOT('b')", "JSON PATH, INCLUDE_NULL_VALUES, INCLUDE_NULL_VALUES",
+            "JSON AUTO, ROOT(N'x'), WITHOUT_ARRAY_WRAPPER", "JSON PATH, WITHOUT_ARRAY_WRAPPER, ROOT",
+            "JSON PATH, WITHOUT_ARRAY_WRAPPER, WITHOUT_ARRAY_WRAPPER", "BROWSE FOR XML AUTO"] {
+            assert (try parse_sql_with_dialect("SELECT a FROM t FOR $clause", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL FOR UPDATE consumes column references rather than lock options" {
+    for dialect in ["mssql", "fabric"] {
+        for head in ["SELECT a FROM t", "DECLARE c CURSOR FOR SELECT a FROM t",
+            "SET @c=CURSOR FOR SELECT a FROM t"] {
+            for suffix in ["READ ONLY", "UPDATE", "UPDATE OF [select], t.a, db..t.k", "UPDATE OF .t.c, ..t.d",
+                "UPDATE OF t.$$node_id, ROWGUIDCOL, t.IDENTITYCOL", "UPDATE OF a.[⍺], NOWAIT, SKIP"] {
+                let sql = "$head FOR $suffix"
+                if head.starts_with("DECLARE") { check_utility(sql, dialect)? }
+                else { check_val_accept(sql, dialect) }
+                assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+            }
+            for suffix in ["SHARE", "UPDATE OF t..x", "UPDATE OF .x", "UPDATE OF @x", "UPDATE OF a.⍺",
+                "UPDATE OF t.*", "UPDATE OF x,", "UPDATE OF DEFAULT", "UPDATE OF a NOWAIT",
+                "UPDATE NOWAIT", "UPDATE SKIP LOCKED", "UPDATE FOR JSON PATH", "UPDATE FOR UPDATE"] {
+                assert (try parse_sql_with_dialect("$head FOR $suffix", dialect)).is_err()
+            }
+        }
+        check_val_accept("SELECT x FROM t FOR UPDATE OF t.x", dialect)
+    }
+    check_val_accept("SELECT a FROM t FOR UPDATE OF t NOWAIT", "postgres")
+}
+
+test "T-SQL output labels stop before a grouped statement and complete XML options" {
+    for dialect in ["mssql", "fabric"] {
+        for mode in ["XML PATH", "XML RAW", "XML PATH, ROOT", "XML AUTO, XMLSCHEMA", "JSON AUTO, ROOT"] {
+            assert parse_sql_with_dialect("SELECT a FROM t FOR $mode (SELECT 1)", dialect)?.len() == 2
+            assert parse_sql_with_dialect("SELECT a FROM t FOR $mode ((SELECT 1))", dialect)?.len() == 2
+            assert (try parse_sql_with_dialect("SELECT a FROM t FOR $mode (SELECT)", dialect)).is_err()
+        }
+        for suffix in ["TYPE", "ROOT", "XMLSCHEMA", "ELEMENTS"] {
+            check_val_error("SELECT a FROM t FOR XML PATH, $suffix RECEIVE x FROM q", dialect, "separator")
+            check_val_accept("SELECT a FROM t FOR XML PATH, $suffix; RECEIVE x FROM q", dialect)
+        }
+        check_val_accept("SELECT a FROM t FOR XML PATH, ROOT('r') RECEIVE x FROM q", dialect)
+        check_val_accept("SELECT a FROM t FOR XML PATH, TYPE THROW 51000, 'error', 1", dialect)
+    }
+}
+
+test "T-SQL namespace prefixes follow the identifier grammar" {
+    for dialect in ["mssql", "fabric"] {
+        for bindings in ["N'urn:foo' AS [select]", "'urn:bar' AS x, DEFAULT N'urn:default'", "DEFAULT ''"] {
+            check_val_accept("WITH XMLNAMESPACES($bindings) SELECT 1 FOR XML RAW", dialect)
+        }
+        for bindings in ["'foo' AS @p", "'foo' AS 'x'", "'foo' AS select", "N'foo' AS []", "DEFAULT @p",
+            "@u AS x", "1 AS q", "'foo' AS q,"] {
+            assert (try parse_sql_with_dialect("WITH XMLNAMESPACES($bindings) SELECT 1", dialect)).is_err()
+        }
+    }
+}
+
+test "SQLFluff T-SQL formatting extensions stay outside strict FOR clauses" {
+    let config = fix_config(["LINT_LT_001"])
+    for clause in ["XML RAW(42)", "XML PATH(@label)", "XML TYPE", "XML AUTO, TYPE, TYPE",
+        "XML PATH, ROOT(NULL)", "JSON WITHOUT_ARRAY_WRAPPER", "JSON AUTO, PATH", "JSON PATH, ROOT(@name)",
+        "JSON AUTO, ROOT('x'), WITHOUT_ARRAY_WRAPPER"] {
+        let sql = "SELECT a FROM t FOR $clause"
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for head in ["DECLARE c CURSOR FOR SELECT a FROM t", "SET @c=CURSOR FOR SELECT a FROM t"] {
+        let sql = "$head FOR UPDATE OF @k, db..t.x"
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for clause in ["XML PATH, ROOT()", "JSON PATH, TYPE", "XML AUTO, BINARY", "JSON PATH,",
+        "XML AUTO, NOT_AN_OPTION", "UPDATE OF", "UPDATE NOWAIT"] {
+        assert fix_errors(lint_source("SELECT a FROM t FOR $clause", "mssql", config, .None), "PARSE_ERROR")
+    }
+}

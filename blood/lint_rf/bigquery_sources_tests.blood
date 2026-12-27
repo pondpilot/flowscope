@@ -1,0 +1,53 @@
+namespace flowscope
+
+test "BigQuery numeric dash suffixes are part of the source unless an alias is separated" {
+    let d = "bigquery"
+    let rel = "project-1a-2x.logs.events-2c"
+    let sql = "SELECT * FROM $rel JOIN data.events-1d USING (id)"
+    assert al_test(sql, d, "LINT_AL_001").is_empty()
+    assert al_test(sql, d, "LINT_AL_005").is_empty()
+    let plain = "SELECT x.id FROM $rel x"
+    let aliases = al_test(plain, d, "LINT_AL_001")
+    assert aliases.len() == 1 && al_test_fix(plain, aliases[0]) == "SELECT x.id FROM $rel AS x"
+    let spaced = "SELECT x.id FROM events-2 x"
+    let after = al_test(spaced, d, "LINT_AL_001")
+    assert after.len() == 1 && al_test_fix(spaced, after[0]) == "SELECT x.id FROM events-2 AS x"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let used = "SELECT x.id FROM $rel AS x"
+    let forbid = al_test_config(used, d, config)
+    assert forbid.len() == 1 && forbid[0].code == "LINT_AL_007" && forbid[0].autofix.is_none()
+    let star = "SELECT * FROM $rel AS x"
+    let forbidden = al_test_config(star, d, config)
+    assert forbidden.any { v => v.code == "LINT_AL_007" && al_test_fix(star, v) == "SELECT * FROM $rel" }
+    let unused = al_test(star, d, "LINT_AL_005")
+    assert unused.len() == 1 && al_test_fix(star, unused[0]) == "SELECT * FROM $rel"
+}
+
+test "AL04 compares entire BigQuery dashed components including the numeric part" {
+    let d = "bigquery"
+    for suffix in ["2c", "events"] {
+        let distinct = "SELECT * FROM p.a-$suffix, q.b-$suffix"
+        assert al_test(distinct, d, "LINT_AL_004").is_empty()
+        let sql = distinct.replace("q.b-", "q.a-")
+        let aliases = al_test(sql, d, "LINT_AL_004")
+        let name = "a-$suffix"
+        assert aliases.len() == 1 && aliases[0].message == "Duplicate table alias '$name'. Table aliases should be unique."
+        assert aliases[0].span == .Some(Span { start: sql.len() - name.len(), end: sql.len() })
+    }
+}
+
+test "RF03 and RF06 use the BigQuery table path boundary without splitting adjacent letters" {
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let d = "bigquery"
+    let code = "LINT_RF_003"
+    let sql = "SELECT id FROM p-1a.ds.events"
+    let refs = rf_test(sql, d, options)?
+    assert rf_test_fix(sql, refs, code) == "SELECT events.id FROM p-1a.ds.events"
+    assert rf_test_count(refs, "LINT_RF_006") == 5
+    assert refs.any { v => v.message == "Missing quoted identifier 1a." && v.span == .Some(Span { start: 17, end: 19 }) }
+    let dashed = "SELECT id FROM p.ds.events-2c"
+    let issues = rf_test(dashed, d, options)?
+    assert rf_test_count(issues, code) == 1 && rf_test_fix(dashed, issues, code) == dashed
+    let alias = "$dashed AS s"
+    assert rf_test_fix(alias, rf_test(alias, d, options)?, code) == "SELECT s.id FROM p.ds.events-2c AS s"
+}

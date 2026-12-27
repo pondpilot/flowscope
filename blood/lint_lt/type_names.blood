@@ -1,0 +1,311 @@
+namespace flowscope
+
+// The same type can be a keyword in a dialect with a dedicated datatype
+// grammar and an identifier elsewhere. Keep type roles separate from
+// identically named columns, aliases and calls.
+priv fn lt_type_keyword(t: Token, dialect: str) -> bool {
+    let word = t.upper
+    match dialect {
+        "postgres" | "greenplum" | "redshift" | "duckdb" =>
+            lt_parameter_type(word) || (word is "TIMESTAMPTZ" | "TIMETZ"),
+        "vertica" => (lt_parameter_type(word) && word != "TEXT") || word == "ARRAY",
+        "mssql" | "sparksql" | "databricks" | "exasol" | "trino" | "athena" | "hive" | "impala" =>
+            lt_parameter_type(word),
+        "teradata" | "sqlite" | "clickhouse" | "bigquery" => false,
+        _ => word is "TIME" | "TIMESTAMP",
+    }
+}
+
+priv fn lt_type_label(t: Token, dialect: str) -> str {
+    if lt_type_keyword(t, dialect) { "'${t.text}' keyword" } else { "data type identifier" }
+}
+
+priv fn lt_temporal_type(word: str) -> bool {
+    word is "DATE" | "TIME" | "TIMESTAMP"
+}
+
+// The same pair can be a typed value (price '1.25') or a column
+// followed by a quoted alias. Check both sides of a diagnostic against
+// the same operand and dialect, including schema-qualified type names.
+priv fn lt_literal_name(t: [Token], i: u64, dialect: str, ctx: LtNameContext) -> Option<str> {
+    let value = if t[i].kind == "string" { i } else { i + 1 }
+    if value == 0 || value >= t.len() || !t[value].text.starts_with("'") { return .None }
+    let at = value - 1
+    let token = t[at]
+    let word = token.upper
+    let literal = i == value
+    let family = dialect_family(dialect)
+    let target = ctx.first_target > 0 && ctx.first_target < t.len() && ctx.clause == .Other &&
+        token.depth == t[ctx.first_target].depth && cp_alias_end(t, value, dialect)
+    if word == "AS" {
+        if literal && target { return .Some("quoted identifier") }
+        return .None
+    }
+    if token.kind != "word" {
+        if target && literal && (token.kind is "number" | "quoted" || word == "]" ||
+            (word == ")" && (ctx.closed == 0 || lt_sized_literal(t, ctx.closed - 1, dialect).is_none()))) {
+            return .Some("quoted identifier")
+        }
+        return .None
+    }
+    let start = lt_name_prefix(t, at)
+    if start == 0 || (start != ctx.first_target && !lt_operand_position(t, start)) { return .None }
+    let qualified = start < at
+    if !qualified {
+        if word == "INTERVAL" && dialect != "sqlite" {
+            if !literal { return .Some("'${token.text}' keyword") }
+            if family == "databricks" { return .Some("signed quoted literal") }
+            if family is "oracle" | "mssql" | "vertica" { return .Some("date constructor literal") }
+            return .Some("quoted literal")
+        }
+        if cp_date_constructor(word, t[value], dialect) {
+            if literal { return .Some("date constructor literal") }
+            return .Some("'${token.text}' keyword")
+        }
+        if (cp_syntax_word(t, at) && !(word is "ROW" | "COLLATE" | "REGEXP")) ||
+            (word is "LEADING" | "TRAILING" | "BOTH" | "RETURN" | "DEFAULT" | "VALUES" | "FETCH") ||
+            (family == "mysql" && mysql_charset_introducer(token, dialect)) { return .None }
+        if (word == "BINARY" && family == "mysql") ||
+            (word == "ARRAY" && (family is "trino" | "databricks" | "vertica")) ||
+            (word == "STRUCT" && ((family is "hive" | "databricks" | "duckdb") || dialect == "athena")) ||
+            (word == "MAP" && (family is "trino" | "duckdb")) || (word == "ROW" && dialect == "trino") {
+            if literal { return .Some("quoted literal") }
+            return .Some("'${token.text}' keyword")
+        }
+    }
+    let typed = if qualified { family is "ansi" | "db2" | "flink" | "oracle" | "mssql" | "vertica" |
+            "postgres" | "redshift" | "soql" | "duckdb" }
+        else if family == "mssql" { word != "NULL" && !word.starts_with("_") &&
+            (at == ctx.first_target || t[at - 1].text == ",") }
+        else { (family is "clickhouse" | "soql") || (family == "redshift" && word == "NCHAR") ||
+            cp_literal_datatype(word, dialect, false) }
+    if typed {
+        if literal { return .Some("quoted literal") }
+        let keyword = match family {
+            "postgres" | "duckdb" => lt_temporal_type(word) || (word is "TIMETZ" | "TIMESTAMPTZ") ||
+                (word != "DOUBLE" && lt_decl_keyword(token, "", dialect, false)),
+            "redshift" => !qualified && (lt_temporal_type(word) ||
+                (word is "GEOGRAPHY" | "GEOMETRY" | "DATETIME" | "TIMESTAMPTZ") ||
+                lt_decl_keyword(token, "", dialect, false)),
+            "mssql" => (word is "GEOGRAPHY" | "GEOMETRY" | "VECTOR") || lt_decl_keyword(token, "", dialect, false),
+            "vertica" => !qualified && lt_decl_keyword(token, "", dialect, false),
+            "hive" | "databricks" | "trino" | "exasol" => true,
+            _ => lt_type_keyword(token, family),
+        }
+        if keyword { return .Some("'${token.text}' keyword") }
+        return .Some("data type identifier")
+    }
+    if !target { return .None }
+    if literal { return .Some("quoted identifier") }
+    if word is "TRUE" | "FALSE" | "NULL" { return .None }
+    if !qualified && family == "mysql" && cp_reserved_word(word, dialect) { return .Some("variable") }
+    .Some("naked identifier")
+}
+
+// In a SELECT target SQLFluff can match an otherwise reserved function
+// name as a type before a signed number. CAST(x AS type) and subqueries
+// have their own grammar and cannot be type parameters.
+priv fn lt_signed_type(t: [Token], name: u64, sign: u64, family: str) -> bool {
+    if name == 0 || sign + 1 >= t.len() || !(t[sign].text is "+" | "-") || t[sign + 1].kind != "number" ||
+        !((family == "bigquery" && t[name].word("ARRAY")) || (family == "mssql" && t[name].word("CAST"))) {
+        return false
+    }
+    let first = if family == "mssql" && name >= 3 && t[name - 1].text == "=" && t[name - 2].ident() {
+        name - 2
+    } else { name }
+    if t[first - 1].upper is "SELECT" | "ALL" | "DISTINCT" { return true }
+    if t[first - 1].text != "," { return false }
+    // A comma can also separate arguments in an enclosing call.
+    if t[first].depth == 0 { return true }
+    let at = first - 1
+    while at > 0 {
+        at -= 1
+        if t[at].depth < t[first].depth { break }
+        if t[at].depth == t[first].depth && t[at].word("SELECT") { return true }
+    }
+    false
+}
+
+// In DECIMAL(8, 2) '1.23' the list qualifies a literal's type, while
+// DECIMAL(8, 2) AS amount would be an ordinary call. Some dialects
+// limit precision to particular types. MySQL has no typed literals.
+priv fn lt_sized_literal(t: [Token], i: u64, dialect: str) -> Option<LtBracketRole> {
+    if i + 3 >= t.len() || t[i].kind != "word" { return .None }
+    let word = t[i].upper
+    let family = dialect_family(dialect)
+    if i > 0 && t[i - 1].text == "." && (family is "teradata" | "sqlite" | "clickhouse") { return .None }
+    let parameterized = match family {
+        "mssql" => !(word is "CONVERT" | "TRY_CONVERT"),
+        "clickhouse" => word is "DECIMAL" | "NUMERIC" | "ARRAY" | "TUPLE" | "MAP",
+        "trino" => word is "DECIMAL" | "CHAR" | "VARCHAR" | "TIME" | "TIMESTAMP",
+        "databricks" => word is "CHAR" | "CHARACTER" | "VARCHAR" | "DECIMAL" | "DEC" | "NUMERIC",
+        "hive" => word is "DECIMAL" | "DEC" | "NUMERIC",
+        "exasol" => word is "VARCHAR" | "VARCHAR2" | "CHAR" | "NCHAR" | "NVARCHAR" | "NVARCHAR2" |
+            "CHARACTER" | "DECIMAL" | "DEC" | "NUMERIC" | "NUMBER" | "HASHTYPE" | "GEOMETRY",
+        "soql" => true,
+        _ => cp_literal_datatype(word, dialect, true),
+    }
+    if !parameterized { return .None }
+    let end = i + 2
+    while end < t.len() && ((t[end].kind is "number" | "string") || (t[end].upper is "TRUE" | "FALSE" | "NULL")) {
+        if family == "exasol" && t[end].kind != "number" { return .None }
+        end += 1
+        if val_at(t, end) == "," { end += 1 }
+        else { break }
+    }
+    // T-SQL and Teradata also allow expressions in type parameters.
+    // Check the following literal before attempting the expression
+    // grammar, so ordinary calls do not need a second parse.
+    let expression = val_at(t, end) != ")"
+    if expression {
+        if !(family is "mssql" | "teradata" | "clickhouse") ||
+            (val_at(t, i + 2) is "*" | "DISTINCT" | "ALL" | "SELECT" | "WITH") { return .None }
+        end = lt_close(t, i + 1)
+    }
+    if end + 1 >= t.len() || (!(t[end + 1].kind is "number" | "string") &&
+        !(t[end + 1].upper is "TRUE" | "FALSE" | "NULL") && !lt_signed_type(t, i, end + 1, family)) { return .None }
+    if expression {
+        let p = ValParser { t: t[..end], i: i + 2, dialect, sql: "", lint_extensions: true }
+        if (try val_expr_list(mut p)).is_err() || p.i != end { return .None }
+        if dialect == "teradata" { return .Some(.SpacedType) }
+    }
+    .Some(.Type)
+}
+
+// A precision list can follow a user-defined data type as well as a
+// built-in one. In dialects with a closed primitive grammar, a bare
+// primitive followed by a group is a different pair of segments.
+priv fn lt_precision_bracket(t: [Token], i: u64, dialect: str, open: u64, first: u64,
+                             before: str) -> Option<LtBracketRole> {
+    if i + 2 >= t.len() || t[i + 2].kind != "number" { return .None }
+    let cast = before == "AS" && open > 0 && (t[open - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST")
+    let column = first >= 2 && t[first - 1].ident() && (t[first - 2].text is "(" | ",") &&
+        t[first].depth == 1 && lt_create_subject(t) == "TABLE"
+    if !cast && !column && before != "::" { return .None }
+    let word = t[i].upper
+    if column && (lt_paren_keyword(word) || (word is "DEFAULT" | "CHECK" | "KEY")) { return .None }
+    if dialect == "postgres" && ((word is "INTERVAL" | "TIMETZ" | "TIMESTAMPTZ") ||
+        (column && val_postgis_subtype(word, false))) { return .Some(.Keyword) }
+    if dialect == "vertica" && (word is "GEOMETRY" | "GEOGRAPHY") { return .Some(.Keyword) }
+    if dialect is "databricks" | "sparksql" {
+        if word is "CHAR" | "CHARACTER" | "VARCHAR" | "DECIMAL" | "DEC" | "NUMERIC" { return .Some(.Type) }
+        if word is "BOOLEAN" | "TINYINT" | "SMALLINT" | "LONG" | "INT" | "INTEGER" | "BIGINT" |
+            "FLOAT" | "REAL" | "DOUBLE" | "DATE" | "TIMESTAMP" | "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" |
+            "STRING" | "BINARY" | "INTERVAL" | "VARIANT" | "GEOMETRY" | "GEOGRAPHY" { return .Some(.Keyword) }
+        if dialect == "databricks" && cast { return .Some(.Call) }
+    }
+    if (dialect is "hive" | "impala") && !(word is "DECIMAL" | "DEC" | "NUMERIC") { return .Some(.Keyword) }
+    if cast {
+        if (dialect is "postgres" | "duckdb" | "exasol") && (word is "INT" | "INTEGER" | "SMALLINT" |
+            "BIGINT" | "BOOLEAN" | "BOOL") { return .Some(.Keyword) }
+        if dialect == "exasol" && (word is "TIMESTAMP" | "DATE" | "FLOAT" | "DOUBLE") { return .Some(.Keyword) }
+        if dialect == "clickhouse" && !(word is "DECIMAL" | "NUMERIC" | "JSON") { return .Some(.SpacedType) }
+    }
+    .Some(.Type)
+}
+
+// Only a keyword directly inside data_type can trigger LT14. For
+// example, PostgreSQL gives DATE and TIME their own child segment,
+// and ANSI parses most simple type names as identifiers.
+priv fn lt_type_head(t: [Token], i: u64, dialect: str, declaration: bool, calls: Vec<u64>) -> bool {
+    if i == 0 { return false }
+    let word = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    let family = dialect_family(dialect)
+    let cast = !calls.is_empty() && (t[calls[calls.len() - 1]].upper is "CAST" | "SAFE_CAST" | "TRY_CAST")
+    let column = declaration && i >= 2 && t[i - 1].ident() && (t[i - 2].upper is "(" | "," | "ADD" | "COLUMN")
+    if prev != "::" && !(prev == "AS" && cast) && !column && !(declaration && (prev is "RETURNS" | "TYPE")) &&
+        !(dialect == "oracle" && i + 1 < t.len() && t[i + 1].kind == "string") &&
+        !((cast || declaration) && prev == "<" && i >= 2 && val_angle_type(t[i - 2].upper)) { return false }
+    if word == "DOUBLE" { return next == "PRECISION" && !(family is "trino" | "databricks" | "hive" |
+        "bigquery" | "clickhouse" | "teradata") }
+    if next == "<" {
+        if word == "ARRAY" { return dialect is "bigquery" | "flink" }
+        if word == "MAP" { return family is "hive" | "databricks" | "flink" }
+        return word == "STRUCT" && dialect == "bigquery"
+    }
+    if dialect == "athena" { return (word is "TIME" | "TIMESTAMP") && (next is "WITH" | "WITHOUT" | "(") }
+    lt_decl_keyword(t[i], next, dialect, column)
+}
+
+priv fn lt_decl_keyword(token: Token, next: str, dialect: str, column: bool) -> bool {
+    let word = token.upper
+    let family = dialect_family(dialect)
+    match family {
+        "postgres" | "duckdb" => (lt_bracket_type(word) && !lt_temporal_type(word) && word != "INTERVAL") ||
+            (word is "CHARACTER" | "NCHAR" | "DEC" | "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" |
+                "SMALLSERIAL" | "SERIAL2" | "SERIAL4" | "SERIAL8" | "MONEY" | "BIT" | "BPCHAR" | "XML" |
+                "TSVECTOR" | "TSQUERY" | "MACADDR8" | "VECTOR" | "PG_LSN") || val_pg_range_type(word, "postgres"),
+        "redshift" => word is "INT" | "INT2" | "INT4" | "INT8" | "INTEGER" | "BIGINT" | "SMALLINT" |
+            "DECIMAL" | "DEC" | "NUMERIC" | "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "CHAR" | "CHARACTER" |
+            "NCHAR" | "VARCHAR" | "NVARCHAR" | "TEXT" | "BPCHAR" | "BOOLEAN" | "BOOL" | "BINARY" | "VARBINARY",
+        "mssql" => word is "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "BIT" | "MONEY" | "SMALLMONEY" |
+            "DECIMAL" | "NUMERIC" | "DEC" | "FLOAT" | "REAL" | "DATE" | "SMALLDATETIME" | "DATETIME" |
+            "TIME" | "TIMESTAMP" | "DATETIME2" | "DATETIMEOFFSET" | "CHAR" | "CHARACTER" | "VARCHAR" |
+            "TEXT" | "NCHAR" | "NVARCHAR" | "NTEXT" | "BINARY" | "VARBINARY" | "XML" | "JSON" | "UNIQUEIDENTIFIER",
+        "vertica" => (word is "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "SMALLDATETIME" | "INTERVAL" |
+            "FLOAT" | "FLOAT8" | "REAL" | "INTEGER" | "INT" | "BIGINT" | "INT8" | "SMALLINT" | "TINYINT" |
+            "DECIMAL" | "NUMERIC" | "NUMBER" | "MONEY" | "GEOMETRY" | "GEOGRAPHY" | "UUID" | "VARCHAR" |
+            "CHAR" | "BINARY" | "VARBINARY" | "BYTEA" | "RAW" | "BOOLEAN") ||
+            (word == "CHARACTER" && (next is "VARYING" | "LARGE")) || (word == "LONG" && val_long_type(next, dialect)),
+        "exasol" => lt_type_keyword(token, dialect),
+        "sqlite" => word == "CHARACTER" && next == "VARYING",
+        "trino" | "databricks" | "hive" | "bigquery" | "clickhouse" | "teradata" => false,
+        _ => word == "TIME" || (word == "TIMESTAMP" && !(column && family == "mysql")) ||
+            ((word is "CHARACTER" | "BINARY") && (next is "VARYING" | "LARGE")) ||
+            (family == "mysql" && (word is "SIGNED" | "UNSIGNED")),
+    }
+}
+
+priv fn lt_column_type(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 { return false }
+    let word = t[i].upper
+    (t[i - 1].upper is "ADD" | "COLUMN" || (i >= 2 && t[i - 1].ident() &&
+        (t[i - 2].upper is "ADD" | "COLUMN" | "(" | ","))) &&
+        (lt_parameter_type(word) || (word is "TIMESTAMPTZ" | "TIMETZ") ||
+        (dialect == "vertica" && word == "ARRAY" && val_at(t, i + 1) == "["))
+}
+
+// An argument in a DDL signature may omit its name. Do not interpret
+// expression arguments inside the body or a nested parameterized type.
+priv fn lt_signature(t: [Token], open: u64, dialect: str) -> bool {
+    if open < 2 || t[open].depth != 0 || !t[open - 1].ident() { return false }
+    let first = lt_decl_prefix(t, lt_name_prefix(t, open - 1))
+    if first > 0 && (t[first - 1].upper is "PROCEDURE" | "FUNCTION" | "ROUTINE") { return true }
+    dialect == "postgres" && lt_operator_function(t, first)
+}
+
+priv fn lt_declared_name(t: [Token], i: u64, dialect: str, open: u64, owner: str, ddl: bool) -> Option<str> {
+    if i == 0 { return .None }
+    let word = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if lt_temporal_type(word) && i + 1 < t.len() && t[i + 1].kind == "string" {
+        if (dialect == "oracle" && word == "DATE") || (dialect == "sqlite" && word != "DATE") {
+            return .Some("data type identifier")
+        }
+        return .Some("'${t[i].text}' keyword")
+    }
+    if prev == "::" || (prev == "!" && dialect == "vertica" && i >= 2 && t[i - 2].text == "::") ||
+        (prev == "AS" && (owner is "CAST" | "TRY_CAST" | "SAFE_CAST")) {
+        if next == "<" && val_angle_type(word) { return .Some("'${t[i].text}' keyword") }
+        if (next is "(" | "<" || dialect == "mssql") && !lt_parameter_type(word) { return .None }
+        if dialect == "databricks" && word == "TIME" && prev == "AS" { return .Some("naked identifier") }
+        return .Some(lt_type_label(t[i], dialect))
+    }
+    if !ddl && !(t[0].upper is "GRANT" | "REVOKE" | "COMMENT") { return .None }
+    if (dialect is "postgres" | "redshift" | "snowflake" | "greenplum") &&
+        (prev is "(" | "," | "IN" | "OUT" | "INOUT") && lt_signature(t, open, dialect) {
+        if word == "TABLE" && next == "(" { return .None }
+        if word is "IN" | "OUT" | "INOUT" | "VARIADIC" { return .Some("'${t[i].text}' keyword") }
+        if i + 1 < t.len() && t[i + 1].ident() && !(next is "PRECISION" | "VARYING" | "WITH" | "WITHOUT") {
+            return .Some("parameter")
+        }
+        return .Some(lt_type_label(t[i], dialect))
+    }
+    if ddl && lt_column_type(t, i, dialect) {
+        return .Some(lt_type_label(t[i], dialect))
+    }
+    .None
+}

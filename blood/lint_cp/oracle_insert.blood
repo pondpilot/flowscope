@@ -1,0 +1,49 @@
+namespace flowscope
+
+// The target grammar accounts for an inline view, partition selection,
+// optional alias and destination columns. A word followed by a column
+// list in this range names the target rather than a function call.
+priv fn cp_oracle_insert_target(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect: "oracle", sql: "", lint_extensions: true }
+    if (try val_insert_target(mut p)).is_err() { return }
+    let i = if val_at(t, start) == "(" { cp_group_end(t, start) }
+        else { cp_object_name(t, start, .Identifier, mut words) }
+    if i <= start { return }
+    while i < p.i {
+        if t[i].text == "(" {
+            let after = cp_group_end(t, i)
+            if after <= i || after > p.i { return }
+            let _ = cp_name_list(t[..after], i + 1, mut words)
+            i = after
+        } else {
+            if t[i].kind == "word" {
+                words.insert(t[i].start, if cp_reserved_word(t[i].upper, "oracle") { .Keyword } else { .ColumnAlias })
+            }
+            i += 1
+        }
+    }
+}
+
+// One parenthesized row uses Oracle's VALUES literal grammar. Several
+// rows are tuple expressions. Bare unreserved words in a tuple match
+// column references before boolean literals and bare functions.
+priv fn cp_oracle_rows(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let open = start
+    while val_at(t, open) == "(" {
+        let end = cp_group_end(t, open)
+        if end <= open { return }
+        let more = val_at(t, end) == "," && val_at(t, end + 1) == "("
+        if open == start && !more { return }
+        for i in open + 1..end {
+            if t[i].depth != t[open].depth + 1 || t[i].kind != "word" { continue }
+            let key = t[i].upper
+            if (t[i - 1].text is "(" | ",") && (val_at(t, i + 1) is "," | ")") &&
+                (t[i - 1].text == "," || val_at(t, i + 1) == ",") &&
+                ((key is "TRUE" | "FALSE") || cp_bare_function(key, "oracle")) && !cp_reserved_word(key, "oracle") {
+                words.insert(t[i].start, .Identifier)
+            }
+        }
+        if !more { return }
+        open = end + 1
+    }
+}

@@ -1,0 +1,162 @@
+namespace flowscope
+
+test "LT01 distinguishes typed constants, constructors and quoted aliases" {
+    let code = "LINT_LT_001"
+    for (dialect, expression, pair) in [
+        ("ansi", "amount'12'", "data type identifier and quoted literal"),
+        ("postgres", "s.amount'12'", "data type identifier and quoted literal"),
+        ("postgres", "INT'12'", "'INT' keyword and quoted literal"),
+        ("postgres", "DATETIME'12'", "data type identifier and quoted literal"),
+        ("teradata", "s.amount'12'", "naked identifier and quoted identifier"),
+        ("snowflake", "amount'12'", "naked identifier and quoted identifier"),
+        ("mariadb", "DECIMAL'12'", "variable and quoted identifier"),
+        ("mssql", "COUNT(x)'12'", "end bracket ')' and quoted literal"),
+        ("mssql", "CAST(x AS INT)'12'", "end bracket ')' and quoted identifier"),
+        ("sparksql", "TIMESTAMP_NTZ'12'", "'TIMESTAMP_NTZ' keyword and date constructor literal"),
+        ("sparksql", "INTERVAL'12' DAY", "'INTERVAL' keyword and signed quoted literal"),
+        ("bigquery", "x AS'12'", "'AS' keyword and quoted identifier"),
+        ("sqlite", "DATE'12'", "'DATE' keyword and date constructor literal"),
+    ] {
+        let sql = "SELECT $expression FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 1
+        assert issues[0].message == "Expected single whitespace between $pair."
+        let fixed = sql.replace("'12'", " '12'")
+        assert lt_fixed(sql, issues) == fixed
+        assert lt_test_rule(fixed, dialect, .Null, code).is_empty()
+    }
+    let joined = lt_test_rule("SELECT a,INT'4' FROM t", "postgres", .Null, code)
+    assert joined.len() == 2
+    assert joined[0].message == "Expected single whitespace between comma ',' and 'INT' keyword."
+    assert joined[1].message == "Expected single whitespace between 'INT' keyword and quoted literal."
+    let negative = lt_test_rule("SELECT TRIM(LEADING' ' FROM a) FROM t WHERE v LIKE'a%' ESCAPE'!'", "ansi", .Null, code)
+    assert negative.len() == 3
+    for issue in negative { assert issue.message.ends_with("keyword and quoted literal.") }
+}
+
+test "LT01 type labels follow casts and declarations without reclassifying projection aliases" {
+    let code = "LINT_LT_001"
+    for (dialect, name) in [
+        ("ansi", "data type identifier"), ("postgres", "'VARCHAR' keyword"),
+        ("redshift", "'VARCHAR' keyword"), ("snowflake", "data type identifier"),
+        ("trino", "'VARCHAR' keyword"), ("mysql", "data type identifier"),
+    ] {
+        let cast = lt_test_rule("SELECT x:: VARCHAR(16) FROM t", dialect, .Null, code)
+        assert cast.len() == 1
+        assert cast[0].message == "Unexpected whitespace before $name."
+        for sql in ["CREATE TABLE t (label  VARCHAR(16))", "SELECT CAST(x AS  VARCHAR(16)) FROM t"] {
+            let issues = lt_test_rule(sql, dialect, .Null, code)
+            assert issues.len() == 1
+            assert issues[0].message == "Expected only single space before $name. Found '  '."
+        }
+    }
+    let aliases = lt_test_rule("SELECT a AS  timestamp, b AS  integer FROM t", "ansi", .Null, code)
+    assert aliases.len() == 2
+    for issue in aliases { assert issue.message == "Expected only single space before naked identifier. Found '  '." }
+    let tsql = lt_test_rule("GRANT SELECT ON SCHEMA :: Sales TO reader", "mssql", .Null, code)
+    assert tsql.len() == 2
+    assert tsql[1].message == "Unexpected whitespace before naked identifier."
+}
+
+test "LT01 distinguishes parameterized data types, interval qualifiers and calls" {
+    let code = "LINT_LT_001"
+    for (dialect, sql, fixed) in [
+        ("hive", "CREATE TABLE t (a CHAR(8), b VARCHAR(64), c DECIMAL(7, 2))",
+            "CREATE TABLE t (a CHAR (8), b VARCHAR (64), c DECIMAL(7, 2))"),
+        ("hive", "SELECT CHAR(97), CAST(x AS VARCHAR(8)) FROM t", "SELECT CHAR(97), CAST(x AS VARCHAR (8)) FROM t"),
+        ("clickhouse", "SELECT CAST(x AS VARCHAR(8)), CAST(x AS Nullable(String)) FROM t",
+            "SELECT CAST(x AS VARCHAR (8)), CAST(x AS Nullable(String)) FROM t"),
+        ("flink", "SELECT INTERVAL '1' DAY(2) TO SECOND(3)", "SELECT INTERVAL '1' DAY (2) TO SECOND (3)"),
+    ] {
+        lt_check_reflow(sql, fixed, dialect, .Null, code)
+        assert lt_test_rule(fixed, dialect, .Null, "LINT_LT_006").is_empty()
+    }
+    let interval = lt_test_rule("SELECT INTERVAL '1' DAY+INTERVAL '2' HOUR", "hive", .Null, code)
+    assert interval.len() == 2
+    assert interval[0].message == "Expected single whitespace between date part and binary operator '+'."
+    assert lt_test_rule("SELECT CAST(x AS FixedString(8)), CAST(ts AS DateTime64(3)) FROM t",
+        "clickhouse", .Null, code).is_empty()
+}
+
+test "LT01 casts and comparison operators point to the complete grammar segment" {
+    let code = "LINT_LT_001"
+    let sqlite = lt_test_rule("SELECT x==y", "sqlite", .Null, code)
+    assert sqlite.len() == 2
+    assert sqlite[0].span == .Some(Span { start: 8, end: 10 })
+    assert sqlite[0].message == "Expected single whitespace between naked identifier and comparison operator."
+    assert sqlite[1].message == "Expected single whitespace between comparison operator and naked identifier."
+    let vertica = lt_test_rule("SELECT v::!VARCHAR(20)", "vertica", .Null, code)
+    assert vertica.len() == 2
+    assert vertica[0].span == .Some(Span { start: 8, end: 11 })
+    assert vertica[1].message == "Expected single whitespace between null casting operator '::!' and 'VARCHAR' keyword."
+    let ordinary = lt_test_rule("SELECT v>=0", "sqlite", .Null, code)
+    assert ordinary[0].span == .Some(Span { start: 8, end: 9 })
+    assert ordinary[0].message.ends_with("and raw comparison operator '>'.")
+}
+
+test "LT01 recognizes optional routine parameter names and PostgreSQL operator classes" {
+    let code = "LINT_LT_001"
+    for dialect in ["postgres", "redshift"] {
+        let named = lt_test_rule("DROP FUNCTION f(k INT,v INT)", dialect, .Null, code)
+        let unnamed = lt_test_rule("DROP FUNCTION f(INT,INT)", dialect, .Null, code)
+        assert named.len() == 1 && unnamed.len() == 1
+        assert named[0].message == "Expected single whitespace between comma ',' and parameter."
+        assert unnamed[0].message == "Expected single whitespace between comma ',' and 'INT' keyword."
+    }
+    let index = "CREATE INDEX idx ON t (lower(name), name custom.ops(opt=5))"
+    lt_check_reflow(index, "CREATE INDEX idx ON t (lower(name), name custom.ops (opt = 5))", "postgres", .Null, code)
+    let options = lt_test_rule(index, "postgres", .Null, code)
+    assert options[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+    assert options[1].message.starts_with("Expected single whitespace between properties naked identifier")
+    let op = "CREATE OPERATOR @@(LEFTARG = int, RIGHTARG = int, PROCEDURE = f)"
+    lt_check_reflow(op, op.replace("@@(", "@@ ("), "postgres", .Null, code)
+    assert lt_test_rule("SELECT f(x), x % type FROM t", "postgres", .Null, code).is_empty()
+}
+
+test "LT01 differentiates MySQL introducers, numeric strings and ordinary quoted aliases" {
+    let code = "LINT_LT_001"
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT _utf8'a', _gb18030'b', _column'alias', N\"label\", X'FF'bytes FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 5
+        assert issues[0].message == "Expected single whitespace between character set introducer and quoted literal."
+        let charset: u64 = if dialect == "mysql" { 0 } else { 2 }
+        assert issues[1].message == issues[charset].message
+        assert issues[2].message == "Expected single whitespace between naked identifier and quoted identifier."
+        assert issues[3].message == issues[2].message
+        assert issues[4].message == "Expected single whitespace between numeric literal and naked identifier."
+        assert lt_fixed(sql, issues) == "SELECT _utf8 'a', _gb18030 'b', _column 'alias', N \"label\", X'FF' bytes FROM t"
+        let definer = lt_test_rule("DELIMITER !\nCREATE DEFINER=`u`@`localhost` FUNCTION f() RETURNS INT RETURN 1!\nDELIMITER ;",
+            dialect, .Null, code)
+        assert definer[0].message.starts_with("Expected single whitespace between 'DEFINER' keyword")
+        let query = lt_test_rule("SELECT definer=x, password=y, format=z FROM t", dialect, .Null, code)
+        assert query.len() == 6
+        for item in query { assert item.message.contains("naked identifier") }
+    }
+}
+
+test "LT01 relation column lists do not change table function calls or sampling clauses" {
+    let code = "LINT_LT_001"
+    for dialect in ["sparksql", "databricks", "trino", "athena"] {
+        let issues = lt_test_rule("SELECT a FROM s.t cols(a, b)", dialect, .Null, code)
+        assert issues.len() == 1
+        assert issues[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+    }
+    let sample = lt_test_rule("SELECT * FROM t TABLESAMPLE(25 PERCENT)", "sparksql", .Null, code)
+    assert sample[0].message == "Expected single whitespace between 'TABLESAMPLE' keyword and start bracket '('."
+    assert lt_test_rule("SELECT * FROM STREAM read_files('x')", "databricks", .Null, code).is_empty()
+    lt_check_reflow("WITH RECURSIVE a (k) AS (SELECT 1), b(v)\nUSING KEY (v)\nAS\n(SELECT 1) SELECT * FROM b",
+        "WITH RECURSIVE a (k) AS (SELECT 1), b (v) USING KEY (v) AS (SELECT 1) SELECT * FROM b", "duckdb", .Null, code)
+}
+
+test "LT01 uses only recognized option values in Snowflake messages" {
+    let code = "LINT_LT_001"
+    let issues = lt_test_rule("PUT file:///dir/a.csv @src PARALLEL=3 SOURCE_COMPRESSION='gzip'", "snowflake", .Null, code)
+    assert issues.len() == 4
+    assert issues[1].message.ends_with("and integer literal.")
+    assert issues[3].message.ends_with("and \"'gzip'\" keyword.")
+    let other = lt_test_rule("SELECT source_compression='confidential' FROM t", "snowflake", .Null, code)
+    assert other.len() == 2
+    assert other[1].message.ends_with("and quoted literal.")
+    for issue in other { assert !issue.message.contains("confidential") }
+}

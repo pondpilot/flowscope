@@ -1,0 +1,164 @@
+namespace flowscope
+
+// DATABASE LINK may have SHARED and PUBLIC qualifiers. Leave unrelated
+// prefixes intact for the ordinary CREATE/ALTER/DROP dispatch.
+priv fn val_oracle_link_prefix(mut p: ValParser, shared: bool) -> bool {
+    let start = p.i
+    if shared { let _ = val_take(mut p, "SHARED") }
+    let _ = val_take(mut p, "PUBLIC")
+    if val_pair(mut p, "DATABASE", "LINK") { return true }
+    p.i = start
+    false
+}
+
+priv fn val_oracle_create(mut p: ValParser) -> bool fails { ValError } {
+    if val_oracle_link_prefix(mut p, true) {
+        val_oracle_database_link(mut p, false)?
+        return true
+    }
+    if val_take(mut p, "USER") {
+        val_oracle_user(mut p)?
+        return true
+    }
+    let start = p.i
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    if !val_take(mut p, "EDITIONABLE") { let _ = val_take(mut p, "NONEDITIONABLE") }
+    if val_take(mut p, "SYNONYM") || val_pair(mut p, "PUBLIC", "SYNONYM") {
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        val_oracle_sharing(mut p)?
+        val_need(mut p, "FOR")?
+        val_name(mut p)?
+        // In unquoted names the lexer can already include the @ and link.
+        if val_take(mut p, "@") { val_name(mut p)? }
+        else if p.t[p.i - 1].kind == "word" && p.t[p.i - 1].text.ends_with("@") {
+            val_name(mut p)?
+        }
+    } else if val_take(mut p, "TRIGGER") { val_oracle_trigger(mut p)? }
+    else if val_matches(p, "TYPE") && !val_next_is(p, "BODY") {
+        p.i += 1
+        val_oracle_object_type(mut p)?
+    } else {
+        p.i = start
+        return false
+    }
+    true
+}
+
+priv fn val_oracle_sharing(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SHARING") {
+        let _ = val_take(mut p, "=")
+        if !val_take(mut p, "METADATA") { val_need(mut p, "NONE")? }
+    }
+}
+
+priv fn val_oracle_credentials(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, "IDENTIFIED")?
+    val_need(mut p, "BY")?
+    val_ident(mut p)?
+}
+
+priv fn val_oracle_database_link(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else { val_if_not_exists(mut p) }
+    val_name(mut p)?
+    let before = p.i
+    if val_take(mut p, "CONNECT") {
+        if val_take(mut p, "WITH") { val_ident(mut p)? }
+        else {
+            val_need(mut p, "TO")?
+            if alter || !val_take(mut p, "CURRENT_USER") { val_oracle_credentials(mut p)? }
+        }
+    }
+    if val_pair(mut p, "AUTHENTICATED", "BY") { val_oracle_credentials(mut p)? }
+    if alter && before == p.i { fail val_expected(p, "CONNECT or AUTHENTICATED BY") }
+    if !alter && val_take(mut p, "USING") { val_comment_value(mut p)? }
+}
+
+priv fn val_oracle_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_oracle_link_prefix(mut p, true) {
+        val_oracle_database_link(mut p, true)?
+    } else if val_take(mut p, "SEQUENCE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        val_flexible_sequence(mut p, true)?
+    } else if val_take(mut p, "INDEX") {
+        val_oracle_alter_index(mut p)?
+    } else if val_take(mut p, "SYNONYM") || val_pair(mut p, "PUBLIC", "SYNONYM") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        if !val_take(mut p, "EDITIONABLE") && !val_take(mut p, "NONEDITIONABLE") {
+            val_need(mut p, "COMPILE")?
+        }
+    } else if val_key(p) is "FUNCTION" | "PROCEDURE" | "PACKAGE" | "TRIGGER" {
+        let trigger = val_matches(p, "TRIGGER")
+        let pkg = val_matches(p, "PACKAGE")
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        if trigger && val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+        else if trigger && (val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE")) { return true }
+        else if !val_take(mut p, "EDITIONABLE") && !val_take(mut p, "NONEDITIONABLE") {
+            val_need(mut p, "COMPILE")?
+            let _ = val_take(mut p, "DEBUG")
+            if pkg && (val_key(p) is "PACKAGE" | "SPECIFICATION" | "BODY") { p.i += 1 }
+            while val_ident_at(p) && val_next_is(p, "=") {
+                p.i += 2
+                if val_kind(p, "number") { val_uint(mut p)? } else { val_ident(mut p)? }
+                if val_take(mut p, ",") && !val_next_is(p, "=") { fail val_expected(p, "compiler setting") }
+            }
+            let _ = val_pair(mut p, "REUSE", "SETTINGS")
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_oracle_alter_index(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if val_take(mut p, "REBUILD") {
+        let _ = val_take(mut p, "NOREVERSE")
+        let _ = val_oracle_physical(mut p, true)?
+    } else if val_take(mut p, "MONITORING") || val_take(mut p, "NOMONITORING") { val_need(mut p, "USAGE")? }
+    else if val_take(mut p, "PARAMETERS") {
+        val_need(mut p, "(")?
+        val_comment_value(mut p)?
+        val_need(mut p, ")")?
+    } else if val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+    else if val_key(p) is "COMPILE" | "ENABLE" | "DISABLE" | "VISIBLE" | "INVISIBLE" |
+        "LOGGING" | "NOLOGGING" | "UNUSABLE" { p.i += 1 }
+    else { fail val_expected(p, "index operation") }
+}
+
+priv fn val_oracle_drop(mut p: ValParser) -> bool fails { ValError } {
+    if val_oracle_link_prefix(mut p, false) {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        return true
+    }
+    if val_next_is(p, "SYNONYM") { let _ = val_take(mut p, "PUBLIC") }
+    if !(val_key(p) is "CLUSTER" | "PACKAGE" | "PROFILE" | "SYNONYM" | "TABLE" | "TRIGGER" | "TYPE") {
+        return false
+    }
+    let object = p.i
+    p.i += 1
+    if p.t[object].upper is "PACKAGE" | "TYPE" { let _ = val_take(mut p, "BODY") }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_name(mut p)?
+    match p.t[object].upper {
+        "CLUSTER" => {
+            if val_pair(mut p, "INCLUDING", "TABLES") { let _ = val_pair(mut p, "CASCADE", "CONSTRAINTS") }
+        },
+        "PROFILE" => { let _ = val_take(mut p, "CASCADE") },
+        "SYNONYM" => { let _ = val_take(mut p, "FORCE") },
+        "TYPE" => {
+            if !val_take(mut p, "FORCE") { let _ = val_take(mut p, "VALIDATE") }
+        },
+        "TABLE" => {
+            if val_take(mut p, "CASCADE") { val_need(mut p, "CONSTRAINTS")? }
+            let _ = val_take(mut p, "PURGE")
+        },
+        _ => (),
+    }
+    true
+}

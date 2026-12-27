@@ -1,0 +1,122 @@
+namespace flowscope
+
+test "ST05 avoids recursive CTE capture but accepts an explicitly qualified base table" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for (dialect, schema) in [("sqlite", "main"), ("mssql", "dbo"), ("fabric", "dbo")] {
+        for table in ["b", "B", "[b]"] {
+            let sql = "SELECT a.k FROM a JOIN (SELECT x FROM $table) b ON b.x=a.k"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            let start = sql.find("(SELECT")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, opts).changed
+        }
+        let source = "SELECT x FROM $schema.b"
+        let sql = "SELECT a.k FROM a JOIN ($source) b ON b.x=a.k"
+        let fixed = fix_sql(sql, dialect, config, opts)
+        assert fixed.sql == "WITH b AS ($source)\nSELECT a.k FROM a JOIN b ON b.x=a.k"
+        assert !fix_sql(fixed.sql, dialect, config, opts).changed
+    }
+}
+
+test "ST05 preserves earlier SQLite inputs that can bind to a later CTE" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let body = "SELECT a.k, old.k FROM a JOIN (SELECT k FROM incoming) AS old ON true"
+    for source in ["old", "OLD", "[Old]", "\"Old\"", "'OLD'", "`old`", "((old))", "old src"] {
+        let head = "WITH a AS (SELECT k FROM $source)"
+        let sql = "$head $body"
+        let at = sql.find("(SELECT k FROM incoming)")?
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, opts).changed
+        assert !fix_sql(sql.replace("incoming", "a"), "sqlite", config, opts).changed
+        assert !fix_sql("$head, b AS ($body) SELECT * FROM b", "sqlite", config, opts).changed
+    }
+    for head in [
+        "WITH a AS (SELECT (SELECT k FROM old) AS k)",
+        "WITH a AS (SELECT k FROM incoming i WHERE EXISTS (SELECT 1 FROM old o WHERE o.k=i.k))",
+        "WITH a AS (SELECT k FROM incoming WHERE k IN old)",
+        "WITH a AS (SELECT k FROM incoming WHERE k NOT IN 'Old')",
+        "WITH RECURSIVE a AS (SELECT k FROM old UNION ALL SELECT k+1 FROM a WHERE k<3)",
+    ] {
+        let sql = "$head $body"
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, opts).changed
+    }
+    let expr = "SELECT a.k FROM a JOIN (SELECT k FROM current_date) AS \"current_date\" ON true"
+    assert !fix_sql(expr, "sqlite", config, opts).changed
+}
+
+test "ST05 preserves SQLite schema qualification and avoids capture by generated names" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let body = "SELECT a.k, old.k FROM a JOIN (SELECT k FROM incoming) AS old ON true"
+    for input in ["main.old", "main.'OLD'", "\"main\".[Old]", "incoming WHERE k IN main.old"] {
+        let head = "WITH a AS (SELECT k FROM $input)"
+        let expected = body.replace("(SELECT k FROM incoming) AS old", "old")
+        let fixed = fix_sql("$head $body", "sqlite", config, opts)
+        assert fixed.sql == "$head,\nold AS (SELECT k FROM incoming)\n$expected"
+        assert !fix_sql(fixed.sql, "sqlite", config, opts).changed
+    }
+    let head = "WITH a AS (SELECT k FROM incoming WHERE k IN prep_1)"
+    let sql = "$head SELECT a.k FROM a JOIN (SELECT 1) ON true"
+    assert fix_sql(sql, "sqlite", config, opts).sql ==
+        "$head,\nprep_2 AS (SELECT 1)\nSELECT a.k FROM a JOIN prep_2 ON true"
+    let used = "WITH q AS (SELECT 1) SELECT * FROM 'q'"
+    assert lint_test_findings(used, "sqlite", "LINT_ST_003")?.is_empty()
+    assert lint_test_findings(used.replace("'q'", "main.'q'"), "sqlite", "LINT_ST_003")?.len() == 1
+}
+
+test "ST05 does not move an INSERT source past a scalar extraction target" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let body = "SELECT a.k FROM a JOIN (SELECT x FROM z) q ON q.x=a.k"
+    let output = "SELECT b.k FROM b JOIN (SELECT x FROM u) v ON v.x=b.k"
+    for dialect in ["mssql", "fabric"] {
+        for prefix in ["INSERT dst", "CREATE PROC p AS INSERT dst"] {
+            let sql = "$prefix OUTPUT ($output) $body"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            assert hits.len() == 2 && hits[0].autofix.is_none() && hits[1].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, opts).changed
+        }
+        let sql = "INSERT dst OUTPUT (SELECT id FROM foo) $body"
+        let lifted = sql.replace("(SELECT x FROM z) q", "q")
+        assert fix_sql(sql, dialect, config, opts).sql == "WITH q AS (SELECT x FROM z)\n$lifted"
+    }
+}
+
+test "ST07 only expands USING when both grouped inputs have visible table bindings" {
+    let config = fix_config(["LINT_ST_007"])
+    for dialect in ["ansi", "postgres", "sqlite", "mysql", "snowflake", "sparksql"] {
+        for tail in ["(a JOIN b USING(k))", "((a JOIN b USING(k))) LEFT JOIN t ON t.k=a.k"] {
+            let sql = "SELECT a.k FROM $tail"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+            let start = sql.find("USING")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 5 })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        let right = "SELECT a.k FROM t LEFT JOIN ((a JOIN b USING (k))) ON t.k=a.k"
+        let fixed = fix_sql(right, dialect, config, FixOptions {})
+        assert fixed.sql == right.replace("USING (k)", "ON a.k = b.k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST07 checks the first T-SQL identifier after a parameter qualifier" {
+    let config = fix_config(["LINT_ST_007"])
+    for dialect in ["mssql", "fabric"] {
+        for term in ["@v.k", "@v.[K]", "@v.k.field", "@v.k+1"] {
+            let sql = "SELECT $term FROM a JOIN b AS u USING (k)"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+            assert hits.len() == 1 && hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        let sql = "SELECT @v.field FROM a JOIN b AS u USING (k)"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace("USING (k)", "ON a.k = u.k")
+    }
+}

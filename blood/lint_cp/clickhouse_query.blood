@@ -1,0 +1,112 @@
+namespace flowscope
+
+// Parentheses after a projection name enclose its query. Hypothetical
+// projections put the ON table path between the name and that query.
+priv fn cp_click_projection_group(t: [Token], open: u64) -> bool {
+    if open < 2 || !(t[0].upper is "CREATE" | "ALTER") { return false }
+    let name = open - 1
+    while name >= 2 && t[name - 1].text == "." && t[name - 2].ident() { name -= 2 }
+    if name > 0 && t[name - 1].word("ON") {
+        return val_at(t, 1) == "HYPOTHETICAL" && val_at(t, 2) == "PROJECTION"
+    }
+    if name > 0 && t[name - 1].word("EXISTS") {
+        name -= 1
+        if name > 0 && t[name - 1].word("NOT") { name -= 1 }
+        if name == 0 || !t[name - 1].word("IF") { return false }
+        name -= 1
+    }
+    name > 0 && t[name - 1].word("PROJECTION")
+}
+
+// Transformer syntax belongs to a projected star. Inside functions or
+// after a COLUMNS() call the same spellings are ordinary names.
+priv fn cp_click_transformers(t: [Token], start: u64, end: u64, mut words: Map<u64, CpWord>) {
+    let wildcard = false
+    for i in start..end {
+        if t[i].depth != t[start].depth { continue }
+        if t[i].text == "*" { wildcard = true }
+        if wildcard && (t[i].upper is "APPLY" | "EXCEPT" | "REPLACE") { words.insert(t[i].start, .Keyword) }
+    }
+}
+
+// ARRAY JOIN takes a list of expressions with optional aliases. An
+// unqualified join modifier can instead be the last item's alias.
+priv fn cp_click_array_alias(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, sql: "", dialect: "clickhouse", lint_extensions: true }
+    while p.i < t.len() {
+        let item = p.i
+        if (try val_argument_expr(mut p)).is_err() || p.i <= item { return }
+        if val_take(mut p, "AS") {
+            if (try val_click_identifier(mut p)).is_err() { return }
+        } else if (val_key(p) is "ARRAY" | "ALL" | "ANY" | "GLOBAL" | "ASOF" | "SEMI" | "ANTI") &&
+            (val_next(p) is "JOIN" | "LEFT" | "RIGHT" | "INNER" | "FULL") {
+            words.insert(t[p.i].start, .TableAlias)
+            return
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+// ClickHouse has unreserved function names such as and(), or(), in()
+// and view(). Distinguish an operand or table function from an infix
+// operator followed by a parenthesized expression.
+priv fn cp_click_call(t: [Token], i: u64) -> bool {
+    if val_at(t, i + 1) != "(" { return false }
+    let key = t[i].upper
+    let prev = t[i - 1]
+    if (key is "TUPLE" | "VALUES") || prev.text == "::" { return false }
+    if key == "FROM" && prev.text == "*" { return false }
+    if key == "ON" && prev.word("DISTINCT") { return false }
+    if key == "WITH" && val_at(t, cp_group_end(t, i + 1)) == "AS" { return false }
+    if prev.upper is "FROM" | "JOIN" | "IN" { return true }
+    if key is "NOT" | "EXISTS" | "DISTINCT" | "ALL" | "TRUE" | "FALSE" | "NULL" { return false }
+    if key == "SELECT" && prev.text == "(" {
+        // A complete SELECT(...) expression can be a call in a
+        // function argument. In AS (SELECT ...) it starts a query.
+        return i >= 2 && !t[i - 2].word("AS") && (val_at(t, cp_group_end(t, i + 1)) is ")" | ",")
+    }
+    prev.kind == "operator" || (prev.upper is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "PREWHERE" |
+        "HAVING" | "QUALIFY" | "WHEN" | "THEN" | "ELSE" | "ON" | "AND" | "OR" | "BY" | "CHECK" | "ASSUME" |
+        "LIKE" | "ILIKE" | "(" | "," | "=")
+}
+
+priv fn cp_click_query_word(t: [Token], i: u64, mut words: Map<u64, CpWord>) -> bool {
+    let key = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    let role = words.lookup(t[i].start) ?? CpWord.Ordinary
+    if role is .TableAlias | .ColumnAlias { return true }
+    if (key is "AS" | "FROM" | "INTERVAL" | "FIRST" | "NEXT" | "PRIOR") && role == .Keyword { return true }
+    // The operator words are unreserved in ClickHouse. In a prefix
+    // position they name an operand, including one with an output alias.
+    if (key is "AND" | "OR" | "IN" | "IS" | "LIKE" | "ILIKE") &&
+        (t[i - 1].kind == "operator" || (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "PREWHERE" |
+            "HAVING" | "QUALIFY" | "WHEN" | "THEN" | "ELSE" | "ON" | "BY" | "(" | "," | "=")) {
+        words.insert(t[i].start, .Protected)
+        return true
+    }
+    if key == "PARTITION" && prev == "IN" && t[i].depth == 0 && (t[0].upper is "ALTER" | "DELETE" | "UPDATE") {
+        words.insert(t[i].start, .Keyword)
+        return true
+    }
+    if (prev is "WITH" | ",") && next == "AS" && val_at(t, i + 2) == "(" &&
+        (val_at(t, i + 3) is "SELECT" | "WITH") {
+        words.insert(t[i].start, .Identifier)
+        words.insert(t[i + 1].start, .Keyword)
+        return true
+    }
+    if (key is "APPLY" | "EXCEPT" | "REPLACE") && (prev is "*" | ")") && next == "(" &&
+        !(key == "EXCEPT" && (val_at(t, i + 2) is "SELECT" | "WITH" | "VALUES")) {
+        if role != .Keyword { words.insert(t[i].start, .Protected) }
+        return true
+    }
+    if cp_click_call(t, i) {
+        words.insert(t[i].start, .Protected)
+        return true
+    }
+    if key == "SELECT" { cp_projection_names(t, i + 1, "clickhouse", mut words) }
+    if key == "JOIN" && prev == "ARRAY" && words.lookup(t[i - 1].start) != .Some(CpWord.TableAlias) {
+        cp_click_array_alias(t, i + 1, mut words)
+    }
+    false
+}

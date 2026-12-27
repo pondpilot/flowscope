@@ -4,6 +4,115 @@ namespace flowscope
 // column alias or a table alias. An explicit AS permits reserved words.
 priv fn val_reserved(p: ValParser, table: bool, offset_alias: bool = false) -> bool {
     let key = val_key(p)
+    if val_set_prefix(p) { return true }
+    // CREATE SCHEMA can contain several statements without separators.
+    if p.dialect == "postgres" && (key is "CREATE" | "GRANT") { return true }
+    // A T-SQL join hint requires an explicit INNER, LEFT, RIGHT or FULL.
+    // Without one the word before JOIN is the preceding source's alias.
+    if table && val_in_family(p, "mssql") &&
+        (key == "ASOF" || !p.lint_extensions && (key is "HASH" | "LOOP" | "REMOTE" | "GLOBAL" | "SEMI" | "ANTI")) {
+        return false
+    }
+    if table && val_join_hint(p) { return true }
+    // These words can name the left input before a GoogleSQL JOIN.
+    if p.dialect == "bigquery" && table && (key is "ASOF" | "SEMI" | "ANTI" | "GLOBAL" | "SAMPLE" | "OFFSET" | "MINUS") {
+        return false
+    }
+    // SQLFluff treats NATURAL as a table alias before an ordinary
+    // join in these dialects. Only the lint retry uses that reading.
+    if table && p.lint_extensions && key == "NATURAL" &&
+        (p.dialect == "bigquery" || val_in_family(p, "mssql") ||
+            p.dialect == "db2" && (val_next(p) is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS")) {
+        return false
+    }
+    if key == "ON" && (val_next(p) is "CONFLICT" | "DUPLICATE") { return true }
+    if table && p.lint_extensions && key == "USING" && val_in_family(p, "mssql") {
+        // With a column list, USING can name the right input. A CROSS
+        // JOIN or APPLY can extend that input before its deferred ON.
+        let next = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+        if val_key(next) == "ON" { return false }
+        if (try val_names(mut next)).is_ok() && (val_key(next) == "ON" ||
+            val_key(next) == "CROSS" && (val_next(next) is "JOIN" | "APPLY") ||
+            val_key(next) == "OUTER" && val_next(next) == "APPLY") { return false }
+    }
+    if p.dialect == "oracle" && (table && key == "RETURN" || key == "LOG" && val_next_is(p, "ERRORS")) {
+        return true
+    }
+    // At the end of a scalar projection WINDOW can still be its
+    // implicit alias. After a table the WINDOW name AS prefix wins.
+    if key == "WINDOW" && !table && val_in_family(p, "mssql") && !p.lint_extensions { return false }
+    if key == "WINDOW" && (val_at(p.t, p.i + 2) == "AS" ||
+        p.dialect == "sparksql" && val_at(p.t, val_spark_literal_end(p.t, p.i + 1) + 1) == "AS") { return true }
+    if p.dialect == "sqlite" { return !val_sqlite_ids_at(p) }
+    if p.dialect == "greenplum" && key == "DISTRIBUTED" &&
+        (val_next(p) is "BY" | "REPLICATED" | "RANDOMLY") { return true }
+    if p.dialect == "vertica" && (key == "TIMESERIES" ||
+        key == "SEGMENTED" && val_next_is(p, "BY") || key == "UNSEGMENTED" && val_next_is(p, "ALL") ||
+        key == "KSAFE" && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number") { return true }
+    if p.dialect == "presto" && table && key == "QUALIFY" && (val_next(p) is "" | ";" | ")") {
+        return false
+    }
+    if p.dialect == "sparksql" && !table && (key is "TOP" | "END") { return false }
+    if p.dialect == "sparksql" && !table && (key is "LIMIT" | "OFFSET" | "SELECT") &&
+        (val_next(p) is "" | ";" | ")") { return false }
+    if p.dialect == "redshift" && !table && key == "EXCLUDE" &&
+        (val_next(p) is "" | ";" | "," | ")" | "FROM") { return false }
+    if key == "INSERT" && (val_next(p) is "INTO" | "OVERWRITE") &&
+        (dialect_family(p.dialect) is "hive" | "databricks") { return true }
+    // In FOR ... SELECT ... DO, the first body statement follows DO
+    // without a separator. Leave DO available as an ordinary alias.
+    if key == "DO" && val_in_family(p, "databricks") &&
+        (val_at(p.t, p.i + 2) == ":" || (val_next(p) is "BEGIN" | "CASE" | "DECLARE" | "END" |
+            "FOR" | "IF" | "ITERATE" | "LEAVE" | "LOOP" | "REPEAT" | "RETURN" | "WHILE" |
+            "CALL" | "EXECUTE" | "RESIGNAL" | "SIGNAL" | "SET" | "SELECT" | "VALUES" | "WITH" |
+            "INSERT" | "DELETE" | "UPDATE" | "MERGE" | "CREATE" | "ALTER" | "DROP")) { return true }
+    if p.dialect == "exasol" && (key == "PREFERRING" || key == "COMMENT" && val_next_is(p, "IS") ||
+        table && key == "REFERENCING" ||
+        !table && val_invalid_key_start(p)) { return true }
+    if key == "FOR" && (val_next(p) is "UPDATE" | "SHARE" | "KEY" | "NO" | "READ" | "FETCH" |
+        "BROWSE" | "XML" | "JSON") { return true }
+    if p.dialect == "duckdb" && key == "USING" && val_next_is(p, "SAMPLE") { return true }
+    if key == "LOCK" && val_next_is(p, "IN") && val_in_family(p, "mysql") { return true }
+    if key == "INTO" && (p.dialect == "clickhouse" || val_in_family(p, "mysql")) { return true }
+    if p.dialect == "postgres" && table && key == "SAMPLE" ||
+        (p.dialect is "postgres" | "duckdb") && key == "TOP" { return false }
+    if p.dialect == "oracle" && key == "BULK" && val_next_is(p, "COLLECT") { return true }
+    if val_in_family(p, "mssql") && (table && key == "OUTPUT" ||
+        (key is "ELSE" | "OPTION") || val_mssql_statement_start(p, if table { .Table } else { .Projection })) { return true }
+    if p.dialect == "clickhouse" { return val_click_alias_reserved(p, table) }
+    if p.dialect == "sparksql" && val_spark_script_start(p.t, p.i) { return true }
+    if table && p.dialect == "sparksql" {
+        // Where a source cannot take options (or already did), WITH
+        // followed by column names is an ordinary relation alias.
+        if key == "WITH" && val_next_is(p, "(") { return false }
+        if key == "BIN" && val_next_is(p, "BY") { return true }
+        if key == "ASOF" { return val_spark_asof(p) }
+        if val_nearest_start(p) { return true }
+    }
+    if p.dialect == "duckdb" && table && !p.lint_extensions && key == "SET" {
+        // SET can label a relation, but it also opens UPDATE's
+        // assignment list, including SET set = 1 and SET (a, b) = ...
+        let next = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+        if val_key(next) == "(" { return val_after_group(next) == "=" }
+        return val_ident_at(next) && !val_duck_colid_reserved(next)
+    }
+    if p.dialect == "duckdb" && table && key == "SAMPLE" {
+        // Preserve the existing SAMPLE <number> extension, while SAMPLE
+        // on its own (including a column alias list) is a table alias.
+        return p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number"
+    }
+    if p.dialect == "duckdb" && ((key is "VIEW" | "EXPLAIN" | "CLUSTER" | "EXCLUDE") ||
+        !p.lint_extensions && ((key is "MINUS" | "SORT" | "DISTRIBUTE") ||
+            table && (key is "FORMAT" | "SETTINGS" | "MATCH_CONDITION" | "MATCH_RECOGNIZE" | "OPEN")) ||
+        table && (key is "PREWHERE" | "GLOBAL" | "START" | "CONNECT" | "PARTITION")) { return false }
+    if p.dialect == "duckdb" && table && (key == "AT" && val_next_is(p, "(") ||
+        key == "POSITIONAL" && val_next_is(p, "JOIN") ||
+        val_duck_nearest_start(p)) {
+        return true
+    }
+    if p.dialect == "vertica" && table && (key is "NULLAWARE" | "SEMIALL") { return true }
+    if key == "QUALIFY" && (p.dialect is "generic" | "bigquery" | "duckdb" | "snowflake" | "redshift" |
+        "clickhouse" | "teradata" | "databricks" | "sparksql" | "hive") { return true }
     if p.dialect == "snowflake" { return val_snow_reserved(p, table) }
     // UNNEST's WITH OFFSET uses the standard column keyword list even
     // when ordinary projection aliases follow BigQuery's shorter list.
@@ -23,30 +132,205 @@ priv fn val_reserved(p: ValParser, table: bool, offset_alias: bool = false) -> b
         "RIGHT" | "NATURAL" | "USING" | "GLOBAL" | "ANTI" | "SEMI" | "ASOF" |
         "MATCH_CONDITION" | "OUTER" | "SET" | "QUALIFY" | "WINDOW" | "FOR" |
         "PARTITION" | "PREWHERE" | "SETTINGS" | "FORMAT" | "START" | "CONNECT" |
-        "MATCH_RECOGNIZE" | "SAMPLE" | "TABLESAMPLE" | "OPEN" => table,
-        "STRAIGHT_JOIN" | "FORCE" | "USE" | "IGNORE" => table && p.dialect == "mysql",
+        "MATCH_RECOGNIZE" | "SAMPLE" | "TABLESAMPLE" | "OPEN" => table || offset_alias,
+        "STRAIGHT_JOIN" => table && (dialect_family(p.dialect) is "mysql" | "generic"),
+        "FORCE" | "USE" | "IGNORE" => table && val_in_family(p, "mysql"),
         _ => false,
     }
 }
 
-priv fn val_alias(mut p: ValParser, table: bool, offset_alias: bool = false) fails { ValError } {
+// PostgreSQL and DuckDB distinguish relation names from column labels.
+// A keyword after SELECT x AS can be a label, but the same keyword after
+// FROM or JOIN cannot stand in for a missing relation or table alias.
+priv fn val_reserved_relation(p: ValParser, allow_call: bool = false) -> bool {
+    if (p.dialect is "mysql" | "mariadb") && allow_call && val_next_is(p, ".") {
+        // The dot in a grouped or unary MariaDB expression can belong
+        // to the following .table.column, outside the qualifier grammar.
+        if p.dialect == "mariadb" && (val_key(p) is "(" | "-" | "+" | "~" | "!" | "BINARY" | "NOT") {
+            return false
+        }
+        // MATCH .table.column has a leading-dot column list in MariaDB.
+        if val_matches(p, "MATCH") && !val_mysql_qualifier(p) { return false }
+        return !val_key(p).starts_with("@") && !val_mysql_label_at(p)
+    }
+    if !(p.dialect is "postgres" | "duckdb") { return false }
+    if !allow_call {
+        if p.dialect == "duckdb" { return val_duck_colid_reserved(p) }
+        return val_pg_reserved(p) || val_pg_type_function_word(p)
+    }
+    match val_key(p) {
+        "SELECT" | "AS" | "FROM" | "WITH" | "WHERE" | "ON" | "HAVING" | "GROUP" |
+        "ORDER" | "UNION" | "EXCEPT" | "INTERSECT" | "LIMIT" | "OFFSET" | "FETCH" |
+        "FOR" | "DISTINCT" | "ALL" | "INTO" | "END" | "WINDOW" | "USING" | "RETURNING" => true,
+        // These keywords can name functions in both dialects, e.g. left(x, 2).
+        "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS" | "JOIN" | "NATURAL" |
+        "TABLESAMPLE" => !val_next_is(p, "(") &&
+            !(p.dialect == "duckdb" && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string"),
+        "CREATE" | "GRANT" => p.dialect == "postgres",
+        "QUALIFY" => p.dialect == "duckdb",
+        _ => false,
+    }
+}
+
+// A SQLGlot template can substitute a complete query, relation or alias.
+// Keep identifiers separate from numeric and quoted value parameters.
+priv fn val_template_name(mut p: ValParser) -> bool {
+    if p.dialect != "generic" { return false }
+    if val_take(mut p, "?") { return true }
+    if val_matches(p, ":") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "word" &&
+        p.t[p.i].end == p.t[p.i + 1].start {
+        p.i += 2
+        return true
+    }
+    false
+}
+
+// SQLGlot permits single-quoted output labels after an explicit AS.
+// Without AS the same token can only be an alias in certain dialects.
+// Keep this check local to aliases, separate from UNPIVOT value labels.
+priv fn val_alias_ident(p: ValParser, explicit: bool) -> bool {
+    if p.dialect == "bigquery" {
+        // SQLFluff also recognizes an implicit single-quoted alias.
+        // Adjacent literal chunks belong to the expression grammar.
+        if val_plain_literal(p) && p.t[p.i].text.starts_with("'") {
+            return explicit || p.lint_extensions && p.i > 0 && !val_bigquery_chunk(p.t[p.i - 1])
+        }
+        if p.lint_extensions && (val_matches(p, "NATURAL") ||
+            explicit && (val_key(p) is "QUALIFY" | "GRAPH_TABLE")) { return true }
+        return val_bigquery_identifier_at(p)
+    }
+    if !val_ident_at(p) || p.dialect == "postgres" && val_kind(p, "quoted") && p.t[p.i].text.len() == 2 {
+        return false
+    }
+    if p.dialect == "clickhouse" && val_kind(p, "string") { return false }
+    if !val_kind(p, "string") || !p.t[p.i].text.starts_with("'") { return true }
+    if explicit { return p.dialect != "sparksql" || p.lint_extensions }
+    !(dialect_family(p.dialect) is "databricks" | "duckdb" |
+        "hive" | "postgres" | "snowflake" | "trino")
+}
+
+priv fn val_alias(mut p: ValParser, table: bool, offset_alias: bool = false, record: bool = false) fails { ValError } {
     let explicit = val_take(mut p, "AS")
-    if !val_ident_at(p) || (p.dialect == "mssql" && (val_key(p) == "IF" || val_key(p) == "ELSE")) {
+    if p.dialect == "sqlite" {
+        // SQLite allows nm after AS but only ids for an implicit alias.
+        if explicit {
+            if !val_sqlite_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+            p.i += 1
+        } else if val_sqlite_ids_at(p) && !(val_matches(p, "WINDOW") && val_at(p.t, p.i + 2) == "AS") { p.i += 1 }
+        return
+    }
+    if p.dialect == "clickhouse" && val_matches(p, "{") {
+        val_relation_parameter(mut p)?
+        if table { val_alias_columns(mut p)? }
+        return
+    }
+    // Databricks SQLFluff allows a named parameter in an explicit
+    // alias slot. Leave an implicit colon to the field accessor.
+    if explicit && p.dialect == "databricks" && p.lint_extensions && val_matches(p, ":") &&
+        p.i + 1 < p.t.len() && p.t[p.i].end == p.t[p.i + 1].start &&
+        (p.t[p.i + 1].kind == "word" || p.t[p.i + 1].kind == "quoted" &&
+            p.t[p.i + 1].text.starts_with("`") && p.t[p.i + 1].text.len() > 2) {
+        p.i += 2
+        if table { val_alias_columns(mut p)? }
+        return
+    }
+    if explicit && val_template_name(mut p) {
+        if table { val_alias_columns(mut p)? }
+        return
+    }
+    if p.dialect == "sparksql" && val_matches(p, "(") && (!table || explicit || p.lint_extensions) {
+        // An implicit list can instead be an invalid call on the
+        // preceding expression. Commit only to a complete name list.
+        if !table && !explicit {
+            let start = p.i
+            if (try val_alias_columns(mut p, true)).is_err() { p.i = start }
+        } else { val_alias_columns(mut p, !table)? }
+        return
+    }
+    // SQLFluff accepts a Databricks relation column list with no
+    // table alias, with or without a preceding AS.
+    if table && p.dialect == "databricks" && p.lint_extensions && val_matches(p, "(") {
+        val_names(mut p)?
+        return
+    }
+    if explicit && !table && val_matches(p, "(") && (p.dialect is "hive" | "databricks" | "vertica") {
+        val_names(mut p)?
+        return
+    }
+    // A stranded NOT introduces a missing comparison. Report the token
+    // after NOT, where ClickHouse expects LIKE, IN or BETWEEN.
+    if !explicit && !table && p.dialect == "clickhouse" && val_take(mut p, "NOT") {
+        fail val_expected(p, "end of statement")
+    }
+    let start = p.i
+    val_alias_label(mut p, explicit, table, offset_alias)?
+    if table && p.i > start {
+        if record && p.dialect == "postgres" && val_matches(p, "(") { val_record_columns(mut p, true)? }
+        else { val_alias_columns(mut p)? }
+    }
+}
+
+// Physical SQL Server tables can take a parenthesized hint immediately
+// after the alias. Let the source grammar own that parenthesis.
+priv fn val_alias_label(mut p: ValParser, explicit: bool, table: bool, offset_alias: bool = false) fails { ValError } {
+    if !explicit && val_oracle_model_start(p) { return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_alias_label(mut p, explicit, table)?; return }
+    // The native grammars allow a label named MINUS. SQLFluff
+    // instead recognizes the set operator before a second query.
+    if !explicit && p.lint_extensions && (p.dialect is "postgres" | "clickhouse") &&
+        val_matches(p, "MINUS") && (val_next(p) is "SELECT" | "VALUES" | "TABLE" | "(") { return }
+    if p.lint_extensions && !offset_alias && val_lint_query_alias(p, table, explicit) {
+        p.i += 1
+        return
+    }
+    if val_in_family(p, "mssql") {
+        if !table && val_kind(p, "string") && val_key(p).starts_with("N'") {
+            p.i += 1
+            return
+        }
+        if val_mssql_source_reserved(val_key(p)) && !(p.lint_extensions && val_matches(p, "STOPLIST")) ||
+            !p.lint_extensions && (val_key(p).starts_with("@") || val_matches(p, "[]") ||
+                table && (val_kind(p, "string") || val_matches(p, "\"\""))) {
+            if explicit { fail val_expected(p, "an identifier after AS") }
+            return
+        }
+    }
+    if !val_alias_ident(p, explicit) || p.dialect == "sparksql" && !table && !p.lint_extensions && val_kind(p, "string") ||
+        (val_in_family(p, "mssql") && ((val_key(p) is "IF" | "ELSE") ||
+            table && (val_key(p) is "HOLDLOCK" | "INDEX"))) ||
+        table && val_reserved_relation(p) || p.dialect == "trino" && val_trino_reserved(p) {
         if explicit { fail val_expected(p, "an identifier after AS") }
         return
     }
-    if !explicit && val_reserved(p, table, offset_alias) { return }
-    p.i += 1
-    if table { val_alias_columns(mut p)? }
+    if !explicit && p.dialect == "trino" {
+        if val_trino_alias_boundary(p, table) { return }
+    } else if !explicit && p.dialect == "postgres" {
+        // SET is unreserved but can open an UPDATE assignment list.
+        if table && val_matches(p, "SET") && !(val_next(p) is "" | ";" | ")" | ",") ||
+            table && (val_key(p) is "PIVOT" | "UNPIVOT") && val_next_is(p, "(") ||
+            !table && val_pg_label_reserved(p) { return }
+    } else if !explicit && (val_reserved(p, table, offset_alias) ||
+        !table && p.dialect == "duckdb" && val_duck_label_reserved(p) ||
+        val_in_family(p, "mssql") && val_next_is(p, ":")) { return }
+    if p.dialect == "sparksql" && val_has_pair(p, "IDENTIFIER", "(") {
+        val_spark_static_identifier(mut p)?
+    } else { val_ident(mut p)? }
 }
 
-// Unlike INSERT columns, both a CTE and a table alias can attach a type
-// to any individual column. An incomplete type leaves the token unconsumed.
-priv fn val_alias_columns(mut p: ValParser) fails { ValError } {
+// Only some dialects permit types after individual column aliases.
+priv fn val_alias_columns(mut p: ValParser, projection: bool = false) fails { ValError } {
+    if val_in_family(p, "mssql") && !p.lint_extensions { val_mssql_alias_columns(mut p)?; return }
     if !val_take(mut p, "(") { return }
     loop {
-        val_ident(mut p)?
-        if val_kind(p, "word") || val_kind(p, "quoted") {
+        if p.dialect == "duckdb" && val_duck_colid_reserved(p) { fail val_expected(p, "a column alias") }
+        if p.dialect == "postgres" { val_pg_colid(mut p)? }
+        else if p.dialect == "trino" { val_trino_ident(mut p)? }
+        else if p.dialect == "sparksql" && projection { val_spark_static_identifier(mut p)? }
+        else if p.dialect == "sparksql" { val_spark_static_part(mut p, false, true)? }
+        else if p.dialect == "clickhouse" { val_clickhouse_ident(mut p)? }
+        else { val_ident(mut p)? }
+        if !(p.dialect is "duckdb" | "postgres" | "trino" | "sparksql" | "clickhouse") &&
+            (val_kind(p, "word") || val_kind(p, "quoted")) {
             let start = p.i
             let level = p.level
             if (try val_type(mut p)).is_err() {
@@ -61,32 +345,226 @@ priv fn val_alias_columns(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_list_end(p: ValParser) -> bool {
+    // BigQuery WITH(name AS value, result) can start the next expression.
+    if p.dialect == "bigquery" && val_has_pair(p, "WITH", "(") { return false }
     match val_key(p) {
         "" | ")" | "]" | "}" | ";" => true,
         _ => val_reserved(p, false),
     }
 }
 
-// BigQuery and Snowflake allow a wildcard after an arbitrary expression
-// only in the SELECT list. Function arguments use the narrower grammar.
+// BigQuery and Snowflake allow a wildcard after an arbitrary expression.
+// The generic grammar also accepts a call returning a structured value.
+// Function arguments use the narrower grammar.
 priv fn val_wildcard_expr(mut p: ValParser) -> bool fails { ValError } {
-    if val_argument_expr(mut p)? { return true }
-    (p.dialect == "bigquery" || p.dialect == "snowflake") && val_pair(mut p, ".", "*")
+    let start = p.i
+    if p.dialect == "sparksql" {
+        // A separated non-hex string may label the column x. Adjacent
+        // X'...' remains a hexadecimal constructor with native checks.
+        if p.lint_extensions && val_matches(p, "X") && p.i + 1 < p.t.len() &&
+            p.t[p.i].end < p.t[p.i + 1].start && p.t[p.i + 1].kind == "string" &&
+            p.t[p.i + 1].text.starts_with("'") && !val_spark_hex(p.t[p.i + 1]) {
+            p.i += 1
+            return false
+        }
+        val_spark_named_expr(mut p)?
+        return false
+    }
+    if p.lint_extensions && val_in_family(p, "mysql") && val_mysql_lint_projection(p) {
+        p.i += 1
+        return false
+    }
+    // SQLFluff also permits signed typed constants as entire targets.
+    // An interval with a unit still belongs to expression parsing.
+    if p.lint_extensions && (p.dialect is "ansi" | "bigquery") && val_matches(p, "INTERVAL") &&
+        (val_next(p) is "+" | "-") && p.i + 2 < p.t.len() && p.t[p.i + 2].kind == "number" &&
+        (val_at(p.t, p.i + 3) is "" | "," | ";" | ")" | "AS" | "FROM" | "WHERE") {
+        p.i += 3
+        return false
+    }
+    let trino = val_in_family(p, "trino")
+    if val_argument_expr(mut p, true)? {
+        if trino && p.i >= start + 3 && p.t[p.i - 2].text == "." && val_take(mut p, "AS") {
+            if p.dialect == "trino" {
+                if !val_matches(p, "(") { fail val_expected(p, "(") }
+                val_alias_columns(mut p)?
+            } else { val_names(mut p)? }
+        }
+        return true
+    }
+    if p.dialect == "generic" {
+        if !val_matches(p, ".") || !val_projection_call(p, start) { return false }
+    } else if !(p.dialect is "bigquery" | "snowflake") { return false }
+    if !val_pair(mut p, ".", "*") { return false }
+    if p.dialect == "bigquery" && val_take(mut p, "AS") { val_ident(mut p)? }
+    true
 }
 
-// Qualified wildcards, including the distinct diagnostic for a dangling
-// dot, are only allowed at the start of a projection or function argument.
-priv fn val_argument_expr(mut p: ValParser) -> bool fails { ValError } {
+// A generic generator or structured result must be the whole projection
+// expression. Neither a compound expression ending in a call nor CASE's
+// parenthesized operand qualifies.
+priv fn val_projection_call(p: ValParser, start: u64) -> bool {
+    p.t[start].ident() && !(p.t[start].upper is "CASE" | "NOT" | "EXISTS") &&
+        val_projection_group(p, start + 1)
+}
+
+priv fn val_projection_group(p: ValParser, start: u64) -> bool {
+    if val_at(p.t, start) != "(" || p.t[p.i - 1].text != ")" { return false }
+    for i in start + 1..p.i - 1 {
+        if p.t[i].depth == p.t[start].depth { return false }
+    }
+    true
+}
+
+// A star followed by modifiers still expands in the projection. A field
+// or index applied to the expanded value makes it a scalar expression.
+priv fn val_click_star(t: [Token], start: u64, end: u64) -> bool {
+    let first = start
+    let stop = end
+    while first + 2 < stop && t[first].text == "(" && t[stop - 1].text == ")" {
+        first += 1
+        stop -= 1
+    }
+    for i in first..stop {
+        if t[i].depth != t[first].depth { continue }
+        let columns = val_click_columns_name(t[..stop], i)
+        if (t[i].text == "*" || columns) && (i == first || t[i - 1].text == ".") {
+            let after = i + 1
+            if columns {
+                // COLUMNS(1) and COLUMNS(a + b) are ordinary calls.
+                let p = ValParser { t: t[..stop], sql: "", dialect: "clickhouse", i: after }
+                if (try val_click_columns(mut p)).is_err() { return false }
+                after = p.i
+            } else if after < stop && (t[after].upper is "LIKE" | "ILIKE") { after += 2 }
+            if after >= stop { return after == stop }
+            if !(t[after].upper is "EXCEPT" | "REPLACE" | "APPLY") { return false }
+            // A dot inside REPLACE t.x AS x or an ungrouped APPLY
+            // lambda belongs to its value, not the expanded result.
+            if t[stop - 1].text != "]" && t[stop - 2].text != "." { return true }
+            let lambda = false
+            for j in after..stop {
+                if t[j].depth != t[first].depth { continue }
+                if t[j].upper is "EXCEPT" | "REPLACE" | "APPLY" { lambda = false }
+                else if t[j].text == "->" { lambda = true }
+            }
+            return lambda
+        }
+        // Parentheses conceal the root operator of (x + t.*) or the
+        // outer comma of (x, t.*). Neither is a standalone expansion.
+        if first != start && (t[i].text == "," || (t[i].text != "[" &&
+            val_precedence(ValParser { t: t[..stop], sql: "", dialect: "clickhouse", i }) > 0)) { return false }
+    }
+    false
+}
+
+// SQLFluff's expression grammar permits a single qualifier (e.g. NEW.*)
+// as a whole-row value. Keep bare stars and schema.table.* in the separate
+// projection/argument grammar. BigQuery handles expression receivers in
+// val_access, and the native star grammars take precedence.
+priv fn val_lint_row_name(token: Token, dialect: view str) -> bool {
+    if token.text.starts_with("\"") { return dialect_family(dialect) != "mysql" }
+    if token.kind == "quoted" { return !val_backtick_unsupported(token, dialect) }
+    if token.kind != "word" || token.text.starts_with("@") ||
+        (token.upper is "FROM" | "WHERE" | "SELECT" | "AS" | "AND" | "OR") { return false }
+    let reserved = rf_dialect_bit(dialect) << 32
+    (rf_keyword_mask(RF_KEYWORDS, token.upper) & reserved) == 0
+}
+
+priv fn val_lint_row_star(t: [Token], start: u64, end: u64, dialect: view str) -> bool {
+    if end > t.len() || end < start + 3 || dialect is "generic" | "bigquery" { return false }
+    let family = dialect_family(dialect)
+    if (family is "duckdb" | "clickhouse") || family == "databricks" && !t[start].text.starts_with("\"") ||
+        !val_lint_row_name(t[start], dialect) || !val_lint_row_tail(t, end, dialect) { return false }
+    if dialect == "redshift" && start > 0 && t[start - 1].text == "@" && t[start - 1].end == t[start].start {
+        return false
+    }
+    // T-SQL reads the star after an incomplete path as multiplication
+    // before a signed operand or as part of a compound assignment.
+    if family == "mssql" { return val_at(t, end) is "+" | "-" | "~" | "=" }
+    end == start + 3
+}
+
+// A clause name must not supply the missing operand, even in profiles
+// where the same word may be used as an identifier in ordinary calls.
+priv fn val_lint_row_tail(t: [Token], end: u64, dialect: view str) -> bool {
+    let op = val_at(t, end)
+    if op == "==" && !(dialect is "sqlite" | "hive" | "impala" | "databricks" | "sparksql") { return false }
+    if op is "??" | "?" { return false }
+    if val_precedence(ValParser { t, i: end, sql: "", dialect, lint_extensions: true }) == 0 { return true }
+    let i = end + 1
+    while val_at(t, i) is "+" | "-" | "~" { i += 1 }
+    !(val_at(t, i) is "" | "FROM" | "WHERE" | "AS" | "AND" | "OR" | "SELECT" | "JOIN" | "HAVING")
+}
+
+// Projection and function argument wildcards have their own alias and
+// modifier rules, including the distinct diagnostic for a dangling dot.
+priv fn val_argument_expr(mut p: ValParser, projection: bool = false) -> bool fails { ValError } {
+    // Spark, DuckDB and ClickHouse stars are primary expressions. A
+    // standalone ClickHouse star still cannot take an alias, unlike
+    // an expression containing one (e.g. x + * AS y).
+    if dialect_family(p.dialect) is "databricks" | "clickhouse" | "duckdb" {
+        let start = p.i
+        let root = val_expr_root(mut p, 0)?
+        return p.dialect == "clickhouse" && root == p.t.len() && val_click_star(p.t, start, p.i)
+    }
     if val_take(mut p, "*") { return true }
-    if val_key(p) == "(" && val_next(p) == "*" && val_at(p.t, p.i + 2) == ")" {
+    if val_in_family(p, "mssql") && !p.lint_extensions {
+        if projection && val_mssql_star(mut p)? { return true }
+        val_mssql_item_value(mut p, projection)?
+        return false
+    }
+    if val_has_pair(p, "(", "*") && val_at(p.t, p.i + 2) == ")" {
+        if p.dialect is "mysql" | "mariadb" { fail val_expected(p, "an expression") }
         p.i += 3
         return true
     }
-    if val_next(p) == "." && (p.t[p.i].ident() || p.t[p.i].text.starts_with("'")) {
+    if p.dialect != "bigquery" && val_next_is(p, ".") && (p.t[p.i].ident() || p.t[p.i].text.starts_with("'")) &&
+        !((p.dialect is "mysql" | "mariadb") && val_key(p).starts_with("@")) {
         let start = p.i
+        if p.dialect == "sqlite" && val_at(p.t, start + 2) == "*" && !val_sqlite_ident_at(p) {
+            fail val_expected(p, "a table name")
+        }
         p.i += 1
         while val_take(mut p, ".") {
-            if val_take(mut p, "*") { return true }
+            if val_take(mut p, "*") {
+                if p.dialect == "sqlite" && p.i != start + 3 && !(projection && p.lint_extensions &&
+                    p.t[p.i - 2].end == p.t[p.i - 1].start) {
+                    fail val_expected(p, "a single table qualifier")
+                }
+                if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions {
+                    if !projection { fail val_expected(p, "a scalar argument") }
+                    if p.i > start + 5 { fail val_expected(p, "a table or schema.table qualifier") }
+                    if p.i == start + 5 {
+                        let name = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: start + 2 }
+                        if !val_mysql_identifier_at(name, true) && val_key(name) != "``" {
+                            fail val_expected(name, "a table name")
+                        }
+                    }
+                }
+                // T-SQL permits an incomplete path. In t.* z the star
+                // multiplies the path by z and does not take a label.
+                if p.lint_extensions && projection && val_in_family(p, "mssql") &&
+                    p.i < p.t.len() && (val_matches(p, "EXCLUDE") || !val_list_end(p)) &&
+                    !(val_key(p) is "AS" | "NOT" | "AND" | "OR" | "IS" | "IN") &&
+                    (p.t[p.i].ident() || (p.t[p.i].kind is "number" | "string") || val_matches(p, "(")) {
+                    p.i -= 1
+                    let _ = val_infix(mut p, 0)?
+                    return false
+                }
+                // PostgreSQL can use a whole-row reference as an
+                // operand, e.g. row(i.*::record). An unqualified star
+                // remains a standalone wildcard, as does t.* in count.
+                if (p.dialect == "postgres" || p.lint_extensions && val_lint_row_star(p.t, start, p.i, p.dialect)) &&
+                    !(val_key(p) is "[" | ":" | ":=" | "=>") && val_precedence(p) > 0 {
+                    let _ = val_infix(mut p, 0)?
+                    return false
+                }
+                return true
+            }
+            // Stage fields need the expression parser once a wildcard is ruled out.
+            if p.dialect == "snowflake" && val_number_suffix(val_key(p), "$") ||
+                val_in_family(p, "mssql") && (val_key(p) == r"$PARTITION" ||
+                    val_mssql_pseudocolumn(val_key(p))) { break }
             if !val_ident_at(p) || (val_kind(p, "string") && !p.t[p.i].text.starts_with("'")) {
                 fail val_expected(p, "an identifier or a '*' after '.'")
             }
@@ -94,60 +572,409 @@ priv fn val_argument_expr(mut p: ValParser) -> bool fails { ValError } {
         }
         p.i = start
     }
-    val_expr(mut p)?
-    false
+    let start = p.i
+    let root = val_expr_root(mut p, 0)?
+    // Trino expands a single primary expression, including chained
+    // subscripts and method calls. A binary expression or unary operator
+    // needs parentheses around the entire receiver.
+    projection && val_in_family(p, "trino") && root == p.t.len() &&
+        !(p.t[start].upper is "NOT" | "+" | "-") &&
+        val_pair(mut p, ".", "*")
+}
+
+// DuckDB's prefix alias occupies one identifier token followed by a
+// colon. Consumers must retain that name and start the expression or
+// relation two tokens later. A double colon is a single cast token.
+priv fn val_prefix_alias(p: ValParser, table: bool = false) -> bool {
+    if p.dialect != "duckdb" || !val_next_is(p, ":") ||
+        !(val_kind(p, "word") || val_kind(p, "quoted") || table && val_plain_literal(p)) ||
+        !p.lint_extensions && val_duck_colid_reserved(p) ||
+        (val_key(p) is "AS" | "FROM" | "SELECT" | "WHERE" | "GROUP" | "ORDER" | "JOIN") { return false }
+    // DATE :arg is a typed parameter. The colon must touch the argument
+    // and have a gap before it to distinguish it from DATE: expression.
+    !(p.i + 2 < p.t.len() && p.t[p.i].end < p.t[p.i + 1].start &&
+        p.t[p.i + 1].end == p.t[p.i + 2].start &&
+        (p.t[p.i + 2].ident() || p.t[p.i + 2].kind == "number") &&
+        !p.t[p.i].word("INTERVAL") && val_builtin_type(p.t, p.i, p.dialect))
+}
+
+// In generic SQL the same name can still be a column or a regular
+// function call. Treat it as a prefix only before an operand.
+priv fn val_root_prefix(p: ValParser) -> bool {
+    if !val_matches(p, "CONNECT_BY_ROOT") { return false }
+    if p.dialect is "oracle" | "snowflake" { return true }
+    if p.dialect != "generic" || p.i + 1 >= p.t.len() ||
+        (val_next(p) is "AS" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "UNION") { return false }
+    let next = p.t[p.i + 1]
+    next.ident() || (next.kind is "number" | "string") || next.text == "*"
 }
 
 priv fn val_projection_item(mut p: ValParser) fails { ValError } {
-    if p.dialect == "oracle" || p.dialect == "snowflake" { let _ = val_take(mut p, "CONNECT_BY_ROOT") }
+    if p.dialect == "clickhouse" { let _ = val_click_projection_item(mut p)?; return }
+    let prefix = val_prefix_alias(p)
+    if prefix {
+        p.i += 2
+        if val_reserved(p, false) && !val_next_is(p, "(") {
+            fail val_error(p, "Expected an expression, found: ${val_found(p)}")
+        }
+    }
+    if val_root_prefix(p) { p.i += 1 }
+    // A T-SQL block can follow a completed SELECT without a semicolon.
+    // It cannot substitute for a missing projection.
+    if val_in_family(p, "mssql") && (val_key(p) is "BEGIN" | "PERCENT") ||
+        val_reserved_relation(p, true) && !val_matches(p, "FROM") && !val_lint_projection_word(p) &&
+        !val_pg_lint_clause_name(p) &&
+        !((val_key(p) is "ALL" | "WITH") && val_next_is(p, "(")) {
+        fail val_expected(p, "an expression")
+    }
     let start = p.i
-    if p.dialect == "mssql" && (val_next(p) is "=" | "==") && val_identifier_expr(p.t[start], p.dialect) {
-        if val_expr_root(mut p, 0)? != start + 1 || (val_at(p.t, start + 2) is "ANY" | "ALL" | "SOME") {
+    if val_in_family(p, "mssql") && val_key(p).starts_with("@") {
+        p.i += 1
+        if val_mssql_compound_assignment(mut p) || val_take(mut p, "=") {
+            val_mssql_scalar(mut p)?
+            return
+        }
+        p.i = start
+    }
+    if val_in_family(p, "mssql") && (val_next(p) is "=" | "==") && val_identifier_expr(p.t[start], p.dialect) {
+        let root = val_expr_root(mut p, 0)?
+        if !p.lint_extensions && root < p.t.len() && root != start + 1 &&
+            val_scalar_comparison(p.t[root].upper, p.dialect) { fail val_error(p, "Chained comparison in projection") }
+        if root != start + 1 || (val_at(p.t, start + 2) is "ANY" | "ALL" | "SOME") {
             val_alias(mut p, false)?
         }
         return
     }
     if val_wildcard_expr(mut p)? {
         val_wildcard(mut p)?
+        if p.dialect == "duckdb" && !prefix ||
+            p.dialect == "postgres" && p.i >= start + 3 && p.t[p.i - 2].text == "." {
+            val_alias(mut p, false)?
+        }
     } else {
-        if p.i == start + 1 && p.t[start].word("FROM") {
+        // Spark parses SELECT FROM t as a column called FROM aliased t.
+        // A comma before FROM still goes through the document retry.
+        if p.i == start + 1 && p.t[start].word("FROM") &&
+            !(p.dialect == "sparksql" && start > 0 && (p.t[start - 1].upper is "SELECT" | "ALL" | "DISTINCT")) {
             fail val_error(p, "Expected an expression, found: ${p.t[start].text}")
         }
-        val_alias(mut p, false)?
+        if !prefix && val_lint_scalar_fields(mut p, start) { return }
+        if p.dialect == "exasol" && p.t[p.i - 1].text == ")" && val_take(mut p, "EMITS") {
+            val_need(mut p, "(")?
+            loop {
+                val_ident(mut p)?
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+            return
+        }
+        if p.dialect == "teradata" && val_plain_literal(p) && val_teradata_hex(p.t, p.i - 1) {
+            fail val_expected(p, "an alias after a hexadecimal character literal")
+        }
+        if p.dialect == "generic" && val_has_pair(p, "AS", "(") &&
+            val_projection_call(p, start) &&
+            (p.t[start].upper is "EXPLODE" | "EXPLODE_OUTER" | "POSEXPLODE" | "POSEXPLODE_OUTER" |
+                "INLINE" | "INLINE_OUTER" | "JSON_TUPLE" | "STACK") {
+            p.i += 1
+            val_names(mut p)?
+            return
+        }
+        // SQLFluff permits a single-quoted label without AS. After
+        // a decimal type the same token is a typed literal, which
+        // can still be followed by a separate output alias.
+        if p.dialect == "sparksql" && p.lint_extensions && val_kind(p, "string") &&
+            p.t[p.i].text.starts_with("'") && p.t[p.i - 1].text != "*" {
+            let typed = false
+            if p.t[start].upper is "NUMERIC" | "DECIMAL" | "DEC" {
+                let part = ValParser { t: p.t[..p.i], sql: p.sql, dialect: p.dialect, i: start }
+                typed = (try val_spark_primitive(mut part)).is_ok() && part.i == p.i
+            }
+            p.i += 1
+            if !typed { return }
+        }
+        // A closing parenthesis disambiguates a terminal Spark label.
+        // At EOF leave incomplete FROM and AS available for diagnostics.
+        if !prefix && p.dialect == "sparksql" && (val_key(p) is "FROM" | "AS") && val_next_is(p, ")") {
+            p.i += 1
+        } else if !prefix { val_alias(mut p, false)? }
     }
 }
 
-priv fn val_projection(mut p: ValParser) fails { ValError } {
-    let trailing = p.dialect == "generic" || p.dialect == "bigquery" ||
-        p.dialect == "duckdb" || p.dialect == "snowflake"
-    loop {
-        val_projection_item(mut p)?
-        if !val_take(mut p, ",") { break }
-        if trailing && val_list_end(p) { break }
+// A comma before FROM can be a trailing comma. It can also introduce
+// the same unreserved name or call as the first item in the list.
+priv fn val_projection_continues(p: ValParser) -> bool {
+    let key = val_key(p)
+    if p.dialect == "redshift" && key == "LATERAL" { return true }
+    if val_next_is(p, "(") && (p.dialect == "redshift" && key == "FETCH" ||
+        p.dialect == "snowflake" && key == "RETURNING") { return true }
+    val_lint_projection_word(p)
+}
+
+priv fn val_lint_star_name(t: Token, d: view str) -> bool {
+    if t.text.starts_with("`") {
+        return (dialect_family(d) is "mysql" | "databricks" | "hive") ||
+            (d is "athena" | "bigquery" | "clickhouse" | "flink" | "sqlite")
     }
+    if t.text.starts_with("[") { return d is "exasol" | "sqlite" | "mssql" | "fabric" }
+    if t.text.starts_with("\"") && d == "bigquery" { return false }
+    val_lint_row_name(t, d)
+}
+
+// A qualified wildcard is also a row expression in SQLFluff. Its
+// optional label can name the fields, as in t.* AS row_value(a,b).
+// A bare star and vendor wildcard modifiers have their own grammar.
+priv fn val_lint_star_label(mut p: ValParser) -> bool {
+    let t = p.t
+    let d = p.dialect
+    if p.i + 2 >= t.len() || (d is "mssql" | "fabric" | "generic") { return false }
+    let at = p.i
+    if t[at].text == "(" && t[at + 2].text == ")" && val_lint_star_name(t[at + 1], d) &&
+        (dialect_family(d) == "postgres" || d is "redshift" | "duckdb" | "bigquery") {
+        at += 3
+    } else {
+        if t[at + 1].text != "." || !val_lint_star_name(t[at], d) { return false }
+        at += 1
+        while d == "bigquery" && at + 1 < t.len() && t[at].text == "." && t[at + 1].ident() { at += 2 }
+    }
+    if val_at(t, at) != "." || val_at(t, at + 1) != "*" { return false }
+    at += 2
+    if d == "redshift" && t[p.i].text == "(" && val_lint_label_end(ValParser { t, i: at - 1, sql: p.sql, dialect: d }, false) {
+        p.i = at
+        return true
+    }
+    val_lint_field_label(mut p, at)
+}
+
+// DuckDB and Spark also parse a star as a primary expression. Keep
+// its modifiers separate from scalar aliases. Qualified rows with a
+// label have already been matched by val_lint_star_label.
+priv fn val_lint_scalar_fields(mut p: ValParser, first: u64) -> bool {
+    if !p.lint_extensions || p.dialect == "generic" || p.i <= first || p.t[p.i - 1].text == "*" { return false }
+    let name = if val_matches(p, "AS") { p.i + 1 } else { p.i }
+    if val_at(p.t, name + 1) != "(" && val_at(p.t, name) != "(" { return false }
+    // Oracle gives the trailing identifier to the CASE expression itself.
+    if p.dialect == "oracle" && p.t[p.i - 1].word("END") && name == p.i { return false }
+    let star = first
+    while star + 1 < p.i && p.t[star].ident() && p.t[star + 1].text == "." { star += 2 }
+    if star < p.i && p.t[star].text == "*" && (p.t[star + 1].upper is
+        "EXCLUDE" | "EXCEPT" | "REPLACE" | "RENAME" | "APPLY" | "ILIKE") { return false }
+    val_lint_field_label(mut p, p.i)
+}
+
+// A field list closes the projection. Only a few dialects permit
+// grouping, window definitions or offsets here without first seeing
+// a FROM clause. The clause itself is parsed by the query grammar.
+priv fn val_lint_fields_end(t: [Token], at: u64, dialect: str) -> bool {
+    let mssql = dialect_family(dialect) == "mssql"
+    match val_at(t, at) {
+        "GROUP" => mssql || (dialect is "duckdb" | "clickhouse"),
+        "HAVING" | "WINDOW" => mssql || dialect == "duckdb",
+        "QUALIFY" => mssql || (dialect is "duckdb" | "databricks" | "sparksql"),
+        "OFFSET" => mssql || (dialect is "db2" | "duckdb") &&
+            ((val_at(t, at + 2) is "ROW" | "ROWS") == (dialect == "db2")),
+        _ => val_lint_label_end(ValParser { t, i: at - 1, sql: "", dialect }, false),
+    }
+}
+
+priv fn val_lint_field_name(t: Token, d: view str) -> bool {
+    val_lint_star_name(t, d) ||
+        t.word("FROM") && (d is "ansi" | "clickhouse" | "databricks" | "db2" | "teradata") ||
+        d == "databricks" && t.word("SELECT")
+}
+
+// SQLFluff's PostgreSQL profiles permit user types and array dimensions
+// on record fields. Redshift instead requires a built-in or schema.type.
+priv fn val_lint_projection_type(mut p: ValParser) fails { ValError } {
+    let name = val_key(p)
+    let next = val_next(p)
+    if p.dialect == "redshift" {
+        if next != "." && !val_lint_literal_datatype(name, p.dialect, next == "(") && name != "INTERVAL" &&
+            !(name == "DOUBLE" && next == "PRECISION" || name == "BINARY" && next == "VARYING") {
+            fail val_expected(p, "a Redshift data type")
+        }
+    } else if name == "ARRAY" && (next is "," | ")") {
+        p.i += 1
+        return
+    } else if name == "ARRAY" && (next is "<" | "<>") ||
+        next == "(" && val_at(p.t, p.i + 2) == "MAX" {
+        fail val_expected(p, "a PostgreSQL data type")
+    }
+    val_type(mut p)?
+    if p.dialect == "redshift" && p.t[p.i - 1].text == "]" { fail val_expected(p, "a scalar field type") }
+}
+
+// The same field list can describe a projected row or a VALUES source.
+// Anonymous record declarations in PostgreSQL require a type per field.
+priv fn val_lint_field_list(mut p: ValParser, anonymous: bool) -> bool {
+    let d = p.dialect
+    let records = dialect_family(d) == "postgres" || d == "redshift"
+    if records && (anonymous || p.i + 2 < p.t.len() && !(p.t[p.i + 2].text is "," | ")")) {
+        return (try val_record_columns(mut p, false, true)).is_ok()
+    }
+    if !val_take(mut p, "(") { return false }
+    loop {
+        if p.i >= p.t.len() || !val_lint_field_name(p.t[p.i], p.dialect) { return false }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_take(mut p, ")")
+}
+
+// SQLFluff can attach a field list to a named row or scalar projection.
+// Consume the whole label only when the following clause is unambiguous.
+priv fn val_lint_field_label(mut p: ValParser, start: u64) -> bool {
+    let at = start
+    let t = p.t
+    let d = p.dialect
+    if at >= t.len() || t[at].word("EXCEPT") { return false }
+    let explicit = t[at].word("AS")
+    if explicit { at += 1 }
+    if at >= t.len() { return false }
+    let records = dialect_family(d) == "postgres" || d == "redshift"
+    let columns = t[at].text == "(" && (records || (d is "databricks" | "sparksql" | "hive" | "impala" | "vertica"))
+    if !columns {
+        let label = t[at]
+        let quoted = label.kind == "string" && (label.text.starts_with("'") &&
+            dialect_family(d) != "postgres" && !(d is "redshift" | "hive" | "impala") ||
+            label.text.starts_with("\"") && d != "bigquery")
+        if !quoted && !val_lint_star_name(label, d) &&
+            !(d == "databricks" && label.word("SELECT") && val_at(t, at + 1) == "(") { return false }
+        if val_at(t, at + 1) == "(" {
+            if label.text.starts_with("'") && !(d is "clickhouse" | "databricks" | "sparksql" | "sqlite") &&
+                !(d == "vertica" && !explicit) { return false }
+            if label.text.starts_with("\"") && dialect_family(d) == "mysql" { return false }
+            if label.word("LIMIT") && !(d is "databricks" | "sparksql" | "snowflake") &&
+                dialect_family(d) != "mssql" { return false }
+            if label.word("WINDOW") && (d == "clickhouse" || !explicit && dialect_family(d) == "databricks") ||
+                label.word("QUALIFY") && dialect_family(d) == "databricks" { return false }
+        }
+        at += 1
+    }
+    if val_at(t, at) == "(" {
+        let list = ValParser { t, sql: p.sql, dialect: d, i: at, level: p.level, lint_extensions: true }
+        if !val_lint_field_list(mut list, columns) || !val_lint_fields_end(t, list.i, d) { return false }
+        at = list.i
+    } else if !val_lint_label_end(ValParser { t, i: at - 1, sql: p.sql, dialect: d }, false) &&
+        !(d == "duckdb" && (val_at(t, at) is "QUALIFY" | "OFFSET")) { return false }
+    p.i = at
+    true
+}
+
+priv fn val_projection(mut p: ValParser, select_list: bool = false) fails { ValError } {
+    let trailing = p.dialect == "generic" || p.dialect == "bigquery" ||
+        p.dialect == "duckdb" || p.dialect == "snowflake" || p.dialect == "redshift"
+    loop {
+        let labelled = p.lint_extensions && val_lint_star_label(mut p)
+        if !labelled && p.dialect == "clickhouse" {
+            let aliased = val_click_projection_item(mut p)?
+            if !val_take(mut p, ",") || select_list && (!aliased || p.lint_extensions) && val_click_list_end(p) { break }
+            continue
+        }
+        if !labelled { val_projection_item(mut p)? }
+        if !val_take(mut p, ",") { break }
+        // MySQL permits an unqualified wildcard only as the first
+        // projection, including in MariaDB's RETURNING list.
+        if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions && val_matches(p, "*") {
+            fail val_expected(p, "a qualified wildcard or an expression")
+        }
+        if trailing && (val_list_end(p) && !(select_list && val_projection_continues(p)) ||
+            select_list && p.dialect == "bigquery" && val_matches(p, "|>")) { break }
+        if select_list && p.dialect == "ansi" && val_ansi_projection_end(p) { break }
+    }
+}
+
+// Only a FROM clause, pipe or statement boundary can follow a
+// ClickHouse trailing comma. In SELECT x, from + y FROM t, the
+// operator shows that the first FROM is a projection name.
+priv fn val_click_list_end(p: ValParser) -> bool {
+    if val_key(p) is "" | ";" | "|>" { return true }
+    if !val_matches(p, "FROM") || (val_next(p) is "," | "AS" | "FROM" | "." | "[") { return false }
+    let next = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+    val_precedence(next) == 0
+}
+
+// A comma before FROM normally uses the document retry, which also
+// records recovery for completion and lint. Keep the comma on the primary
+// path when rewriting it would join two words or discard intervening trivia.
+priv fn val_ansi_projection_end(p: ValParser) -> bool {
+    match val_key(p) {
+        "" | ";" | ")" | "WHERE" | "LIMIT" | "UNION" | "INTERSECT" | "EXCEPT" => true,
+        "ORDER" => val_next_is(p, "BY"),
+        "FROM" => {
+            let pos = p.t[p.i - 1].end
+            let end = p.t[p.i].start
+            if pos == end || p.sql.is_empty() { return true }
+            if end > p.sql.len() || val_space(p.sql, pos, end, true) { return false }
+            // A retry can remove a *second* comma, leaving it in the
+            // original SQL between these tokens. Only skip actual trivia.
+            while pos < end {
+                let (next, kind) = lex_read(p.sql, pos, "ansi", 0, true)
+                if !(kind is "space" | "comment") { return false }
+                pos = next
+            }
+            pos == end
+        },
+        _ => false,
+    }
+}
+
+// EXCEPT followed by a query starts the next set operand. Do not consume
+// SELECT (or the first parenthesis of a subquery) as an excluded column.
+priv fn val_except_query(p: ValParser) -> bool {
+    let i = p.i + 1
+    if val_at(p.t, i) is "DISTINCT" | "ALL" { i += 1 }
+    if p.dialect == "duckdb" && val_at(p.t, i) == "BY" && val_at(p.t, i + 1) == "NAME" { return true }
+    if (p.dialect is "bigquery" | "generic") && (
+        val_at(p.t, i) == "BY" && val_at(p.t, i + 1) == "NAME" ||
+        val_at(p.t, i) == "STRICT" && val_at(p.t, i + 1) == "CORRESPONDING" ||
+        val_at(p.t, i) == "CORRESPONDING" && (val_at(p.t, i + 1) is "BY" | "SELECT" | "WITH" | "(")) {
+        return true
+    }
+    while val_at(p.t, i) == "(" { i += 1 }
+    if val_at(p.t, i + 1) is ")" | "," { return false }
+    val_at(p.t, i) is "SELECT" | "WITH" | "VALUES" | "FROM" | "TABLE"
 }
 
 priv fn val_wildcard(mut p: ValParser) fails { ValError } {
+    if p.dialect == "duckdb" {
+        val_duck_star_primary(mut p)?
+        return
+    }
+    if p.dialect == "clickhouse" {
+        // LIKE immediately after the star is a column matcher. NOT LIKE
+        // remains an infix comparison on the expanded values.
+        if val_take(mut p, "LIKE") || val_take(mut p, "ILIKE") { val_query_string(mut p)? }
+        val_click_transformers(mut p)?
+        return
+    }
     let generic = p.dialect == "generic"
     let snow = generic || p.dialect == "snowflake"
     if snow && val_take(mut p, "ILIKE") {
         if !val_kind(p, "string") { fail val_expected(p, "ilike pattern") }
         p.i += 1
     }
-    if ((snow || p.dialect == "duckdb" || p.dialect == "redshift") && val_take(mut p, "EXCLUDE")) ||
-       ((generic || p.dialect == "bigquery" || p.dialect == "clickhouse" ||
-         p.dialect == "databricks") && val_take(mut p, "EXCEPT")) {
-        if val_key(p) == "(" { val_names(mut p)? } else { val_ident(mut p)? }
+    if (snow && val_take(mut p, "EXCLUDE")) ||
+       ((generic || p.dialect == "bigquery" ||
+         val_in_family(p, "databricks")) && val_matches(p, "EXCEPT") &&
+         !val_except_query(p) && val_take(mut p, "EXCEPT")) {
+        if val_in_family(p, "databricks") || generic && val_matches(p, "(") {
+            val_need(mut p, "(")?
+            loop {
+                if p.dialect == "sparksql" { val_spark_static_name(mut p)? } else { val_name(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        } else if generic { val_name(mut p)? }
+        else if val_matches(p, "(") { val_names(mut p)? } else { val_ident(mut p)? }
     }
-    if (snow || p.dialect == "duckdb" || p.dialect == "bigquery" ||
-        p.dialect == "clickhouse") && val_take(mut p, "REPLACE") {
+    if (snow || p.dialect == "bigquery") && val_take(mut p, "REPLACE") {
         if !val_take(mut p, "(") { fail val_expected(p, "( after REPLACE but") }
         loop {
             val_expr(mut p)?
             let _ = val_take(mut p, "AS")
             val_ident(mut p)?
             if !val_take(mut p, ",") { break }
-            if p.dialect == "duckdb" && val_list_end(p) { break }
         }
         val_need(mut p, ")")?
     }

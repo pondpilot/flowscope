@@ -1,0 +1,218 @@
+namespace flowscope
+
+// MODEL is also a table alias. A partitioned outer join may follow
+// that alias, so look for DIMENSION beyond the partition key list.
+priv fn val_oracle_model_start(p: ValParser) -> bool {
+    if p.dialect != "oracle" || !val_matches(p, "MODEL") { return false }
+    if val_next_is(p, "PARTITION") {
+        return val_at(p.t, p.i + 2) == "BY" &&
+            val_at(p.t, val_group_end(p.t, p.i + 3)) == "DIMENSION"
+    }
+    val_next(p) is "DIMENSION" | "MAIN" | "REFERENCE" | "IGNORE" | "KEEP" | "UNIQUE" | "RETURN"
+}
+
+priv fn val_model_options(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IGNORE") || val_take(mut p, "KEEP") { val_need(mut p, "NAV")? }
+    if val_take(mut p, "UNIQUE") && !val_take(mut p, "DIMENSION") {
+        val_need(mut p, "SINGLE")?
+        val_need(mut p, "REFERENCE")?
+    }
+}
+
+priv fn val_model_list(mut p: ValParser, reference: bool, column: (Span, Span, bool) -> ()) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        let start = p.i
+        val_expr(mut p)?
+        let end = p.i
+        let explicit = val_take(mut p, "AS")
+        let alias = p.i
+        if explicit || !(val_key(p) is "," | ")") { val_oracle_identifier(mut p)? }
+        column(Span { start, end }, Span { start: alias, end: p.i }, reference)
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_model_columns(mut p: ValParser, reference: bool, column: (Span, Span, bool) -> ()) fails { ValError } {
+    if !reference && val_pair(mut p, "PARTITION", "BY") { val_model_list(mut p, false, column)? }
+    val_need(mut p, "DIMENSION")?
+    val_need(mut p, "BY")?
+    val_model_list(mut p, reference, column)?
+    val_need(mut p, "MEASURES")?
+    val_model_list(mut p, reference, column)?
+    val_model_options(mut p)?
+}
+
+priv fn val_model_literal(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") || val_matches(p, "NULL") { p.i += 1; return }
+    if val_take(mut p, "DATE") || val_take(mut p, "TIMESTAMP") { val_query_string(mut p)?; return }
+    if val_matches(p, "INTERVAL") { val_interval(mut p)?; return }
+    if !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+    if !val_kind(p, "number") { fail val_expected(p, "a dimension literal") }
+    p.i += 1
+}
+
+// A FOR loop can obtain its values from a query even though the rules
+// themselves do not allow scalar subqueries. Preserve the outer depth.
+priv fn val_model_in(mut p: ValParser, width: u64) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_matches(p, "SELECT") {
+        let context = p.expression_context
+        p.expression_context = .Ordinary
+        defer { p.expression_context = context }
+        val_query(mut p, .ReadOnly)?
+    } else {
+        loop {
+            if width == 0 { val_model_literal(mut p)? }
+            else {
+                val_need(mut p, "(")?
+                val_model_literal(mut p)?
+                for _ in 1..width {
+                    val_need(mut p, ",")?
+                    val_model_literal(mut p)?
+                }
+                val_need(mut p, ")")?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_model_for(mut p: ValParser) fails { ValError } {
+    val_oracle_identifier(mut p)?
+    if val_take(mut p, "IN") { val_model_in(mut p, 0)?; return }
+    if val_take(mut p, "LIKE") { val_query_string(mut p)? }
+    val_need(mut p, "FROM")?
+    val_model_literal(mut p)?
+    val_need(mut p, "TO")?
+    val_model_literal(mut p)?
+    if !val_take(mut p, "INCREMENT") { val_need(mut p, "DECREMENT")? }
+    val_model_literal(mut p)?
+}
+
+// After the opening bracket. A multi-column loop occupies the entire
+// cell reference. Otherwise each dimension has its own selector.
+priv fn val_oracle_model_cells(mut p: ValParser, loops: bool, target: bool) -> bool fails { ValError } {
+    let repeated = val_matches(p, "FOR")
+    if loops && val_pair(mut p, "FOR", "(") {
+        let width: u64 = 1
+        val_oracle_identifier(mut p)?
+        while val_take(mut p, ",") { val_oracle_identifier(mut p)?; width += 1 }
+        val_need(mut p, ")")?
+        val_need(mut p, "IN")?
+        val_model_in(mut p, width)?
+    } else {
+        loop {
+            // Only an assignment target can combine FOR dimensions
+            // and individual selectors in one cell.
+            if !target && repeated != (val_matches(p, "FOR")) {
+                fail val_expected(p, "matching model selector kinds")
+            }
+            if val_take(mut p, "FOR") {
+                repeated = true
+                if !loops { fail val_expected(p, "a single cell selector") }
+                val_model_for(mut p)?
+            } else if val_ident_at(p) && val_next_is(p, "IS") && val_at(p.t, p.i + 2) == "ANY" {
+                val_oracle_identifier(mut p)?
+                p.i += 2
+            } else { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, "]")?
+    repeated
+}
+
+priv fn val_model_action(mut p: ValParser) {
+    if !val_take(mut p, "UPDATE") && val_take(mut p, "UPSERT") { let _ = val_take(mut p, "ALL") }
+}
+
+priv fn val_model_rules(mut p: ValParser, value: Span -> ()) fails { ValError } {
+    if !val_take(mut p, "RULES") { return }
+    val_model_action(mut p)
+    let automatic = val_take(mut p, "AUTOMATIC")
+    if automatic || val_take(mut p, "SEQUENTIAL") { val_need(mut p, "ORDER")? }
+    if !automatic && val_take(mut p, "ITERATE") {
+        val_need(mut p, "(")?
+        val_uint(mut p)?
+        val_need(mut p, ")")?
+        if val_take(mut p, "UNTIL") {
+            let start = p.i
+            val_search_condition(mut p)?
+            value(Span { start, end: p.i })
+        }
+    }
+}
+
+priv fn val_model_assignment(mut p: ValParser, value: Span -> (), assignment: (Span, Span) -> ()) fails { ValError } {
+    val_model_action(mut p)
+    let target = p.i
+    val_oracle_identifier(mut p)?
+    val_need(mut p, "[")?
+    let looped = val_oracle_model_cells(mut p, true, true)?
+    let cell = Span { start: target, end: p.i }
+    let ordered = val_pair(mut p, "ORDER", "BY")
+    if ordered {
+        loop {
+            let start = p.i
+            // The assignment equals sign terminates the last sort key.
+            val_subexpr(mut p, 20)?
+            if p.i == start + 1 && p.t[start].kind == "number" {
+                fail val_expected(p, "an ordering expression without a position")
+            }
+            value(Span { start, end: p.i })
+            val_order_options(mut p)
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, "=")?
+    let start = p.i
+    val_expr(mut p)?
+    if ordered || looped {
+        for i in start + 1..p.i {
+            if ordered && p.t[i].word("FOR") && (p.t[i - 1].text is "[" | ",") {
+                fail val_expected(p, "a model value without a FOR loop after ORDER BY")
+            }
+            if p.t[i].word("OVER") && p.t[i - 1].text == ")" && val_at(p.t, i + 1) == "(" {
+                fail val_expected(p, "a model rule without an analytic function after FOR or ORDER BY")
+            }
+        }
+    }
+    assignment(cell, Span { start, end: p.i })
+}
+
+// REFERENCE arrays supply read-only inputs. Only main-model columns
+// are projected out of the query block. Ranges exclude delimiters.
+priv fn val_oracle_model(mut p: ValParser, source: (Span, Span) -> (),
+                         column: (Span, Span, bool) -> (), value: Span -> (),
+                         assignment: (Span, Span) -> ()) fails { ValError } {
+    val_need(mut p, "MODEL")?
+    val_model_options(mut p)?
+    if val_take(mut p, "RETURN") {
+        if !val_take(mut p, "ALL") { val_need(mut p, "UPDATED")? }
+        val_need(mut p, "ROWS")?
+    }
+    while val_take(mut p, "REFERENCE") {
+        let name = p.i
+        val_oracle_identifier(mut p)?
+        val_need(mut p, "ON")?
+        val_need(mut p, "(")?
+        let start = p.i
+        val_query(mut p, .ReadOnly)?
+        source(Span { start: name, end: name + 1 }, Span { start, end: p.i })
+        val_need(mut p, ")")?
+        val_model_columns(mut p, true, column)?
+    }
+    if val_take(mut p, "MAIN") { val_oracle_identifier(mut p)? }
+    val_model_columns(mut p, false, column)?
+    let previous = p.expression_context
+    p.expression_context = .OracleModel
+    defer { p.expression_context = previous }
+    val_model_rules(mut p, value)?
+    val_need(mut p, "(")?
+    val_model_assignment(mut p, value, assignment)?
+    while val_take(mut p, ",") { val_model_assignment(mut p, value, assignment)? }
+    val_need(mut p, ")")?
+}

@@ -1,0 +1,248 @@
+namespace flowscope
+
+// The native parsers cap a partition key or tuple at MAX_REF_PARTS.
+// This is independent of how many scalar values a LIST contains.
+priv fn val_mysql_partition_width(p: ValParser) -> u64 {
+    if p.dialect == "mariadb" { 32 } else { 16 }
+}
+
+priv fn val_mysql_partition_number(mut p: ValParser, positive: bool = true) -> u64 fails { ValError } {
+    if p.dialect == "singlestore" { val_uint(mut p)?; return 0 }
+    let value = val_mysql_integer(p, true)?
+    if positive && value == 0 { fail val_expected(p, "a positive integer") }
+    p.i += 1
+    value
+}
+
+priv fn val_mysql_partition_names(mut p: ValParser, empty: bool) -> u64 fails { ValError } {
+    if empty && val_pair(mut p, "(", ")") { return 0 }
+    if p.dialect == "singlestore" { val_names(mut p)?; return 0 }
+    val_need(mut p, "(")?
+    let count: u64 = 0
+    loop {
+        if count == val_mysql_partition_width(p) { fail val_error(p, "Too many partition fields") }
+        val_mysql_identifier(mut p)?
+        count += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    count
+}
+
+priv fn val_mysql_hash_key(mut p: ValParser, sub: bool) fails { ValError } {
+    let _ = val_take(mut p, "LINEAR")
+    if val_take(mut p, "HASH") { val_mysql_partition_expr(mut p, false)? }
+    else {
+        val_need(mut p, "KEY")?
+        if val_take(mut p, "ALGORITHM") {
+            val_need(mut p, "=")?
+            let value = val_mysql_integer(p, true)?
+            if value != 1 && value != 2 { fail val_expected(p, "1 or 2") }
+            p.i += 1
+        }
+        let _ = val_mysql_partition_names(mut p, !sub || p.dialect == "singlestore")?
+    }
+}
+
+// Partition keys take a bit expression. Parenthesized subexpressions can
+// still contain comparisons. MariaDB recognizes VALUES(col) in LIST keys.
+priv fn val_mysql_partition_expr(mut p: ValParser, list: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let previous = p.mariadb_values_call
+    defer { p.mariadb_values_call = previous }
+    p.mariadb_values_call = list && p.dialect == "mariadb"
+    val_subexpr(mut p, 20)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_mariadb_rotation(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INTERVAL") {
+        let start = p.i
+        val_expr(mut p)?
+        val_mysql_no_subquery(mut p, start)?
+        if !val_mysql_interval_unit(val_key(p)) { fail val_expected(p, "interval unit") }
+        p.i += 1
+        if val_take(mut p, "STARTS") && !val_mysql_literal(mut p)? { fail val_expected(p, "a literal") }
+    } else if val_take(mut p, "LIMIT") {
+        if val_mysql_hex_literal(p) || val_mysql_ulong(mut p)? == 0 { fail val_expected(p, "a positive row count") }
+    } else { return }
+    let _ = val_take(mut p, "AUTO")
+}
+
+priv fn val_mysql_partition_layout(mut p: ValParser) fails { ValError } {
+    let kind = val_key(p).to_owned()
+    let width: u64 = 0
+    if kind is "RANGE" | "LIST" {
+        p.i += 1
+        if val_take(mut p, "COLUMNS") { width = val_mysql_partition_names(mut p, p.dialect == "mariadb")? }
+        else {
+            val_mysql_partition_expr(mut p, kind == "LIST")?
+            if p.dialect != "singlestore" { width = 1 }
+        }
+    } else if p.dialect == "mariadb" && val_take(mut p, "SYSTEM_TIME") {
+        val_mariadb_rotation(mut p)?
+    } else { val_mysql_hash_key(mut p, false)? }
+    let count = if val_take(mut p, "PARTITIONS") { val_mysql_partition_number(mut p)? } else { 0 }
+    let subcount: u64 = 0
+    if val_pair(mut p, "SUBPARTITION", "BY") {
+        val_mysql_hash_key(mut p, true)?
+        if val_take(mut p, "SUBPARTITIONS") { subcount = val_mysql_partition_number(mut p)? }
+    }
+    if p.lint_extensions && (p.dialect is "mysql" | "mariadb") && val_matches(p, "PARTITION") {
+        // SQLFluff also accepts consecutive partition definitions
+        // without a surrounding list or brackets on a simple bound.
+        while val_take(mut p, "PARTITION") {
+            val_mysql_identifier(mut p)?
+            if val_take(mut p, "VALUES") {
+                val_need(mut p, "LESS")?
+                val_need(mut p, "THAN")?
+                val_mysql_simple_bound(mut p)?
+            }
+            val_mysql_partition_attributes(mut p)?
+        }
+    } else if (kind is "RANGE" | "LIST") || val_matches(p, "(") {
+        val_mysql_partitions(mut p, kind, width, count, subcount)?
+    }
+}
+
+priv fn val_mysql_simple_bound(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") || val_plain_literal(p) || (val_key(p) is "MAXVALUE" | "TRUE" | "FALSE" | "NULL") {
+        p.i += 1
+    } else { val_mysql_identifier(mut p)? }
+}
+
+// RANGE COLUMNS treats MAXVALUE as an unbounded component. LIST takes
+// either scalar values or a series of equally wide, parenthesized tuples.
+priv fn val_mysql_bound_row(mut p: ValParser, list: bool) -> u64 fails { ValError } {
+    val_need(mut p, "(")?
+    let count: u64 = 0
+    loop {
+        if val_matches(p, "MAXVALUE") && !val_mysql_qualifier(p) {
+            if list { fail val_expected(p, "a list value") }
+            p.i += 1
+        } else if p.dialect == "singlestore" { val_expr(mut p)? }
+        else { val_subexpr(mut p, 20)? }
+        count += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    count
+}
+
+// MariaDB permits COLUMNS() without any names. The first non-default
+// bound then fixes the width for all subsequent partitions.
+priv fn val_mysql_partition_bound(mut p: ValParser, kind: str, width: u64) -> u64 fails { ValError } {
+    if p.dialect == "mariadb" {
+        if (kind == "LIST" || kind == "") && val_take(mut p, "DEFAULT") { return width }
+        if kind == "SYSTEM_TIME" || (kind == "" && val_matches(p, "HISTORY")) {
+            if !val_take(mut p, "CURRENT") { val_need(mut p, "HISTORY")? }
+            return width
+        }
+    }
+    if !(kind is "LIST" | "RANGE") && !(kind == "" && val_matches(p, "VALUES")) { return width }
+    val_need(mut p, "VALUES")?
+    if kind == "LIST" || (kind == "" && val_matches(p, "IN")) {
+        val_need(mut p, "IN")?
+        if p.dialect == "singlestore" { val_ddl_exprs(mut p)?; return width }
+        if !val_matches(p, "(") || !val_next_is(p, "(") {
+            if kind == "LIST" && width > 1 { fail val_expected(p, "a list of partition tuples") }
+            let size = val_mysql_bound_row(mut p, true)?
+            if (kind == "LIST" && width == 0 && size != 1) || (width > 1 && size != width) {
+                fail val_error(p, "Invalid partition tuple width")
+            }
+            return if width == 0 { 1 } else { width }
+        }
+        p.i += 1
+        let expected = width
+        loop {
+            let size = val_mysql_bound_row(mut p, true)?
+            if size < 2 || size > val_mysql_partition_width(p) || (expected > 0 && size != expected) {
+                fail val_error(p, "Invalid partition tuple width")
+            }
+            expected = size
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        return expected
+    } else {
+        val_need(mut p, "LESS")?
+        val_need(mut p, "THAN")?
+        let size: u64 = 1
+        if p.lint_extensions && (p.dialect is "mysql" | "mariadb") && !val_matches(p, "(") {
+            val_mysql_simple_bound(mut p)?
+        } else if !val_take(mut p, "MAXVALUE") { size = val_mysql_bound_row(mut p, false)? }
+        if p.dialect == "singlestore" { return 0 }
+        if size > val_mysql_partition_width(p) || (width > 0 && size != width) {
+            fail val_error(p, "Invalid partition range width")
+        }
+        return size
+    }
+}
+
+priv fn val_mysql_partition_attributes(mut p: ValParser, sub: bool = false) fails { ValError } {
+    loop {
+        if val_pair(mut p, "DATA", "DIRECTORY") || val_pair(mut p, "INDEX", "DIRECTORY") ||
+            val_take(mut p, "COMMENT") || (p.dialect == "mariadb" && val_take(mut p, "CONNECTION")) {
+            val_mysql_equal(mut p)
+            let _ = val_mysql_string_value(mut p)?
+        } else if val_take(mut p, "MAX_ROWS") || val_take(mut p, "MIN_ROWS") || val_take(mut p, "NODEGROUP") {
+            val_mysql_equal(mut p)
+            let _ = val_mysql_partition_number(mut p, false)?
+        } else if val_pair(mut p, "STORAGE", "ENGINE") || val_take(mut p, "ENGINE") || val_take(mut p, "TABLESPACE") {
+            let tablespace = p.t[p.i - 1].word("TABLESPACE")
+            val_mysql_equal(mut p)
+            if p.dialect == "singlestore" { val_ident(mut p)? }
+            else if tablespace && p.dialect == "mysql" { val_mysql_identifier(mut p)? }
+            else { val_mysql_ident_or_text(mut p)? }
+        } else if sub || !val_mariadb_engine_option(mut p)? { break }
+    }
+}
+
+priv fn val_mysql_subpartitions(mut p: ValParser) -> u64 fails { ValError } {
+    if !val_take(mut p, "(") { return 0 }
+    let count: u64 = 0
+    loop {
+        val_need(mut p, "SUBPARTITION")?
+        if p.dialect == "singlestore" { val_ident(mut p)? }
+        else { val_mysql_ident_or_text(mut p)? }
+        val_mysql_partition_attributes(mut p, true)?
+        count += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    count
+}
+
+// CREATE knows the strategy and column count. ALTER ADD and REORGANIZE
+// operate on an existing table, so the layout can only be inferred locally.
+priv fn val_mysql_partitions(mut p: ValParser, kind: str, width: u64 = 0, count: u64 = 0,
+    subcount: u64 = 0) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen: u64 = 0
+    let children: u64 = 0
+    let arity = width
+    let values = ""
+    loop {
+        if p.dialect == "mariadb" { let _ = val_take(mut p, "PARTITION") }
+        else { val_need(mut p, "PARTITION")? }
+        if p.dialect == "singlestore" { val_ident(mut p)? }
+        else { val_mysql_identifier(mut p)? }
+        if kind == "" && p.dialect == "mysql" {
+            let current = if val_matches(p, "VALUES") { val_next(p).to_owned() } else { "" }
+            if seen > 0 && values != current { fail val_expected(p, "a consistent partition strategy") }
+            values = current
+        }
+        arity = val_mysql_partition_bound(mut p, kind, arity)?
+        val_mysql_partition_attributes(mut p)?
+        let size = val_mysql_subpartitions(mut p)?
+        if p.dialect != "singlestore" && ((seen > 0 && size != children) ||
+            (size > 0 && subcount > 0 && size != subcount)) {
+            fail val_error(p, "Incorrect number of subpartitions")
+        }
+        children = size
+        seen += 1
+        if !val_take(mut p, ",") { break }
+    }
+    if p.dialect != "singlestore" && count > 0 && seen != count { fail val_error(p, "Incorrect number of partitions") }
+    val_need(mut p, ")")?
+}

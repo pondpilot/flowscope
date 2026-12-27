@@ -1,0 +1,73 @@
+namespace flowscope
+
+priv struct StSqliteCases {
+    priv outputs: Map<u64, u64> = []
+    priv shadowed: Set<u64> = []
+}
+
+// A CASE expression has no column affinity and normally compares using
+// BINARY. A bare column can restore an affinity or collation unavailable
+// to the linter. For example, with TEXT '1', CASE ... END = 1 returns 0
+// while k = 1 returns 1. Only simplify an entire final output whose value
+// cannot participate in another comparison, even through an alias.
+priv fn st_sqlite_case_outputs(t: Vec<Token>, query: StSelect, mut outputs: Map<u64, u64>) {
+    if query.in_set || query.at + 1 >= query.end || t[query.at + 1].word("DISTINCT") { return }
+    let names: Set<str> = []
+    for i in query.projection_end..query.end {
+        if t[i].depth == t[query.at].depth && (t[i].upper is "GROUP" | "HAVING" | "ORDER") { return }
+        if t[i].ident() { let _ = names.insert(st_key(t[i])) }
+    }
+    for item in query.items {
+        if item.expr_end < item.end && names.contains(st_key(t[item.end - 1])) { continue }
+        let groups = st_outer_groups(t, item.expr_start, item.expr_end)
+        let first = item.expr_start + groups
+        let limit = item.expr_end - groups
+        if first < limit && t[first].word("CASE") && t[limit - 1].word("END") { outputs.insert(first, limit - 1) }
+    }
+}
+
+// The shared projection walker treats a trailing TRUE or FALSE as an
+// operand. SQLite also allows either spelling as an implicit label.
+priv fn st_sqlite_boolean_label(t: Vec<Token>, item: StItem) -> bool {
+    if item.start + 1 >= item.end || !(st_key(t[item.end - 1]) is "TRUE" | "FALSE") { return false }
+    if item.expr_end < item.end { return true }
+    let p = ValParser { t: t.view_of()[..item.end], i: item.expr_start, sql: "", dialect: "sqlite" }
+    (try val_expr(mut p)).is_ok() && p.i == item.end - 1
+}
+
+// SQLite resolves TRUE and FALSE as identifiers before trying Boolean
+// literals. A visible column can change either result arm. A SELECT alias
+// can do so in the join or filter but not in a sibling result expression.
+priv fn st_sqlite_cases(t: Vec<Token>, start: u64, end: u64, boolean_tables: Set<str>) -> StSqliteCases {
+    let result = StSqliteCases {}
+    let scopes = st_scopes(t, start, end, "sqlite")
+    let body = if t[start].word("WITH") { query_with_ranges(t, start, end, "sqlite", true).0 } else { start }
+    let declarations = st_cte_declarations(t, scopes.ctes)
+    for query in scopes.selects {
+        if query.at == body { st_sqlite_case_outputs(t, query, mut result.outputs) }
+        let first = query.end
+        if !boolean_tables.is_empty() {
+            for source in query.sources {
+                if boolean_tables.contains(upper(source.table)) &&
+                    st_cte_reference(t, source.start, declarations, fmt_plain_string(t[source.start])).is_none() {
+                    first = query.at
+                    break
+                }
+            }
+        }
+        if first == query.end && (query.items.any { item => st_sqlite_boolean_label(t, item) }) {
+            first = query.projection_end
+        }
+        for i in first..query.end { if t[i].word("CASE") { let _ = result.shadowed.insert(i) } }
+    }
+    // Mutation targets and table constraints can supply columns outside
+    // a SELECT scope. A name in another statement cannot shadow a literal.
+    if !boolean_tables.is_empty() && body < end && !t[body].word("SELECT") {
+        for at in body..end {
+            if !(t[at].ident() || fmt_plain_string(t[at])) || !boolean_tables.contains(st_key(t[at])) { continue }
+            for i in body..end { if t[i].word("CASE") { let _ = result.shadowed.insert(i) } }
+            break
+        }
+    }
+    move result
+}

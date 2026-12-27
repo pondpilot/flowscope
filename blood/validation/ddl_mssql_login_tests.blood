@@ -1,0 +1,51 @@
+namespace flowscope
+
+test "SQL Server login sources expose different option lists" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE LOGIN u FROM EXTERNAL PROVIDER WITH TYPE=[X], SID=0x01, DEFAULT_DATABASE=db",
+            "CREATE LOGIN u FROM WINDOWS WITH DEFAULT_LANGUAGE=English",
+            "CREATE LOGIN u FROM CERTIFICATE c WITH CREDENTIAL=cred",
+            "CREATE LOGIN u WITH PASSWORD='example' MUST_CHANGE HASHED, SID=0x01, CHECK_POLICY=ON",
+            "ALTER LOGIN u WITH PASSWORD=0x01 MUST_CHANGE UNLOCK HASHED",
+            "ALTER LOGIN u WITH PASSWORD=0x01 OLD_PASSWORD='sample'",
+            "CREATE USER u FOR LOGIN app WITH DEFAULT_SCHEMA=dbo",
+            "ALTER USER u WITH LOGIN=app, DEFAULT_SCHEMA=NULL",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE LOGIN u WITH CHECK_POLICY=ON",
+            "CREATE LOGIN u WITH PASSWORD='sample' HASHED HASHED",
+            "CREATE LOGIN u WITH PASSWORD='sample' UNLOCK",
+            "CREATE LOGIN u FROM EXTERNAL PROVIDER WITH TYPE=E",
+            "CREATE LOGIN u FROM EXTERNAL PROVIDER WITH SID=0x01",
+            "CREATE LOGIN u FROM WINDOWS WITH SID=0x01",
+            "CREATE LOGIN u FROM CERTIFICATE c WITH DEFAULT_DATABASE=db",
+            "ALTER LOGIN u WITH PASSWORD='sample' UNLOCK OLD_PASSWORD='other'",
+            "ALTER LOGIN u WITH DEFAULT_LANGUAGE=1",
+            "ALTER LOGIN u WITH CHECK_POLICY=ON, CHECK_POLICY=OFF",
+            "ALTER CREDENTIAL c WITH IDENTITY='sample' FOR CRYPTOGRAPHIC PROVIDER p",
+            "CREATE USER u WITHOUT LOGIN WITH PASSWORD='sample'",
+            "ALTER USER u WITH LOGIN=SELECT",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL login compatibility and SQLFluff-only source spellings" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE USER u FOR LOGIN app WITH ALLOW_ENCRYPTED_VALUE_MODIFICATIONS=OFF",
+            "CREATE LOGIN u FROM EXTERNAL PROVIDER WITH OBJECT_ID='example'",
+        ] {
+            let statements = parse_sql_with_dialect(sql, d)?
+            assert statements.len() == 1 && statements[0].kind == "UNKNOWN"
+        }
+        assert (try parse_sql_with_dialect("CREATE LOGIN u FROM EXTERNAL PROVIDER WITH SID=foo", d)).is_err()
+        for sql in [
+            "CREATE LOGIN u WITH PASSWORD='example' FROM WINDOWS",
+            "CREATE LOGIN u WITH PASSWORD='example', DEFAULT_DATABASE='db'",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}

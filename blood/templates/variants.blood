@@ -1,0 +1,91 @@
+namespace flowscope
+
+priv const TMPL_VARIANT_LIMIT: u64 = 10
+
+priv struct TmplVariantPath {
+    choices: Vec<(u64, bool)>
+    score: u64 = 0
+    first: u64
+}
+
+// Keep the parsed program only when a conditional can reach additional SQL.
+// Each render gets fresh bindings, value arena, dbt stubs and resource limits.
+priv struct TmplVariants {
+    limit: u64 = 1
+    program: Option<TmplProgram> = .None
+    config: std.json.Value = .Null
+    paths: Vec<TmplVariantPath> = []
+}
+
+priv fn tmpl_variant_limit(config: std.json.Value) -> u64 {
+    if config.get_view("enabled") is .Some(toggle) && toggle.as_bool() == .Some(false) { return 1 }
+    if config.get_view("ruleConfigs") is .Some(rules) && rules.get_view("core") is .Some(core) &&
+        core.get_view("render_variant_limit") is .Some(value) && value.as_u64() is .Some(limit) {
+        // The primary render is always needed for parsing and lineage.
+        return std.num.max(1, std.num.min(limit, TMPL_VARIANT_LIMIT))
+    }
+    5
+}
+
+// A path changes only the ancestor conditions of a skipped literal. This
+// avoids a Cartesian product of independent tests and leaves loop counts,
+// captures, macro definitions and output expressions alone.
+priv fn tmpl_uncovered(body: Vec<TmplStmt>, covered: Set<u64>, mut path: Vec<(u64, bool)>,
+                       mut paths: Vec<TmplVariantPath>) {
+    for step in body {
+        match step.kind {
+            "if" => {
+                path.push((step.source_start, true))
+                tmpl_uncovered(step.body, covered, mut path, mut paths)
+                path[path.len() - 1] = (step.source_start, false)
+                tmpl_uncovered(step.otherwise, covered, mut path, mut paths)
+                path.truncate(path.len() - 1)
+            }
+            "for" | "with" | "autoescape" => {
+                tmpl_uncovered(step.body, covered, mut path, mut paths)
+                tmpl_uncovered(step.otherwise, covered, mut path, mut paths)
+            }
+            "text" => {
+                if path.is_empty() || covered.contains(step.source_start) ||
+                    step.expr.text.trim_view().is_empty() { continue }
+                // The innermost branch and arm identify a unique AST path.
+                let target = path[path.len() - 1]
+                let i: u64 = 0
+                while i < paths.len() && paths[i].choices[paths[i].choices.len() - 1] != target { i += 1 }
+                if i == paths.len() {
+                    if paths.len() >= TMPL_VARIANT_LIMIT { continue }
+                    paths.push(TmplVariantPath { choices: path.clone(), first: step.source_start })
+                }
+                // Spacing or indent fixes can shorten the chosen arm.
+                // Rank by non-whitespace characters so a later pass
+                // cannot promote an unvisited arm through that change.
+                for c in step.expr.text.chars() {
+                    if !std.text.is_whitespace(c) { paths[i].score += 1 }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn tmpl_variant_paths(body: Vec<TmplStmt>, mapping: TemplateSourceMap, limit: u64) -> Vec<TmplVariantPath> {
+    let covered: Set<u64> = []
+    for literal in mapping.literals { covered.insert(literal.source_start) }
+    let path: Vec<(u64, bool)> = []
+    let paths: Vec<TmplVariantPath> = []
+    tmpl_uncovered(body, covered, mut path, mut paths)
+    // A nested choice reaches the literal SQL of its ancestors as well.
+    let direct = paths.map { path => path.score }
+    for i in 0..paths.len() {
+        for j in 0..paths.len() {
+            let ancestor = paths[j].choices
+            if ancestor.len() < paths[i].choices.len() &&
+                ancestor[ancestor.len() - 1] == paths[i].choices[ancestor.len() - 1] {
+                paths[i].score += direct[j]
+            }
+        }
+    }
+    paths.sort_by { a, b => b.score.cmp(a.score).then(a.first.cmp(b.first)) }
+    if paths.len() >= limit { paths.truncate(limit - 1) }
+    move paths
+}

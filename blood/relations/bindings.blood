@@ -63,8 +63,10 @@ priv fn rel_register(mut ctx: Context, move relation: Relation, derived: bool) {
     // The instance limit affects graph owners. Even an unbound table must
     // participate in self-join detection, schema lookup and type inference.
     let first = ctx.scopes[last].registered_tables.insert(relation.canonical.clone())
+    let linked = ctx.reg.dialect == "oracle" && relation.canonical.contains("@")
+    if linked { ctx.scopes[last].has_oracle_link = true }
     let key = if relation.alias is .Some(alias) { alias.clone() }
-        else if relation.kind == "cte" { relation.canonical.clone() }
+        else if relation.kind == "cte" || linked { relation.canonical.clone() }
         else { simple_name(relation.canonical) }
     let position = rel_position(ctx.scopes[last], key, relation)
     if !derived && rel_register_instance(mut ctx, key, position) {
@@ -83,12 +85,16 @@ priv fn rel_register(mut ctx: Context, move relation: Relation, derived: bool) {
     }
 }
 
-priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>) -> Option<Relation> {
+priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>,
+                    occurrence: Option<RelOccurrence>) -> Option<Relation> {
     let resolution = resolve_table(ctx.reg, raw)
     let canonical = resolution.canonical
     if ctx.reg.dialect == "oracle" && upper(canonical) == "DUAL" { return .None }
     let kind = relation_kind(ctx.tracker, canonical)
-    let label = simple_name(canonical)
+    let canonical_name: Option<CanonicalName> = if ctx.reg.dialect == "oracle" && canonical.contains("@") {
+        .Some(rel_oracle_canonical(canonical))
+    } else { .None }
+    let label = if canonical_name is .Some(table) { table.name.clone() } else { simple_name(canonical) }
     let key = alias ?? raw.clone()
     let id = if key != canonical && key != label && rel_in_scope(ctx, canonical, false) {
         let scope_id = ctx.scopes[ctx.scopes.len() - 1].id
@@ -98,7 +104,7 @@ priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Optio
     }
     if !ctx.node_index.contains(id) {
         let node = Node {
-            id: id.clone(), node_type: kind.clone(), label
+            id: id.clone(), node_type: kind.clone(), label, canonical_name
             qualified_name: .Some(canonical.clone())
         }
         let known = resolution.matched || ctx.tracker.kinds.contains(canonical) ||
@@ -111,7 +117,8 @@ priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Optio
             metadata.values.push(.Bool(true))
             node.metadata = .Some(metadata.finish())
             node.resolution_source = .Some("unknown")
-            let span = rel_issue_span(ctx, tokens, canonical)
+            let span: Option<Span> = if occurrence is .Some(at) { .Some(at.full) }
+                else { rel_issue_span(ctx, tokens, canonical) }
             ctx.issues.push(Issue {
                 severity: "warning", code: "UNRESOLVED_REFERENCE"
                 message: "Table '$canonical' could not be resolved using provided schema metadata or search path"
@@ -127,8 +134,11 @@ priv fn rel_regular(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Optio
 
 // Only the second and later CTE instances need a separate graph. Materialize
 // their columns so ownership and filters can distinguish self-join aliases.
-priv fn rel_cte(mut ctx: Context, move cte: Relation, alias: Option<str>) -> Relation {
+priv fn rel_cte(mut ctx: Context, move cte: Relation, alias: Option<str>, labelled: bool) -> Relation {
     cte.alias = alias.clone()
+    if !cte.column_names.is_empty() && cte.exposed.is_none() {
+        rel_name_outputs(mut ctx, cte.id, cte.column_names, mut cte.columns)
+    }
     let name = cte.canonical.clone()
     if !rel_in_scope(ctx, name, true) {
         rel_record_join(mut ctx, cte.id)
@@ -160,9 +170,11 @@ priv fn rel_cte(mut ctx: Context, move cte: Relation, alias: Option<str>) -> Rel
     if column_named_outputs(ctx, name) is .Some(source) && source.id != cte.id {
         cte.columns = source.columns.clone()
     }
+    let positional = (ctx.reg.dialect is "postgres" | "duckdb") && (labelled || cte.exposed.is_some()) ||
+        column_distinct_positions(ctx, cte)
     for column in mut cte.columns {
         let column_node = Node {
-            id: column_id(.Some(id.clone()), column.name)
+            id: column_projection_id(mut ctx, .Some(id.clone()), column.name, positional)
             node_type: "column", label: column.name.clone()
             qualified_name: .Some("$name.${column.name}")
         }
@@ -181,13 +193,74 @@ priv fn rel_cte(mut ctx: Context, move cte: Relation, alias: Option<str>) -> Rel
     move cte
 }
 
-priv fn rel_source(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>, target: Option<str>) {
-    let relation = if ctx.ctes.lookup(raw) is .Some(cte) {
-        rel_cte(mut ctx, move cte, alias)
+// CTE nodes retain the declaration spelling. Use the dialect's identifier
+// comparison for references, without folding a qualified table into a CTE.
+priv fn rel_cte_reference(ctx: Context, raw: str) -> Option<Relation> {
+    if ctx.ctes.is_empty() { return .None }
+    if ctx.ctes.lookup(raw) is .Some(cte) { return .Some(move cte) }
+    // A leading dot selects the current database in MariaDB, without
+    // bypassing an in-scope CTE. A supplied schema still forces a table.
+    if ctx.reg.dialect == "mariadb" && raw.starts_with(".") && raw.len() > 1 && raw.byte(1) != '.' {
+        return rel_cte_reference(ctx, raw[1..raw.len()].clone())
+    }
+    // DuckDB's recursive term can address the accumulated relation
+    // using two quoted or unquoted identifiers. A single quoted name
+    // containing a dot is still a separate object.
+    if ctx.reg.dialect == "duckdb" && raw.contains(".") {
+        let parts = split_qualified_identifiers(raw)
+        if parts.len() == 2 && std.text.eq_ignore_ascii_case(unquote(parts[0]), "recurring") {
+            let name = unquote(parts[1])
+            let prefix = "recurring."
+            for key in ctx.ctes.keys_view() {
+                if !key.starts_with(prefix) { continue }
+                let cte = unquote(key[prefix.len()..key.len()].clone())
+                if std.text.eq_ignore_ascii_case(cte, name) { return ctx.ctes.lookup(key) }
+            }
+        }
+    }
+    if ctx.reg.dialect == "generic" || ctx.reg.case_sensitivity == "exact" || raw.contains(".") {
+        return .None
+    }
+    let name = normalize_identifier(ctx.reg, raw)
+    for key in ctx.ctes.keys_view() {
+        if normalize_identifier(ctx.reg, key) == name { return ctx.ctes.lookup(key) }
+    }
+    .None
+}
+
+priv fn rel_named_source(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                         alias: Option<u64>, target: Option<str>, factor_end: u64 = 0) {
+    let .Some(raw) = rel_static_name(t, start, end, ctx.reg.dialect) else {
+        if !ctx.scopes.is_empty() {
+            let last = ctx.scopes.len() - 1
+            ctx.scopes[last].has_dynamic_source = true
+        }
+        rel_subquery_alias(mut ctx, t, alias)
+        return
+    }
+    let name = rel_alias_name(t, alias, ctx.reg.dialect)
+    let occurrence = rel_named_occurrence(t, start, end, ctx.reg.dialect)
+    let labels = rel_table_columns(t, alias, factor_end, ctx.reg.dialect)
+    rel_source(mut ctx, t, raw, name, target, occurrence, labels)
+}
+
+priv fn rel_source(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option<str>, target: Option<str>,
+                   occurrence: Option<RelOccurrence> = .None, labels: Vec<str> = [], remote: bool = false) {
+    let linked = ctx.reg.dialect == "oracle" && occurrence.is_some()
+    let relation = if !remote && !linked && rel_cte_reference(ctx, raw) is .Some(cte) {
+        rel_cte(mut ctx, move cte, alias, !labels.is_empty())
     } else {
-        let .Some(regular) = rel_regular(mut ctx, tokens, raw, alias) else { return }
+        let .Some(regular) = rel_regular(mut ctx, tokens, raw, alias, occurrence) else { return }
         regular
     }
+    if !labels.is_empty() {
+        relation.exposed = .Some(rel_exposed_fields(mut ctx, relation, labels))
+    }
+    rel_bind_source(mut ctx, tokens, raw, move relation, target, occurrence)
+}
+
+priv fn rel_bind_source(mut ctx: Context, tokens: Vec<Token>, raw: str, move relation: Relation,
+                        target: Option<str>, occurrence: Option<RelOccurrence>) {
     if target is .Some(sink) {
         let edge = Edge {
             source: relation.id.clone(), target: sink.clone(), edge_type: "data_flow"
@@ -196,6 +269,6 @@ priv fn rel_source(mut ctx: Context, tokens: Vec<Token>, raw: str, alias: Option
         }
         add_edge(mut ctx, move edge)
     }
-    rel_source_span(mut ctx, tokens, raw, relation.id)
+    rel_source_span(mut ctx, tokens, raw, relation.id, occurrence)
     rel_register(mut ctx, move relation, false)
 }

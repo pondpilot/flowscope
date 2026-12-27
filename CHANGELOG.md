@@ -9,18 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added 24 [SQL dialects](docs/dialect-coverage.md) across the CLI, web editor and analysis API, including Trino, Spark SQL, DB2, MariaDB and Fabric.
+- Added nine [lint rules](docs/linter-architecture.md), including BigQuery, Oracle, PostgreSQL and SQL Server checks. Select rules with `--rules` or `enabledRules`, including SQLFluff groups, aliases and globs.
+- Added [optional comparisons](docs/dialect-parity.md) for SQLGlot parsing and completions, SQLFluff diagnostics and repeated file fixes.
 - Added [Cloudflare Pages previews](docs/publishing.md#pull-request-previews) for same-repository pull requests targeting `master`.
 - Added a [C interface](blood/README.md) for embedding FlowScope and [benchmarks](blood/benchmark/README.md) against the frozen Rust reference.
 - Added [Marketplace XL](blood/benchmark/README.md#marketplace-xl), an optional 98-file benchmark for lineage and linting.
 
 ### Changed
 
+- Expanded dialect-aware parsing, statement splitting and completion for queries, DDL, scripts and incomplete SQL. Completions use the visible CTEs, aliases, schema columns and dialect functions at the cursor.
+- Expanded function completions with dialect-specific argument order, native ClickHouse spelling and table functions such as Snowflake `GENERATOR` and Databricks `READ_FILES`. The [editor comparison](docs/dialect-parity.md#editor-completion) can replay calls in place.
+- Added [function suggestions](docs/dialect-coverage.md#editor-completion) in column definitions, variable assignments, historical queries and row counts. Completing a call keeps its existing arguments.
+- Added context-specific completions for row patterns, BigQuery chained calls and model transforms, and ClickHouse engines, dictionaries and compression codecs. Expanded Hive suggestions with 96 functions, including `ARRAY_INTERSECT`, `TRY_VARIANT_GET` and `PARSE_URL_TUPLE`.
+- Added [SQL/XML completion and lineage](docs/dialect-coverage.md#sqlxml-constructors) for PostgreSQL and Oracle. Oracle tracks columns used in `EVALNAME` expressions and supports XML parsing, serialization and passing clauses.
+- Corrected [predicate grouping](docs/dialect-coverage.md#postgresql-and-duckdb-predicates) in PostgreSQL and DuckDB. Lineage tracks PostgreSQL columns used in pattern escape expressions.
+- Fixed [window inheritance](docs/dialect-coverage.md#inherited-windows) for names such as `id` and `rank`. BigQuery also checks reserved names and frame units.
+- Added [Flink window column lineage and completion](docs/dialect-coverage.md#flink-windowing-table-functions), including column suggestions inside `DESCRIPTOR` and signatures for windowing and process table functions.
+- Kept Oracle `%ROWTYPE` and cursor attributes together during layout fixes. ST02 now follows the active keyword capitalization policy for the boolean fallback it generates.
+- Protected Materialize list casts, Hive `SET -v` and `MATCH_RECOGNIZE` quantifiers when applying [lint fixes](docs/linter-architecture.md#applying-fixes).
+- Rejected data-changing statements in [PostgreSQL set operands, views and table inputs](docs/dialect-coverage.md#postgresql-query-sources) while preserving `WITH` and `COPY` support.
+- Added function-specific date parts, Trino inline function names and PostgreSQL `MERGE_ACTION()` suggestions in `MERGE … RETURNING`.
+- Added [completions for functions and macros](docs/dialect-coverage.md#editor-completion) defined earlier in BigQuery, DuckDB, ClickHouse, Spark SQL, Databricks, Hive, MySQL and MariaDB scripts. Suggestions respect qualifiers and table aliases.
+- Recognized [DuckDB parameters split by whitespace or comments](docs/dialect-coverage.md#duckdb-column-names-literals-and-parameters) and protected native operator boundaries in layout fixes.
+- Recognized Hive snapshot clauses after sampling and retained [Oracle database links](docs/dialect-coverage.md#oracle-database-links) in table names and column lineage.
+- Added [Snowflake interval types and BigQuery literal checks](docs/dialect-coverage.md#bigquery-literal-chunks). BigQuery validates each string or byte literal before joining adjacent chunks.
+- Applied [MySQL and MariaDB version guards](docs/dialect-coverage.md#mysql-and-mariadb-executable-comments) to executable comments and protected conditional table aliases during lint fixes.
+- Updated lint configuration, `noqa` handling, template source mapping and multi-pass fixes. Use `--template raw` to preserve literal template syntax.
+- Extended standalone linting to recognize SQLFluff syntax such as unparenthesized SQLite defaults, typed constants, qualified wildcards in expressions and queries inside function arguments. Analysis and table extraction still use the selected database grammar.
+- Distinguished [Redshift absolute values and placeholders](docs/dialect-coverage.md#redshift-operators-and-binds) in lineage, lint and formatting.
+- Protected [SQLite comparisons and table references](docs/linter-architecture.md#applying-fixes) from fixes that could change type affinity, collation or name resolution.
+- Enabled case and spacing checks for SQL*Plus commands while preserving prompt text, signed exit codes and script arguments. Fixes also preserve case-sensitive ClickHouse database engine names and SQL Server batch boundaries.
+- Standalone lint and fix passes skip lineage expansion for faster checks on queries with repeated CTE references. Use analysis with lint enabled for schema and lineage diagnostics.
 - Switched the engine, CLI, web app and npm package to Blood. Analysis, linting, completion and exports share one implementation. See the [compatibility notes](blood/PARITY.md).
 - Included the local web app in the CLI by default. Watched directories refresh on each file request. Live metadata and DuckDB file exports load [optional client libraries](cli/README.md#live-database-schema-introspection).
 - Made [the JSON schema](docs/api_schema.json) the source for TypeScript analysis declarations. Browser and Node consumers load the same WebAssembly module.
 
 ### Fixed
 
+- Aligned line wrapping and indentation for BigQuery `WITH OFFSET` aliases, PostgreSQL rule actions, Snowflake options, Redshift policies, and MySQL and MariaDB loops and histogram commands.
+- Switched browser initialization to asynchronous WebAssembly compilation so the expanded engine loads on the main thread. Deeply nested queries now have room to return a recursion diagnostic.
+- Protected embedded data, comments and template ranges during lint fixes and prevented conflicting edits from oscillating between runs.
+- Fixed combined lint rules that could insert a reference to a removed table alias when qualifying columns or expanding `JOIN ... USING`.
+- Preserved [DuckDB column aliases](docs/dialect-coverage.md#duckdb-column-names-literals-and-parameters) by position, resolved duplicate column names in CTEs and derived tables, and distinguished numeric projection aliases such as `0x41` from hexadecimal strings.
+- Prevented alias edits inside digit-leading identifiers and guarded SQLite join rewrites when the comparison can depend on a visible collation.
 - Preserved surrounding SQL when flattening an inline nested `CASE` and protected comments and templates from overlapping fixes.
 
 ### Removed

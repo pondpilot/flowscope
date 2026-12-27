@@ -1,0 +1,60 @@
+namespace flowscope
+
+// The AS introducing a trigger body follows all EXEC[UTE] AS options.
+// Lint visitors reuse this boundary for both CREATE and ALTER.
+priv fn val_mssql_trigger_header(mut p: ValParser) fails { ValError } {
+    val_mssql_module_name(mut p)?
+    val_need(mut p, "ON")?
+    let server = val_pair(mut p, "ALL", "SERVER")
+    let ddl = server || val_take(mut p, "DATABASE")
+    if !ddl { val_mssql_object_name(mut p)? }
+    val_mssql_routine_options(mut p, if ddl { .DdlTrigger } else { .Trigger })?
+    let append = val_take(mut p, "FOR")
+    let instead = !append && val_take(mut p, "INSTEAD")
+    if instead { val_need(mut p, "OF")? }
+    else if !append { val_need(mut p, "AFTER")? }
+    if ddl && !instead && !(val_key(p) is "INSERT" | "UPDATE" | "DELETE") {
+        // A server LOGON action stands alone.
+        if !server || !val_take(mut p, "LOGON") { val_mssql_events(mut p, 1)? }
+    } else {
+        let actions = Set.new<str>()
+        loop {
+            if !(val_key(p) is "INSERT" | "UPDATE" | "DELETE") || !actions.insert(val_key(p).to_owned()) {
+                fail val_expected(p, "a distinct INSERT, UPDATE or DELETE action")
+            }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+        // SQL Server 2008 allowed WITH APPEND after FOR, only on DML triggers.
+        if append && !ddl && val_take(mut p, "WITH") { val_need(mut p, "APPEND")? }
+        let _ = val_triple(mut p, "NOT", "FOR", "REPLICATION")
+    }
+    val_need(mut p, "AS")?
+}
+
+priv fn val_mssql_events(mut p: ValParser, mask: u64) fails { ValError } {
+    loop {
+        if !val_kind(p, "word") || (rf_keyword_mask(MSSQL_EVENTS, val_key(p)) & mask) == 0 {
+            fail val_expected(p, "an event or event group")
+        }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_notification(mut p: ValParser, drop: bool) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    while drop && val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+    val_need(mut p, "ON")?
+    if val_take(mut p, "QUEUE") { val_mssql_object_name(mut p)? }
+    else if !val_take(mut p, "SERVER") { val_need(mut p, "DATABASE")? }
+    if drop { return }
+    if val_take(mut p, "WITH") { val_need(mut p, "FAN_IN")? }
+    val_need(mut p, "FOR")?
+    val_mssql_events(mut p, 2)?
+    val_need(mut p, "TO")?
+    val_need(mut p, "SERVICE")?
+    val_mssql_text(mut p)?
+    val_need(mut p, ",")?
+    val_mssql_text(mut p)?
+}

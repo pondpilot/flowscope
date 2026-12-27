@@ -1,0 +1,33 @@
+namespace flowscope
+
+test "DuckDB MINUS starts a lint set only with a right query" {
+    let code = "LINT_AL_008"
+    let sql = "SELECT 1 MINUS SELECT 1 AS one, 2 AS one"
+    let issues = lint_test_findings(sql, "duckdb", code)?
+    let start = sql.rfind("one")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 3 })
+    let identifiers = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    for right in ["SELECT b FROM u", "(SELECT b FROM u)"] {
+        let query = "SELECT a FROM t MINUS $right"
+        let refs = lint_test_findings(query, "duckdb", "LINT_RF_006", identifiers)?
+        assert refs.len() == 4
+    }
+    let from_first = lex("SELECT a MINUS FROM t", "duckdb")
+    assert lint_set_rhs(from_first, 2, from_first.len(), "duckdb") == .Some(3)
+    for item in ["SELECT a AS minus FROM t", "SELECT * FROM minus", "SELECT t.minus FROM t"] {
+        let tokens = lex(item, "duckdb")
+        for i in 0..tokens.len() {
+            if tokens[i].word("MINUS") { assert lint_set_rhs(tokens, i, tokens.len(), "duckdb").is_none() }
+        }
+    }
+}
+
+test "DuckDB TABLE can start a lint-only MINUS operand inside a derived source" {
+    for input in ["TABLE q MINUS SELECT 2", "(TABLE q MINUS SELECT 2) UNION ALL SELECT 3"] {
+        let sql = "SELECT * FROM ($input) x"
+        assert lint_test_findings(sql, "duckdb", "LINT_AL_005")?.is_empty()
+        let tokens = lex(sql, "duckdb")
+        let .Some(factor) = al_factor(tokens, 3, tokens.len(), "duckdb") else { fail NotFound {} }
+        assert factor.kind == .Derived && factor.alias == .Some(tokens.len() - 1)
+    }
+}

@@ -1,0 +1,195 @@
+namespace flowscope
+
+// Nested JOINs form the target of their parent up to its matching ON.
+// A following clause can close the same scope when ON is optional.
+priv fn indent_tsql_join(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64, base: u64) -> u64 {
+    let part = parts[j]
+    let join = base
+    let stop = part.target_end
+    if part.owner is .Some(parent) {
+        join = plan.points[parts[parent].body].level
+        let last = if j + 1 < parts.len() && parts[j + 1].kind == .On {
+            if j + 2 < parts.len() { parts[j + 2].first } else { end }
+        } else { stop }
+        if stop < end && plan.points[part.first].row != plan.points[last - 1].row {
+            indent_line_break(mut plan, part.first, .Split)
+        }
+        if indent_broken(plan, part.first) || plan.points[part.first].mode == .Split { join += 1 }
+    }
+    if j + 1 < parts.len() && parts[j + 1].kind == .Join && parts[j + 1].owner == .Some(j) &&
+        part.body < parts[j + 1].first && stop < end && plan.points[part.body].row != plan.points[stop - 1].row {
+        if plan.t[stop].word("ON") { indent_line_break(mut plan, stop, .Split) }
+        if indent_broken(plan, stop) || plan.points[stop].mode == .Split {
+            indent_line_break(mut plan, part.body, .Split)
+            if part.owner is .Some(parent) && plan.points[parts[parent].body].mode == .Split &&
+                plan.points[part.body].mode == .Split && plan.points[parts[parent].body].row != plan.points[part.body].row {
+                plan.source.insert(part.body, IndentSource { level: join, trigger: part.body })
+            }
+        }
+    }
+    join
+}
+
+priv fn indent_tsql_on_source(mut plan: IndentLayout, parts: [IndentPart], index: u64, on: u64, limit: u64, join: u64) {
+    let part = parts[index]
+    if plan.points[on].mode == .Split {
+        plan.source.insert(on, IndentSource { level: join, trigger: on })
+        if plan.points[part.body].mode == .Split {
+            plan.source.insert(part.body, IndentSource { level: 0, trigger: on, visible: false })
+            indent_source_margin(mut plan, part.body + 1, on, on, false, true)
+        }
+    } else if plan.points[part.body].mode == .Split {
+        indent_source_margin(mut plan, on, limit, part.body, true)
+        // The first nested relation can close with its parent still
+        // implicit on the source line. Later siblings inherit that
+        // margin, unless their own opening is on the same line.
+        let child = parts[index + 1]
+        let next = parts.partition_point { p => p.first <= child.target_end }
+        if next < parts.len() && parts[next].first < on && parts[next].owner == .Some(index) {
+            let start = if plan.points[child.body].mode == .Split { parts[next].first } else { parts[next].body }
+            indent_source_margin(mut plan, start, on, part.body, true, true)
+        }
+        // Forced breaks in a later predicate do not count the parent's
+        // new opening until the following pass.
+        let i = index + 1
+        while i < parts.len() && parts[i].first < on {
+            let body = parts[i].body
+            if parts[i].kind == .On && body < on && plan.points[body].mode == .Split &&
+                plan.points[body].row != plan.points[part.body].row {
+                indent_source_margin(mut plan, body, body + 1, body, false, true)
+            }
+            i += 1
+        }
+    }
+}
+
+// A line can start another statement without an intervening semicolon.
+// Skip bracket and CASE contents before testing control-flow boundaries.
+priv fn indent_tsql_boundary(plan: IndentLayout, start: u64, end: u64, action: bool, block: bool) -> u64 {
+    let i = start
+    while i < end {
+        let t = plan.t[i]
+        if ((action || block) && t.word("END")) || (action && t.word("ELSE")) ||
+            ((t.upper is "IF" | "WHILE") && indent_broken(plan, i)) { return i }
+        i = indent_after(plan, i, end)
+    }
+    end
+}
+
+// AS separates a routine from its first statement, even without BEGIN.
+// A parameter type and an EXECUTE AS option can have their own AS first.
+priv fn indent_tsql_routine(mut plan: IndentLayout, first: u64, kind: u64, end: u64, base: u64) -> u64 {
+    let params = indent_after_name(plan, kind + 1, end)
+    let separator = params
+    while separator < end {
+        if plan.t[separator].word("BEGIN") { break }
+        if plan.t[separator].word("AS") {
+            let parameter = separator > params && plan.t[separator - 1].text.starts_with("@") &&
+                (separator == params + 1 || plan.t[separator - 2].text == ",")
+            if !parameter && !(plan.t[separator - 1].upper is "EXECUTE" | "EXEC") { break }
+        }
+        separator = indent_after(plan, separator, end)
+    }
+    indent_expr(mut plan, first, params, base, 0)
+    let nested = base
+    if params < separator && (plan.t[kind].upper is "PROCEDURE" | "PROC") {
+        // A bracketed list with its own line breaks already supplies
+        // the scope. Only a separate outer break indents the options.
+        let after = indent_after(plan, params, separator)
+        if indent_broken(plan, params) || plan.points[params].row == plan.points[after - 1].row {
+            nested = indent_operand(mut plan, params, separator, base, false, false)
+        }
+    }
+    indent_expr(mut plan, params, separator, nested, 0)
+    if separator == end || plan.t[separator].word("BEGIN") { return separator }
+    plan.points[separator].level = base
+    separator + 1
+}
+
+// UPDATE(column) is a trigger predicate. A bare UPDATE starts the action.
+priv fn indent_tsql_action(plan: IndentLayout, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        if plan.t[i].upper is "PRINT" | "SET" | "SELECT" | "BEGIN" | "RETURN" | "EXEC" | "EXECUTE" |
+            "INSERT" | "DELETE" | "THROW" | "RAISERROR" | "CREATE" | "ALTER" | "DROP" | "IF" |
+            "WHILE" | "COMMIT" | "ROLLBACK" | "BREAK" | "CONTINUE" | "GOTO" | "DECLARE" | "TRUNCATE" |
+            "MERGE" | "END" { break }
+        if plan.t[i].word("UPDATE") && !(i + 1 < end && plan.t[i + 1].text == "(") { break }
+        i = indent_after(plan, i, end)
+    }
+    i
+}
+
+@derive(Copy)
+priv struct IndentTsqlCondition {
+    depth: u64
+    extra: u64
+    outer: Option<IndentContinuation>
+}
+
+priv fn indent_tsql_condition(mut plan: IndentLayout, first: u64, end: u64, mut script: IndentScript,
+                              mut extra: u64, mut continuation: Option<IndentContinuation>) -> u64 {
+    let pos = first + 1
+    if plan.t[first].word("ELSE") {
+        extra = 0
+        if !script.conditions.is_empty() && script.conditions[script.conditions.len() - 1].depth == script.stack.len() &&
+            script.conditions.try_pop() is .Some(pending) {
+            extra = pending.extra
+            if pending.outer is .Some(outer) {
+                continuation = .Some(IndentContinuation { trigger: outer.trigger, first, through_end: outer.through_end })
+            }
+        }
+        plan.points[first].level = script.level + extra
+        if pos < end && !plan.t[pos].word("IF") { extra += 1 }
+        return pos
+    }
+    let level = script.level + extra
+    if plan.t[first].word("IF") {
+        script.conditions.push(IndentTsqlCondition { depth: script.stack.len(), extra, outer: continuation })
+    }
+    extra += 1
+    let action = indent_tsql_action(plan, pos, end)
+    plan.points[first].level = level
+    if pos >= action { return action }
+    let body = level
+    if plan.t[first].word("IF") {
+        let wrapped = action < end && indent_broken(plan, action) && plan.t[pos].text != "(" &&
+            plan.points[pos].row != plan.points[action - 1].row
+        body = indent_operand(mut plan, pos, action, level, false, false, wrapped)
+    }
+    indent_expr(mut plan, pos, action, body, 0)
+    indent_child_breaks(mut plan, pos, action)
+    if plan.points[pos].mode == .Split {
+        // A wrapped IF predicate is still open on the source pass, up
+        // to and including the END of its action.
+        indent_hanging_calls(mut plan, pos, action, true)
+        continuation = .Some(IndentContinuation { trigger: pos, first: action, through_end: true })
+    } else if action < end && !indent_broken(plan, action) && plan.t[action].word("BEGIN") &&
+        plan.t[action - 1].text == ")" && plan.points[action - 1].mode == .Split {
+        // BEGIN can share the line closing a hanging subquery. Only
+        // the body of the block retains its opening on the first pass.
+        plan.points[action - 1].mode = .Keep
+        let open = pos
+        while open < action {
+            if plan.points[open].close == action - 1 && plan.points[open + 1].mode == .Split {
+                continuation = .Some(IndentContinuation { trigger: open + 1, first: action })
+            }
+            open = indent_after(plan, open, action)
+        }
+    }
+    action
+}
+
+// The query belongs to the cursor assignment. A break before SELECT
+// opens the assignment, but a break inside its projection does not.
+priv fn indent_tsql_cursor(mut plan: IndentLayout, first: u64, end: u64, level: u64) -> bool {
+    if first + 4 >= end || !plan.t[first + 1].text.starts_with("@") || plan.t[first + 2].text != "=" ||
+        !plan.t[first + 3].word("CURSOR") { return false }
+    let query = indent_next_word(plan, first + 4, end, ["SELECT", "WITH"])
+    if query == end { return false }
+    plan.points[first].level = level
+    let body = indent_operand(mut plan, first + 1, query + 1, level, false, false)
+    indent_expr(mut plan, first + 1, query, body, 0)
+    indent_query(mut plan, query, end, body, 0)
+    true
+}

@@ -1,0 +1,141 @@
+namespace flowscope
+
+// DESCRIBE in ClickHouse accepts table expressions, including functions
+// with one or more query inputs. A file name or a cache is not a table.
+priv fn query_description_inputs(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<RelInput> {
+    if dialect != "clickhouse" || !(tokens[start].upper is "DESC" | "DESCRIBE") {
+        if query_description_input(tokens, start, end, dialect) is .Some(input) { return [input] }
+        return []
+    }
+    let p = ValParser { t: tokens.view_of()[..end], i: start + 1, dialect, sql: "" }
+    if val_pair(mut p, "FILESYSTEM", "CACHE") { return [] }
+    let temporary = val_pair(mut p, "TEMPORARY", "TABLE")
+    if !temporary { let _ = val_take(mut p, "TABLE") }
+    if !temporary && val_click_describe_query(p) { return [RelInput { start: p.i, end, query: true }] }
+    let first = p.i
+    if !temporary && val_key(p) == "(" {
+        let close = matching_paren(tokens, first)
+        if close < end && rel_is_query(tokens, first + 1, close, dialect) {
+            return [RelInput { start: first + 1, end: close, query: true }]
+        }
+        return []
+    }
+    if (try val_click_relation_name(mut p)).is_err() { return [] }
+    if !temporary && val_key(p) == "(" {
+        let close = matching_paren(tokens, p.i)
+        if close >= end { return [] }
+        return rel_call_inputs(tokens, first, p.i, close, dialect) ?? []
+    }
+    [RelInput { start: first, end: p.i }]
+}
+
+// DESCRIBE can query the metadata of a relation or of a whole SELECT.
+// SHOW TABLES FROM names a database, and does not read a table named
+// TABLES, ALL or FROM.
+priv fn query_description_input(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelInput> {
+    let first = start + 1
+    if first < end && dialect == "clickhouse" && tokens[start].word("EXPLAIN") {
+        let p = ValParser { t: tokens.view_of()[..end], i: start, dialect, sql: "" }
+        let kind = val_click_explain_head(mut p) ?? .Current
+        if kind is .Current | .Override { return .None }
+        let i = p.i
+        while i < end && tokens[i].text == "(" { i += 1 }
+        if i >= end || !(tokens[i].upper is "SELECT" | "WITH" | "FROM") { return .None }
+        return .Some(RelInput { start: p.i, end, query: true })
+    }
+    if first >= end || start == 0 && tokens[start].word("SHOW") ||
+        tokens[start].word("EXPLAIN") && dialect != "exasol" && dialect_family(dialect) != "mysql" { return .None }
+    if dialect == "duckdb" {
+        if tokens[start].word("SHOW") && tokens[first].word("EXTERNAL") && first + 1 < end &&
+            tokens[first + 1].upper is "RESOURCE" | "RESOURCES" { return .None }
+        if tokens[first].word("ALL") || tokens[first].word("TABLES") && (first + 1 == end ||
+            tokens[first + 1].text != ".") { return .None }
+        if first + 1 == end && (upper(unquote(tokens[first].text)) is "DATABASES" | "SCHEMAS" | "TABLES") {
+            return .None
+        }
+        if tokens[first].word("TABLE") { first += 1 }
+        else if val_query_statement(tokens[first].upper, dialect) {
+            return .Some(RelInput { start: first, end, query: true })
+        }
+    } else if dialect == "exasol" && tokens[start].word("EXPLAIN") && tokens[first].word("VIRTUAL") {
+        return .Some(RelInput { start: first + 1, end, query: true })
+    } else if dialect_family(dialect) == "databricks" && tokens[start].upper is "DESC" | "DESCRIBE" {
+        let p = ValParser { t: tokens.view_of()[..end], i: first, dialect, sql: "" }
+        // HISTORY and DETAIL are also legal standalone names and schemas.
+        if val_next(p) != "." {
+            if (val_key(p) is "HISTORY" | "DETAIL") && p.i + 1 < end { p.i += 1 }
+            else if (val_key(p) is "DATABASE" | "SCHEMA" | "FUNCTION") ||
+                dialect == "databricks" && (val_databricks_describe(mut p) ?? true) { return .None }
+            else if val_take(mut p, "QUERY") || val_key(p) != "TABLE" && val_query_statement(val_key(p), dialect) {
+                return .Some(RelInput { start: p.i, end, query: true })
+            } else {
+                let _ = val_take(mut p, "TABLE")
+                if !val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "FORMATTED") }
+            }
+        }
+        first = p.i
+    } else if dialect == "snowflake" {
+        let p = ValParser { t: tokens.view_of()[..end], i: first, dialect, sql: "" }
+        if ((val_key(p) is "EXTERNAL" | "EVENT" | "ICEBERG" | "DYNAMIC" | "HYBRID") && val_next(p) == "TABLE") ||
+            ((val_key(p) is "MATERIALIZED" | "SEMANTIC") && val_next(p) == "VIEW") { p.i += 1 }
+        if val_take(mut p, "TABLE") || val_take(mut p, "VIEW") { first = p.i }
+        // Other object kinds (stages, users, functions) are not relations.
+        else if (try val_name(mut p)).is_err() || p.i != end { return .None }
+    } else if dialect is "mysql" | "mariadb" {
+        return query_mysql_plan(tokens, start, end, dialect)
+    } else if dialect == "ansi" || dialect_family(dialect) == "mysql" {
+        // MySQL uses DESCRIBE and EXPLAIN as synonyms. Consume plan options
+        // before classifying the body, and never invent a source for
+        // an administrative statement or an explained mutation.
+        let p = ValParser { t: tokens.view_of()[..end], i: first, dialect, sql: "" }
+        if !val_pair(mut p, "QUERY", "PLAN") && !val_take(mut p, "ESTIMATE") {
+            let _ = val_take(mut p, "ANALYZE")
+            let _ = val_take(mut p, "VERBOSE")
+            if val_take(mut p, "FORMAT") {
+                let _ = val_take(mut p, "=")
+                if p.i >= end { return .None }
+                p.i += 1
+                if val_take(mut p, "INTO") && p.i < end { p.i += 1 }
+            }
+        }
+        let mysql = dialect_family(dialect) == "mysql"
+        if mysql && val_take(mut p, "FOR") {
+            if !(val_key(p) is "DATABASE" | "SCHEMA") || p.i + 2 >= end { return .None }
+            p.i += 2
+        }
+        if val_query_statement(val_key(p), dialect) {
+            if mysql && val_key(p) == "WITH" {
+                let (body, _) = query_with_ranges(tokens, p.i, end, dialect)
+                if body >= end || !val_query_statement(tokens[body].upper, dialect) { return .None }
+            }
+            return .Some(RelInput { start: p.i, end, query: true })
+        }
+        if !val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "FORMATTED") }
+        let _ = val_take(mut p, "TABLE")
+        first = p.i
+        if (try val_name(mut p)).is_err() { return .None }
+        if mysql && val_ident_at(p) && !completion_keyword(val_key(p)) { p.i += 1 }
+        if p.i != end { return .None }
+    } else { return .None }
+    if first >= end || !rel_name_part(tokens[first]) || rel_stage_source(tokens[first], dialect) { return .None }
+    let stop = rel_name_end(tokens, first, end, dialect)
+    .Some(RelInput { start: first, end: stop })
+}
+
+priv fn query_description(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    for input in query_description_inputs(tokens, start, end, ctx.reg.dialect) {
+        if input.query {
+            let _ = analyze_query(mut ctx, tokens, input.start, input.end, target)
+            continue
+        }
+        let .Some(raw) = rel_static_name(tokens, input.start, input.end, ctx.reg.dialect) else { continue }
+        if ctx.reg.dialect == "snowflake" && input.start > start + 1 && tokens[input.start - 1].word("VIEW") {
+            let canonical = resolve_table(ctx.reg, raw).canonical
+            let _ = ctx.tracker.kinds.ensure(canonical, "view")
+        }
+        push_scope(mut ctx)
+        let occurrence = rel_named_occurrence(tokens, input.start, input.end, ctx.reg.dialect)
+        rel_source(mut ctx, tokens, raw, .None, target, occurrence)
+        pop_scope(mut ctx)
+    }
+}

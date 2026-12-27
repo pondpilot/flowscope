@@ -1,0 +1,87 @@
+namespace flowscope
+
+// A lint identifier may span several native tokens, or become a
+// number when its spelling changes. Never copy or replace such a name
+// without checking both spellings against the dialect's own scanner.
+priv fn lex_split_number(text: str, dialect: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_digit(text.byte(0)) || dialect == "generic" { return false }
+    let (end, kind) = lex_read(text, 0, dialect, 0, true)
+    kind != "word" || end != text.len()
+}
+
+// SQLFluff accepts unquoted digit-leading names in these profiles. Its
+// word boundary is important even when native analysis can read the same
+// bytes as a number with an implicit alias. Never insert AS inside a name.
+priv fn lex_lint_digit_names(dialect: view str) -> bool {
+    dialect is "ansi" | "athena" | "db2" | "duckdb" | "exasol" | "flink" | "hive" | "impala" |
+        "redshift" | "soql" | "sqlite" | "teradata" | "trino" | "databricks" |
+        "mysql" | "mariadb" | "doris" | "starrocks"
+}
+
+priv fn lex_lint_number(
+    sql: str, start: u64, end: u64, kind: view str, dialect: view str, prev: u8,
+) -> Option<(u64, str)> {
+    let dot = sql.byte(start) == '.'
+    let first = if dot { start + 1 } else { start }
+    if dot && (first == sql.len() || !std.text.is_ascii_digit(sql.byte(first))) { return .None }
+    // The lint dialect inherits PostgreSQL's radix notation. Leave the
+    // native integer and its adjacent alias intact during analysis.
+    if dialect == "duckdb" {
+        if !dot && first + 2 < sql.len() && sql.byte(first) == '0' &&
+            (std.text.ascii_lower(sql.byte(first + 1)) is 'x' | 'b' | 'o') {
+            let (stop, role) = lex_numeric(sql, first, "postgres", prev)
+            if role == "number" { return .Some((stop, role)) }
+        }
+        return .None
+    }
+    let digits = lex_digits(sql, first, 10, false)
+    if digits == sql.len() { return .None }
+    // SQLFluff requires a word boundary after an exponent. In native
+    // MySQL, 2e2f in a projection means 200.0 with an alias of f.
+    if dialect is "mysql" | "mariadb" | "doris" | "starrocks" {
+        if !dot && (sql.byte(digits) is 'e' | 'E') {
+            let exponent = lex_exponent(sql, digits, false)
+            // A dollar can begin a second identifier after a complete
+            // exponent, just as it can after a decimal fraction.
+            if exponent < sql.len() && sql.byte(exponent) != '$' {
+                let name = lex_word_tail(sql, digits, "mysql", true)
+                if name > exponent { return .Some((name, "word")) }
+            }
+        }
+        return .None
+    }
+    // SQLFluff's Redshift decimals accept single separators in the
+    // mantissa. Keep the exponent sign outside the identifier scan.
+    if dialect == "redshift" && (sql.byte(digits) is '_' | '.') {
+        let point = lex_digits(sql, first, 10, true)
+        if !dot && point < sql.len() && sql.byte(point) == '.' { point = lex_digits(sql, point + 1, 10, true) }
+        if point < sql.len() && (sql.byte(point) is 'e' | 'E') { point = lex_exponent(sql, point, false) }
+        if point > end && (point == sql.len() || !lex_word_start(sql, point, dialect)) {
+            return .Some((point, "number"))
+        }
+    }
+    // Flink and Databricks share Spark's numeric suffixes. Its 0x...
+    // spelling is a name. A hexadecimal literal uses X'...' instead.
+    if (dialect is "flink" | "databricks") && !(sql.byte(digits) is 'x' | 'X') {
+        let (number, role) = lex_numeric(sql, start, "databricks", prev, "sparksql")
+        if role == "number" && number >= end { return .Some((number, role)) }
+    }
+    if dot && prev != 'w' { return .None }
+    let name = digits
+    let letter = false
+    while name < sql.len() {
+        let b = sql.byte(name)
+        if std.text.is_ascii_alpha(b) || b == '#' && dialect == "db2" ||
+            b == '$' && dialect == "redshift" || b == '_' && dialect == "athena" { letter = true }
+        else if b != '_' && !std.text.is_ascii_digit(b) { break }
+        name += 1
+    }
+    if name == digits { return .None }
+    // Keep real numeric literals in their native role even when a peer
+    // accepts their spelling as a column (notably Trino 0x, 0b and 0o).
+    if (dialect is "sqlite" | "trino") && !dot && kind == "number" && end >= name { return .None }
+    if !letter { return .None }
+    if (sql.byte(digits) is 'e' | 'E') && lex_exponent(sql, digits, false) >= name { return .None }
+    if dot { return .Some((first, "symbol")) }
+    .Some((name, "word"))
+}

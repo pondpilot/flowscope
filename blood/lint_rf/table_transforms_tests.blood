@@ -1,0 +1,119 @@
+namespace flowscope
+
+test "RF03 never synthesizes a hidden input qualifier after a pivot" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT id, q1, q2 FROM sales PIVOT (SUM(price) FOR quarter IN (1 AS q1, 2 AS q2))"
+    let code = "LINT_RF_003"
+    for dialect in ["snowflake", "bigquery", "databricks", "sparksql", "oracle"] {
+        let issues = rf_test(sql, dialect, config)?
+        assert rf_test_count(issues, "LINT_RF_006") == 8
+        assert rf_test_count(issues, code) == 3 && rf_test_fix(sql, issues, code) == sql
+    }
+    let tsql = "SELECT id, q1, q2 FROM sales PIVOT (sum(price) FOR quarter IN (q1,q2)) p"
+    let issues = rf_test(tsql, "mssql", config)?
+    assert rf_test_count(issues, code) == 1 && rf_test_fix(tsql, issues, code) == tsql
+    assert rf_test_count(issues, "LINT_RF_006") == 9
+    let plain = "SELECT id FROM sales"
+    assert rf_test_fix(plain, rf_test(plain, "snowflake", config)?, code) == "SELECT sales.id FROM sales"
+}
+
+test "UNPIVOT names participate in identifier rules and have dialect-specific standalone scope" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT id, price, quarter FROM sales UNPIVOT (price FOR quarter IN (q1, q2))"
+    for (dialect, count) in [("duckdb", 1u64), ("snowflake", 1u64), ("bigquery", 1u64), ("oracle", 3u64), ("sparksql", 3u64)] {
+        let issues = rf_test(sql, dialect, config)?
+        assert rf_test_count(issues, "LINT_RF_006") == 8
+        assert rf_test_count(issues, "LINT_RF_003") == count
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+}
+
+test "MATCH_RECOGNIZE resolves local pattern symbols separately from SELECT references" {
+    let config = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT name, m FROM stocks MATCH_RECOGNIZE (PARTITION BY name ORDER BY dt MEASURES FIRST(A.price) AS m PATTERN (A+) DEFINE A AS A.price > 0)"
+    for dialect in ["trino", "snowflake", "flink"] {
+        let issues = rf_test(sql, dialect, config)?
+        assert rf_test_count(issues, "LINT_RF_001") == 0
+        assert rf_test_count(issues, "LINT_RF_003") == 2
+        assert rf_test_count(issues, "LINT_RF_006") == 12
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+    let names = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY a PATTERN (A+) DEFINE A AS true) m (x, y)"
+    assert rf_test_count(rf_test(names, "trino", config)?, "LINT_RF_006") == 7
+}
+
+test "RF06 follows lateral view arguments, element bindings and top-level ClickHouse aliases" {
+    let names = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT c1, c2 FROM t LATERAL VIEW explode(arr) tbl AS c1, c2"
+    for dialect in ["sparksql", "hive", "databricks"] {
+        assert rf_test_count(rf_test(sql, dialect, names)?, "LINT_RF_006") == 7
+    }
+    let list = "SELECT id FROM t AS a JOIN s AS b USING id, x"
+    let click = rf_test(list, "clickhouse", names)?
+    assert rf_test_count(click, "LINT_RF_006") == 7
+    let array = "SELECT x, y FROM src ARRAY JOIN arr x, tags AS y"
+    assert rf_test_count(rf_test(array, "clickhouse", names)?, "LINT_RF_006") == 7
+}
+
+test "PIVOT and UNPIVOT after ON keep names and arguments outside the join condition" {
+    let pivot = "SELECT p.k FROM a LEFT JOIN b ON b.k=a.k PIVOT (SUM(v) FOR k IN (1 AS x,2 AS y))"
+    let cfg = r#"{"RF02":{"force_enable":true}}"#
+    for d in ["bigquery", "oracle", "sparksql", "databricks", "redshift"] {
+        rf_write_names(pivot, d, "p k a b b k a k v k x y")?
+        assert lint_test_findings(pivot, d, "LINT_RF_002", cfg)?.is_empty()
+    }
+    let unpivot = "SELECT p.k FROM a LEFT JOIN b ON b.k=a.k UNPIVOT INCLUDE NULLS (v FOR k IN (x,y)) p"
+    for d in ["bigquery", "snowflake", "duckdb", "oracle"] {
+        rf_write_names(unpivot, d, "p k a b b k a k v k x y p")?
+        assert lint_test_findings(unpivot, d, "LINT_RF_002", cfg)?.is_empty()
+    }
+    let call = "SELECT a.k FROM a JOIN b ON a.k=b.k AND pivot(v)>0"
+    assert lint_test_findings(call, "postgres", "LINT_RF_002", cfg)?.len() == 1
+}
+
+test "BigQuery UNPIVOT names are possible sources within field and wildcard paths" {
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    let sql = "SELECT p.k, p.v, p.unknown FROM a UNPIVOT (v FOR k IN (x,y)) p LEFT JOIN c ON c.k=p.k"
+    let refs = lint_test_findings(sql, "bigquery", "LINT_RF_001", cfg)?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 17, end: 18 })
+    let wildcard = sql.replace("p.k, p.v, p.unknown", "p.k.*, p.v.*")
+    assert lint_test_findings(wildcard, "bigquery", "LINT_RF_001", cfg)?.is_empty()
+    let paths = sql.replace("p.k, p.v, p.unknown", "a.b.v.c, q.z.r.k")
+    assert lint_test_findings(paths, "bigquery", "LINT_RF_001", cfg)?.len() == 1
+}
+
+test "DML FROM transformations and USING aliases preserve SQL Server identifier positions" {
+    let source = "a LEFT JOIN b ON b.k=a.k PIVOT (SUM(b.v) FOR a.k IN (x,y)) p"
+    let mapped = "UPDATE a SET k=1 FROM (a JOIN b USING(k))"
+    for d in ["mssql", "fabric"] {
+        rf_write_names("UPDATE t SET k=b.k FROM $source", d, "t k b k a b b k a k b v a k x y p")?
+        rf_write_names("DELETE t FROM $source", d, "t a b b k a k b v a k x y p")?
+        rf_write_names(mapped, d, "a k a b USING k")?
+        let style = lint_test_findings(mapped, d, "LINT_AL_001")?
+        assert style.len() == 1 && style[0].span == .Some(Span { start: 32, end: 37 })
+        assert style[0].autofix.is_none()
+        let merge = "MERGE t USING (SELECT x FROM s) v ON t.x=v.x WHEN MATCHED THEN DELETE;"
+        rf_write_names(merge, d, "t x s v t x v x")?
+    }
+    let natural = "UPDATE a SET x=1 FROM a NATURAL JOIN b"
+    rf_write_names(natural, "bigquery", "a x a NATURAL b")?
+    let style = lint_test_findings(natural, "bigquery", "LINT_AL_001")?
+    assert style.len() == 1 && style[0].autofix.is_none()
+}
+
+test "Standalone FROM keeps identifier checks and nested queries without qualifying the source itself" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF02":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["duckdb", "bigquery"] {
+        let sql = "FROM a JOIN b ON q.k=k"
+        rf_write_names(sql, d, "a b q k k")?
+        for rule in ["LINT_RF_001", "LINT_RF_002", "LINT_RF_003"] {
+            assert lint_test_findings(sql, d, rule, cfg)?.is_empty()
+        }
+        let nested = "FROM a JOIN (SELECT q.k FROM t) x ON q.k=x.k"
+        let refs = lint_test_findings(nested, d, "LINT_RF_001", cfg)?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: 20, end: 21 })
+    }
+    let select = "FROM a JOIN b ON q.k=k SELECT q.k, k"
+    assert lint_test_findings(select, "duckdb", "LINT_RF_002", cfg)?.len() == 2
+    assert lint_test_findings("FROM a ORDER BY k", "duckdb", "LINT_RF_003", cfg)?.is_empty()
+}

@@ -1,0 +1,138 @@
+namespace flowscope
+
+// Dictionary attribute defaults accept scalar literals and nonempty
+// arrays of literals. Computed values belong in EXPRESSION.
+priv fn val_clickhouse_dictionary_default(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "[") { val_click_setting_literal(mut p)?; return }
+    val_enter(mut p)?
+    loop {
+        val_clickhouse_dictionary_default(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, "]")?
+    p.level -= 1
+}
+
+priv fn val_clickhouse_dictionary_attribute(mut p: ValParser) fails { ValError } {
+    val_clickhouse_ident(mut p)?
+    val_type(mut p)?
+    let default_value = false
+    let expression = false
+    let hierarchical = false
+    let bidirectional = false
+    let injective = false
+    let object_id = false
+    loop {
+        if !default_value && val_take(mut p, "DEFAULT") {
+            default_value = true
+            val_clickhouse_dictionary_default(mut p)?
+        } else if !expression && val_take(mut p, "EXPRESSION") {
+            expression = true
+            val_expr(mut p)?
+        } else if !hierarchical && val_take(mut p, "HIERARCHICAL") { hierarchical = true }
+        else if !bidirectional && val_take(mut p, "BIDIRECTIONAL") { bidirectional = true }
+        else if !injective && val_take(mut p, "INJECTIVE") { injective = true }
+        else if !object_id && val_take(mut p, "IS_OBJECT_ID") { object_id = true }
+        else { break }
+    }
+}
+
+// SOURCE and LAYOUT arguments are whitespace-separated key/value pairs.
+// A parenthesis after the key starts another list (REPLICA, HEADERS,
+// STRUCTURE, ...), while a named function supplies one scalar value.
+priv fn val_clickhouse_provider_pairs(mut p: ValParser, value: u64 -> ()) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "(")?
+    while !val_take(mut p, ")") {
+        val_clickhouse_ident(mut p)?
+        value(p.i)
+        if val_matches(p, "(") { val_clickhouse_provider_pairs(mut p, value)? }
+        else if val_matches(p, "[") { val_click_parameter_literal(mut p)? }
+        else if val_kind(p, "word") || val_kind(p, "quoted") {
+            val_clickhouse_ident(mut p)?
+            if val_matches(p, "(") { let _ = val_invocation(mut p, p.i - 1)? }
+        } else { val_click_setting_literal(mut p)? }
+    }
+    p.level -= 1
+}
+
+priv fn val_clickhouse_provider(mut p: ValParser, layout: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    val_clickhouse_ident(mut p)?
+    if !layout || val_matches(p, "(") { val_clickhouse_provider_pairs(mut p, { _ => () })? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_clickhouse_dictionary_lifetime(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let maximum = val_take(mut p, "MAX")
+    let pair = maximum || val_take(mut p, "MIN")
+    let _ = val_take(mut p, "+")
+    val_uint(mut p)?
+    if pair {
+        if !maximum || !val_take(mut p, "MIN") { val_need(mut p, "MAX")? }
+        let _ = val_take(mut p, "+")
+        val_uint(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_clickhouse_dictionary_range(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let maximum = val_take(mut p, "MAX")
+    if !maximum { val_need(mut p, "MIN")? }
+    val_clickhouse_ident(mut p)?
+    val_need(mut p, val_choice(maximum, "MIN", "MAX"))?
+    val_clickhouse_ident(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_clickhouse_dictionary_definition(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_clickhouse_dictionary_attribute(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+    // PRIMARY KEY precedes the independent clauses. The server checks
+    // which ones a given dictionary source or layout requires.
+    if val_pair(mut p, "PRIMARY", "KEY") {
+        let group = val_take(mut p, "(")
+        val_clickhouse_ident(mut p)?
+        while val_take(mut p, ",") { val_clickhouse_ident(mut p)? }
+        if group { val_need(mut p, ")")? }
+    }
+    let source = false
+    let layout = false
+    let lifetime = false
+    let range = false
+    let settings = false
+    loop {
+        if !source && val_take(mut p, "SOURCE") {
+            source = true
+            val_clickhouse_provider(mut p, false)?
+        } else if !layout && val_take(mut p, "LAYOUT") {
+            layout = true
+            val_clickhouse_provider(mut p, true)?
+        } else if !lifetime && val_take(mut p, "LIFETIME") {
+            lifetime = true
+            val_clickhouse_dictionary_lifetime(mut p)?
+        } else if !range && val_take(mut p, "RANGE") {
+            range = true
+            val_clickhouse_dictionary_range(mut p)?
+        } else if !settings && val_take(mut p, "SETTINGS") {
+            settings = true
+            val_need(mut p, "(")?
+            val_click_setting_list(mut p)?
+            val_need(mut p, ")")?
+        } else { break }
+    }
+    val_clickhouse_security(mut p)?
+}
+
+priv fn val_clickhouse_dictionary(mut p: ValParser, attach: bool = false) fails { ValError } {
+    let _ = val_clickhouse_object(mut p, attach)?
+    if !attach { val_clickhouse_dictionary_definition(mut p)? }
+    if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    val_click_output(mut p)?
+}

@@ -1,0 +1,228 @@
+namespace flowscope
+
+test "AM02 and AM07 distinguish a grouped set from repeated function arguments" {
+    let body = "SELECT COUNT(*) UNION (SELECT 1,2)"
+    let config = fix_config(["LINT_AM_002", "LINT_AM_007"])
+    let call = "SELECT EXISTS($body)"
+    assert lint_source(call, "ansi", config, .None).is_empty()
+    assert !fix_sql(call, "ansi", config, FixOptions { include_unsafe: true }).changed
+    for sql in ["SELECT t.k IN ($body) FROM t", "SELECT 1 WHERE EXISTS($body)"] {
+        let at = sql.find(body)?
+        let op = sql.find("UNION")?
+        let unions = lint_test_findings(sql, "ansi", "LINT_AM_002")?
+        assert unions.len() == 1 && unions[0].span == .Some(Span { start: op, end: op + 5 })
+        let widths = lint_test_findings(sql, "ansi", "LINT_AM_007")?
+        assert widths.len() == 1 && widths[0].span == .Some(Span { start: at, end: at + body.len() })
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql == sql.replace("UNION", "UNION DISTINCT")
+        assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+    let alias = "SELECT EXISTS(SELECT 1 UNION (SELECT 1, k AS v))"
+    assert lint_test_findings(alias, "mysql", "LINT_AM_007")?.len() == 1
+    assert lint_source(alias, "ansi", config, .None).is_empty()
+}
+
+test "AM03 and AM06 respect ORDER BY in a later argument and in a DuckDB FROM-first query" {
+    let first = "ORDER BY t.k"
+    let sql = "SELECT F(0, SELECT t.k FROM z GROUP BY 1 $first,2)"
+    let at = sql.find(first)?
+    for dialect in ["ansi", "databricks", "postgres", "duckdb", "mysql"] {
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + first.len() })
+    }
+    let config = fix_config(["LINT_AM_003", "LINT_AM_006"])
+    let split = "SELECT F(SELECT t.k, z.k FROM z ORDER BY t.k DESC, u.y, 2)"
+    assert lint_source(split, "duckdb", config, .None).is_empty()
+    assert !fix_sql(split, "duckdb", config, FixOptions { include_unsafe: true }).changed
+    let set = "SELECT F(FROM z UNION ALL SELECT 1 ORDER BY t.k,2)"
+    assert lint_test_findings(set, "duckdb", "LINT_AM_006")?.len() == 1
+    let full = "SELECT t.x = ANY(SELECT t.k, z.k FROM z ORDER BY t.k, u.y DESC, 2)"
+    assert lint_test_findings(full, "duckdb", "LINT_AM_006")?.len() == 1
+    assert lint_test_findings(full, "duckdb", "LINT_AM_003")?.len() == 1
+}
+
+test "DuckDB distinguishes a set's paging argument from the last operand's filter" {
+    for filter in ["WHERE", "HAVING", "QUALIFY"] {
+        let sql = "SELECT 1 UNION ALL SELECT 1,* $filter FROM u SELECT u.k"
+        let hits = lint_test_findings(sql, "duckdb", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.len() })
+        let control = "SELECT 1,2 UNION ALL SELECT 1,2 $filter SELECT 1"
+        assert lint_source(control, "duckdb", fix_config(["LINT_AM_007"]), .None).is_empty()
+    }
+    let config = fix_config(["LINT_AM_004", "LINT_AM_007", "LINT_AM_009"])
+    for count in ["LIMIT SELECT *", "LIMIT 2 OFFSET FROM t SELECT *", "QUALIFY SELECT x LIMIT SELECT * FROM u"] {
+        let sql = "-- λ😄\r\nSELECT 1 UNION ALL SELECT 1,2 $count"
+        let hits = lint_source(sql, "duckdb", config, .None)
+        let at = sql.find("*")?
+        assert hits.len() == 1 && hits[0].code == "LINT_AM_004"
+        assert hits[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    let sql = "SELECT 1,2 UNION ALL SELECT 2,3 LIMIT SELECT 1"
+    assert lint_test_findings(sql, "duckdb", "LINT_AM_007")?.len() == 1
+    assert lint_source("FROM c JOIN t WHERE SELECT *", "duckdb", fix_config(["LINT_AM_008"]), .None).is_empty()
+}
+
+test "AM04 AM07 and AM09 distinguish sampled CTEs and leading row labels from set operators" {
+    let prefix = "WITH c AS (SELECT 1)"
+    let sampled = "$prefix FROM c TABLESAMPLE SYSTEM (3 PERCENT) SELECT *"
+    let hits = lint_test_findings(sampled, "duckdb", "LINT_AM_004")?
+    let at = sampled.find("*")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+    let values = "$prefix FROM VALUES (1) minus SELECT *"
+    assert lint_source(values, "duckdb", fix_config(["LINT_AM_004"]), .None).is_empty()
+    let source = "FROM minus SELECT 1 UNION ALL SELECT 1,2"
+    assert lint_test_findings(source, "duckdb", "LINT_AM_007")?.len() == 1
+    let limit = "FROM minus SELECT k LIMIT FROM t SELECT x"
+    assert lint_test_findings(limit, "duckdb", "LINT_AM_009")?.len() == 1
+}
+
+test "AM08 spans the inline row list including its own ordering and paging" {
+    let config = fix_config(["LINT_AM_008", "LINT_AM_009"])
+    for (dialect, rows) in [
+        ("duckdb", "VALUES (1) x"), ("postgres", "VALUES (1), (2)"),
+        ("redshift", "VALUES (1) AS x(k)"), ("db2", "VALUES (1)"),
+        ("sparksql", "VALUES (1) x"), ("databricks", "VALUES x"),
+    ] {
+        for tail in ["LIMIT 2", "ORDER BY t.x, 1 LIMIT 2"] {
+            let sql = "SELECT 1 FROM a JOIN $rows $tail"
+            let hits = lint_source(sql, dialect, config, .None)
+            assert hits.len() == 1 && hits[0].code == "LINT_AM_008"
+            assert hits[0].span == .Some(Span { start: 16, end: sql.len() })
+        }
+    }
+    for (dialect, rows) in [
+        ("duckdb", "(VALUES (1)) x"),
+        ("db2", "VALUES (1) x"), ("sqlite", "VALUES (1) AS x(k)"),
+    ] {
+        let sql = "SELECT 1 FROM $rows LIMIT 2"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("LIMIT")?, end: sql.len() })
+    }
+}
+
+test "AM09 detects outer paging after two independent VALUES labels" {
+    for rows in ["VALUES (1) x y", "VALUES (1) x AS y"] {
+        let sql = "SELECT 1 FROM $rows LIMIT 2"
+        let hits = lint_source(sql, "duckdb", fix_config(["LINT_AM_009"]), .None)
+        assert hits.len() == 1 && hits[0].code == "LINT_AM_009"
+        assert hits[0].span == .Some(Span { start: sql.find("LIMIT")?, end: sql.len() })
+    }
+}
+
+test "AM03 and AM06 distinguish aggregate ordering from ordering within a bare SELECT" {
+    let body = "SELECT t.k, t.x ORDER BY t.k, 2"
+    for dialect in ["trino", "sqlite"] {
+        let sql = "SELECT F($body)"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_006")?
+        let at = sql.find("ORDER")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: sql.len() - 1 })
+    }
+    assert lint_test_findings("SELECT F($body)", "ansi", "LINT_AM_006")?.is_empty()
+    let mixed = "SELECT F(SELECT SUM(t.k), t.x ORDER BY t.k, u.y DESC)"
+    let directed = "SELECT F(0, SELECT SUM(t.k) ORDER BY t.k, u.y DESC)"
+    assert lint_test_findings(mixed, "ansi", "LINT_AM_003")?.len() == 1
+    assert lint_test_findings(directed, "ansi", "LINT_AM_003")?.is_empty()
+}
+
+test "AM07 checks the outer DuckDB set across a QUALIFY query" {
+    for arg in ["FROM a", "FROM a SELECT 1", "SELECT 1"] {
+        let sql = "SELECT t.k QUALIFY $arg UNION ALL SELECT 1,2"
+        let hits = lint_test_findings(sql, "duckdb", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.len() })
+    }
+    for tail in ["LIMIT FROM a", "OFFSET FROM a", "LIMIT SELECT 1", "LIMIT 2 OFFSET FROM a"] {
+        let sql = "FROM t $tail"
+        let hits = lint_test_findings(sql, "duckdb", "LINT_AM_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: sql.len() })
+    }
+}
+
+test "AM04 keeps Exasol validity constraints outside a wildcard target" {
+    let sql = "SELECT *\nWITH INVALID FOREIGN KEY (nr)\n  FROM T1 REFERENCING T2 (id)"
+    let hits = lint_test_findings(sql, "exasol", "LINT_AM_004")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: 8 })
+    let control = "SELECT INVALID FOREIGN KEY (nr) FROM T1 REFERENCING T2 (id)"
+    assert lint_test_findings(control, "exasol", "LINT_AM_004")?.is_empty()
+    for key in ["PRIMARY KEY", "UNIQUE"] {
+        let qualified = "SELECT t.* WITH INVALID $key (a,b) FROM t"
+        let stars = lint_test_findings(qualified, "exasol", "LINT_AM_004")?
+        assert stars.len() == 1 && stars[0].span == .Some(Span { start: 9, end: 10 })
+    }
+}
+
+test "AM01 AM05 and AM06 use the inner clause boundaries in a call" {
+    let grouped = "SELECT DISTINCT a FROM s GROUP BY a, 2"
+    let bare = "SELECT F(0, $grouped)"
+    let distinct = lint_test_findings(bare, "ansi", "LINT_AM_001")?
+    assert distinct.len() == 1 && distinct[0].span == .Some(Span { start: 19, end: 27 })
+    assert lint_test_findings(bare, "ansi", "LINT_AM_006")?.is_empty()
+    assert lint_test_findings("SELECT F(($grouped))", "ansi", "LINT_AM_006")?.len() == 1
+    let sql = "SELECT F(SELECT t.k FROM t JOIN u ON t.k=u.k, 2)"
+    let fixed = fix_sql(sql, "ansi", fix_config(["LINT_AM_005"]), FixOptions {})
+    assert fixed.sql == sql.replace("JOIN u", "INNER JOIN u")
+    let predicate = "SELECT 1 WHERE a IN (SELECT COUNT(*), b FROM t ORDER BY b, 2)"
+    assert lint_test_findings(predicate, "ansi", "LINT_AM_006")?.len() == 1
+}
+
+test "AM09 reports the LIMIT belonging to each bare SELECT argument" {
+    let sql = "SELECT F(SELECT 1 LIMIT 3, SELECT 2 LIMIT 4)"
+    let hits = lint_test_findings(sql, "ansi", "LINT_AM_009")?
+    assert hits.len() == 2
+    assert hits[0].span == .Some(Span { start: 18, end: 25 })
+    assert hits[1].span == .Some(Span { start: 36, end: 43 })
+    assert lint_test_findings("SELECT F(SELECT 1, t.x LIMIT 3)", "ansi", "LINT_AM_009")?.is_empty()
+}
+
+test "DuckDB LIMIT offsets do not extend the FROM expression's column or ordering lists" {
+    let sql = "(SELECT * LIMIT FROM t SELECT 1, 2) UNION ALL SELECT 1, 2"
+    let sets = lint_test_findings(sql, "duckdb", "LINT_AM_007")?
+    assert sets.len() == 1 && sets[0].span == .Some(Span { start: 0, end: sql.len() })
+    let limits = lint_test_findings(sql, "duckdb", "LINT_AM_009")?
+    assert limits.len() == 1 && limits[0].span == .Some(Span { start: 10, end: 34 })
+    let aligned = sql.replace("SELECT * LIMIT", "SELECT k, * LIMIT")
+    assert lint_test_findings(aligned, "duckdb", "LINT_AM_007")?.is_empty()
+    for tail in ["SELECT k+1", "ORDER BY k", "GROUP BY k"] {
+        let query = "SELECT * LIMIT FROM t $tail,2"
+        assert lint_test_findings(query, "duckdb", "LINT_AM_006")?.is_empty()
+        assert lint_test_findings(query, "duckdb", "LINT_ST_006")?.is_empty()
+    }
+}
+
+test "AM04 looks up a VALUES table alias but not a standalone value column" {
+    for (dialect, rows) in [
+        ("ansi", "(VALUES (1) x)"), ("postgres", "VALUES (1) m(id INT) x(k ns.typ)"),
+        ("redshift", "(VALUES (1) AS m AS x)"), ("duckdb", "(VALUES (1) m x)"),
+    ] {
+        let sql = "SELECT x.* FROM $rows JOIN q USING(k)"
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(sql.replace("x.*", "z.*"), dialect, "LINT_AM_004")?.len() == 1
+    }
+    for dialect in ["bigquery", "postgres"] {
+        let sql = "SELECT x.* FROM (VALUES (UNNEST(a.x))) AS x"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 9, end: 10 })
+    }
+}
+
+test "AM08 a bracketed T-SQL FROM element can close the alias slot before USING" {
+    let prefix = "SELECT q.id FROM q JOIN "
+    for dialect in ["mssql", "fabric"] {
+        let sql = "${prefix}(s x JOIN a USING(k)) USING(k)"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 29, end: 44 })
+        for body in ["(s AS x) USING(k)", "((s)) USING(k)", "(s x JOIN a USING(k)) USING(k) WHERE q.id > 0"] {
+            assert lint_test_findings("$prefix$body", dialect, "LINT_AM_008")?.is_empty()
+        }
+        assert lint_test_findings("${prefix}(s) USING(k)", dialect, "LINT_AM_008")?.len() == 1
+    }
+}
+
+test "Databricks SELECT as a second VALUES label preserves following JOIN and paging clauses" {
+    let prefix = "SELECT 1 FROM VALUES (1) x select"
+    let config = fix_config(["LINT_AM_005", "LINT_AM_008", "LINT_AM_009"])
+    for suffix in ["CROSS JOIN u", "ORDER BY x LIMIT 2"] {
+        assert lint_source("$prefix $suffix", "databricks", config, .None).is_empty()
+    }
+    let hits = lint_test_findings("$prefix LIMIT 2", "databricks", "LINT_AM_009")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 34, end: 41 })
+}

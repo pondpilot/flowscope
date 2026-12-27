@@ -1,0 +1,102 @@
+namespace flowscope
+
+priv fn val_mysql_plan_body(p: ValParser) -> bool {
+    (val_key(p) is "SELECT" | "WITH" | "(" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE") ||
+        p.dialect == "mysql" && val_matches(p, "TABLE")
+}
+
+priv fn val_mysql_plan_format(mut p: ValParser, verbose: bool = false) fails { ValError } {
+    val_need(mut p, "FORMAT")?
+    let equals = val_take(mut p, "=")
+    if !val_ident_at(p) { fail val_expected(p, "fileformat") }
+    let format = upper(unquote(p.t[p.i].text))
+    if !(format is "JSON" | "TRADITIONAL") && !(p.dialect == "mysql" && format == "TREE") {
+        fail val_expected(p, "fileformat")
+    }
+    if !equals && !verbose { fail val_expected(p, "=") }
+    p.i += 1
+    if p.dialect == "mysql" && format == "JSON" && val_take(mut p, "INTO") {
+        if !val_key(p).starts_with("@") { fail val_expected(p, "user variable") }
+        val_mysql_user_variable(mut p)?
+    }
+}
+
+// MariaDB ANALYZE measures a statement or maintains table statistics.
+// Return false without consuming the table form so its caller can parse
+// the complete list, including per-table PERSISTENT clauses.
+priv fn val_mariadb_analyze_prefix(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect != "mariadb" || !val_take(mut p, "ANALYZE") { return false }
+    if val_has_pair(p, "FORMAT", "=") {
+        val_mysql_plan_format(mut p)?
+        if !val_mysql_plan_body(p) { fail val_expected(p, "a query or data modification") }
+    } else if !val_mysql_plan_body(p) {
+        p.i -= 1
+        return false
+    }
+    true
+}
+
+// Leave the cursor at the analyzed query. A table or connection plan
+// has no nested SQL, so reset the cursor for the non-query parser.
+priv fn val_mysql_explain_prefix(mut p: ValParser) -> bool fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb") || !(val_key(p) is "EXPLAIN" | "DESC" | "DESCRIBE") { return false }
+    let start = p.i
+    p.i += 1
+    if p.dialect == "mariadb" && (val_key(p) is "EXTENDED" | "PARTITIONS") {
+        if val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "ALL") }
+        else { p.i += 1 }
+        if val_mysql_plan_body(p) { return true }
+        p.i = start
+        return false
+    }
+    // Keep the legacy MariaDB EXPLAIN ANALYZE spelling for query plans.
+    let analyze = (p.dialect == "mysql" || p.t[start].word("EXPLAIN")) && val_take(mut p, "ANALYZE")
+    let verbose = analyze && p.dialect == "mysql" && val_take(mut p, "VERBOSE")
+    if val_matches(p, "FORMAT") && (val_next_is(p, "=") || verbose || !(val_at(p.t, p.i + 2) is "" | ";") && !val_next_is(p, ".")) {
+        val_mysql_plan_format(mut p, verbose)?
+    }
+    if p.dialect == "mysql" && val_matches(p, "FOR") && (val_next(p) is "DATABASE" | "SCHEMA") {
+        p.i += 2
+        val_mysql_identifier(mut p)?
+    }
+    if val_mysql_plan_body(p) { return true }
+    if !analyze && val_has_pair(p, "FOR", "CONNECTION") {
+        p.i = start
+        return false
+    }
+    if p.i != start + 1 { fail val_expected(p, "a query or data modification") }
+    p.i = start
+    false
+}
+
+priv fn val_mysql_explain(mut p: ValParser) fails { ValError } {
+    if val_mysql_explain_prefix(mut p)? { val_statement(mut p)?; return }
+    p.i += 1
+    if val_has_pair(p, "FORMAT", "=") { val_mysql_plan_format(mut p)? }
+    if val_pair(mut p, "FOR", "CONNECTION") {
+        if p.dialect == "mariadb" { val_expr(mut p)? }
+        else { val_mysql_bounded_uint(mut p, std.u64.MAX)? }
+        return
+    }
+    val_mysql_table_name(mut p)?
+    if val_plain_literal(p) || val_mysql_identifier_at(p) { p.i += 1 }
+}
+
+priv fn val_mysql_key_names(mut p: ValParser, indexes: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if !indexes || !val_take(mut p, "PRIMARY") { val_mysql_identifier(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mariadb_persistent(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FOR")?
+    if val_take(mut p, "ALL") { return }
+    val_need(mut p, "COLUMNS")?
+    if !val_take(mut p, "ALL") { val_mysql_key_names(mut p, false)? }
+    val_need(mut p, "INDEXES")?
+    if !val_take(mut p, "ALL") { val_mysql_key_names(mut p, true)? }
+}

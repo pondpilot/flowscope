@@ -1,0 +1,81 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct RelFlinkWindow {
+    priv input: RelInput
+    priv time: u64
+    priv end: u64
+}
+
+priv fn rel_flink_window_name(token: Token) -> bool {
+    token.kind == "word" && token.upper is "TUMBLE" | "HOP" | "CUMULATE" | "SESSION"
+}
+
+// DATA goes first even with named arguments. A DESCRIPTOR is scoped to
+// this input, not to other tables joined to the result of the function.
+priv fn rel_flink_data(t: Vec<Token>, first: u64, end: u64) -> Option<RelInput> {
+    let start = first
+    if start + 1 < end && t[start + 1].text == "=>" { start += 2 }
+    if start >= end || !t[start].word("TABLE") { return .None }
+    rel_table_input(t, start, end, "flink")
+}
+
+// Both the direct spelling and TABLE(window_function(...)) project
+// the input followed by three fields. An ordinary UDF or a scalar group
+// window of the same name has no such implicit output columns.
+priv fn rel_flink_window(t: Vec<Token>, start: u64, end: u64) -> Option<RelFlinkWindow> {
+    let name = start
+    if name < end && t[name].word("LATERAL") { name += 1 }
+    let wrapped = name + 1 < end && t[name].word("TABLE") && t[name + 1].text == "("
+    if wrapped { name += 2 }
+    if name + 1 >= end || !rel_flink_window_name(t[name]) || t[name + 1].text != "(" { return .None }
+    let close = matching_paren(t, name + 1)
+    if close >= end || wrapped && (close + 1 >= end || t[close + 1].text != ")") { return .None }
+    let first = name + 2
+    let stop = projection_item_end(t, first, close, "flink")
+    if first + 1 < stop && t[first + 1].text == "=>" && !t[first].word("DATA") { return .None }
+    let .Some(input) = rel_flink_data(t, first, stop) else { return .None }
+    let time = close
+    let i = stop + 1
+    while i < close {
+        let last = projection_item_end(t, i, close, "flink")
+        let named = i + 1 < last && t[i + 1].text == "=>"
+        let arg = if named { i + 2 } else { i }
+        if arg < last && t[arg].word("DESCRIPTOR") {
+            if time != close || (named && !t[i].word("TIMECOL")) || (!named && i != stop + 1) ||
+                arg + 4 != last || t[arg + 1].text != "(" || !t[arg + 2].ident() || t[arg + 3].text != ")" {
+                return .None
+            }
+            time = arg + 2
+        } else if arg < last && t[arg].word("TABLE") { return .None }
+        i = last + 1
+    }
+    if time == close { return .None }
+    .Some(RelFlinkWindow { input, time, end: if wrapped { close + 2 } else { close + 1 } })
+}
+
+priv fn rel_flink_fields(time_type: Option<str>, emit: (str, Option<str>) -> ()) {
+    emit("window_start", .Some("TIMESTAMP"))
+    emit("window_end", .Some("TIMESTAMP"))
+    emit("window_time", time_type)
+}
+
+priv fn rel_flink_metadata(mut ctx: Context, t: Vec<Token>, spec: RelFlinkWindow, before: u64) {
+    if ctx.scopes.is_empty() || !ctx.column_lineage { return }
+    let depth = ctx.scopes.len() - 1
+    if ctx.scopes[depth].relations.len() != before + 1 { return }
+    let relation = ctx.scopes[depth].relations[before]
+    let time = expr_identifier_name(t, spec.time, "flink")
+    let source = rel_column_ref(relation, time)
+    // The general expression type system folds TIMESTAMP_LTZ into
+    // TIMESTAMP. A window's time attribute preserves that distinction.
+    let ty: Option<str> = if relation.kind != "cte" && schema_lookup_column_type(ctx.reg, relation.canonical, time) is .Some(raw) {
+        .Some(raw.clone())
+    } else { projection_relation_type(ctx, relation, time) }
+    if relation.kind != "cte" { expr_validate_source(mut ctx, source) }
+    rel_flink_fields(ty) { field, data_type =>
+        column_bind_alias(mut ctx, source.table, field, [source.clone()])
+        column_bind_alias(mut ctx, .None, field, [source.clone()])
+        rel_generated_field(mut ctx, field, data_type, source.table)
+    }
+}

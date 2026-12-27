@@ -1,0 +1,497 @@
+namespace flowscope
+
+// BigQuery and ClickHouse attach a pipe to the whole set expression.
+// A pipe nested inside a subquery belongs to that subquery alone.
+priv fn query_pipe_boundary(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if !(dialect is "bigquery" | "clickhouse") || start >= end { return end }
+    for at in start + 1..end {
+        if t[at].depth == t[start].depth && t[at].text == "|>" { return at }
+    }
+    end
+}
+
+// Pipelines keep a scope across stages. Use the parser's
+// boundaries so subqueries and expressions containing clause names do not
+// contribute extra inputs to either visitor.
+priv fn query_pipe_stages(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<Span> {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    let stages: Vec<Span> = []
+    while val_pipe_start(p.t, p.i, dialect) {
+        p.i += 1
+        let first = p.i
+        if (try val_pipe_stage(mut p)).is_err() { break }
+        stages.push(Span { start: first, end: p.i })
+        if dialect == "clickhouse" && (try val_settings(mut p)).is_err() { break }
+    }
+    stages
+}
+
+priv fn query_pipe_join(tokens: Vec<Token>, stage: Span, dialect: str) -> Option<RelFromItem> {
+    let .Some(item) = rel_operator(tokens, stage.start, stage.end, dialect) else { return .None }
+    let p = ValParser { t: tokens.view_of()[..stage.end], i: item.start, sql: "", dialect }
+    if (try val_factor(mut p)).is_err() { return .None }
+    item.end = p.i
+    if item.matching is .Some(span) { p.i = span.end }
+    if (val_key(p) is "ON" | "USING") || val_nearest_start(p) {
+        item.clause = p.i
+        item.clause_end = stage.end
+    }
+    .Some(move item)
+}
+
+// A ClickHouse stage can contain a whole join chain, including comma
+// sources and ARRAY JOIN expressions. The preceding pipe occupies the
+// position of the existing left input in the normal FROM visitor.
+priv fn query_pipe_joins(tokens: Vec<Token>, stage: Span, dialect: str) -> Option<Vec<RelFromItem>> {
+    if dialect == "clickhouse" && stage.start > 0 {
+        if tokens[stage.start].text != "," && rel_operator(tokens, stage.start, stage.end, dialect).is_none() {
+            return .None
+        }
+        let joins = rel_from_items(tokens, stage.start - 1, stage.end, dialect)
+        return .Some(joins.slice(1, joins.len()))
+    }
+    if query_pipe_join(tokens, stage, dialect) is .Some(item) { return .Some([move item]) }
+    .None
+}
+
+// Name alignment can include a parenthesized ON or BY list before
+// the first operand. Only groups after the complete operator are queries.
+priv fn query_pipe_set(tokens: Vec<Token>, stage: Span, dialect: str) -> Option<Span> {
+    let p = ValParser { t: tokens.view_of()[..stage.end], i: stage.start, sql: "", dialect }
+    let .Some(op) = val_set_operator(mut p, true) ?? .None else { return .None }
+    .Some(Span { start: op, end: p.i })
+}
+
+priv fn query_pipe_operands(tokens: Vec<Token>, first: u64, end: u64) -> Vec<Span> {
+    if first < end && tokens[first].text != "(" { return [Span { start: first, end }] }
+    let operands: Vec<Span> = []
+    let i = first
+    while i < end && tokens[i].text == "(" {
+        let close = matching_paren(tokens, i)
+        if close >= end { break }
+        operands.push(Span { start: i + 1, end: close })
+        i = close + 1
+        if i >= end || tokens[i].text != "," { break }
+        i += 1
+    }
+    operands
+}
+
+priv fn query_pipe_names(ctx: Context, tokens: Vec<Token>, stages: Vec<Span>, last: u64) -> Set<str> {
+    let left: Option<Span> = if last < stages[0].start {
+        .Some(Span { start: last, end: stages[0].start - 1 })
+    } else { .None }
+    for stage in stages {
+        if stage.start < last || query_pipe_star(tokens, stage) { continue }
+        if tokens[stage.start].word("SELECT") { left = .Some(stage); continue }
+        let .Some(op) = query_pipe_set(tokens, stage, ctx.reg.dialect) else {
+            if !(tokens[stage.start].upper is "WHERE" | "ORDER" | "LIMIT" | "OFFSET" | "AS" | "TABLESAMPLE") {
+                left = .None
+            }
+            continue
+        }
+        if tokens[op.end - 1].text == ")" {
+            return query_set_names(ctx, tokens, stage.start, stage.start, op.start, op.end, stage.end)
+        }
+        let .Some(projection) = left else { return [] }
+        if !tokens[op.end - 1].word("NAME") || !(tokens[stage.start].upper is "LEFT" | "INNER") { return [] }
+        let selected = query_static_names(ctx, tokens, projection.start, projection.end)
+        if tokens[stage.start].word("LEFT") { return selected }
+        for operand in query_pipe_operands(tokens, op.end, stage.end) {
+            let names = query_static_names(ctx, tokens, operand.start, operand.end)
+            selected = query_common_names(selected, names)
+        }
+        return selected
+    }
+    []
+}
+
+// A projected BigQuery input exposes its output names to later stages.
+// A complete set has the same boundary, even when it starts with TABLE.
+priv fn query_pipe_result(t: Vec<Token>, start: u64, pipe: u64, dialect: str) -> bool {
+    if !(dialect is "bigquery" | "clickhouse") { return false }
+    if dialect == "bigquery" && t[start].word("SELECT") { return true }
+    let p = ValParser { t: t.view_of()[..pipe], i: start, sql: "", dialect }
+    (try val_set_operand(mut p)).is_ok() && p.i < pipe
+}
+
+// BigQuery pipe stages share a scope and its cache of scalar inputs.
+// Ordinary SELECT scopes have independent output and join conventions.
+priv fn query_bigquery_pipe(ctx: Context) -> bool {
+    ctx.reg.dialect == "bigquery" && !ctx.scopes.is_empty() &&
+        ctx.scopes[ctx.scopes.len() - 1].scalar_inputs.is_some()
+}
+
+priv fn query_pipe(mut ctx: Context, tokens: Vec<Token>, start: u64, stages: Vec<Span>, end: u64,
+                   target: Option<str>) {
+    let bindings: Vec<QueryCteBinding> = []
+    let input: Option<Relation> = .None
+    let ranges: Vec<Relation> = []
+    let first: u64 = 0
+    if ctx.column_lineage && ctx.reg.dialect == "bigquery" && stages.len() > 1 {
+        // Process complete input rows iteratively. A long chain of sets
+        // or SELECT stages does not increase the query recursion depth.
+        let cuts = query_pipe_boundaries(ctx, tokens, start, stages)
+        for i in 0..stages.len() {
+            if !cuts.contains(i) { continue }
+            let stage = if i == 0 { Span { start, end: stages[0].start - 1 } } else { stages[i - 1] }
+            let label = if query_pipe_set(tokens, stage, "bigquery") is .Some(op) { op.start } else { stage.start }
+            let owner = rel_derived_owner(mut ctx, tokens, stage.start, .None, tokens[label].upper)
+            let offset = ctx.query_columns.len()
+            let prefix = stages.slice(first, i)
+            query_pipe_segment(mut ctx, tokens, start, prefix, stage.end, .Some(owner.id.clone()),
+                move input, mut bindings, mut ranges, true)
+            owner.columns = ctx.query_columns.slice(offset, ctx.query_columns.len())
+            ctx.query_columns.truncate(offset)
+            input = .Some(move owner)
+            first = i
+        }
+    }
+    if input.is_some() {
+        let tail = stages.slice(first, stages.len())
+        query_pipe_segment(mut ctx, tokens, start, tail, end, target, move input, mut bindings, mut ranges)
+    } else {
+        query_pipe_segment(mut ctx, tokens, start, stages, end, target, .None, mut bindings, mut ranges)
+    }
+    if !bindings.is_empty() { query_close_with(mut ctx, move bindings) }
+}
+
+priv fn query_pipe_segment(mut ctx: Context, tokens: Vec<Token>, start: u64, stages: Vec<Span>, end: u64,
+                           target: Option<str>, move prior: Option<Relation>, mut bindings: Vec<QueryCteBinding>,
+                           mut ranges: Vec<Relation>, intermediate: bool = false) {
+    let pipe = if stages.is_empty() { end } else { stages[0].start - 1 }
+    let last_select = end
+    let transform = start
+    let checkpoint = ctx.query_columns.len()
+    for stage in stages {
+        if (tokens[stage.start].upper is "SELECT" | "AGGREGATE") && !query_pipe_star(tokens, stage) {
+            last_select = stage.start
+        }
+        if tokens[stage.start].upper is "PIVOT" | "UNPIVOT" ||
+            ctx.reg.dialect == "sparksql" && tokens[stage.start].word("BIN") { transform = stage.start }
+    }
+    let pending = ctx.wildcards.len()
+    let selected: Set<str> = if intermediate { [] }
+        else { query_pipe_names(ctx, tokens, stages, if last_select == end { start } else { last_select }) }
+    let changes = query_pipe_changes(ctx, tokens, stages, if last_select == end { transform }
+        else { std.num.max(last_select, transform) })
+    let slots: Vec<(u64, str)> = []
+    let parts = QuerySelect {}
+    push_scope(mut ctx)
+    ctx.scopes[ctx.scopes.len() - 1].scalar_inputs = .Some(Map.new())
+    if prior is .Some(previous) {
+        ctx.scopes[ctx.scopes.len() - 1].qualified_inputs = std.mem.take(mut ranges)
+        rel_register(mut ctx, move previous, false)
+    } else if tokens[start].upper is "VALUES" | "VALUE" | "(" ||
+        query_pipe_result(tokens, start, pipe, ctx.reg.dialect) ||
+        ctx.reg.dialect == "sparksql" && transform > start && tokens[start].word("SELECT") ||
+        ctx.reg.dialect == "sparksql" && query_spark_pipe_input(tokens, start, pipe) {
+        rel_derived(mut ctx, tokens, start, pipe, .None)
+    } else if tokens[start].word("TABLE") {
+        let (inputs, alias) = query_table_operand(tokens, start, pipe, ctx.reg.dialect)
+        rel_inputs(mut ctx, tokens, inputs, alias, target)
+    } else {
+        parts = query_select_parts(tokens, start, pipe, ctx.reg.dialect)
+        analyze_from(mut ctx, tokens, parts.source.start, parts.source.end, target)
+        if ctx.reg.dialect != "generic" { query_select_modifiers(mut ctx, tokens, start, parts, target) }
+        if parts.laterals.start < parts.laterals.end {
+            rel_lateral_views(mut ctx, tokens, parts.laterals.start, parts.laterals.end)
+        }
+    }
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    let head = parts.projection
+    let publish_head = head.start < head.end && last_select == end && transform == start
+    if !ctx.column_lineage || publish_head && changes.hidden.is_empty() {
+        query_select_clauses(mut ctx, tokens, start, parts, target, selected)
+    } else {
+        if head.start < head.end {
+            if publish_head {
+                query_pipe_project(mut ctx, tokens, head.start, head.end, sink, selected, changes.hidden, mut slots)
+            }
+            query_pipe_bind(mut ctx, tokens, head.start, head.end, publish_head)
+        }
+        query_clause_queries(mut ctx, tokens, parts.prewhere, target)
+        if parts.selection.start < parts.selection.end {
+            analyze_expression(mut ctx, tokens, parts.selection.start, parts.selection.end, "WHERE")
+        }
+        for part in [parts.grouping, parts.having, parts.window, parts.qualify, parts.ordering, parts.paging] {
+            query_clause_queries(mut ctx, tokens, part, target)
+        }
+    }
+    let deferred: Option<(Span, Span)> = .None
+    for stage in stages {
+        let key = tokens[stage.start].upper
+        if query_pipe_star(tokens, stage) { continue }
+        let publish = stage.start >= transform && (stage.start >= last_select || last_select == end)
+        if query_pipe_set(tokens, stage, ctx.reg.dialect) is .Some(op) {
+            // The implicit star and any final SET or RENAME must settle
+            // the left operand's positions before the right is visited.
+            if stage.end == end && ctx.column_lineage && ctx.reg.dialect == "bigquery" &&
+                (intermediate || !(tokens[op.end - 1].upper is "NAME" | "CORRESPONDING" | ")")) {
+                deferred = .Some((stage, op))
+                continue
+            }
+            if ctx.reg.dialect == "bigquery" {
+                query_clause_queries(mut ctx, tokens, QueryRange { start: op.start + 1, end: op.end }, target)
+            }
+            for operand in query_pipe_operands(tokens, op.end, stage.end) {
+                query_visit(mut ctx, tokens, operand.start, operand.end, target, selected)
+            }
+        } else if query_pipe_joins(tokens, stage, ctx.reg.dialect) is .Some(joins) {
+            rel_visit_items(mut ctx, tokens, joins, stage.end, target, 0)
+        } else if key == "WITH" {
+            let _ = query_with(mut ctx, tokens, stage.start, stage.end, mut bindings)
+        } else if key == "AS" && stage.start + 1 < stage.end {
+            query_pipe_alias(mut ctx, tokens, stage.start + 1)
+        } else if key == "CALL" && ctx.reg.dialect == "bigquery" {
+            rel_bigquery_call_sources(mut ctx, tokens, stage, sink)
+        } else if key == "TABLESAMPLE" && ctx.reg.dialect == "bigquery" {
+            rel_bigquery_samples(mut ctx, tokens, stage.start, stage.end, sink)
+        } else if ctx.reg.dialect == "sparksql" && (key is "BIN" | "PIVOT" | "UNPIVOT") {
+            rel_spark_apply(mut ctx, tokens, stage, true)
+        } else if key is "PIVOT" | "UNPIVOT" {
+            let relation = rel_pivot_output(mut ctx, tokens, stage.start, stage.end)
+            pop_scope(mut ctx)
+            push_scope(mut ctx)
+            ctx.scopes[ctx.scopes.len() - 1].scalar_inputs = .Some(Map.new())
+            let derived = relation.alias.is_some()
+            rel_register(mut ctx, move relation, derived)
+        } else if !ctx.column_lineage || (key is "ORDER" | "SORT" | "CLUSTER" | "DISTRIBUTE" |
+            "LIMIT" | "OFFSET" | "TABLESAMPLE" | "MATCH_RECOGNIZE" | "CALL") {
+            // The structural stages above already visited their inputs.
+            // Every other stage can still read tables in scalar queries.
+            query_clause_queries(mut ctx, tokens, QueryRange { start: stage.start + 1, end: stage.end }, target)
+        } else if key is "SET" | "EVAL" | "RENAME" {
+            query_pipe_assignment(mut ctx, tokens, stage)
+        } else if key == "WHERE" {
+            analyze_expression(mut ctx, tokens, stage.start + 1, stage.end, "WHERE")
+        } else if key == "AGGREGATE" {
+            query_pipe_group(mut ctx, tokens, stage, publish, sink, changes.hidden, mut slots)
+        } else if key is "SELECT" | "EXTEND" {
+            let first = query_projection_start(tokens, stage.start + 1, stage.end, ctx.reg.dialect)
+            if ctx.reg.dialect == "bigquery" {
+                query_clause_queries(mut ctx, tokens, QueryRange { start: stage.start + 1, end: first }, target)
+            }
+            let stop = stage.end
+            for i in first..stage.end {
+                if tokens[i].depth == tokens[stage.start].depth && (tokens[i].upper is "WINDOW" | "GROUP") &&
+                    query_clause(tokens, stage.start, first, i, stage.end, false, ctx.reg.dialect) {
+                    stop = i
+                    break
+                }
+            }
+            if publish {
+                if ctx.reg.dialect == "bigquery" && key == "EXTEND" && !publish_head && last_select == end {
+                    // Reserve existing positions before appending fields,
+                    // including when an extension repeats a label.
+                    if changes.hidden.is_empty() { query_implicit_star(mut ctx, tokens, target, selected) }
+                    else { query_pipe_filtered_star(mut ctx, tokens, .None, changes.hidden, sink, mut slots) }
+                    publish_head = true
+                }
+                query_pipe_project(mut ctx, tokens, first, stop, sink, selected, changes.hidden, mut slots)
+            }
+            if ctx.reg.dialect == "sparksql" && key == "SELECT" && stage.start < transform {
+                // A later BIN BY or PIVOT sees the selected row, including
+                // renamed fields, and cannot reintroduce discarded inputs.
+                let input = rel_derived_owner(mut ctx, tokens, stage.start, .None, "SELECT")
+                input.columns = analyze_projection_grouped(mut ctx, tokens, first, stop, [], .Some(input.id.clone()))
+                pop_scope(mut ctx)
+                push_scope(mut ctx)
+                ctx.scopes[ctx.scopes.len() - 1].scalar_inputs = .Some(Map.new())
+                rel_register(mut ctx, move input, false)
+            } else if stage.end < end { query_pipe_bind(mut ctx, tokens, first, stop, publish) }
+            query_clause_queries(mut ctx, tokens, QueryRange { start: stop, end: stage.end }, target)
+        }
+    }
+    if !publish_head && (last_select == end || last_select < transform) {
+        // EXTEND appends to the input layout. Delay the implicit star
+        // until all joins are known, then place it before those fields.
+        let extras: Vec<OutputColumn> = []
+        while ctx.query_columns.len() > checkpoint {
+            let .Some(field) = ctx.query_columns.try_pop() else { break }
+            extras.push(move field)
+        }
+        let pending = std.mem.take(mut slots)
+        if changes.hidden.is_empty() { query_implicit_star(mut ctx, tokens, target, selected) }
+        else { query_pipe_filtered_star(mut ctx, tokens, .None, changes.hidden, sink, mut slots) }
+        let count = ctx.query_columns.len() - checkpoint
+        for (at, name) in move pending { slots.push((at + count, move name)) }
+        while extras.try_pop() is .Some(field) { ctx.query_columns.push(move field) }
+    }
+    query_pipe_publish(mut ctx, tokens, changes, sink, selected, slots)
+    if ctx.query_columns.len() == checkpoint && !changes.hidden.is_empty() && sink is .Some(owner) {
+        // Even a DROP-only stage on an unknown schema retains the input
+        // rows. Avoid a pending wildcard that could reintroduce a drop.
+        column_row_sources(mut ctx, owner, .None, true)
+    }
+    if intermediate && last_select == end && !stages.is_empty() &&
+        (tokens[stages[stages.len() - 1].start].upper is "EXTEND" | "DROP" | "RENAME" | "SET") {
+        // Editing the unqualified row leaves a previously named input
+        // available through its original qualifier, including q.*.
+        let depth = ctx.scopes.len() - 1
+        ranges = std.mem.take(mut ctx.scopes[depth].qualified_inputs)
+        for relation in move std.mem.take(mut ctx.scopes[depth].relations) {
+            if relation.alias.is_some() || relation.kind != "cte" { ranges.push(move relation) }
+        }
+    }
+    pop_scope(mut ctx)
+    if deferred is .Some((stage, op)) {
+        query_pipe_set_output(mut ctx, tokens, stage, op, checkpoint, sink, pending)
+    }
+}
+
+priv fn query_pipe_alias(mut ctx: Context, tokens: Vec<Token>, index: u64) {
+    let depth = ctx.scopes.len() - 1
+    let name = projection_alias_name(tokens[index], ctx.reg.dialect)
+    for key in ctx.scopes[depth].column_aliases.keys() {
+        if key.0.is_some() { continue }
+        if ctx.scopes[depth].column_aliases.lookup(key) is .Some(sources) {
+            column_bind_alias(mut ctx, .Some(name.clone()), key.1, move sources)
+        }
+    }
+    let instances = column_instances(ctx.scopes[depth])
+    if instances.len() == 1 {
+        let binding = ctx.scopes[depth].relations[instances[0]].clone()
+        binding.alias = rel_alias_name(tokens, .Some(index), ctx.reg.dialect)
+        rel_register(mut ctx, move binding, false)
+    } else { rel_subquery_alias(mut ctx, tokens, .Some(index)) }
+}
+
+// All assignments in a stage read the preceding stage's values. Keep
+// table-qualified references bound to the original input after SET.
+priv fn query_pipe_assignment(mut ctx: Context, tokens: Vec<Token>, stage: Span) {
+    let bindings: Vec<(str, Vec<ColumnRef>)> = []
+    let rename = tokens[stage.start].word("RENAME")
+    for (first, stop) in dml_list(tokens, stage.start + 1, stage.end) {
+        if first + 1 >= stop { continue }
+        if !rename && (first + 2 >= stop || tokens[first + 1].text != "=") { continue }
+        let index = if rename { stop - 1 } else { first }
+        let name = projection_alias_name(tokens[index], ctx.reg.dialect)
+        let start = if rename { first } else { first + 2 }
+        let end = if rename { first + 1 } else { stop }
+        let sources = rel_expansion_sources(mut ctx, tokens, start, end, false)
+        bindings.push((move name, move sources))
+    }
+    for (name, sources) in move bindings { column_bind_alias(mut ctx, .None, name, move sources) }
+}
+
+// An intermediate alias can feed later SELECT, EXTEND and WHERE stages.
+priv fn query_pipe_bind(mut ctx: Context, tokens: Vec<Token>, first: u64, end: u64, published: bool = false) {
+    let pending: Vec<(str, Vec<ColumnRef>)> = []
+    query_pipe_bind_range(mut ctx, tokens, first, end, published, mut pending)
+    for (name, sources) in move pending { column_bind_alias(mut ctx, .None, name, move sources) }
+}
+
+// BigQuery evaluates a SELECT or AGGREGATE against its input, including
+// when two aliases swap names. Lateral dialects keep declaration order.
+priv fn query_pipe_bind_range(mut ctx: Context, tokens: Vec<Token>, first: u64, end: u64, published: bool,
+                              mut pending: Vec<(str, Vec<ColumnRef>)>) {
+    let i = first
+    while i < end {
+        let stop = projection_item_end(tokens, i, end, ctx.reg.dialect)
+        let item = projection_item(tokens, i, stop, ctx.reg.dialect)
+        if item.aliases is .Some(list) {
+            let fields = projection_spark_fields(mut ctx, tokens, item, list)
+            for field in move fields {
+                if !field.name.is_empty() { column_bind_alias(mut ctx, .None, field.name, move field.sources) }
+            }
+        } else if item.alias is .Some(index) {
+            let name = expr_identifier_name(tokens, index, ctx.reg.dialect)
+            let sources = rel_expansion_sources(mut ctx, tokens, item.start, item.end, false)
+            if ctx.reg.dialect == "bigquery" { pending.push((move name, move sources)) }
+            else { column_bind_alias(mut ctx, .None, name, move sources) }
+        } else if ctx.reg.dialect == "bigquery" && !item.wildcard && item.start + 2 < item.end &&
+            projection_simple(tokens, item.start, item.end, "bigquery") {
+            // A qualified field projects its final component implicitly.
+            let name = derive_column_name(tokens, item.start, item.end, 0, "bigquery")
+            let sources = rel_expansion_sources(mut ctx, tokens, item.start, item.end, false)
+            pending.push((move name, move sources))
+        } else if !published && item.start + 2 < item.end {
+            // A later SELECT can discard this expression's result, but
+            // its nested queries still read their own input tables.
+            for query in rel_expression_queries(tokens, item.start, item.end, ctx.reg.dialect) {
+                let _ = rel_derived_query(mut ctx, tokens, query.start, query.end, .None)
+            }
+        }
+        i = stop + 1
+    }
+}
+
+// GROUPING SETS, ROLLUP and CUBE publish each grouping field once.
+// Parenthesized sets can contain several fields or the empty group.
+priv fn query_pipe_fields(t: Vec<Token>, start: u64, end: u64, dialect: str, groups: bool,
+                          mut fields: Vec<Span>, depth: u64 = 0) {
+    let i = start
+    while i < end {
+        let stop = projection_item_end(t, i, end, dialect)
+        let limit = query_order_expr_end(t, i, stop)
+        let open = limit
+        if groups && dialect == "bigquery" && depth < EXPR_MAX_DEPTH {
+            if i + 2 < limit && t[i].word("GROUPING") && t[i + 1].word("SETS") { open = i + 2 }
+            else if t[i].upper is "ROLLUP" | "CUBE" { open = i + 1 }
+            else if depth > 0 || i + 2 == limit { open = i }
+        }
+        if open < limit && t[open].text == "(" && matching_paren(t, open) == limit - 1 {
+            query_pipe_fields(t, open + 1, limit - 1, dialect, true, mut fields, depth + 1)
+        } else if i < limit { fields.push(Span { start: i, end: limit }) }
+        i = stop + 1
+    }
+}
+
+// The same grammar separates aggregate expressions from grouping keys
+// for both lineage and completion, including GROUP AND ORDER BY.
+priv fn query_pipe_group_ranges(tokens: Vec<Token>, stage: Span, dialect: str) -> Option<(Span, Span)> {
+    let first = stage.start + 1
+    let p = ValParser { t: tokens.view_of()[..stage.end], i: first, sql: "", dialect }
+    if p.dialect == "bigquery" {
+        if (try val_bigquery_modifier(mut p)).is_err() { return .None }
+        first = p.i
+    }
+    if val_key(p) != "GROUP" {
+        if dialect_family(p.dialect) == "databricks" {
+            if (try val_spark_pipe_items(mut p, false)).is_err() { return .None }
+        } else if (try val_pipe_aggregates(mut p)).is_err() { return .None }
+    }
+    let stop = p.i
+    if val_take(mut p, "GROUP") {
+        p.i = query_after_hint(tokens, p.i, stage.end, p.dialect)
+        let _ = val_pair(mut p, "AND", "ORDER")
+        let _ = val_take(mut p, "BY")
+    }
+    .Some((Span { start: first, end: stop }, Span { start: p.i, end: stage.end }))
+}
+
+priv fn query_pipe_group(mut ctx: Context, tokens: Vec<Token>, stage: Span, publish: bool, sink: Option<str>,
+                         hidden: Set<str>, mut slots: Vec<(u64, str)>) {
+    let .Some((aggregates, keys)) = query_pipe_group_ranges(tokens, stage, ctx.reg.dialect) else { return }
+    if ctx.reg.dialect == "bigquery" {
+        query_clause_queries(mut ctx, tokens, QueryRange { start: stage.start + 1, end: aggregates.start }, sink)
+        if aggregates.end < keys.start {
+            query_clause_queries(mut ctx, tokens, QueryRange { start: aggregates.end + 1, end: keys.start }, sink)
+        }
+    }
+    // Grouping keys precede aggregate results in the pipe output.
+    let pending: Vec<(str, Vec<ColumnRef>)> = []
+    for range in [keys, aggregates] {
+        let fields: Vec<Span> = []
+        query_pipe_fields(tokens, range.start, range.end, ctx.reg.dialect, range.start > aggregates.end, mut fields)
+        let seen: Set<str> = []
+        for field in fields {
+            let i = field.start
+            let limit = field.end
+            let item = projection_item(tokens, i, limit, ctx.reg.dialect)
+            if publish && !query_pipe_hidden(ctx, tokens, item, 0, hidden, mut slots) {
+                let groups: Set<str> = []
+                if i > aggregates.end {
+                    let key = projection_group_key(ctx.reg, tokens, item.start, item.end)
+                    if item.alias.is_none() && !seen.insert(key.clone()) { continue }
+                    let _ = groups.insert(key)
+                }
+                let columns = analyze_projection_grouped(mut ctx, tokens, i, limit, groups, sink)
+                ctx.query_columns.append_move(move columns)
+            }
+            query_pipe_bind_range(mut ctx, tokens, i, limit, publish, mut pending)
+        }
+    }
+    for (name, sources) in move pending { column_bind_alias(mut ctx, .None, name, move sources) }
+}

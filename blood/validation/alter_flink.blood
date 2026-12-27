@@ -1,0 +1,110 @@
+namespace flowscope
+
+priv fn val_flink_partition(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "PARTITION")?
+    val_need(mut p, "(")?
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        if val_kind(p, "string") || (val_key(p) is "TRUE" | "FALSE" | "NULL") { p.i += 1 }
+        else if val_key(p) is "DATE" | "TIME" | "TIMESTAMP" {
+            p.i += 1
+            val_comment_value(mut p)?
+        } else {
+            if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+            if !val_kind(p, "number") { fail val_expected(p, "partition value") }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_flink_alter_table(mut p: ValParser, materialized: bool) fails { ValError } {
+    if materialized {
+        if val_take(mut p, "SUSPEND") { return }
+        if val_take(mut p, "RESUME") {
+            if val_take(mut p, "WITH") { val_flink_options(mut p)? }
+            return
+        }
+        if val_take(mut p, "REFRESH") {
+            if val_matches(p, "PARTITION") { val_flink_partition(mut p)? }
+            return
+        }
+        if val_key(p) is "AS" | "START_MODE" {
+            if val_matches(p, "START_MODE") { val_flink_refresh_option(mut p)? }
+            val_need(mut p, "AS")?
+            val_query(mut p)?
+            return
+        }
+    }
+    if val_take(mut p, "SET") {
+        if materialized && !val_matches(p, "(") { val_flink_refresh_option(mut p)? }
+        else { val_flink_options(mut p)? }
+    } else if val_take(mut p, "RESET") { val_flink_options(mut p, true)? }
+    else if val_take(mut p, "RENAME") {
+        if !materialized && !val_matches(p, "TO") { val_name(mut p)? }
+        val_need(mut p, "TO")?
+        val_name(mut p)?
+    } else if val_key(p) is "ADD" | "MODIFY" {
+        let add = val_matches(p, "ADD")
+        p.i += 1
+        if !materialized && add && (val_key(p) is "IF" | "PARTITION") {
+            val_if_not_exists(mut p)
+            loop {
+                val_flink_partition(mut p)?
+                if val_take(mut p, "WITH") { val_flink_options(mut p)? }
+                if !val_matches(p, "PARTITION") { break }
+            }
+        } else if val_take(mut p, "DISTRIBUTION") { val_flink_distribution(mut p)? }
+        else if val_matches(p, "(") { val_flink_columns(mut p, true)? }
+        else { val_flink_element(mut p, true)? }
+    } else if val_take(mut p, "DROP") {
+        if !materialized && (val_matches(p, "PARTITION") ||
+            (val_matches(p, "IF") && val_at(p.t, p.i + 2) == "PARTITION")) {
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_flink_partition(mut p)?
+            while val_take(mut p, ",") { val_flink_partition(mut p)? }
+        } else if val_take(mut p, "PRIMARY") { val_need(mut p, "KEY")? }
+        else if val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
+        else if val_take(mut p, "WATERMARK") || val_take(mut p, "DISTRIBUTION") { return }
+        else if val_matches(p, "(") { val_names(mut p)? }
+        else {
+            if !materialized {
+                let _ = val_take(mut p, "COLUMN")
+                let _ = val_pair(mut p, "IF", "EXISTS")
+            }
+            val_name(mut p)?
+        }
+    } else { fail val_expected(p, "ALTER TABLE action") }
+}
+
+priv fn val_flink_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "MATERIALIZED", "TABLE") {
+        val_name(mut p)?
+        val_flink_alter_table(mut p, true)?
+        return true
+    }
+    if val_take(mut p, "TEMPORARY") {
+        let _ = val_take(mut p, "SYSTEM")
+        if !val_matches(p, "FUNCTION") { fail val_expected(p, "FUNCTION") }
+    }
+    let kind = val_key(p).to_owned()
+    if !(kind is "CATALOG" | "DATABASE" | "TABLE" | "MODEL" | "CONNECTION" | "VIEW" | "FUNCTION") { return false }
+    p.i += 1
+    if kind is "TABLE" | "MODEL" | "CONNECTION" | "FUNCTION" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if kind == "CATALOG" { val_ident(mut p)? } else { val_name(mut p)? }
+    if kind == "FUNCTION" { val_flink_function(mut p, true)? }
+    else if kind == "TABLE" { val_flink_alter_table(mut p, false)? }
+    else if (kind is "MODEL" | "CONNECTION" | "VIEW") && val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+    else if kind == "VIEW" {
+        val_need(mut p, "AS")?
+        val_query(mut p)?
+    } else if kind == "CATALOG" && val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    else if kind != "DATABASE" && val_take(mut p, "RESET") { val_flink_options(mut p, true)? }
+    else {
+        val_need(mut p, "SET")?
+        val_flink_options(mut p)?
+    }
+    true
+}

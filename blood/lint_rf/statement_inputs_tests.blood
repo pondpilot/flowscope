@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "Athena UNLOAD and Exasol EXPORT isolate the source query from output options" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (dialect, sql) in [
+        ("athena", "UNLOAD (SELECT id FROM src) TO 's3://bucket/data/' WITH (format='CSV')"),
+        ("athena", "PREPARE q FROM UNLOAD (SELECT id FROM src) TO 's3://bucket/data/'"),
+        ("exasol", "EXPORT (SELECT id FROM src) INTO CSV AT conn FILE 't.csv'"),
+    ] {
+        let findings = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert findings.len() == 1 && rf_test_fix(sql, findings, "LINT_RF_003") == sql.replace("SELECT id", "SELECT src.id")
+        let alias = sql.replace("FROM src", "FROM src s")
+        assert lint_test_findings(alias, dialect, "LINT_AL_001")?.len() == 1
+        assert lint_test_findings(alias, dialect, "LINT_AL_005")?.len() == 1
+    }
+    rf_write_names("EXPORT (SELECT k FROM src) INTO EXA AT conn TABLE db.dst", "exasol", "k src conn db dst")?
+    rf_write_names("EXPORT app.src(id) INTO SCRIPT my_script WITH par='x'", "exasol", "app src id my_script")?
+    rf_write_names("IMPORT INTO (id INT, label VARCHAR(256)) FROM CSV AT conn FILE 'file.csv'", "exasol", "id label conn")?
+    rf_write_names("IMPORT INTO (LIKE app.t) FROM EXA AT 'localhost' TABLE other(id)", "exasol", "app t other id")?
+    rf_write_names("SELECT k FROM (IMPORT FROM CSV AT conn FILE 'x.csv' ERRORS INTO logs.rejected) t",
+        "exasol", "k conn logs rejected t")?
+}
+
+test "Queries in MySQL variable assignments and DO expressions have separate scopes" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for d in ["mysql", "mariadb"] {
+        let sql = "SET @id = (SELECT k FROM src), @last = (SELECT MAX(k) FROM other)"
+        let issues = lint_test_findings(sql, d, "LINT_RF_003", cfg)?
+        assert issues.len() == 2
+        let result = rf_test_fix(sql, issues, "LINT_RF_003")
+        assert result == "SET @id = (SELECT src.k FROM src), @last = (SELECT MAX(other.k) FROM other)"
+        let nested = "DO (SELECT k FROM src a)"
+        assert lint_test_findings(nested, d, "LINT_AL_005")?.len() == 1
+        rf_write_names(sql, d, "k src k other")?
+        assert lint_test_findings("SET @q = 'SELECT k FROM src'", d, "LINT_RF_003", cfg)?.is_empty()
+    }
+}
+
+test "Flink writes and Snowflake alert clauses retain their query and output boundaries" {
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for (dialect, sql) in [
+        ("flink", "EXECUTE INSERT INTO dst SELECT k FROM src"),
+        ("flink", "ALTER MATERIALIZED TABLE mv AS SELECT k FROM src"),
+        ("snowflake", "CREATE SECURE INTERACTIVE MATERIALIZED VIEW v AS SELECT k FROM src"),
+        ("snowflake", "ALTER ALERT alert1 MODIFY CONDITION EXISTS (SELECT k FROM src)"),
+        ("snowflake", "ALTER ALERT alert1 MODIFY ACTION INSERT INTO dst SELECT k FROM src"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", mode)?
+        assert issues.len() == 1 && rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT k", "SELECT src.k")
+    }
+    let alert = "CREATE ALERT a WAREHOUSE = wh SCHEDULE = '60 MINUTE' IF (EXISTS (SELECT id FROM t)) THEN INSERT INTO dst SELECT k FROM u"
+    let clauses = lint_test_findings(alert, "snowflake", "LINT_RF_003", mode)?
+    assert clauses.len() == 2
+    rf_write_names(alert, "snowflake", "a wh id t dst k u")?
+}
+
+test "T-SQL procedure aliases are checked after a lint-only parameter declaration" {
+    let sql = "CREATE PROCEDURE dbo.demo (@bar BIT VARYING NULL = NULL OUTPUT, @foo TINYINT OUT) AS BEGIN IF @foo IS NULL BEGIN SELECT @bar, @foo; END; END;"
+    let issues = lint_test_findings(sql, "mssql", "LINT_AL_003")?
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: sql.find("SELECT @bar")? + 7, end: sql.find("SELECT @bar")? + 11 })
+}
+
+test "Spark anonymous source column lists and STREAM inputs are distinct from result qualifiers" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["sparksql", "databricks"] {
+        let mapped = "SELECT k FROM t AS (a,b)"
+        assert lint_test_findings(mapped, d, "LINT_RF_003", cfg)?.is_empty()
+        rf_write_names(mapped, d, "k t a b")?
+        rf_write_names("SELECT k FROM (VALUES (1, 2)) AS (a,b)", d, "k a b")?
+        assert lint_test_findings("SELECT k FROM VALUES (1, 2) (a,b)", d, "LINT_AL_001")?.is_empty()
+        assert lint_test_findings("SELECT k FROM (VALUES (1, 2)) (a,b)", d, "LINT_AL_001")?.len() == 1
+    }
+    let stream = "SELECT k FROM stream(live.raw)"
+    let issues = lint_test_findings(stream, "databricks", "LINT_RF_003", cfg)?
+    assert issues.len() == 1 && rf_test_fix(stream, issues, "LINT_RF_003") == "SELECT raw.k FROM stream(live.raw)"
+    rf_write_names(stream, "databricks", "k live raw")?
+    assert lint_test_findings(stream, "sparksql", "LINT_RF_001", cfg)?.len() == 1
+    assert lint_test_findings(stream, "sparksql", "LINT_RF_003", cfg)?.is_empty()
+}

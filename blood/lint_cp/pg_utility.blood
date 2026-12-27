@@ -1,0 +1,128 @@
+namespace flowscope
+
+// In EXPLAIN (COSTS TRUE), COSTS is an option, while in the query
+// itself f(costs true) can contain a user-defined typed literal.
+priv fn cp_pg_explain(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect, i: 1 }
+    words.insert(t[0].start, .Keyword)
+    if val_key(p) == "(" && !(val_next(p) is "SELECT" | "TABLE" | "WITH" | "(") &&
+        !(val_next(p) == "VALUES" && val_at(t, 3) == "(") {
+        let end = cp_group_end(t, p.i)
+        if end == p.i { return }
+        for i in p.i + 1..end {
+            if t[i].kind != "word" || t[i].depth != t[p.i].depth + 1 { continue }
+            let literal = t[i].upper is "TRUE" | "FALSE"
+            words.insert(t[i].start, if literal { .Literal } else { .Keyword })
+        }
+        p.i = end
+    } else {
+        if !val_take(mut p, "ANALYZE") { let _ = val_take(mut p, "ANALYSE") }
+        let _ = val_take(mut p, "VERBOSE")
+        cp_mark_words(t[1..p.i], .Keyword, mut words)
+    }
+    if val_pg_preparable(val_key(p)) { cp_query_names(t[p.i..], dialect, mut words) }
+}
+
+// Maintenance commands share an option grammar. VACUUM uses naked
+// identifiers for ON, OFF and AUTO. REINDEX takes a tablespace name.
+priv fn cp_pg_maintenance(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let command: PgMaintenance = match t[0].upper {
+        "CLUSTER" => .Cluster,
+        "REINDEX" => .Reindex,
+        "VACUUM" => .Vacuum,
+        _ => .Analyze,
+    }
+    let p = ValParser { t, sql: "", dialect, i: 1, lint_extensions: true }
+    words.insert(t[0].start, .Keyword)
+    let grouped = val_take(mut p, "(")
+    if grouped || command == .Analyze {
+        loop {
+            if !grouped && !val_pg_analyze_option(p) { break }
+            let start = p.i
+            if (try val_pg_maintenance_option(mut p, command, grouped)).is_err() {
+                p.i = start
+                break
+            }
+            words.insert(t[start].start, .Keyword)
+            if p.i > start + 1 && t[start + 1].kind == "word" {
+                let literal = t[start + 1].upper is "TRUE" | "FALSE"
+                let name = command == .Vacuum || t[start].word("TABLESPACE")
+                words.insert(t[start + 1].start, if literal { .Literal } else if name { .Identifier } else { .Keyword })
+            }
+            if grouped && !val_take(mut p, ",") { break }
+        }
+        if grouped && !val_take(mut p, ")") { return }
+    } else if command == .Vacuum {
+        while val_key(p) is "FULL" | "FREEZE" | "VERBOSE" | "ANALYZE" | "ANALYSE" {
+            words.insert(t[p.i].start, .Keyword)
+            p.i += 1
+        }
+    }
+    if command == .Reindex {
+        if !(val_key(p) is "INDEX" | "TABLE" | "DATABASE" | "SCHEMA" | "SYSTEM") { return }
+        let kind = p.i
+        p.i += 1
+        let _ = val_take(mut p, "CONCURRENTLY")
+        cp_mark_words(t[kind..p.i], .Keyword, mut words)
+        let _ = cp_object_name(t, p.i, .Identifier, mut words)
+        return
+    }
+    if command == .Cluster {
+        if !grouped && val_take(mut p, "VERBOSE") { words.insert(t[p.i - 1].start, .Keyword) }
+        p.i = cp_object_name(t, p.i, .Identifier, mut words)
+        if val_key(p) is "ON" | "USING" {
+            words.insert(t[p.i].start, .Keyword)
+            let _ = cp_object_name(t, p.i + 1, .Identifier, mut words)
+        }
+        return
+    }
+    if dialect == "greenplum" && command == .Analyze && val_take(mut p, "ROOTPARTITION") {
+        words.insert(t[p.i - 1].start, .Keyword)
+        if val_key(p) == "ALL" { words.insert(t[p.i].start, .Keyword); return }
+    }
+    while p.i < t.len() {
+        let only = val_take(mut p, "ONLY")
+        if only { words.insert(t[p.i - 1].start, .Keyword) }
+        let wrapped = only && val_take(mut p, "(")
+        p.i = cp_object_name(t, p.i, .Identifier, mut words)
+        if wrapped && !val_take(mut p, ")") { return }
+        let _ = val_take(mut p, "*")
+        if val_key(p) == "(" {
+            let end = cp_group_end(t, p.i)
+            cp_mark_words(t[p.i..end], .Identifier, mut words)
+            p.i = end
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn cp_pg_security_label(t: [Token], mut words: Map<u64, CpWord>) {
+    let i: u64 = 2
+    cp_mark_words(t[..i], .Keyword, mut words)
+    if val_at(t, i) == "FOR" {
+        words.insert(t[i].start, .Keyword)
+        i = cp_object_name(t, i + 1, .Identifier, mut words)
+    }
+    if val_at(t, i) != "ON" || i + 1 >= t.len() { return }
+    let kind = val_at(t, i + 1)
+    let routine = kind is "FUNCTION" | "PROCEDURE" | "AGGREGATE" | "ROUTINE"
+    let start = if (kind is "LARGE" | "MATERIALIZED" | "FOREIGN" | "EVENT") && i + 2 < t.len() { i + 3 } else { i + 2 }
+    cp_mark_words(t[i..start], .Keyword, mut words)
+    i = cp_object_name(t, start, if routine { .Function } else { .Identifier }, mut words)
+    if routine { i = cp_signature(t, i, "postgres", mut words) }
+    if val_at(t, i) == "IS" && val_at(t, i + 1) == "NULL" { words.insert(t[i + 1].start, .Keyword) }
+}
+
+priv fn cp_pg_import_schema(t: [Token], mut words: Map<u64, CpWord>) {
+    for i in 2..t.len() {
+        if t[i].depth != 0 || t[i].kind != "word" { continue }
+        let key = t[i].upper
+        if key is "SCHEMA" | "SERVER" | "INTO" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if (key is "TO" | "EXCEPT" | "OPTIONS") && val_at(t, i + 1) == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Protected, mut words)
+        }
+    }
+}

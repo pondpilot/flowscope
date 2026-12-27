@@ -1,0 +1,255 @@
+namespace flowscope
+
+priv struct CompletionStar {
+    priv excluded: Set<str> = []
+    priv renamed: Map<str, str> = []
+    priv positions: u64 = 0
+    priv duck: Option<DuckStarOptions> = .None
+    priv qualified: bool = false
+    priv replaced: Set<u64> = []
+}
+
+/// The parser has already checked wildcard syntax. Only exclusions and
+/// renames affect which names can be referenced through the outer relation.
+priv fn completion_star_options(tokens: Vec<Token>, start: u64, end: u64, reg: Registry) -> CompletionStar {
+    let positional = reg.dialect is "sparksql" | "postgres" | "duckdb"
+    let options = CompletionStar { positions: if positional { tokens.len() } else { 0 } }
+    if start >= end { return options }
+    if reg.dialect == "duckdb" {
+        let item = projection_item(tokens, start, end, reg.dialect)
+        if item.wildcard {
+            let duck = projection_duck_options(tokens, item, end)
+            options.qualified = duck.qualifier.is_some()
+            options.duck = .Some(move duck)
+        }
+        return options
+    }
+    let i = start
+    while i + 1 < end {
+        let token = tokens[i]
+        i += 1
+        if token.depth != tokens[start].depth { continue }
+        if token.word("FROM") { break }
+        let rename = token.word("RENAME")
+        if !rename && !(token.upper is "EXCEPT" | "EXCLUDE") { continue }
+        let group = tokens[i].text == "("
+        if group { i += 1 }
+        while i < end && tokens[i].ident() {
+            let key = normalize_identifier(reg, unquote(tokens[i].text))
+            i += 1
+            if rename && i + 1 < end && tokens[i].word("AS") {
+                options.renamed.insert(key, unquote(tokens[i + 1].text))
+                i += 2
+            } else { let _ = options.excluded.insert(key) }
+            if !group || i >= end || tokens[i].text != "," { break }
+            i += 1
+        }
+    }
+    options
+}
+
+priv fn completion_star_column(
+    name: str, data_type: Option<str>, owner: str, mut options: CompletionStar, reg: Registry,
+    merged: CompletionJoinKeys, source: str, mut visible: Map<str, bool>, mut output: Vec<CompletionColumn>,
+) {
+    let key = rel_field_key(reg, name)
+    if options.excluded.contains(key) { return }
+    let label = options.renamed.lookup(key) ?? name.clone()
+    let replaced = false
+    if options.duck is .Some(duck) {
+        let .Some(result) = projection_duck_label(duck, name) else { return }
+        label = move result
+        if projection_duck_action(duck, source, name) is .Some(action) {
+            match action {
+                .Exclude => return,
+                .Rename(value) => if duck.alias.is_none() { label = value.clone() },
+                .Replace(expr, destination) => {
+                    if !options.replaced.insert(expr.start) { return }
+                    if destination is .Some(output_name) { label = output_name.clone() }
+                    replaced = true
+                },
+            }
+        }
+    }
+    // A positional list can distinguish repeated names. Once a projection
+    // exceeds any list in the statement, keep repeated stars bounded.
+    let normalized = rel_field_key(reg, label)
+    if visible.lookup(normalized) is .Some(unique) {
+        if options.positions > 0 {
+            if !options.qualified && !source.is_empty() && completion_merged(merged, source, key) { return }
+            if (!unique || reg.dialect == "duckdb") && output.len() >= options.positions { return }
+            if unique { visible.insert(normalized, false) }
+        } else { return }
+    } else { visible.insert(normalized, true) }
+    output.push(CompletionColumn {
+        name: label, table: .Some(owner.clone()), canonical_table: .Some(owner.clone()),
+        data_type: if replaced { .None } else { data_type.clone() },
+    })
+}
+
+/// Project only columns supplied by the wildcard's own FROM. A prior CTE
+/// participates just like a catalog table, so chains of SELECT * work without
+/// re-parsing each ancestor.
+priv fn completion_expand_stars(
+    tokens: Vec<Token>, start: u64, select: u64, end: u64, owner: str,
+    request: CompletionRequest, defs: CompletionDefinitions, mut columns: Vec<CompletionColumn>,
+) {
+    if !(columns.any { c => c.name == "*" || c.name.ends_with(".*.*") }) { return }
+    let indices: Vec<u64> = []
+    for i in start..end { indices.push(i) }
+    let oracle = CompletionOracleFields {}
+    let tables = completion_table_sources(tokens, defs.reg, mut oracle, indices)
+    let generated = completion_generated_fields(tokens, Span { start, end }, .None, defs.reg, tables)
+    let lists: Map<str, Vec<CompletionColumn>> = []
+    if rel_positional_dialect(defs.reg.dialect) {
+        completion_table_lists(tokens, Span { start, end }, request, defs.reg, tables, mut lists)
+    }
+    let merged = if (defs.reg.dialect is "postgres" | "duckdb") && tables.len() > 1 {
+        completion_join_keys(tokens, query_select_parts(tokens, select, end, defs.reg.dialect).source, tables, defs.reg)
+    } else { CompletionJoinKeys {} }
+    let bins = completion_spark_bins(tokens, Span { start, end }, request, defs)
+    let joined: Option<Vec<CompletionColumn>> = if request.dialect == "sparksql" && bins.is_none() && tables.len() > 1 &&
+        (columns.any { c => c.name == "*" }) {
+        let source = if start < select && tokens[start].word("FROM") {
+            Span { start: start + 1, end: select }
+        } else {
+            let range = query_select_parts(tokens, select, end, request.dialect).source
+            Span { start: range.start, end: range.end }
+        }
+        .Some(completion_spark_group(tokens, source, request, defs, tables))
+    } else { .None }
+    // Each DuckDB star can expose every position, including fields from
+    // a wide catalog table repeated by a self-join. Bound recursive CTE
+    // expansion by the input size without truncating a single wide join.
+    let positions = tokens.len()
+    if request.dialect == "duckdb" && request.schema is .Some(schema) {
+        for table in schema.tables { positions = std.num.max(positions, tokens.len() * table.columns.len()) }
+    }
+    let output: Vec<CompletionColumn> = []
+    let visible: Map<str, bool> = []
+    let next = query_projection_start(tokens, select + 1, end, defs.reg.dialect)
+    let limit = if request.dialect == "duckdb" {
+        query_select_parts(tokens, select, end, defs.reg.dialect).projection.end
+    } else { end }
+    let remaining: u64 = 0
+    for column in move std.mem.take(mut columns) {
+        if remaining > 0 {
+            remaining -= 1
+            output.push(column)
+            continue
+        }
+        let first = next
+        next = projection_item_end(tokens, first, limit, defs.reg.dialect) + 1
+        // One multi-alias produces several columns but advances a single
+        // SELECT item. Keep the following star's EXCEPT list aligned.
+        if defs.reg.dialect == "sparksql" && first + 1 < next && next <= end &&
+            tokens[next - 2].text == ")" && projection_item(tokens, first, next - 1, "sparksql").aliases is .Some(list) {
+            let labels = projection_spark_labels(tokens, list)
+            for name in labels { if !name.is_empty() { remaining += 1 } }
+            if remaining > 0 { remaining -= 1 }
+            output.push(column)
+            continue
+        }
+        let bare = column.name == "*"
+        if !bare && !column.name.ends_with(".*.*") {
+            output.push(column)
+            continue
+        }
+        let options = completion_star_options(tokens, first, next - 1, defs.reg)
+        if request.dialect == "duckdb" { options.positions = positions }
+        if bare && joined is .Some(fields) {
+            for field in fields {
+                completion_star_column(field.name, field.data_type, owner, mut options, defs.reg, merged, "",
+                    mut visible, mut output)
+            }
+            continue
+        }
+        let key = if options.duck is .Some(duck) && duck.qualifier is .Some(name) {
+            bare = false
+            normalize_identifier(defs.reg, name)
+        } else if bare { "" } else {
+            normalize_identifier(defs.reg, column.name[..column.name.len() - 4].clone())
+        }
+        if bins is .Some(rows) {
+            let fields = if bare { rows.star.view_of() } else { rows.fields.view_of() }
+            for field in fields {
+                if !bare && !items_matches(defs.reg, field.table, key) { continue }
+                completion_star_column(field.name, field.data_type, owner, mut options, defs.reg, merged, "",
+                    mut visible, mut output)
+            }
+            continue
+        }
+        let matched = false
+        for i in 0..tables.len() {
+            if bare && i > 0 && tokens[select].word("RETURNING") { break }
+            let table = tables[i]
+            // Oracle keeps the decoded alias for display, while a quoted
+            // star qualifier retains its exact case during normalization.
+            if !bare && completion_binding(table, defs.reg) != key &&
+                !(request.dialect == "oracle" && table.alias is .Some(alias) && alias == key) { continue }
+            let label = if bare || request.dialect == "duckdb" {
+                normalize_identifier(defs.reg, table.alias ?? table.name.clone())
+            } else { "" }
+            if bare && request.dialect == "sparksql" && generated.get_view(i) is .Some(fields) {
+                for field in fields.view_of() {
+                    completion_star_column(field.name, field.data_type, owner, mut options, defs.reg, merged, label,
+                        mut visible, mut output)
+                }
+            }
+            if oracle.generated.get_view(i) is .Some(fields) {
+                matched = true
+                for field in fields.view_of() {
+                    completion_star_column(field.name, field.data_type, owner, mut options, defs.reg, merged, label,
+                        mut visible, mut output)
+                }
+                continue
+            }
+            let document: Option<view str> = if bare { oracle.documents.get_view(i) } else { .None }
+            let source = if table.name.is_empty() && (table.alias.is_some() || request.dialect is "sparksql" | "flink") {
+                defs.derived.get_view(normalize_identifier(defs.reg, table.alias ?? ""))
+            } else { defs.ctes.get_view(normalize_identifier(defs.reg, table.name)) }
+            let labels = lists.get_view(completion_binding(table, defs.reg))
+            // A FROM reference list has its own naming boundary before
+            // star options and any positional list on the enclosing CTE.
+            let used: Map<str, u64> = []
+            let unique = request.dialect == "duckdb" && labels.is_some()
+            if source is .Some(projected) {
+                matched = true
+                if labels is .Some(names) && !rel_alias_width(defs.reg.dialect, names.len(), projected.columns.len()) { continue }
+                for j in 0..projected.columns.len() {
+                    let c = projected.columns[j]
+                    let name = if labels is .Some(names) && j < names.len() { names[j].name.clone() } else { c.name.clone() }
+                    if document is .Some(doc) && normalize_identifier(defs.reg, name) == doc { continue }
+                    if unique { name = rel_duck_unique(mut used, name) }
+                    completion_star_column(name, c.data_type, owner, mut options, defs.reg, merged, label, mut visible, mut output)
+                }
+            } else if defs.reg.tables.get_view(table.canonical) is .Some(entry) {
+                matched = true
+                if labels is .Some(names) && !rel_alias_width(defs.reg.dialect, names.len(), entry.columns.len()) { continue }
+                for j in 0..entry.columns.len() {
+                    let c = entry.columns[j]
+                    let name = if labels is .Some(names) && j < names.len() { names[j].name.clone() } else { c.name.clone() }
+                    if document is .Some(doc) && normalize_identifier(defs.reg, name) == doc { continue }
+                    if unique { name = rel_duck_unique(mut used, name) }
+                    completion_star_column(name, c.data_type, owner, mut options, defs.reg, merged, label, mut visible, mut output)
+                }
+            } else if labels is .Some(names) {
+                matched = true
+                for c in names.view_of() {
+                    let name = if unique { rel_duck_unique(mut used, c.name) } else { c.name.clone() }
+                    completion_star_column(name, .None, owner, mut options, defs.reg, merged, label, mut visible, mut output)
+                }
+            }
+            if ((request.dialect is "snowflake" | "flink") || bare && (request.dialect is "bigquery" | "redshift")) &&
+                generated.get_view(i) is .Some(fields) {
+                matched = true
+                for field in fields.view_of() {
+                    completion_star_column(field.name, field.data_type, owner, mut options, defs.reg, merged, label,
+                        mut visible, mut output)
+                }
+            }
+        }
+        if !bare && !matched { output.push(column) }
+    }
+    columns = move output
+}

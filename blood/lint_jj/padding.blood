@@ -1,15 +1,67 @@
 namespace flowscope
 
-/// JJ01 reports once for the original document and fixes every eligible tag,
-/// including tags in SQL strings and comments.
+/// Without a template source map, retain the document-level fallback for
+/// unrendered SQL, including tags inside SQL strings and comments.
 pub fn lint_jj(doc: LintInput, mut issues: Vec<Issue>) {
-    if !doc.sql.contains("{") && !doc.sql.contains("}") { return }
-    // Rust scans the two kinds independently. An expression inside a
-    // statement can therefore produce overlapping edit ranges.
+    if !doc.sql.contains("{{") && !doc.sql.contains("{%") && !doc.sql.contains("{#") { return }
+    // A legacy document finding can include several edits. Hide literal
+    // data from the scan itself so it cannot absorb an unrelated SQL tag.
+    let ranges = lint_script_ranges(doc.sql, doc.dialect, doc.tokens, doc.spans)
+    if !doc.is_templated && (dialect_family(doc.dialect) == "postgres" || doc.dialect == "generic") {
+        jj_array_literals(doc, mut ranges)
+    }
+    if ranges.is_empty() { jj_document(doc, mut issues); return }
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    let masked = ""
+    let cursor: u64 = 0
+    for range in ranges {
+        if range.end <= cursor || range.end > doc.sql.len() { continue }
+        let start = std.num.max(cursor, range.start)
+        masked.push(doc.sql[cursor..start])
+        let literal = doc.sql[start..range.end].clone()
+        masked.push(literal.replace("{", " ").replace("}", " "))
+        cursor = range.end
+    }
+    masked.push(doc.sql[cursor..])
+    let source = doc.clone()
+    source.sql = move masked
+    jj_document(source, mut issues)
+}
+
+// Adjacent braces in a typed PostgreSQL array are dimension boundaries.
+// An explicit Jinja templater already knows which expressions are active.
+priv fn jj_array_literals(doc: LintInput, mut ranges: Vec<Span>) {
+    for i in 0..doc.tokens.len() {
+        let token = doc.tokens[i]
+        if token.kind != "string" || !token.text.ends_with("}}'") ||
+            !(token.text.starts_with("'{{") || token.text.contains("]={{")) { continue }
+        if i + 2 >= doc.tokens.len() || !(doc.tokens[i + 1].upper is "::" | "AS") { continue }
+        let end = fmt_type_end(doc.tokens, i + 2, doc.tokens.len(), doc.dialect)
+        if end > i + 2 && doc.tokens[end - 1].text == "]" { ranges.push(token.span()) }
+    }
+}
+
+priv fn jj_document(doc: LintInput, mut issues: Vec<Issue>) {
     let edits: Vec<IssuePatchEdit> = []
-    jj_tag_edits(doc.sql, "{{", "}}", mut edits)
-    jj_tag_edits(doc.sql, "{%", "%}", mut edits)
-    edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
+    if doc.sql.contains("{{") || doc.sql.contains("{%") {
+        // Even in a SQL string a quoted delimiter or a raw block is
+        // literal data. Parse complete tags without evaluating the template.
+        if (try tmpl_parse(doc.sql, .None, true)) is .Ok(program) {
+            for tag in program.tags {
+                let span = tag.source
+                if jj_format_tag(doc.sql[span.start..span.end]) is .Some(replacement) {
+                    edits.push(IssuePatchEdit { span, replacement })
+                }
+            }
+            if edits.is_empty() { return }
+        } else {
+            // Incomplete fragments can still provide independent expression
+            // and statement edits. The fix planner rejects overlapping moves.
+            jj_tag_edits(doc.sql, "{{", "}}", mut edits)
+            jj_tag_edits(doc.sql, "{%", "%}", mut edits)
+            edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
+        }
+    }
 
     let span = jj_violation(doc) ?? {
         if edits.is_empty() { return }
@@ -85,9 +137,14 @@ priv fn jj_trim(text: str) -> view str {
 
 priv fn jj_padded(open: str, inner: str, close: str) -> str {
     let text = jj_trim(inner)
-    let first: u64 = if !text.is_empty() && jj_marker(text.byte(0)) { 1 } else { 0 }
+    // A leading sign belongs to the expression unless it touches the
+    // opening delimiter. A detached trailing sign cannot end an expression,
+    // so keep the fallback's normalization of malformed marker pairs.
     let last = text.len()
-    if last > first && jj_marker(text.byte(last - 1)) { last -= 1 }
+    let closing = last > 0 && jj_marker(text.byte(last - 1))
+    let detached = closing && !jj_marker(inner.byte(inner.len() - 1))
+    let first: u64 = if last > 0 && jj_marker(text.byte(0)) && (jj_marker(inner.byte(0)) || detached) { 1 } else { 0 }
+    if last > first && closing { last -= 1 }
     let content = jj_trim(text[first..last])
     "$open${text[..first]} $content ${text[last..]}$close"
 }

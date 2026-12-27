@@ -1,0 +1,65 @@
+namespace flowscope
+
+test "Spark SQLConf accepts raw values and contiguous dotted and numeric keys" {
+    for sql in [
+        "SET; SET -v; SET spark.sql.3; RESET; RESET 1.2.key; RESET 1:2:key",
+        "SET spark:sql:key = va l u e; SET 1.2.key=; SET var=3; SET session.var1=5",
+        "SET 5=6; SET x=a=b; SET x=+; SET k=; SET k==; SET x=foo, bar",
+        "SET `some key`=a b; SET `a b`=`abc;def`; RESET `a b`",
+        "SET spark.sql.defaultPath = this is not a path",
+        "SET my_path = /a/b/*; SELECT 1; SET path=s3a://bucket/data",
+        "SET k=SELECT x FROM src; SELECT 2; SET v=unclosed (",
+        "EXPLAIN FORMATTED SET spark.sql.3=hello world",
+    ] { check_utility(sql, "sparksql")? }
+    for sql in [
+        "SET -V", "SET - v", "SET -v=x", "RESET -v", "SET key TO 1", "RESET a.b=2",
+        "SET spark .sql.key=value", "SET spark.sql. key=1", "RESET spark. sql.key",
+        "SET key /* comment */ = value", "SET foo-bar=1", "SET foo/abc=1", "SET 'k'=2",
+        "SET ROLE user", "SET SESSION x=2", "SET key='a;b'", "SET =value",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+}
+
+test "Spark SET PATH distinguishes schema references from raw configuration" {
+    for sql in [
+        "SET PATH = spark_catalog.default, system.builtin, DEFAULT_PATH, CURRENT_DATABASE",
+        "SET PATH = SYSTEM_PATH, CURRENT_SCHEMA, PATH, c.db.s",
+        "SET PATH = IDENTIFIER('catalog.schema'), `spark_catalog`.`schema`",
+        "SET PATH = 's3://datasets/path'; SET PATH = /a/*",
+        "SET CATALOG test-test; SET CATALOG :c; SET CATALOG 'a b c'; SET CATALOG=foo",
+    ] { check_utility(sql, "sparksql")? }
+    for value in ["my_schema", "`cat.schema`", "c.db, bad", "IDENTIFIER('schema')"] {
+        check_val_error("SET PATH = $value", "sparksql", "a catalog-qualified schema")
+    }
+    check_val_error("SET PATH = IDENTIFIER(:x)", "sparksql", "a literal identifier")
+}
+
+test "Spark script assignments, SET VAR and unqualified configuration use distinct grammars" {
+    for sql in [
+        "SET VAR IDENTIFIER('my_var') = 'value', session.x = (SELECT 1)",
+        "SET VARIABLE (a.b,c) = (SELECT 1,2); SET VAR (x) == (VALUES (1))",
+        "BEGIN SET x=1, y=2; SET (x,y)=(SELECT 1,2); SET var=3; SET CATALOG c; END",
+        "EXPLAIN SET VAR x=1; EXPLAIN RESET spark.sql.3",
+    ] { check_utility(sql, "sparksql")? }
+    for sql in [
+        "SET VAR x=", "SET VAR x=SELECT 1", "SET VARIABLE x=WITH c AS (SELECT 1) SELECT * FROM c",
+        "SET VAR IDENTIFIER(:x)=3", "SET VAR (x,y)=(1,2)", "SET (x,y)=(SELECT 1,2)",
+        "SET VAR (x)=(UPDATE t SET x=1)", "BEGIN SET VAR x=1; END", "BEGIN RESET x; END",
+        "BEGIN SET x=raw words; END", "BEGIN SET x=; END", "BEGIN SET TIME ZONE LOCAL; END",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+}
+
+test "Spark time zones require literal strings or offsets in whole seconds within 18 hours" {
+    for zone in [
+        "LOCAL", "'Asia/Shanghai'", "R'America/Los_Angeles'", "INTERVAL -18 HOURS",
+        "INTERVAL '18:00:00' HOUR TO SECOND", "INTERVAL '-1080:00' MINUTE TO SECOND",
+        "INTERVAL '0 01:01' DAY TO MINUTE", "INTERVAL 10 HOURS 1000 MILLISECONDS",
+        "INTERVAL 19 HOURS -60 MINUTES", "INTERVAL 1 YEAR -12 MONTHS 1 HOUR",
+    ] { check_utility("SET TIME ZONE $zone", "sparksql")? }
+    for zone in [
+        "UTC", "TO LOCAL", "LOCAL + 1", "INTERVAL '1 hour'", "INTERVAL 3 DAYS",
+        "INTERVAL 24 HOURS", "INTERVAL 1 DAY -24 HOURS", "INTERVAL 1 YEAR",
+        "INTERVAL -18 HOURS -1 SECOND", "INTERVAL 10 HOURS 1 MILLISECOND",
+        "INTERVAL '19:40:32' HOUR TO SECOND", "INTERVAL '01:10:20.001' HOUR TO SECOND",
+    ] { assert (try check_utility("SET TIME ZONE $zone", "sparksql")).is_err() }
+    check_utility("SELECT INTERVAL 24 HOURS, INTERVAL '19:40:32' HOUR TO SECOND, INTERVAL '1 hour'", "sparksql")?
+}

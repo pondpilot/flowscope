@@ -1,0 +1,37 @@
+namespace flowscope
+
+test "Spark write options accept literal properties and keep key spelling significant" {
+    for options in [
+        "p.a=1, p.A=2", "'split-size' 128, compression 'gz', flag=true", "x=.5, y=0., z=false",
+        "'key' 'value' 'part', 'a' 'b'='val'", "opt=r'raw', \"quoted name\"=\"value\"",
+        "IDENTIFIER(:name)=3, identifier('x')=4, x=5", "d.`k.v`=3, 7zip='yes'",
+    ] {
+        check_utility("INSERT INTO dst WITH ($options) (x) SELECT 1", "sparksql")?
+    }
+    for options in [
+        "x=1, x=2", "x=1, `x`=2", "x=1, 'x'=2", "a.b=1, a.`b`=2", "a.b=1, 'a.b'=2",
+        "identifier('a')=1, identifier( 'a' )=2", "'a' 'b'=1, ab=2",
+    ] {
+        check_val_error("INSERT INTO dst WITH ($options) SELECT 1", "sparksql", "Duplicate property key")
+    }
+}
+
+test "Spark property lists exclude expressions and require a value except when unsetting keys" {
+    let sql = "('first', a.b, `x.y`) SELECT 1"
+    let t = lex(sql, "sparksql")
+    let p = ValParser { t: t.view_of(), sql, dialect: "sparksql" }
+    val_spark_property_list(mut p, true)?
+    assert val_key(p) == "SELECT"
+    for body in ["(key 1)", "(key = 1)", "()", "(k,)", "(k,`k`)"] {
+        let keys = lex(body, "sparksql")
+        let unset = ValParser { t: keys.view_of(), sql: body, dialect: "sparksql" }
+        assert (try val_spark_property_list(mut unset, true)).is_err()
+    }
+    for options in [
+        "", "x", "a=1,b", "x=", "x=1,", "x=k", "x=NULL", "x=(1)", "x=f()", "x=1+2",
+        "x=(SELECT 1)", "x=:value", "x=?", "x=-1", "x=+1", "x=3.2BD", "x=1e2", "x=X'ff'",
+        "x.y..z=1", "a.'b'=2", "identifier('a' || 'b')=1", "identifier('x','y')=1", "identifier()=1",
+    ] {
+        assert (try check_utility("INSERT INTO dst WITH ($options) SELECT 1", "sparksql")).is_err()
+    }
+}

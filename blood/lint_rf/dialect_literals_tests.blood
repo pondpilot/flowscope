@@ -1,0 +1,152 @@
+namespace flowscope
+
+test "Spark properties distinguish keys from payloads and file paths" {
+    let special = "LINT_RF_005"
+    let quoting = "LINT_RF_006"
+    let create = r#"CREATE TABLE t USING csv OPTIONS ("key1" = "val-1", 'my.key'='abc', 'my-key'='val-2')"#
+    let options = rf_test(create, "sparksql", "{}")?
+    assert rf_test_count(options, special) == 1
+    assert rf_test_fix(create, options, quoting) == create.replace("\"key1\"", "key1")
+    let alter = "ALTER SCHEMA s SET DBPROPERTIES ('Edited-by'='John-Doe', 'last.editor'='jdoe')"
+    assert rf_test_count(rf_test(alter, "databricks", "{}")?, special) == 1
+    let unset = "ALTER TABLE t UNSET TBLPROPERTIES IF EXISTS ('winner')"
+    assert rf_test_fix(unset, rf_test(unset, "sparksql", "{}")?, quoting) == unset.replace("'winner'", "winner")
+    let path = "CREATE TABLE DELTA.`/delta/log` (a STRING)"
+    assert rf_test_count(rf_test(path, "sparksql", "{}")?, special) == 0
+    let query = "SELECT options('not-a-key', 'value') FROM t"
+    assert rf_test(query, "sparksql", "{}")?.is_empty()
+    let refresh = "REFRESH 'some-path'"
+    assert rf_test(refresh, "sparksql", "{}")?.is_empty()
+    assert rf_test_count(rf_test(refresh, "databricks", "{}")?, special) == 1
+}
+
+test "Spark names include grants, owner clauses, markers, pivot aliases and script output" {
+    for sql in [
+        "ALTER SCHEMA s SET OWNER TO `a@domain.org`",
+        "SHOW GRANTS `a@domain.org` ON SCHEMA s",
+        "SELECT :`batch name` FROM t",
+        "SELECT * FROM t UNPIVOT (x FOR y IN (z AS `z-name`))",
+    ] {
+        assert rf_test_count(rf_test(sql, "databricks", "{}")?, "LINT_RF_005") == 1
+    }
+    let pivot = "SELECT * FROM t PIVOT (sum(x) AS total, avg(x) AS avg FOR q IN (1 AS `x-y`))"
+    let checks = rf_test(pivot, "sparksql", "{}")?
+    assert rf_test_count(checks, "LINT_RF_004") == 1 && rf_test_count(checks, "LINT_RF_005") == 1
+    let script = "SELECT TRANSFORM(x, y) USING 'cat' FROM t"
+    assert al_test(script, "sparksql", "LINT_AL_002").is_empty()
+    assert rf_test(script, "sparksql", "{}")?.is_empty()
+    let lambda = "SELECT TRANSFORM(items, x -> x + 1) vals FROM t"
+    assert al_test(lambda, "sparksql", "LINT_AL_002").len() == 1
+}
+
+test "RF05 uses the dialect's quote normalization while RF06 preserves escapes" {
+    let sql = r#"SELECT """foo""", "fo""o" FROM t"#
+    for dialect in ["ansi", "snowflake", "mssql"] {
+        let issues = rf_test(sql, dialect, "{}")?
+        assert rf_test_count(issues, "LINT_RF_005") == 0
+        assert rf_test_fix(sql, issues, "LINT_RF_006") == sql
+    }
+    let pg = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(pg, "LINT_RF_005") == 2
+    assert rf_test_fix(sql, pg, "LINT_RF_006") == sql
+}
+
+test "Snowflake string-valued names keep their required delimiters" {
+    let special = "LINT_RF_005"
+    let quoting = "LINT_RF_006"
+    for sql in [
+        "SELECT * FROM IDENTIFIER('SRC')",
+        "CREATE TABLE IDENTIFIER('DEST_T') (id NUMBER)",
+        "SELECT IDENTIFIER('GET_VAL')()",
+        "USE SCHEMA IDENTIFIER('MY_SCHEMA')",
+    ] {
+        let issues = rf_test(sql, "snowflake", "{}")?
+        assert rf_test_count(issues, special) == 1 && rf_test_count(issues, quoting) == 1
+        assert rf_test_fix(sql, issues, quoting) == sql
+    }
+    let alias = "SELECT IDENTIFIER('ABC') AS val FROM t"
+    assert rf_test_count(rf_test(alias, "snowflake", "{}")?, special) == 0
+    assert rf_test(r"SELECT * FROM IDENTIFIER($tblname)", "snowflake", "{}")?.is_empty()
+    let external = "CREATE EXTERNAL FUNCTION fn(a STRING) RETURNS VARIANT COMMENT='ignore-me' API_INTEGRATION = my_api HEADERS = ('key' = 'VALUE_A') AS 'https://origin'"
+    let header = rf_test(external, "snowflake", "{}")?
+    assert rf_test_count(header, special) == 3
+    assert rf_test_fix(external, header, quoting) == external
+}
+
+test "Snowflake DEFINE queries, role names and constraint identifiers are parsed independently" {
+    let view = "DEFINE VIEW v AS SELECT a FROM t INNER JOIN u ON t.id=u.id"
+    assert rf_test_count(rf_test(view, "snowflake", "{}")?, "LINT_RF_002") == 1
+    let rename = r#"ALTER TABLE t RENAME CONSTRAINT "old name" TO "new name""#
+    assert rf_test_count(rf_test(rename, "snowflake", "{}")?, "LINT_RF_005") == 2
+    let drop = r#"ALTER TABLE t DROP CONSTRAINT "old name""#
+    assert rf_test_count(rf_test(drop, "oracle", "{}")?, "LINT_RF_005") == 1
+    assert rf_test_count(rf_test(drop, "postgres", "{}")?, "LINT_RF_005") == 0
+    let monitor = r#"CREATE RESOURCE MONITOR m WITH NOTIFY_USERS=(joe, "Jane Doe") END_TIMESTAMP='2038-01-01'"#
+    assert rf_test_count(rf_test(monitor, "snowflake", "{}")?, "LINT_RF_005") == 1
+}
+
+test "RF01 RF03 and RF06 distinguish typed literals from qualified and unqualified references" {
+    let options = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for (dialect, expr, schema) in [
+        ("ansi", "customtype TRUE", false), ("ansi", "ns.money(8,2) 123", true),
+        ("postgres", "accounting.money '42'", true), ("redshift", "SUPER '1'", false),
+        ("hive", "INTEGER -1", false), ("oracle", "INTEGER +1", false),
+        ("sqlite", "CURRENT_DATE 'tag'", false),
+    ] {
+        let sql = "SELECT $expr, qty FROM tab AS t"
+        let issues = rf_test(sql, dialect, options)?
+        assert rf_test_count(issues, "LINT_RF_001") == 0
+        assert rf_test_count(issues, "LINT_RF_003") == 1
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace(", qty", ", t.qty")
+        assert rf_test_count(issues, "LINT_RF_006") == (if schema { 4 } else { 3 })
+        assert al_test(sql, dialect, "LINT_AL_002").is_empty()
+        assert al_test(sql, dialect, "LINT_AL_003").len() == 1
+    }
+    for dialect in ["ansi", "hive", "oracle", "postgres"] {
+        let sql = "SELECT qty -1, price +2 FROM tab AS t"
+        let issues = rf_test(sql, dialect, options)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT t.qty -1, t.price +2 FROM tab AS t"
+    }
+    let where = "SELECT qty FROM tab AS t WHERE price > ns.money 5"
+    let issues = rf_test(where, "postgres", options)?
+    assert rf_test_count(issues, "LINT_RF_001") == 0
+    assert rf_test_fix(where, issues, "LINT_RF_003") == "SELECT t.qty FROM tab AS t WHERE t.price > ns.money 5"
+}
+
+test "RF03 separates T-SQL typed projections from argument and alias syntax" {
+    let config = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let typed = "SELECT mytype 5, t.id FROM src AS t"
+    assert lint_test_findings(typed, "mssql", code, config)?.is_empty()
+    let call = "SELECT COALESCE(mytype 5, t.x), t.id FROM src AS t"
+    let issues = lint_test_findings(call, "mssql", code, config)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 16, end: 22 })
+    assert issues[0].autofix.is_none()
+    let date = "SELECT COALESCE(DATE '2000-01-01', t.x), t.id FROM src AS t"
+    assert lint_test_findings(date, "mssql", code, config)?.is_empty()
+    let label = "SELECT qty + mytype 'label', t.id FROM src AS t"
+    let names = lint_test_findings(label, "mssql", code, config)?
+    assert names.len() == 2
+    assert rf_test_fix(label, names, code) == "SELECT t.qty + t.mytype 'label', t.id FROM src AS t"
+    let alias = lint_test_findings(label, "mssql", "LINT_AL_002")?
+    assert alias.len() == 1 && al_test_fix(label, alias[0]) == label.replace(" 'label'", " AS 'label'")
+}
+
+test "RF03 keeps PostgreSQL column-only keywords out of user-defined type names" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["postgres", "greenplum"] {
+        let sql = "SELECT COALESCE(row '2', qty), t.id FROM src AS t"
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", config)?
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start: 16, end: 19 })
+        let typed = sql.replace("row '2'", "money_type '2'")
+        assert lint_test_findings(typed, dialect, "LINT_RF_003", config)?.len() == 1
+    }
+}
+
+test "RF03 leaves Snowflake hierarchy operator operands intact" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT CONNECT_BY_ROOT TRUE, t.id FROM src AS t"
+    let checks = lint_test_findings(sql, "snowflake", "LINT_RF_003", config)?
+    assert checks.len() == 1 && checks[0].span == .Some(Span { start: 23, end: 27 })
+    assert checks[0].autofix.is_none()
+}

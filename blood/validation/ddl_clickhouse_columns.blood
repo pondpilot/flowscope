@@ -1,0 +1,150 @@
+namespace flowscope
+
+// ClickHouse collects all inline PRIMARY KEY columns into one tuple.
+// An explicit key in the schema or storage layout cannot coexist with it.
+priv fn val_clickhouse_columns(mut p: ValParser, trailing_comma: bool = true) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let inline = false
+    let table = false
+    loop {
+        if val_pair(mut p, "PRIMARY", "KEY") {
+            if inline || table { fail val_expected(p, "a single primary key declaration") }
+            table = true
+            if val_kind(p, "number") || val_matches(p, "*") { fail val_expected(p, "a primary key expression") }
+            val_clickhouse_key(mut p, false)?
+        } else if val_clickhouse_path_codec(p) {
+            p.i += 1
+            val_name(mut p)?
+            val_clickhouse_codec(mut p)?
+        } else if !val_table_constraint(mut p)? {
+            val_clickhouse_ident(mut p)?
+            if val_clickhouse_column_type(mut p)? {
+                if table { fail val_expected(p, "a single primary key declaration") }
+                inline = true
+            }
+        }
+        if !val_take(mut p, ",") || (trailing_comma && val_matches(p, ")")) { break }
+    }
+    val_need(mut p, ")")?
+    inline || table
+}
+
+// CODEC p.x (...) is unambiguous. For an undotted target the first
+// compression family distinguishes CODEC id (Delta, ZSTD) from a
+// column named codec with a type such as Nullable(String).
+priv fn val_clickhouse_path_codec(p: ValParser) -> bool {
+    if !val_matches(p, "CODEC") || p.i + 2 >= p.t.len() { return false }
+    if val_at(p.t, p.i + 2) == "." { return true }
+    if val_at(p.t, p.i + 2) != "(" { return false }
+    if p.t[p.i + 1].text.contains(".") { return true }
+    val_at(p.t, p.i + 3) is "DEFAULT" | "NONE" | "MULTIPLE" | "FIRSTAPPLICABLE" |
+        "LZ4" | "LZ4HC" | "ZSTD" | "ZSTD_QAT" | "DEFLATE_QPL" | "ZXC" | "GDEFLATE" | "MINLZ" | "MISA77" |
+        "DELTA" | "DOUBLEDELTA" | "GORILLA" | "FPC" | "T64" | "GCD" | "ALP" | "PCO" | "SZ3" |
+        "QUANTIZED" | "WALLABY" | "AES_128_GCM_SIV" | "AES_256_GCM_SIV"
+}
+
+priv fn val_clickhouse_ident(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { fail val_expected(p, "identifier") }
+    val_ident(mut p)?
+}
+
+priv fn val_clickhouse_column_name(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_matches(p, "{") { val_relation_parameter(mut p)? }
+        else { val_clickhouse_ident(mut p)? }
+        while val_pair(mut p, "[", "]") {}
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+// The MySQL-compatible collation syntax is case sensitive. A string or
+// the next column modifier cannot stand in for a collation identifier.
+priv fn val_clickhouse_collation(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a collation name") }
+    let name = unquote(p.t[p.i].text)
+    if name != "binary" && !name.ends_with("_bin") && !name.ends_with("_ci") &&
+        !name.ends_with("_cs") && !name.ends_with("_ks") {
+        fail val_expected(p, "a collation name")
+    }
+    p.i += 1
+}
+
+priv fn val_clickhouse_statistics(mut p: ValParser) fails { ValError } {
+    loop {
+        val_clickhouse_ident(mut p)?
+        if val_matches(p, "(") { let _ = val_invocation(mut p, p.i - 1)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_clickhouse_modifiers(mut p: ValParser, collate: bool) -> bool fails { ValError } {
+    let collation = collate
+    let comment = false
+    let codec = false
+    let statistics = false
+    let ttl = false
+    let settings = false
+    let primary = false
+    loop {
+        if !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            val_comment_value(mut p)?
+        } else if !codec && val_take(mut p, "CODEC") {
+            codec = true
+            val_clickhouse_codec(mut p)?
+        } else if !statistics && val_take(mut p, "STATISTICS") {
+            statistics = true
+            val_need(mut p, "(")?
+            val_clickhouse_statistics(mut p)?
+            val_need(mut p, ")")?
+        } else if !ttl && val_take(mut p, "TTL") {
+            ttl = true
+            val_expr(mut p)?
+        } else if !collation && val_take(mut p, "COLLATE") {
+            collation = true
+            val_clickhouse_collation(mut p)?
+        } else if !primary && val_pair(mut p, "PRIMARY", "KEY") {
+            primary = true
+        } else if !settings && val_pair(mut p, "SETTINGS", "(") {
+            // Unparenthesized SETTINGS applies to the whole statement.
+            settings = true
+            val_click_setting_list(mut p)?
+            val_need(mut p, ")")?
+        } else { break }
+    }
+    primary
+}
+
+// Types can be inferred from a default or alias. MODIFY may change a
+// modifier alone, while ALTER COLUMN requires TYPE for a replacement.
+priv fn val_clickhouse_column_type(mut p: ValParser, modifying: bool = false,
+                                   alter: bool = false) -> bool fails { ValError } {
+    let start = p.i
+    let typed = !(val_key(p) is "DEFAULT" | "MATERIALIZED" | "ALIAS" | "EPHEMERAL" | "AUTO_INCREMENT" |
+        "NULL" | "COMMENT" | "CODEC" | "STATISTICS" | "TTL" | "SETTINGS") &&
+        !(val_has_pair(p, "NOT", "NULL")) && !(val_has_pair(p, "PRIMARY", "KEY"))
+    if typed {
+        if alter { val_need(mut p, "TYPE")? }
+        val_type(mut p)?
+    }
+    let collate = typed && val_take(mut p, "COLLATE")
+    if collate { val_clickhouse_collation(mut p)? }
+    let nullable = val_take(mut p, "NULL") || val_pair(mut p, "NOT", "NULL")
+    if !typed && nullable && modifying { fail val_expected(p, "an explicit type before NULL or NOT NULL") }
+    if !collate && val_take(mut p, "COLLATE") {
+        collate = true
+        val_clickhouse_collation(mut p)?
+    }
+    if val_take(mut p, "DEFAULT") || val_take(mut p, "ALIAS") || val_take(mut p, "MATERIALIZED") {
+        val_click_column_value(mut p)?
+    } else if val_take(mut p, "EPHEMERAL") {
+        if !typed || !(val_key(p) is "" | ";" | "," | ")" | "COMMENT" | "NOT" | "NULL" | "CODEC" |
+            "STATISTICS" | "TTL" | "SETTINGS" | "PRIMARY" | "COLLATE" | "AFTER" | "FIRST") { val_click_column_value(mut p)? }
+    } else if !val_take(mut p, "AUTO_INCREMENT") && !typed && !modifying {
+        fail val_expected(p, "a column type or default expression")
+    }
+    if !nullable && !val_take(mut p, "NULL") { let _ = val_pair(mut p, "NOT", "NULL") }
+    let primary = val_clickhouse_modifiers(mut p, collate)?
+    if p.i == start { fail val_expected(p, "a column definition or modifier") }
+    primary
+}

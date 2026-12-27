@@ -1,0 +1,110 @@
+namespace flowscope
+
+test "BigQuery script completion isolates sibling aliases, loop inputs and statement edits" {
+    for sql in [
+        "TABLE: BEGIN SELECT u.| FROM users AS u; END TABLE;",
+        "UPDATE: BEGIN SELECT u.| FROM users AS u; END UPDATE;",
+        "BEGIN SELECT x.id FROM orders x; SELECT u.| FROM users AS u; END;",
+        "BEGIN FOR r IN (SELECT u.| FROM users AS u) DO SELECT x.id FROM orders x; END FOR; END;",
+        "BEGIN IF EXISTS(SELECT o.id FROM orders o) THEN SELECT u.| FROM users AS u; END IF; END;",
+        "BEGIN DECLARE x DEFAULT (SELECT u.| FROM users AS u); END;",
+    ] { assert items_scoped_names("bigquery", sql) == ["email","id"] }
+    for sql in [
+        "BEGIN WITH q AS (SELECT id AS active FROM users) SELECT q.| FROM q; END;",
+        "INSERT: BEGIN SELECT q.| FROM (SELECT id AS active FROM users) q; END INSERT;",
+        "BEGIN WITH q AS (SELECT id AS old FROM orders) SELECT * FROM q; WITH q AS (SELECT id AS active FROM users) SELECT q.| FROM q; END;",
+        "BEGIN IF EXISTS(SELECT x FROM (SELECT id AS x FROM orders) q) THEN SELECT q.| FROM (SELECT id AS active FROM users) q; END IF; END;",
+        "BEGIN SET v=(SELECT q.| FROM (SELECT id AS active FROM users) q); END;",
+    ] { assert items_scoped_names("bigquery", sql) == ["active"] }
+    let prefix = "SELECT 'π'; BEGIN /* λ */ SELECT q."
+    let result = items_scoped("bigquery", "${prefix}ac|tive FROM (SELECT id AS active FROM users) q; END;")
+    assert result.items.len() == 1 && result.items[0].insert_text == "active"
+    assert result.token is .Some(t) && t.span == Span { start: prefix.len(), end: prefix.len() + 6 }
+    assert items_scoped_names("bigquery", "BEGIN EXECUTE IMMEDIATE 'SELECT u.| FROM users u'; END;").is_empty()
+}
+
+test "BigQuery keyword labels and static leaves retain writes and reads in order" {
+    for label in ["INSERT", "UPDATE", "TABLE", "BEGIN", "EXECUTE", "`script.name`"] {
+        let sql = "$label: BEGIN INSERT INTO dst SELECT id FROM src; EXECUTE IMMEDIATE 'INSERT INTO hidden SELECT * FROM other;'; CALL p(TABLE inputs); END $label;"
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert parsed.len() == 1 && extract_tables(parsed) == ["dst","src","inputs"]
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+        assert result.statements.len() == 1 && !result.summary.has_errors
+        let tables = result.nodes.filter { n => n.node_type == "table" }
+        assert tables.map { n => n.qualified_name.clone() ?? "" } == ["dst","src","inputs"]
+        assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+        assert !result.edges.any { e => e.source == node_id("table", "inputs") && e.target == node_id("table", "dst") }
+    }
+    for sql in ["INSERT: BEGIN SET n=1; END insert;", "UPDATE: LOOP BREAK update; END LOOP UPDATE;",
+        "TABLE: BEGIN CREATE PROCEDURE p() BEGIN SELECT * FROM hidden; END; CALL p(); END;"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "table" }
+    }
+}
+
+test "BigQuery script expressions, loops and conditions contribute only their own query inputs" {
+    let sql = "label: BEGIN DECLARE n DEFAULT (SELECT max(x) FROM initial); "
+    sql.push("FOR r IN (SELECT x FROM loop_rows) DO CASE r.x WHEN (SELECT k FROM keys) THEN ")
+    sql.push("INSERT INTO dst SELECT * FROM data; ELSE SET n=(SELECT id FROM lookup_t); END CASE; END FOR; ")
+    sql.push("ASSERT EXISTS(SELECT 1 FROM check_t); EXCEPTION WHEN ERROR THEN SELECT msg FROM messages; END label;")
+    let expected = ["initial","loop_rows","keys","dst","data","lookup_t","check_t","messages"]
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == expected
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 1
+    let tables = result.nodes.filter { n => n.node_type == "table" }
+    assert tables.map { n => n.qualified_name.clone() ?? "" } == expected
+    assert result.nodes.filter { n => n.node_type == "output" }.len() == 1
+    let into = result.edges.filter { e => e.target == node_id("table", "dst") }
+    assert into.len() == 1 && into[0].source == node_id("table", "data") && into[0].approximate == .Some(true)
+    assert result.issues.any { i => i.code == "APPROXIMATE_LINEAGE" && i.statement_index == .Some(0) }
+    for edge in result.edges {
+        assert result.nodes.any { n => n.id == edge.source } && result.nodes.any { n => n.id == edge.target }
+    }
+}
+
+test "BigQuery export visitors distinguish table metadata, data and model references inside scripts" {
+    let sql = "BEGIN EXPORT TABLE METADATA FROM my-project.ds.t OPTIONS(uri='x'); EXPORT DATA OPTIONS(uri='y') AS SELECT x FROM real_src; EXPORT MODEL d.m OPTIONS(uri='z'); END"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["my-project.ds.t","real_src"]
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors
+    let tables = result.nodes.filter { n => n.node_type == "table" }
+    assert tables.map { n => n.qualified_name.clone() ?? "" } == ["my-project.ds.t","real_src"]
+}
+
+test "BigQuery script CTEs and outputs have local identities and retain absolute byte offsets" {
+    let prefix = "SELECT 'π'; BEGIN /* λ */ "
+    let left = "WITH q AS (SELECT x FROM src) SELECT x FROM q"
+    let middle = "; /* 国 */ "
+    let right = "WITH q AS (SELECT y FROM src) SELECT y FROM q"
+    let sql = "$prefix$left$middle$right; END;"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["q","q"]
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 2
+    let ctes = result.nodes.filter { n => n.node_type == "cte" && n.label == "q" }
+    let outputs = result.nodes.filter { n => n.node_type == "output" && n.statement_ids == [1] }
+    assert ctes.len() == 2 && outputs.len() == 2
+    let second = prefix.len() + left.len() + middle.len()
+    assert ctes[0].span == .Some(Span { start: prefix.len() + 5, end: prefix.len() + 6 })
+    assert ctes[1].span == .Some(Span { start: second + 5, end: second + 6 })
+    let first_src = prefix.len() + left.find("src")?
+    let second_src = second + right.find("src")?
+    let sources = result.nodes.filter { n => n.qualified_name == .Some("src") }
+    assert sources.len() == 1 && sources[0].name_spans == [Span { start: first_src, end: first_src + 3 },
+        Span { start: second_src, end: second_src + 3 }]
+}
+
+test "BigQuery script definitions propagate to later reads without splitting transactions or exposing dynamic SQL" {
+    let sql = "BEGIN CREATE TEMP TABLE stage AS SELECT x FROM src; INSERT INTO dst SELECT * FROM stage; END; SELECT x FROM dst;"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["stage","src","dst","stage","dst"]
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 2
+    assert result.edges.any { e => e.source == node_id("table", "stage") && e.target == node_id("table", "dst") }
+    assert result.edges.any { e => e.edge_type == "cross_statement" && e.statement_ids == [0,1] }
+    assert !(result.issues.any { i => i.code == "APPROXIMATE_LINEAGE" })
+    let normal = "BEGIN TRANSACTION; INSERT INTO dst SELECT id FROM src; COMMIT TRANSACTION"
+    let parsed = parse_sql_with_dialect(normal, "bigquery")?
+    assert parsed.len() == 3 && extract_tables(parsed) == ["dst","src"]
+    let transactions = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: normal }, 0)
+    assert transactions.statements.len() == 3 && transactions.edges.any { e => e.statement_ids == [1] }
+}

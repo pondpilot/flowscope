@@ -1,0 +1,63 @@
+namespace flowscope
+
+test "PostgreSQL lint parses complete SQLFluff extensions without changing native validation" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "ALTER TABLE measurements DETACH PARTITION part CONCURRENTLY FINALIZE",
+        "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' LANGUAGE SQL IMMUTABLE STABLE",
+        "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' LANGUAGE SQL WITH (isStrict)",
+        "CREATE TYPE t AS (INPUT = receive, OUTPUT = send)",
+        "CREATE TABLE dst AS EXECUTE query_name()",
+        "SELECT a.x FROM a LEFT JOIN b WHERE a.x > 0",
+        "SELECT first_value(x IGNORE NULLS) OVER (ORDER BY y) FROM t",
+        "SELECT rank() OVER (ORDER BY x RANGE BETWEEN 12 FOLLOWING AND CURRENT ROW) FROM t",
+        "CREATE TABLE t (p GEOMETRYCOLLECTION(POINT(2 0), POLYGON((0 0, 1 1, 0 0))))",
+        "CREATE TABLE t (p GEOGRAPHY(GEOGRAPHY, 6679))",
+    ] {
+        let tokens = lex(sql, "postgres")
+        assert (try val_parse_attempt(sql, tokens.view_of(), "postgres", mut ranges)).is_err()
+        val_parse_attempt(sql, tokens.view_of(), "postgres", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: tokens.len() }]
+    }
+    let sql = "SELECT COUNT(1) FROM a LEFT JOIN b WHERE a.id > 1"
+    let fixed = fix_sql(sql, "postgres", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert fixed.sql == "SELECT COUNT(*) FROM a LEFT JOIN b WHERE a.id > 1"
+}
+
+test "PostgreSQL lint still requires complete clauses and valid geometric modifiers" {
+    let ranges: Vec<Span> = []
+    for bad in [
+        "ALTER TABLE t DETACH PARTITION CONCURRENTLY FINALIZE",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE SQL WITH (isStrict,)",
+        "CREATE TYPE t AS (INPUT = )",
+        "CREATE TYPE t AS (bar = foo)",
+        "CREATE TABLE t AS EXECUTE ()",
+        "EXECUTE query_name()",
+        "SELECT * FROM a JOIN b ON",
+        "SELECT * FROM a JOIN",
+        "SELECT * FROM a JOIN b ON WHERE a.x = b.x",
+        "SELECT * FROM a JOIN b JOIN c WHERE a.x = b.x",
+        "SELECT * FROM a JOIN b WHERE",
+        "SELECT * FROM a JOIN b USING ()",
+        "SELECT x FROM a LEFT JOIN",
+        "SELECT first_value(x IGNORE) OVER () FROM t",
+        "SELECT rank() OVER (ROWS BETWEEN 3 FOLLOWING AND)",
+        "SELECT rank() OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW)",
+        "CREATE TABLE t (x GEOMETRY(POINT(1 1)))",
+        "CREATE TABLE t (x POLYGON((0 0, 1 0,)))",
+        "CREATE TABLE t (x GEOMETRYCOLLECTION(junk(1 2)))",
+        "CREATE TABLE t (x GEOGRAPHY(GEOGRAPHY, bad))",
+    ] {
+        let tokens = lex(bad, "postgres")
+        assert (try val_parse_attempt(bad, tokens.view_of(), "postgres", mut ranges, true)).is_err()
+    }
+}
+
+test "PostgreSQL standalone lint reports AM08 for a join with both inputs and no predicate" {
+    let sql = "SELECT * FROM a JOIN b"
+    check_val_error(sql, "postgres", "ON or USING after JOIN")
+    let issues = lint_source(sql, "postgres", fix_config(["LINT_AM_008"]), .None)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_008"
+    assert issues[0].span == .Some(Span { start: 16, end: sql.len() })
+    assert issues[0].autofix.is_none()
+}

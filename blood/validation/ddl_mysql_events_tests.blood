@@ -1,0 +1,35 @@
+namespace flowscope
+
+test "MySQL and MariaDB schedules use expressions followed by one interval unit" {
+    for dialect in ["mysql", "mariadb"] {
+        let placeholder = "CREATE EVENT e ON SCHEDULE EVERY interval SECOND STARTS CURRENT_TIMESTAMP + INTERVAL 10 SECOND DO SELECT 1"
+        assert (try parse_sql_with_dialect(placeholder, dialect)).is_err()
+        let _ = parse_sql_input(placeholder, dialect, true)?
+        for sql in [
+            "CREATE EVENT e ON SCHEDULE EVERY (SELECT n FROM schedule) SECOND DO DROP TABLE t",
+            "CREATE EVENT e ON SCHEDULE EVERY 50 + 10 MINUTE STARTS NOW() ENDS NOW() + INTERVAL 1 DAY DO SELECT 1",
+            "CREATE EVENT e ON SCHEDULE EVERY @frequency SQL_TSI_WEEK ON COMPLETION PRESERVE DO SELECT 1",
+            "ALTER EVENT db.e ON SCHEDULE EVERY 1 MICROSECOND RENAME TO db.select DISABLE ON SLAVE",
+            "ALTER EVENT e ON SCHEDULE EVERY f(3) DAY_MICROSECOND ENABLE COMMENT 'active'",
+            "ALTER EVENT e ON SCHEDULE EVERY INTERVAL(1,2) SECOND",
+            "ALTER EVENT e ON SCHEDULE EVERY INTERVAL 1 DAY + NOW() SECOND",
+            "ALTER EVENT e DO BEGIN SELECT 1; END",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for sql in [
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO", "CREATE EVENT e ON SCHEDULE EVERY DAY DO SELECT 1",
+            "ALTER EVENT e ON SCHEDULE EVERY 2 SECOND_MICROSECONDS", "ALTER EVENT e ON SCHEDULE EVERY 2 SQL_TSI_MICROSECOND",
+            "ALTER EVENT e ON SCHEDULE EVERY 1 DAYS", "ALTER EVENT e ON SCHEDULE AT NOW() STARTS NOW()",
+            "ALTER EVENT e ON SCHEDULE EVERY INTERVAL 1 DAY SECOND",
+            "ALTER EVENT e ON SCHEDULE EVERY INTERVAL INVALID",
+            "ALTER EVENT e ON SCHEDULE EVERY 1 HOUR ENDS NOW() STARTS NOW()", "ALTER EVENT e ON COMPLETION NOT",
+            "ALTER EVENT e", "ALTER EVENT e RENAME TO db.a.b", "ALTER EVENT e DISABLE ON",
+            "ALTER EVENT select DISABLE", "ALTER EVENT d.s.e DISABLE", "ALTER EVENT e RENAME TO select",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("ALTER EVENT e DISABLE ON REPLICA", "mariadb")?
+    check_val_error("ALTER EVENT e DISABLE ON REPLICA", "mysql", "SLAVE, found: REPLICA")
+}

@@ -1,0 +1,112 @@
+namespace flowscope
+
+// MySQL's SELECT modifiers form a single ordered prefix. A reserved
+// spelling in a later item can be a local variable, which has no
+// capitalization policy. A call with the same spelling belongs to CP03.
+priv fn cp_mysql_projection(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let start = cp_mysql_modifiers(t, at + 1)
+    cp_mark_words(t[at..start], .Keyword, mut words)
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        let first = p.i
+        // A unary spelling or a complete BINARY(length) call at the end
+        // of an item has no cast operand. Keep FROM in the outer query.
+        let end = if t[first].word("BINARY") && val_next(p) == "(" { cp_group_end(t, first + 1) } else { first + 1 }
+        if t[first].kind == "word" && (val_at(t, end) is "" | ";" | "," | ")" | "FROM") { p.i = end }
+        else if (try val_projection_item(mut p)).is_err() || p.i <= first { return }
+        if t[first].kind == "word" {
+            cp_mysql_projection_item(t[first..p.i], dialect, mut words)
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if val_key(p) == "FROM" { words.insert(t[p.i].start, .Keyword) }
+}
+
+// A simple expression may have an explicit or implicit output name.
+// Keep unary operators and multi-token expressions in the expression
+// visitor, including MATCH ... AGAINST and introducer-prefixed literals.
+priv fn cp_mysql_projection_item(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let key = t[0].upper
+    let call = val_at(t, 1) == "("
+    if t.len() > 1 && (t[1].kind is "number" | "string") && mysql_charset_introducer(t[0], dialect) {
+        words.insert(t[0].start, .Protected)
+        return
+    }
+    let end = if call { cp_group_end(t, 1) } else { 1 }
+    if call && end <= 1 || !call && key == "SELECT" { return }
+    let explicit = val_at(t, end) == "AS"
+    let alias = if explicit { end + 1 } else { end }
+    if end < t.len() && (alias + 1 != t.len() || !(t[alias].ident() || t[alias].kind == "string")) {
+        if call && key == "BINARY" { words.insert(t[0].start, .Keyword) }
+        return
+    }
+    if !call && !explicit && key == "INTERVAL" && alias < t.len() && t[alias].ident() {
+        // Without a magnitude and unit the reserved spelling is a
+        // variable followed by an implicit output name.
+        words.insert(t[0].start, .Protected)
+        words.insert(t[alias].start, .ColumnAlias)
+        return
+    }
+    if !call && !explicit && alias < t.len() && ((key is "BINARY" | "NOT" | "INTERVAL") ||
+        cp_date_constructor(key, t[alias], dialect)) { return }
+    let role = words.lookup(t[0].start) ?? CpWord.Ordinary
+    if (role is .Type | .ReadOnlyName | .PrefixName) || (key is "INTERVAL" | "PRIOR" | "EXISTS") && role == .Keyword {
+        return
+    }
+    if call {
+        if (key is "VALUE" | "VALUES") && end > 3 { words.insert(t[0].start, .Keyword) }
+        else { words.insert(t[0].start, .Function) }
+    } else if key is "TRUE" | "FALSE" | "NULL" {
+        words.insert(t[0].start, .Literal)
+    } else if cp_bare_function(key, dialect) {
+        words.insert(t[0].start, .Function)
+    } else if cp_reserved_word(key, dialect) {
+        words.insert(t[0].start, .Protected)
+    } else if role != .Protected { words.insert(t[0].start, .Identifier) }
+    if explicit { words.insert(t[end].start, .Keyword) }
+    if alias < t.len() && t[alias].kind == "word" { words.insert(t[alias].start, .ColumnAlias) }
+}
+
+// A function argument or comparison operand can start with a word that
+// would be clause syntax after a complete expression. BINARY and NOT
+// are unary operators here even when their operand is parenthesized.
+priv fn cp_mysql_operand(t: [Token], i: u64, dialect: str, groups: Vec<CpCall>, mut words: Map<u64, CpWord>) -> bool {
+    if i == 0 { return false }
+    let key = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if key == "MATCH" && next == "(" && (dialect is "doris" | "starrocks") {
+        cp_mysql_match(t, i, dialect, mut words)
+        return words.contains(t[i].start)
+    }
+    if key == "SEPARATOR" && !groups.is_empty() && i + 1 < t.len() && t[i + 1].kind == "string" {
+        let open = groups[groups.len() - 1].open
+        if open > 0 && t[open - 1].word("GROUP_CONCAT") {
+            words.insert(t[i].start, .Keyword)
+            return true
+        }
+    }
+    if next != "(" && !(key is "OFFSET" | "WINDOW" | "STRAIGHT_JOIN") { return false }
+    let argument = (prev is "(" | ",") && !groups.is_empty() &&
+        cp_argument_call(t, groups[groups.len() - 1].open, dialect, words)
+    let start = next != "(" && ((prev is "SELECT" | "DISTINCT" | "ALL") || prev == "(" && next == ")")
+    if !argument && !start && !(prev is "WHERE" | "HAVING" | "ON" | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" |
+        "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "/" | "%") { return false }
+    if next != "(" {
+        if cp_reserved_word(key, dialect) || !(next is ")" | "," | "=" | "FROM" | "AS" | "" | ";" |
+            "+" | "-" | "*" | "/" | "%") { return false }
+        words.insert(t[i].start, .Identifier)
+    } else if key == "BINARY" || key == "NOT" {
+        words.insert(t[i].start, .Keyword)
+    } else if key is "VALUE" | "VALUES" {
+        words.insert(t[i].start, if val_at(t, i + 2) == ")" { .Function } else { .Keyword })
+    } else if key == "SELECT" {
+        if !argument || !(val_at(t, cp_group_end(t, i + 1)) is ")" | ",") { return false }
+        words.insert(t[i].start, .Function)
+    } else if (key is "ALL" | "DISTINCT") || key == "CASE" && val_at(t, cp_group_end(t, i + 1)) == "WHEN" ||
+        key == "EXISTS" && cp_exists_query(t, i + 2) { return false }
+    else if cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i) {
+        words.insert(t[i].start, .Function)
+    } else { return false }
+    true
+}

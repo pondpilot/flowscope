@@ -1,0 +1,43 @@
+namespace flowscope
+
+// Redshift uses @ for absolute value. Keep FlowScope's compact @name
+// placeholder spelling only for a bare, adjacent name in operand position.
+priv fn val_redshift_at_parameter(t: [Token], i: u64) -> bool {
+    i + 1 < t.len() && t[i].text == "@" && t[i].end == t[i + 1].start &&
+        t[i + 1].kind == "word" && (i + 2 == t.len() || !(t[i + 2].text is "." | "("))
+}
+
+// TOP and LIMIT share Redshift's integer range. SQLGlot also recognizes
+// the positional and named placeholders used by the Python connector.
+priv fn val_redshift_count(mut p: ValParser, top: bool = false) fails { ValError } {
+    if val_key(p) is "" | ")" | ";" { fail val_expected(p, "an expression") }
+    if val_matches(p, "%") {
+        let end = val_percent_end(p.t, p.i)
+        if end == p.i { fail val_expected(p, if top { "a row count parameter" } else { "a Redshift parameter" }) }
+        p.i = end
+        return
+    }
+    if val_matches(p, ":") && val_take_value(mut p) { return }
+    if val_kind(p, "string") && p.t[p.i].text.starts_with("$") {
+        let text = p.t[p.i].text
+        let number = std.num.parse_u64(text[1..text.len()]) ?? 0
+        if number == 0 || number > 32767 { fail val_expected(p, "a Redshift parameter from 1 to 32767") }
+    } else if !val_kind(p, "number") || !p.lint_extensions && (std.num.parse_u64(p.t[p.i].text) ?? 2147483648) > 2147483647 {
+        fail val_expected(p, "an integer row count from 0 to 2147483647")
+    }
+    p.i += 1
+}
+
+priv fn val_redshift_paging(mut p: ValParser, top: bool) fails { ValError } {
+    if !top && val_take(mut p, "LIMIT") {
+        if !val_take(mut p, "ALL") { val_redshift_count(mut p)? }
+    } else if !top && val_take(mut p, "FETCH") {
+        // SQLGlot also accepts a standard FETCH FIRST and emits LIMIT.
+        val_need(mut p, "FIRST")?
+        if !(val_key(p) is "ROW" | "ROWS") { val_redshift_count(mut p)? }
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+        val_need(mut p, "ONLY")?
+        return
+    }
+    if val_take(mut p, "OFFSET") { val_redshift_count(mut p)? }
+}

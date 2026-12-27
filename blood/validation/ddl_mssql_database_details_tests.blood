@@ -1,0 +1,143 @@
+namespace flowscope
+
+test "Azure service options and disk declarations occupy separate CREATE DATABASE clauses" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DATABASE d AS COPY OF srv.source_db (SERVICE_OBJECTIVE=ELASTIC_POOL(NAME=[pool]))",
+            "CREATE DATABASE d (EDITION='web', MAXSIZE=10GB) COLLATE French_CI_AI",
+            "CREATE DATABASE d COLLATE French_CI_AI (MAXSIZE=500 MB, SERVICE_OBJECTIVE=N'S1')",
+            "CREATE DATABASE d ON PRIMARY (NAME='main', MAXSIZE=1GB), (NAME=archive) LOG ON (NAME='sales_log')",
+            "CREATE DATABASE d ON (FILENAME='d.mdf') COLLATE French_CI_AI FOR ATTACH_FORCE_REBUILD_LOG WITH TRUSTWORTHY OFF, DB_CHAINING ON",
+            "CREATE DATABASE d WITH FILESTREAM (NON_TRANSACTED_ACCESS=FULL, DIRECTORY_NAME=NULL), DATA_RETENTION ON",
+            "CREATE DATABASE d WITH ENABLE_BROKER, RESTRICTED_USER",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE DATABASE d AS COPY OF server.db.t",
+            "CREATE DATABASE d AS COPY OF",
+            "CREATE DATABASE d (MAXSIZE=1TB)",
+            "CREATE DATABASE d (EDITION=web)",
+            "CREATE DATABASE d (EDITION='web', EDITION='premium')",
+            "CREATE DATABASE d (MAXSIZE=UNLIMITED)",
+            "CREATE DATABASE d COLLATE SELECT",
+            "CREATE DATABASE d WITH DISABLE_BROKER",
+            "CREATE DATABASE d WITH LEDGER=ON, LEDGER=OFF",
+            "CREATE DATABASE d ON PRIMARY (FILENAME='d',SIZE=1.5MB)",
+            "CREATE DATABASE d ON (FILENAME='d') FOR ATTACH_REBUILD_LOG WITH UNKNOWN_OPTION",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQL Server database recovery, availability and file changes stop at the right boundary" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            r"ALTER DATABASE $(tempdb) ADD FILEGROUP fg",
+            "ALTER DATABASE d SET HADR AVAILABILITY GROUP=[group]",
+            "ALTER DATABASE d SET HADR RESUME",
+            "ALTER DATABASE d SET PARTNER=N'server', PARTNER SAFETY FULL, PARTNER TIMEOUT 10, WITNESS OFF",
+            "ALTER DATABASE d SET PAGE_VERIFY NONE, PAGE_VERIFY CHECKSUM, TRUSTWORTHY OFF, TRUSTWORTHY ON",
+            "ALTER DATABASE d SET TARGET_RECOVERY_TIME=42 SECONDS, CONTAINMENT=PARTIAL, PARAMETERIZATION SIMPLE",
+            "ALTER DATABASE d SET ACCELERATED_DATABASE_RECOVERY=ON, OPTIMIZED_LOCKING=OFF",
+            "ALTER DATABASE d MODIFY FILEGROUP archive READ_ONLY WITH ROLLBACK AFTER 10 SECONDS",
+            "ALTER DATABASE d REBUILD LOG ON (NAME=l, FILENAME='backup.ldf')",
+            "ALTER DATABASE d ADD LOG FILE (NAME=extra) TO FILEGROUP fg",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            r"ALTER DATABASE $() SET SINGLE_USER",
+            r"ALTER DATABASE $ (tempdb) SET SINGLE_USER",
+            r"CREATE DATABASE $(tempdb)",
+            "ALTER DATABASE d SET HADR AVAILABILITY GROUP=a.b",
+            "ALTER DATABASE d SET WITNESS FAILOVER",
+            "ALTER DATABASE d SET PARTNER SAFETY ON",
+            "ALTER DATABASE d SET TARGET_RECOVERY_TIME=1 HOURS",
+            "ALTER DATABASE d SET NESTED_TRIGGERS=ON, NESTED_TRIGGERS=OFF",
+            "ALTER DATABASE d MODIFY FILEGROUP fg DEFAULT WITH NO_WAIT",
+            "ALTER DATABASE d MODIFY FILEGROUP fg READWRITE WITH ROLLBACK AFTER 0x10",
+            "ALTER DATABASE d REBUILD LOG ON ()",
+            "ALTER DATABASE d REBUILD LOG ON (NAME=x),(NAME=y)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Query store, change tracking and archive options each constrain their own values" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "ALTER DATABASE d SET QUERY_STORE CLEAR ALL",
+            "ALTER DATABASE d SET QUERY_STORE = ON (OPERATION_MODE=READ_WRITE, QUERY_CAPTURE_MODE=ALL, CLEANUP_POLICY=(STALE_QUERY_THRESHOLD_DAYS=14), MAX_PLANS_PER_QUERY=20, WAIT_STATS_CAPTURE_MODE=ON)",
+            "ALTER DATABASE d SET QUERY_STORE (DESIRED_STATE=READ_ONLY, FLUSH_INTERVAL_SECONDS=10, SIZE_BASED_CLEANUP_MODE=AUTO)",
+            "ALTER DATABASE d SET CHANGE_TRACKING (AUTO_CLEANUP=OFF, CHANGE_RETENTION=4 HOURS)",
+            "ALTER DATABASE d SET AUTOMATIC_TUNING (CREATE_INDEX=ON, FORCE_LAST_GOOD_PLAN=DEFAULT)",
+            "ALTER DATABASE d SET AUTOMATIC_TUNING=INHERIT",
+            "ALTER DATABASE d SET REMOTE_DATA_ARCHIVE=ON (SERVER=N'archive', CREDENTIAL=[principal], FEDERATED_SERVICE_ACCOUNT=OFF)",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER DATABASE d SET QUERY_STORE CLEAR ON",
+            "ALTER DATABASE d SET QUERY_STORE=OFF (MAX_PLANS_PER_QUERY=1)",
+            "ALTER DATABASE d SET QUERY_STORE (QUERY_CAPTURE_MODE=ON)",
+            "ALTER DATABASE d SET QUERY_STORE (CLEANUP_POLICY=(STALE_QUERY_THRESHOLD_DAYS=2.5))",
+            "ALTER DATABASE d SET QUERY_STORE (CHANGE_RETENTION=2 DAYS)",
+            "ALTER DATABASE d SET CHANGE_TRACKING (CHANGE_RETENTION=5 SECONDS)",
+            "ALTER DATABASE d SET CHANGE_TRACKING (AUTO_CLEANUP=ON, AUTO_CLEANUP=OFF)",
+            "ALTER DATABASE d SET AUTOMATIC_TUNING=ON",
+            "ALTER DATABASE d SET AUTOMATIC_TUNING (CREATE_INDEX=ON, CREATE_INDEX=OFF)",
+            "ALTER DATABASE d SET REMOTE_DATA_ARCHIVE=ON",
+            "ALTER DATABASE d SET REMOTE_DATA_ARCHIVE (SERVER='a', SERVER='b')",
+            "ALTER DATABASE d SET REMOTE_DATA_ARCHIVE (CREDENTIAL='literal')",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Scoped configuration accepts a generic value while known settings preserve their grammar" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "ALTER DATABASE SCOPED CONFIGURATION SET [new option] = [new value]",
+            "ALTER DATABASE SCOPED CONFIGURATION SET TXN_PRIORITY_MODE = BLOCK",
+            "ALTER DATABASE SCOPED CONFIGURATION SET custom_value=-10",
+            "ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET PARAMETER_SNIFFING=PRIMARY",
+            "ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY CLEAR PROCEDURE_CACHE 0x05",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER DATABASE SCOPED CONFIGURATION SET custom_value=+10",
+            "ALTER DATABASE SCOPED CONFIGURATION SET custom_value=a.b",
+            "ALTER DATABASE SCOPED CONFIGURATION SET custom_value=0x01",
+            "ALTER DATABASE SCOPED CONFIGURATION SET PARAMETER_SNIFFING=1",
+            "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP=-1",
+            "ALTER DATABASE SCOPED CONFIGURATION SET SELECT=ON",
+            "ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY CLEAR PROCEDURE_CACHE 12",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQLFluff retries database options without widening SQL Server syntax" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DATABASE d WITH DEFAULT_LANGUAGE='English'",
+            "CREATE DATABASE d WITH CATALOG_COLLATION=Latin1_General_CI_AI",
+            "ALTER DATABASE d SET AUTO_CLOSE = ON",
+            "ALTER DATABASE d SET QUERY_STORE ON",
+            "ALTER DATABASE d SET CHANGE_TRACKING ON",
+            "ALTER DATABASE d SET AUTO_CREATE_STATISTICS (INCREMENTAL=ON)",
+            "ALTER DATABASE d SET MEMORY_OPTIMIZED_ELEVATE_TO_SNAPSHOT ON",
+            "ALTER DATABASE d SET FILESTREAM DIRECTORY_NAME='a'",
+            "ALTER DATABASE SCOPED CONFIGURATION SET PARAMETER_SNIFFING=PRIMARY",
+            "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP=PRIMARY",
+            "ALTER DATABASE d MODIFY (MAXSIZE=10TB)",
+            "ALTER DATABASE d MODIFY (MAXSIZE=UNLIMITED)",
+            "ALTER DATABASE d SET (AUTO_CLOSE ON)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}
+test "T-SQL COLLATE requires an unquoted identifier" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DATABASE d COLLATE [lang]",
+            "ALTER DATABASE d COLLATE [lang]",
+            "CREATE TABLE t (k CHAR(4) COLLATE [lang])",
+            "CREATE EXTERNAL TABLE t (k INT COLLATE [lang]) WITH (DATA_SOURCE=d)",
+            "CREATE PARTITION FUNCTION f(CHAR(1) COLLATE [lang]) AS RANGE FOR VALUES ('a')",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+        check_val_accept("CREATE DATABASE d WITH CATALOG_COLLATION=[DATABASE_DEFAULT]", d)
+    }
+}

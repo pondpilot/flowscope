@@ -1,0 +1,96 @@
+namespace flowscope
+
+test "RF03 strips only the table prefix from a nested field path" {
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let code = "LINT_RF_003"
+    for dialect in ["duckdb", "databricks", "sparksql", "trino", "clickhouse", "bigquery"] {
+        let sql = "SELECT i.item.price, i.id FROM inventory AS i"
+        let fixed = "SELECT item.price, id FROM inventory AS i"
+        let refs = rf_test(sql, dialect, options)?
+        assert rf_test_count(refs, code) == 2 && rf_test_fix(sql, refs, code) == fixed
+        assert rf_test_fix(fixed, rf_test(fixed, dialect, options)?, code) == fixed
+        let star = "SELECT item.* FROM inventory AS i"
+        assert rf_test_fix(star, rf_test(star, dialect, options)?, code) == star
+    }
+    let schema = "SELECT public.inventory.id, inventory.* FROM public.inventory"
+    assert rf_test_fix(schema, rf_test(schema, "duckdb", options)?, code) == "SELECT id, * FROM public.inventory"
+}
+
+test "RF03 protects literals, bare functions and ordering by a distinct input column" {
+    let options = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let code = "LINT_RF_003"
+    for dialect in ["duckdb", "postgres"] {
+        let sql = "SELECT i.true, i.false, i.null, i.current_timestamp, i.current_user, i.id FROM inventory AS i"
+        let refs = rf_test(sql, dialect, options)?
+        assert rf_test_count(refs, code) == 6
+        assert rf_test_fix(sql, refs, code) == sql.replace("i.id", "id")
+        let quoted = r#"SELECT i."true", i."current_timestamp" FROM inventory AS i"#
+        assert rf_test_fix(quoted, rf_test(quoted, dialect, options)?, code) == quoted.replace("i.", "")
+        let order = "SELECT i.price AS id FROM inventory AS i ORDER BY i.id, i.cost"
+        let issues = rf_test(order, dialect, options)?
+        assert rf_test_count(issues, code) == 3
+        assert rf_test_fix(order, issues, code) == "SELECT price AS id FROM inventory AS i ORDER BY i.id, cost"
+    }
+}
+
+test "RF03 only copies a usable qualifier from a quoted path" {
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for (dialect, source) in [
+        ("duckdb", r#""people.parquet""#),
+        ("bigquery", "`p.ds.user-events`"),
+        ("bigquery", "`p.ds.order`"),
+        ("bigquery", "`p.ds.2part`"),
+        ("bigquery", "`p.ds.items_*`"),
+    ] {
+        let sql = "SELECT id FROM $source"
+        let refs = rf_test(sql, dialect, options)?
+        assert rf_test_count(refs, code) == 1 && rf_test_fix(sql, refs, code) == sql
+        let alias = "$sql AS u"
+        assert rf_test_fix(alias, rf_test(alias, dialect, options)?, code) == "SELECT u.id FROM $source AS u"
+    }
+    let source = "SELECT id FROM `p.ds.users`"
+    assert rf_test_fix(source, rf_test(source, "bigquery", options)?, code) == "SELECT users.id FROM `p.ds.users`"
+}
+
+test "Snowflake and Spark reserve dotted semi-structured members outside the reference" {
+    for dialect in ["snowflake", "sparksql"] {
+        let sql = "SELECT x.null FROM inventory AS i, prices AS p"
+        let refs = rf_test(sql, dialect, r#"{"RF06":{"prefer_quoted_identifiers":true}}"#)?
+        assert rf_test_count(refs, "LINT_RF_002") == 1 && rf_test_count(refs, "LINT_RF_001") == 0
+        assert rf_test_count(refs, "LINT_RF_006") == 5
+        let path = "SELECT i.detail.order FROM inventory AS i"
+        let options = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+        let result = rf_test(path, dialect, options)?
+        assert rf_test_fix(path, result, "LINT_RF_003") == "SELECT detail.order FROM inventory AS i"
+        assert al_test(path, dialect, "LINT_AL_005").is_empty()
+        let member = "SELECT i.null FROM inventory AS i"
+        let unused = al_test(member, dialect, "LINT_AL_005")
+        assert unused.len() == 1 && unused[0].autofix.is_none()
+        assert rf_test_count(rf_test(member, dialect, options)?, "LINT_RF_003") == 0
+    }
+    let normal = "SELECT x.null FROM inventory AS i, prices AS p"
+    assert rf_test_count(rf_test(normal, "databricks", "{}")?, "LINT_RF_001") == 1
+}
+
+test "RF03 keeps a complete SELECT when a field would expose a reserved keyword" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    for d in ["postgres", "duckdb", "redshift", "greenplum", "materialize"] {
+        let sql = "SELECT p.id, p.when FROM inventory AS p"
+        let blocked = rf_test(sql, d, cfg)?
+        assert rf_test_count(blocked, "LINT_RF_003") == 2
+        assert rf_test_fix(sql, blocked, "LINT_RF_003") == sql
+        let quoted = sql.replace("when", "\"when\"")
+        assert rf_test_fix(quoted, rf_test(quoted, d, cfg)?, "LINT_RF_003") == quoted.replace("p.", "")
+    }
+}
+
+test "RF03 protects a reserved table name in a schema path" {
+    let options = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT my_schema.case.id FROM my_schema.case"
+    let refs = rf_test(sql, "postgres", options)?
+    assert rf_test_count(refs, code) == 1 && rf_test_fix(sql, refs, code) == sql
+    let normal = sql.replace("case", "items")
+    assert rf_test_fix(normal, rf_test(normal, "postgres", options)?, code) == "SELECT id FROM my_schema.items"
+}

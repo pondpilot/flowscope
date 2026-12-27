@@ -1,0 +1,110 @@
+namespace flowscope
+
+test "ClickHouse settings stay case sensitive while predicates and literals can be fixed" {
+    let sql = "SELECT TRUE from t prewhere false\r\nsettings flag = false, other = true\r\n"
+    let fixed = "SELECT TRUE FROM t PREWHERE FALSE\r\nSETTINGS flag = false, other = true\r\n"
+    let issues = cp_object_issues(sql, "clickhouse")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") ==
+        "SELECT TRUE from t prewhere FALSE\r\nsettings flag = false, other = true\r\n"
+    let config = fix_config(["LINT_CP_001", "LINT_CP_004"])
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(sql, "clickhouse", config, options).sql == fixed
+        assert !fix_sql(fixed, "clickhouse", config, options).changed
+    }
+}
+
+test "ClickHouse expression names can spell operators and wildcard transforms" {
+    for (sql, expected) in [
+        ("select and(x,y), or(a,b), in(c,d) from t where a and b or x in (1,2)",
+            "SELECT and(x,y), or(a,b), in(c,d) FROM t WHERE a AND b OR x IN (1,2)"),
+        ("select * except(id) from t", "SELECT * EXCEPT(id) FROM t"),
+        ("select * apply(toString) from t", "SELECT * APPLY(toString) FROM t"),
+        ("select hasAny(t.* except(id) replace (x*2 as x), arr) from t",
+            "SELECT hasAny(t.* except(id) replace (x*2 AS x), arr) FROM t"),
+        ("select distinct on (x) * from (select 1 as x)", "SELECT DISTINCT ON (x) * FROM (SELECT 1 AS x)"),
+        ("select x from t prewhere (x > 0) and not (x < 2)", "SELECT x FROM t PREWHERE (x > 0) AND NOT (x < 2)"),
+        ("select x check from (select 1 as x) q", "SELECT x check FROM (SELECT 1 AS x) q"),
+        ("select x from t where x in and(a,b)", "SELECT x FROM t WHERE x IN and(a,b)"),
+        ("alter table t clear projection p in partition (1,2)", "ALTER TABLE t CLEAR PROJECTION p IN PARTITION (1,2)"),
+        ("select * from t array join a semi join s on t.id = s.id",
+            "SELECT * FROM t ARRAY JOIN a semi JOIN s ON t.id = s.id"),
+        ("select * from t left semi join s on t.id = s.id", "SELECT * FROM t LEFT SEMI JOIN s ON t.id = s.id"),
+        ("with when as (select id from src) select * from when",
+            "WITH when AS (SELECT id FROM src) SELECT * FROM when"),
+    ] {
+        let issues = cp_object_issues(sql, "clickhouse")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == expected
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    }
+}
+
+test "ClickHouse bare constraint expressions distinguish operators from calls" {
+    let sql = "create table tbl (x int, y int, constraint cond assume x > 0 and y is not null) engine=MergeTree order by x"
+    let issues = cp_object_issues(sql, "clickhouse")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE tbl (x int, y int, CONSTRAINT cond ASSUME x > 0 AND y IS NOT null) ENGINE=MergeTree ORDER BY x"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("null", "NULL")
+    let check = "create table t (x int, y int, constraint cond check or(x,y)) engine=MergeTree order by tuple()"
+    assert cp_test_fixed(check, cp_object_issues(check, "clickhouse")?, "LINT_CP_001") ==
+        "CREATE TABLE t (x int, y int, CONSTRAINT cond CHECK or(x,y)) ENGINE=MergeTree ORDER BY TUPLE()"
+}
+
+test "ClickHouse database engines report keyword case without changing runtime names" {
+    let sql = "CREATE DATABASE d ENGINE = Atomic TABLE OVERRIDE t (id UInt32, name String)"
+    let issues = lint_test_findings(sql, "clickhouse", "LINT_CP_001")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 27, end: 33 })
+    assert issues[0].autofix.is_none()
+    let config = fix_config(["LINT_CP_001"])
+    assert !fix_sql(sql, "clickhouse", config, FixOptions { include_unsafe: true }).changed
+    let nested = "CREATE DATABASE d ENGINE = Lazy(ttl) TABLE OVERRIDE t (x Nullable(String))"
+    let names = cp_object_issues(nested, "clickhouse")?
+    assert names.len() == 1 && names[0].code == "LINT_CP_001"
+    assert names[0].span == .Some(Span { start: 27, end: 31 }) && names[0].autofix.is_none()
+    assert cp_test_fixed(nested, names, "LINT_CP_002") == nested
+    for control in ["CREATE TABLE t (id UInt32) ENGINE = MySQL('db','t','user','pass')",
+        "CREATE DATABASE d ENGINE = CustomEngine"] {
+        assert lint_test_findings(control, "clickhouse", "LINT_CP_001")?.is_empty()
+    }
+}
+
+test "ClickHouse marks table-list, privilege and grant keywords without rewriting names" {
+    for (sql, expected) in [
+        ("truncate all tables from if exists db not like 'logs%' on cluster admin",
+            "TRUNCATE ALL TABLES FROM IF EXISTS db NOT LIKE 'logs%' ON CLUSTER admin"),
+        ("truncate table tables", "TRUNCATE TABLE tables"),
+        ("grant alter add projection, alter materialize projection on db.events to reader",
+            "GRANT ALTER ADD PROJECTION, ALTER MATERIALIZE PROJECTION ON db.events TO reader"),
+        ("revoke alter clear projection on db.events from reader",
+            "REVOKE ALTER CLEAR PROJECTION ON db.events FROM reader"),
+        ("grant role_name, other_name to user_name with admin option",
+            "GRANT role_name, other_name TO user_name WITH ADMIN OPTION"),
+        ("alter table x add alias if not exists alias_name for col_name",
+            "ALTER TABLE x ADD ALIAS IF NOT EXISTS alias_name FOR col_name"),
+    ] {
+        let issues = cp_object_issues(sql, "clickhouse")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == expected
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    }
+}
+
+test "ClickHouse ORDER BY fill clauses, JSON paths and view definers have distinct grammar" {
+    for (sql, expected) in [
+        ("select a,b,c from t order by a with fill from 1 to 10 step 2, b interpolate (c)",
+            "SELECT a,b,c FROM t ORDER BY a WITH FILL FROM 1 TO 10 STEP 2, b INTERPOLATE (c)"),
+        ("select interpolate, step, fill from t order by step",
+            "SELECT interpolate, step, fill FROM t ORDER BY step"),
+        ("create table t (x JSON(skip hidden, skip regexp 'Secret')) engine=Memory",
+            "CREATE TABLE t (x JSON(SKIP hidden, SKIP REGEXP 'Secret')) ENGINE=Memory"),
+        ("create view v definer = current_user sql security definer as select id from src comment 'View'",
+            "CREATE VIEW v DEFINER = current_user SQL SECURITY DEFINER AS SELECT id FROM src COMMENT 'View'"),
+        ("select * from t global join u using (id)", "SELECT * FROM t global JOIN u USING (id)"),
+        ("select * from t global inner join u using (id)", "SELECT * FROM t GLOBAL INNER JOIN u USING (id)"),
+    ] {
+        let issues = cp_object_issues(sql, "clickhouse")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == expected
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+    }
+}

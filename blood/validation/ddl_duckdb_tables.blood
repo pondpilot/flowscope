@@ -1,0 +1,38 @@
+namespace flowscope
+
+priv fn val_duck_commit(mut p: ValParser) fails { ValError } {
+    if !val_pair(mut p, "ON", "COMMIT") { return }
+    if !val_take(mut p, "PRESERVE") { val_need(mut p, "DELETE")? }
+    val_need(mut p, "ROWS")?
+}
+
+// A typed list defines the table. An untyped list supplies CTAS output
+// names, and must leave the cursor on the query for classification and
+// schema extraction. Both alternatives share the same layout options.
+priv fn val_duck_table(mut p: ValParser) -> bool fails { ValError } {
+    val_duck_qualified(mut p, .Table)?
+    let columns = val_matches(p, "(")
+    let aliases = columns && val_ctas_columns(p)
+    if aliases { let _ = val_duck_column_names(mut p)? }
+    else if columns { val_columns(mut p)? }
+    // Retain the existing typed partition and inheritance declarations.
+    // A CTAS partition list instead contains only expressions.
+    else if val_matches(p, "INHERITS") { val_table_config(mut p)?; return false }
+    else if val_has_pair(p, "PARTITIONED", "BY") &&
+        val_at(p.t, p.i + 2) == "(" && p.i + 4 < p.t.len() && p.t[p.i + 3].ident() &&
+        val_builtin_type(p.t, p.i + 4, p.dialect) {
+        val_partition_columns(mut p)?
+        return false
+    }
+    let sorted = val_pair(mut p, "SORTED", "BY")
+    if sorted { val_ddl_exprs(mut p)? }
+    if val_pair(mut p, "PARTITIONED", "BY") { val_ddl_exprs(mut p)? }
+    if !sorted && val_pair(mut p, "SORTED", "BY") { val_ddl_exprs(mut p)? }
+    if val_take(mut p, "WITH") { val_duck_options(mut p)? }
+    if aliases || !columns {
+        val_need(mut p, "AS")?
+        return true
+    }
+    val_duck_commit(mut p)?
+    false
+}

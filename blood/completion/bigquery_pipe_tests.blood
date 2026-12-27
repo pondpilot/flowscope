@@ -1,0 +1,90 @@
+namespace flowscope
+
+priv fn completion_pipe_request(marked: str) -> CompletionRequest {
+    CompletionRequest {
+        dialect: "bigquery", sql: marked.replace("^", ""), cursor_offset: marked.find("^") ?? marked.len(),
+        schema: .Some(SchemaMetadata { tables: [
+            SchemaTable { name: "src", columns: [
+                ColumnSchema { name: "x", data_type: .Some("INT") }, ColumnSchema { name: "arr" },
+            ] },
+            SchemaTable { name: "side", columns: [ColumnSchema { name: "k" }, ColumnSchema { name: "z" }] },
+        ] }),
+    }
+}
+
+priv fn completion_pipe_names(marked: str) -> Vec<str> {
+    let response = completion_items(completion_pipe_request(marked))
+    response.items.filter { item => item.kind == "column" }.map { item => item.label.clone() }
+}
+
+test "BigQuery pipe completions see the preceding projection and first set operand names" {
+    let head = "SELECT x AS y FROM src UNION ALL SELECT k FROM side"
+    for sql in [
+        "$head |> SELECT ^", "$head |> WHERE ^", "$head |> AS w |> SELECT w.^",
+        "$head |> AS w |> WHERE w.^", "FROM src |> SELECT x AS y |> SELECT ^",
+        "SELECT x AS y FROM src |> UNION ALL (SELECT z FROM side) |> SELECT ^",
+        "SELECT x AS y FROM src UNION ALL BY NAME SELECT k AS y FROM side |> SELECT ^",
+        "SELECT x AS y FROM src |> AS w |> JOIN side s ON w.y=s.k |> SELECT w.^",
+        "SELECT x AS y FROM src |> AS w |> JOIN side s ON w.^",
+    ] {
+        assert completion_pipe_names(sql) == ["y"]
+    }
+    for alias in ["src", "side", "x"] {
+        assert completion_pipe_names("$head |> AS w |> SELECT $alias.^").is_empty()
+    }
+    assert completion_pipe_names("SELECT ^ FROM src UNION ALL SELECT k FROM side |> SELECT x") == ["arr", "x"]
+    assert completion_pipe_names("SELECT x FROM src UNION ALL SELECT ^ FROM side |> SELECT x") == ["k", "z"]
+    assert completion_pipe_names("$head |> JOIN side s ON y=s.k |> SELECT s.^") == ["k", "z"]
+    assert completion_pipe_names("SELECT * FROM unknown_source |> SELECT ^").is_empty()
+    let context = completion_context(completion_pipe_request("$head |> AS w |> SELECT w.^"))
+    assert context.tables_in_scope.len() == 1 && context.tables_in_scope[0].alias == .Some("w")
+    assert context.columns_in_scope.len() == 1 && context.columns_in_scope[0].name == "y"
+}
+
+test "BigQuery pipe name alignment and subsequent transformations preserve only visible fields" {
+    for (sql, expected) in [
+        ("SELECT x AS y FROM src FULL OUTER UNION ALL BY NAME SELECT k FROM side |> SELECT ^", "k y"),
+        ("SELECT x AS y,arr FROM src INNER UNION ALL BY NAME SELECT z AS y FROM side |> SELECT ^", "y"),
+        ("SELECT x AS y,arr FROM src FULL OUTER UNION ALL BY NAME ON (y) SELECT z AS y,k FROM side |> SELECT ^", "y"),
+        ("SELECT x AS y FROM src |> EXTEND y AS z |> SELECT ^", "y z"),
+        ("SELECT x AS y FROM src |> AS w |> SELECT w.*,1 AS b |> SELECT ^", "b y"),
+        ("FROM src |> SELECT * EXCEPT(arr) |> SELECT ^", "x"),
+        ("FROM src |> AGGREGATE SUM(x) AS total GROUP BY arr |> SELECT ^", "arr total"),
+        ("FROM src |> AGGREGATE COUNT(*) AS n GROUP BY ROLLUP(x,arr) |> AS w |> SELECT w.^", "arr n x"),
+        ("FROM src |> CROSS JOIN UNNEST(arr) AS item WITH OFFSET |> SELECT ^", "arr item offset x"),
+        ("SELECT x AS y FROM src |> JOIN (SELECT k FROM side) s ON y=s.k |> SELECT s.^", "k"),
+        ("FROM src |> RENAME arr AS vals |> SET x=42 |> DROP vals |> SELECT ^", "x"),
+        ("FROM src |> SELECT x AS y |> WITH q AS (SELECT k FROM side) |> JOIN q ON y=q.k |> SELECT q.^", "k"),
+        ("SELECT q.^ FROM (SELECT x AS y FROM src UNION ALL SELECT k FROM side |> SELECT y AS z) q", "z"),
+        ("WITH q AS (SELECT x AS y FROM src |> SELECT y AS z) SELECT q.^ FROM q", "z"),
+    ] {
+        assert completion_pipe_names(sql) == expected.split(" ")
+    }
+}
+
+test "BigQuery nested pipe completion respects correlation and alias shadowing" {
+    let head = "SELECT x AS y FROM src |> AS w"
+    assert completion_pipe_names("$head |> WHERE EXISTS(SELECT ^ FROM side)") == ["k", "y", "z"]
+    assert completion_pipe_names("$head |> WHERE EXISTS(SELECT w.^ FROM side)") == ["y"]
+    assert completion_pipe_names("$head |> SELECT (SELECT w.^ FROM side)") == ["y"]
+    assert completion_pipe_names("$head |> WHERE EXISTS(SELECT w.^ FROM side w)") == ["k", "z"]
+    assert completion_pipe_names("$head |> WHERE EXISTS(SELECT src.^ FROM side)").is_empty()
+    assert completion_pipe_names("$head |> UNION ALL (SELECT ^ FROM side)") == ["k", "z"]
+    assert completion_pipe_names("$head |> WITH q AS (SELECT ^ FROM side) |> JOIN q ON q.k=y") == ["k", "z"]
+    assert completion_pipe_names("$head |> SELECT COALESCE(w.^,0)") == ["y"]
+}
+
+test "BigQuery pipe edits keep the original range variable until SELECT or AS" {
+    let head = "FROM src |> AS w"
+    for changes in ["RENAME x AS v", "SET x=1", "DROP x"] {
+        assert completion_pipe_names("$head |> $changes |> SELECT w.^") == ["arr", "x"]
+        assert completion_pipe_names("$head |> $changes |> SELECT w.* |> SELECT ^") == ["arr", "x"]
+        assert completion_pipe_names("$head |> $changes |> SELECT * |> SELECT w.^").is_empty()
+        assert completion_pipe_names("$head |> $changes |> AS v |> SELECT w.^").is_empty()
+    }
+    assert completion_pipe_names("$head |> RENAME x AS v |> SELECT ^") == ["arr", "v"]
+    assert completion_pipe_names("$head |> DROP x |> AS b |> SELECT b.^") == ["arr"]
+    assert completion_pipe_names("$head |> DROP x |> JOIN side s ON w.x=s.k |> SELECT s.^") == ["k", "z"]
+    assert completion_pipe_names("$head |> SELECT * |> SELECT w.^").is_empty()
+    assert completion_pipe_names("$head |> EXTEND x AS y |> SELECT w.^") == ["arr", "x"]
+}

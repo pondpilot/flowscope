@@ -1,0 +1,171 @@
+namespace flowscope
+
+priv struct ItemRoutine {
+    priv label: str
+    priv spelling: str
+    priv signature: str
+    priv table: bool
+    priv aggregate: bool
+}
+
+@derive(Copy, Eq, std.Hash)
+priv enum ItemRoutineScope { Function, Table, Temporary }
+
+// Spark resolves a session function before a permanent one. Both kinds
+// share a namespace with table functions. DuckDB and BigQuery use a
+// separate namespace for table macros and table functions.
+priv fn items_routine_scope(session: bool, temporary: bool, table: bool) -> ItemRoutineScope {
+    if session && temporary { return .Temporary }
+    if !session && table { return .Table }
+    .Function
+}
+
+priv fn items_routine_key(name: str, d: view str) -> str {
+    if d is "bigquery" | "clickhouse" { name.clone() } else { upper(name) }
+}
+
+priv fn items_statement_input(
+    request: CompletionRequest, context: CompletionContext,
+) -> (Vec<Token>, Vec<ItemRoutine>) {
+    if !(request.dialect is "bigquery" | "duckdb" | "clickhouse" | "sparksql" | "databricks" |
+        "hive" | "mysql" | "mariadb") || context.statement_index == 0 ||
+        context.statement_span.start == context.statement_span.end {
+        return (completion_tokens(request, context), [])
+    }
+    let document = completion_lex(request, true)
+    let routines = items_script_routines(request, context, mut document)
+    (completion_active_tokens(move document, request, context), move routines)
+}
+
+// Resolve the declaration or DROP against the qualifier at the caret.
+// A BigQuery routine path may be enclosed in one pair of backticks.
+// In DuckDB a dot inside a quoted name belongs to that component.
+priv fn items_routine_target(mut p: ValParser, qualifier: Vec<str>) -> Option<(str, str)> {
+    let parts: Vec<str> = []
+    let path = false
+    loop {
+        if p.i >= p.t.len() || !p.t[p.i].ident() { return .None }
+        let part = unquote(p.t[p.i].text)
+        path = p.dialect == "bigquery" && part.contains(".")
+        if path {
+            for piece in move part.split(".") { parts.push(move piece) }
+        } else { parts.push(part) }
+        p.i += 1
+        if !val_take(mut p, ".") { break }
+    }
+    let .Ok(label) = try parts.pop() else { return .None }
+    if label.is_empty() { return .None }
+    if p.dialect == "bigquery" {
+        if std.text.join(parts, ".") != std.text.join(qualifier, ".") { return .None }
+    } else {
+        if parts.len() != qualifier.len() { return .None }
+        for i in 0..parts.len() {
+            if upper(parts[i]) != upper(qualifier[i]) { return .None }
+        }
+    }
+    let spelling = if path { items_identifier(label, p.dialect) } else { p.t[p.i - 1].text.clone() }
+    .Some((label, spelling))
+}
+
+// Only the complete statements preceding the cursor can declare a routine.
+// Use the parser's ranges so a semicolon inside a block or a stored routine
+// cannot promote a nested declaration to script scope.
+priv fn items_script_routines(
+    request: CompletionRequest, context: CompletionContext, mut document: Vec<Token>,
+) -> Vec<ItemRoutine> {
+    let d = request.dialect
+    let stop = context.statement_span.start
+    let found = false
+    for token in document {
+        if token.start >= stop { break }
+        if token.word("FUNCTION") || token.word("MACRO") { found = true; break }
+    }
+    if !found { return [] }
+    document.retain { t => t.kind != "comment" }
+    let qualifier = items_qualifier(document, request.cursor_offset)
+    let end: u64 = 0
+    while end < document.len() && document[end].end <= stop { end += 1 }
+    if end == 0 || document[end - 1].text != ";" { return [] }
+    let ranges: Vec<Span> = []
+    let t = document.view_of()[..end]
+    if (try val_parse_attempt(request.sql, t, d, mut ranges)).is_err() { return [] }
+    let session = d is "sparksql" | "databricks" | "hive"
+    let mysql = d is "mysql" | "mariadb"
+    let active: Map<(str, ItemRoutineScope), ItemRoutine> = []
+    for stmt in ranges {
+        let p = ValParser { t: t[..stmt.end], i: stmt.start, dialect: d, sql: request.sql }
+        let drop = val_take(mut p, "DROP")
+        let replace = false
+        if !drop {
+            if !val_take(mut p, "CREATE") { continue }
+            replace = val_pair(mut p, "OR", "REPLACE")
+            if mysql && val_key(p) == "DEFINER" && (try val_mysql_view_prefix(mut p)).is_err() { continue }
+        }
+        let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+        let aggregate = (d == "bigquery" || mysql) && val_take(mut p, "AGGREGATE")
+        let table = d == "bigquery" && val_take(mut p, "TABLE")
+        if !val_take(mut p, "FUNCTION") && !(d == "duckdb" && val_take(mut p, "MACRO")) { continue }
+        if drop {
+            if d == "duckdb" { table = val_take(mut p, "TABLE") }
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            while p.i < stmt.end && p.t[p.i].ident() {
+                if items_routine_target(mut p, qualifier) is .Some((label, _)) {
+                    let scope = items_routine_scope(session, temporary, table)
+                    let _ = active.remove((items_routine_key(label, d), scope))
+                }
+                if val_key(p) == "(" { p.i = val_group_end(p.t, p.i) }
+                if !val_take(mut p, ",") { break }
+            }
+            continue
+        }
+        val_if_not_exists(mut p)
+        let name = p.i
+        let .Some((label, spelling)) = items_routine_target(mut p, qualifier) else { continue }
+        let signature = if d == "clickhouse" {
+            if (try val_click_cluster(mut p)).is_err() || !val_take(mut p, "AS") { continue }
+            let arrow = val_identifier_lambda_arrow(p.t, p.i, true)
+            if arrow >= stmt.end { continue }
+            let args = format_sql(document, p.i, arrow, d)
+            if val_key(p) == "(" { "$spelling$args" } else { "$spelling($args)" }
+        } else if session && val_key(p) == "AS" || mysql && val_key(p) == "RETURNS" {
+            // A class or shared library declaration supplies no argument
+            // list. Show its name without implying a zero-argument call.
+            format_sql(document, name, p.i, d)
+        } else {
+            if val_key(p) != "(" { continue }
+            let after = val_group_end(p.t, p.i)
+            if d == "duckdb" { table = val_at(p.t, after + 1) == "TABLE" }
+            if session { table = val_at(p.t, after) == "RETURNS" && val_at(p.t, after + 1) == "TABLE" }
+            format_sql(document, name, after, d)
+        }
+        let key = (items_routine_key(label, d), items_routine_scope(session, temporary, table))
+        if !replace && active.contains(key) { continue }
+        active.insert(key, ItemRoutine { label, spelling, signature, table, aggregate })
+    }
+    let routines: Vec<ItemRoutine> = []
+    if session {
+        for key in move active.keys() {
+            if key.1 == .Temporary { let _ = active.remove((key.0, .Function)) }
+        }
+    }
+    for key in move active.keys() {
+        if active.remove(key) is .Some(item) { routines.push(move item) }
+    }
+    move routines
+}
+
+priv fn items_routine_calls(
+    routines: Vec<ItemRoutine>, relation: bool, site: ItemFunctionSite, prefix: str, call: bool,
+) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    for r in routines {
+        if r.table != relation || r.aggregate && site is .Scalar || !upper(r.label).starts_with(prefix) { continue }
+        items.push(CompletionItem {
+            label: r.label.clone(), kind: "function", category: if r.aggregate { "aggregate" } else { "function" },
+            clause_specific: true, score: if call { 600 } else { 100 },
+            insert_text: if call { r.spelling.clone() } else { "${r.spelling}(" },
+            detail: .Some(r.signature.clone()),
+        })
+    }
+    move items
+}

@@ -1,0 +1,100 @@
+namespace flowscope
+
+// An adjacent colon is a path operator in top:field, including when
+// the source is a staged file. A named parameter follows a separator.
+priv fn val_snow_bind_after(p: ValParser) -> bool {
+    p.i + 2 < p.t.len() && p.t[p.i].end < p.t[p.i + 1].start &&
+        p.t[p.i + 1].end == p.t[p.i + 2].start && (p.t[p.i + 2].ident() || p.t[p.i + 2].kind == "number")
+}
+
+priv fn val_snow_dollar_count(text: view str) -> bool {
+    let tag_end = text.find_from("$", 1) ?? text.len()
+    tag_end == text.len() || (tag_end + 1) * 2 == text.len()
+}
+
+priv fn val_snow_bind(mut p: ValParser) -> bool {
+    (val_snow_parameter(p) || val_question_param(p) || val_matches(p, ":")) && val_take_value(mut p)
+}
+
+// Drivers use NULL and empty strings for omitted LIMIT or OFFSET
+// arguments. TOP requires an integer or a parameter in every case.
+priv fn val_snow_count(mut p: ValParser, top: bool = false) fails { ValError } {
+    if val_snow_bind(mut p) { return }
+    if !top && (val_take(mut p, "NULL") || val_take(mut p, "''")) { return }
+    if !top && val_kind(p, "string") && (p.lint_extensions && p.t[p.i].text.starts_with("'") ||
+        p.t[p.i].text.starts_with("$") && val_snow_dollar_count(p.t[p.i].text)) {
+        p.i += 1
+        return
+    }
+    if val_kind(p, "number") && (p.lint_extensions || lex_digits(p.t[p.i].text, 0, 10, false) == p.t[p.i].text.len()) {
+        p.i += 1
+        return
+    }
+    fail val_expected(p, "a non-negative integer row count")
+}
+
+priv fn val_snow_paging(mut p: ValParser, top: bool) fails { ValError } {
+    let limit = !top || p.lint_extensions
+    let limited = limit && val_take(mut p, "LIMIT")
+    if limited { val_snow_count(mut p)? }
+    if !limited && p.lint_extensions && val_matches(p, "OFFSET") && p.i + 1 < p.t.len() &&
+        !(p.t[p.i + 1].kind is "number" | "string") && !(val_next(p) is "NULL" | "?" | ":") {
+        p.i += 1
+        val_lint_offset_rows(mut p)?
+    } else if val_take(mut p, "OFFSET") {
+        val_snow_count(mut p)?
+        if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+    }
+    if limit && !limited && val_take(mut p, "FETCH") {
+        if p.lint_extensions && (val_key(p) is "FIRST" | "NEXT") && p.i + 1 < p.t.len() &&
+            !(p.t[p.i + 1].kind is "number" | "string") && !(val_next(p) is "NULL" | "?" | ":" | "ROW" | "ROWS") {
+            val_lint_fetch(mut p)?
+            return
+        }
+        if !val_take(mut p, "FIRST") { let _ = val_take(mut p, "NEXT") }
+        if !p.lint_extensions || !(val_key(p) is "ROW" | "ROWS") { val_snow_count(mut p)? }
+        if !val_take(mut p, "ROW") { let _ = val_take(mut p, "ROWS") }
+        let _ = val_take(mut p, "ONLY")
+    }
+}
+
+// Only the outer SELECT may lock a hybrid table. Inspect its own clauses
+// after recognizing FOR, so an aggregate or a second source inside a
+// scalar subquery cannot disqualify a simple outer read. The caller
+// still needs a catalog to distinguish hybrid tables from other tables.
+priv fn val_snow_for_update(mut p: ValParser, first: u64, direct: bool) fails { ValError } {
+    if !direct { fail val_expected(p, "an outer SELECT for FOR UPDATE") }
+    let source = false
+    let in_source = false
+    let depth = p.t[first].depth
+    let i = first + 1
+    while i < p.i {
+        let key = p.t[i].upper
+        let next = val_at(p.t, i + 1)
+        let outer = p.t[i].depth == depth
+        let prior = p.t[i - 1].upper
+        if key == "(" && (next is "SELECT" | "WITH") {
+            let level = p.t[i].depth
+            i += 1
+            while i < p.i && p.t[i].depth > level { i += 1 }
+            continue
+        }
+        if outer && key == "FROM" && !(prior is "DISTINCT" | "." | ":") && !source {
+            source = true
+            in_source = true
+        } else if outer && (key is "WHERE" | "QUALIFY" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH") {
+            in_source = false
+        } else if key == "DISTINCT" && i == first + 1 || outer && (key == "HAVING" || key == "GROUP" && next == "BY") ||
+            in_source && (key == "JOIN" && !(prior is "AS" | "." | ":") || outer && key == ",") ||
+            key == "NEXTVAL" && prior == "." ||
+            prior != "." && next == "(" && aggregate_function(key, p.dialect) {
+            fail val_expected(p, "a single non-aggregated source for FOR UPDATE")
+        }
+        i += 1
+    }
+    if !source { fail val_expected(p, "a table to lock") }
+    val_need(mut p, "FOR")?
+    val_need(mut p, "UPDATE")?
+    if val_take(mut p, "WAIT") { val_uint(mut p)? }
+    else { let _ = val_take(mut p, "NOWAIT") }
+}

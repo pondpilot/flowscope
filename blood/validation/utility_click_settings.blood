@@ -1,0 +1,119 @@
+namespace flowscope
+
+priv fn val_click_set(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TRANSACTION") {
+        val_need(mut p, "SNAPSHOT")?
+        val_uint(mut p)?
+        return
+    }
+    if val_pair(mut p, "TIME", "ZONE") {
+        let _ = val_take(mut p, "=")
+        val_query_string(mut p)?
+        return
+    }
+    let defaults = val_pair(mut p, "DEFAULT", "ROLE")
+    if defaults || val_matches(p, "ROLE") && !(val_next(p) is ";" | "" | "=" | ",") {
+        if !defaults { p.i += 1 }
+        let cluster = defaults && val_matches(p, "ON")
+        if cluster { val_click_cluster(mut p)? }
+        val_click_principals(mut p, false, false)?
+        if defaults {
+            val_need(mut p, "TO")?
+            val_click_principals(mut p, true, false)?
+            if !cluster { val_click_cluster(mut p)? }
+        }
+        return
+    }
+    val_click_setting_list(mut p, true)?
+}
+
+priv fn val_click_setting_map(mut p: ValParser, function: bool) fails { ValError } {
+    let close: view str = if function { ")" } else { "}" }
+    if val_take(mut p, close) { return }
+    loop {
+        val_query_string(mut p)?
+        val_need(mut p, val_choice(function, ",", ":"))?
+        val_query_string(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, close)?
+}
+
+priv fn val_click_setting_literal(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "+" | "-" {
+        p.i += 1
+        if !val_kind(p, "number") && !(val_key(p) is "INF" | "INFINITY" | "NAN") { fail val_expected(p, "a number") }
+        p.i += 1
+    } else if val_kind(p, "number") || val_kind(p, "string") ||
+        (val_key(p) is "TRUE" | "FALSE" | "NULL" | "NAN" | "INF" | "INFINITY") {
+        p.i += 1
+    } else { fail val_expected(p, "a setting value") }
+}
+
+// param_* collections are recursively literal. A normal map setting
+// instead has string keys and values, with no nested collections.
+priv fn val_click_parameter_literal(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "[" | "(" | "{") { val_click_setting_literal(mut p)?; return }
+    val_enter(mut p)?
+    let close: view str = if val_matches(p, "[") { "]" } else if val_matches(p, "(") { ")" } else { "}" }
+    p.i += 1
+    if !val_take(mut p, close) {
+        loop {
+            val_click_parameter_literal(mut p)?
+            if close == "}" {
+                val_need(mut p, ":")?
+                val_click_parameter_literal(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, close)?
+    }
+    p.level -= 1
+}
+
+priv fn val_click_typed_parameter(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "{")?
+    if !val_kind(p, "word") { fail val_expected(p, "a parameter name") }
+    p.i += 1
+    val_need(mut p, ":")?
+    val_type(mut p)?
+    val_need(mut p, "}")?
+}
+
+priv fn val_click_setting_value(mut p: ValParser, parameter: bool, identifiers: bool) fails { ValError } {
+    if parameter {
+        if val_kind(p, "word") || val_kind(p, "quoted") { val_name(mut p)? }
+        else { val_click_parameter_literal(mut p)? }
+    } else if val_take(mut p, "DEFAULT") { return }
+    else if val_matches(p, "MAP") && p.t[p.i].text == "map" && val_pair(mut p, "MAP", "(") {
+        val_click_setting_map(mut p, true)?
+    } else if val_matches(p, "{") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "word" {
+        val_click_typed_parameter(mut p)?
+    } else if val_take(mut p, "{") {
+        val_click_setting_map(mut p, false)?
+    } else if val_has_pair(p, "DISK", "(") {
+        p.i += 1
+        val_arguments(mut p)?
+    } else if identifiers && (val_kind(p, "word") || val_kind(p, "quoted")) { p.i += 1 }
+    else { val_click_setting_literal(mut p)? }
+}
+
+priv fn val_click_setting_list(mut p: ValParser, shorthand: bool = false, overridable: bool = false) fails { ValError } {
+    // SQLFluff also permits a bare name in a SETTINGS value. Preserve
+    // native SET, EXPLAIN and strict parsing when retrying for lint.
+    let identifiers = p.lint_extensions && p.i > 0 && p.t[p.i - 1].word("SETTINGS")
+    loop {
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a setting name") }
+        let parameter = p.t[p.i].text.starts_with("param_")
+        if parameter && p.t[p.i].text == "param_" && !val_next_is(p, ".") {
+            fail val_expected(p, "a parameter name after param_")
+        }
+        val_name(mut p)?
+        if !shorthand || parameter || val_matches(p, "=") {
+            val_need(mut p, "=")?
+            val_click_setting_value(mut p, parameter, identifiers)?
+        }
+        if overridable && !val_take(mut p, "OVERRIDABLE") { let _ = val_pair(mut p, "NOT", "OVERRIDABLE") }
+        if !val_take(mut p, ",") { return }
+    }
+}

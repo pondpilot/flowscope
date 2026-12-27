@@ -1,0 +1,65 @@
+namespace flowscope
+
+// Retain each component's SQL quoting. A parameter or an ambiguous
+// expression makes the whole path unknown, including preceding qualifiers.
+priv fn rel_spark_name(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<str> {
+    let raw = ""
+    let i = start
+    while i < end {
+        if i + 1 < end && t[i].word("IDENTIFIER") && t[i + 1].text == "(" {
+            let close = val_spark_literal_end(t.view_of()[..end], i)
+            if close >= end { return .None }
+            let parts = val_spark_literal_parts(t.view_of(), i + 1, close, dialect)
+            if parts.is_empty() { return .None }
+            for part in parts { raw.push(part.text) }
+            i = close + 1
+        } else {
+            raw.push(t[i].text)
+            i += 1
+        }
+    }
+    .Some(move raw)
+}
+
+// Spark also permits a single literal identifier for a declaration,
+// including a CTE name, a column name or a table alias.
+priv fn rel_spark_alias(t: Vec<Token>, i: u64, dialect: str) -> Option<str> {
+    if dialect != "sparksql" || i >= t.len() || !t[i].word("IDENTIFIER") { return .None }
+    // Spark's mutation grammar keeps the raw identifier clause as the
+    // alias text. A nested SELECT uses ordinary literal resolution.
+    if i + 1 < t.len() && t[i + 1].text == "(" && t[0].depth == t[i].depth &&
+        (t[0].upper is "UPDATE" | "DELETE" | "MERGE") {
+        let p = ValParser { t: t.view_of(), i, sql: "", dialect }
+        if (try val_spark_raw_identifier(mut p)).is_err() { return .None }
+        return .Some(expr_function_name(t, i, p.i))
+    }
+    let close = val_spark_literal_end(t.view_of(), i)
+    if close >= t.len() { return .None }
+    let parts = val_spark_literal_parts(t.view_of(), i + 1, close, dialect)
+    if parts.len() != 1 { return .None }
+    .Some(parts[0].text.clone())
+}
+
+// A decoded name may occur elsewhere in the statement. Use the grammar
+// range for a literal IDENTIFIER and for a table named TABLE immediately
+// after the optional TABLE keyword. Both can have a plain final part.
+priv fn rel_spark_occurrence(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelOccurrence> {
+    if start >= end || end > t.len() || dialect_family(dialect) != "databricks" { return .None }
+    let repeated = start > 0 && t[start - 1].word("TABLE") &&
+        std.text.eq_ignore_ascii_case(unquote(t[start].text), "TABLE")
+    if !repeated && start + 3 >= end { return .None }
+    let last = start
+    let literal = false
+    for i in start..end {
+        if t[i].text == "." { last = i + 1 }
+        if t[i].word("IDENTIFIER") && i + 1 < end && t[i + 1].text == "(" { literal = true }
+    }
+    if !(literal || repeated) || last >= end { return .None }
+    let full = Span { start: t[start].start, end: t[end - 1].end }
+    let tail = Span { start: t[last].start, end: full.end }
+    if last + 1 == end && t[last].kind == "quoted" && tail.end >= tail.start + 2 {
+        tail.start += 1
+        tail.end -= 1
+    }
+    .Some(RelOccurrence { full, tail })
+}

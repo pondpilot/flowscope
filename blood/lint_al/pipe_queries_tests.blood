@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "BigQuery pipe projections, table aliases and CTEs have separate scopes" {
+    let sql = "FROM src s |> WITH q AS (SELECT 1 AS key, 2 AS value) |> JOIN q j ON j.key=s.id |> SELECT s.id k, 1"
+    let tables = lint_test_findings(sql, "bigquery", "LINT_AL_001")?
+    assert tables.len() == 2
+    assert rf_test_fix(sql, tables, "LINT_AL_001") == sql.replace("src s", "src AS s").replace("q j", "q AS j")
+    assert al_test(sql, "bigquery", "LINT_AL_005").is_empty()
+    assert al_test(sql, "bigquery", "LINT_AL_002").len() == 1
+    assert al_test(sql, "bigquery", "LINT_AL_003").len() == 1
+    assert rf_test_count(rf_test(sql, "bigquery", "{}")?, "LINT_RF_004") == 2
+    let labels = "SELECT x FROM t |> SELECT 1 a, 2 a |> SELECT 3 a"
+    assert al_test(labels, "bigquery", "LINT_AL_008").len() == 1
+    assert al_test("FROM t a, v a |> SELECT a.id", "bigquery", "LINT_AL_004").is_empty()
+}
+
+test "BigQuery pipes preserve input aliases and do not turn EXTEND into a SELECT list" {
+    let sql = "SELECT id FROM t AS a |> WHERE a.id > 1"
+    let unused = al_test(sql, "bigquery", "LINT_AL_005")
+    assert unused.len() == 1 && unused[0].autofix.is_none()
+    assert al_test("SELECT a FROM t AS a", "bigquery", "LINT_AL_005").is_empty()
+    let expr = "SELECT id FROM t LIMIT 2 |> EXTEND `ID` key, 2 value |> ORDER BY `ID`"
+    assert al_test_config(expr, "bigquery", .Null).is_empty()
+    let refs = rf_test(expr, "bigquery", "{}")?
+    assert rf_test_count(refs, "LINT_RF_004") == 2
+    assert rf_test_fix(expr, refs, "LINT_RF_006") == expr.replace("`", "")
+    let grouped = "FROM t |> AGGREGATE SUM(v) AS value GROUP BY `K` AS key"
+    assert rf_test_count(rf_test(grouped, "bigquery", "{}")?, "LINT_RF_004") == 2
+}
+
+test "BigQuery pipe set operands and nested queries are visited once" {
+    let sql = "FROM t |> UNION ALL (SELECT 1 AS key), (SELECT 2 AS value) |> WHERE id IN (SELECT id FROM a, b)"
+    let refs = rf_test(sql, "bigquery", "{}")?
+    assert rf_test_count(refs, "LINT_RF_004") == 2
+    assert rf_test_count(refs, "LINT_RF_002") == 1
+    let nested = "SELECT * FROM t |> JOIN (SELECT a b, 2 FROM bar q) z ON t.x=z.b"
+    assert al_test(nested, "bigquery", "LINT_AL_001").len() == 2
+    assert al_test(nested, "bigquery", "LINT_AL_003").len() == 1
+    let join = "FROM t |> JOIN `U` u USING (`ID`)"
+    assert rf_test_fix(join, rf_test(join, "bigquery", "{}")?, "LINT_RF_006") == join.replace("`", "")
+}

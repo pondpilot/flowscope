@@ -1,0 +1,309 @@
+namespace flowscope
+
+test "Spark BIN BY exposes generated fields and moves distributed measures out of the original qualifier" {
+    let bins = "BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (value))"
+    let source = "metrics m $bins"
+    let all = "bin_distribute_ratio bin_end bin_start id ts_end ts_start value weight"
+    let retained = "id ts_end ts_start weight"
+    let joined = "metrics m JOIN categories c ON m.id=c.category_id $bins"
+    for (sql, expected) in [
+        ("SELECT z.| FROM $source AS z", all.clone()),
+        ("SELECT m.| FROM $source AS z", ""),
+        ("SELECT m.| FROM $source", retained.clone()),
+        ("SELECT q.| FROM (SELECT * FROM $source) q", all.clone()),
+        ("SELECT q.| FROM (SELECT z.* FROM $source AS z) q", all.clone()),
+        ("SELECT q.| FROM (SELECT m.* FROM $source) q", retained.clone()),
+        ("SELECT z.| FROM $joined AS z", "bin_distribute_ratio bin_end bin_start category category_id id ts_end ts_start value weight"),
+        ("SELECT c.| FROM $joined AS z", ""),
+        ("SELECT c.| FROM $joined", "category category_id"),
+        ("SELECT c.| FROM $source z JOIN categories c ON z.id=c.category_id", "category category_id"),
+        ("SELECT z.| FROM $source z, categories c", all.clone()),
+        ("FROM $source z SELECT z.|", all.clone()),
+        ("FROM metrics m |> $bins AS z |> SELECT z.^", all.clone()),
+        ("SELECT z.| FROM (SELECT * FROM metrics) m $bins AS z", all.clone()),
+        ("WITH t AS (SELECT * FROM metrics) SELECT z.| FROM t $bins AS z", all.clone()),
+        ("SELECT z.| FROM IDENTIFIER('metrics') m $bins AS IDENTIFIER('z')", all.clone()),
+        ("SELECT * FROM categories c WHERE EXISTS (SELECT c.| FROM $source z)", "category category_id"),
+        ("SELECT * FROM (SELECT category FROM categories) c WHERE EXISTS (SELECT c.| FROM $source z)", "category"),
+        ("WITH c AS (SELECT category FROM categories) SELECT * FROM c WHERE EXISTS (SELECT c.| FROM $source z)", "category"),
+        ("SELECT * FROM categories m WHERE EXISTS (SELECT m.| FROM $source z)", "category category_id"),
+        ("SELECT * FROM categories z WHERE EXISTS (SELECT z.| FROM $source z)", all.clone()),
+        ("SELECT * FROM $source z WHERE EXISTS (SELECT z.| FROM categories c)", all.clone()),
+        ("SELECT * FROM $source z WHERE EXISTS (SELECT m.| FROM categories c)", ""),
+        ("SELECT (SELECT z.| FROM $source q) FROM $source z", all.clone()),
+    ] {
+        let r = if sql.contains("|>") {
+            CompletionRequest { sql: sql.replace("^", ""), cursor_offset: sql.find("^")?, dialect: "sparksql" }
+        } else { completion_test_request(sql) }
+        r.schema = .Some(rel_spark_bin_schema())
+        r.dialect = "sparksql"
+        let names = completion_items(r).items.map { item => item.label.clone() }
+        names.sort()
+        assert std.text.join(names, " ") == expected
+    }
+    let r = completion_test_request("SELECT bi| FROM $source")
+    r.schema = .Some(rel_spark_bin_schema())
+    r.dialect = "sparksql"
+    let context = completion_context(r)
+    assert context.columns_in_scope.any { c => c.name == "bin_start" && c.table.is_none() && c.data_type == .Some("TIMESTAMP") }
+    assert context.columns_in_scope.any { c => c.name == "value" && c.table.is_none() }
+    assert completion_items(r).items.any { i => i.label == "bin_distribute_ratio" && i.kind == "column" }
+    r.dialect = "databricks"
+    assert !completion_items(r).items.any { i => i.label == "bin_distribute_ratio" }
+}
+
+test "Spark completion adds event time before a bare star without changing the original qualifier" {
+    let wm = "src WATERMARK a AS tm DELAY OF INTERVAL 2 HOURS s"
+    let direct = completion_test_request("SELECT tm| FROM $wm")
+    direct.schema = .Some(rel_alias_schema())
+    direct.dialect = "sparksql"
+    let context = completion_context(direct)
+    assert context.columns_in_scope.any { c => c.table.is_none() && c.name == "tm" && c.data_type == .Some("integer") }
+    assert completion_items(direct).items.any { item => item.label == "tm" && item.kind == "column" }
+    for (sql, expected) in [
+        ("SELECT s.| FROM $wm", "a b"),
+        ("SELECT p.| FROM (SELECT * FROM $wm) p", "a b tm"),
+        ("SELECT p.| FROM (SELECT s.* FROM $wm) p", "a b"),
+        ("SELECT p.| FROM ($wm) p", "a b tm"),
+        ("SELECT p.| FROM ($wm) p(k,m,n)", "k m n"),
+        ("WITH p AS (SELECT * FROM STREAM (src) WATERMARK a IDENTIFIER('tm') DELAY OF INTERVAL 2 HOURS s) SELECT p.| FROM p", "a b tm"),
+        ("WITH p AS (SELECT * FROM src WATERMARK a DELAY OF INTERVAL 2 HOURS s) SELECT p.| FROM p", "a b"),
+    ] {
+        let r = completion_test_request(sql)
+        r.schema = .Some(rel_alias_schema())
+        r.dialect = "sparksql"
+        let names = completion_items(r).items.map { item => item.label.clone() }
+        names.sort()
+        assert std.text.join(names, " ") == expected
+    }
+}
+
+test "Spark source completion follows the name through streaming and snapshot clauses" {
+    for source in [
+        "STREAM src", "STREAM (src)", "STREAM IDENTIFIER('src')", "STREAM (IDENTIFIER('src'))",
+        "STREAM src CHANGES FROM VERSION 1 WITH (k=2) IDENTIFIED BY feed",
+        "src CHANGES FROM VERSION 1 TO VERSION 2", "src@v1", "src WITH (k=2) TABLESAMPLE (1 ROWS)",
+        "src WATERMARK a AS tm DELAY OF INTERVAL 2 HOURS",
+    ] {
+        let request = completion_test_request("SELECT s.| FROM $source AS IDENTIFIER('s')")
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = "sparksql"
+        let context = completion_context(request)
+        assert context.tables_in_scope.len() == 1
+        let table = context.tables_in_scope[0]
+        assert table.alias == .Some("s") && table.name == "src" && table.matched_schema
+        let result = completion_items_from_context(request, context)
+        assert result.items.map { item => item.label.clone() } == ["a","b"]
+    }
+    for (dialect, source, name) in [
+        ("sparksql", "STREAM AS s", "AS"), ("databricks", "STREAM AS s", "STREAM"),
+        ("sparksql", "STREAM(src(1)) s", ""), ("sparksql", "STREAM (IDENTIFIER(:tbl)) s", ""),
+        ("sparksql", "STREAM(x,y) s", ""), ("databricks", "STREAM(src) s", ""),
+    ] {
+        let request = completion_test_request("SELECT s.| FROM $source")
+        request.dialect = dialect.clone()
+        request.schema = .Some(rel_alias_schema())
+        let context = completion_context(request)
+        assert context.tables_in_scope.len() == 1
+        assert context.tables_in_scope[0].name == name && context.tables_in_scope[0].alias == .Some("s")
+        assert completion_items_from_context(request, context).items.is_empty()
+    }
+}
+
+test "Spark grouped aliases expose inner positions while keeping members private" {
+    for (sql, labels) in [
+        ("SELECT s.| FROM (src x) s", "a b"),
+        ("SELECT s.| FROM ((src x(m,n)) b) AS IDENTIFIER('s')", "m n"),
+        ("SELECT s.| FROM (src x(m,n)) s(k,v)", "k v"),
+        ("SELECT s.| FROM (STREAM(src) x) s", "a b"),
+        ("SELECT s.| FROM (src x) WATERMARK a AS tm DELAY OF INTERVAL 2 HOURS s", "a b"),
+        ("SELECT s.| FROM (SELECT * FROM src) WATERMARK a AS tm DELAY OF INTERVAL 2 HOURS s", "a b"),
+        ("WITH q AS (SELECT a AS k,b FROM src) SELECT s.| FROM (q x) s", "b k"),
+        ("SELECT s.| FROM ((SELECT a AS k,b FROM src) x) s", "b k"),
+        ("WITH q AS (SELECT * FROM (src x(m,n)) s) SELECT q.| FROM q", "m n"),
+        ("SELECT s.| FROM (src x JOIN src y(u,v) ON x.a=y.u) s", "a b u v"),
+        ("SELECT s.| FROM (src x JOIN src y ON x.a=y.a) s", ""),
+        ("SELECT s.| FROM (src x JOIN src y ON x.a=y.a) s(k,m,n,l)", "k l m n"),
+        ("SELECT s.| FROM (src x JOIN src y USING(a)) s", "a"),
+        ("SELECT s.| FROM (src x JOIN src y USING(a)) s(k,m,n)", "k m n"),
+        ("SELECT s.| FROM (src x JOIN src y USING(a)) s(k,m)", ""),
+        ("SELECT s.| FROM ((src x JOIN src y USING(a)) z(k,m,n)) s", "k m n"),
+        ("SELECT s.| FROM (src x NATURAL JOIN src y) s", "a b"),
+        ("SELECT s.| FROM (src x NATURAL JOIN src y) s(k,m)", "k m"),
+        ("SELECT x.| FROM (src x) s", ""),
+    ] {
+        let request = completion_test_request(sql)
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = "sparksql"
+        let result = completion_items(request)
+        let names = result.items.map { item => item.label.clone() }
+        names.sort()
+        assert result.error.is_none() && std.text.join(names, " ") == labels
+    }
+}
+
+test "Spark wildcard positions survive joins, derived names and CTE references" {
+    let source = "src x JOIN src y USING(a)"
+    for (sql, labels) in [
+        ("SELECT p.| FROM (SELECT * FROM $source) p", "a"),
+        ("SELECT p.| FROM (SELECT * FROM $source) p(k,m,n)", "k m n"),
+        ("SELECT p.| FROM (SELECT * FROM $source) p(k,m)", ""),
+        ("SELECT p.| FROM (SELECT * FROM $source) p(k,m,m)", "k"),
+        ("SELECT p.| FROM (SELECT * EXCEPT(a) FROM $source) p(m,n)", "m n"),
+        ("SELECT p.| FROM (SELECT * FROM src x JOIN src y ON x.a=y.a) p", ""),
+        ("SELECT p.| FROM (SELECT * FROM src x JOIN src y ON x.a=y.a) p(k,m,n,o)", "k m n o"),
+        ("SELECT p.| FROM (SELECT * FROM src x LEFT ANTI JOIN src y ON x.a=y.a) p", "a b"),
+        ("SELECT p.| FROM (SELECT * FROM src x LEFT SEMI JOIN src y USING(b)) p", "a b"),
+        ("SELECT p.| FROM (SELECT x.*,y.* FROM $source) p(k,m,n,o)", "k m n o"),
+        ("SELECT p.| FROM (SELECT *,* FROM src) p(k,m,n,o)", "k m n o"),
+        ("SELECT p.| FROM (FROM $source SELECT *) p(k,m,n)", "k m n"),
+        ("WITH q AS (SELECT * FROM $source) SELECT q.| FROM q", "a"),
+        ("WITH q(k,m,n) AS (SELECT * FROM $source) SELECT q.| FROM q", "k m n"),
+        ("WITH q AS (SELECT * FROM $source) SELECT p.| FROM q p(k,m,n)", "k m n"),
+        ("WITH q AS (SELECT * FROM $source) SELECT p.| FROM (SELECT * FROM q) p(k,m,n)", "k m n"),
+        ("SELECT `表`.| FROM (SELECT x.b,y.b FROM $source) AS `表`(`左`,`右`)", "右 左"),
+    ] {
+        let request = completion_test_request(sql)
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = "sparksql"
+        let result = completion_items(request)
+        let names = result.items.map { item => item.label.clone() }
+        names.sort()
+        assert result.error.is_none() && std.text.join(names, " ") == labels
+    }
+}
+
+test "Spark join key order controls the types of positional wildcard names" {
+    for source in [
+        "(src x JOIN src y USING(b,a)) p(k,m)",
+        "(SELECT * FROM src x JOIN src y USING(b,a)) p(k,m)",
+        "(SELECT * FROM src x LEFT SEMI JOIN src y USING(b)) p(k,m)",
+    ] {
+        let request = completion_test_request("SELECT p.| FROM $source")
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = "sparksql"
+        let result = completion_items(request)
+        assert result.items.len() == 2
+        assert items_find(result, "k")?.detail == .Some("varchar")
+        assert items_find(result, "m")?.detail == .Some("integer")
+    }
+}
+
+test "Repeated Spark wildcard projections keep unique fields addressable" {
+    let sql = "WITH q0 AS (SELECT * FROM src)"
+    for i in 1..18 {
+        let prev = i - 1
+        sql.push(", q$i AS (SELECT *,* FROM q$prev)")
+    }
+    let request = completion_test_request("$sql SELECT p.| FROM (SELECT *,1 AS mark FROM q17) p")
+    request.schema = .Some(rel_alias_schema())
+    request.dialect = "sparksql"
+    assert completion_items(request).items.map { item => item.label.clone() } == ["mark"]
+}
+
+test "Spark completion resolves literal paths while preserving quoted metadata boundaries" {
+    for dialect in ["databricks", "sparksql"] {
+        for (schema, name) in [("`a.b`", "`d``t`"), ("a.b", "d`t")] {
+            let catalog = SchemaMetadata {
+                default_catalog: .Some("warehouse"), default_schema: .Some(schema.clone())
+                tables: [SchemaTable {
+                    catalog: .Some("warehouse"), schema: .Some(schema.clone()), name: name.clone(),
+                    columns: [ColumnSchema { name: "id", data_type: .Some("int") }]
+                }]
+            }
+            let path = "warehouse.`a.b`.`d``t`"
+            for reference in [path.clone(), "IDENTIFIER('$path')", "`d``t`"] {
+                let request = completion_test_request("SELECT s.| FROM $reference s")
+                request.schema = .Some(catalog.clone())
+                request.dialect = dialect.clone()
+                let ctx = completion_context(request)
+                assert ctx.tables_in_scope.len() == 1 && ctx.tables_in_scope[0].matched_schema
+                assert ctx.tables_in_scope[0].canonical == path && ctx.tables_in_scope[0].alias == .Some("s")
+                let items = completion_items_from_context(request, ctx)
+                assert items.items.len() == 1 && items.items[0].insert_text == "id"
+            }
+            let request = completion_test_request("SELECT * FROM |")
+            request.schema = .Some(catalog.clone())
+            request.dialect = dialect.clone()
+            let items = completion_items_from_context(request, completion_context(request))
+            assert items.items.any { item => item.kind == "schemaTable" && item.insert_text == "`a.b`.`d``t`" }
+        }
+    }
+}
+
+test "Spark completion does not match a dynamic relation to an ordinary table named identifier" {
+    for reference in ["IDENTIFIER(:table_name)", "IDENTIFIER(:schema).t", "d.IDENTIFIER(:t)", "IDENTIFIER('d.x')(1)"] {
+        let request = completion_test_request("SELECT s.| FROM $reference s")
+        request.dialect = "databricks"
+        request.schema = .Some(SchemaMetadata { tables: [
+            SchemaTable { name: "identifier", columns: [ColumnSchema { name: "incorrect" }] },
+            SchemaTable { name: "d.x", columns: [ColumnSchema { name: "incorrect" }] },
+        ] })
+        let ctx = completion_context(request)
+        assert ctx.tables_in_scope.len() == 1 && ctx.tables_in_scope[0].alias == .Some("s")
+        assert !ctx.tables_in_scope[0].matched_schema && ctx.tables_in_scope[0].name.is_empty()
+        let items = completion_items_from_context(request, ctx)
+        assert !(items.items.any { item => item.label == "incorrect" })
+    }
+}
+
+test "Spark completion follows literal declarations through CTEs, derived tables and projections" {
+    for (sql, labels) in [
+        ("WITH IDENTIFIER('a')(IDENTIFIER('x')) AS (SELECT id FROM src) SELECT a.| FROM a", "x"),
+        ("WITH IDENTIFIER('q')(a, IDENTIFIER('b'), c) AS (SELECT x,y,z FROM src) SELECT q.| FROM q", "a b c"),
+        ("SELECT q.| FROM (SELECT id FROM src) AS IDENTIFIER('q')(IDENTIFIER('k'))", "k"),
+        ("SELECT q.| FROM (SELECT id AS IDENTIFIER('new' '_key') FROM src) AS IDENTIFIER('q')", "new_key"),
+        ("WITH q AS (SELECT IDENTIFIER('s.id') FROM src s) SELECT q.| FROM q", "id"),
+        ("SELECT s.| FROM src AS IDENTIFIER('s')", "id other"),
+        ("SELECT s.| FROM IDENTIFIER(r'src') AS IDENTIFIER(R's')", "id other"),
+        ("WITH q AS (SELECT IDENTIFIER(r's.id') FROM IDENTIFIER(r'src') s) SELECT q.| FROM q", "id"),
+        ("SELECT q.| FROM src AS IDENTIFIER('q')(IDENTIFIER('k'), z)", "k z"),
+    ] {
+        let expected = labels.split(" ")
+        let request = completion_test_request(sql)
+        request.dialect = "sparksql"
+        request.schema = .Some(SchemaMetadata { tables: [
+            SchemaTable { name: "src", columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "other" }] }
+        ] })
+        let result = completion_items(request)
+        let actual = result.items.map { item => item.insert_text.clone() }
+        assert result.error.is_none() && actual.len() == expected.len()
+        for label in expected { assert actual.contains(label) }
+    }
+}
+
+test "Spark completion keeps original byte spans and escapes aliases only on insertion" {
+    let prefix = "WITH IDENTIFIER('q')(IDENTIFIER('`name.東``京`')) AS (SELECT '🚀') SELECT q."
+    let request = completion_test_request("${prefix}na|me FROM q")
+    request.dialect = "sparksql"
+    let result = completion_items(request)
+    assert result.token is .Some(t) && t.value == "name" && t.span == Span { start: prefix.len(), end: prefix.len() + 4 }
+    assert result.items.len() == 1 && result.items[0].label == "name.東`京"
+    assert result.items[0].insert_text == "`name.東``京`"
+    let alias = items_test_request("sparksql", "SELECT id AS IDENTIFIER('chosen') FROM src ORDER BY chos|")
+    assert alias.items.any { item => item.insert_text == "chosen" }
+    let cte = items_test_request("sparksql", "WITH IDENTIFIER('orders') AS (SELECT 1) SELECT * FROM ord|")
+    assert cte.items.any { item => item.insert_text == "orders" }
+}
+
+test "Spark completion leaves computed names and unrelated dialects on their own paths" {
+    for dialect in ["sparksql", "databricks", "postgres", "mysql"] {
+        let request = completion_test_request("SELECT q.| FROM (SELECT IDENTIFIER(:col) FROM src) q")
+        request.dialect = dialect.clone()
+        let items = completion_items(request)
+        assert !(items.items.any { item => item.insert_text == "col" })
+        let spec = "SELECT q.| FROM (SELECT IDENTIFIER('new_name') FROM src) q"
+        let projected = items_test_request(dialect, spec)
+        let expected = if dialect is "sparksql" | "databricks" { "new_name" } else { "identifier" }
+        assert projected.items.len() == 1 && projected.items[0].insert_text == expected
+        let udf = items_test_request(dialect, "SELECT q.| FROM (SELECT t.IDENTIFIER('new_name') FROM src) q")
+        assert !(udf.items.any { item => item.insert_text == "new_name" })
+    }
+    for dialect in ["databricks", "mysql"] {
+        // An ordinary table alias named identifier can have a column list.
+        let alias = items_test_request(dialect, "SELECT * FROM src AS IDENTIFIER('new_name') ORDER BY new_|")
+        assert alias.items.any { item => item.insert_text == "new_name" }
+    }
+    let ctx = completion_test_enrich("WITH q AS (SELECT id AS IDENTIFIER('`a\\tb`') FROM src) SELECT q.| FROM q", "sparksql", false)
+    assert ctx.columns_in_scope.is_empty()
+}

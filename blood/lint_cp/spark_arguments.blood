@@ -1,0 +1,149 @@
+namespace flowscope
+
+// Databricks permits an alias inside a parenthesized expression.
+// A call instead accepts a second literal without a separating comma.
+priv fn cp_spark_group_alias(t: [Token], group: CpCall, close: u64, mut words: Map<u64, CpWord>) {
+    if close <= group.open + 2 || group.argument != 1 { return }
+    let at = close - 1
+    let number = t[at].kind == "number"
+    if !number && !(t[at].upper is "TRUE" | "FALSE" | "NULL") { return }
+    if words.contains(t[at].start) || cp_argument_call(t, group.open, "databricks", words) ||
+        (t[group.open + 1].upper is "SELECT" | "WITH" | "VALUES") { return }
+    if number { cp_number_name(t, at, "databricks", true, mut words) }
+    else { cp_literal_alias(t, at, "databricks", mut words) }
+}
+
+// A call's first argument can be an expression followed by AS and a
+// datatype. Character types require literal parameters. A missing length
+// or VARCHAR(MAX) can still form a name or call in the argument list.
+priv fn cp_spark_argument_type(t: [Token], start: u64, dialect: str) -> bool {
+    if t[start].kind != "word" { return false }
+    let key = t[start].upper
+    let next = val_at(t, start + 1)
+    if key is "ARRAY" | "STRUCT" | "INTERVAL" { return true }
+    if key == "MAP" { return next == "<" }
+    if dialect == "databricks" && (key is "GEOGRAPHY" | "GEOMETRY") {
+        return next == "(" && start + 3 < t.len() && (t[start + 2].kind == "number" ||
+            t[start + 2].word("ANY")) && t[start + 3].text == ")"
+    }
+    let sized = next == "(" && start + 2 < t.len() &&
+        ((t[start + 2].kind is "number" | "string") || (t[start + 2].upper is ")" | "TRUE" | "FALSE" | "NULL"))
+    cp_literal_datatype(key, dialect, sized)
+}
+
+// Databricks also accepts an index column in a function. If the AS does
+// not start a cast it is a name, and the remaining operand is parsed
+// independently. Quoted strings and qualified function names stay opaque.
+priv fn cp_spark_index_argument(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Identifier)
+    let start = at + 1
+    if t[start].kind != "word" { return }
+    let end = cp_path_end(t, start)
+    if val_at(t, end) == "(" {
+        cp_mark_words(t[start..end], if end == start + 1 { .Function } else { .Protected }, mut words)
+        // A pseudo-type like ROW(id INT, amount DOUBLE) is parsed as a
+        // call with pairs of index names. Keep literal operands separate.
+        let close = cp_group_end(t, end)
+        for i in end + 1..close {
+            if t[i].depth != t[end].depth + 1 || !(t[i - 1].text is "(" | ",") ||
+                !t[i].ident() || i + 1 >= close || !t[i + 1].ident() || !(val_at(t, i + 2) is "," | ")") { continue }
+            for item in t[i..i + 2] {
+                if item.kind == "word" && !cp_value_word(item.upper, "databricks") {
+                    words.insert(item.start, .Identifier)
+                }
+            }
+        }
+    } else {
+        cp_mark_words(t[start..end], .Identifier, mut words)
+    }
+}
+
+// A projection comma in a Databricks call can end the SELECT argument.
+// Later expressions use the call's own grammar, which admits index names
+// and the FROM separator after an aliased expression.
+priv fn cp_spark_argument_clause(t: [Token], at: u64, call: CpCall, mut words: Map<u64, CpWord>) {
+    let open = call.open
+    if open == 0 || call.argument == 1 || !t[open + 1].word("SELECT") || cp_quantified_call(t, open) ||
+        t[open - 1].word("BY") || open > 1 && (t[open - 1].upper is "ALL" | "DISTINCT") &&
+            lint_set_operator(t[open - 2]) ||
+        !(t[at].upper is "FROM" | "WHERE" | "LIMIT" | "OFFSET" | "HAVING" | "QUALIFY") ||
+        !(cp_argument_call(t, open, "databricks", words) || (t[open - 1].upper is "LATERAL" | "DISTINCT")) { return }
+    if t[at].word("FROM") {
+        let first = at
+        while first > open + 1 && !(t[first - 1].depth == t[at].depth && t[first - 1].text == ",") { first -= 1 }
+        let p = ValParser { t: t[..at], i: first, dialect: "databricks", sql: "", lint_extensions: true }
+        if (try val_expr(mut p)).is_err() || p.i != at { return }
+    }
+    words.insert(t[at].start, .Identifier)
+}
+
+priv fn cp_spark_argument_as(t: [Token], at: u64, call: CpCall, dialect: str, mut words: Map<u64, CpWord>) {
+    if call.open == 0 || at + 1 >= t.len() { return }
+    let function = t[call.open - 1]
+    let first = val_at(t, call.open + 1)
+    let next = val_at(t, at + 2)
+    let target = t[at + 1]
+    let named = target.ident() && (next is "," | ")")
+    let role = words.lookup(function.start) ?? CpWord.Ordinary
+    let modifier = (function.upper is "ALL" | "DISTINCT") && call.open > 1 && !t[call.open - 2].word("SELECT")
+    let typed = call.argument == 1 && cp_spark_argument_type(t, at + 1, dialect)
+    if dialect == "sparksql" && named && next == ")" && !typed && function.word("SELECT") &&
+        call.open > 1 && t[call.open - 2].text == "(" {
+        // An untyped label completes a bracketed projection rather
+        // than the argument grammar for a function called SELECT.
+        words.insert(function.start, .Keyword)
+        words.insert(target.start, .ColumnAlias)
+        return
+    }
+    let grouped = function.word("NOT") || modifier && function.word("DISTINCT")
+    if named && next == ")" && ((function.upper is "TABLE" | "VALUES") && role == .Identifier ||
+        grouped && (function.word("NOT") && !call.projection || dialect == "sparksql" && !typed)) {
+        // NOT and DISTINCT can introduce an aliased expression instead
+        // of a call. A cast or a Databricks index favors the function.
+        if grouped { words.insert(function.start, .Keyword) }
+        words.insert(t[at].start, .Keyword)
+        words.insert(target.start, if call.in_from { .TableAlias } else { .ColumnAlias })
+        return
+    }
+    let prefix = role == .Function || modifier || (function.word("NOT") && call.projection) ||
+        (function.upper is "LIKE" | "ILIKE" | "LATERAL")
+    let callable = prefix || (function.kind == "word" && !(function.upper is "TABLE" | "EXISTS" | "IN") &&
+        cp_function(t, call.open - 1, dialect))
+    if (first is "SELECT" | "WITH" | "VALUES") && (val_at(t, call.open + 2) != "(" ||
+        !((words.lookup(t[call.open + 1].start) ?? CpWord.Ordinary) is .Identifier | .Function)) {
+        // LATERAL(SELECT ...) is also a function production. After the
+        // first comma its remaining expressions use the argument grammar.
+        if dialect == "databricks" && (function.word("LATERAL") || callable) && first == "SELECT" &&
+            call.argument > 1 && target.ident() && next != "(" && !function.word("BY") &&
+            !cp_quantified_call(t, call.open) && !(modifier && lint_set_operator(t[call.open - 2])) {
+            cp_spark_index_argument(t, at, mut words)
+        } else if first == "VALUES" && call.in_from && function.word("TABLE") && role == .Keyword && target.ident() {
+            words.insert(target.start, .TableAlias)
+        }
+        return
+    }
+    if named && next == ")" && !prefix && (!function.ident() || (function.upper is "SELECT" |
+        "DISTINCT" | "ALL" | "WHERE" | "THEN" | "ELSE" | "WHEN" | "BY" | "RETURN")) {
+        words.insert(target.start, .ColumnAlias)
+        return
+    }
+    let cast = function.upper is "CAST" | "TRY_CAST" | "SAFE_CAST"
+    if !cast && !callable && !function.word("STRUCT") { return }
+    // A named struct with several fields uses column aliases. With one
+    // field the complete cast grammar has precedence over the constructor.
+    if named && function.word("STRUCT") && !(typed && next == ")") &&
+        (dialect == "sparksql" || typed || words.lookup(function.start) == .Some(CpWord.Keyword)) {
+        words.insert(function.start, .Keyword)
+        words.insert(t[at].start, .Keyword)
+        words.insert(target.start, .ColumnAlias)
+    } else if typed {
+        words.insert(t[at].start, .Keyword)
+        if (target.upper is "STRUCT" | "ARRAY") && next == ")" { words.insert(target.start, .Keyword) }
+        else if !cast {
+            let end = cp_declared_type(t, at + 1, dialect, mut words)
+            if end == at + 1 { words.insert(target.start, .Type) }
+        }
+    } else if dialect == "databricks" && (target.ident() || target.kind == "string") {
+        cp_spark_index_argument(t, at, mut words)
+    }
+}

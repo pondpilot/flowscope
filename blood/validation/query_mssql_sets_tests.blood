@@ -1,0 +1,93 @@
+namespace flowscope
+
+test "T-SQL set operands keep outer and subquery ordering separate" {
+    for dialect in ["mssql", "fabric"] {
+        check_utility("DECLARE c CURSOR FOR SELECT x FROM t ORDER BY x OPTION (RECOMPILE)", dialect)?
+        for sql in [
+            "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 OFFSET 0 ROWS",
+            "SELECT 1 EXCEPT ALL SELECT 2 INTERSECT ALL SELECT 3",
+            "SELECT 1 UNION SELECT TOP 2 x FROM t ORDER BY 1 OFFSET 0 ROWS",
+            "SELECT * FROM (SELECT TOP 2 WITH TIES x FROM t ORDER BY x UNION SELECT 1) AS q",
+            "SELECT (SELECT x FROM t ORDER BY x OFFSET 0 ROWS FETCH NEXT 1 ROW ONLY)",
+            "SELECT * FROM (SELECT x FROM t ORDER BY x FOR JSON PATH) q",
+            "INSERT INTO t SELECT x FROM s ORDER BY x OPTION (RECOMPILE)",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT 1 UNION DISTINCT SELECT 2", "SELECT 1 UNION ALL BY NAME SELECT 2",
+            "SELECT 1 MINUS SELECT 2", "SELECT 1 INTERSECT DISTINCT SELECT 2",
+            "SELECT TOP 1 x FROM t ORDER BY x UNION SELECT 1",
+            "(SELECT TOP 1 x FROM t ORDER BY x) UNION SELECT 1",
+            "SELECT * FROM (SELECT TOP 1 WITH TIES x FROM t) q",
+            "SELECT * FROM (SELECT x FROM t ORDER BY x) q",
+            "SELECT * FROM ((SELECT x FROM t) ORDER BY x OFFSET 1 ROW) q",
+            "SELECT (SELECT x FROM t OPTION (RECOMPILE))",
+            "SELECT 1 UNION SELECT 2 OFFSET 1 ROWS",
+            "SELECT x FROM t ORDER BY x OFFSET a=b ROWS",
+            "SELECT x FROM t ORDER BY x OFFSET 0 ROWS FETCH NEXT a IN (1,2) ROWS ONLY",
+            "INSERT INTO t SELECT x FROM s FOR XML AUTO",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL derived row constructors require a source alias and scalar fields" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS d(id, [key])",
+            "SELECT * FROM (VALUES ((SELECT id FROM src))) d(id)",
+            "SELECT * FROM ((SELECT 1 UNION ALL SELECT 2)) AS d(n)",
+            "SELECT * FROM (SELECT 1) using",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "TABLE t", "VALUES (1)", "SELECT 1 UNION VALUES (2)",
+            "SELECT (VALUES (1))", "WITH t AS (VALUES (1)) SELECT * FROM t",
+            "SELECT * FROM ((VALUES (1))) d(v)", "SELECT * FROM (VALUES (1))",
+            "SELECT * FROM (VALUES (DEFAULT)) d(v)", "SELECT * FROM (VALUES (a=b)) d(v)",
+            "SELECT * FROM (VALUES ROW(1)) d(v)", "SELECT * FROM (VALUES (1) UNION SELECT 2) d",
+            "SELECT * FROM (SELECT 1)", "SELECT * FROM (SELECT 1) t(n int)",
+            "SELECT * FROM (SELECT 1) t(@v)",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL derived mutations own their OUTPUT clause" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "INSERT INTO dst SELECT x FROM (DELETE src OUTPUT deleted.x) d",
+            "INSERT INTO dst SELECT * FROM (UPDATE src SET x=1 OUTPUT inserted.x INTO audit) d",
+            "INSERT INTO dst SELECT * FROM (SELECT * FROM (DELETE src OUTPUT deleted.x) d) q",
+            "SELECT * FROM (INSERT INTO t OUTPUT inserted.id VALUES (1)) AS i",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT * FROM (DELETE FROM t) d", "INSERT INTO dst SELECT * FROM (UPDATE src SET x=1) d",
+            "INSERT INTO dst OUTPUT inserted.id SELECT * FROM (DELETE t) q",
+            "INSERT INTO dst SELECT * FROM (INSERT INTO t OUTPUT inserted.x SELECT * FROM (DELETE s OUTPUT deleted.x) d) q",
+            "SELECT (DELETE FROM t OUTPUT deleted.x)",
+            "WITH c AS (SELECT * FROM (DELETE src OUTPUT deleted.x) d) INSERT INTO dst SELECT * FROM c",
+            "INSERT INTO dst SELECT (SELECT x FROM (DELETE src OUTPUT deleted.x) d)",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "Fabric nested WITH is scoped to a CTE definition" {
+    let nested = "WITH a AS (WITH b AS (SELECT 1 AS x) SELECT x FROM b) SELECT x FROM a"
+    check_val_accept(nested, "fabric")
+    assert (try parse_sql_with_dialect(nested, "mssql")).is_err()
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("WITH recursive([key]) AS (SELECT 1) SELECT * FROM recursive", dialect)
+        for sql in [
+            "WITH RECURSIVE c AS (SELECT 1) SELECT 1", "WITH c(x int) AS (SELECT 1) SELECT 1",
+            "WITH c(@x) AS (SELECT 1) SELECT 1", "WITH c AS (DELETE t OUTPUT deleted.id) SELECT * FROM c",
+            "INSERT INTO t WITH c AS (SELECT 1 AS x) SELECT x FROM c",
+            "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) d",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL standalone lint accepts SQLFluff derived table and TOP extensions" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT * FROM (SELECT 1 AS a)",
+        "SELECT TOP 1 x FROM t ORDER BY x UNION ALL SELECT TOP 1 x FROM s ORDER BY x DESC"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+}

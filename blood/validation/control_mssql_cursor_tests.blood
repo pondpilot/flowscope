@@ -1,0 +1,60 @@
+namespace flowscope
+
+test "SQL Server variable declarations put nullability before the initializer" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "DECLARE @v INT NULL, @w INT NOT NULL", "DECLARE @v AS dbo.[key] NOT NULL = 1",
+            "DECLARE @name NVARCHAR(20) NULL=N'a', @c CURSOR NOT NULL, @b BIT NULL=0",
+            "CREATE PROCEDURE p AS BEGIN DECLARE @v INT NULL, @w INT NOT NULL = 2; SELECT @w END"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "DECLARE @v INT NOT", "DECLARE @v INT NULL NULL", "DECLARE @v INT NULL NOT NULL",
+            "DECLARE @v INT = 1 NOT NULL", "DECLARE @v INT NOT NULL = DEFAULT",
+            "DECLARE @v TABLE(a INT) NULL", "DECLARE @c CURSOR NULL ="
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+        for sql in ["DECLARE @t TABLE(x INT), @u TABLE(y INT)", "DECLARE @x INT, @t TABLE(y INT)"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+    }
+}
+
+test "T-SQL GLOBAL can name the cursor before a clause, label or next statement" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "OPEN GLOBAL", "CLOSE GLOBAL", "DEALLOCATE GLOBAL", "FETCH FROM GLOBAL", "FETCH GLOBAL INTO @v",
+            "FETCH NEXT FROM GLOBAL INTO @v", "FETCH RELATIVE -1 FROM GLOBAL INTO @v",
+            "BEGIN CLOSE GLOBAL END", "IF 1=1 OPEN GLOBAL ELSE PRINT 1", "OPEN GLOBAL THROW",
+            "OPEN GLOBAL [@cur]", "DELETE FROM t WHERE CURRENT OF GLOBAL"
+        ] { assert parse_sql_with_dialect(sql, dialect)?.len() == 1 }
+        for sql in ["OPEN GLOBAL", "CLOSE GLOBAL", "DEALLOCATE GLOBAL", "FETCH GLOBAL",
+            "DELETE FROM t WHERE CURRENT OF GLOBAL", "UPDATE t SET k=1 WHERE CURRENT OF GLOBAL"] {
+            assert parse_sql_with_dialect("$sql PRINT 1", dialect)?.len() == 2
+            assert parse_sql_with_dialect("$sql\nGO\nSELECT 1", dialect)?.len() == 2
+            assert parse_sql_with_dialect("$sql done: SELECT 1", dialect)?.len() == 3
+            assert (try parse_sql_with_dialect("$sql @c", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL cursor references distinguish named cursors, variables and fetch orientations" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "DECLARE [@c] CURSOR LOCAL FOR SELECT 1", "DECLARE @c AS CURSOR",
+            "DECLARE [select] INSENSITIVE SCROLL CURSOR FOR SELECT 1",
+            "OPEN GLOBAL [select]", "CLOSE @cursor", "DEALLOCATE [@c]",
+            "FETCH NEXT", "FETCH ABSOLUTE INTO @x", "FETCH FIRST FROM GLOBAL c INTO @x, @y",
+            "FETCH RELATIVE -1 FROM @cursor INTO @x", "FETCH ABSOLUTE @off FROM [from]"
+        ] { check_utility(sql, dialect)? }
+        assert parse_sql_with_dialect("FETCH NEXT PRINT 1", dialect)?.len() == 2
+        for sql in [
+            "DECLARE c AS CURSOR FOR SELECT 1", "DECLARE SELECT CURSOR FOR SELECT 1",
+            "DECLARE [] CURSOR FOR SELECT 1", "OPEN SELECT", "OPEN 'cursor'", "OPEN GLOBAL @c",
+            "CLOSE KEY", "DEALLOCATE []", "DEALLOCATE GLOBAL @c",
+            "FETCH NEXT IN c", "FETCH NEXT FROM c INTO x", "FETCH c INTO @a, [@b]",
+            "FETCH c INTO @x.y", "FETCH FROM @c INTO @a, x", "FETCH ABSOLUTE [@i] FROM c",
+            "FETCH RELATIVE 2147483648 FROM c", "FETCH RELATIVE +@v FROM c", "FETCH ABSOLUTE FROM c",
+            "FETCH NEXT FROM GLOBAL @c INTO @a"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}

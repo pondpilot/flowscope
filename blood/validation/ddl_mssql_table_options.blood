@@ -1,0 +1,213 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMssqlTableOptions { Create, Alter, External, TableType, Query }
+
+// CREATE TABLE, ALTER TABLE SET and CREATE TYPE AS TABLE share only
+// part of their option grammar. Even ON and OFF can introduce clauses,
+// so parsing the right-hand side as a scalar expression is ambiguous.
+priv fn val_mssql_table_options(mut p: ValParser, context: ValMssqlTableOptions) fails { ValError } {
+    val_need(mut p, "(")?
+    let distributed = false
+    let create = context == .Create || context == .Query
+    let alter = context == .Alter
+    loop {
+        if context == .External { val_mssql_external_table_option(mut p)? }
+        else if create && p.dialect == "fabric" && val_pair(mut p, "CLUSTER", "BY") {
+            val_mssql_name_list(mut p)?
+        }
+        else if create && val_take(mut p, "CLUSTERED") { val_clustered_option(mut p)? }
+        else if create && val_take(mut p, "PARTITION") { val_mssql_partition_option(mut p)? }
+        else if create && (val_key(p) is "DATA_COMPRESSION" | "XML_COMPRESSION") {
+            val_mssql_index_option(mut p, .Table)?
+        } else if !create || !val_take(mut p, "HEAP") {
+            let key = p.i
+            if !val_kind(p, "word") { fail val_expected(p, "table option") }
+            p.i += 1
+            val_need(mut p, "=")?
+            match p.t[key].upper {
+                "MEMORY_OPTIMIZED" if !alter => val_mssql_ddl_switch(mut p)?,
+                "DURABILITY" if create => {
+                    if !val_take(mut p, "SCHEMA_ONLY") { val_need(mut p, "SCHEMA_AND_DATA")? }
+                },
+                "LOCK_ESCALATION" if alter => {
+                    if !val_take(mut p, "TABLE") && !val_take(mut p, "AUTO") { val_need(mut p, "DISABLE")? }
+                },
+                "FILESTREAM_ON" if alter => val_mssql_storage_name(mut p)?,
+                "FILETABLE_DIRECTORY" if create || alter => {
+                    if !val_take(mut p, "NULL") { val_mssql_text(mut p)? }
+                },
+                "FILETABLE_COLLATE_FILENAME" if create => {
+                    if !val_kind(p, "word") { fail val_expected(p, "a collation name") }
+                    val_mssql_source_ident(mut p)?
+                },
+                "FILETABLE_PRIMARY_KEY_CONSTRAINT_NAME" | "FILETABLE_STREAMID_UNIQUE_CONSTRAINT_NAME" |
+                "FILETABLE_FULLPATH_UNIQUE_CONSTRAINT_NAME" if create => val_mssql_source_ident(mut p)?,
+                "LOCATION" if create => val_need(mut p, "USER_DB")?,
+                "DISTRIBUTION" if create => {
+                    distributed = true
+                    if !val_take(mut p, "REPLICATE") { val_mssql_distribution(mut p)? }
+                },
+                "LEDGER" if create => val_mssql_ledger(mut p)?,
+                "REMOTE_DATA_ARCHIVE" if create || alter => val_mssql_archive(mut p, alter)?,
+                "SYSTEM_VERSIONING" if create || alter => val_mssql_versioning(mut p)?,
+                "DATA_DELETION" if create || alter => val_mssql_data_deletion(mut p)?,
+                _ => {
+                    p.i = key
+                    fail val_expected(p, "table option")
+                },
+            }
+        }
+        if context == .TableType || !val_take(mut p, ",") { break }
+    }
+    if context == .Query && p.dialect == "mssql" && !distributed { fail val_expected(p, "DISTRIBUTION") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_partition_option(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if p.dialect == "generic" { val_ident(mut p)? }
+    else { val_mssql_source_ident(mut p)? }
+    val_mssql_partition_values(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_partition_values(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "RANGE")?
+    if !val_take(mut p, "LEFT") { let _ = val_take(mut p, "RIGHT") }
+    val_need(mut p, "FOR")?
+    val_need(mut p, "VALUES")?
+    if p.dialect == "generic" { val_ddl_exprs(mut p)?; return }
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    val_mssql_scalar(mut p)?
+    while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_retention(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    if val_take(mut p, "INFINITE") { return }
+    val_mssql_integer(mut p)?
+    if (std.num.parse_u64(p.t[p.i - 1].text) ?? 0) == 0 { fail val_expected(p, "a positive retention period") }
+    if !(val_key(p) is "DAY" | "DAYS" | "WEEK" | "WEEKS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS") {
+        fail val_expected(p, "a retention period unit")
+    }
+    p.i += 1
+}
+
+// Unlike table paths, [schema.]name here cannot omit the schema
+// before a leading dot or name an object in another database.
+priv fn val_mssql_local_name(mut p: ValParser) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    if val_take(mut p, ".") { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_versioning(mut p: ValParser) fails { ValError } {
+    // SQLFluff accepts settings after OFF for the temporal options.
+    if !val_take(mut p, "OFF") { val_need(mut p, "ON")? }
+    else if !p.lint_extensions { return }
+    if !val_take(mut p, "(") { return }
+    let seen = Set.new<str>()
+    loop {
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct system versioning option") }
+        if val_take(mut p, "HISTORY_TABLE") {
+            val_need(mut p, "=")?
+            val_mssql_local_name(mut p)?
+        } else if val_take(mut p, "DATA_CONSISTENCY_CHECK") {
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else {
+            val_need(mut p, "HISTORY_RETENTION_PERIOD")?
+            val_mssql_retention(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_data_deletion(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "OFF") { val_need(mut p, "ON")? }
+    else if !p.lint_extensions { return }
+    if p.lint_extensions && !val_matches(p, "(") { return }
+    val_need(mut p, "(")?
+    let filter = false
+    for i in 0..2 {
+        if i == 1 && !val_take(mut p, ",") { break }
+        if val_take(mut p, "FILTER_COLUMN") {
+            filter = true
+            val_need(mut p, "=")?
+            val_mssql_source_ident(mut p)?
+        } else {
+            val_need(mut p, "RETENTION_PERIOD")?
+            val_mssql_retention(mut p)?
+        }
+    }
+    if !filter { fail val_expected(p, "FILTER_COLUMN") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_archive(mut p: ValParser, alter: bool) fails { ValError } {
+    // SQLFluff also permits OFF and FILTER_PREDICATE when creating
+    // a table. ScriptDom restricts them to ALTER TABLE SET.
+    if !val_take(mut p, "ON") && !((alter || p.lint_extensions) && val_take(mut p, "OFF")) {
+        if !alter { fail val_expected(p, "ON") }
+        val_need(mut p, "OFF_WITHOUT_DATA_RECOVERY")?
+    }
+    val_need(mut p, "(")?
+    let migration = false
+    let filter = false
+    loop {
+        if !migration && val_take(mut p, "MIGRATION_STATE") {
+            migration = true
+            val_need(mut p, "=")?
+            if !val_take(mut p, "INBOUND") && !val_take(mut p, "OUTBOUND") { val_need(mut p, "PAUSED")? }
+        } else if !filter && (alter || p.lint_extensions) && val_take(mut p, "FILTER_PREDICATE") {
+            filter = true
+            val_need(mut p, "=")?
+            if !val_take(mut p, "NULL") {
+                val_mssql_object_name(mut p, 2)?
+                val_arguments(mut p)?
+            }
+        } else { fail val_expected(p, "a remote archive setting") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_ledger(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "OFF") { return }
+    val_need(mut p, "ON")?
+    if !val_take(mut p, "(") { return }
+    let ledger = false
+    let append = false
+    loop {
+        if !ledger && val_take(mut p, "LEDGER_VIEW") {
+            ledger = true
+            val_need(mut p, "=")?
+            val_mssql_local_name(mut p)?
+            if val_take(mut p, "(") { val_mssql_ledger_columns(mut p)? }
+        } else if !append && val_take(mut p, "APPEND_ONLY") {
+            append = true
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else { fail val_expected(p, "a distinct ledger option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_ledger_columns(mut p: ValParser) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        if !(val_key(p) is "TRANSACTION_ID_COLUMN_NAME" | "SEQUENCE_NUMBER_COLUMN_NAME" |
+            "OPERATION_TYPE_COLUMN_NAME" | "OPERATION_TYPE_DESC_COLUMN_NAME") || !seen.insert(val_key(p).to_owned()) {
+            fail val_expected(p, "a distinct ledger view column")
+        }
+        p.i += 1
+        val_need(mut p, "=")?
+        val_mssql_source_ident(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

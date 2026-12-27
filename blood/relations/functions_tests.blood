@@ -1,5 +1,61 @@
 namespace flowscope
 
+test "PostgreSQL SQL value functions in FROM expose fields without a physical table" {
+    for name in ["CURRENT_DATE", "USER", "CURRENT_TIMESTAMP", "CURRENT_SCHEMA", "SYSTEM_USER"] {
+        let sql = "SELECT v.n,v.i,t.id FROM t, LATERAL $name WITH ORDINALITY AS v(n,i)"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["t"]
+        let ctx = query_test_context("postgres")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["n", "i", "id"]
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t"]
+        assert query_source_flow(ctx, "t", "id", "id") && !query_source_flow(ctx, "t", "n", "n")
+        assert !query_source_flow(ctx, "t", "i", "i") && ctx.issues.is_empty()
+        let bare = "SELECT * FROM $name"
+        assert extract_tables(parse_sql_with_dialect(bare, "postgres")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "postgres", sql: bare }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+    for table in ["public.current_date", "\"current_date\"", "public.user"] {
+        let sql = "SELECT id FROM $table"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == [table.clone()]
+        let ctx = query_test_context("postgres")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.len() == 1 && query_source_flow(ctx, unquote(table), "id", "id")
+    }
+}
+
+test "PostgreSQL COLLATION FOR and CAST table functions retain only their operands" {
+    let constants = "SELECT * FROM collation for ('x'::text) col, cast(1+2 AS int4) i4"
+    assert extract_tables(parse_sql_with_dialect(constants, "postgres")?).is_empty()
+    let literal = analyze_at(AnalyzeRequest { dialect: "postgres", sql: constants }, 0)
+    assert !literal.summary.has_errors && !(literal.nodes.any { n => n.node_type == "table" })
+    assert (try parse_sql_with_dialect("SELECT c.x FROM collation c", "postgres")).is_err()
+    for name in ["\"collation\"", "app.collation"] {
+        let table = "SELECT c.x FROM $name c"
+        assert extract_tables(parse_sql_with_dialect(table, "postgres")?) == [name.clone()]
+    }
+    for expr in ["COLLATION FOR (t.x)", "pg_collation_for(t.x)", "CAST(t.x AS text)"] {
+        let sql = "SELECT c.n,c.i FROM t, $expr WITH ORDINALITY AS c(n,i)"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["t"]
+        let ctx = query_test_context("postgres")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "t", "x", "n") && !query_source_flow(ctx, "t", "x", "i")
+        assert !query_source_flow(ctx, "t", "i", "i")
+        assert ctx.tracker.consumed.len() == 1 && ctx.issues.is_empty()
+    }
+}
+
+test "DuckDB LATERAL range and UNNEST keep WITH ORDINALITY independent" {
+    for expr in ["range(t.x)", "generate_series(t.x)", "unnest(t.x)"] {
+        let sql = "SELECT r.v, r.n FROM t, LATERAL $expr WITH ORDINALITY AS r(v,n)"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+        let ctx = query_test_context("duckdb")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "t", "x", "v")
+        assert !query_source_flow(ctx, "t", "x", "n") && !query_source_flow(ctx, "t", "n", "n")
+    }
+}
+
 priv fn rel_schema_from(sql: str, names: Vec<str>) -> Context {
     let schema = SchemaMetadata { tables: names.map { name => SchemaTable { name: name.clone() } } }
     let issues: Vec<Issue> = []

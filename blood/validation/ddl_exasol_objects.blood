@@ -1,0 +1,155 @@
+namespace flowscope
+
+priv fn val_exasol_create(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    let replace = val_pair(mut p, "OR", "REPLACE")
+    if val_exasol_script(mut p)? { return true }
+    if val_take(mut p, "CONNECTION") {
+        val_exasol_connection_definition(mut p)?
+    } else if !replace && val_pair(mut p, "CONSUMER", "GROUP") {
+        val_exasol_consumer_group(mut p, false)?
+    } else if !replace && val_pair(mut p, "VIRTUAL", "SCHEMA") {
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        val_need(mut p, "USING")?
+        val_name(mut p)?
+        if val_take(mut p, "WITH") || val_next_is(p, "=") { val_exasol_schema_parameters(mut p)? }
+    } else if val_take(mut p, "VIEW") || val_pair(mut p, "FORCE", "VIEW") {
+        val_name(mut p)?
+        if val_take(mut p, "(") {
+            loop {
+                val_ident(mut p)?
+                if val_pair(mut p, "COMMENT", "IS") { val_comment_value(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "AS")?
+        val_query(mut p)?
+        if val_pair(mut p, "COMMENT", "IS") { val_comment_value(mut p)? }
+    } else {
+        p.i = start
+        return false
+    }
+    true
+}
+
+priv fn val_exasol_connection_definition(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, "TO")?
+    val_ident(mut p)?
+    if val_take(mut p, "USER") {
+        val_comment_value(mut p)?
+        val_need(mut p, "IDENTIFIED")?
+        val_need(mut p, "BY")?
+        val_comment_value(mut p)?
+    }
+}
+
+priv fn val_exasol_consumer_group(mut p: ValParser, alter: bool) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, val_choice(alter, "SET", "WITH"))?
+    loop {
+        if !(val_key(p) is "CPU_WEIGHT" | "PRECEDENCE" | "GROUP_TEMP_DB_RAM_LIMIT" |
+            "USER_TEMP_DB_RAM_LIMIT" | "SESSION_TEMP_DB_RAM_LIMIT" | "QUERY_TIMEOUT" | "IDLE_TIMEOUT") {
+            fail val_expected(p, "consumer group parameter")
+        }
+        p.i += 1
+        val_need(mut p, "=")?
+        val_utility_value(mut p, true)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_exasol_schema_parameters(mut p: ValParser) fails { ValError } {
+    loop {
+        val_name(mut p)?
+        val_need(mut p, "=")?
+        if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") && !val_take(mut p, "NULL") {
+            val_utility_value(mut p, true)?
+        }
+        if !val_ident_at(p) { break }
+    }
+}
+
+priv fn val_exasol_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "CONNECTION") {
+        val_exasol_connection_definition(mut p)?
+    } else if val_pair(mut p, "CONSUMER", "GROUP") {
+        val_exasol_consumer_group(mut p, true)?
+    } else if val_take(mut p, "ROLE") {
+        val_ident(mut p)?
+        val_need(mut p, "SET")?
+        val_need(mut p, "CONSUMER_GROUP")?
+        val_need(mut p, "=")?
+        val_ident(mut p)?
+    } else if val_take(mut p, "SESSION") || val_take(mut p, "SYSTEM") {
+        let system = p.t[p.i - 1].word("SYSTEM")
+        val_exasol_settings(mut p, system)?
+    } else if val_key(p) is "SCHEMA" | "VIRTUAL" {
+        let virtual = val_take(mut p, "VIRTUAL")
+        val_need(mut p, "SCHEMA")?
+        val_name(mut p)?
+        if val_pair(mut p, "CHANGE", "OWNER") { val_ident(mut p)? }
+        else if virtual && val_take(mut p, "REFRESH") {
+            if val_take(mut p, "TABLES") { val_ddl_name_list(mut p)? }
+        } else {
+            val_need(mut p, "SET")?
+            if virtual { val_exasol_schema_parameters(mut p)? }
+            else {
+                val_need(mut p, "RAW_SIZE_LIMIT")?
+                val_need(mut p, "=")?
+                val_uint(mut p)?
+                while val_take(mut p, "*") { val_uint(mut p)? }
+            }
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_exasol_settings(mut p: ValParser, system: bool) fails { ValError } {
+    val_need(mut p, "SET")?
+    let valid = match val_key(p) {
+        "DEFAULT_CONSUMER_GROUP" | "PASSWORD_EXPIRY_POLICY" | "PASSWORD_SECURITY_POLICY" |
+        "TEMP_DB_RAM_LIMIT" | "USER_TEMP_DB_RAM_LIMIT" => system,
+        "NICE" => !system,
+        "CONSTRAINT_STATE_DEFAULT" | "DEFAULT_LIKE_ESCAPE_CHARACTER" | "HASHTYPE_FORMAT" |
+        "IDLE_TIMEOUT" | "NLS_DATE_FORMAT" | "NLS_DATE_LANGUAGE" | "NLS_FIRST_DAY_OF_WEEK" |
+        "NLS_NUMERIC_CHARACTERS" | "NLS_TIMESTAMP_FORMAT" | "PROFILE" | "QUERY_CACHE" |
+        "QUERY_TIMEOUT" | "SCRIPT_LANGUAGES" | "SCRIPT_OUTPUT_ADDRESS" | "SESSION_TEMP_DB_RAM_LIMIT" |
+        "SNAPSHOT_MODE" | "SQL_PREPROCESSOR_SCRIPT" | "ST_MAX_DECIMAL_DIGITS" | "TIME_ZONE" |
+        "TIME_ZONE_BEHAVIOR" | "TIMESTAMP_ARITHMETIC_BEHAVIOR" => true,
+        _ => false,
+    }
+    if !valid { fail val_expected(p, if system { "system parameter" } else { "session parameter" }) }
+    p.i += 1
+    val_need(mut p, "=")?
+    val_utility_value(mut p, true)?
+}
+
+priv fn val_exasol_drop(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "CONSUMER", "GROUP") { val_ident(mut p)? }
+    else if val_take(mut p, "SCRIPT") || val_pair(mut p, "ADAPTER", "SCRIPT") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+    } else if val_take(mut p, "CONNECTION") || val_take(mut p, "ROLE") {
+        let role = p.t[p.i - 1].word("ROLE")
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_ident(mut p)?
+        if role { let _ = val_take(mut p, "CASCADE") }
+    } else if val_key(p) is "FORCE" | "VIRTUAL" | "SCHEMA" | "TABLE" {
+        let table = val_take(mut p, "TABLE")
+        if !table {
+            let _ = val_take(mut p, "FORCE")
+            let _ = val_take(mut p, "VIRTUAL")
+            val_need(mut p, "SCHEMA")?
+        }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        if !(table && val_next_is(p, "CONSTRAINTS")) && !val_take(mut p, "CASCADE") {
+            let _ = val_take(mut p, "RESTRICT")
+        }
+        if table { let _ = val_pair(mut p, "CASCADE", "CONSTRAINTS") }
+    } else { return false }
+    true
+}

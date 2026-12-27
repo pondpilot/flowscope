@@ -1,0 +1,84 @@
+namespace flowscope
+
+test "lint keeps digit-leading names whole at the cursor and after a qualifier" {
+    let aliases = fix_config(["LINT_AL_002"])
+    for dialect in ["ansi", "db2", "exasol", "flink", "soql", "teradata", "athena",
+        "redshift", "trino", "sqlite", "hive", "impala", "databricks"] {
+        let sql = "SELECT 10foo, t.10foo FROM t"
+        let tokens = lint_source_tokens(sql, dialect)
+        assert tokens.len() == 8 && tokens[1].kind == "word" && tokens[5].kind == "word"
+        assert tokens[1].text == "10foo" && tokens[5].text == "10foo"
+        assert tokens[1].start == 7 && tokens[1].end == 12 && tokens[5].start == 16 && tokens[5].end == 21
+        let source = "SELECT 10foo, t.xyz FROM src AS t"
+        let issues = lint_source(source, dialect, aliases, .None)
+        assert !fix_errors(issues, "PARSE_ERROR") && !fix_errors(issues, "LINT_AL_002")
+        assert fix_sql(source, dialect, aliases, FixOptions {}).sql == source
+    }
+    for dialect in ["sqlite", "trino"] {
+        assert (try parse_sql_with_dialect("SELECT 10foo", dialect)).is_err()
+    }
+    assert fix_sql("SELECT 10 foo", "db2", aliases, FixOptions {}).sql == "SELECT 10 AS foo"
+}
+
+test "lint preserves exponent signs, native radix numbers and numeric suffixes" {
+    for (dialect, literal) in [
+        ("db2", "1e-2"), ("ansi", "1e+2"), ("teradata", "1.2e3"),
+        ("trino", "0x41"), ("trino", "0o11"), ("trino", "0b101"),
+        ("sqlite", "0XFF_01"), ("sqlite", "1_024"), ("redshift", "1_2.3_4e-1"),
+        ("redshift", "1.2_3"), ("redshift", ".4_7"), ("redshift", "1_2e3"),
+        ("flink", "2e2f"), ("flink", "1.2d"), ("flink", ".5f"), ("databricks", "10L"),
+    ] {
+        let t = lint_source_tokens(literal, dialect)
+        assert t.len() == 1 && t[0].kind == "number" && t[0].text == literal
+    }
+    for (dialect, name) in [("flink", "0x41"), ("databricks", "0x41"), ("athena", "1_024"),
+        ("redshift", "1e_3"), ("sqlite", "10foo"), ("trino", "2e2f")] {
+        let t = lint_source_tokens(name, dialect)
+        assert t.len() == 1 && t[0].kind == "word" && t[0].text == name
+    }
+}
+
+test "lint keeps names that share a prefix with an exponent" {
+    for dialect in ["mysql", "mariadb", "doris", "starrocks", "hive", "impala"] {
+        for literal in ["2e2", "1e+2", "1e-2", ".2e2"] {
+            let t = lint_source_tokens(literal, dialect)
+            assert t.len() == 1 && t[0].kind == "number" && t[0].text == literal
+        }
+        let radix = lint_source_tokens("0x41", dialect)
+        let role = if dialect is "hive" | "impala" { "word" } else { "number" }
+        assert radix.len() == 1 && radix[0].kind == role && radix[0].text == "0x41"
+        for name in ["1e_3", "2e2f", "2E2x", "12east", "10E9label"] {
+            let t = lint_source_tokens(name, dialect)
+            assert t.len() == 1 && t[0].kind == "word" && t[0].text == name
+            let member = lint_source_tokens("a.$name", dialect)
+            assert member.len() == 3 && member[2].kind == "word" && member[2].text == name
+            let issues = lint_source("SELECT ($name) FROM src", dialect, fix_config(["LINT_AL_002"]), .None)
+            assert !fix_errors(issues, "PARSE_ERROR") && !fix_errors(issues, "LINT_AL_002")
+        }
+    }
+    for dialect in ["mysql", "mariadb"] {
+        let t = lex("2e2f", dialect)
+        assert t.len() == 2 && t[0].text == "2e2" && t[1].text == "f"
+        check_val_error("SELECT (2e2f)", dialect, "sql parser error")
+        check_val_accept("SELECT 4_2.0 FROM (SELECT 10 AS `0`) 4_2", dialect)
+        let dollar = lint_source_tokens(r"1e5$, 1e5$x", dialect)
+        assert dollar.len() == 5 && dollar[0].kind == "number" && dollar[1].text == "$" &&
+            dollar[3].kind == "number" && dollar[4].text == r"$x"
+        let nested = lint_source_tokens("SELECT /*! 2e2f */ FROM a", dialect)
+        assert nested.len() == 4 && nested[1].text == "2e2f" && nested[1].start == 11
+    }
+}
+
+test "DuckDB radix spellings are aliases in native projections and numeric tokens for lint" {
+    for value in ["0x41", "0X1F", "0b101", "0o11", "0x_5F_FF"] {
+        let t = lex(value, "duckdb")
+        assert t.len() == 2 && t[0].text == "0" && t[1].kind == "word"
+        check_val_accept("SELECT $value", "duckdb")
+        check_val_error("SELECT ($value + 1)", "duckdb", "sql parser error")
+        let tokens = lint_source_tokens(value, "duckdb")
+        assert tokens.len() == 1 && tokens[0].kind == "number" && tokens[0].text == value
+    }
+    let value = lex("10L", "duckdb")
+    assert value.len() == 2 && value[0].text == "10" && value[1].text == "L"
+    check_val_accept("SELECT '0x41'::INTEGER", "duckdb")
+}

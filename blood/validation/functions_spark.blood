@@ -1,0 +1,209 @@
+namespace flowscope
+
+priv fn val_spark_named_expr(mut p: ValParser, first: bool = false) fails { ValError } {
+    let outer = p.spark_named
+    if p.i < p.t.len() { p.spark_named = .Some((p.t[p.i].depth, first)) }
+    let result = try val_expr(mut p)
+    p.spark_named = outer
+    if result is .Err(e) { fail e }
+}
+
+// Spark accepts named expressions in a row constructor and in STRUCT.
+// Parentheses around just one expression denote grouping, so a field
+// name is legal there only if a comma introduces a second expression.
+priv fn val_spark_fields(mut p: ValParser, row: bool) fails { ValError } {
+    let first = true
+    loop {
+        val_spark_named_expr(mut p, first && row)?
+        if !(val_key(p) is ")" | "," | "") {
+            let explicit = val_matches(p, "AS") && !(val_next(p) is ")" | ",")
+            if explicit { p.i += 1 }
+            let alias = p.i
+            if val_take(mut p, "(") {
+                val_spark_static_identifier(mut p)?
+                while val_take(mut p, ",") { val_spark_static_identifier(mut p)? }
+                val_need(mut p, ")")?
+            } else { val_spark_static_identifier(mut p)? }
+            // SQLFluff also accepts a lateral alias in (value AS name).
+            if first && row && val_matches(p, ")") && !(p.lint_extensions && explicit && p.i == alias + 1) {
+                fail val_expected(p, "a second field in a row constructor")
+            }
+        }
+        if !val_take(mut p, ",") { return }
+        first = false
+    }
+}
+
+// A named argument or an aggregate suffix selects the ordinary routine
+// production. Look only at this level so an inner call does not disallow
+// field aliases. DISTINCT and ALL can themselves be field values.
+priv fn val_spark_struct_call(t: [Token], open: u64) -> bool {
+    let first = open + 1
+    if val_at(t, first) is "ALL" | "DISTINCT" {
+        let next = val_at(t, first + 1)
+        if next == "*" && (val_at(t, first + 2) is "," | ")" | "EXCEPT") { return true }
+        if first + 1 < t.len() && (t[first + 1].kind is "number" | "string" ||
+            t[first + 1].ident() && next != "AS" && !(val_at(t, first + 2) is ")" | ",")) { return true }
+    }
+    for i in first..t.len() {
+        if t[i].depth == t[open].depth {
+            let suffix = val_at(t, i + 1)
+            let next = val_at(t, i + 2)
+            return suffix == "FILTER" && next == "(" || suffix == "WITHIN" && next == "GROUP" ||
+                (suffix is "IGNORE" | "RESPECT") && next == "NULLS" ||
+                suffix == "OVER" && !(next is "" | "," | ")" | ";" | "FROM")
+        }
+        if t[i].depth == t[open].depth + 1 && t[i].text == "=>" { return true }
+    }
+    false
+}
+
+// In labels and qualified routine names Catalyst preserves the literal
+// IDENTIFIER clause, including parameter markers. It never decodes the
+// sequence as a static column name, so even an empty string is legal.
+priv fn val_spark_label_end(t: [Token], start: u64) -> u64 {
+    if val_at(t, start) != "IDENTIFIER" || val_at(t, start + 1) != "(" { return start }
+    let i = start + 2
+    while i < t.len() {
+        if val_spark_string(t[i]) || t[i].text == "?" { i += 1 }
+        else if t[i].text == ":" && i + 1 < t.len() {
+            let name = t[i + 1]
+            // The shared lexer groups X'...' and N'...' into one token.
+            // In a label :x'suffix' is a marker followed by a string.
+            if !name.ident() && !(name.kind == "string" &&
+                (name.upper.starts_with("X") || name.upper.starts_with("N"))) { break }
+            i += 2
+        } else { break }
+    }
+    if i > start + 2 && val_at(t, i) == ")" { i + 1 } else { start }
+}
+
+// In SELECT IDENTIFIER('s').f(x), (x) is the output alias list.
+// A qualified argument, another suffix or an enclosing ordinary call
+// selects the routine syntax instead. The alias parser checks each name.
+priv fn val_spark_alias_list(t: [Token], open: u64, named: Option<(u64, bool)>) -> bool {
+    let .Some((depth, first)) = named else { return false }
+    if open >= t.len() || t[open].depth != depth || t[open].text != "(" { return false }
+    let i = open + 1
+    loop {
+        if i >= t.len() || !t[i].ident() { return false }
+        let label = val_spark_label_end(t, i)
+        i = if label > i { label } else { i + 1 }
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+    if val_at(t, i) != ")" { return false }
+    let next = val_at(t, i + 1)
+    next == "," || !first && (next is "" | ";" | ")" | "FROM" | "WHERE" | "GROUP" | "HAVING" |
+        "ORDER" | "SORT" | "CLUSTER" | "DISTRIBUTE" | "LIMIT" | "OFFSET" | "WINDOW" |
+        "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | "|>")
+}
+
+// A literal IDENTIFIER qualifies a star or a multipart routine name.
+// Otherwise parse it as a scalar call and let the dot select a field.
+// Keep the last eligible routine as a fallback for q.IDENTIFIER(...)
+// followed by a field. This scan advances across each component once.
+priv fn val_spark_qualified_dot(t: [Token], start: u64, named: Option<(u64, bool)> = .None) -> u64 {
+    let i = val_spark_label_end(t, start)
+    if i == start { return start }
+    let fallback = start
+    let qualified = start > 0 && t[start - 1].text == "."
+    while val_at(t, i) == "." && i + 1 < t.len() {
+        if t[i + 1].text == "*" { return i }
+        if !t[i + 1].ident() { break }
+        let label = val_spark_label_end(t, i + 1)
+        if qualified && label > i + 1 { fallback = i }
+        let next = if label > i + 1 { label } else { i + 2 }
+        if val_at(t, next) == "(" {
+            if !qualified && val_spark_alias_list(t, next, named) { return start }
+            return i
+        }
+        i = next
+    }
+    fallback
+}
+
+priv fn val_spark_arg_start(t: [Token], start: u64) -> u64 {
+    if start >= t.len() || !t[start].ident() { return start }
+    if val_at(t, start + 1) == "=>" { return start + 2 }
+    let end = val_spark_label_end(t, start)
+    if end > start && val_at(t, end) == "=>" { end + 1 } else { start }
+}
+
+priv fn val_spark_argument(mut p: ValParser) -> bool fails { ValError } {
+    if p.lint_extensions && val_lint_call_argument(mut p)? { return false }
+    let value = val_spark_arg_start(p.t, p.i)
+    let named = value > p.i
+    if !named && val_next_is(p, "=>") { fail val_expected(p, "identifier") }
+    p.i = value
+    val_expr(mut p)?
+    named
+}
+
+priv fn val_spark_arguments(mut p: ValParser) -> (bool, u64) fails { ValError } {
+    if val_take(mut p, ")") { return (false, 0) }
+    let first = p.i
+    let quantified = val_call_quantifier(p.t, first, p.dialect)
+    if quantified { p.i += 1 }
+    let named = val_spark_argument(mut p)?
+    if !named && !quantified && val_lint_argument_cast(mut p, first)? { return (false, 1) }
+    // FIRST, LAST and ANY_VALUE have a separate one-expression syntax
+    // with IGNORE NULLS inside the parentheses and no call suffix.
+    if !named && !quantified && first >= 2 && (first == 2 || p.t[first - 3].text != ".") &&
+        p.t[first - 2].kind == "word" && (p.t[first - 2].upper is "FIRST" | "LAST" | "ANY_VALUE") &&
+        val_pair(mut p, "IGNORE", "NULLS") {
+        val_need(mut p, ")")?
+        return (true, 1)
+    }
+    let count: u64 = 1
+    while val_take(mut p, ",") {
+        let _ = val_spark_argument(mut p)?
+        count += 1
+    }
+    val_need(mut p, ")")?
+    (false, count)
+}
+
+// These words introduce SQL syntax only in the presence of the separator.
+// The comma-only forms also admit named arguments and aggregate suffixes.
+priv fn val_spark_ordinary_routine(t: [Token], open: u64, name: str) -> bool {
+    if !(name is "CAST" | "TRY_CAST" | "SUBSTR" | "SUBSTRING" | "OVERLAY" | "TRIM" | "EXTRACT" | "POSITION") {
+        return name is "SAFE_CAST" | "CONVERT" | "CEIL" | "FLOOR"
+    }
+    let depth = t[open].depth + 1
+    for i in open + 1..t.len() {
+        if t[i].depth < depth { break }
+        if t[i].depth != depth || t[i - 1].text == "." { continue }
+        if t[i].text == "=>" { return true }
+        let separator = match name {
+            "CAST" | "TRY_CAST" => t[i].word("AS"),
+            "OVERLAY" => t[i].word("PLACING"),
+            "POSITION" => t[i].word("IN"),
+            "SUBSTR" | "SUBSTRING" => t[i].upper is "FROM" | "FOR",
+            _ => t[i].word("FROM"),
+        }
+        if separator && val_at(t, i + 1) != "=>" { return false }
+    }
+    true
+}
+
+// A lambda starts with one name or a parenthesized list of at least
+// two names. Quoted and literal IDENTIFIER names follow the same rules.
+priv fn val_spark_lambda_arrow(t: [Token], start: u64) -> u64 {
+    let group = val_at(t, start) == "("
+    let i = if group { start + 1 } else { start }
+    let multiple = false
+    loop {
+        if i >= t.len() || !t[i].ident() { return t.len() }
+        let end = val_spark_literal_end(t, i)
+        i = if end < t.len() { end + 1 } else { i + 1 }
+        if !group || val_at(t, i) != "," { break }
+        multiple = true
+        i += 1
+    }
+    if group {
+        if !multiple || val_at(t, i) != ")" { return t.len() }
+        i += 1
+    }
+    if val_at(t, i) == "->" { i } else { t.len() }
+}

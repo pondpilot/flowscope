@@ -28,7 +28,7 @@ pub fn flatten_tracked(
                 node_index.insert(id.clone(), records.len())
                 let initial = node.clone()
                 initial.id = move id
-                initial.canonical_name = .Some(parse_canonical_name(canonical))
+                if initial.canonical_name.is_none() { initial.canonical_name = .Some(parse_canonical_name(canonical)) }
                 initial.statement_ids = []
                 let record = GraphNodeRecord { node: move initial }
                 graph_record_use(mut record, node, lineage.meta)

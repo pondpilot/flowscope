@@ -1,0 +1,98 @@
+namespace flowscope
+
+test "MySQL and MariaDB distinguish index names, methods and plugin names" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE INDEX type TYPE RTREE ON d.t(g) USING BTREE", dialect)?
+        check_utility("CREATE TABLE t(x INT, KEY type TYPE HASH (x), UNIQUE KEY USING BTREE (x))", dialect)?
+        check_utility("ALTER TABLE t ADD INDEX i USING RTREE (x) TYPE BTREE KEY_BLOCK_SIZE:=4", dialect)?
+        check_utility("CREATE FULLTEXT INDEX ft ON t(x) WITH PARSER `user`", dialect)?
+        check_utility("CREATE INDEX i ON t(x) LOCK:=NONE ALGORITHM:=COPY", dialect)?
+        check_utility("CREATE INDEX i ON t(count (4), x DESC)", dialect)?
+        for sql in [
+            "CREATE TABLE t (x INT, KEY TYPE BTREE (x))", "CREATE TABLE t(x INT, INDEX count(x))",
+            "CREATE INDEX i ON t(count(4))", "CREATE INDEX i ON t(x(0))", "CREATE INDEX i ON t(x(2147483648))",
+            "CREATE INDEX i ON t(x(0x11))", "CREATE INDEX i ON t('x')", "CREATE INDEX i ON t(x.y)",
+            "CREATE INDEX i ON t(x) TYPE", "CREATE INDEX i TYPE unknown ON t(x)",
+            "CREATE FULLTEXT INDEX ft ON t(x) WITH PARSER user", "CREATE FULLTEXT INDEX ft ON t(x) WITH PARSER 'p'",
+            "CREATE TABLE t (`` INT)", "CREATE TABLE t (x INT, KEY `` (x))",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+        for sql in ["CREATE INDEX i ON t(x) WITH PARSER ngram", "CREATE FULLTEXT INDEX i USING BTREE ON t(x)",
+            "CREATE SPATIAL INDEX i ON t(x) USING HASH"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let _ = parse_sql_input(sql, dialect, true)?
+        }
+    }
+    check_utility("CREATE INDEX ix ON t (a) INVISIBLE VISIBLE ENGINE_ATTRIBUTE='{}'", "mysql")?
+    check_utility("CREATE INDEX ix ON t (a) `engine`='test' WRAPPER=DEFAULT custom:=2 IGNORED", "mariadb")?
+    check_utility("ALTER TABLE t ADD KEY ix (x) READ_ONLY=1", "mariadb")?
+    for sql in [
+        "CREATE INDEX i ON t(x) ENGINE_ATTRIBUTE='broken'", "CREATE INDEX i ON t(x) custom=2",
+        "CREATE TABLE t (c INT, PRIMARY KEY(c) INVISIBLE)", "CREATE SPATIAL INDEX g ON t(p DESC)",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in [
+        "CREATE INDEX i ON t(x) INVISIBLE", "CREATE INDEX i ON t(x) custom=2.5",
+        "CREATE INDEX i ON t(x) custom=", "CREATE INDEX i ON t(x) custom=1e3",
+        "CREATE INDEX i ON t(x) user=1", "CREATE INDEX i ON t(x) custom=SELECT",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}
+
+test "MySQL table constraints keep foreign key actions and MariaDB period keys in order" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE TABLE t (x INT, CONSTRAINT fk FOREIGN KEY i (x(4) DESC) REFERENCES d.select (id) MATCH FULL ON UPDATE RESTRICT ON DELETE SET NULL)", dialect)?
+        check_utility("ALTER TABLE t ADD CONSTRAINT c CHECK (x>0), ADD UNIQUE INDEX i TYPE HASH (x)", dialect)?
+        for sql in [
+            "ALTER TABLE t ADD FOREIGN KEY ((x+1)) REFERENCES u", "ALTER TABLE t ADD FOREIGN KEY (x) REFERENCES u(select)",
+            "ALTER TABLE t ADD FOREIGN KEY (x) REFERENCES u ON DELETE CASCADE MATCH FULL",
+            "ALTER TABLE t ADD FOREIGN KEY (x) REFERENCES u ON DELETE CASCADE ON DELETE SET NULL",
+            "ALTER TABLE t ADD FOREIGN KEY (x) REFERENCES u DEFERRABLE", "ALTER TABLE t ADD CHECK (x>0) NOT VALID",
+            "CREATE TABLE t(x INT, UNIQUE INDEX IF NOT EXISTS i (x))",
+            "CREATE TABLE t(x INT, CONSTRAINT IF NOT EXISTS c CHECK (x>0))",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS ck CHECK (x > 0)", "mariadb")?
+    check_utility("CREATE UNIQUE INDEX i ON t (x, span WITHOUT OVERLAPS)", "mariadb")?
+    check_utility("CREATE TABLE t (period INT, UNIQUE KEY i (x DESC, span WITHOUT OVERLAPS))", "mariadb")?
+    for sql in [
+        "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c UNIQUE (x)",
+        "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS CHECK (x > 0)",
+        "CREATE INDEX i ON t(x, span WITHOUT OVERLAPS)", "CREATE UNIQUE INDEX i ON t(span WITHOUT OVERLAPS)",
+        "CREATE UNIQUE INDEX i ON t(x, span(2) WITHOUT OVERLAPS)", "CREATE UNIQUE INDEX i ON t(x, span DESC WITHOUT OVERLAPS)",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+    for sql in [
+        "CREATE INDEX i ON t ((a+b), (a-b), a)", "CREATE TABLE t(x INT, KEY k((x+1)))",
+        "ALTER TABLE t ADD INDEX i((x+1))", "CREATE TABLE t (x INT, CHECK (x>0) NOT ENFORCED)",
+    ] {
+        check_utility(sql, "mysql")?
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+        let _ = parse_sql_input(sql, "mariadb", true)?
+    }
+}
+
+test "MySQL table and column names distinguish keyword classes and quoted forms" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE TABLE select.k (id INT, `order` INT)", dialect)?
+        check_utility("CREATE TABLE d.count(id INT)", dialect)?
+        check_utility("CREATE TABLE count (id INT)", dialect)?
+        for sql in ["CREATE TABLE count(id INT)", "CREATE TABLE d. count(id INT)", "CREATE TABLE select.`x`(id INT)",
+            "CREATE TABLE order (id INT)", "CREATE TABLE t (where INT)", "CREATE TABLE t (a INT, from INT)"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("CREATE TABLE .select(id INT)", "mariadb")?
+    check_val_error("CREATE TABLE .select(id INT)", "mysql", "identifier, found: .")
+    for (dialect, sql) in [("mysql", "CREATE TABLE t (cube INT, function INT, `rank` INT)"),
+        ("mariadb", "CREATE TABLE t (portion INT, sql_after_gtids INT)")] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let _ = parse_sql_input(sql, dialect, true)?
+    }
+}

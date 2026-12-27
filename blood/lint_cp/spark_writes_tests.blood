@@ -1,0 +1,57 @@
+namespace flowscope
+
+test "Spark INSERT and TRUNCATE targets remain names when they resemble keywords" {
+    let cte = "with s as (select * from src) insert into t replace using (id) select * from s"
+    let overwrite = "insert overwrite table sample (a,b) select x,y from src"
+    let truncate = "truncate table sample partition(name='n', age=20)"
+    for dialect in ["sparksql", "databricks"] {
+        assert cp_test_fixed(cte, cp_object_issues(cte, dialect)?, "LINT_CP_001") ==
+            "WITH s AS (SELECT * FROM src) INSERT INTO t REPLACE USING (id) SELECT * FROM s"
+        assert cp_test_upper(overwrite, dialect)? == "insert overwrite table SAMPLE (A,B) select X,Y from SRC"
+        assert cp_test_upper(truncate, dialect)? == "truncate table SAMPLE partition(NAME='n', AGE=20)"
+    }
+    let schema = "insert with schema evolution overwrite table table select x from src"
+    assert cp_test_fixed(schema, cp_object_issues(schema, "databricks")?, "LINT_CP_001") ==
+        "INSERT WITH SCHEMA EVOLUTION OVERWRITE TABLE table SELECT x FROM src"
+    let bound = "insert into identifier(:ns).target select a from src"
+    assert cp_test_upper(bound, "databricks")? == "insert into identifier(:ns).TARGET select A from SRC"
+    let dynamic = "insert into db.identifier('t')(id) select x from src"
+    assert cp_test_upper(dynamic, "databricks")? == "insert into DB.identifier('t')(ID) select X from SRC"
+    let spark = "insert into identifier('tbl') select x from src"
+    assert cp_test_upper(spark, "sparksql")? == "insert into IDENTIFIER('tbl') select X from SRC"
+    let create = "create table db.identifier(:ns).tbl (id int, name string)"
+    let parts = cp_object_issues(create, "databricks")?
+    assert cp_test_fixed(create, parts, "LINT_CP_002") ==
+        "create table DB.identifier(:ns).TBL (ID int, NAME string)"
+    assert cp_test_fixed(create, parts, "LINT_CP_005") ==
+        "create table db.identifier(:ns).tbl (id INT, name STRING)"
+}
+
+test "Spark grouped CTAS and declared columns have separate capitalization rules" {
+    let sql = "create table tbl (select x as id, name as label from s t)"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "CREATE TABLE tbl (SELECT x AS id, name AS label FROM s t)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "create table TBL (select X as ID, NAME as LABEL from S T)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+        let values = "create table tbl (values int)"
+        assert cp_test_fixed(values, cp_object_issues(values, dialect)?, "LINT_CP_005") == "create table tbl (values INT)"
+    }
+    let named = "create table tbl (select int)"
+    assert cp_test_upper(named, "databricks")? == "create table TBL (SELECT int)"
+    assert cp_test_upper(named, "sparksql")? == "create table TBL (select INT)"
+}
+
+test "Spark nested additions and provider names preserve the full object path" {
+    let sql = "alter table tbl add columns (a.b int, c.d.e string)"
+    for dialect in ["databricks", "sparksql"] {
+        assert cp_test_upper(sql, dialect)? == "alter table TBL add columns (A.B int, C.D.E string)"
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_005") ==
+            "alter table tbl add columns (a.b INT, c.d.e STRING)"
+    }
+    let custom = "alter table tbl set fileformat file_format"
+    assert cp_test_upper(custom, "sparksql")? == "alter table TBL set fileformat FILE_FORMAT"
+    let known = "alter table tbl set fileformat textfile"
+    assert cp_test_fixed(known, cp_object_issues(known, "sparksql")?, "LINT_CP_001") ==
+        "ALTER TABLE tbl SET FILEFORMAT TEXTFILE"
+}

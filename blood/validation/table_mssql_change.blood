@@ -1,0 +1,36 @@
+namespace flowscope
+
+priv fn val_mssql_name_list(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_mssql_source_ident(mut p)?
+    while val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+    val_need(mut p, ")")?
+}
+
+// The first argument of CHANGETABLE contains a mode and a physical
+// relation. VERSION pairs column names with a separate expression list.
+// Visit only those values and leave the required alias for the caller.
+priv fn val_mssql_change_table(mut p: ValParser, visit: Span -> ()) -> Span fails { ValError } {
+    let version = val_take(mut p, "VERSION")
+    if !version { val_need(mut p, "CHANGES")? }
+    let start = p.i
+    val_mssql_object_name(mut p, 4)?
+    let table = Span { start, end: p.i }
+    val_need(mut p, ",")?
+    if version {
+        val_mssql_name_list(mut p)?
+        val_need(mut p, ",")?
+        val_need(mut p, "(")?
+        loop {
+            let first = p.i
+            val_mssql_scalar(mut p)?
+            visit(Span { start: first, end: p.i })
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else if val_key(p).starts_with("@") || val_matches(p, "NULL") { p.i += 1 }
+    else { val_mssql_integer(mut p, "a change tracking version")? }
+    if val_take(mut p, ",") { val_need(mut p, "FORCESEEK")? }
+    val_need(mut p, ")")?
+    table
+}

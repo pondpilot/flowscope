@@ -1,0 +1,125 @@
+namespace flowscope
+
+test "Spark INSERT identifies the physical target before resolving its columns or source" {
+    for (sql, target) in [
+        ("TABLE VALUES (id) SELECT 1", "VALUES"), ("TABLE VALUES (id)", "TABLE"),
+        ("TABLE VALUES (1), (2)", "TABLE"), ("TABLE SELECT id FROM src", "TABLE"),
+        ("TABLE select (id) SELECT 1", "select"), ("TABLE from SELECT 1", "from"),
+        ("TABLE WITH (k=1) SELECT 1", "TABLE"), ("TABLE with (id) SELECT 1", "with"),
+        ("TABLE PARTITION (k) SELECT 1", "PARTITION"), ("TABLE PARTITION (k=1) SELECT 1", "TABLE"),
+        ("TABLE PARTITION (k) BY NAME SELECT 1", "TABLE"), ("TABLE BY NAME SELECT 1", "TABLE"),
+        ("TABLE replace SELECT 1", "replace"), ("TABLE table (id) SELECT 1", "table"),
+        ("TABLE TABLE src", "TABLE"), ("TABLE FROM src SELECT *", "TABLE"),
+        ("TABLE table TABLE", "TABLE"), ("TABLE table TABLE.x", "TABLE"),
+        ("TABLE table TABLE src", "table"),
+        ("TABLE map SELECT 1", "map"), ("TABLE reduce (id) SELECT 1", "reduce"),
+        ("map TABLE src", "map"), ("reduce VALUES (1)", "reduce"),
+        ("TABLE MAP x USING 'cat' AS a FROM src", "TABLE"),
+        ("TABLE REDUCE x USING 'cat' AS a FROM src", "TABLE"),
+    ] {
+        let t = lex(sql, "sparksql")
+        let p = ValParser { t: t.view_of(), sql, dialect: "sparksql" }
+        let index: u64 = if val_insert_table_prefix(p) { 1 } else { 0 }
+        assert t[index].text == target
+        check_utility("INSERT INTO $sql", "sparksql")?
+    }
+}
+
+test "Spark INSERT limits IF NOT EXISTS to static overwrite partitions" {
+    for sql in [
+        "INSERT OVERWRITE TABLE dst PARTITION (ds=DATE '2026-01-01') IF NOT EXISTS BY NAME SELECT * FROM src",
+        "INSERT OVERWRITE dst WITH (k='v') PARTITION (p=1) IF NOT EXISTS (x) SELECT 1",
+        "INSERT INTO t PARTITION (p=1,q) BY NAME SELECT * FROM s",
+        "INSERT INTO t (IDENTIFIER('id'),`name`) VALUES (1, 'item')",
+        "INSERT INTO t (IDENTIFIER('key'), IDENTIFIER('value')) SELECT k,v FROM src",
+    ] { check_utility(sql, "sparksql")? }
+    check_val_error("INSERT OVERWRITE t PARTITION (p=1,q) IF NOT EXISTS SELECT 1", "sparksql", "a static partition")
+    check_val_error("INSERT INTO t PARTITION (p=1,P=2) SELECT 1", "sparksql", "Duplicate partition key")
+    for target in [
+        "INTO t PARTITION (p=1) IF NOT EXISTS", "OVERWRITE t IF NOT EXISTS",
+        "INTO t PARTITION (p=:x)", "INTO t PARTITION (p=DEFAULT)", "INTO t PARTITION (p=1+2)",
+        "INTO t PARTITION (p=x)", "INTO t PARTITION (k=CAST(1 AS INT))", "INTO t (t.x)",
+        "INTO t ('x')", "INTO t (IDENTIFIER(:x))", "INTO t (IDENTIFIER('s.x'))",
+    ] {
+        assert (try check_utility("INSERT $target SELECT 1", "sparksql")).is_err()
+    }
+}
+
+test "Spark REPLACE ON, USING and WHERE keep distinct column and alias rules" {
+    for sql in [
+        "INSERT INTO t (id,v) REPLACE WHERE id>0 SELECT id,v FROM src",
+        "INSERT INTO t BY NAME REPLACE WHERE id=0 TABLE src",
+        "INSERT INTO t AS dst WITH (k=1) BY NAME REPLACE ON dst.id=src.id (SELECT id FROM u) AS src",
+        "INSERT INTO t dst REPLACE ON lower(dst.k)=lower(src.k) (SELECT k FROM u) src",
+        "INSERT INTO t REPLACE USING (IDENTIFIER('id')) SELECT * FROM src",
+        "INSERT INTO t AS dst(id) BY NAME REPLACE USING (id) (SELECT 1) AS s(id)",
+        "INSERT INTO t REPLACE WHERE a=b (WITH s AS (SELECT 1) SELECT * FROM s) AS q(x)",
+        "INSERT INTO t REPLACE WHERE a IN (SELECT id FROM src) (SELECT id FROM src)",
+        "INSERT INTO t REPLACE WHERE a=(SELECT max(id) FROM src) SELECT id FROM u",
+        "INSERT INTO t REPLACE WHERE a IN (SELECT id FROM src) SELECT id FROM u",
+        "INSERT INTO t PARTITION (k) WITH (a=1) BY NAME REPLACE USING (k) SELECT 1",
+        "INSERT INTO t SELECT REPLACE ON a=b SELECT 1",
+        "INSERT INTO t IDENTIFIER(:v)(id) REPLACE USING (id) SELECT 1",
+        "INSERT INTO t REPLACE ON k=x ((SELECT id FROM u))",
+        "INSERT INTO t REPLACE ON k=lower(x) ((SELECT id FROM u)) AS s",
+        "INSERT INTO t REPLACE ON k=x (SELECT id FROM u) UNION ALL SELECT id FROM v",
+        "INSERT INTO t REPLACE ON NOT EXISTS (SELECT 1)",
+        "INSERT INTO t REPLACE WHERE NOT EXISTS (SELECT id FROM s) UNION ALL SELECT id FROM v",
+        "INSERT INTO t REPLACE ON x AND NOT EXISTS SELECT id FROM src",
+    ] { check_utility(sql, "sparksql")? }
+    for target in [
+        "OVERWRITE t REPLACE WHERE x=1", "INTO t AS d REPLACE WHERE x=1", "INTO t PARTITION (p=1) REPLACE WHERE x=1",
+        "INTO t (x) REPLACE USING (x)", "INTO t (x) REPLACE ON x=1", "INTO t AS d(x) REPLACE ON x=1",
+        "INTO t WITH (k=1) AS d REPLACE ON x=1", "INTO t REPLACE USING (t.k)", "INTO t REPLACE USING (IDENTIFIER(:k))",
+    ] {
+        assert (try check_utility("INSERT $target SELECT 1", "sparksql")).is_err()
+    }
+    for source in [
+        "ON t.id=s.id (SELECT 1) s(x)", "ON t.id=s.id", "WHERE x=(SELECT 1)", "WHERE x IN (SELECT x FROM s)",
+        "WHERE a=1 (UPDATE t SET x=1)", "WHERE a= (SELECT 1)", "WHERE a=1 (SELECT 1) s garbage",
+        "ON k=x ((SELECT id FROM u)) AS s", "WHERE k=IDENTIFIER(:v) ((SELECT id FROM u)) s",
+    ] { assert (try check_utility("INSERT INTO t REPLACE $source", "sparksql")).is_err() }
+}
+
+test "Spark NOT distinguishes EXISTS subqueries, identifiers and higher-order predicates" {
+    for expr in [
+        "NOT EXISTS(array(1,2), x -> x=2)", "NOT EXISTS(s, x -> x IS NULL)",
+        "NOT EXISTS(SELECT 1)", "NOT EXISTS(TABLE src)", "NOT EXISTS(VALUES 1)",
+        "NOT EXISTS", "NOT EXISTS = 1", "NOT EXISTS IS NULL", "NOT NOT EXISTS",
+    ] { check_val_accept("SELECT * FROM t WHERE $expr", "sparksql") }
+    check_val_accept("SELECT NOT EXISTS AS x", "sparksql")
+    for sql in ["SELECT NOT EXISTS(SELECT 1 ORDER BY)", "SELECT NOT EXISTS(a, x -> )", "SELECT NOT EXISTS(SELECT 1"] {
+        assert (try check_utility(sql, "sparksql")).is_err()
+    }
+    check_val_error("SELECT 1 FROM t WHERE NOT EXISTS(a, x -> x IS NULL)", "databricks", "end of statement, found: EXISTS")
+}
+
+test "Spark DIRECTORY validates the provider, path and remaining options independently" {
+    for destination in [
+        "'root' 'sub' USING parquet", "R'out' STORED AS PARQUET", "USING csv OPTIONS ('pa' 'th'='out', header TRUE)",
+        "USING parquet OPTIONS (path '/out' '/sub')", "USING csv OPTIONS (path 1)", "'out' USING foo.bar",
+        "'out' USING IDENTIFIER(:fmt)", "'' USING parquet OPTIONS (path 'out')",
+    ] { check_utility("INSERT OVERWRITE DIRECTORY $destination SELECT 1", "sparksql")? }
+    for destination in [
+        "''", "X'ff'", "USING csv OPTIONS (path '')", "'out' USING 'csv'", "'out' USING csv OPTIONS (header=f())",
+        "'out' USING csv OPTIONS (x=1,x=2)", "USING csv OPTIONS ('path'='out',k=NULL)",
+    ] { assert (try check_utility("INSERT OVERWRITE DIRECTORY $destination SELECT 1", "sparksql")).is_err() }
+    check_val_error("INSERT OVERWRITE LOCAL DIRECTORY USING parquet OPTIONS (path 'x') SELECT 1", "sparksql", "a local directory path")
+}
+
+test "DIRECTORY options leave the complete input query for the insert visitor" {
+    for (dialect, destination, source) in [
+        ("sparksql", "'path' USING parquet", "TABLE src"),
+        ("sparksql", "USING json OPTIONS(path 'x')", "(SELECT id FROM src)"),
+        ("sparksql", "'path' STORED AS ORC", "WITH c AS (SELECT id FROM src) SELECT * FROM c"),
+        ("databricks", "'path' USING csv", "TABLE src"),
+        ("hive", "'path' STORED AS ORC", "SELECT id FROM src"),
+    ] {
+        let sql = "INSERT OVERWRITE DIRECTORY $destination $source"
+        let t = lex(sql, dialect)
+        let p = ValParser { t: t.view_of(), i: 3, sql, dialect }
+        val_insert_directory_options(mut p)?
+        assert sql[t[p.i].start..] == source
+        check_utility(sql, dialect)?
+    }
+}

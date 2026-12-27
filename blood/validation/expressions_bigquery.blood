@@ -1,0 +1,61 @@
+namespace flowscope
+
+// Literal adjacency is determined by the primary, before field access.
+// NULL.3 is invalid, but t.NULL.3 and (NULL).3 are valid paths.
+priv fn val_bigquery_literal_tail(p: ValParser, first: u64) fails { ValError } {
+    if p.i <= first || p.i >= p.t.len() { return }
+    let last = p.t[p.i - 1]
+    let next = p.t[p.i]
+    if val_bigquery_chunk(last) && val_bigquery_chunk(next) {
+        if last.end == next.start { fail val_expected(p, "whitespace or a comment between literals") }
+        // A lint-only typed constant can be followed by a quoted
+        // projection label. Never combine unlike literal chunks.
+        if p.lint_extensions && val_lint_query_alias(p, false, false) &&
+            val_lint_typed_end(p.t, first, p.dialect, p.level) == p.i { return }
+        fail val_expected(p, "literal chunks of the same type")
+    }
+    if p.i != first + 1 || !((last.kind is "number" | "string") || (last.upper is "NULL" | "TRUE" | "FALSE")) { return }
+    if last.kind == "number" && last.end == next.start && next.kind == "word" &&
+        !last.text.ends_with(".") && !p.lint_extensions {
+        fail val_expected(p, "whitespace following a numeric literal")
+    }
+    if next.kind == "number" && next.text.starts_with(".") || next.text == "." && p.i + 1 < p.t.len() &&
+        !p.t[p.i + 1].text.is_empty() && std.text.is_ascii_digit(p.t[p.i + 1].text.byte(0)) {
+        fail val_expected(p, "a parenthesized receiver before a numeric field")
+    }
+}
+
+// The lambda arrow is consumed by the argument grammar. Assignment,
+// JSON arrows and pattern operators from other dialects do not bind.
+priv fn val_bigquery_precedence(p: ValParser) -> u64 {
+    match val_key(p) {
+        ":" if p.editing => 21,
+        "NOT" if p.editing && val_next_is(p, "NULL") => 17,
+        "OR" => 5,
+        "AND" => 10,
+        "NOT" if val_next(p) is "IN" | "BETWEEN" | "LIKE" => 20,
+        "IS" | "IN" | "BETWEEN" | "LIKE" | "=" | "<>" | "!=" | "<=" | ">=" | "<" | ">" => 20,
+        "|" if !val_pipe_start(p.t, p.i, p.dialect) => 21,
+        "^" => 22,
+        "&" => 23,
+        "<<" | ">>" => 24,
+        "+" | "-" => 30,
+        "*" | "/" | "||" => 40,
+        "::" | "[" => 50,
+        _ => 0,
+    }
+}
+
+// BigQuery reserves the head of an expression path. A few reserved
+// words introduce constructors or built-ins only in call position.
+priv fn val_bigquery_operand(p: ValParser) -> bool {
+    if val_matches(p, "MATCH_RECOGNIZE") { return false }
+    if val_bigquery_identifier_at(p) { return true }
+    match val_key(p) {
+        "ARRAY" => val_next(p) is "<" | "[" | "(",
+        "STRUCT" => val_next(p) is "<" | "<>" | "(",
+        "RANGE" => val_next(p) is "<" | "(",
+        "CAST" | "COLLATE" | "EXTRACT" | "GROUPING" | "IF" | "LEFT" | "RIGHT" | "WITH" => val_next_is(p, "("),
+        _ => false,
+    }
+}

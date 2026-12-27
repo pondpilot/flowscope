@@ -1,0 +1,249 @@
+namespace flowscope
+
+// ST10 compares the adjacent expression children. A comment occupies a
+// child of its own. The ordinary token stream has already removed it.
+priv fn st_comment_pair(doc: LintInput, t: Vec<Token>, op: u64) -> Option<bool> {
+    if !st_comments(doc.sql, t, op - 1, op + 2) { return .None }
+    let left = lex_with_comments(doc.sql[t[op - 1].end..t[op].start], doc.dialect)
+    let right = lex_with_comments(doc.sql[t[op].end..t[op + 1].start], doc.dialect)
+    if left.is_empty() && right.is_empty() { return .None }
+    if left.is_empty() || right.is_empty() { return .Some(false) }
+    let last = left[left.len() - 1]
+    .Some(last.kind == "comment" && last.text == right[0].text &&
+        lint_is_literal(doc, Span { start: t[op - 1].end, end: t[op + 1].start }))
+}
+
+// A bit, hex or national literal can be a data type followed by a string,
+// even if the lexer kept the whole spelling in one token. In that case
+// only the left operand exposes the string next to the comparison.
+priv fn st_split_prefix(token: Token, dialect: str) -> bool {
+    if token.kind != "string" || token.text.len() < 3 || token.text.byte(1) != '\'' { return false }
+    let family = dialect_family(dialect)
+    match std.text.ascii_upper(token.text.byte(0)) {
+        'B' => dialect == "clickhouse",
+        'N' => family != "mysql" && !(family == "mssql" && token.text.byte(0) == 'N'),
+        'X' => !(family is "postgres" | "duckdb" | "redshift" | "mysql" | "mssql" | "sqlite" | "databricks"),
+        _ => false,
+    }
+}
+
+// DuckDB and Redshift can tokenize the U& prefix separately.
+priv fn st_unicode_literal(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    (dialect is "duckdb" | "redshift") && b == a + 3 && t[a].word("U") &&
+        t[a + 1].text == "&" && t[a + 2].kind == "string" &&
+        t[a].end == t[a + 1].start && t[a + 1].end == t[a + 2].start
+}
+
+priv fn st_comparison_literal(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    let first = t[a]
+    let family = dialect_family(dialect)
+    if a + 1 == b {
+        if first.kind == "number" {
+            if first.upper.starts_with("0X") {
+                return am_numeric_reference(first, dialect) || (family is "mysql" | "sqlite")
+            }
+            if family == "trino" && (first.upper.starts_with("0B") || first.upper.starts_with("0O")) { return false }
+        }
+        if first.kind == "quoted" && (dialect == "athena" || family == "hive") &&
+            first.text.starts_with("`") { return true }
+        if first.text.starts_with("?") && (dialect is "bigquery" | "athena") { return false }
+        // A T-SQL pseudocolumn uses the dollar-parameter token. In
+        // particular, the action returned by MERGE varies per row.
+        if family == "mssql" && val_mssql_pseudocolumn(first.upper) { return false }
+        if dialect == "snowflake" && first.text.starts_with(r"$") && !first.text.starts_with(r"$$") { return false }
+        // In the Trino grammar U & '...' is a binary expression.
+        if family == "trino" && val_unicode_token(first, dialect) { return false }
+    }
+    st_unicode_literal(t, a, b, dialect) || st_literal(t, a, b, dialect)
+}
+
+// The allow-list applies to normalized literal values. Dollar delimiters
+// and national/raw string prefixes are not part of the value. Snowflake
+// retains the single quotes on an ordinary string.
+priv fn st_literal_spelling(token: Token, dialect: str) -> str {
+    let raw = token.text
+    if raw.starts_with(r"$") { return desc_inline_value(token, dialect, true) ?? raw.clone() }
+    if dialect == "snowflake" { return raw.clone() }
+    if dialect == "bigquery" && cv_quote_start(raw, 0, dialect) is .Some(quote) {
+        let text = raw[quote..].clone()
+        if text.len() >= 6 && (text.starts_with("'''") || text.starts_with("\"\"\"")) {
+            return text[3..text.len() - 3].clone()
+        }
+        return unquote(text)
+    }
+    if st_split_prefix(token, dialect) || token.upper.starts_with("N'") { return unquote(raw[1..].clone()) }
+    unquote(raw)
+}
+
+// A function name can have a different folding policy from a
+// column name, including when both names are unquoted.
+priv fn st_function_key(token: Token, dialect: str) -> str {
+    if (dialect_family(dialect) is "clickhouse" | "bigquery" | "oracle" | "mssql") || dialect == "databricks" {
+        return token.text.clone()
+    }
+    schema_case(token.text, true, false)
+}
+
+priv fn st_operand_piece(t: Vec<Token>, start: u64, i: u64, end: u64, dialect: str) -> str {
+    let token = t[i]
+    let name = token.text
+    let family = dialect_family(dialect)
+    let qualified = (i > start && t[i - 1].text == ".") || (i + 1 < end && t[i + 1].text == ".")
+    if token.kind == "string" {
+        if !qualified && family == "hive" { return unicode_lower(st_literal_spelling(token, dialect)) }
+        return st_literal_spelling(token, dialect)
+    }
+    if token.kind == "quoted" {
+        if dialect == "flink" && name.starts_with("\"") { return unquote(name) }
+        return al_prefix(token, "dialect", dialect)
+    }
+    if token.kind == "number" && token.upper.starts_with("0X") && !st_comparison_literal(t, i, i + 1, dialect) {
+        return al_rf_identifier_key(name, false, dialect)
+    }
+    if token.kind != "word" || al_rf_parameter(token, dialect) ||
+        (i > start && ((t[i - 1].upper is "::" | "AS" | "@") ||
+            (t[i - 1].text == ":" && family != "databricks"))) { return name.clone() }
+    if i + 1 < end && (t[i + 1].text is "[" | "<") &&
+        ((token.word("ARRAY") && st_typed_array(dialect)) || token.word("STRUCT")) { return name.clone() }
+    if i + 1 < end && t[i + 1].text == "(" { return st_function_key(token, dialect) }
+    if qualified {
+        if dialect == "bigquery" && (st_boolean(token) || token.word("NULL")) { return name.clone() }
+        // A reserved name after a dot can be a keyword or path step
+        // instead of an ordinary folded identifier.
+        if (family is "postgres" | "duckdb" | "redshift" | "snowflake" | "databricks") &&
+            (rf_keyword_mask(RF_KEYWORDS, token.upper) & (rf_dialect_bit(dialect) << 32)) != 0 {
+            return name.clone()
+        }
+    } else if st_expr_keyword(token.upper) || cp_bare_function(token.upper, dialect) ||
+        (dialect == "db2" && (token.upper is "CURRENT_SCHEMA" | "CURRENT_USER" | "USER")) ||
+        st_boolean(token) || token.word("NULL") { return name.clone() }
+    al_prefix(token, "dialect", dialect)
+}
+
+// Preserve token boundaries and internal formatting. Only the normalized
+// spelling of each child can differ, e.g. an unquoted column or function.
+priv fn st_same_operands(doc: LintInput, t: Vec<Token>, pair: StComparison) -> bool {
+    if pair.op - pair.start != pair.end - pair.op - 1 { return false }
+    for i in pair.start..pair.op {
+        let j = pair.op + 1 + (i - pair.start)
+        let left = t[i]
+        let right = t[j]
+        if doc.dialect != "generic" && i > pair.start &&
+            doc.sql[t[i - 1].end..left.start] != doc.sql[t[j - 1].end..right.start] { return false }
+        if left.text == right.text { continue }
+        if doc.dialect == "generic" {
+            if !left.ident() || !right.ident() || st_key(left) != st_key(right) { return false }
+        } else if st_operand_piece(t, pair.start, i, pair.op, doc.dialect) !=
+            st_operand_piece(t, pair.op + 1, j, pair.end, doc.dialect) { return false }
+    }
+    true
+}
+
+priv fn st_typed_array(dialect: str) -> bool {
+    dialect_family(dialect) is "postgres" | "redshift" | "duckdb" | "bigquery" | "databricks" |
+        "hive" | "flink" | "snowflake" | "trino" | "vertica"
+}
+
+// A field or index applied to a computed value normally starts a new
+// child. BigQuery attaches the path to a function call, while STRUCT
+// and ARRAY are constructors with their own grammar.
+priv fn st_operand_accessor(t: Vec<Token>, start: u64, at: u64, end: u64, dialect: str) -> bool {
+    if at <= start { return false }
+    if t[at].text == "[" {
+        if t[start].word("ARRAY") && st_typed_array(dialect) &&
+            (at == start + 1 || t[at - 1].text.ends_with(">")) { return false }
+    } else if t[at].text != "." { return false }
+    else if !(t[at - 1].text is ")" | "]") {
+        // Spark and Snowflake parse reserved field names as a separate
+        // accessor, leaving only the base adjacent to a preceding operator.
+        return at + 1 < end && al_rf_reference_end(t, at - 1, at + 2, dialect) == at
+    }
+    if dialect == "bigquery" && t[start].ident() && !t[start].word("STRUCT") {
+        let open = qualified_end(t, start)
+        if open < at && t[open].text == "(" { return false }
+    }
+    true
+}
+
+// Arithmetic operators and ordinary subscripts sit next to their values.
+// A signed number, function, constructor or cast is a single child.
+priv fn st_single_operand(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start + 2 == end && (t[start].text is "+" | "-") && t[start + 1].kind == "number" { return true }
+    if (dialect is "oracle" | "vertica") && start + 2 < end && t[start].word("INTERVAL") &&
+        t[start + 1].kind == "string" && val_interval_field(t[start + 2].upper, dialect) { return false }
+    if dialect == "snowflake" && t[start].text.starts_with("@") { return false }
+    if dialect == "bigquery" && t[start].kind == "string" && start + 1 < end && t[start + 1].text == "." {
+        return false
+    }
+    if dialect_family(dialect) == "trino" && val_unicode_token(t[start], dialect) && t[start].kind == "string" {
+        return false
+    }
+    let accessor = false
+    let i = start
+    while i < end {
+        if t[i].text == "::" {
+            accessor = false
+            i = fmt_type_end(t, i + 1, end, dialect)
+            continue
+        }
+        if i + 1 < end && t[i + 1].text == "<" {
+            let next = lint_angle_type_end(t, i, end, dialect)
+            if next > i { i = next; continue }
+        }
+        if st_operand_accessor(t, start, i, end, dialect) { accessor = true }
+        if t[i].kind == "operator" && !lint_parameter_prefix(t.view_of(), i, dialect) &&
+            !(i == start && t[i].text.starts_with("?")) { return false }
+        i = infer_step(t, i, end)
+    }
+    !accessor
+}
+
+priv fn st_constant_pair(doc: LintInput, t: Vec<Token>, pair: StComparison) -> bool {
+    let dialect = doc.dialect
+    let op = pair.op
+    let generic = dialect == "generic"
+    if t[op].text == "<=>" { return false }
+    let (a, b) = if generic { st_unwrap(t, pair.start, op) } else { (pair.start, op) }
+    let (x, y) = if generic { st_unwrap(t, op + 1, pair.end) } else { (op + 1, pair.end) }
+    if a >= b || x >= y { return false }
+    if !generic {
+        if st_comment_pair(doc, t, op) is .Some(matched) { return matched }
+        // AND and OR delimit independent expressions. XOR is a binary
+        // operator binding the neighboring operands into a larger term.
+        if dialect_family(dialect) == "mysql" &&
+            ((a > 0 && t[a - 1].word("XOR")) || (y < t.len() && t[y].word("XOR"))) { return false }
+        if a > 0 && t[a - 1].word("COLLATE") && !(dialect_family(dialect) is "postgres" | "duckdb") {
+            return false
+        }
+        // A continued Unicode string exposes a separate escape marker
+        // immediately before the comparison.
+        if a + 3 < b && val_unicode_token(t[a], dialect) && t[a + 1].kind == "string" &&
+            t[b - 2].word("UESCAPE") { return false }
+        if st_split_literal(t, x, y, dialect) || (x + 1 == y && st_split_prefix(t[x], dialect)) { return false }
+        let split = st_split_literal(t, a, b, dialect)
+        let left = split || st_comparison_literal(t, a, b, dialect)
+        let right = st_comparison_literal(t, x, y, dialect)
+        if left || right {
+            if !left || !right { return false }
+            return t[op].text != "=" || st_literal_spelling(t[if split { b - 1 } else { a }], dialect) != "1" ||
+                !(st_literal_spelling(t[x], dialect) is "0" | "1")
+        }
+        if !st_single_operand(t, a, b, dialect) || !st_single_operand(t, x, y, dialect) { return false }
+    } else if st_literal(t, a, b, dialect) && st_literal(t, x, y, dialect) {
+        if !(t[op].text is "=" | "==" | "!=" | "<>") { return false }
+        return !((t[op].text is "=" | "==") && t[a].text == "1" && (t[x].text is "0" | "1"))
+    }
+    if generic || dialect == "sqlite" {
+        for i in pair.start..pair.end {
+            if i == op { continue }
+            if generic && st_comparison_op(t[i]) { return false }
+            // SQLite's built-in random functions can vary within one
+            // statement. A qualified call is not necessarily the built-in.
+            if dialect == "sqlite" && t[i].ident() && i + 1 < pair.end && t[i + 1].text == "(" &&
+                (i == pair.start || t[i - 1].text != ".") && (st_key(t[i]) is "RANDOM" | "RANDOMBLOB") {
+                return false
+            }
+        }
+    }
+    st_same_operands(doc, t, pair)
+}

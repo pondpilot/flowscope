@@ -1,0 +1,97 @@
+namespace flowscope
+
+test "PostgreSQL Unicode identifier prefixes leave empty names invalid" {
+    for name in ["U&\"\"", "u&\"\""] {
+        for sql in [
+            "SELECT $name", "SELECT $name()", "SELECT 1 AS $name", "SELECT * FROM $name", "SELECT * FROM s.$name",
+            "CREATE TABLE $name (id INT)", "CREATE TABLE t ($name INT)", "CREATE TABLE t (id s.$name)",
+            "CREATE CAST ($name AS text) WITHOUT FUNCTION", "CREATE CAST (s.$name AS text) WITHOUT FUNCTION",
+        ] { check_val_error(sql, "postgres", "Zero-length delimited identifier") }
+        assert lex_invalid(lex("SELECT 'é', $name", "postgres"), "postgres") ==
+            .Some((13, "Zero-length delimited identifier"))
+    }
+    for name in ["\"\"\"\"", "U&\"\"\"\"", "u&\"a\"\"b\"", "U&\"a!0061\" UESCAPE '!'"] {
+        check_val_accept("SELECT * FROM $name", "postgres")
+        check_val_accept("CREATE TABLE $name (id INT)", "postgres")
+    }
+    let body = r#"CREATE FUNCTION f() RETURNS text AS $$SELECT 'U&""'$$ LANGUAGE sql"#
+    assert parse_sql_with_dialect(body, "postgres")?.len() == 1
+    let copy = "COPY t FROM STDIN;\nU&\"\"\n\\.\nSELECT 'u&\"\"'"
+    assert parse_sql_with_dialect(copy, "postgres")?.len() == 2
+}
+
+test "PostgreSQL DDL names follow ColId while attributes after dots accept labels" {
+    check_val_accept("CREATE TABLE catalog.app.select (exclude int, integer int, \"user\" text, \"left\" text)", "postgres")
+    check_val_accept("CREATE TABLE t (LIKE app.table INCLUDING ALL) INHERITS (app.from, app.where)", "postgres")
+    check_val_accept("CREATE TABLE x (a INT, EXCLUDE USING gist (a WITH =))", "postgres")
+    check_val_accept("CREATE TABLE x (a INT, FOREIGN KEY (a) REFERENCES app.user (\"left\"))", "postgres")
+    check_val_accept("CREATE SEQUENCE app.binary OWNED BY none.select", "postgres")
+    check_val_accept("CREATE ROLE binary", "postgres")
+    check_val_accept("CREATE VIEW app.left (\"select\") AS SELECT 1", "postgres")
+    check_val_error("CREATE TABLE binary (k INT)", "postgres", "identifier, found: binary")
+    check_val_error("CREATE TABLE test (user TEXT NOT NULL)", "postgres", "identifier, found: user")
+    check_val_error("CREATE TABLE t (k INT, INITIALLY IMMEDIATE)", "postgres", "identifier, found: INITIALLY")
+    check_val_error("CREATE TABLE t (\"\" INT)", "postgres", "identifier, found:")
+    check_val_error("CREATE TABLE t (LIKE join)", "postgres", "identifier, found: join")
+    check_val_error("CREATE TABLE x (id INT) INHERITS (p, 'q')", "postgres", "identifier, found: 'q'")
+    check_val_error("CREATE TABLE t (id INT) TABLESPACE DEFAULT", "postgres", "identifier, found: DEFAULT")
+    check_val_error("CREATE TABLE db.app.extra.t (x INT)", "postgres", "at most three relation name components")
+    check_val_error("CREATE TABLE t (id INT CONSTRAINT left CHECK (id>0))", "postgres", "identifier, found: left")
+    check_val_error("CREATE TABLE t (id INT, CONSTRAINT 'pk' UNIQUE (id))", "postgres", "identifier, found: 'pk'")
+    check_val_error("CREATE TABLE t (id INT REFERENCES p(left))", "postgres", "identifier, found: left")
+    check_val_error("CREATE TABLE t (id INT REFERENCES from)", "postgres", "identifier, found: from")
+    check_val_error("CREATE TABLE t (id INT, FOREIGN KEY (full) REFERENCES p)", "postgres", "identifier, found: full")
+    check_val_error("CREATE VIEW v(left) AS SELECT 1", "postgres", "identifier, found: left")
+    check_val_error("CREATE SEQUENCE join", "postgres", "identifier, found: join")
+    check_val_error("CREATE STATISTICS full ON a, b FROM t", "postgres", "identifier, found: full")
+    check_val_accept("CREATE TABLE binary (user TEXT)", "generic")
+}
+
+test "PostgreSQL index keys distinguish keyword functions from columns and operator classes" {
+    check_val_accept("CREATE INDEX ix ON app.user (LEFT(\"left\", 3), NULLIF(a, 0), \"user\" app.left)", "postgres")
+    check_val_accept("CREATE INDEX ix ON t (current_schema(), app.select(a))", "postgres")
+    check_val_error("CREATE INDEX ix ON left (id)", "postgres", "identifier, found: left")
+    check_val_error("CREATE INDEX ix ON t (id right)", "postgres", "identifier, found: right")
+    check_val_error("CREATE INDEX ix ON t (left)", "postgres", "identifier, found: left")
+    check_val_error("CREATE INDEX ix ON t (x) INCLUDE (CURRENT_DATE)", "postgres", "identifier, found: CURRENT_DATE")
+    check_val_error("CREATE INDEX ix ON t (x) INCLUDE (left)", "postgres", "identifier, found: left")
+    check_val_error("CREATE INDEX ix ON t (NULLIF(x))", "postgres", "Expected: ,, found: )")
+    check_val_error("CREATE INDEX ix ON t (TREAT(x))", "postgres", "AS, found: )")
+    check_val_error("CREATE INDEX ix ON t (sum(x) OVER ())", "postgres", "identifier, found: )")
+    check_val_error("CREATE INDEX ix ON t (INTEGER(x))", "postgres", "a function name, found: INTEGER")
+}
+
+test "PostgreSQL ALTER and DROP distinguish relation names from unqualified new names" {
+    check_val_accept("ALTER TABLE ONLY (app.select) DROP index, DROP partition", "postgres")
+    check_val_accept("ALTER TABLE t RENAME COLUMN \"user\" TO \"from\"", "postgres")
+    check_val_accept("ALTER TABLE t ALTER COLUMN a SET COMPRESSION DEFAULT, SET ACCESS METHOD DEFAULT", "postgres")
+    check_val_accept("DROP TABLE app.left, app.right RESTRICT", "postgres")
+    check_val_accept("DROP TRIGGER \"user\" ON app.select", "postgres")
+    check_val_error("ALTER TABLE 'x' DROP COLUMN a", "postgres", "identifier, found: 'x'")
+    check_val_error("ALTER TABLE t RENAME TO left", "postgres", "identifier, found: left")
+    check_val_error("ALTER TABLE t RENAME TO app.x", "postgres", "end of statement, found: .")
+    check_val_error("ALTER TABLE t ALTER COLUMN select DROP NOT NULL", "postgres", "identifier, found: select")
+    check_val_error("ALTER TABLE t DROP COLUMN binary", "postgres", "identifier, found: binary")
+    check_val_error("ALTER TABLE t DROP CONSTRAINT IF EXISTS join", "postgres", "identifier, found: join")
+    check_val_error("ALTER TABLE t RENAME CONSTRAINT \"key\" TO user", "postgres", "identifier, found: user")
+    check_val_error("ALTER TABLE t ATTACH PARTITION from DEFAULT", "postgres", "identifier, found: from")
+    check_val_error("ALTER INDEX inner RENAME TO idx", "postgres", "identifier, found: inner")
+    check_val_error("ALTER VIEW v RENAME COLUMN a TO outer", "postgres", "identifier, found: outer")
+    check_val_error("DROP TABLE app.a, join", "postgres", "identifier, found: join")
+    check_val_error("DROP VIEW 'v'", "postgres", "identifier, found: 'v'")
+    check_val_error("DROP TRIGGER tr", "postgres", "ON, found: EOF")
+}
+
+test "PostgreSQL type declarations use object names and references use type names" {
+    check_val_accept("CREATE TABLE t (a national character varying(10), b binary, c app.select[])", "postgres")
+    check_val_accept("DROP TYPE IF EXISTS public.left, binary, int[], decimal(9, 2)", "postgres")
+    check_utility("DROP DOMAIN IF EXISTS public.select, binary, varchar(12)[] CASCADE", "postgres")?
+    check_utility("DROP DOMAIN if", "postgres")?
+    check_val_error("CREATE DOMAIN binary AS INT", "postgres", "identifier, found: binary")
+    check_val_error("ALTER DOMAIN join SET NOT NULL", "postgres", "identifier, found: join")
+    check_val_error("CREATE TABLE t (x NONE)", "postgres", "a data type name, found: NONE")
+    check_val_error("CREATE TABLE t (x TABLE)", "postgres", "a data type name, found: TABLE")
+    check_val_error("CREATE TABLE t (x national)", "postgres", "CHAR or CHARACTER")
+    check_val_error("DROP TYPE IF EXISTS \"\"", "postgres", "a data type name")
+    check_val_error("DROP DOMAIN q, COALESCE", "postgres", "a data type name, found: COALESCE")
+}

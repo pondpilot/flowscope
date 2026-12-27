@@ -1,0 +1,669 @@
+namespace flowscope
+
+test "Redshift write destinations stay separate from historical read sources" {
+    let source = "history AS OF TIMESTAMP '2026-11-03' h"
+    for (kind, sql) in [
+        ("DELETE", "DELETE FROM s.orders AS o USING $source WHERE o.id=h.id"),
+        ("UPDATE", "UPDATE s.orders o SET v=h.v FROM $source WHERE o.id=h.id"),
+        ("MERGE", "MERGE INTO s.orders o USING $source ON o.id=h.id WHEN MATCHED THEN DELETE"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["s.orders","history"]
+        let ctx = dml_test_context("redshift", .None)
+        dml_test_sql(mut ctx, sql, kind)
+        assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("s.orders")
+        assert ctx.edges.any { e => e.source == node_id("table", "history") && e.target == node_id("table", "s.orders") }
+    }
+    let sql = "DELETE orders WHERE id=1"
+    assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["orders"]
+    let ctx = dml_test_context("redshift", .None)
+    dml_test_sql(mut ctx, sql, "DELETE")
+    assert ctx.tracker.produced.contains("orders")
+}
+
+test "SQLite lint aliases are part of the write target only in compatibility mode" {
+    for sql in ["UPDATE dst d SET k=s.k FROM src s WHERE d.id=s.id", "DELETE FROM dst d WHERE d.id=1"] {
+        assert (try parse_sql_with_dialect(sql, "sqlite")).is_err()
+        let t = lex(sql, "sqlite")
+        let update = t[0].word("UPDATE")
+        let ranges = if update { dml_update_ranges(t, 1, t.len(), "sqlite", true)? }
+            else { dml_delete_ranges(t, 1, t.len(), "sqlite", true)? }
+        assert ranges.target.end == ranges.target.start + 2
+        assert t[ranges.target.end - 1].text == "d" && t[ranges.selection.start].text == "d"
+        if update { assert t[ranges.source.start].text == "src" && ranges.source.end == ranges.source.start + 2 }
+    }
+}
+
+test "Spark INSERT writes the resolved object and reads the complete query after its target list" {
+    for (dialect, prefix, dest) in [
+        ("sparksql", "INSERT INTO", "IDENTIFIER('d.dst')"),
+        ("databricks", "INSERT OVERWRITE TABLE", "d.IDENTIFIER('dst')"),
+        ("databricks", "INSERT WITH SCHEMA EVOLUTION INTO", "IDENTIFIER('d').dst"),
+        ("databricks", "INSERT INTO", "IDENTIFIER('d').IDENTIFIER('dst')"),
+    ] {
+        let sql = "$prefix $dest (x) SELECT id FROM IDENTIFIER('d.src')"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["d.dst", "d.src"]
+        let ctx = dml_test_context(dialect, .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("d.dst")
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["d.src"]
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "d.src"), node_id("table", "d.dst")))
+        let with_query = "WITH c AS (SELECT id FROM d.src) $prefix $dest (x) SELECT id FROM c"
+        assert extract_tables(parse_sql_with_dialect(with_query, dialect)?) == ["d.dst", "c"]
+        let with_ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut with_ctx, with_query)
+        assert with_ctx.tracker.produced.contains("d.dst")
+        assert with_ctx.edge_ids.contains(edge_id(scoped_id("cte", 3, "c"), node_id("table", "d.dst")))
+    }
+    for sql in ["INSERT INTO identifier(x,y) SELECT x,y FROM src", "INSERT INTO `identifier`(x) SELECT x FROM src"] {
+        let parsed = parse_sql_with_dialect(sql, "databricks")?
+        let name = if sql.contains("`") { "`identifier`" } else { "identifier" }
+        assert extract_tables(parsed) == [name, "src"]
+    }
+}
+
+test "Spark INSERT distinguishes table identifiers from directory export modifiers" {
+    for (prefix, name) in [
+        ("INTO table (x)", "table"), ("INTO table.t", "table.t"),
+        ("INTO directory (id)", "directory"), ("OVERWRITE directory", "directory"), ("INTO local", "local"),
+    ] {
+        let sql = "INSERT $prefix SELECT id FROM src"
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == [name.clone(), "src"]
+        let ctx = dml_test_context("sparksql", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains(name)
+    }
+    let sql = "INSERT OVERWRITE LOCAL DIRECTORY '/exports/data' SELECT id FROM src"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+}
+
+test "Directory exports read TABLE, grouped and WITH queries without treating the provider as a source" {
+    for (dialect, query, direct) in [
+        ("sparksql", "'path' USING parquet TABLE src", "src"),
+        ("sparksql", "USING json OPTIONS(path 'x') (SELECT id FROM src)", "src"),
+        ("sparksql", "'path' USING my.from (SELECT id FROM src)", "src"),
+        ("sparksql", "'path' STORED AS ORC WITH c AS (SELECT id FROM src) SELECT * FROM c", "c"),
+        ("databricks", "'path' USING csv TABLE src", "src"),
+        ("hive", "'path' STORED AS ORC SELECT id FROM src", "src"),
+    ] {
+        let sql = "INSERT OVERWRITE DIRECTORY $query"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == [direct.clone()]
+        let ctx = dml_test_context(dialect, .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.is_empty()
+        assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["src"]
+    }
+}
+
+test "Databricks opaque INSERT destinations preserve the input query without a fake destination" {
+    for dest in ["IDENTIFIER(:dest)", "d.IDENTIFIER(:dest)", "IDENTIFIER(:db).t", "IDENTIFIER('d.' || :name)"] {
+        let sql = "INSERT INTO $dest (x) SELECT id FROM src"
+        let parsed = parse_sql_with_dialect(sql, "databricks")?
+        assert extract_tables(parsed) == ["src"]
+        let ctx = dml_test_context("databricks", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.is_empty()
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+    }
+}
+
+test "Databricks DESCRIBE and COPY use the same static name resolution as table factors" {
+    for sql in ["COPY INTO IDENTIFIER('db.dst') FROM 'data' FILEFORMAT=CSV", "DESCRIBE TABLE IDENTIFIER('db.dst')"] {
+        let parsed = parse_sql_with_dialect(sql, "databricks")?
+        assert extract_tables(parsed) == ["db.dst"]
+        let ctx = dml_test_context("databricks", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.node_index.contains(node_id("table", "db.dst"))
+        assert ctx.tracker.produced.contains("db.dst") == sql.starts_with("COPY")
+        assert ctx.tracker.consumed.is_empty() == sql.starts_with("COPY")
+    }
+}
+
+test "Spark mutation destinations can be opaque without hiding real source tables" {
+    for dialect in ["databricks", "sparksql"] {
+        let merge = "MERGE INTO IDENTIFIER(:dest) d USING src s ON d.id=s.id WHEN MATCHED THEN DELETE"
+        let update = "UPDATE IDENTIFIER(:dest) SET a=1 WHERE id IN (SELECT id FROM src)"
+        for sql in [merge.clone(), update] {
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            // Strict extraction only walks relation inputs, not predicates.
+            if sql == merge { assert extract_tables(parsed) == ["src"] }
+            else { assert extract_tables(parsed).is_empty() }
+            let ctx = dml_test_context(dialect, .None)
+            analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+            assert ctx.tracker.produced.is_empty()
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+            assert !(ctx.nodes.any { n => n.node_type == "table" && n.qualified_name != .Some("src") })
+        }
+        let literal = "MERGE INTO db.IDENTIFIER('t') d USING IDENTIFIER('db.src') s ON d.id=s.id WHEN MATCHED THEN DELETE"
+        let parsed = parse_sql_with_dialect(literal, dialect)?
+        assert extract_tables(parsed) == ["db.t", "db.src"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: literal }, 0)
+        assert result.edges.any { e => e.source == node_id("table", "db.src") && e.target == node_id("table", "db.t") }
+    }
+}
+
+test "Spark target and source options remain outside aliases and physical names" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["UPDATE s.t AS dst WITH (k=1) SET v=1", "DELETE FROM s.t dst WITH (k=1) WHERE id=1"] {
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert extract_tables(parsed) == ["s.t"]
+            let ctx = dml_test_context(dialect, .None)
+            analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+            assert ctx.tracker.produced.contains("s.t") && ctx.table_aliases.lookup("dst") == .Some("s.t")
+            let reads = ctx.tracker.consumed.map { read => read.canonical.clone() }
+            if parsed[0].kind == "DELETE" {
+                assert reads == ["s.t", "s.t"]
+                assert ctx.edge_ids.contains(edge_id(node_id("table", "s.t"), node_id("table", "s.t")))
+            } else { assert reads == ["s.t"] }
+        }
+        let merge = "MERGE INTO s.t AS dst WITH (`write.split-size` = 10) USING s.src WITH (`split-size` = 5) AS src ON dst.id=src.id WHEN MATCHED THEN UPDATE SET dst.a=src.a"
+        let parsed = parse_sql_with_dialect(merge, dialect)?
+        assert extract_tables(parsed) == ["s.t", "s.src"]
+        let ctx = dml_test_context(dialect, .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.table_aliases.lookup("dst") == .Some("s.t") && ctx.table_aliases.lookup("src") == .Some("s.src")
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "s.src"), node_id("table", "s.t")))
+        let opaque = "MERGE INTO IDENTIFIER(:dest) d WITH (k=1) USING s.src WITH (k=2) r ON d.id=r.id WHEN MATCHED THEN DELETE"
+        assert extract_tables(parse_sql_with_dialect(opaque, dialect)?) == ["s.src"]
+    }
+}
+
+test "Spark mutation names retain keywords and hexadecimal-looking identifiers" {
+    for (dst, src) in [("0x33", "0x49"), ("lateral", "stream"), ("stream", "values"), ("values", "lateral")] {
+        let sql = "MERGE INTO $dst d USING $src s ON d.id=s.id WHEN MATCHED THEN DELETE"
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == [dst.clone(), src.clone()]
+        let ctx = dml_test_context("sparksql", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains(dst)
+        assert ctx.table_aliases.lookup("d") == .Some(dst.clone()) && ctx.table_aliases.lookup("s") == .Some(src.clone())
+        assert ctx.edge_ids.contains(edge_id(node_id("table", src), node_id("table", dst)))
+    }
+}
+
+test "Spark assignment targets use static identifier components and retain subqueries after double equals" {
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "UPDATE replace d SET IDENTIFIER('d.v') == (SELECT max(x) FROM src), d.IDENTIFIER('`a.b`')=1"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["replace"]
+        let ctx = dml_test_context(dialect, .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("replace")
+        assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["replace", "src"]
+        let owner = node_id("table", "replace")
+        for label in ["v", "a.b"] { assert ctx.node_index.contains(column_id(.Some(owner.clone()), label)) }
+        let merge = "MERGE INTO tgt d USING src s ON true WHEN NOT MATCHED THEN INSERT (IDENTIFIER('d.v')) VALUES (s.v)"
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: merge }, 0)
+        assert !result.summary.has_errors
+        let fields = result.nodes.filter { n => n.node_type == "column" }
+        assert fields.len() == 1 && fields[0].label == "v"
+    }
+    let sql = "UPDATE tgt SET IDENTIFIER(:column) == (SELECT max(x) FROM src)"
+    assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    let parsed = parse_sql_with_dialect(sql, "databricks")?
+    let ctx = dml_test_context("databricks", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["tgt", "src"]
+    assert !(ctx.edges.any { e => e.edge_type == "ownership" && e.source == node_id("table", "tgt") })
+}
+
+test "Spark mutation aliases keep keyword and raw IDENTIFIER spellings" {
+    for alias in ["where", "with", "IDENTIFIER('dst')", "IDENTIFIER(:alias)"] {
+        let sql = "UPDATE s.t $alias SET v=1"
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == ["s.t"]
+        let ctx = dml_test_context("sparksql", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.table_aliases.lookup(alias) == .Some("s.t")
+        assert !ctx.table_aliases.contains("IDENTIFIER") && !ctx.table_aliases.contains("dst")
+    }
+    let sql = "MERGE INTO s.t t USING (SELECT id FROM src AS IDENTIFIER('inner_src')) AS IDENTIFIER(:alias) ON 1=1 WHEN MATCHED THEN DELETE"
+    let parsed = parse_sql_with_dialect(sql, "sparksql")?
+    assert extract_tables(parsed) == ["s.t", "src"]
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: sql.clone() }, 0)
+    let derived = result.nodes.filter { n => n.node_type == "cte" }
+    assert !result.summary.has_errors && derived.len() == 1 && derived[0].label == "IDENTIFIER(:alias)"
+    let span = derived[0].span.get()?
+    assert sql[span.start..span.end] == "IDENTIFIER(:alias)"
+}
+
+test "DuckDB utility words name tables only in DML target positions" {
+    for sql in ["UPDATE EXTENSIONS", "UPDATE EXTENSIONS (json)"] {
+        let parsed = parse_sql_with_dialect(sql, "duckdb")?
+        assert parsed[0].kind == "UNKNOWN" && extract_tables(parsed).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "duckdb", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.nodes.is_empty()
+    }
+    let update = parse_sql_with_dialect("UPDATE extensions SET x=1", "duckdb")?
+    assert update[0].kind == "UPDATE" && extract_tables(update) == ["extensions"]
+    let ctx = dml_test_context("duckdb", .None)
+    analyze_dml(mut ctx, update[0].tokens, update[0].kind)
+    assert ctx.tracker.produced.contains("extensions")
+    let insert = parse_sql_with_dialect("INSERT INTO directory (id) SELECT id FROM src", "duckdb")?
+    assert insert[0].kind == "INSERT" && extract_tables(insert) == ["directory", "src"]
+    let write = dml_test_context("duckdb", .None)
+    analyze_dml(mut write, insert[0].tokens, insert[0].kind)
+    assert write.tracker.produced.contains("directory")
+    assert write.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+    assert write.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "directory")))
+}
+
+test "SQLite DIRECTORY names an INSERT or REPLACE destination" {
+    for op in ["INSERT", "INSERT OR REPLACE", "REPLACE"] {
+        let sql = "$op INTO directory (id) SELECT id FROM src"
+        let parsed = parse_sql_with_dialect(sql, "sqlite")?
+        assert extract_tables(parsed) == ["directory", "src"]
+        let result = analyze_at(AnalyzeRequest { dialect: "sqlite", sql }, 0)
+        assert !result.summary.has_errors
+        assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "directory") }
+        let with_query = "WITH v AS (SELECT id FROM src) $op INTO directory (id) SELECT id FROM v"
+        assert extract_tables(parse_sql_with_dialect(with_query, "sqlite")?) == ["directory", "v"]
+        let ctx = query_test_context("sqlite")
+        let _ = query_test_sql(mut ctx, with_query)
+        assert ctx.node_index.contains(node_id("table", "directory"))
+        assert !ctx.node_index.contains(node_id("table", "v"))
+        if op == "REPLACE" {
+            assert ctx.tracker.produced.contains("directory")
+            assert ctx.edge_ids.contains(edge_id(scoped_id("cte", 3, "v"), node_id("table", "directory")))
+        }
+    }
+    let ctx = query_test_context("sqlite")
+    let _ = query_test_sql(mut ctx, "WITH c AS (SELECT id FROM src) INSERT INTO local SELECT id FROM c")
+    assert ctx.node_index.contains(node_id("table", "local"))
+    assert !ctx.node_index.contains(node_id("table", "select"))
+}
+
+test "SQLite string-quoted write targets retain their schema and SQL spelling" {
+    for sql in [
+        "INSERT INTO 'main'.'directory' ('id') SELECT x FROM 'src'",
+        "UPDATE 'main'.'directory' AS 'u' SET 'id'==s.x FROM 'src' AS 's' WHERE u.id=s.id",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "sqlite")?
+        assert extract_tables(parsed) == ["'main'.'directory'", "'src'"]
+        let result = analyze_at(AnalyzeRequest { dialect: "sqlite", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        assert result.edges.any { e => e.source == node_id("table", "src") &&
+            e.target == node_id("table", "main.directory") }
+    }
+}
+
+test "SQLite index hints do not become aliases or sources for reads and writes" {
+    for hint in ["INDEXED BY directory_id", "NOT INDEXED"] {
+        let sql = "SELECT directory.id FROM directory $hint"
+        let read = query_test_context("sqlite")
+        let _ = query_test_sql(mut read, sql)
+        assert read.issues.is_empty() && read.table_aliases.is_empty()
+        assert query_source_flow(read, "directory", "id", "id")
+        let del = "DELETE FROM directory AS d $hint WHERE d.id=1"
+        assert extract_tables(parse_sql_with_dialect(del, "sqlite")?) == ["directory"]
+        for op in ["=", "=="] {
+            let update = "UPDATE directory AS d $hint SET id $op s.id FROM src AS s WHERE d.id=s.id"
+            let parsed = parse_sql_with_dialect(update, "sqlite")?
+            assert extract_tables(parsed) == ["directory", "src"]
+            let ctx = dml_test_context("sqlite", .None)
+            analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+            let target = node_id("table", "directory")
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), target))
+            assert ctx.node_index.contains(column_id(.Some(target), "id"))
+            assert !ctx.node_index.contains(node_id("table", "directory_id"))
+        }
+    }
+}
+
+test "DuckDB MERGE keeps the source join separate from its match condition" {
+    let sql = "MERGE INTO dst USING s JOIN u ON s.id=u.id ON dst.id=s.id WHEN MATCHED THEN UPDATE SET x=u.x"
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    assert extract_tables(parsed) == ["dst", "s", "u"]
+    let ctx = dml_test_context("duckdb", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("dst")
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["dst", "s", "u"]
+    let target = node_id("table", "dst")
+    assert ctx.edge_ids.contains(edge_id(node_id("table", "s"), target))
+    assert ctx.edges.any { e => e.source == node_id("table", "u") && e.target == target &&
+        e.join_condition == .Some("s.id = u.id") }
+}
+
+test "generic COPY INTO consumes the modifier only when an actual source or destination follows" {
+    for sql in ["COPY INTO (SELECT id FROM db.events) TO 'data' WITH (FORMAT 'CSV')",
+        "COPY INTO db.events (id) TO STDOUT"] {
+        let parsed = parse_sql(sql)?
+        assert extract_tables(parsed) == ["db.events"]
+        let ctx = dml_test_context("generic", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["db.events"]
+        assert ctx.tracker.produced.is_empty() && !ctx.node_index.contains(node_id("table", "into"))
+    }
+    let load = parse_sql("COPY INTO db.events (id) FROM 'data'")?
+    assert extract_tables(load) == ["db.events"]
+    let ctx = dml_test_context("generic", .None)
+    analyze_dml(mut ctx, load[0].tokens, load[0].kind)
+    assert ctx.tracker.produced.contains("db.events") && ctx.tracker.consumed.is_empty()
+    // Legacy generic COPY stays opaque to strict extraction, including
+    // when the table is called INTO and is followed by a column list.
+    for sql in ["COPY into (id) TO STDOUT", "COPY into (with,id) TO STDOUT"] {
+        let parsed = parse_sql(sql)?
+        assert extract_tables(parsed).is_empty()
+        let ordinary = dml_test_context("generic", .None)
+        analyze_dml(mut ordinary, parsed[0].tokens, parsed[0].kind)
+        assert ordinary.tracker.consumed.map { c => c.canonical.clone() } == ["into"]
+    }
+}
+
+test "DuckDB COPY CTEs expose generated statistics without leaking source columns" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("COPY t TO 'out.parquet' (RETURN_STATS)", ["filename", "count", "file_size_bytes", "footer_size_bytes",
+            "column_statistics", "partition_keys", "extra_info"]),
+        ("COPY (SELECT x FROM t) TO 'out.csv' (RETURN_FILES)", ["count", "files"]),
+        ("COPY t (return_files) TO 'out.csv' (RETURN_STATS false)", ["count"]),
+        ("COPY t TO (getvariable('return_stats'))", ["count"]),
+    ]
+    for (body, expected) in cases {
+        let sql = "WITH stats AS ($body) SELECT * FROM stats"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["stats"]
+        let ctx = query_test_context("duckdb")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == expected
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t"]
+        assert ctx.tracker.produced.is_empty() && ctx.scopes.is_empty()
+        assert !ctx.node_index.contains(column_id(.Some(node_id("table", "t")), "filename"))
+        assert !ctx.node_index.contains(column_id(.Some(node_id("table", "t")), "count"))
+    }
+}
+
+test "PostgreSQL MERGE joins stop before the match predicate and read each USING input" {
+    let sql = "MERGE INTO t USING s INNER JOIN u ON s.id=u.id ON t.id=s.id WHEN MATCHED THEN DELETE"
+    let parsed = parse_sql_with_dialect(sql, "postgres")?
+    assert extract_tables(parsed) == ["t", "s", "u"]
+    let ctx = dml_test_context("postgres", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("t")
+    assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["t", "s", "u"]
+    let target = node_id("table", "t")
+    assert ctx.edge_ids.contains(edge_id(node_id("table", "s"), target))
+    assert ctx.edges.any { e => e.source == node_id("table", "u") && e.target == target &&
+        e.join_type == .Some("INNER") && e.join_condition == .Some("s.id = u.id") }
+    let nested = "MERGE INTO t USING (SELECT id FROM raw) s LEFT JOIN other o USING (id) ON t.id=s.id WHEN MATCHED THEN DELETE"
+    assert extract_tables(parse_sql_with_dialect(nested, "postgres")?) == ["t", "raw", "other"]
+    let result = analyze_at(AnalyzeRequest { dialect: "postgres", sql: nested }, 0)
+    assert !result.summary.has_errors && result.nodes.any { n => n.qualified_name == .Some("raw.id") }
+    assert result.nodes.any { n => n.qualified_name == .Some("other") }
+}
+
+test "PostgreSQL INSERT subscript and composite target paths leave the full SELECT visible" {
+    let sql = "INSERT INTO t (f4[1].if1, f4[1].if2[2]) SELECT src.x, src.y FROM src"
+    let parsed = parse_sql_with_dialect(sql, "postgres")?
+    assert extract_tables(parsed) == ["t", "src"]
+    let ctx = dml_test_context("postgres", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("t")
+    assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["src"]
+    assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "t")))
+    for field in ["x", "y"] {
+        assert ctx.node_index.contains(column_id(.Some(node_id("table", "src")), field))
+    }
+}
+
+test "Oracle grouped mutation sources preserve joins independently of inline write targets" {
+    let group = "(a JOIN b ON b.k=a.k)"
+    for sql in [
+        "UPDATE dst SET k=1 FROM $group",
+        "UPDATE dst FROM $group SET k=1",
+        "UPDATE (SELECT k FROM dst WITH CHECK OPTION) d SET k=1 FROM $group",
+        "DELETE FROM dst USING $group",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "oracle")?
+        assert extract_tables(parsed) == ["dst", "a", "b"]
+        let ctx = dml_test_context("oracle", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("DST")
+        for name in ["A", "B"] {
+            assert !ctx.tracker.produced.contains(name)
+            assert ctx.edge_ids.contains(edge_id(node_id("table", name), node_id("table", "DST")))
+        }
+    }
+    let repeated = "UPDATE a SET k=1 FROM $group"
+    assert extract_tables(parse_sql_with_dialect(repeated, "oracle")?) == ["a", "a", "b"]
+}
+
+test "Oracle collection casts in UPDATE visit the query and exclude the collection type" {
+    let sql = "UPDATE customers_demo cd SET addresses = CAST(MULTISET(SELECT c.address FROM customers c WHERE c.id=cd.id) AS addr_ntab)"
+    let parsed = parse_sql_with_dialect(sql, "oracle")?
+    assert extract_tables(parsed) == ["customers_demo"]
+    let ctx = dml_test_context("oracle", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("CUSTOMERS_DEMO")
+    assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["CUSTOMERS_DEMO", "CUSTOMERS"]
+    assert ctx.nodes.filter { n => n.node_type == "table" }.len() == 2
+    assert ctx.node_index.contains(column_id(.Some(node_id("table", "CUSTOMERS")), "ADDRESS"))
+}
+
+test "Teradata short writes distinguish implicit rows, alias targets and the ALL terminator" {
+    for sql in [
+        "DELETE db.dst ALL",
+        "DELETE FROM db.dst AS d ALL",
+        "DEL FROM db.dst AS \"ALL\" ALL",
+        "DEL db.dst WHERE id=1",
+        "INS db.dst (2, NULL, 'example')",
+        "INSERT INTO db.dst (1, CURRENT_TIMESTAMP(0), 'value')",
+        "INSERT db.dst (COALESCE(NULL, 3), CAST(NULL AS TIMESTAMP(0)))",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "teradata")?
+        assert extract_tables(parsed) == ["db.dst"]
+        let ctx = dml_test_context("teradata", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("db.dst")
+        assert ctx.nodes.filter { n => n.node_type == "table" }.map { n => n.label.clone() } == ["dst"]
+    }
+    for sql in [
+        "DELETE d FROM db.dst AS d, src AS s WHERE d.id=s.id",
+        "INS db.dst (a,b) SELECT x,y FROM src",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "teradata")?
+        assert extract_tables(parsed) == ["db.dst", "src"]
+        let ctx = dml_test_context("teradata", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("db.dst") && !ctx.tracker.produced.contains("d")
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "db.dst")))
+    }
+}
+
+test "COPY and LOAD distinguish destination names from file options, stages and database names" {
+    for (dialect, sql) in [
+        ("databricks", "COPY INTO db.dest BY POSITION FROM 's3://bucket' FILEFORMAT = CSV"),
+        ("databricks", "COPY INTO db.dest (id) FROM (SELECT id FROM 's3://bucket/in') FILEFORMAT = CSV"),
+        ("mssql", "COPY INTO db.dest (id 1) FROM 'file.csv' WITH (FILE_TYPE='CSV')"),
+        ("hive", "LOAD DATA LOCAL INPATH 'file' OVERWRITE INTO TABLE db.dest PARTITION (x=1)"),
+        ("snowflake", "COPY INTO db.dest FROM (SELECT $1 FROM @stage/folder)"),
+        ("postgres", "COPY db.dest (id) FROM 'file.csv'"),
+        ("postgres", "COPY BINARY db.dest FROM STDIN"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["db.dest"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        let tables = result.nodes.filter { n => n.node_type == "table" || n.node_type == "view" }
+        assert tables.len() == 1 && lower(tables[0].qualified_name ?? "") == "db.dest"
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.tracker.produced.contains(normalize_table(ctx.reg, "db.dest"))
+        assert ctx.tracker.consumed.is_empty()
+    }
+    for (dialect, sql) in [
+        ("duckdb", "COPY FROM DATABASE src TO dst (SCHEMA)"),
+        ("databricks", "COPY INTO :dest FROM 'data' FILEFORMAT=CSV"),
+        ("databricks", "COPY INTO IDENTIFIER(:dest) FROM 'data' FILEFORMAT=CSV"),
+        ("snowflake", "COPY FILES INTO @dst FROM '@src/files'"),
+        ("snowflake", "COPY INTO @dst FROM @src"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.nodes.is_empty()
+    }
+}
+
+test "COPY exports and subscription queries consume exactly the named relational inputs" {
+    for (dialect, sql) in [
+        ("snowflake", "COPY INTO '@out' FROM db.events"),
+        ("snowflake", "COPY INTO @out/from/path FROM db.events"),
+        ("snowflake", "COPY FILES INTO @out FROM (SELECT id FROM db.events)"),
+        ("snowflake", "COPY INTO 's3://out' FROM (SELECT id FROM db.events)"),
+        ("redshift", "UNLOAD (SELECT id FROM db.events) TO 's3://out'"),
+        ("duckdb", "COPY (SELECT id FROM db.events) TO 'output.parquet' (FORMAT parquet)"),
+        ("materialize", "COPY (SUBSCRIBE db.events) TO STDOUT"),
+        ("materialize", "SUBSCRIBE (SELECT id FROM db.events) WITH (SNAPSHOT = true)"),
+        ("postgres", "COPY db.events (id) TO STDOUT"),
+        ("postgres", "COPY BINARY db.events TO STDOUT"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["db.events"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.len() == 1
+        assert lower(ctx.tracker.consumed[0].canonical) == "db.events"
+    }
+    assert extract_tables(parse_sql_with_dialect("COPY into (id) TO STDOUT", "postgres")?) == ["into"]
+    assert extract_tables(parse_sql_with_dialect("COPY \"binary\" TO STDOUT", "postgres")?) == ["\"binary\""]
+    let copy = "COPY INTO db.dest FROM (SELECT id FROM db.events) FILEFORMAT=CSV"
+    assert extract_tables(parse_sql_with_dialect(copy, "databricks")?) == ["db.dest", "db.events"]
+    let result = analyze_at(AnalyzeRequest { dialect: "databricks", sql: copy }, 0)
+    assert result.edges.any { e => e.source == node_id("table", "db.events") && e.target == node_id("table", "db.dest") }
+}
+
+test "BigQuery exports read only the source table or query" {
+    for sql in [
+        "EXPORT DATA OPTIONS(uri='gs://out/*.csv') AS (SELECT id FROM sales.events)",
+        "EXPORT DATA WITH CONNECTION p.us.c OPTIONS(uri='gs://out/*.csv',format='CSV') AS SELECT * FROM sales.events",
+        "EXPORT TABLE METADATA FROM sales.events",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == ["sales.events"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "bigquery" }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("sales.events") }
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.len() == 1
+        assert ctx.tracker.consumed[0].canonical == "sales.events"
+    }
+}
+
+test "Hive and Spark multi-inserts share input and keep separate destination columns" {
+    let sql = "FROM events e INSERT INTO target SELECT e.id INSERT OVERWRITE TABLE logs SELECT e.kind"
+    for dialect in ["hive", "sparksql"] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["events", "target", "logs"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+        let src = node_id("table", "events")
+        let id = column_id(.Some(src.clone()), "id")
+        let kind = column_id(.Some(src), "kind")
+        let dest = column_id(.Some(node_id("table", "target")), "id")
+        let log = column_id(.Some(node_id("table", "logs")), "kind")
+        assert ctx.edges.any { e => e.source == id && e.target == dest }
+        assert ctx.edges.any { e => e.source == kind && e.target == log }
+        assert !(ctx.edges.any { e => e.source == id && e.target == log })
+    }
+}
+
+test "SQL Server TOP and OUTPUT expose real source and destination names in both visitors" {
+    let update = "UPDATE TOP (10) t SET n += 1 OUTPUT deleted.n INTO archive FROM dbo.users t JOIN staging s ON t.id=s.id"
+    let deleted = "DELETE t OUTPUT deleted.* INTO archive FROM dbo.users t JOIN staging s ON t.id=s.id"
+    for (sql, kind) in [(update, "UPDATE"), (deleted, "DELETE")] {
+        let parsed = parse_sql_with_dialect(sql, "mssql")?
+        assert extract_tables(parsed) == ["archive", "dbo.users", "staging"]
+        let ctx = dml_test_context("mssql", .None)
+        dml_test_sql(mut ctx, sql, kind)
+        assert ctx.tracker.produced.contains("dbo.users") && ctx.tracker.produced.contains("archive")
+        assert !ctx.tracker.produced.contains("t") && !ctx.tracker.produced.contains("top")
+        let target = node_id("table", "dbo.users")
+        assert ctx.edges.any { e => e.source == node_id("table", "staging") && e.target == target }
+        assert ctx.edges.any { e => e.source == target && e.target == node_id("table", "archive") }
+    }
+    let bulk = "BULK INSERT dbo.events FROM 'input.csv' WITH (BATCHSIZE=10)"
+    assert extract_tables(parse_sql_with_dialect(bulk, "mssql")?) == ["dbo.events"]
+    let result = analyze_at(AnalyzeRequest { dialect: "mssql", sql: bulk }, 0)
+    assert result.summary.table_count == 1 && result.nodes[0].qualified_name == .Some("dbo.events")
+}
+
+test "mutation modifiers do not hide DML operands or become tables" {
+    for (dialect, sql) in [
+        ("mysql", "UPDATE LOW_PRIORITY IGNORE dst d, src s SET d.x=s.x WHERE d.id=s.id"),
+        ("postgres", "UPDATE ONLY dst SET x=src.x FROM src WHERE dst.id=src.id"),
+        ("postgres", "DELETE FROM ONLY dst USING src WHERE dst.id=src.id"),
+        ("postgres", "INSERT INTO dst(id) OVERRIDING SYSTEM VALUE SELECT id FROM src"),
+        ("databricks", "MERGE WITH SCHEMA EVOLUTION INTO dst USING src ON dst.id=src.id WHEN MATCHED THEN UPDATE SET *"),
+        ("duckdb", "MERGE INTO dst USING src USING (id) WHEN MATCHED THEN UPDATE"),
+        ("flink", "EXECUTE INSERT INTO dst PARTITION (d=1) SELECT * FROM src"),
+        ("clickhouse", "INSERT INTO dst (x) SETTINGS async_insert=1 SELECT x FROM src"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dst", "src"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 2
+        assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+    }
+}
+
+test "multi-table INSERT visits one driving SELECT and maps VALUES to the corresponding targets" {
+    let sql = "INSERT ALL INTO x(a) VALUES (s.a) INTO y(b) VALUES (s.b) SELECT a,b FROM s"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["x", "y", "s"]
+    let ctx = dml_test_context("oracle", .None)
+    dml_test_sql(mut ctx, sql, "INSERT")
+    assert ctx.tracker.produced.contains("X") && ctx.tracker.produced.contains("Y")
+    assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "S"
+    for (owner, column) in [("X", "A"), ("Y", "B")] {
+        let id = column_id(.Some(node_id("table", owner)), column)
+        assert ctx.edges.any { e => e.target == id && e.edge_type == "data_flow" }
+    }
+    assert !ctx.node_index.contains(column_id(.Some(node_id("table", "X")), "B"))
+    assert !ctx.node_index.contains(column_id(.Some(node_id("table", "Y")), "A"))
+    let first = "INSERT FIRST WHEN n>10 THEN INTO large_rows ELSE INTO small_rows SELECT n FROM src"
+    assert extract_tables(parse_sql_with_dialect(first, "snowflake")?) == ["large_rows", "small_rows", "src"]
+    let result = analyze_at(AnalyzeRequest { sql: first, dialect: "snowflake" }, 0)
+    assert !(result.nodes.any { n => n.qualified_name == .Some("FIRST") })
+    assert result.nodes.any { n => n.qualified_name == .Some("SRC") }
+}
+
+test "Spark INSERT uses the complete statement to resolve TABLE before VALUES or PARTITION" {
+    for (sql, name) in [
+        ("INSERT INTO table values (id) SELECT 1", "values"),
+        ("INSERT INTO table values (id)", "table"),
+        ("INSERT INTO table partition (k) SELECT 1", "partition"),
+        ("INSERT INTO table partition (k=1) SELECT 1", "table"),
+        ("INSERT INTO table partition (k) BY NAME SELECT 1", "table"),
+        ("INSERT INTO 0x33 SELECT 1", "0x33"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == [name.clone()]
+        let ctx = dml_test_context("sparksql", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains(name)
+    }
+    let sql = "INSERT INTO table values (id) SELECT n FROM src"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["values", "src"]
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql }, 0)
+    assert !result.summary.has_errors
+    assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "values") }
+}
+
+test "Spark INSERT target decisions preserve grouped REPLACE inputs and explicit TABLE operands" {
+    for (body, destination, source) in [
+        ("TABLE table TABLE", "TABLE", "TABLE"), ("TABLE table TABLE.x", "TABLE", "TABLE.x"),
+        ("TABLE table TABLE src", "table", "src"),
+        ("dst AS d WITH (k=1) BY NAME REPLACE ON d.id=s.id (SELECT id FROM src) AS s", "dst", "src"),
+        ("dst REPLACE USING (k) (SELECT k FROM src) s", "dst", "src"),
+        ("dst REPLACE WHERE a=b (SELECT id FROM src)", "dst", "src"),
+    ] {
+        let sql = "INSERT INTO $body"
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == [destination.clone(), source.clone()]
+        let ctx = dml_test_context("sparksql", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains(lower(destination))
+        assert ctx.tracker.consumed.map { item => item.canonical.clone() } == [lower(source)]
+    }
+}

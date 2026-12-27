@@ -1,0 +1,125 @@
+namespace flowscope
+
+// IMPORT ... INTO (...) declares typed output columns. A table name
+// preceding the parentheses changes the list to plain column references.
+priv fn cp_exasol_columns(t: [Token], open: u64, mut words: Map<u64, CpWord>) -> u64 {
+    if val_at(t, open) != "(" { return open }
+    let end = cp_group_end(t, open)
+    let i = open + 1
+    while i < end {
+        let at = i
+        i += 1
+        if !t[at].ident() || !(t[at - 1].text is "(" | ",") { continue }
+        if t[at].word("LIKE") {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else {
+            words.insert(t[at].start, .Identifier)
+            i = cp_declared_type(t, i, "exasol", mut words)
+        }
+    }
+    end
+}
+
+priv fn cp_exasol_transfer(t: [Token], mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    let exporting = t[0].word("EXPORT")
+    let i: u64 = 1
+    if exporting && val_at(t, i) == "(" {
+        let end = cp_group_end(t, i)
+        if end <= i + 2 { return }
+        let query = t[i + 1..end - 1]
+        let roles = cp_identifier_roles(query, "exasol")
+        for k in 0..roles.len() {
+            if roles[k] != .Skip && !words.contains(query[k].start) {
+                words.insert(query[k].start, .Identifier)
+            }
+        }
+        i = end
+    } else if exporting || val_at(t, i) == "INTO" {
+        if !exporting { words.insert(t[i].start, .Keyword); i += 1 }
+        if val_at(t, i) == "(" {
+            i = cp_exasol_columns(t, i, mut words)
+        } else {
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if val_at(t, i) == "(" { i = cp_constraint_group(t, i, "exasol", mut words) }
+        }
+    }
+    if val_at(t, i) != (if exporting { "INTO" } else { "FROM" }) { return }
+    let script = val_at(t, i + 1) == "SCRIPT"
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" { continue }
+        if script && val_at(t, i) == "=" {
+            // Script option keys can refer to foreign-language settings.
+            words.insert(t[at].start, .Protected)
+            continue
+        }
+        words.insert(t[at].start, .Keyword)
+        if t[at].upper is "AT" | "TABLE" | "SCRIPT" {
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if t[at].word("TABLE") && val_at(t, i) == "(" {
+                i = cp_constraint_group(t, i, "exasol", mut words)
+            }
+        } else if t[at].word("INTO") && t[at - 1].word("ERRORS") && !(val_at(t, i) is "LOCAL" | "CSV") {
+            i = cp_object_name(t, i, .Identifier, mut words)
+            // The parenthesized error label is an ordinary SQL expression.
+            if val_at(t, i) == "(" { i = cp_group_end(t, i) }
+        }
+    }
+}
+
+priv fn cp_exasol_query(t: [Token], mut words: Map<u64, CpWord>) {
+    let preferring = false
+    let i: u64 = 0
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" { continue }
+        let key = t[at].upper
+        let prev = if at > 0 { t[at - 1].upper } else { "" }
+        let next = val_at(t, i)
+        if prev == "." { continue }
+        if key == "PREFERRING" { preferring = true }
+        if key == "VALUES" && next == "(" && (at == 0 || prev == "(") {
+            let p = ValParser { t, i, dialect: "exasol", sql: "", lint_extensions: true }
+            if (try val_values(mut p)).is_ok() && val_take(mut p, "AS") && val_ident_at(p) {
+                words.insert(t[p.i].start, .ColumnAlias)
+            }
+        }
+        if key == "TABLE" && prev == "INTO" && !t[0].word("INSERT") {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            continue
+        }
+        if key is "PARTITION" | "ORDER" | "LIMIT" | "UNION" { preferring = false }
+        if key == "IMPORT" && prev == "(" {
+            let end = cp_group_end(t, at - 1)
+            if end > at + 1 {
+                cp_exasol_transfer(t[at..end - 1], mut words)
+                i = end
+            }
+        } else if key == "EMITS" && next == "(" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_exasol_columns(t, i, mut words)
+        } else if (key == "EXPLAIN" && next == "VIRTUAL") || (key == "WITH" && next == "STEP") ||
+            (key == "WITH" && next == "INVALID") || (key == "VALUES" && next == "BETWEEN") {
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+        } else if key == "REFERENCING" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if val_at(t, i) == "(" { i = cp_constraint_group(t, i, "exasol", mut words) }
+        } else if preferring && (key is "HIGH" | "LOW") && next == "(" {
+            words.insert(t[at].start, .Function)
+        } else if (key == "INVALID" && (next is "PRIMARY" | "UNIQUE" | "FOREIGN")) ||
+            (prev == "INVALID" && (key is "PRIMARY" | "UNIQUE" | "FOREIGN")) ||
+            (key == "KEY" && (prev is "PRIMARY" | "FOREIGN")) ||
+            (key == "LOCAL" && next == ".") || (key == "REGEXP_LIKE" && next != "(") ||
+            (preferring && (key is "PREFERRING" | "HIGH" | "LOW" | "PRIOR" | "TO" | "PLUS" | "INVERSE")) {
+            words.insert(t[at].start, .Keyword)
+        } else if prev == "AS" && next == "(" && val_at(t, i + 1) != "SELECT" && !words.contains(t[at].start) {
+            words.insert(t[at].start, .Identifier)
+        }
+    }
+}

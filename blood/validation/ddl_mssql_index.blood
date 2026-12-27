@@ -1,0 +1,114 @@
+namespace flowscope
+
+priv fn val_mssql_ddl_switch(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "ON") && !val_take(mut p, "OFF") { fail val_expected(p, "ON or OFF") }
+}
+
+priv fn val_mssql_index_keys(mut p: ValParser, ordered: bool, graph: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if graph && val_mssql_graph_column(val_key(p)) { p.i += 1 }
+        else { val_mssql_source_ident(mut p)? }
+        if ordered && !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_create_index(mut p: ValParser) fails { ValError } {
+    let unique = val_take(mut p, "UNIQUE")
+    let clustered = val_take(mut p, "CLUSTERED")
+    let nonclustered = !clustered && val_take(mut p, "NONCLUSTERED")
+    let columnstore = !unique && val_take(mut p, "COLUMNSTORE")
+    val_need(mut p, "INDEX")?
+    if val_matches(p, "ON") { fail val_expected(p, "index name") }
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "ON")?
+    val_mssql_object_name(mut p, if columnstore { 4 } else { 3 })?
+    if !columnstore || !clustered { val_mssql_index_keys(mut p, !columnstore, true)? }
+    if columnstore && val_take(mut p, "ORDER") { val_mssql_name_list(mut p)? }
+    if !columnstore && val_take(mut p, "INCLUDE") { val_mssql_index_keys(mut p, false, true)? }
+    if !clustered && val_take(mut p, "WHERE") { val_mssql_index_filter(mut p)? }
+    if val_take(mut p, "WITH") {
+        if columnstore { val_mssql_index_options(mut p, if nonclustered { .NonclusteredStore } else { .Columnstore })? }
+        else if val_matches(p, "(") { val_mssql_index_options(mut p, .Create)? }
+        else { val_mssql_legacy_index(mut p)? }
+    }
+    val_mssql_filegroup(mut p)?
+    if !columnstore && val_take(mut p, "FILESTREAM_ON") { val_mssql_storage_name(mut p)? }
+}
+
+// An expression selects one partition, whereas PARTITION = ALL takes
+// the same index options as an unqualified REBUILD.
+priv fn val_mssql_index_partition(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "PARTITION") { return false }
+    val_need(mut p, "=")?
+    if val_take(mut p, "ALL") { return false }
+    val_mssql_scalar(mut p)?
+    true
+}
+
+priv fn val_mssql_alter_index(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "ALL") { val_mssql_source_ident(mut p)? }
+    if val_pair(mut p, "RENAME", "TO") {
+        val_name(mut p)?
+        return
+    }
+    val_need(mut p, "ON")?
+    val_mssql_object_name(mut p, 4)?
+    if val_take(mut p, "SET") { val_mssql_index_options(mut p, .Set)? }
+    else if val_key(p) is "REBUILD" | "REORGANIZE" | "RESUME" {
+        let operation = p.i
+        p.i += 1
+        let partition = val_mssql_index_partition(mut p)?
+        if val_take(mut p, "WITH") {
+            let context: ValMssqlIndex = match p.t[operation].upper {
+                "REORGANIZE" => .Reorganize,
+                "RESUME" => .Resume,
+                _ => if partition { .RebuildPartition } else { .Rebuild },
+            }
+            val_mssql_index_options(mut p, context)?
+        }
+    } else if val_key(p) is "WITH" | "FOR" { val_mssql_xml_paths(mut p, true)? }
+    else if !val_take(mut p, "DISABLE") && !val_take(mut p, "PAUSE") && !val_take(mut p, "ABORT") {
+        fail val_expected(p, "ALTER INDEX action")
+    }
+}
+
+// DROP INDEX also permits the legacy table.index path. Only the
+// index ON object form can specify relocation and compression options.
+priv fn val_mssql_drop_index(mut p: ValParser) fails { ValError } {
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    loop {
+        if val_next_is(p, "ON") {
+            val_mssql_source_ident(mut p)?
+            p.i += 1
+            val_mssql_object_name(mut p)?
+            if val_take(mut p, "WITH") { val_mssql_drop_options(mut p, true)? }
+        } else {
+            let start = p.i
+            val_mssql_object_name(mut p, 4)?
+            if p.i == start + 1 { fail val_expected(p, "ON and a table name") }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_drop_options(mut p: ValParser, index: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        if index && !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct DROP INDEX option") }
+        if val_pair(mut p, "MOVE", "TO") { val_mssql_placement(mut p)? }
+        else if index && val_take(mut p, "FILESTREAM_ON") { val_mssql_storage_name(mut p)? }
+        else if !index && val_take(mut p, "ONLINE") {
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else if (val_key(p) is "MAXDOP" | "ONLINE" | "WAIT_AT_LOW_PRIORITY") ||
+            index && (val_key(p) is "DATA_COMPRESSION" | "XML_COMPRESSION") {
+            val_mssql_index_option(mut p, .Drop)?
+        } else { fail val_expected(p, "a drop option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

@@ -1,0 +1,292 @@
+namespace flowscope
+
+@derive(Copy)
+priv enum LtGapKind {
+    Normal, Alias, AliasOperator, Type, TypeName, TypeParameters, Constraint, Binary,
+    DelimiterArgument, DateCount, TupleIndex, Trailing, InlineBreak, Duplicate, EndPadding,
+    UnsafeJoin, ComparisonPart, PipePart
+}
+
+// Name the adjacent syntax without copying identifier values, literal
+// contents or arbitrarily long whitespace runs into the diagnostic.
+priv fn lt_segment_name(tokens: [Token], i: u64, dialect: str, kind: LtGapKind,
+                        context: LtNameContext, setting: LtSqlSetting, left: bool = false) -> str {
+    if i >= tokens.len() { return "end of file" }
+    let t = tokens[i]
+    let text = t.text
+    if t.kind is "string" | "quoted" {
+        if lt_unicode_prefix(t, dialect) {
+            if !left { return "naked identifier" }
+            return if t.kind == "quoted" && dialect != "athena" { "quoted identifier" } else { "quoted literal" }
+        }
+        if lt_split_prefix(t, dialect) {
+            if lt_prefix_alias(dialect) { return if left { "quoted identifier" } else { "naked identifier" } }
+            return if left { "quoted literal" } else { "data type identifier" }
+        }
+    }
+    if t.kind == "batch" && lt_terminator(t, dialect) {
+        let shown = text.replace(r"\", r"\\")
+        return "statement terminator '$shown'"
+    }
+    if dialect == "oracle" && t.kind == "word" && val_client_start(tokens, 0, dialect) {
+        let value = i > 0 && (tokens[i - 1].upper is "SUFFIX" | "SUF" | "NULL")
+        let role = cp_sqlplus_role(tokens, i, value)
+        if role == .Keyword && text.len() <= 40 { return "'$text' keyword" }
+        if role == .Protected && (tokens[0].upper is "SHOW" | "SHO") { return "parameter" }
+        return "naked identifier"
+    }
+    if lt_context_name(tokens, i, dialect, context, setting) is .Some(name) { return name }
+    match text {
+        "<>" if kind is .TypeParameters =>
+            return if left { "end angle bracket '>'" } else { "start angle bracket '<'" },
+        "<" if kind is .TypeParameters => return "start angle bracket '<'",
+        ">" | ">>" if kind is .TypeParameters => return "end angle bracket '>'",
+        ">>" if val_spark_unsigned_shift(tokens, i, dialect) => return "binary operator '>>>'",
+        ">" if i > 0 && val_spark_unsigned_shift(tokens, i - 1, dialect) => return "binary operator '>>>'",
+        ">>" => return "raw comparison operator '>'",
+        "<<" => return "raw comparison operator '<'",
+        "{" => return "start curly bracket '{'",
+        "}" => return "end curly bracket '}'",
+        "!" if (dialect is "mssql" | "fabric" | "oracle") && i + 1 < tokens.len() && (tokens[i + 1].text is "=" | "<" | ">") =>
+            return "raw comparison operator '!'",
+        "!" if dialect == "duckdb" => return "factorial operator '!'",
+        "!" if dialect is "mysql" | "mariadb" => return "not operator",
+        "@" if dialect is "mysql" | "mariadb" | "databricks" | "sparksql" => return "at sign literal",
+        ":" if context.subscripts > 0 => return "slice ':'",
+        ":" if kind is .TypeParameters => return "colon ':'",
+        ":" if dialect is "athena" | "trino" | "mssql" => return "colon delimiter ':'",
+        "(" => return "start bracket '('",
+        ")" => return "end bracket ')'",
+        "[" => return "start square bracket '['",
+        "]" => return "end square bracket ']'",
+        "," => return "comma ','",
+        ";" => return "statement terminator ';'",
+        "." => return "dot '.'",
+        ".." if dialect == "oracle" => return "dot '.'",
+        ".." => return "range operator '..'",
+        "::" if dialect == "vertica" && i + 1 < tokens.len() && tokens[i + 1].text == "!" => return "null casting operator '::!'",
+        "!" if dialect == "vertica" && i > 0 && tokens[i - 1].text == "::" => return "null casting operator '::!'",
+        "::" => return "casting operator '::'",
+        "?" if i + 1 < tokens.len() && tokens[i + 1].text == "::" => return "try casting operator '?::'",
+        ":" if dialect == "oracle" && i > 0 && tokens[i - 1].kind == "string" => return "colon ':'",
+        ":" if dialect == "oracle" => return "bind colon ':'",
+        ":" if dialect == "postgres" => return "psql variable colon ':'",
+        ":" if dialect == "databricks" || dialect == "sparksql" ||
+            (dialect == "snowflake" && lt_snowflake_bind(tokens, i)) =>
+            return "colon prefix ':'",
+        ":" => return "colon ':'",
+        _ if lt_mysql_boolean(text, dialect) => return "binary operator",
+        "==" if dialect == "clickhouse" => return "raw comparison operator '=='",
+        _ if lt_atomic_comparison(text, dialect) => return "comparison operator",
+        "|" | "||" => return "pipe '|'",
+        "&" | "&&" => return "ampersand '&'",
+        "&<" | "&>" if !left => return "ampersand '&'",
+        "-|-" => return "binary operator '-'",
+        "^@" => return "comparison operator '^@'",
+        "/" | "//" if dialect == "duckdb" => return "binary operator",
+        "*" if (dialect is "mssql" | "fabric") && i > 0 && tokens[i - 1].text == "." &&
+            i + 1 < tokens.len() && lt_prefix_sign(tokens, i + 1, dialect) => return "binary operator '*'",
+        "*" if i == 0 || !lt_infix_operator(tokens, i) => return "star '*'",
+        "+" | "-" if lt_prefix_sign(tokens, i, dialect) => return "sign indicator '$text'",
+        "~~" if dialect == "duckdb" && lt_split_like(tokens, i, dialect) => return "glob operator",
+        "~" if dialect == "duckdb" && i > 0 && lt_split_like(tokens, i - 1, dialect) => return "glob operator",
+        "~" if lt_prefix_sign(tokens, i, dialect) => return "tilde '~'",
+        _ if lt_like_symbol(text) => return "like operator",
+        ":=" => return "assignment operator ':='",
+        "=>" if dialect == "oracle" => return "right arrow '=>'",
+        "=>" => return "parameter assigner '=>'",
+        _ if lt_column_path_operator(text, dialect) => return "column path operator '$text'",
+        "->" if dialect == "clickhouse" => return "lambda '->'",
+        _ if lt_lambda_arrow(tokens, i, dialect) => return "lambda arrow '->'",
+        "|>" => return "pipe operator '|>'",
+        _ if lt_comparison(text, dialect) => {
+            let raw = if left { text[text.len() - 1..] } else { text[..1] }
+            return "raw comparison operator '$raw'"
+        },
+        _ if lt_binary(text) || text == "*" || lt_arrow(text) || lt_dialect_infix(tokens, i, dialect) =>
+            return "binary operator '$text'",
+        _ => (),
+    }
+    if kind is .TypeParameters && dialect == "bigquery" && i > 0 && (tokens[i - 1].text is "<" | ",") &&
+        val_named_type_field(ValParser { t: tokens, i, dialect, sql: "" }) { return "parameter" }
+    if kind is .TypeParameters && (dialect is "flink" | "starrocks") && i >= 2 && t.ident() &&
+        tokens[i - 2].word("ARRAY") && tokens[i - 1].text == "<" && !val_angle_type(t.upper) {
+        return "data type identifier"
+    }
+    if kind is .TypeParameters && t.kind == "word" && (val_angle_type(t.upper) || val_literal_type(t.upper)) {
+        if (dialect is "starrocks" | "flink" | "bigquery") && !val_angle_type(t.upper) { return "data type identifier" }
+        return "'$text' keyword"
+    }
+    if t.word("AND") || t.word("OR") {
+        if lt_boolean_operator(tokens, i) { return "binary operator" }
+        if i == 0 || !(tokens[i - 1].text is "." | ":") { return "'$text' keyword" }
+    }
+    if lt_comparison_word(tokens, i, dialect) { return "comparison operator" }
+    if lt_binary_word(tokens, i, dialect) {
+        return if lt_keyword_binary(t.upper, dialect) { "'$text' keyword" } else { "binary operator" }
+    }
+    if t.ident() && (dialect is "trino" | "duckdb" | "snowflake") && i + 1 < tokens.len() &&
+        lt_lambda_arrow(tokens, i + 1, dialect) {
+        if dialect == "snowflake" && lt_parameter_type(t.upper) && i > 0 && tokens[i - 1].ident() {
+            return "data type identifier"
+        }
+        return "parameter"
+    }
+    if (t.upper is "LIKE" | "ILIKE" | "REGEXP" | "IREGEXP" | "RLIKE" | "GLOB" | "MATCH" | "OVERLAPS" |
+        "SIMILAR") && i > 0 && i + 1 < tokens.len() && (!lt_operand_position(tokens, i) || tokens[i - 1].word("NOT")) &&
+        !(tokens[i - 1].upper is "AS" | "." | "FROM" | "JOIN") { return "'$text' keyword" }
+    if dialect is "sparksql" | "databricks" {
+        if i > 0 && (tokens[i - 1].upper is "ADD" | "LIST") &&
+            (t.upper is "JAR" | "JARS" | "FILE" | "FILES" | "ARCHIVE" | "ARCHIVES") { return "'$text' keyword" }
+        if t.kind != "string" && i >= 2 && (tokens[i - 2].upper is "ADD" | "LIST") &&
+            (tokens[i - 1].upper is "JAR" | "JARS" | "FILE" | "FILES" | "ARCHIVE" | "ARCHIVES") {
+            return "literal"
+        }
+    }
+    if t.kind == "number" {
+        return if dialect == "mssql" && !text.contains(".") &&
+            (i == 0 || tokens[i - 1].text == "~" || !lt_prefix_sign(tokens, i - 1, dialect)) &&
+            !(val_at(tokens, i + 1) is "PRECEDING" | "FOLLOWING") {
+            "integer literal"
+        } else { "numeric literal" }
+    }
+    if t.kind == "string" {
+        if t.upper.starts_with("X'") || t.upper.starts_with("B'") {
+            if dialect == "sqlite" { return "blob literal" }
+            if dialect_family(dialect) is "mysql" | "mssql" { return "numeric literal" }
+        }
+        if i > 0 && lt_temporal_type(tokens[i - 1].upper) &&
+            !(dialect is "oracle" | "postgres" | "redshift" | "greenplum" | "duckdb") &&
+            !(dialect == "sqlite" && !tokens[i - 1].word("DATE")) { return "date constructor literal" }
+        return "quoted literal"
+    }
+    if t.ident() && i + 1 < tokens.len() && tokens[i + 1].text == "(" && dialect != "generic" {
+        match lt_bracket_role(tokens, i, dialect, context) {
+            .Keyword | .Constructor if text.len() <= 40 => return "'$text' keyword",
+            .Columns | .Alias => return if t.kind == "quoted" { "quoted identifier" } else { "naked identifier" },
+            .Call | .Routine | .Parameters => return "function name identifier",
+            .Procedure => return "procedure name identifier",
+            .Word => return "word",
+            .Keyword | .Constructor => return "naked identifier",
+            .Type | .SpacedType => return lt_type_label(t, dialect),
+        }
+    }
+    if t.kind == "quoted" { return "quoted identifier" }
+    if context.query && i > 0 && tokens[i - 1].text == "." && tokens[i - 1].end < t.start &&
+        (dialect is "snowflake" | "databricks" | "sparksql") { return "semi structured element" }
+    if dialect == "mssql" && text.starts_with("@") { return "parameter" }
+    if i > 0 && tokens[i - 1].text == ":" && dialect == "snowflake" &&
+        (i < 2 || tokens[i - 2].kind != "string" || tokens[i - 2].text.starts_with("$")) {
+        return "semi structured element"
+    }
+    if kind is .Type | .TypeName { return lt_type_label(t, dialect) }
+    if i > 0 && t.word("EXCLUDE") && (dialect is "duckdb" | "snowflake" | "redshift") &&
+        tokens[i - 1].text == "*" { return "'$text' keyword" }
+    let paren = i + 1 < tokens.len() && tokens[i + 1].text == "("
+    if !paren && ((t.upper is "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") ||
+        (dialect == "oracle" && (t.upper is "SYSDATE" | "SYSTIMESTAMP")) ||
+        ((dialect is "postgres" | "snowflake") && t.word("CURRENT_USER"))) { return "bare function" }
+    if paren && !lt_paren_keyword(t.upper) && !(i > 0 && tokens[i - 1].word("REFERENCES")) &&
+        !lt_into_target(tokens, lt_name_prefix(tokens, i)) { return "function name identifier" }
+    if text.len() <= 40 && (kind is .Constraint || lt_plain_keyword(tokens, i, dialect)) { return "'$text' keyword" }
+    "naked identifier"
+}
+
+priv fn lt_plain_keyword(tokens: [Token], i: u64, dialect: str) -> bool {
+    let t = tokens[i]
+    (dialect == "flink" && (t.upper is "ARRAY" | "MAP" | "MULTISET")) ||
+        lt_paren_keyword(t.upper) || lt_target_boundary(t) ||
+        ((t.upper is "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS" | "NATURAL" | "SEMI" | "ANTI") &&
+            (val_at(tokens, i + 1) is "JOIN" | "APPLY" | "OUTER" | "SEMI" | "ANTI")) ||
+        (t.word("CYCLE") && i > 0 && tokens[i - 1].text == ")") ||
+        ((t.upper is "SCHEDULE" | "WAREHOUSE") && dialect == "snowflake" &&
+            (tokens[0].upper is "USE" | "CREATE" | "ALTER" | "DROP")) ||
+        (t.upper is "ALL" | "DISTINCT" | "DATE" |
+            "CASE" | "NULL" | "TRUE" | "FALSE" | "IS" | "END" | "PRIMARY" | "INTERVAL" | "DROP" | "UPDATE") ||
+        (t.word("DEFAULT") && (tokens[0].upper is "CREATE" | "ALTER" | "DECLARE")) ||
+        (t.word("IF") && val_at(tokens, i + 1) == "EXISTS") ||
+        (i > 0 && tokens[i - 1].word("FETCH") && (t.upper is "FIRST" | "NEXT"))
+}
+
+priv fn lt_whitespace_label(text: str) -> str {
+    if text.len() > 80 { return "${text.len()} bytes" }
+    let found = ""
+    for ch in text.chars() {
+        if ch == '\t' { found.push("\\t") }
+        else { found.push_char(ch) }
+    }
+    move found
+}
+
+priv fn lt_gap_message(doc: LintInput, gap: LtGap, index: u64) -> str {
+    lt_gap_description(doc.sql, doc.tokens, doc.dialect, gap, index)
+}
+
+priv fn lt_gap_description(sql: str, tokens: [Token], dialect: str, gap: LtGap, index: u64,
+                           context: LtNameContext = LtNameContext {}, setting: LtSqlSetting = LtSqlSetting {}) -> str {
+    let span = gap.span
+    if gap.kind is .TypeParameters && index > 0 && tokens[index - 1].text == ">>" &&
+        tokens[index - 1].end > span.start {
+        return "Expected single whitespace between end angle bracket '>' and end angle bracket '>'."
+    }
+    if gap.kind is .ComparisonPart {
+        let a = sql[span.start - 1..span.start]
+        let b = sql[span.start..span.start + 1]
+        return "Expected single whitespace between raw comparison operator '$a' and raw comparison operator '$b'."
+    }
+    if gap.kind is .PipePart { return "Expected single whitespace between pipe '|' and pipe '|'." }
+    if gap.kind is .Duplicate { return "Removing duplicate whitespace." }
+    if gap.kind is .EndPadding { return "Unnecessary trailing whitespace at end of file." }
+    if gap.kind is .DateCount { return "Expected single whitespace between colon ':' and numeric literal." }
+    if gap.kind is .TupleIndex {
+        let left = match sql.byte(span.start - 1) {
+            ')' => "end bracket ')'",
+            ']' => "end square bracket ']'",
+            _ => "numeric literal",
+        }
+        return "Expected single whitespace between $left and numeric literal."
+    }
+    let raw = sql[span.start..span.end]
+    if lt_newline(raw) { return "Unexpected line break." }
+    let empty = span.start == span.end
+    if !empty && span.end == sql.len() { return "Unnecessary trailing whitespace at end of file." }
+    if gap.kind is .Trailing { return "Unnecessary trailing whitespace." }
+    if index > 0 && tokens[index - 1].end > span.start && (tokens[index - 1].kind is "string" | "quoted") {
+        let prev = tokens[index - 1]
+        if lt_unicode_prefix(prev, dialect) {
+            if span.start == prev.start + 1 { return "Expected single whitespace between naked identifier and ampersand '&'." }
+            if prev.kind == "quoted" && dialect != "athena" {
+                return "Expected single whitespace between ampersand '&' and quoted identifier."
+            }
+            return "Expected single whitespace between ampersand '&' and quoted literal."
+        }
+        if lt_prefix_alias(dialect) {
+            return "Expected single whitespace between naked identifier and quoted identifier."
+        }
+        return "Expected single whitespace between data type identifier and quoted literal."
+    }
+    let right = if gap.kind is .DelimiterArgument { "delimiter argument" }
+        else { lt_segment_name(tokens, index, dialect, gap.kind, context, setting) }
+    if empty && index > 0 {
+        let left_kind: LtGapKind = if gap.kind is .TypeParameters { .TypeParameters } else { .Normal }
+        let left = lt_segment_name(tokens, index - 1, dialect, left_kind, context, setting, true)
+        return "Expected single whitespace between $left and $right."
+    }
+    if gap.kind is .UnsafeJoin || (gap.replacement is .Some(text) && text.is_empty()) {
+        return "Unexpected whitespace before $right."
+    }
+    let found = lt_whitespace_label(raw)
+    let aligned = match gap.kind {
+        .Alias => "alias_expression",
+        .AliasOperator => "alias_operator",
+        .Type => "data_type",
+        .Constraint => "column_constraint_segment",
+        .Binary => "binary_operator",
+        .Normal | .TypeName | .TypeParameters | .DelimiterArgument | .DateCount | .TupleIndex |
+        .Trailing | .InlineBreak | .Duplicate | .EndPadding | .UnsafeJoin | .ComparisonPart | .PipePart => "",
+    }
+    if !aligned.is_empty() {
+        return "'$aligned' elements are expected to be aligned. Found incorrect whitespace before $right: '$found'."
+    }
+    "Expected only single space before $right. Found '$found'."
+}

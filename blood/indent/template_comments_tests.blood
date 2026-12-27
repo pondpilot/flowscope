@@ -1,0 +1,211 @@
+namespace flowscope
+
+test "LT02 uses rendered comment delimiters but edits only their physical source margins" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (left, right) in [("/*", "*/"), ("{{ '/*' }}", "{{ '*/' }}"), ("{{ '/' }}*", "*{{ '/' }}")] {
+        let first = "{% if true %}SELECT"
+        let body = "$left π\r\n  b $right"
+        let raw = "$first\r\n$body\r\nvalue FROM t;\r\n{% endif %}\r\n"
+        let expected = "{% if true %}\r\n    SELECT\r\n        $left π\r\n        b $right\r\n        value\r\n    FROM t;\r\n{% endif %}\r\n"
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == 4
+        let at = raw.find("SELECT")?
+        assert reports[0].span == .Some(Span { start: at, end: at + 6 })
+        assert reports[0].autofix is .Some(fix) && fix.edits == [
+            lt_edit(at, at, "\r\n    "), lt_edit(first.len() + 2, first.len() + 2, "        "),
+        ]
+        let text = raw.find("  b")?
+        assert reports[1].span == .Some(Span { start: text, end: text + 2 })
+        assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == expected
+        assert lint_source(expected, "ansi", config, template).is_empty()
+        let inline = "SELECT $body value FROM t;"
+        assert fix_sql(inline, "ansi", config, FixOptions {}, template).sql ==
+            "SELECT $left π\r\n    b $right value\r\nFROM t;"
+    }
+}
+
+test "LT02 distinguishes a continued inline block comment from a new SQL operand" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let ignore = lint_test_selection("LINT_LT_002", r#"{"indentation":{"ignore_comment_lines":true}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for block in ["/* a\n  b */", "{{ '/*' }} a\n  b {{ '*/' }}"] {
+        for sql in ["SELECT x, $block b FROM t;", "SELECT x FROM t WHERE y = 1 $block AND z = 2;"] {
+            assert lint_source(sql, "ansi", config, template).is_empty()
+        }
+        let sql = "{% if true %}\nSELECT $block 1;\n{% endif %}"
+        let skipped = "{% if true %}\n    SELECT $block 1;\n{% endif %}"
+        assert fix_sql(sql, "ansi", ignore, FixOptions {}, template).sql == skipped
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == skipped.replace("  b", "        b")
+    }
+    assert lint_source("SELECT x, /* a\n  b */ b FROM t;", "ansi", config, .None).is_empty()
+}
+
+test "LT02 leaves printed SQL directives and multiline tags intact across renders" {
+    let config = lint_test_selection("LINT_LT_002")?
+    for (dialect, sql) in [
+        ("mysql", "SELECT 1 {{ '/' }}*! + 1\r\n  + 2\r\n   *{{ '/' }};"),
+        ("mariadb", "SELECT 1 {{ '/' }}*M! + 1\r\n  + 2\r\n   *{{ '/' }};"),
+        ("ansi", "SELECT {{ '/*+' }} HINT(\r\n  x)\r\n   {{ '*/' }} 1;"),
+        ("mysql", "SELECT {{ '/*!99999' }} HINT(\r\n  x)\r\n   {{ '*/' }} 1;"),
+        ("ansi", "SELECT /* {{ 'π\r\n  y' }}\r\n  z */ 1;"),
+    ] {
+        for mode in ["jinja", "dbt"] {
+            let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+            for (start, close) in [("{% if false %}", "{% endif %}"), ("{% for k in [1,2] %}", "{% endfor %}")] {
+                let raw = "$start\r\n$sql\r\n$close\r\nSELECT\r\n  amount;\r\n"
+                let expected = "$start\r\n    $sql\r\n$close\r\nSELECT\r\n    amount;\r\n"
+                let reports = lint_source(raw, dialect, config, template)
+                assert reports.len() == 2 && reports[0].code == "LINT_LT_002"
+                for unsafe in [false, true] {
+                    let options = FixOptions { include_unsafe: unsafe }
+                    assert fix_sql(raw, dialect, config, options, template).sql == expected
+                    assert !fix_sql(expected, dialect, config, options, template).changed
+                }
+            }
+        }
+    }
+}
+
+test "LT02 alternate directives apply to their own branch without suppressing shared SQL" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let enabled = lint_test_selection("LINT_LT_002", r#"{"core":{"disable_noqa":true}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let branches = "{% elif false %}\nSELECT\n  y;\n{% else %}\nSELECT\n z;\n{% endif %}\nSELECT\n v;\n"
+    let after = "{% elif false %}\n    SELECT\n        y;\n{% else %}\n    SELECT\n        z;\n{% endif %}\nSELECT\n    v;\n"
+    for (dialect, marker) in [("ansi", "--"), ("mysql", "#"), ("snowflake", "//"), ("clickhouse", "//")] {
+        for rendered in [marker.clone(), "{{ '$marker' }}"] {
+            for (suppress, from) in [("LT02", "    FROM"), ("disable=LT02", "FROM")] {
+                let line = "x $rendered noqa: $suppress"
+                let raw = "{% if false %}\nSELECT\n $line\nFROM t;\n$branches"
+                let fixed = "{% if false %}\n    SELECT\n $line\n$from t;\n$after"
+                assert fix_sql(raw, dialect, config, FixOptions {}, template).sql == fixed
+                assert lint_source(fixed, dialect, config, template).is_empty()
+                assert fix_sql(raw, dialect, enabled, FixOptions {}, template).sql ==
+                    "{% if false %}\n    SELECT\n        $line\n    FROM t;\n$after"
+            }
+        }
+    }
+}
+
+test "LT02 keeps dependent edits off lines suppressed by generated directives" {
+    let config = lint_test_selection("LINT_LT_002")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for marker in ["{{ '--' }} noqa: LT02", "-- noqa: {{ 'LT02' }}", "{{ '-- noqa: LT02' }}"] {
+            let tail = "SELECT a FROM t), d AS (SELECT b\nFROM c) SELECT * FROM d WHERE a\n    $marker\nAND b;"
+            let raw = "WITH c AS ($tail"
+            let result = lint_source(raw, "ansi", config, template)
+            assert result.len() == 3 && result[0].autofix is .Some(open) && open.edits.len() == 1
+            let fixed = "WITH c AS (\n    $tail"
+            assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == fixed
+            assert lint_source(fixed, "ansi", config, template).is_empty()
+            let head = "  SELECT 1;\r\n  SELECT 2; $marker\r\n"
+            assert fix_sql(head, "ansi", config, FixOptions {}, template).sql == head[2..]
+            let body = "{% if true %}SELECT\n$marker\nx FROM t;\n{% endif %}"
+            let expected = "{% if true %}\n    SELECT\n$marker\n        x\n    FROM t;\n{% endif %}"
+            assert fix_sql(body, "ansi", config, FixOptions {}, template).sql == expected
+        }
+    }
+}
+
+test "LT02 measures the margin of the next control before its SQL contents" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for comment in ["-- rationale", "{{ '--' }} rationale", "/* reason\n    more */"] {
+        let body = "    {% if true %}{{ 'x' }}{% endif %} FROM t"
+        let fixed = "SELECT\n    $comment\n$body"
+        let source = "SELECT\n  $comment\n$body"
+        assert lint_source(fixed, "ansi", config, template).is_empty()
+        assert fix_sql(source, "ansi", config, FixOptions {}, template).sql == fixed
+    }
+}
+
+test "LT02 separates the margins of the opening arm and later inline arms" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for flag in ["true", "false"] {
+        let first = "{% if $flag %}SELECT\n  id\nFROM t;{% else %}\nSELECT 1;\n{% endif %}"
+        let fixed = "{% if $flag %}SELECT\n    id\nFROM t;{% else %}\n    SELECT 1;\n{% endif %}"
+        assert lint_source(first, "ansi", config, template).len() == 2
+        assert fix_sql(first, "ansi", config, FixOptions {}, template).sql == fixed
+        let body = "{% if $flag %}SELECT x -- note\nFROM t;{% else %}\nSELECT 1;\n{% endif %}"
+        let changed = "{% if $flag %}\n    SELECT x -- note\n    FROM t;{% else %}\n    SELECT 1;\n{% endif %}"
+        assert fix_sql(body, "ansi", config, FixOptions {}, template).sql == changed
+        let last = "{% if $flag %}\n    SELECT 1;\n{% else %}SELECT x\nFROM t;\n{% endif %}"
+        assert lint_source(last, "ansi", config, template).is_empty()
+    }
+}
+
+test "LT02 aligns PostgreSQL continuation comments without splitting interrupted projections" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let sql = "SELECT\n    x, /* a\n  b */\n    b FROM t;\n"
+    let fixed = "SELECT\n    x, /* a\n    b */\n    b\nFROM t;\n"
+    assert lint_source(sql, "postgres", config, .None).len() == 2
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "postgres", config, .None).is_empty()
+    assert lint_source("SELECT x, /* a\n  b */ b FROM t;", "postgres", config, .None).is_empty()
+}
+
+test "LT02 keeps template and SQL margins separate at parentheses" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let flat = lint_test_selection("LINT_LT_002", r#"{"indentation":{"template_blocks_indent":false}}"#)?
+    let left = "SELECT * FROM ("
+    let right = ") AS x;"
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let start = "{% if true %}"
+        let end = "{% endif %}"
+        let body = "SELECT 1 AS v"
+        let raw = "$left$start\r\n$body\r\n$end\r\n$right"
+        let fixed = "$left\r\n    $start\r\n        $body\r\n    $end\r\n$right"
+        let issues = lint_source(raw, "ansi", config, template)
+        assert issues.len() == 3 && issues[0].span == .Some(Span { start: left.len(), end: left.len() + start.len() })
+        assert issues[0].message == "Expected line break and indent of 4 spaces."
+        assert issues[0].autofix is .Some(fix) && fix.edits == [lt_edit(left.len(), left.len(), "\r\n    ")]
+        assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == fixed
+        assert lint_source(fixed, "ansi", config, template).is_empty()
+        let closing = "$left\r\n$start\r\n$body\r\n$end$right"
+        assert fix_sql(closing, "ansi", config, FixOptions {}, template).sql == fixed
+        let hanging = "$left$start\n    $body\n$end$right"
+        assert lint_source(hanging, "ansi", config, template).is_empty()
+        assert fix_sql(hanging, "ansi", flat, FixOptions {}, template).sql ==
+            "$left\n    $start\n    $body\n    $end\n$right"
+        assert lint_source("$left$start$body$end$right", "ansi", config, template).is_empty()
+    }
+}
+
+test "LT02 respects trimmed tags, comments and alternate arms at bracket boundaries" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let head = "SELECT * FROM (\n"
+    let body = "SELECT 1 AS x"
+    let tail = "\n) AS x;"
+    for (open, close) in [("{%- if true %}", "{% endif -%}"), ("{% if true -%}", "{%- endif %}")] {
+        let source = "$head$open\n$body\n$close$tail"
+        let fixed = "$head    $open\n        $body\n    $close$tail"
+        assert fix_sql(source, "ansi", config, FixOptions {}, template).sql == fixed
+        assert lint_source(fixed, "ansi", config, template).is_empty()
+    }
+    let sql = "$head{% if false %}\n$body\n{% else %}\nSELECT 2\n{% endif %}\n-- keep$tail"
+    let fixed = "$head    {% if false %}\n        $body\n    {% else %}\n        SELECT 2\n    {% endif %}\n-- keep$tail"
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+}
+
+test "LT02 distinguishes an inline clause operand from a separately closed template block" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let start = "SELECT x FROM t\n{% if true %}"
+    let end = "{% endif %}\n;"
+    for (clause, body) in [("WHERE", "x=1"), ("ORDER BY", "x")] {
+        let inline = "$start$clause\n$body$end"
+        let closed = "$start $clause\n$body\n$end"
+        assert fix_sql(inline, "ansi", config, FixOptions {}, template).sql == "$start$clause\n    $body$end"
+        assert fix_sql(closed, "ansi", config, FixOptions {}, template).sql ==
+            "$start\n    $clause\n        $body\n$end"
+    }
+    let join = "JOIN u\nON u.x=t.x"
+    assert fix_sql("$start$join$end", "ansi", config, FixOptions {}, template).sql ==
+        "$start\n    JOIN u\n        ON u.x=t.x$end"
+}

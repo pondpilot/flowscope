@@ -1,0 +1,179 @@
+namespace flowscope
+
+// T-SQL uses the same restricted alphabet for unqualified function
+// names and datatype identifiers, even inside square brackets.
+priv fn cp_mssql_simple_name(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        if !std.text.is_ascii_alnum(text.byte(i)) && text.byte(i) != '_' { return false }
+    }
+    true
+}
+
+priv fn cp_mssql_bracket_name(text: str) -> bool {
+    text.len() > 2 && text.starts_with("[") && text.ends_with("]") && cp_mssql_simple_name(text[1..text.len() - 1])
+}
+
+// In a function argument a name outside that alphabet and the group
+// after it are separate expressions. Qualified calls may refer to
+// case-sensitive user functions, so report those names without edits.
+priv fn cp_mssql_group_name(t: [Token], i: u64, groups: Vec<CpCall>, mut words: Map<u64, CpWord>) {
+    let name = t[i]
+    if !name.ident() || words.contains(name.start) { return }
+    if name.kind == "quoted" {
+        if !name.text.starts_with("[") { return }
+        if cp_mssql_bracket_name(name.text) {
+            if i > 0 && !t[i - 1].word("INSERT") && cp_function(t, i, "mssql") { words.insert(name.start, .Function) }
+            return
+        }
+    } else if cp_mssql_simple_name(name.text) || name.text.starts_with("@") {
+        return
+    }
+    if groups.is_empty() || !cp_argument_call(t, groups[groups.len() - 1].open, "mssql", words) { return }
+    let start = cp_mssql_relation_start(t, i)
+    let role = if start == i { CpWord.Identifier } else { CpWord.ReadOnlyName }
+    cp_mark_words(t[start..i + 1], role, mut words)
+}
+
+// Only a complete select-list item takes T-SQL's wider literal grammar.
+// The same pair inside a call is two expressions. An output assignment
+// or TOP modifier may precede the first token of the item.
+priv fn cp_mssql_literal_site(t: [Token], at: u64, projection: bool) -> bool {
+    if !projection || at == 0 { return false }
+    let item = at
+    if item >= 3 && t[item - 1].text == "=" && t[item - 2].ident() && !t[item - 2].text.starts_with("@") {
+        item -= 2
+    }
+    if t[item - 1].upper is "SELECT" | "DISTINCT" | "ALL" | "," { return true }
+    let start = item
+    while start > 0 {
+        let prev = t[start - 1]
+        if prev.depth == t[item].depth && prev.kind != "number" &&
+            !(prev.upper is "WITH" | "TIES" | "PERCENT" | ")" | "(") { break }
+        start -= 1
+    }
+    start > 0 && t[start - 1].word("TOP") && cp_projection_start(t, start - 1, "mssql") == item
+}
+
+// SQLFluff matches the postfix datatype production even for static
+// members. Only the last component of a qualified type is checked.
+// Method arguments remain ordinary expressions, including their calls.
+priv fn cp_mssql_postfix_type(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if val_mssql_static_call(t, i - 1, dialect) {
+        let name = i
+        if i + 2 < t.len() && t[i + 1].text == "." && t[i + 2].ident() {
+            words.insert(t[i].start, .Protected)
+            name += 2
+        }
+        if t[name].kind == "word" || cp_mssql_bracket_name(t[name].text) { words.insert(t[name].start, .Type) }
+        return
+    }
+    let end = cp_declared_type(t, i, dialect, mut words)
+    if end > i { cp_cast_suffix(t, i, end, dialect, mut words) }
+}
+
+priv fn cp_mssql_member(t: [Token], i: u64, dialect: str) -> bool {
+    let qualified = i >= 3 && t[i - 1].text == "." && t[i - 3].text == "::"
+    if !qualified && (i == 0 || t[i - 1].text != "::") { return false }
+    if qualified && val_mssql_type_word(t, i - 2) != "SYS" { return true }
+    if t[i].kind == "quoted" { return !val_literal_type(val_mssql_type_word(t, i)) }
+    !val_builtin_type(t, i, dialect)
+}
+
+// T-SQL datatype method names are case-sensitive. Their receivers are
+// identifiers, whereas a similarly spelled qualified function is opaque.
+// SQLFluff 4.6.1 DATATYPE_METHODS, MIT license in lint_rf/dialect_keywords.blood.
+priv fn cp_mssql_method(name: str) -> bool {
+    name is "exist" | "modify" | "nodes" | "query" | "value" |
+        "GetAncestor" | "GetLevel" | "GetReparentedValue" | "GetRoot" | "IsDescendantOf" | "Parse" | "ToString" |
+        "STArea" | "STLength" | "STBoundary" | "STCentroid" | "STEnvelope" | "STConvexHull" | "STAsBinary" |
+        "STAsText" | "STGeometryType" | "STDimension" | "STSrid" | "STStartPoint" | "STEndPoint" | "STPointN" |
+        "STPointOnSurface" | "STCurveN" | "STCurveToLine" | "STX" | "STY" | "STExteriorRing" | "STInteriorRingN" |
+        "STNumInteriorRing" | "STGeometryN" | "STNumGeometries" | "STNumPoints" | "STNumCurves" | "STContains" |
+        "STCrosses" | "STDisjoint" | "STEquals" | "STIntersects" | "STOverlaps" | "STRelate" | "STTouches" |
+        "STWithin" | "STDistance" | "STBuffer" | "STDifference" | "STIntersection" | "STSymDifference" |
+        "STUnion" | "STIsClosed" | "STIsEmpty" | "STIsRing" | "STIsSimple" | "STIsValid"
+}
+
+priv fn cp_mssql_call(t: [Token], i: u64, open: u64, mut words: Map<u64, CpWord>) {
+    let name = t[open - 1].upper
+    if name == "XMLNAMESPACES" && t[i - 1].word("AS") {
+        words.insert(t[i].start, .Protected)
+    } else if (name is "CONTAINS" | "CONTAINSTABLE" | "FREETEXT" | "FREETEXTTABLE") &&
+        ((t[i].word("LANGUAGE") && t[i - 1].text == ",") ||
+        (t[i].word("PROPERTY") && val_at(t, i + 1) == "(")) {
+        words.insert(t[i].start, .Keyword)
+    }
+}
+
+// WITH is optional on table hints. A syntactically identical parenthesis
+// following a function in the projection still contains ordinary arguments.
+priv fn cp_mssql_relation_start(t: [Token], last: u64) -> u64 {
+    let at = last
+    while at >= 2 && (t[at - 1].text is "." | "..") {
+        if t[at - 2].text == "." { at -= 1 }
+        else if t[at - 2].ident() { at -= 2 }
+        else { break }
+    }
+    at
+}
+
+priv fn cp_mssql_hints(t: [Token], open: u64, in_source: bool, mut words: Map<u64, CpWord>) {
+    if open + 1 >= t.len() || t[open + 1].kind != "word" || !t[open - 1].ident() { return }
+    let at = cp_mssql_relation_start(t, open - 1)
+    let explicit = t[open - 1].word("WITH")
+    if !explicit && (at == 0 || (!(t[at - 1].upper is "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO" | "MERGE") &&
+        !(in_source && t[at - 1].text == ","))) { return }
+    // Only reinterpret the call as a hint after validating every item.
+    // A first argument named NOLOCK does not suffice for a mixed list.
+    let p = ValParser { t, i: open, sql: "", dialect: "mssql", lint_extensions: true }
+    if (try val_mssql_hint_list(mut p, true)).is_err() { return }
+    if explicit { words.insert(t[open - 1].start, .Keyword) }
+    else {
+        for i in at..open {
+            if t[i].ident() && !t[i].text.starts_with("#") && !t[i].text.starts_with("@") {
+                words.insert(t[i].start, .Identifier)
+            }
+        }
+    }
+    for i in open + 1..p.i {
+        if t[i].kind != "word" { continue }
+        let option = t[i].depth == t[open].depth + 1 && (t[i - 1].text is "(" | ",")
+        words.insert(t[i].start, if option { .Keyword } else { .Identifier })
+    }
+}
+
+// A direct INSERTED.col or DELETED.* is a special OUTPUT element.
+// Inside a scalar expression the same spelling is a column reference.
+priv fn cp_mssql_output(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Keyword)
+    let p = ValParser { t, i: at + 1, sql: "", dialect }
+    while p.i < t.len() {
+        let first = p.i
+        let .Ok(wildcard) = try val_wildcard_expr(mut p) else { return }
+        if p.i == first + 3 && t[first + 1].text == "." {
+            let pseudo = t[first].upper is "INSERTED" | "DELETED"
+            words.insert(t[first].start, if pseudo { .Keyword } else { .Identifier })
+            if t[first + 2].kind == "word" { words.insert(t[first + 2].start, .Identifier) }
+        } else if p.i == first + 1 && t[first].kind == "word" && !words.contains(t[first].start) &&
+            !(t[first].upper is "NULL" | "TRUE" | "FALSE" | "DEFAULT" | r"$ACTION") {
+            words.insert(t[first].start, .Identifier)
+        }
+        if !wildcard && !(val_key(p) is "VALUES" | "DEFAULT" | "EXEC" | "EXECUTE" | "OUTPUT") {
+            let alias = p.i
+            if (try val_alias(mut p, false)).is_err() { return }
+            if p.i > alias {
+                // DML used as a derived table inherits the surrounding
+                // FROM clause, including aliases in its OUTPUT list.
+                words.insert(t[p.i - 1].start, if t[at].depth > 0 { .TableAlias } else { .ColumnAlias })
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, "INTO") {
+        words.insert(t[p.i - 1].start, .Keyword)
+        if val_key(p).starts_with("@") || val_key(p).starts_with("#") { p.i += 1 }
+        else { p.i = cp_object_name(t, p.i, .Identifier, mut words) }
+        if val_key(p) == "(" { let _ = cp_constraint_group(t, p.i, dialect, mut words) }
+    }
+}

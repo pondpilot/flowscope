@@ -1,0 +1,99 @@
+namespace flowscope
+
+test "PostgreSQL routine declarations separate parameters, type references, settings and SQL bodies" {
+    let body = r"$$select arg, 'MiXeD'$$"
+    let sql = "create or replace function f(arg int) returns table(result int, label t.x % type) language sql set search_path = admin, pg_temp as $body"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create or replace function f(arg int) returns table(result int, label T.X % type) language SQL set search_path = admin, pg_temp as $body"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace(" int", " INT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("function f", "function F")
+    let update = "create function f() returns int language sql begin atomic update data set ordinality = ordinality + 1 where id = 1; end"
+    assert cp_test_upper(update, "postgres")? ==
+        "create function f() returns int language SQL begin atomic update DATA set ORDINALITY = ORDINALITY + 1 where ID = 1; end"
+    let select = "create function f() returns table(result int) language sql begin atomic select col as result from src s; end"
+    let aliases = cp_test_upper_aliases(select, "postgres")?
+    assert cp_test_fixed(select, aliases, "LINT_CP_002") == select.replace("as result from src s", "as RESULT from src S")
+}
+
+test "PostgreSQL unqualified non-ASCII calls use the matching identifier or function segment" {
+    let sql = "select bücher(x), groß(x), normal(x), größen(x) from t"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select BüCHER(X), groß(X), normal(X), GRößEN(X) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select bücher(x), GROß(x), NORMAL(x), größen(x) from t"
+}
+
+test "PostgreSQL catalog commands distinguish handlers, type lists, grantees and statistics expressions" {
+    let language = "create language mylang handler api.dispatcher inline execute_fn validator validator_fn"
+    let issues = cp_object_issues(language, "postgres")?
+    assert cp_test_fixed(language, issues, "LINT_CP_002") == language.replace("mylang", "MYLANG")
+    assert cp_test_fixed(language, issues, "LINT_CP_003") ==
+        "create language mylang handler api.dispatcher inline EXECUTE_FN validator VALIDATOR_FN"
+    let stats = "create statistics my_stat (ndistinct,dependencies) on lower(label),id from data"
+    let found = cp_object_issues(stats, "postgres")?
+    assert cp_test_fixed(stats, found, "LINT_CP_002") ==
+        "create statistics MY_STAT (ndistinct,dependencies) on lower(LABEL),ID from DATA"
+    assert cp_test_fixed(stats, found, "LINT_CP_003") == stats.replace("lower", "LOWER")
+    let types = "drop type if exists foo, bar, sch.baz cascade"
+    assert cp_test_fixed(types, cp_object_issues(types, "postgres")?, "LINT_CP_005") ==
+        "drop type if exists FOO, BAR, sch.BAZ cascade"
+    assert cp_test_upper("grant select on t to group app, public", "postgres")? ==
+        "grant select on T to group APP, PUBLIC"
+}
+
+test "PostgreSQL constraints and ALTER actions distinguish names from raw parameters" {
+    let table = "create table t (id int constraint id_nn not null no inherit, b text compression lz4, flag boolean generated always as (id > 0) stored, constraint k not null b)"
+    let issues = cp_object_issues(table, "postgres")?
+    assert cp_test_fixed(table, issues, "LINT_CP_002") ==
+        "create table T (ID int constraint ID_NN not null no inherit, B text compression lz4, FLAG boolean generated always as (ID > 0) stored, constraint K not null B)"
+    let alter = "alter table t alter k add generated always as identity"
+    assert cp_test_fixed(alter, cp_object_issues(alter, "postgres")?, "LINT_CP_001") ==
+        "ALTER TABLE t ALTER k ADD GENERATED ALWAYS AS IDENTITY"
+    for sql in [
+        "alter table t rename constraint old_key to new_key",
+        "alter table t enable replica rule my_rule",
+        "alter table t alter column body set compression default",
+        "alter table t cluster on index_name",
+    ] {
+        assert cp_test_upper(sql, "postgres")? == sql.replace("table t ", "table T ").replace("column body", "column BODY")
+    }
+}
+
+test "PostgreSQL exclusion methods and operator classes are names even with arguments" {
+    let sql = "alter table t add exclude using gist (id int4_ops(opt=asc) with =, lower(name) text_ops with =)"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table T add exclude using GIST (ID INT4_OPS(OPT=ASC) with =, lower(NAME) TEXT_OPS with =)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("lower", "LOWER")
+    let index = "create index ix on tbl (col public.my_ops(opt='3') desc nulls last)"
+    assert cp_test_upper(index, "postgres")? == "create index IX on TBL (COL PUBLIC.MY_OPS(OPT='3') desc nulls last)"
+}
+
+test "PostgreSQL storage parameters and aliases follow the owning DDL grammar" {
+    let ctas = "create table dst using heap with (fillfactor=80) as select id from src"
+    assert cp_test_upper(ctas, "postgres")? == "create table DST using heap with (fillfactor=80) as select ID from SRC"
+    let table = "create table dst (id int) with (fillfactor=80)"
+    assert cp_test_upper(table, "postgres")? == "create table DST (ID int) with (FILLFACTOR=80)"
+    let temp = "create temporary table tmp (id int) using heap with (fillfactor=70) on commit delete rows"
+    assert cp_test_upper(temp, "postgres")? ==
+        "create temporary table TMP (ID int) using heap with (FILLFACTOR=70) on commit delete rows"
+    let part = "create table p partition of t for values with (modulus 3, remainder 2)"
+    assert cp_test_upper(part, "postgres")? == "create table P partition of T for values with (modulus 3, remainder 2)"
+    assert cp_test_upper_aliases(table, "postgres")?.len() == 1
+    let foreign = "create foreign table ext(id int) server srv options (schema_name 'Mixed')"
+    assert cp_test_upper_aliases(foreign, "postgres")?.is_empty()
+    assert cp_test_upper(foreign, "postgres")? == "create foreign table EXT(ID int) server SRV options (schema_name 'Mixed')"
+    let view_sql = "alter materialized view mv set (timescaledb.materialized_only=false)"
+    assert cp_test_upper(view_sql, "postgres")? == view_sql.replace("view mv", "view MV")
+}
+
+test "PostgreSQL partial indexes use expression names and nested casts in predicates" {
+    let sql = "create unique index ix on tbl using btree(id) where (cast((name) as text) = any(array[cast('test' as text)])) and type is not null"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE UNIQUE INDEX ix ON tbl USING btree(id) WHERE (cast((name) AS text) = any(ARRAY[cast('test' AS text)])) AND type IS NOT null"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create unique index IX on TBL using BTREE(ID) where (cast((NAME) as text) = any(array[cast('test' as text)])) and TYPE is not null"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("cast", "CAST").replace("any", "ANY")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("text", "TEXT")
+}

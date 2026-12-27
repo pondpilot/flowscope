@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "MySQL SHOW checks log positions, profiles and channel names" {
+    check_utility("SHOW BINLOG EVENTS IN 'bin.001' FROM 20 LIMIT 5,10; SHOW RELAYLOG EVENTS LIMIT 10 OFFSET 3", "mysql")?
+    check_utility("SHOW PROFILE BLOCK IO, PAGE FAULTS FOR QUERY 1 OFFSET 2 LIMIT 3; SHOW PROFILE CPU, IPC LIMIT 5 OFFSET 10", "mysql")?
+    check_utility("SHOW REPLICA STATUS FOR CHANNEL 'master-1'; SHOW SLAVE HOSTS; SHOW BINARY LOG STATUS; SHOW COUNT(*) ERRORS", "mysql")?
+    check_utility("SHOW GRANTS FOR 'user'@'host' USING 'reader', 'writer'; SHOW PROCEDURE STATUS LIKE 'p%'; SHOW ENGINE innodb MUTEX", "mysql")?
+    check_utility("SHOW ALL SLAVES STATUS; SHOW SLAVE STATUS 'upstream'; SHOW MASTER LOGS", "mariadb")?
+    check_utility("SHOW PARSE_TREE SELECT * FROM src; SHOW OPEN TABLES FROM db WHERE name LIKE 'a%'", "mysql")?
+    check_val_error("SHOW BINARY LOG", "mysql", "STATUS, found: EOF")
+    check_val_error("SHOW BINLOG EVENTS IN bad", "mysql", "string literal, found: bad")
+    check_val_error("SHOW ERRORS LIMIT 10,", "mysql", "literal int, found: EOF")
+    check_val_error("SHOW COUNT(1) WARNINGS", "mysql", "*, found: 1")
+    check_val_error("SHOW PROFILE BLOCK IO, FOR QUERY 1", "mysql", "profile type, found: FOR")
+    check_val_error("SHOW REPLICA STATUS FOR CHANNEL", "mysql", "identifier, found: EOF")
+    check_val_error("SHOW GRANTS FOR user USING", "mysql", "identifier, found: EOF")
+    check_val_error("SHOW PROCEDURE STATUS unexpected", "mysql", "end of statement, found: unexpected")
+    check_val_error("SHOW PARSE_TREE SELECT * FROM", "mysql", "identifier, found: EOF")
+    check_val_error("SHOW RANDOM extra", "mysql", "MySQL SHOW command, found: RANDOM")
+}
+
+test "Snowflake SHOW validates compound objects and grants in their own scopes" {
+    check_utility("SHOW IMPORTED KEYS IN TABLE db.s.t; SHOW SESSION POLICIES ON USER ann; SHOW MANAGED ACCOUNTS", "snowflake")?
+    check_utility("SHOW ROW ACCESS POLICIES LIKE 'r%' LIMIT 3 FROM 'r2' IN SCHEMA db.s; SHOW STORAGE LIFECYCLE POLICIES", "snowflake")?
+    check_utility("SHOW SEMANTIC DIMENSIONS IN db.sch.v FOR METRIC orders.revenue STARTS WITH 'r' LIMIT 5", "snowflake")?
+    check_utility("SHOW GIT BRANCHES LIKE 'feat%' IN GIT REPOSITORY d.s.repo; SHOW TABLES IN SCHEMA IDENTIFIER('s')", "snowflake")?
+    check_utility("SHOW GRANTS ON WORKSPACE ws; SHOW GRANTS OF ROLE reader; SHOW GRANTS TO USER ann; SHOW FUTURE GRANTS IN DATABASE db", "snowflake")?
+    check_val_error("SHOW GIT", "snowflake", "Snowflake SHOW object type, found: GIT")
+    check_val_error("SHOW CORTEX SEARCH SERVICES IN APPLICATION PACKAGE", "snowflake", "identifier, found: EOF")
+    check_val_error("SHOW PARAMETERS IN SESSION extra", "snowflake", "end of statement, found: extra")
+    check_val_error("SHOW SEMANTIC FACTS FOR", "snowflake", "METRIC, found: EOF")
+    check_val_error("SHOW REPLICATION GROUPS LIKE abc", "snowflake", "string literal, found: abc")
+    check_val_error("SHOW USERS LIMIT 2 FROM", "snowflake", "string literal, found: EOF")
+    check_val_error("SHOW TABLES IN SCHEMA LIMIT 1 LIMIT 2", "snowflake", "end of statement, found: LIMIT")
+    check_val_error("SHOW FUTURE GRANTS", "snowflake", "IN or TO, found: EOF")
+    check_val_error("SHOW GRANTS ON ACCOUNT db", "snowflake", "end of statement, found: db")
+    check_val_error("SHOW GRANTS TO ROLE", "snowflake", "identifier, found: EOF")
+}
+
+test "Snowflake result pipes validate stage queries and previous-result references" {
+    check_utility("SHOW DATABASES LIMIT 1 ->> SELECT COUNT(*) AS c FROM $1", "snowflake")?
+    check_utility("SHOW SEMANTIC VIEWS IN ACCOUNT ->> SELECT COUNT(*) AS c FROM $1", "snowflake")?
+    check_utility("SHOW SEMANTIC DIMENSIONS IN db.sch.v FOR METRIC m ->> SELECT COUNT(*) AS c FROM $1", "snowflake")?
+    check_utility("DESCRIBE TABLE t ->> WITH q AS (SELECT * FROM $1) SELECT * FROM q ->> SELECT * FROM $2 a JOIN $1 b ON a.id=b.id", "snowflake")?
+    check_utility("SELECT 1 ->> SELECT * FROM $1 WHERE x > 0 ->> SELECT COUNT(*) FROM $2", "snowflake")?
+    check_val_error("SHOW TABLES ->>", "snowflake", "query after ->>, found: EOF")
+    check_val_error("SHOW TABLES ->> SELECT * FROM", "snowflake", "identifier, found: EOF")
+    check_val_error("SHOW TABLES ->> SELECT * FROM $2", "snowflake", "a prior pipe result")
+    check_val_error("SHOW TABLES ->> SELECT * FROM $0", "snowflake", "a prior pipe result")
+    check_val_error("SHOW TABLES ->> SELECT * FROM $1; SELECT * FROM $1", "snowflake", "identifier, found: $1")
+    check_val_error("SHOW TABLES ->> SELECT * FROM $1", "generic", "end of statement, found: ->>")
+}
+
+test "SHOW binds Trino and Athena filters and statistics to the selected object" {
+    check_utility("SHOW STATS FOR (SELECT * FROM t WHERE x > 0); SHOW CURRENT ROLES IN cat; SHOW ROLE GRANTS FROM cat", "trino")?
+    check_utility("SHOW CATALOGS LIKE U&'t?0070ch' UESCAPE '?'; SHOW GRANTS ON TABLE c.s.t", "presto")?
+    check_utility("SHOW VIEWS IN db LIKE 'x*'; SHOW TBLPROPERTIES t('name'); SHOW PARTITIONS t", "athena")?
+    check_val_error("SHOW COLUMNS", "trino", "IN, found: EOF")
+    check_val_error("SHOW STATS FOR (SELECT id FROM)", "trino", "identifier, found: )")
+    check_val_error("SHOW SESSION LIKE x", "presto", "string literal, found: x")
+    check_val_error("SHOW ROLE GRANTS FROM", "trino", "identifier, found: EOF")
+    check_val_error("SHOW TBLPROPERTIES t()", "athena", "string literal, found: )")
+    check_val_error("SHOW GRANTS ON TABLE", "trino", "identifier, found: EOF")
+}
+
+test "SHOW variables and EXPLAIN preserve expression failures at the statement boundary" {
+    check_utility("SHOW TIME ZONE; SHOW SESSION AUTHORIZATION; SHOW TRANSACTION ISOLATION LEVEL; SHOW search_path", "postgres")?
+    check_utility("SHOW ALL TABLES; SHOW SELECT * FROM t; SHOW FROM t; SHOW", "duckdb")?
+    check_utility("SHOW MODEL ALL; SHOW TABLE db.t; SHOW DATASHARES LIKE 'dw%'", "redshift")?
+    check_val_error("SHOW search_path +", "postgres", "end of statement, found: +")
+    check_val_error("SHOW", "postgres", "identifier, found: EOF")
+    check_val_accept("EXPLAIN SELECT", "postgres")
+    check_val_error("EXPLAIN SELECT DISTINCT", "postgres", "an expression, found: EOF")
+    check_val_error("EXPLAIN ANALYZE INSERT", "postgres", "identifier, found: EOF")
+    check_val_error("SHOW SELECT * FROM", "duckdb", "identifier, found: EOF")
+}

@@ -2,20 +2,26 @@ namespace flowscope
 
 /// Structure rules share statement boundaries and the query scopes discovered
 /// in the significant token stream. All edits point into the original source.
+/// For DuckDB, lint_names has already combined split parameter tokens.
 pub fn lint_st(doc: LintInput, mut issues: Vec<Issue>) {
+    st_document(doc, .Lower, mut issues)
+}
+
+priv fn st_document(doc: LintInput, boolean_policy: CpPolicy, mut issues: Vec<Issue>) {
     if doc.spans.is_empty() {
         // Only ST02 and ST04 have statementless parser fallbacks.
         st_cases(doc, 0, doc.tokens.len(), 0, mut issues)
         return
     }
-    st_semicolons(doc.tokens, mut issues)
+    st_semicolons(doc, mut issues)
     let opts = lint_options(doc, "LINT_ST_009")
     let later = lower((opts.get("preferred_first_table_in_join_clause") ?? .Null).as_str() ?? "") == "later"
+    let order = StJoinOrder { later }
+    let boolean_tables: Set<str> = []
     let subqueries = lint_options(doc, "LINT_ST_005")
     let mode = lower((subqueries.get("forbid_subquery_in") ?? .Null).as_str() ?? "join")
     let ranges = lint_query_ranges(doc)
     let cursor: u64 = 0
-    let reparsed: Option<bool> = .None
     for index in 0..doc.spans.len() {
         let span = doc.spans[index]
         if span.end > doc.sql.len() || span.start >= span.end { continue }
@@ -23,43 +29,142 @@ pub fn lint_st(doc: LintInput, mut issues: Vec<Issue>) {
         let first = cursor
         while cursor < doc.tokens.len() && doc.tokens[cursor].end <= span.end { cursor += 1 }
         if first == cursor { continue }
-        st_distinct(doc.tokens, first, cursor, index, mut issues)
         let (start, end) = ranges[index]
-        if start == end || !st_visits_expressions(doc.tokens, start, end) { continue }
-        st_cases(doc, start, end, index, mut issues)
-        let scopes = st_scopes(doc.tokens, start, end, doc.dialect)
-        if !scopes.ctes.is_empty() {
-            if reparsed.is_none() { reparsed = .Some(st_separate_statements(doc)) }
-            st_unused_ctes(doc.tokens, start, end, scopes, index, reparsed ?? false, mut issues)
+        if start == end || am_opaque_command(doc, start, end) { continue }
+        let object = st_ddl_object(doc, start, end)
+        if doc.dialect == "sqlite" && object < end {
+            st_sqlite_declaration(doc, object, end, mut order, mut boolean_tables)
         }
-        st_subqueries(doc, start, end, scopes, index, mode, mut issues)
-        st_column_order(doc, start, end, scopes, index, mut issues)
-        st_join_rules(doc, start, scopes, index, later, mut issues)
-        st_constant_predicates(doc, start, end, scopes, index, mut issues)
-        st_unused_joins(doc.tokens, start, scopes, index, doc.dialect, mut issues)
+        st_distinct(doc, first, cursor, index, mut issues)
+        let direct = st_visits_expressions(doc.tokens, start, object, end, doc.dialect)
+        if !direct && (doc.dialect == "generic" || (doc.tokens[start].upper is "GRANT" | "REVOKE" | "DENY")) {
+            continue
+        }
+        st_cases(doc, start, end, index, mut issues, boolean_tables, boolean_policy)
+        if doc.dialect != "generic" {
+            st_command_predicates(doc, start, end, object, index, mut issues)
+        }
+        if !direct {
+            st_command_queries(doc, start, end, index, mode, order, mut issues)
+            continue
+        }
+        let body = start
+        if object < end && doc.dialect != "generic" {
+            if doc.tokens[object].upper is "TABLE" | "VIEW" { end = st_ddl_query_end(doc, object, end) }
+            match doc.tokens[object].upper {
+                "RULE" => {
+                    st_rule_actions(doc, object, end, index, mode, order, mut issues)
+                    continue
+                },
+                "TRIGGER" => body = st_trigger_body(doc, object, end, index, mode, order, mut issues),
+                "DOMAIN" | "PUBLICATION" | "TABLE" | "POLICY" => st_ddl_predicates(doc, object, end, index, mut issues),
+                _ => (),
+            }
+        }
+        if body < end { st_query_rules(doc, body, end, index, mode, order, mut issues) }
     }
 }
 
-// The expression visitors walk query-bearing statements. Other statements
-// can contain SQL tokens too, e.g. the body of a cursor declaration.
-priv fn st_visits_expressions(t: Vec<Token>, start: u64, end: u64) -> bool {
+// PREPARE, COPY, export commands and table macros expose parsed queries.
+// Inspect only their payloads. String literals and quoted function bodies
+// never open a query; an INSERT in a statement set retains its targets.
+priv fn st_command_queries(
+    doc: LintInput, start: u64, end: u64, index: u64, mode: str, order: StJoinOrder, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let i = start + 1
+    while i < end {
+        let at = i
+        i += 1
+        let body = if (t[at].upper is "INSERT" | "MERGE" | "UPDATE" | "DELETE") &&
+            (t[at - 1].upper is "AS" | "BEGIN" | "DO" | ";") {
+            let p = st_command_cursor(doc, at, end)
+            if (try val_dml(mut p)).is_err() || p.i <= at { continue }
+            Span { start: at, end: p.i }
+        } else {
+            let .Some(query) = lint_command_query(doc, start, at, end) else { continue }
+            query
+        }
+        st_query_rules(doc, body.start, body.end, index, mode, order, mut issues)
+        i = body.end
+    }
+}
+
+priv fn st_query_rules(
+    doc: LintInput, start: u64, end: u64, index: u64, mode: str, order: StJoinOrder, mut issues: Vec<Issue>
+) {
+    let scopes = st_scopes(doc.tokens, start, end, doc.dialect)
+    if doc.dialect == "redshift" { st_array_cases(doc, scopes, index, mut issues) }
+    if doc.dialect != "generic" && (doc.tokens[start].upper is "IF" | "WHILE" | "DECLARE" | "BEGIN" |
+        "CREATE" | "ALTER" | "SET" | "RETURN") {
+        st_block_commands(doc, start, end, index, mut scopes, mut issues)
+    }
+    st_unused_ctes(doc, scopes, index, mut issues)
+    st_subqueries(doc, start, end, scopes, index, mode, mut issues)
+    st_column_order(doc, start, end, scopes, index, mut issues)
+    let safety = StJoinSafety {}
+    if doc.dialect == "sqlite" { st_sqlite_join_inputs(doc, start, end, scopes, order, mut safety.sqlite) }
+    st_join_rules(doc, scopes, index, order, mut safety, mut issues)
+    st_constant_predicates(doc, scopes, index, mut issues)
+    st_unused_joins(doc, scopes, index, mut issues)
+}
+
+// Named dialects expose SELECTs in cursor declarations, procedural blocks
+// and routine bodies. Quoted routine bodies are opaque lexer tokens.
+priv fn st_visits_expressions(t: Vec<Token>, start: u64, object: u64, end: u64, dialect: str) -> bool {
     match t[start].upper {
         "SELECT" | "WITH" | "(" | "VALUES" | "FROM" | "INSERT" | "REPLACE" |
         "UPDATE" | "DELETE" | "MERGE" => true,
-        "CREATE" => {
-            for i in start + 1..end {
-                if t[i].upper is "TABLE" | "VIEW" { return true }
-                if !(t[i].upper is "OR" | "REPLACE" | "ALTER" | "IF" | "NOT" | "EXISTS" | "TEMP" |
-                    "TEMPORARY" | "EXTERNAL" | "MATERIALIZED" | "TRANSIENT" | "GLOBAL" | "LOCAL" |
-                    "UNLOGGED" | "SECURE" | "RECURSIVE") { break }
+        "SEL" => dialect == "teradata",
+        "VALUE" => lint_values_keyword(t, start, end, dialect),
+        "PIVOT" | "UNPIVOT" => dialect == "duckdb",
+        "BEGIN" | "DECLARE" | "IF" | "WHILE" | "SET" | "EXPLAIN" => dialect != "generic",
+        "CREATE" | "ALTER" => {
+            if object == end || (dialect == "generic" && t[start].word("ALTER")) { return false }
+            match t[object].upper {
+                "TABLE" | "VIEW" => true,
+                "FUNCTION" | "PROCEDURE" | "PROC" | "DOMAIN" | "MODEL" | "TRIGGER" | "POLICY" => dialect != "generic",
+                "PACKAGE" => dialect == "oracle",
+                "PUBLICATION" | "RULE" => dialect_family(dialect) == "postgres",
+                _ => false,
             }
-            false
         },
         _ => false,
     }
 }
 
-priv fn st_issue(index: u64, code: str, move message: str) -> Issue {
+// Keep the original generic diagnostics while named dialects report the
+// SQLFluff description, including the raw spelling of referenced objects.
+priv fn st_issue(doc: LintInput, index: u64, code: str, detail: str = "") -> Issue {
+    let generic = doc.dialect == "generic"
+    let message = match code {
+        "LINT_ST_001" if generic => "ELSE NULL is redundant in CASE expressions; it can be removed.",
+        "LINT_ST_001" => "Do not specify 'else null' in a case when statement (redundant).",
+        "LINT_ST_002" if generic => "Unnecessary CASE statement. Use COALESCE function or simple column reference.",
+        "LINT_ST_002" if detail.is_empty() => "Unnecessary CASE statement. Use COALESCE function instead.",
+        "LINT_ST_002" => "Unnecessary CASE statement. Just use column '$detail'.",
+        "LINT_ST_003" if generic => "CTE '${unquote(detail)}' is defined but never referenced.",
+        "LINT_ST_003" => "Query defines CTE \"$detail\" but does not use it.",
+        "LINT_ST_004" if generic => "Nested CASE in ELSE clause can be flattened.",
+        "LINT_ST_004" => "Nested 'CASE' statement in 'ELSE' clause could be flattened.",
+        "LINT_ST_005" if generic => "Join/From clauses should not contain subqueries. Use CTEs instead.",
+        "LINT_ST_005" => "select_statement clauses should not contain subqueries. Use CTEs instead",
+        "LINT_ST_006" if generic => "Prefer simple columns before complex expressions in SELECT.",
+        "LINT_ST_006" => "Select wildcards then simple targets before calculations and aggregates.",
+        "LINT_ST_007" if generic => "Avoid JOIN ... USING (...); prefer explicit ON conditions.",
+        "LINT_ST_007" => "Found USING statement. Expected only ON statements.",
+        "LINT_ST_008" if generic => "$detail used with parentheses.",
+        "LINT_ST_008" => "'DISTINCT' used with parentheses.",
+        "LINT_ST_009" if generic => "Join condition ordering appears inconsistent with configured preference.",
+        "LINT_ST_009" => "Joins should list the table referenced $detail first.",
+        "LINT_ST_010" if generic => "Constant boolean expression detected in predicate.",
+        "LINT_ST_010" => "Redundant constant expression.",
+        "LINT_ST_011" if generic => "Joined source appears unused.",
+        "LINT_ST_011" => "Joined table '$detail' not referenced elsewhere in query",
+        "LINT_ST_012" if generic => "Consecutive semicolons detected.",
+        "LINT_ST_012" => "Consecutive semicolons detected (count $detail).",
+        _ => code.clone(),
+    }
     let severity = match code {
         "LINT_ST_003" | "LINT_ST_004" | "LINT_ST_007" |
         "LINT_ST_010" | "LINT_ST_011" | "LINT_ST_012" => "warning",
@@ -127,51 +232,25 @@ priv fn st_indent(sql: str, floor: u64, offset: u64) -> str {
     sql[start..end].clone()
 }
 
-priv fn st_semicolons(t: Vec<Token>, mut issues: Vec<Issue>) {
-    let edits: Vec<IssuePatchEdit> = []
-    for i in 1..t.len() {
-        if t[i].text == ";" && t[i - 1].text == ";" {
-            edits.push(st_edit(t[i].span(), ""))
-        }
-    }
-    if edits.is_empty() { return }
-    let span = edits[0].span
-    let issue = st_issue(0, "LINT_ST_012", "Consecutive semicolons detected.")
-    st_fix(mut issue, span, "safe", move edits)
-    issues.push(move issue)
-}
-
-priv fn st_distinct(t: Vec<Token>, start: u64, end: u64, index: u64, mut issues: Vec<Issue>) {
-    for i in start..end {
-        if !t[i].word("DISTINCT") || i + 1 >= end || t[i + 1].text != "(" { continue }
-        let close = matching_paren(t, i + 1)
-        if close >= end { continue }
-        let grouped = for j in i + 2..close {
-            if t[j].depth == t[i].depth + 1 && (t[j].text == "," || t[j].word("SELECT")) {
-                break true
-            }
-        } else { false }
-        if grouped { continue }
-        let remove = close + 1 == end || st_distinct_boundary(t[close + 1].upper)
-        let pos = t[i].end
-        if !remove && t[i + 1].start > pos { continue }
+// A non-whitespace gap, including a comment or notebook cell delimiter,
+// ends the run. Separate findings also let noqa suppress only its own run.
+priv fn st_semicolons(doc: LintInput, mut issues: Vec<Issue>) {
+    let i: u64 = 0
+    while i < doc.tokens.len() {
+        let first = i
+        i += 1
+        if doc.tokens[first].text != ";" { continue }
         let edits: Vec<IssuePatchEdit> = []
-        if remove {
-            edits.push(st_edit(Span { start: pos, end: t[i + 1].end }, " "))
-            edits.push(st_edit(t[close].span(), ""))
-        } else {
-            edits.push(st_edit(Span { start: pos, end: pos }, " "))
+        while i < doc.tokens.len() && doc.tokens[i].text == ";" &&
+            doc.sql[doc.tokens[i - 1].end..doc.tokens[i].start].trim_view().is_empty() {
+            edits.push(st_edit(doc.tokens[i].span(), ""))
+            i += 1
         }
-        let issue = st_issue(index, "LINT_ST_008", "DISTINCT used with parentheses.")
-        st_fix(mut issue, t[i].span(), "safe", move edits)
+        if edits.is_empty() { continue }
+        // Generic SQL exposes the first deletion as the diagnostic range.
+        let span = if doc.dialect == "generic" { edits[0].span } else { doc.tokens[first].span() }
+        let issue = st_issue(doc, 0, "LINT_ST_012", "${i - first}")
+        st_fix(mut issue, span, "safe", move edits)
         issues.push(move issue)
-    }
-}
-
-priv fn st_distinct_boundary(next: str) -> bool {
-    match next {
-        "," | ";" | ")" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" |
-        "LIMIT" | "FETCH" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "WINDOW" | "INTO" => true,
-        _ => false,
     }
 }

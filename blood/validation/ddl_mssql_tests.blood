@@ -1,0 +1,94 @@
+namespace flowscope
+
+test "SQLFluff also accepts ungrouped SQL Server filegroup options on lint retry" {
+    for d in ["mssql", "fabric"] {
+        check_utility("CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON (FILEGROUP data, ft)", d)?
+        for sql in [
+            "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data, ft,",
+            "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON ft, FILEGROUP data",
+            "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+        let incomplete = "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data,"
+        assert (try parse_sql_with_dialect(incomplete, d)).is_err()
+        assert (try parse_sql_input(incomplete, d, true)).is_err()
+        check_val_error("CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON (FILEGROUP data, ft,)", d, "Expected: ), found: ,")
+    }
+}
+
+test "SQL Server legacy triggers attach WITH APPEND to FOR events" {
+    check_utility("CREATE TRIGGER dbo.tr_append ON dbo.orders FOR INSERT WITH APPEND AS SELECT 1", "mssql")?
+    check_val_error("CREATE TRIGGER dbo.tr_append ON dbo.orders FOR INSERT WITH NO AS SELECT 1", "mssql", "APPEND, found: NO")
+    check_val_error("CREATE TRIGGER dbo.tr_append ON dbo.orders AFTER INSERT WITH APPEND AS SELECT 1", "mssql", "AS, found: WITH")
+}
+
+test "T-SQL index options, filegroups and low-priority waits retain their nesting" {
+    check_val_accept("CREATE NONCLUSTERED INDEX ix ON dbo.t(x DESC) INCLUDE(y) WHERE x > 0 WITH (FILLFACTOR=80, ALLOW_PAGE_LOCKS=ON) ON ps(x)", "mssql")
+    check_val_accept("CREATE CLUSTERED COLUMNSTORE INDEX cci ON dbo.t ORDER (x) WITH (MAXDOP = 2)", "fabric")
+    check_val_accept("CREATE UNIQUE INDEX ix ON dbo.t(x) WITH ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION=2 MINUTES, ABORT_AFTER_WAIT=SELF))", "mssql")
+    check_val_accept("ALTER INDEX ALL ON dbo.t REBUILD WITH (DATA_COMPRESSION=PAGE ON PARTITIONS(2, 4, 6 TO 8))", "mssql")
+    check_val_accept("ALTER INDEX ix ON dbo.t REORGANIZE PARTITION=2 WITH (LOB_COMPACTION=ON)", "mssql")
+    check_val_error("CREATE NONCLUSTERED INDEX ix ON dbo.t", "mssql", "Expected: (, found: EOF")
+    check_val_error("CREATE INDEX ix ON dbo.t(x) WITH (BAD=1)", "mssql", "index option, found: BAD")
+    check_val_error("CREATE INDEX ix ON dbo.t(x) WITH (ONLINE=ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION=5, ABORT_AFTER_WAIT=ALL)))", "mssql", "NONE, SELF or BLOCKERS, found: ALL")
+    check_val_error("ALTER INDEX ix ON dbo.t REBUILD WITH (DATA_COMPRESSION=PAGE ON PARTITIONS(1 TO ))", "mssql", "literal int, found: )")
+    check_val_error("ALTER INDEX ix ON dbo.t REBUILD WITH (ALLOW_ROW_LOCKS=TRUE)", "mssql", "ON or OFF, found: TRUE")
+    check_val_error("CREATE CLUSTERED INDEX ix ON dbo.t(x)", "postgres", "an object type after CREATE")
+}
+
+test "T-SQL sequence and event sessions preserve batch and conditional boundaries" {
+    let sql = "IF NOT EXISTS (SELECT * FROM sys.sequences) CREATE SEQUENCE dbo.s START WITH 1 INCREMENT BY 1;\nGO\nALTER SEQUENCE dbo.s RESTART WITH -1 INCREMENT BY -2 NO CACHE"
+    let rows = parse_sql_with_dialect(sql, "mssql")?
+    assert rows.len() == 2
+    assert sql[rows[1].span.start..rows[1].span.end].starts_with("ALTER SEQUENCE")
+    let events = [
+        "CREATE EVENT SESSION x ON SERVER ADD EVENT sqlserver.rpc_completed (ACTION (sqlserver.sql_text) WHERE duration > 10) ADD TARGET package0.ring_buffer (SET max_memory = 128) WITH (MAX_MEMORY = 8 MB, STARTUP_STATE = OFF)",
+        "ALTER EVENT SESSION [trace] ON DATABASE STATE = START",
+        "DROP EVENT SESSION [trace] ON SERVER",
+        "IF EXISTS (SELECT 1 FROM sys.server_event_sessions) DROP EVENT SESSION x ON DATABASE",
+    ]
+    for event in events { assert (try parse_sql_with_dialect(event, "mssql")).is_ok() }
+    check_val_error("CREATE SEQUENCE s START WITH 1 INCREMENT BY", "mssql", "literal int, found: EOF")
+    check_val_error("ALTER SEQUENCE s INCREMENT BY 1 INCREMENT BY 2", "mssql", "distinct sequence option, found: INCREMENT")
+    check_val_error("CREATE EVENT SESSION x ON SERVER ADD TARGET package0.ring_buffer", "mssql", "EVENT, found: TARGET")
+    check_val_error("ALTER EVENT SESSION x ON DATABASE STATE = BAD", "mssql", "START or STOP, found: BAD")
+    check_val_error("DROP EVENT SESSION x ON CLUSTER", "mssql", "SERVER or DATABASE, found: CLUSTER")
+}
+
+test "T-SQL view, routine, type and principal definitions require complete attributes" {
+    check_val_accept("CREATE VIEW dbo.v WITH SCHEMABINDING, VIEW_METADATA AS SELECT x FROM dbo.src", "mssql")
+    check_val_accept("CREATE FUNCTION f(@x AS INT) RETURNS INT WITH SCHEMABINDING AS BEGIN RETURN @x END", "mssql")
+    check_val_accept("CREATE TYPE dbo.item AS TABLE (id INT, caption NVARCHAR(32))", "mssql")
+    check_val_accept("CREATE TYPE dbo.code FROM VARCHAR(10) NOT NULL", "mssql")
+    let ddl = [
+        "CREATE DATABASE SCOPED CREDENTIAL app WITH IDENTITY = N'example'",
+        "ALTER USER u WITH LOGIN=app, DEFAULT_SCHEMA=dbo",
+        "CREATE LOGIN u FROM EXTERNAL PROVIDER",
+        "ALTER AUTHORIZATION ON SCHEMA::audit TO SCHEMA OWNER",
+        "CREATE PARTITION FUNCTION f(INT) AS RANGE RIGHT FOR VALUES (5,10)",
+        "ALTER PARTITION FUNCTION f() SPLIT RANGE (12)",
+    ]
+    for sql in ddl { assert (try parse_sql_with_dialect(sql, "mssql")).is_ok() }
+    check_val_error("CREATE VIEW dbo.v WITH SCHEMABINDING, SCHEMABINDING AS SELECT 1", "mssql", "distinct view option")
+    check_val_error("CREATE CREDENTIAL c WITH IDENTITY = 1", "mssql", "string literal, found: 1")
+    check_val_error("ALTER LOGIN u WITH CHECK_POLICY=BAD", "mssql", "ON or OFF, found: BAD")
+    check_val_error("CREATE TYPE t FROM", "mssql", "a data type name, found: EOF")
+}
+
+test "T-SQL full-text columns, external sources and policy predicates have separate option grammars" {
+    let sqls = [
+        "CREATE FULLTEXT INDEX ON dbo.docs (body TYPE COLUMN ext LANGUAGE 1033) KEY INDEX pk ON (docs_catalog, FILEGROUP data) WITH (CHANGE_TRACKING OFF, NO POPULATION)",
+        "ALTER FULLTEXT INDEX ON dbo.docs SET STOPLIST = SYSTEM WITH NO POPULATION",
+        "CREATE EXTERNAL DATA SOURCE src WITH (LOCATION=N'file:///in', CREDENTIAL=reader, PUSHDOWN=ON)",
+        "CREATE EXTERNAL FILE FORMAT csv WITH (FORMAT_TYPE=DELIMITEDTEXT, FORMAT_OPTIONS (FIRST_ROW=2, FIELD_TERMINATOR=','))",
+        "CREATE SECURITY POLICY p ADD FILTER PREDICATE dbo.check_tenant(tenant) ON dbo.src WITH (STATE=ON)",
+    ]
+    for sql in sqls { assert (try parse_sql_with_dialect(sql, "mssql")).is_ok() }
+    check_val_error("CREATE FULLTEXT INDEX ON t(x) KEY INDEX", "mssql", "identifier, found: EOF")
+    check_val_error("ALTER FULLTEXT INDEX ON t START WRONG POPULATION", "mssql", "FULL, found: WRONG")
+    check_val_error("CREATE EXTERNAL DATA SOURCE src WITH (PUSHDOWN = ON)", "mssql", "LOCATION, found: EOF")
+    check_val_error("CREATE EXTERNAL FILE FORMAT csv WITH (FORMAT_TYPE=UNKNOWN)", "mssql", "file format type, found: UNKNOWN")
+    check_val_error("CREATE SECURITY POLICY p ADD FILTER PREDICATE f(x)", "mssql", "ON, found: EOF")
+}

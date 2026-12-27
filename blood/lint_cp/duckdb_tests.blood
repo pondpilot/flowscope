@@ -1,0 +1,270 @@
+namespace flowscope
+
+test "DuckDB bound names stay opaque across gaps and comments" {
+    let sql = r#"select $ name, $ select, $ true, $ /* c */ "value" as col, x from tbl"#
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r#"SELECT $ name, $ select, $ true, $ /* c */ "value" AS col, x FROM tbl"#
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        r#"select $ name, $ select, $ true, $ /* c */ "value" as COL, X from TBL"#
+    assert cp_test_alias_scope(sql, "duckdb", "column_aliases")? == sql.replace("as col", "as COL")
+    assert !issues.any { issue => issue.code is "LINT_CP_003" | "LINT_CP_004" | "LINT_CP_005" }
+}
+
+test "DuckDB split parameters cannot introduce an operator, alias or COPY direction" {
+    let query = r"prepare q as select $ glob || x as y, $ as as z from tbl"
+    let statements = cp_object_issues(query, "duckdb")?
+    assert cp_test_fixed(query, statements, "LINT_CP_001") == r"PREPARE q AS SELECT $ glob || x AS y, $ as AS z FROM tbl"
+    let copy = r"copy t to $ /* c */ from (format csv)"
+    let options = cp_object_issues(copy, "duckdb")?
+    assert cp_test_fixed(copy, options, "LINT_CP_001") == r"COPY t TO $ /* c */ from (FORMAT csv)"
+    assert cp_test_fixed(copy, options, "LINT_CP_002") == r"copy T to $ /* c */ from (format CSV)"
+}
+
+test "DuckDB parameter names do not change the role of a following keyword" {
+    for sql in [
+        r"SELECT $ /*c*/ from AS col FROM tbl",
+        r"SELECT 1 + $ /*c*/ join AS expr, x FROM tbl",
+        r"PIVOT tbl ON k + $ /*π*/ FROM USING sum(x)",
+        r"WITH c AS (SELECT k,x + $ /*π*/ FROM AS x FROM tbl) PIVOT c ON k USING sum(x)",
+    ] {
+        assert cp_test_identifiers(cp_test_doc(sql, "duckdb", "{}")?).is_empty()
+    }
+    let query = r"select $ /*π*/ from as col, $ into is true as flag from tbl"
+    let issues = cp_object_issues(query, "duckdb")?
+    assert cp_test_fixed(query, issues, "LINT_CP_001") ==
+        r"SELECT $ /*π*/ from AS col, $ into IS true AS flag FROM tbl"
+    assert cp_test_fixed(query, issues, "LINT_CP_002") ==
+        r"select $ /*π*/ from as COL, $ into is true as FLAG from TBL"
+    assert cp_test_fixed(query, issues, "LINT_CP_004") == query.replace("true", "TRUE")
+    assert cp_test_alias_scope(query, "duckdb", "column_aliases")? ==
+        r"select $ /*π*/ from as COL, $ into is true as FLAG from tbl"
+}
+
+test "DuckDB split parameters preserve recovered aliases and their source offsets" {
+    let sql = r"SELECT $ /*π*/ select AS col, FROM tbl"
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"column_aliases"}}}"#
+    let doc = cp_test_doc(sql, "duckdb", config)?
+    let parsed = doc.tokens.clone()
+    parsed.retain { t => t.text != "," }
+    let issues: Vec<Issue> = []
+    lint_cp_recovered(doc, parsed, mut issues)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 26, end: 29 })
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("col", "COL")
+}
+
+test "DuckDB ALTER preserves reserved path labels and checks rename destinations" {
+    assert cp_test_upper("alter table t add s.from.k int", "duckdb")? == "alter table T add S.from.K int"
+    assert cp_test_upper("alter table t add s.select int", "duckdb")? == "alter table T add S.select int"
+    assert cp_test_upper("alter table t rename column s.k to value", "duckdb")? ==
+        "alter table T rename column S.K to VALUE"
+    for kind in ["table", "view"] {
+        let sql = "alter $kind db.item rename to name"
+        assert cp_test_upper(sql, "duckdb")? == "alter $kind DB.ITEM rename to NAME"
+    }
+}
+
+test "DuckDB index property names and database parameters have separate case policies" {
+    let sql = "create unique index i on db.tbl using hnsw (a, b) with (metric='cosine', rows=3, visible, enabled=true)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE UNIQUE INDEX i ON db.tbl USING hnsw (a, b) WITH (metric='cosine', rows=3, visible, enabled=true)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create unique index I on DB.TBL using HNSW (A, B) with (METRIC='cosine', ROWS=3, VISIBLE, ENABLED=true)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE")
+    assert cp_test_alias_scope(sql, "duckdb", "aliases")? == sql
+    let change = "alter database db set alias to name"
+    let options = cp_object_issues(change, "duckdb")?
+    assert cp_test_fixed(change, options, "LINT_CP_001") == "ALTER DATABASE db SET alias TO name"
+    assert cp_test_fixed(change, options, "LINT_CP_002") == "alter database DB set alias to NAME"
+    let quoted = r#"alter database "source.db" set alias to "old-name""#
+    assert cp_test_upper(quoted, "duckdb")? == quoted
+}
+
+test "DuckDB ARRAY suffixes and optional MAP and STRUCT schemas keep ordinary element types" {
+    let sql = "create table t (a struct, b map, c list[], d vector[], e int array)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE t (a STRUCT, b MAP, c list[], d vector[], e int ARRAY)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create table t (a struct, b map, c LIST[], d VECTOR[], e INT array)"
+    let mood = "create type moods as enum ('ok','fine') array"
+    assert cp_test_fixed(mood, cp_object_issues(mood, "duckdb")?, "LINT_CP_005") ==
+        "create type MOODS as ENUM ('ok','fine') array"
+    let cast = "select cast(x as int array), y::item[] from t"
+    assert cp_test_fixed(cast, cp_object_issues(cast, "duckdb")?, "LINT_CP_005") ==
+        "select cast(x as INT array), y::ITEM[] from t"
+}
+
+test "DuckDB distinguishes bind parameters from slice and dictionary expressions" {
+    let sql = "select xs[:n], xs[lo:hi], xs[: hi], xs[1:cut], [x, :p], {a:val, b: :arg} from t"
+    assert cp_test_upper(sql, "duckdb")? ==
+        "select XS[:n], XS[LO:HI], XS[: HI], XS[1:CUT], [X, :p], {A:VAL, B: :arg} from T"
+    let params = "select @x, @f(y), xs[:n], xs[lo:hi], :p, xs[:n + other] from t"
+    assert cp_test_upper(params, "duckdb")? == "select @X, @f(Y), XS[:n], XS[LO:HI], :p, XS[:n + OTHER] from T"
+    assert cp_test_fixed(params, cp_object_issues(params, "duckdb")?, "LINT_CP_003") == params.replace("@f", "@F")
+    assert cp_test_upper("select @t.amount, @1, :amount from t", "duckdb")? ==
+        "select @T.AMOUNT, @1, :amount from T"
+}
+
+test "DuckDB lambdas and lists keep paths editable and qualified calls intact" {
+    let sql = "select list_filter(xs, lambda x:x is distinct from target), [x.name for x in xs if x.id > 0] from t"
+    assert cp_test_upper(sql, "duckdb")? ==
+        "select list_filter(XS, lambda x:X is distinct from TARGET), [X.NAME for x in XS if X.ID > 0] from T"
+    assert cp_test_upper("select [x.fn(v) for x in xs if x.ok()] from t", "duckdb")? ==
+        "select [x.fn(V) for x in XS if x.ok()] from T"
+    let maps = "select map {'a':a}, map_concat(attrs, map {'b':b}) from t"
+    assert cp_test_upper(maps, "duckdb")? == "select map {'a':A}, map_concat(ATTRS, MAP {'b':B}) from T"
+    assert cp_test_fixed(maps, cp_object_issues(maps, "duckdb")?, "LINT_CP_001") ==
+        "SELECT MAP {'a':a}, map_concat(attrs, map {'b':b}) FROM t"
+}
+
+test "DuckDB table functions, range expressions, named arguments and frame syntax stay distinct" {
+    let sql = "select range + 1 as n, unnest(items, recursive := true), a glob b from range(5)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT range + 1 AS n, unnest(items, recursive := true), a GLOB b FROM range(5)"
+    assert cp_test_upper(sql, "duckdb")? ==
+        "select RANGE + 1 as N, unnest(ITEMS, RECURSIVE := true), A glob B from range(5)"
+    let frame = "select sum(x) over (range between 1 preceding and current row) from t"
+    assert cp_test_fixed(frame, cp_object_issues(frame, "duckdb")?, "LINT_CP_001") ==
+        "SELECT sum(x) OVER (RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+    let join = "select * from a join by (type anti) b on a.id = b.id"
+    assert cp_test_fixed(join, cp_object_issues(join, "duckdb")?, "LINT_CP_003") == join.replace("by", "BY")
+    assert cp_test_upper(join, "duckdb")? == "select * from A join by (TYPE ANTI) B on A.ID = B.ID"
+    assert cp_test_upper("select straight_join from straight_join", "duckdb")? ==
+        "select STRAIGHT_JOIN from STRAIGHT_JOIN"
+}
+
+test "DuckDB table names can be strings and PIVOT can follow a CTE" {
+    let ddl = "create temporary table 'Case/Name' (id integer, note varchar)"
+    assert cp_test_upper(ddl, "duckdb")? == "create temporary table 'Case/Name' (ID integer, NOTE varchar)"
+    assert cp_test_fixed(ddl, cp_object_issues(ddl, "duckdb")?, "LINT_CP_005") ==
+        "create temporary table 'Case/Name' (id INTEGER, note VARCHAR)"
+    let alter = "alter table a alter column c drop not null"
+    assert cp_test_fixed(alter, cp_object_issues(alter, "duckdb")?, "LINT_CP_001") ==
+        "ALTER TABLE a ALTER COLUMN c DROP NOT NULL"
+    let cte = "with q as (select k, v from t) pivot q on k using sum(v)"
+    assert cp_test_fixed(cte, cp_object_issues(cte, "duckdb")?, "LINT_CP_001") ==
+        "WITH q AS (SELECT k, v FROM t) PIVOT q ON k USING sum(v)"
+    assert cp_test_upper("select * from q pivot(sum(n) for x in ('a') year in (1,2))", "duckdb")? ==
+        "select * from Q pivot(sum(N) for X in ('a') YEAR in (1,2))"
+}
+
+test "DuckDB temporal precision names and BITSTRING are literal type prefixes" {
+    let sql = "select time_ns '01:02:03', timestamp_ns '2000-01-01', bitstring '10' from t"
+    assert cp_test_upper(sql, "duckdb")? == sql.replace("from t", "from T")
+    assert cp_test_fixed(sql, cp_object_issues(sql, "duckdb")?, "LINT_CP_005") ==
+        "select TIME_NS '01:02:03', TIMESTAMP_NS '2000-01-01', BITSTRING '10' from t"
+    assert cp_test_upper("select d + interval (month - 1) month from t", "duckdb")? ==
+        "select D + interval (MONTH - 1) month from T"
+}
+
+test "DuckDB provider parameters and connection options preserve external values" {
+    let sql = "create persistent secret cfg in memory (type s3, provider config, use_ssl true, key_id UserKey, secret 'KeepMe')"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE PERSISTENT SECRET cfg IN memory (type s3, provider config, use_ssl true, key_id UserKey, secret 'KeepMe')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create persistent secret CFG in MEMORY (type S3, provider CONFIG, use_ssl true, key_id UserKey, secret 'KeepMe')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE")
+    let settings = std.json.object()
+    settings.push("enabled", .Bool(true))
+    settings.push("disabledRules", fix_config(["LINT_CP_002"]).get("disabledRules") ?? .Null)
+    settings.push("ruleConfigs", std.json.Value.parse(r#"{"CP02":{"extended_capitalisation_policy":"lower"}}"#)?)
+    let config = settings.finish()
+    let protected: Vec<(str, u64)> = [
+        ("CREATE SECRET cfg (type s3, key_id UserKey, secret MyToken);", 2),
+        ("SET home_directory=UserHome;", 1),
+        ("ATTACH MyFile AS db (TYPE sqlite);", 1),
+        ("COPY src TO 'MyFolder' (FORMAT csv, FILENAME_PATTERN MyName, FILE_EXTENSION MyExt);", 2),
+    ]
+    for (source, count) in protected {
+        let warnings = lint_source(source, "duckdb", config, .None)
+        warnings.retain { issue => issue.code == "LINT_CP_002" }
+        assert warnings.len() == count
+        for issue in warnings { assert issue.autofix.is_none() }
+        assert !fix_sql(source, "duckdb", config, FixOptions { include_unsafe: true }, .None).changed
+    }
+    assert cp_test_upper("attach 'File.db' as db1 (type sqlite, read_only true)", "duckdb")? ==
+        "attach 'File.db' as DB1 (type SQLITE, read_only true)"
+    assert cp_test_upper("drop secret if exists cfg from connection", "duckdb")? ==
+        "drop secret if exists CFG from CONNECTION"
+}
+
+test "DuckDB COPY options use keyword, expression and dictionary grammar" {
+    let sql = "copy src to 'Results' (format parquet, partition_by (year,month), kv_metadata {origin: 'Source'}, overwrite true)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "COPY src TO 'Results' (FORMAT parquet, PARTITION_BY (year,month), KV_METADATA {origin: 'Source'}, OVERWRITE true)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "copy SRC to 'Results' (format PARQUET, partition_by (YEAR,MONTH), kv_metadata {ORIGIN: 'Source'}, overwrite true)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE")
+    assert cp_test_upper("copy from database source to target", "duckdb")? == "copy from database SOURCE to TARGET"
+    assert cp_test_upper("export database 'Dump' (format csv, compression zstd)", "duckdb")? ==
+        "export database 'Dump' (format CSV, compression ZSTD)"
+}
+
+test "DuckDB SET VARIABLE and macro bodies contain SQL names and calls" {
+    let sql = "set variable result = (select max(id) as num from src)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SET VARIABLE result = (SELECT max(id) AS num FROM src)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "set variable RESULT = (select max(ID) as NUM from SRC)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("max", "MAX")
+    let macro = "create macro add_one(x) as abs(x)+1"
+    let declared = cp_object_issues(macro, "duckdb")?
+    assert cp_test_fixed(macro, declared, "LINT_CP_002") == "create macro add_one(x) as abs(X)+1"
+    assert cp_test_fixed(macro, declared, "LINT_CP_003") == "create macro ADD_ONE(x) as ABS(x)+1"
+    assert cp_test_fixed(macro, declared, "LINT_CP_005") == "create macro add_one(X) as abs(x)+1"
+    assert cp_test_upper("pragma table_info('MyTable')", "duckdb")? == "pragma TABLE_INFO('MyTable')"
+    assert cp_test_upper("install spatial from community version latest", "duckdb")? ==
+        "install SPATIAL from COMMUNITY version LATEST"
+}
+
+test "DuckDB lambdas and comprehensions exclude declarations but keep references" {
+    assert cp_test_upper("select list_filter([1], lambda x:x+1), list_filter([1], (x,i) -> x>i)", "duckdb")? ==
+        "select list_filter([1], lambda x:X+1), list_filter([1], (x,i) -> X>I)"
+    assert cp_test_upper("select [x+i for x,i in items if x>0], arr[lo:hi] from src", "duckdb")? ==
+        "select [X+I for x,i in ITEMS if X>0], ARR[LO:HI] from SRC"
+    assert cp_test_upper("select data -> 'Field', (doc->'Key') as value from src", "duckdb")? ==
+        "select DATA -> 'Field', (DOC->'Key') as VALUE from SRC"
+    assert cp_test_upper("select map {'id':id}, {key:name} from src", "duckdb")? ==
+        "select map {'id':ID}, {KEY:NAME} from SRC"
+}
+
+test "DuckDB COLUMNS, sample methods and wildcard aliases have separate roles" {
+    let sql = "select columns(c -> c like 'a%') from src using sample reservoir(10 rows) repeatable (1)"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT COLUMNS(c -> c LIKE 'a%') FROM src USING SAMPLE RESERVOIR(10 ROWS) REPEATABLE (1)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select columns(c -> C like 'a%') from SRC using sample reservoir(10 rows) repeatable (1)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let replace = "select * exclude (id) replace (upper(name) as label) from src"
+    assert cp_test_fixed(replace, cp_test_upper_aliases(replace, "duckdb")?, "LINT_CP_002") ==
+        replace.replace("label", "LABEL")
+    assert cp_test_upper("create table columns(name varchar, value int)", "duckdb")? ==
+        "create table COLUMNS(NAME varchar, VALUE int)"
+    assert cp_test_upper("show tables from memory", "duckdb")? == "show tables from MEMORY"
+    assert cp_test_upper("show databases", "duckdb")? == "show databases"
+}
+
+test "DuckDB pivot names and recursive keys stop at their query boundaries" {
+    let sql = "pivot t on k using sum(v) as metric group by name order by name"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "PIVOT t ON k USING sum(v) AS metric GROUP BY name ORDER BY name"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "pivot T on K using sum(V) as METRIC group by NAME order by NAME"
+    assert cp_test_upper("unpivot t on columns(* exclude (id)) into name metric value amount", "duckdb")? ==
+        "unpivot T on columns(* exclude (ID)) into name METRIC value AMOUNT"
+    assert cp_test_upper("with recursive r(n) using key (n) as (select 1) select * from r", "duckdb")? ==
+        "with recursive R(N) using key (N) as (select 1) select * from R"
+}
+
+test "DuckDB typed literals differ from numeric interval syntax" {
+    let sql = "select date '2020-01-01', timestamp '2001-01-02', interval '1 day', interval 1 day"
+    let issues = cp_object_issues(sql, "duckdb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT date '2020-01-01', timestamp '2001-01-02', interval '1 day', INTERVAL 1 DAY"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select DATE '2020-01-01', TIMESTAMP '2001-01-02', INTERVAL '1 day', interval 1 day"
+}

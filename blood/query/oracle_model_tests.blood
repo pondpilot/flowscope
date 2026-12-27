@@ -1,0 +1,172 @@
+namespace flowscope
+
+priv fn query_model_path(ctx: Context, table: str, column: str, output: str) -> bool {
+    let source = column_id(.Some(node_id("table", table)), column)
+    let destination = column_id(ctx.sink, output)
+    ctx.edges.any { input => input.source == source && ctx.edges.any { e =>
+        e.source == input.target && e.target == destination
+    } }
+}
+
+test "Oracle MODEL projects the main array and reaches reference measures without reading selectors as values" {
+    let reference = "REFERENCE r ON (SELECT code, price AS rate FROM rates) DIMENSION BY (code) MEASURES (rate)"
+    let main = "MAIN fx PARTITION BY (country) DIMENSION BY (yr AS y) MEASURES (amount base, 0 total, 0 doubled)"
+    for (projection, measure) in [("*", "r.rate"), ("fx.*", "rate"), ("country, y, base, total, doubled", "r.rate")] {
+        let rules = "RULES (total[ANY] = base[CV(y)-1] * $measure[CV(y)], doubled[ANY] = total[CV(y)] * 2)"
+        let sql = "SELECT $projection FROM sales MODEL $reference $main $rules ORDER BY doubled"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["SALES", "RATES"]
+            assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+            if !enabled { assert fields.is_empty(); continue }
+            assert fields.map { f => f.name.clone() } == ["COUNTRY", "Y", "BASE", "TOTAL", "DOUBLED"]
+            assert query_source_flow(ctx, "SALES", "COUNTRY", "COUNTRY") && query_source_flow(ctx, "SALES", "YR", "Y")
+            assert query_source_flow(ctx, "SALES", "AMOUNT", "BASE")
+            assert !query_model_path(ctx, "RATES", "PRICE", "BASE")
+            for field in ["TOTAL", "DOUBLED"] {
+                assert query_source_flow(ctx, "SALES", "AMOUNT", field)
+                assert query_model_path(ctx, "RATES", "PRICE", field)
+                assert !query_source_flow(ctx, "SALES", "YR", field)
+                assert !query_model_path(ctx, "RATES", "CODE", field)
+            }
+            for label in ["R", "FX", "MODEL", "CV"] { assert !ctx.node_index.contains(node_id("table", label)) }
+        }
+    }
+}
+
+test "Oracle MODEL reads FOR query sources but never projects their keys" {
+    for selector in [
+        "FOR (product,year) IN (SELECT p,y FROM requested)",
+        "FOR product IN (SELECT p FROM requested), 2023",
+    ] {
+        let sql = "SELECT * FROM sales MODEL DIMENSION BY (product, year) MEASURES (amount s) (s[$selector] = 1)"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["SALES", "REQUESTED"]
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            if !enabled { assert fields.is_empty(); continue }
+            assert fields.map { f => f.name.clone() } == ["PRODUCT", "YEAR", "S"]
+            assert query_source_flow(ctx, "SALES", "AMOUNT", "S")
+            assert !query_model_path(ctx, "REQUESTED", "P", "S")
+        }
+    }
+}
+
+test "Oracle MODEL traces cycles and forward references without assigning constant cells to a physical field" {
+    let head = "SELECT * FROM sales MODEL DIMENSION BY (year y) MEASURES (amount s, 0 v, 0 q) RULES"
+    for (rule, linked) in [
+        ("v[1]=q[CV()],q[2]=s[1]", true), ("v[1]=q[CV()],q[2]=v[1]+s[1]", true),
+        ("v[1]=q[CV()],q[2]=v[1]", false),
+    ] {
+        let sql = "$head ($rule)"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales"]
+        let ctx = query_test_context("oracle")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { f => f.name.clone() } == ["Y", "S", "V", "Q"]
+        assert query_source_flow(ctx, "SALES", "AMOUNT", "S")
+        for name in ["Q", "V"] {
+            assert query_source_flow(ctx, "SALES", "AMOUNT", name) == linked
+            assert !ctx.node_index.contains(column_id(.Some(node_id("table", "SALES")), name))
+        }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Oracle MODEL still permits a table alias named model" {
+    for tail in [" WHERE model.k > 1", " PARTITION BY (k) LEFT JOIN other o ON model.k=o.id"] {
+        let sql = "SELECT model.k FROM sales model$tail"
+        let _ = parse_sql_with_dialect(sql, "oracle")?
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "SALES", "K", "K")
+        assert !ctx.node_index.contains(node_id("table", "MODEL"))
+    }
+}
+
+test "Oracle MODEL distinguishes quoted array qualifiers and multiple reference sources" {
+    let first = "REFERENCE \"Tax Rates\" ON (SELECT code, pct FROM tax) DIMENSION BY (code) MEASURES (pct fee)"
+    let second = "REFERENCE disc ON (SELECT code, off_pct FROM promos) DIMENSION BY (code) MEASURES (off_pct fee)"
+    let main = "MAIN \"Net\" DIMENSION BY (year) MEASURES (amount base, 0 due, 0 saved)"
+    let rules = "RULES (due[1]=base[1]*\"Tax Rates\".fee[1], saved[1]=base[1]*disc.fee[1])"
+    for projection in ["\"Net\".*", "\"Net\".year, base, \"Net\".due, saved"] {
+        let sql = "SELECT $projection FROM sales MODEL $first $second $main $rules"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales"]
+        let ctx = query_test_context("oracle")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { f => f.name.clone() } == ["YEAR", "BASE", "DUE", "SAVED"]
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["SALES", "TAX", "PROMOS"]
+        for field in ["DUE", "SAVED"] {
+            assert query_source_flow(ctx, "SALES", "AMOUNT", field)
+            assert query_model_path(ctx, "TAX", "PCT", field) == (field == "DUE")
+            assert query_model_path(ctx, "PROMOS", "OFF_PCT", field) == (field == "SAVED")
+        }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Oracle MODEL resolves unqualified dimensions and aggregates against the input schema" {
+    let sql = "SELECT t, s FROM sh.sales, sh.times WHERE sales.time_id=times.time_id GROUP BY calendar_year MODEL DIMENSION BY (calendar_year t) MEASURES (SUM(amount_sold) s) RULES SEQUENTIAL ORDER (s[ANY] ORDER BY t DESC = s[CV(t)-1])"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sh.sales", "sh.times"]
+    let schema = SchemaMetadata { tables: [
+        SchemaTable { schema: .Some("SH"), name: "SALES", columns: [
+            ColumnSchema { name: "TIME_ID" }, ColumnSchema { name: "AMOUNT_SOLD" }
+        ] },
+        SchemaTable { schema: .Some("SH"), name: "TIMES", columns: [
+            ColumnSchema { name: "TIME_ID" }, ColumnSchema { name: "CALENDAR_YEAR" }
+        ] }
+    ] }
+    let ctx = query_test_context("oracle")
+    ctx.reg = schema_new(.Some(schema), "oracle", mut ctx.issues)
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { f => f.name.clone() } == ["T", "S"]
+    assert query_source_flow(ctx, "SH.TIMES", "CALENDAR_YEAR", "T")
+    assert query_source_flow(ctx, "SH.SALES", "AMOUNT_SOLD", "S")
+    assert !query_source_flow(ctx, "SH.TIMES", "CALENDAR_YEAR", "S")
+    assert ctx.issues.is_empty()
+    let unknown = query_test_context("oracle")
+    let _ = query_test_sql(mut unknown, sql)
+    assert unknown.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+    assert !query_source_flow(unknown, "SH.SALES", "CALENDAR_YEAR", "T")
+}
+
+test "Oracle MODEL uses explicit dimension values but skips aggregate cell coordinates" {
+    let head = "SELECT * FROM sales MODEL DIMENSION BY (product, yr y) MEASURES (amount s, 0 v)"
+    for (expression, year_value) in [
+        ("SUM(s)[CV(product), y BETWEEN CV()-2 AND CV()-1]", false),
+        ("s[CV(product),CV(y)-1]+CV(y)", true)
+    ] {
+        let sql = "$head (v[ANY,ANY]=$expression)"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales"]
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "SALES", "AMOUNT", "V")
+        assert query_source_flow(ctx, "SALES", "YR", "V") == year_value
+        assert !query_source_flow(ctx, "SALES", "PRODUCT", "V")
+    }
+}
+
+test "an Oracle MODEL reference name never replaces an existing CTE" {
+    let def = "WITH r AS (SELECT code, pct FROM taxes), m AS (SELECT * FROM sales"
+    let array = "MODEL REFERENCE r ON (SELECT code, rate FROM prices) DIMENSION BY (code) MEASURES (rate)"
+    let main = "DIMENSION BY (code) MEASURES (amount base, 0 due) (due[1]=base[1]*r.rate[1])"
+    let sql = "$def $array $main) SELECT m.due, r.pct FROM m JOIN r ON r.code=m.code"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["m", "r"]
+    for enabled in [true, false] {
+        let ctx = query_test_context("oracle")
+        ctx.column_lineage = enabled
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["TAXES", "SALES", "PRICES"]
+        assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+        if !enabled { assert fields.is_empty(); continue }
+        assert fields.map { f => f.name.clone() } == ["DUE", "PCT"]
+        assert query_model_path(ctx, "TAXES", "PCT", "PCT")
+        assert !query_model_path(ctx, "TAXES", "PCT", "DUE")
+    }
+}

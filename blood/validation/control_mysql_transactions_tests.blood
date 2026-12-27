@@ -1,0 +1,118 @@
+namespace flowscope
+
+test "MySQL and MariaDB distinguish transaction modes, savepoints and completion options" {
+    for dialect in ["mysql", "mariadb"] {
+        let statements = parse_sql_with_dialect("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY; SAVEPOINT s; ROLLBACK WORK TO SAVEPOINT s; RELEASE SAVEPOINT s; COMMIT AND NO CHAIN RELEASE", dialect)?
+        assert statements.len() == 5
+        for stmt in statements { assert stmt.kind == "TRANSACTION" }
+        check_utility("START TRANSACTION READ WRITE, WITH CONSISTENT SNAPSHOT; COMMIT WORK AND CHAIN NO RELEASE", dialect)?
+        check_utility("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY; BEGIN WORK; ROLLBACK NO RELEASE", dialect)?
+        check_utility("SET TRANSACTION READ WRITE, ISOLATION LEVEL REPEATABLE READ", dialect)?
+        for sql in ["START TRANSACTION READ ONLY, READ WRITE", "START TRANSACTION WITH SNAPSHOT",
+            "START TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET TRANSACTION", "SET TRANSACTION READ ONLY,",
+            "SET TRANSACTION READ WRITE, READ ONLY", "SET TRANSACTION READ ONLY ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION WITH CONSISTENT SNAPSHOT", "COMMIT AND CHAIN RELEASE", "COMMIT TRANSACTION",
+            "ROLLBACK AND CHAIN TO s", "RELEASE s", "SAVEPOINT 'name'"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "MySQL XA actions own their XID and action-specific options" {
+    for dialect in ["mysql", "mariadb"] {
+        let statements = parse_sql_with_dialect("XA START 'g','b',42 JOIN; XA END 'g','b',42 SUSPEND FOR MIGRATE; XA PREPARE 'g'; XA COMMIT 'g' ONE PHASE; XA ROLLBACK 'h'; XA RECOVER", dialect)?
+        assert statements.len() == 6
+        for stmt in statements { assert stmt.kind == "TRANSACTION" }
+        check_utility("XA BEGIN X'ABCD' RESUME; XA END 0x4567 SUSPEND", dialect)?
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        check_utility("XA PREPARE '$id','$id',2147483647", dialect)?
+        check_val_error("XA START '$id!'", dialect, "at most 64 bytes")
+        check_val_error("XA START 'global','$id!'", dialect, "at most 64 bytes")
+        check_val_error("XA START 'global','b',18446744073709551615", dialect, "within range")
+        let utf8 = "éééééééééééééééééééééééééééééééé"
+        check_utility("XA START '$utf8'; XA COMMIT B'101'", dialect)?
+        check_val_error("XA START '${utf8}é'", dialect, "at most 64 bytes")
+        for invalid in ["X'F'", "X'G1'", "B'2'", "0XFF", "0B10", "N'a'"] {
+            assert (try parse_sql_with_dialect("XA START $invalid", dialect)).is_err()
+        }
+        for sql in ["XA", "XA START", "XA COMMIT @x", "XA END 1", "XA BEGIN 'tx',3",
+            "XA END 'tx','b',-1", "XA END 'tx' FOR MIGRATE", "XA PREPARE 'g' RESUME",
+            "XA COMMIT 'g' ONE", "XA ROLLBACK 'g' ONE PHASE", "XA RECOVER 'g'"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("XA RECOVER CONVERT XID", "mysql")?
+    check_utility("XA START 'global','b',0x80000000", "mysql")?
+    check_val_error("XA START 'global','b',0x80000000", "mariadb", "within range")
+    check_utility("XA RECOVER FORMAT='SQL'; XA RECOVER FORMAT=RAW", "mariadb")?
+    check_val_error("XA RECOVER CONVERT XID", "mariadb", "end of statement, found: CONVERT")
+    check_val_error("XA RECOVER FORMAT='RAW'", "mysql", "end of statement, found: FORMAT")
+    check_val_error("XA RECOVER FORMAT='PLAIN'", "mariadb", "'SQL' or 'RAW'")
+    check_val_error("XA BEGIN 't'", "postgres", "an SQL statement")
+}
+
+test "MySQL variable names, assignment operators and password clauses respect their context" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("SET @`a b`:=@'x':=2, @a.b=3; SELECT @a.b, @'x', @`a b` INTO @'a b', @b, @c", dialect)?
+        check_utility("SET @@SESSION.`sql_mode`=DEFAULT; SELECT @@`sql_mode`, @@global.sql_mode", dialect)?
+        check_utility(r#"SET @"a.b"=2; SELECT @a..b, @123, @"a.b" + 1, @'v' := 3"#, dialect)?
+        check_utility("SET PASSWORD FOR CURRENT_USER() = 'sample'", dialect)?
+        for sql in ["SET @ x=1", "SET x=1,2", "SET x=1, y", "SET x TO 1", "SELECT @@",
+            "SELECT @@global.", "SELECT @@ sql_mode", "SELECT @@global", "SELECT @x . y",
+            "SELECT 1 INTO @@sql_mode", "SELECT @@sql_mode:=1", "SELECT x := 1", "SET PASSWORD FOR app = @name"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("SET PASSWORD FOR app@localhost TO RANDOM REPLACE 'sample' RETAIN CURRENT PASSWORD", "mysql")?
+    check_utility("SET PASSWORD = PASSWORD('sample'); SET PASSWORD FOR app = OLD_PASSWORD('sample')", "mariadb")?
+    check_val_error("SET PASSWORD TO RANDOM", "mariadb", "=, found: TO")
+    check_val_error("SET PASSWORD=PASSWORD('sample')", "mysql", "string literal")
+}
+
+test "MySQL system variable scopes distinguish connection names and final identifiers" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("SELECT @@global.'sql_mode', @@global.``.slave_parallel_mode, @@``.slave_parallel_mode", dialect)?
+        check_utility(r#"SELECT @@global."sql_mode", @@global."m1".replicate_ignore_table"#, dialect)?
+        check_utility("SET @@global.``.slave_parallel_mode='optimistic'; SET GLOBAL ``.replicate_do_db='db'", dialect)?
+        for sql in ["SELECT @@DEFAULT.x", "SELECT @@'channel'.x", "SELECT @@global.'channel'.'x'", "SET @@'channel'.x=1",
+            "SELECT @@global.``.", "SET @@global.``.=1"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("SELECT @@global.'m1'.replicate_ignore_table; SET @@global.'m1'.replicate_ignore_table='db.t'", "mariadb")?
+    assert (try parse_sql_with_dialect("SET @@global.'m1'.replicate_ignore_table='db.t'", "mysql")).is_err()
+    assert (try parse_sql_with_dialect("SET GLOBAL global.key_buffer_size=1", "mysql")).is_err()
+}
+
+test "MariaDB statement settings end at FOR and require a complete nested statement" {
+    check_utility("SET STATEMENT max_statement_time=10, sql_mode='ANSI' FOR SELECT id FROM t", "mariadb")?
+    check_utility("SET STATEMENT sort_buffer_size=150000 FOR INSERT INTO dst SELECT * FROM src", "mariadb")?
+    for sql in ["SET STATEMENT max_statement_time=1", "SET STATEMENT max_statement_time= FOR SELECT 1",
+        "SET STATEMENT max_statement_time=2 FOR", "SET STATEMENT @x=1 FOR SELECT 1",
+        "SET STATEMENT max_statement_time=2 FOR SELECT * FROM"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    assert (try parse_sql_with_dialect("SET STATEMENT max_statement_time=2 FOR SELECT 1", "mysql")).is_err()
+}
+
+test "MySQL option lists allow character set changes between variable assignments" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("SET NAMES utf8, collation_connection=utf8_bin; SET @x=1, NAMES 'ascii' COLLATE 'ascii_bin', sql_mode=DEFAULT", dialect)?
+        check_utility("SET CHAR SET DEFAULT, SESSION sql_mode=ON; SET transaction=1, statement=2", dialect)?
+        check_utility("SET @x=DEFAULT(a), @y=OFF; SELECT @@global. sql_mode, @@global.select", dialect)?
+        for sql in ["SET NAMES utf8,", "SET NAMES='utf8'", "SET GLOBAL @user=1", "SET GLOBAL @@sql_mode=1",
+            "SET @x=DEFAULT", "SET @x=ON", "SET @x=ALL", "SET @=1", "SELECT @'':=1", "SELECT @x()",
+            "SELECT @@global. IS NULL", "SELECT @@global.global.x", "SELECT @@`global`.sql_mode"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("SET RESOURCE GROUP batch FOR 1, 2; SELECT @, @'', @``; SELECT 1 INTO @", "mysql")?
+    check_utility("SET NAMES DEFAULT COLLATE DEFAULT; SET DEFAULT ROLE NONE; SET DEFAULT ROLE editor FOR app@localhost", "mariadb")?
+    for sql in ["SELECT @", "SELECT @''", "SELECT 1 INTO @", "SET PERSIST sql_mode=DEFAULT", "SET RESOURCE GROUP batch",
+        "SET DEFAULT ROLE ALL TO app", "SET DEFAULT ROLE editor TO app", "SET ROLE a,b"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for sql in ["SET NAMES utf8 COLLATE DEFAULT", "SET RESOURCE GROUP batch FOR", "SET RESOURCE GROUP batch FOR @x"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+}

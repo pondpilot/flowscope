@@ -6,6 +6,48 @@ priv struct RelOccurrence {
     priv tail: Span
 }
 
+@derive(Copy)
+priv struct RelMssqlRowset {
+    priv path: Option<Span>
+    priv end: u64
+}
+
+// The remote object's name may end inside a provider call. The alias
+// follows the whole rowset, including any WITH column declarations.
+priv fn rel_mssql_rowset(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelMssqlRowset> {
+    if start + 1 >= end || t[start + 1].text != "(" || dialect_family(dialect) != "mssql" { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    let .Ok((rowset, path)) = try val_mssql_provider(mut p) else { return .None }
+    if !rowset { return .None }
+    .Some(RelMssqlRowset { path, end: p.i })
+}
+
+priv fn rel_path_occurrence(t: Vec<Token>, start: u64, end: u64) -> RelOccurrence {
+    let part = t[end - 1]
+    let width = if part.kind == "quoted" { lex_quote_width(part.text) } else { 0 }
+    RelOccurrence {
+        full: Span { start: t[start].start, end: part.end }
+        tail: Span { start: part.start + width, end: part.end - width }
+    }
+}
+
+// A textual search for nonempty identifiers cannot locate omitted slots.
+priv fn rel_named_occurrence(t: Vec<Token>, start: u64, end: u64, dialect: str, remote: bool = false) -> Option<RelOccurrence> {
+    if dialect == "oracle" && end <= t.len() { return rel_oracle_link(t, start, end) }
+    if dialect == "mariadb" && start + 1 < end && end <= t.len() && t[start].text == "." {
+        return .Some(rel_path_occurrence(t, start, end))
+    }
+    if start < end && end <= t.len() && dialect_family(dialect) == "mssql" {
+        if remote { return .Some(rel_path_occurrence(t, start, end)) }
+        for i in start..end {
+            if t[i].text == "." && (i == start || t[i - 1].text == ".") {
+                return .Some(rel_path_occurrence(t, start, end))
+            }
+        }
+    }
+    rel_spark_occurrence(t, start, end, dialect)
+}
+
 priv fn rel_token_at_or_after(tokens: Vec<Token>, cursor: u64) -> u64 {
     let begin: u64 = 0
     let stop = tokens.len()
@@ -68,7 +110,8 @@ priv fn rel_derived_span(ctx: Context, tokens: Vec<Token>, alias: str) -> Option
         if token.upper == key { return .Some(token.span()) }
         if (token.kind is "quoted" | "string") && token.text.len() >= 2 &&
             !token.text.starts_with("'") && rel_part_upper(token.text) == key {
-            return .Some(Span { start: token.start + 1, end: token.end - 1 })
+            let width = lex_quote_width(token.text)
+            return .Some(Span { start: token.start + width, end: token.end - width })
         }
     }
     .None
@@ -77,10 +120,8 @@ priv fn rel_derived_span(ctx: Context, tokens: Vec<Token>, alias: str) -> Option
 // Compare the source spelling inside identifier delimiters. Escaped quotes
 // still occupy two bytes, so unescaping them would change the match and span.
 priv fn rel_part_upper(part: str) -> str {
-    if part.len() >= 2 && (part.byte(0) is '"' | '\'' | '`' | '[') &&
-        (part.byte(part.len() - 1) is '"' | '\'' | '`' | ']') {
-        return upper(part[1..part.len() - 1].clone())
-    }
+    let width = lex_quote_width(part)
+    if width > 0 { return upper(part[width..part.len() - width].clone()) }
     upper(part)
 }
 
@@ -122,8 +163,9 @@ priv fn rel_occurrence_at(tokens: Vec<Token>, start: u64, parts: Vec<str>, diale
         tail = token.span()
         if (token.kind is "quoted" | "string") && token.text.len() >= 2 {
             let content = rel_part_upper(token.text)
-            tail.start += 1
-            tail.end -= 1
+            let width = lex_quote_width(token.text)
+            tail.start += width
+            tail.end -= width
             if content != parts[p] {
                 if p != 0 { return .None }
                 return rel_text_occurrence(content, tail.start, 0, parts)
@@ -195,10 +237,11 @@ priv fn rel_issue_span(ctx: Context, tokens: Vec<Token>, name: str) -> Option<Sp
 
 // Rust scans from a separate cursor per raw name. A qualifier in a SELECT
 // list can be the first match. A CTE definition advances only its own cursor.
-priv fn rel_source_span(mut ctx: Context, tokens: Vec<Token>, raw: str, id: str) {
+priv fn rel_source_span(mut ctx: Context, tokens: Vec<Token>, raw: str, id: str, occurrence: Option<RelOccurrence>) {
     let offset = ctx.relation_cursors.get(raw) ?? 0
-    if rel_find_occurrence(ctx, tokens, raw, offset) is .Some(found) {
-        ctx.relation_cursors.insert(raw.clone(), found.full.end)
+    let match_at = if occurrence.is_some() { occurrence } else { rel_find_occurrence(ctx, tokens, raw, offset) }
+    if match_at is .Some(found) {
+        ctx.relation_cursors.insert(raw.clone(), std.num.max(offset, found.full.end))
         add_name_span(mut ctx, id, found.tail)
     }
 }

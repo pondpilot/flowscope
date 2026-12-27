@@ -1,0 +1,66 @@
+namespace flowscope
+
+test "LT01 spaces the boundaries of PostgreSQL dollar quotes without editing the payload" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let code = "LINT_LT_001"
+    for tag in [r"$$", r"$body$"] {
+        let body = "${tag}\r\nBEGIN\r\n    RETURN  a+b; -- keep\r\nEND;\r\n$tag"
+        let sql = "CREATE FUNCTION f() RETURNS int AS  $body  LANGUAGE plpgsql;"
+        let fixed = "CREATE FUNCTION f() RETURNS int AS $body LANGUAGE plpgsql;"
+        let issues = lt_test_rule(sql, "postgres", config, code)
+        assert issues.len() == 2
+        assert issues[0].message == "Expected only single space before quoted literal. Found '  '."
+        assert issues[1].message == "Expected only single space before 'LANGUAGE' keyword. Found '  '."
+        assert lt_fixed(sql, issues) == fixed
+        let result = fix_sql(sql, "postgres", config, FixOptions {})
+        assert result.sql == fixed && !fix_sql(fixed, "postgres", config, FixOptions {}).changed
+    }
+    lt_check_reflow(r"SELECT  $$a  b$$  AS  x", r"SELECT $$a  b$$ AS x", "postgres", config, code)
+}
+
+test "LT01 separates PostgreSQL range type declarations and table option roles from calls" {
+    let code = "LINT_LT_001"
+    let decl = "CREATE TYPE price AS RANGE(SUBTYPE=int)"
+    let range = lt_test_rule(decl, "postgres", .Null, code)
+    assert range.len() == 3
+    assert range[0].message == "Expected single whitespace between 'RANGE' keyword and start bracket '('."
+    assert range[1].message == "Expected single whitespace between word and equals."
+    assert lt_fixed(decl, range) == "CREATE TYPE price AS RANGE (SUBTYPE = int)"
+    lt_check_reflow("SELECT range (x) FROM t", "SELECT range(x) FROM t", "postgres", .Null, code)
+    for (sql, role) in [
+        ("CREATE TABLE t WITH (fillfactor=70) AS SELECT 1", "parameter"),
+        ("CREATE TEMP TABLE t WITH (val=70) AS SELECT 1", "parameter"),
+        ("CREATE UNLOGGED TABLE t WITH (val=70) AS SELECT 1", "parameter"),
+        ("CREATE GLOBAL TEMP TABLE t (x) WITH (val=70) ON COMMIT DROP AS SELECT 1", "parameter"),
+        ("CREATE TABLE t (x int) WITH (fillfactor=70)", "properties naked identifier"),
+        ("CREATE TABLE t (x int PRIMARY KEY WITH (fillfactor=70))", "properties naked identifier"),
+        ("CREATE TABLE t (x int, EXCLUDE USING gist (x idx (opt=70) WITH =))", "properties naked identifier"),
+        ("CREATE INDEX i ON t (x) WITH (fillfactor=70)", "properties naked identifier")
+    ] {
+        let issues = lt_test_rule(sql, "postgres", .Null, code)
+        assert issues.len() == 2
+        assert issues[0].message == "Expected single whitespace between $role and raw comparison operator '='."
+        assert lt_fixed(sql, issues) == sql.replace("=70", " = 70")
+    }
+    let ctas = lt_test_rule("CREATE TABLE t WITH (compress=auto) AS SELECT 1", "postgres", .Null, code)
+    assert ctas.len() == 2
+    assert ctas[1].message == "Expected single whitespace between raw comparison operator '=' and naked identifier."
+}
+
+test "LT01 spaces nested PostGIS shape declarations without changing ordinary calls" {
+    let sql = "CREATE TABLE t (a GEOMETRYCOLLECTIONM(POINTM(2 3 9),LINESTRINGM(1 2 3, 4 5 6)))"
+    let fixed = "CREATE TABLE t (a GEOMETRYCOLLECTIONM (POINTM (2 3 9), LINESTRINGM (1 2 3, 4 5 6)))"
+    let issues = lt_test_rule(sql, "postgres", .Null, "LINT_LT_001")
+    assert issues.len() == 4
+    assert issues[1].message == "Expected single whitespace between 'POINTM' keyword and start bracket '('."
+    assert issues[2].message == "Expected single whitespace between comma ',' and 'LINESTRINGM' keyword."
+    assert lt_fixed(sql, issues) == fixed
+    assert lt_test_rule(fixed, "postgres", .Null, "LINT_LT_001").is_empty()
+    lt_check_reflow("SELECT x::geometry( POINT,4326), CAST(y AS geography( POINTZ )) FROM t",
+        "SELECT x::geometry (POINT, 4326), CAST(y AS geography (POINTZ)) FROM t",
+        "postgres", .Null, "LINT_LT_001")
+    for input in ["SELECT point(1, 2), polygon(x) FROM t", "CREATE TABLE t (x POINT DEFAULT point(1, 2))",
+        "CREATE TABLE t (x INT CHECK (point(1, 2) IS NOT NULL))", "CREATE INDEX i ON t (point(x, y))"] {
+        assert lt_test_rule(input, "postgres", .Null, "LINT_LT_001").is_empty()
+    }
+}

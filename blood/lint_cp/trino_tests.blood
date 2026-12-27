@@ -1,0 +1,63 @@
+namespace flowscope
+
+test "Athena external function signatures leave argument names and Lambda bindings intact" {
+    let sql = "using external function first(input varchar) returns varchar lambda 'Mixed-Name', external function second(id int) returns int lambda 'Fn' select first(name) as label, second(id) from sales"
+    let issues = cp_object_issues(sql, "athena")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("first(", "FIRST(").replace("second(", "SECOND(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar", "VARCHAR").replace(" int", " INT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "using external function first(input varchar) returns varchar lambda 'Mixed-Name', external function second(id int) returns int lambda 'Fn' select first(NAME) as LABEL, second(ID) from SALES"
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "athena")?, "LINT_CP_002") == sql.replace("as label", "as LABEL")
+}
+
+test "Athena prepared statements, properties and partition keys stay separate from data types" {
+    let sql = "prepare report from unload (select id as tag from event) to 's3://bucket/Keep' with (format='CSV', compression='gzip')"
+    let issues = cp_object_issues(sql, "athena")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "PREPARE report FROM UNLOAD (SELECT id AS tag FROM event) TO 's3://bucket/Keep' WITH (format='CSV', compression='gzip')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "prepare REPORT from unload (select ID as TAG from EVENT) to 's3://bucket/Keep' with (format='CSV', compression='gzip')"
+    let change = "alter table events change column area zip int after id"
+    let typed = cp_object_issues(change, "athena")?
+    assert cp_test_fixed(change, typed, "LINT_CP_002") == "alter table EVENTS change column AREA ZIP int after ID"
+    assert cp_test_fixed(change, typed, "LINT_CP_005") == change.replace("int", "INT")
+    let parts = "alter table sales add if not exists partition(year=2023) location 's3://bucket/'"
+    assert cp_test_upper(parts, "athena")? == parts.replace("sales", "SALES").replace("year", "YEAR")
+}
+
+test "Trino and Athena handle LISTAGG overflow and ordinality alias clauses" {
+    let sql = "select listagg(value, ',' on overflow truncate '...' with count) within group (order by value) from t"
+    for dialect in ["athena", "trino"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT listagg(value, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY value) FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("listagg", "LISTAGG")
+    }
+    let ord = "select * from t cross join unnest(t.x) with ordinality u(value, ordinal)"
+    assert cp_test_fixed(ord, cp_test_upper_aliases(ord, "trino")?, "LINT_CP_002") == ord.replace(" u(", " U(")
+}
+
+test "Trino lambda parameters, nested array constructors and JSON options retain their own roles" {
+    let sql = "select filter(array[array[1], array[2]], x -> x[1] > 0)"
+    let issues = cp_object_issues(sql, "trino")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == sql.replace("select", "SELECT").replace("array", "ARRAY")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("x[1]", "X[1]")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("filter", "FILTER")
+    let json = "select json_object('key' : true null on null returning varchar format json encoding utf8)"
+    let options = cp_object_issues(json, "trino")?
+    assert cp_test_fixed(json, options, "LINT_CP_001") ==
+        "SELECT json_object('key' : true NULL ON NULL RETURNING varchar FORMAT JSON ENCODING UTF8)"
+    assert cp_test_fixed(json, options, "LINT_CP_004") == json.replace("true", "TRUE")
+    assert cp_test_fixed(json, options, "LINT_CP_005") == json.replace("varchar", "VARCHAR")
+}
+
+test "Trino separates named procedure parameters from table property names" {
+    let sql = "alter table t execute optimize(file_size_threshold => '10MB') where dt > 1"
+    let issues = cp_object_issues(sql, "trino")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("optimize", "OPTIMIZE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace(" t execute", " T execute").replace("dt", "DT")
+    let properties = "create table t(id int) with (format='ORC')"
+    assert cp_test_upper(properties, "trino")? == "create table T(ID int) with (FORMAT='ORC')"
+    assert cp_test_upper("analyze db.events with (partitions=1)", "trino")? ==
+        "analyze DB.EVENTS with (partitions=1)"
+}

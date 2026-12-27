@@ -1,0 +1,343 @@
+namespace flowscope
+
+// These names occupy DDL slots, even when the same spelling is also a
+// scalar or a table function. ClickHouse 26.12 exposes the lists through
+// system.table_engines, database_engines, dictionary_sources and
+// dictionary_layouts. Omit internal storage for views and table functions.
+priv const CLICKHOUSE_TABLE_ENGINES: [str; 84] = [
+    "MergeTree()",
+    "ReplacingMergeTree([version, [is_deleted]])",
+    "AggregatingMergeTree()",
+    "SummingMergeTree([columns])",
+    "CollapsingMergeTree(sign)",
+    "VersionedCollapsingMergeTree(sign, version)",
+    "CoalescingMergeTree([columns])",
+    "GraphiteMergeTree(config_section)",
+    "ReplicatedMergeTree([zoo_path, replica_name])",
+    "ReplicatedReplacingMergeTree([zoo_path, replica_name, [version, [is_deleted]]])",
+    "ReplicatedAggregatingMergeTree([zoo_path, replica_name])",
+    "ReplicatedSummingMergeTree([zoo_path, replica_name, [columns]])",
+    "ReplicatedCollapsingMergeTree([zoo_path, replica_name,] sign)",
+    "ReplicatedVersionedCollapsingMergeTree([zoo_path, replica_name,] sign, version)",
+    "ReplicatedCoalescingMergeTree([zoo_path, replica_name, [columns]])",
+    "ReplicatedGraphiteMergeTree([zoo_path, replica_name,] config_section)",
+    "Memory",
+    "Log",
+    "TinyLog",
+    "StripeLog",
+    "Null",
+    "Set",
+    "TimeSeries()",
+    "QueryRunner",
+    "Distributed(cluster, database, table, [sharding_key, [policy_name]])",
+    "Merge(database, tables_regexp)",
+    "Join(strictness, join_type, key, ...)",
+    "Alias([database,] table)",
+    "Dictionary(dictionary_name)",
+    "Buffer(database, table, buckets, min_time, max_time, min_rows, max_rows, min_bytes, max_bytes, [flush_time, flush_rows, flush_bytes])",
+    "GenerateRandom([seed, [max_string_length, [max_array_length]]])",
+    "File(format, [path])",
+    "FileLog(path, format)",
+    "EmbeddedRocksDB([ttl, directory, read_only])",
+    "KeeperMap(root_path, [keys_limit])",
+    "Executable(script, format, [input_query, ...])",
+    "ExecutablePool(script, format, [input_query, ...])",
+    "FuzzJSON(template, [seed])",
+    "FuzzQuery(template, [max_query_length, [seed]])",
+    "MySQL(host_port, database, table, user, password, [replace_query, on_duplicate_clause])",
+    "PostgreSQL(host_port, database, table, user, password, [schema, on_conflict])",
+    "MaterializedPostgreSQL(host_port, database, table, user, password)",
+    "SQLite(path, table)",
+    "MSSQL(host_port, database, table, user, password, [schema])",
+    "Oracle(host_port, service, table, user, password, [schema])",
+    "MongoDB(host_port, database, collection, user, password, [options])",
+    "BigQuery(project, dataset, table, [access_token])",
+    "Hive(thrift_uri, database, table)",
+    "JDBC(datasource, database, table)",
+    "ODBC(connection_settings, database, table)",
+    "Redis(host_port, [db_index, [password, [pool_size]]])",
+    "Elasticsearch(url, index, [user, password], [query])",
+    "Remote(addresses, [database, table, user, [password], sharding_key])",
+    "RemoteSecure(addresses, [database, table, user, [password], sharding_key])",
+    "ArrowFlight(host_port, dataset, [user, password])",
+    "Kafka()",
+    "RabbitMQ()",
+    "Pulsar()",
+    "NATS()",
+    "HDFS(uri, [format], [compression])",
+    "URL(url, [format, [compression]])",
+    "S3(url, [access_key_id, secret_access_key], [format], [compression])",
+    "S3Queue(url, [access_key_id, secret_access_key], [format], [compression])",
+    "GCS(url, [access_key_id, secret_access_key], [format], [compression])",
+    "OSS(url, [access_key_id, secret_access_key], [format], [compression])",
+    "COSN(url, [access_key_id, secret_access_key], [format], [compression])",
+    "AzureBlobStorage(connection, container, path, [account, key,] format, [compression])",
+    "AzureQueue(connection, container, path, [account, key,] format, [compression])",
+    "DeltaLake(url, [access_key_id, secret_access_key])",
+    "DeltaLakeS3(url, [access_key_id, secret_access_key])",
+    "DeltaLakeLocal(path)",
+    "DeltaLakeAzure(connection, container, path, [account, key])",
+    "Hudi(url, [access_key_id, secret_access_key])",
+    "Iceberg(url, [access_key_id, secret_access_key])",
+    "IcebergS3(url, [access_key_id, secret_access_key])",
+    "IcebergAzure(connection, container, path)",
+    "IcebergHDFS(uri)",
+    "IcebergLocal(path)",
+    "Paimon(url, [access_key_id, secret_access_key])",
+    "PaimonS3(url, [access_key_id, secret_access_key])",
+    "PaimonAzure(connection, container, path)",
+    "PaimonHDFS(uri)",
+    "PaimonLocal(path)",
+    "YTsaurus(proxy_url, path, oauth_token)",
+]
+
+priv const CLICKHOUSE_DATABASE_ENGINES: [str; 19] = [
+    "Atomic",
+    "Memory",
+    "Replicated(zoo_path, shard_name, replica_name)",
+    "Ordinary",
+    "Dictionary",
+    "MySQL(host_port, database, user, password)",
+    "PostgreSQL(host_port, database, user, password, [schema, use_table_cache])",
+    "MaterializedPostgreSQL(host_port, database, user, password)",
+    "SQLite(path)",
+    "Backup(database, destination)",
+    "Cluster(cluster, database)",
+    "DataLakeCatalog(catalog_url, [user, password])",
+    "Filesystem([path])",
+    "HDFS([root_path])",
+    "Overlay(database[, ...])",
+    "Remote(addresses, database, [user, [password]])",
+    "RemoteSecure(addresses, database, [user, [password]])",
+    "S3([config_or_url, [access_key_id, secret_access_key]])",
+    "URL([base_url])",
+]
+
+priv const CLICKHOUSE_SOURCES: [str; 15] = [
+    "CASSANDRA",
+    "CLICKHOUSE",
+    "EXECUTABLE",
+    "EXECUTABLE_POOL",
+    "FILE",
+    "HTTP",
+    "JDBC",
+    "MONGODB",
+    "MYSQL",
+    "NULL",
+    "ODBC",
+    "POSTGRESQL",
+    "REDIS",
+    "YAMLREGEXPTREE",
+    "YTSAURUS",
+]
+
+priv const CLICKHOUSE_LAYOUTS: [str; 23] = [
+    "CACHE",
+    "COMPLEX_KEY_CACHE",
+    "COMPLEX_KEY_DIRECT",
+    "COMPLEX_KEY_HASHED",
+    "COMPLEX_KEY_HASHED_ARRAY",
+    "COMPLEX_KEY_RANGE_HASHED",
+    "COMPLEX_KEY_SPARSE_HASHED",
+    "COMPLEX_KEY_SSD_CACHE",
+    "DIRECT",
+    "FLAT",
+    "HASHED",
+    "HASHED_ARRAY",
+    "IP_TRIE",
+    "NAIVE_BAYES",
+    "POLYGON",
+    "POLYGON_INDEX_CELL",
+    "POLYGON_INDEX_EACH",
+    "POLYGON_SIMPLE",
+    "RANGE_HASHED",
+    "REGEXP_TREE",
+    "SPARSE_HASHED",
+    "SSD_CACHE",
+    "XGBOOST",
+]
+
+// Lossless codecs from system.codecs. General compressors also work for
+// a TTL recompression rule where the editor has no single column type.
+priv const CLICKHOUSE_CODECS: [str; 12] = [
+    "LZ4", "LZ4HC([level])", "ZSTD([level])", "Default", "NONE",
+    "Delta([bytes])", "DoubleDelta", "T64", "GCD", "Gorilla([bytes])", "FPC([level])", "ALP",
+]
+
+@derive(Copy)
+priv enum ItemCodec { General, Integer, Time, Float, AfterTransform }
+
+@derive(Copy)
+priv enum ItemStorage { Table, Database, Source, Layout, Value, Codec, Compression(ItemCodec) }
+
+// Parse the completed part of this column. In particular, a call named
+// codec inside a default expression or CREATE ... AS SELECT is unrelated.
+priv fn items_clickhouse_codec_column(t: Vec<Token>, kind: u64, at: u64) -> Option<ItemCodec> {
+    if at <= kind + 2 || !t[kind].word("TABLE") { return .None }
+    let p = ValParser { t: t.view_of()[..at], i: kind + 1, dialect: "clickhouse", sql: "" }
+    if (try val_clickhouse_object(mut p, t[0].word("ATTACH"))).is_err() { return .None }
+    if t[at - 1].word("RECOMPRESS") && t[at - 1].depth == 0 {
+        for i in p.i..at - 1 {
+            if t[i].depth != 0 { continue }
+            if t[i].upper is "SELECT" | "WITH" | "SETTINGS" { return .None }
+            if !t[i].word("TTL") || t[i - 1].text == "." { continue }
+            let ttl = ValParser { t: t.view_of()[..at - 1], i: i + 1, dialect: "clickhouse", sql: "" }
+            if (try val_clickhouse_ttl(mut ttl)).is_ok() && ttl.i == at - 1 { return .Some(.General) }
+        }
+        return .None
+    }
+    let alter = t[0].word("ALTER")
+    if !alter && !val_take(mut p, "(") { return .None }
+    let depth: u64 = if alter { 0 } else { 1 }
+    for i in p.i..at {
+        if t[i].depth < depth { return .None }
+        if t[i].depth == depth && t[i].text == "," { p.i = i + 1 }
+    }
+    let modify = false
+    let change_type = false
+    if alter {
+        if val_pair(mut p, "ADD", "COLUMN") { val_if_not_exists(mut p) }
+        else {
+            change_type = val_matches(p, "ALTER")
+            if !val_pair(mut p, "MODIFY", "COLUMN") && !val_pair(mut p, "ALTER", "COLUMN") { return .None }
+            modify = true
+            let _ = val_pair(mut p, "IF", "EXISTS")
+        }
+    }
+    if (try val_clickhouse_column_name(mut p)).is_err() { return .None }
+    if p.i == at && modify { return .Some(.General) }
+    let first = p.i
+    for i in first..at {
+        if t[i].depth == depth && t[i].word("CODEC") && i + 1 < at && t[i + 1].text == "(" { return .None }
+    }
+    if (try val_clickhouse_column_type(mut p, modify, change_type)).is_err() || p.i != at { return .None }
+    if change_type && t[first].word("TYPE") { first += 1 }
+    while first + 2 < at && (t[first].upper is "NULLABLE" | "LOWCARDINALITY") && t[first + 1].text == "(" {
+        first += 2
+    }
+    match val_at(p.t, first) {
+        "INT8" | "INT16" | "INT32" | "INT64" | "UINT8" | "UINT16" | "UINT32" | "UINT64" => .Some(.Integer),
+        "DATE" | "DATE32" | "DATETIME" | "DATETIME64" => .Some(.Time),
+        "FLOAT32" | "FLOAT64" => .Some(.Float),
+        _ => .Some(.General),
+    }
+}
+
+priv fn items_clickhouse_codec(t: Vec<Token>, kind: u64, end: u64, prefix: str) -> Option<ItemStorage> {
+    if items_argument_open(t, end) is .Some(open) && open > kind + 2 && t[open - 1].word("CODEC") {
+        let .Some(column) = items_clickhouse_codec_column(t, kind, open - 1) else { return .None }
+        if end == open + 1 { return .Some(.Compression(column)) }
+        // Follow a transform with a general compressor. Do not treat the
+        // transform's own numeric arguments as new codecs.
+        let p = ValParser { t: t.view_of()[..end], i: open + 1, dialect: "clickhouse", sql: "" }
+        if !(val_key(p) is "DELTA" | "DOUBLEDELTA" | "T64" | "GCD" | "GORILLA" | "FPC" | "ALP") ||
+            (try val_clickhouse_call(mut p)).is_err() || p.i != end - 1 { return .None }
+        return .Some(.Compression(.AfterTransform))
+    }
+    if (prefix.len() >= 2 || t[end - 1].word("RECOMPRESS")) && "CODEC".starts_with(prefix) &&
+        items_clickhouse_codec_column(t, kind, end).is_some() { return .Some(.Codec) }
+    .None
+}
+
+priv fn items_clickhouse_codec_allowed(codec: ItemCodec, name: str) -> bool {
+    match name {
+        "LZ4" | "LZ4HC" | "ZSTD" => true,
+        "NONE" | "Default" => !(codec is .AfterTransform),
+        "Delta" => codec is .Integer | .Time | .Float,
+        "DoubleDelta" => codec is .Integer | .Time,
+        "T64" | "GCD" => codec is .Integer,
+        "Gorilla" | "FPC" | "ALP" => codec is .Float,
+        _ => false,
+    }
+}
+
+// The table name in CREATE TABLE dst AS src can precede ENGINE. A
+// SELECT, a setting or a column named engine cannot introduce storage.
+priv fn items_clickhouse_storage(t: Vec<Token>, end: u64, prefix: str) -> Option<ItemStorage> {
+    if end < 4 || !(t[0].upper is "CREATE" | "ATTACH" | "REPLACE" | "ALTER") { return .None }
+    let kind: u64 = if t[0].word("CREATE") && t[1].word("OR") && t[2].word("REPLACE") { 3 } else { 1 }
+    if t[kind].word("TEMPORARY") { kind += 1 }
+    if kind + 2 >= end { return .None }
+    if t[kind].word("TABLE") && items_clickhouse_codec(t, kind, end, prefix) is .Some(site) { return .Some(site) }
+    if t[0].word("ALTER") { return .None }
+    let open = items_write_open(t, kind + 2, end)
+    if t[kind].word("DICTIONARY") {
+        let .Some(at) = open else { return .None }
+        let source = t[at - 1].word("SOURCE")
+        if at <= kind + 2 || !source && !t[at - 1].word("LAYOUT") || t[at - 2].text == "." { return .None }
+        if end == at + 1 { return .Some(if source { .Source } else { .Layout }) }
+        if end <= at + 2 || t[at + 2].text != "(" { return .None }
+        // A source value can itself be a function. Reuse the provider
+        // grammar so grouped REPLICA and HEADERS keys stay out of scope.
+        let p = ValParser { t: t.view_of()[..end], i: at + 2, dialect: "clickhouse", sql: "" }
+        let value = false
+        if (try val_clickhouse_provider_pairs(mut p, { pos => if pos == end { value = true } })).is_ok() {
+            return .None
+        }
+        return if value { .Some(.Value) } else { .None }
+    }
+    let database = t[kind].word("DATABASE")
+    let view = t[kind].word("MATERIALIZED") && t[kind + 1].word("VIEW")
+    if !database && !view && !t[kind].word("TABLE") { return .None }
+    let stop = end
+    if open is .Some(at) {
+        if !items_value_start(t[end - 1]) { return .None }
+        stop = at - 1
+    }
+    if t[stop - 1].text == "=" { stop -= 1 }
+    if stop <= kind + 2 || !t[stop - 1].word("ENGINE") || t[stop - 1].depth != 0 ||
+        t[stop - 2].text == "." { return .None }
+    let object = ValParser { t: t.view_of()[..stop], i: kind + (if view { 2 } else { 1 }), dialect: "clickhouse", sql: "" }
+    if (try val_clickhouse_object(mut object, t[0].word("ATTACH"), database)).is_err() ||
+        object.i >= stop { return .None }
+    for i in object.i..stop - 1 {
+        if t[i].depth != 0 || t[i - 1].text == "." { continue }
+        // Only TimeSeries can introduce another ENGINE. Resolve the
+        // target through the grammar, including earlier targets and
+        // settings, so a setting named engine cannot open a new slot.
+        if t[i].word("ENGINE") {
+            object.i = i + 1
+            let _ = val_take(mut object, "=")
+            if database || val_key(object) != "TIMESERIES" ||
+                (try val_clickhouse_call(mut object)).is_err() || (try val_settings(mut object)).is_err() {
+                return .None
+            }
+            let target = false
+            if (try val_clickhouse_time_series(mut object, { pos => if pos == stop { target = true } })).is_ok() ||
+                !target { return .None }
+            break
+        }
+        if t[i].upper is "SELECT" | "WITH" | "SETTINGS" ||
+            view && t[i].word("TO") && !t[i + 1].word("INNER") { return .None }
+    }
+    if open.is_some() { return .Some(.Value) }
+    .Some(if database { .Database } else { .Table })
+}
+
+priv fn items_clickhouse_choices(mut entries: Vec<CompletionItem>, site: ItemStorage, prefix: str, call: bool) {
+    let provider = site is .Source | .Layout
+    let codec_clause: [str; 1] = ["CODEC(codec, ...)"]
+    let choices = match site {
+        .Table => CLICKHOUSE_TABLE_ENGINES[..],
+        .Database => CLICKHOUSE_DATABASE_ENGINES[..],
+        .Source => CLICKHOUSE_SOURCES[..],
+        .Layout => CLICKHOUSE_LAYOUTS[..],
+        .Codec => codec_clause[..],
+        .Compression(_) => CLICKHOUSE_CODECS[..],
+        .Value => return,
+    }
+    for signature in choices {
+        let open = signature.find("(") ?? signature.len()
+        let name = signature[..open].clone()
+        if !upper(name).starts_with(prefix) { continue }
+        if site is .Compression(codec) && !items_clickhouse_codec_allowed(codec, name) { continue }
+        let bare = !provider && (open == signature.len() || signature.ends_with("()") ||
+            signature[open..].starts_with("([") && signature.ends_with("])"))
+        let score: i32 = if name is "MergeTree" | "Atomic" | "CLICKHOUSE" | "HASHED" { 100 } else { 0 }
+        entries.push(CompletionItem {
+            label: name.clone(), kind: "function", category: "function", score, clause_specific: true,
+            insert_text: if call || bare { name.clone() } else { "$name(" },
+            detail: .Some(if provider { "$name(...)" } else { signature.clone() }),
+        })
+    }
+}

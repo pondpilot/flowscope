@@ -1,0 +1,103 @@
+namespace flowscope
+
+test "MariaDB packages separate public signatures, private definitions and initialization" {
+    let spec = "CREATE OR REPLACE PACKAGE pkg PROCEDURE p(); FUNCTION f(x INT) RETURNS INT; END"
+    let body = "CREATE PACKAGE BODY pkg DECLARE a,b INT DEFAULT 1; PROCEDURE p() BEGIN SET a=a+1; END; FUNCTION f(x INT) RETURNS INT RETURN x+a; SET b=f(2); END"
+    for sql in [
+        spec.clone(), body.clone(),
+        "CREATE PACKAGE IF NOT EXISTS db.pkg SQL SECURITY INVOKER COMMENT 'public' END",
+        "CREATE DEFINER=u PACKAGE db.pkg PROCEDURE p(OUT y INT) READS SQL DATA; END",
+        "CREATE PACKAGE BODY pkg DECLARE a TYPE OF d.t.a; DECLARE b ROW TYPE OF t; SET a=b.a; END",
+        "CREATE PACKAGE BODY pkg PROCEDURE p(); PROCEDURE p() BEGIN SELECT 1; END; END",
+        "CREATE PACKAGE BODY IF NOT EXISTS pkg DECLARE a ROW(x INT,y TEXT) DEFAULT ROW(1,'text'); END",
+        "CREATE PACKAGE BODY pkg DECLARE ``, n INT DEFAULT 1; END",
+        "CREATE PACKAGE BODY pkg DECLARE n, `` INT; END",
+        "DROP PACKAGE BODY IF EXISTS db.pkg", "DROP PACKAGE IF EXISTS db.pkg",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    let parsed = parse_sql_with_dialect("$spec; $body; SELECT 1", "mariadb")?
+    assert parsed.len() == 3
+    for sql in [
+        "CREATE PACKAGE pkg DECLARE n INT; END", "CREATE PACKAGE pkg FUNCTION f(); END",
+        "CREATE PACKAGE pkg PROCEDURE p() BEGIN END; END", "CREATE PACKAGE pkg PROCEDURE p() END",
+        "CREATE PACKAGE pkg FUNCTION count() RETURNS INT; END", "CREATE PACKAGE pkg LANGUAGE SQL END",
+        "CREATE PACKAGE BODY pkg END", "CREATE OR REPLACE PACKAGE BODY IF NOT EXISTS pkg DECLARE x INT; END",
+        "CREATE PACKAGE BODY pkg SET @x=1; END", "CREATE PACKAGE BODY pkg PROCEDURE p() BEGIN END END",
+        "CREATE PACKAGE BODY pkg PROCEDURE p() BEGIN END; DECLARE x INT; END",
+        "CREATE PACKAGE BODY pkg DECLARE a INT; SET a=1; DECLARE b INT; END",
+        "CREATE PACKAGE BODY pkg DECLARE c CURSOR FOR SELECT 1; END",
+        "CREATE PACKAGE BODY pkg DECLARE n, select INT; END",
+        "CREATE PACKAGE BODY pkg DECLARE x INT DEFAULT; END", "CREATE PACKAGE BODY pkg DECLARE x INT;",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}
+
+test "MySQL routine characteristics can be altered independently of the body" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "ALTER FUNCTION db.select COMMENT 'replacement' LANGUAGE SQL NO SQL",
+            "ALTER PROCEDURE p SQL SECURITY INVOKER MODIFIES SQL DATA",
+            "ALTER PROCEDURE db.p READS SQL DATA SQL SECURITY DEFINER",
+            "ALTER FUNCTION select.fn", "ALTER PROCEDURE p CONTAINS SQL COMMENT 'first' COMMENT 'last'",
+            "CREATE FUNCTION f(a INT) RETURNS INT DETERMINISTIC READS SQL DATA RETURN a",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for sql in [
+            "ALTER FUNCTION select", "ALTER PROCEDURE db.s.p COMMENT 'x'", "ALTER PROCEDURE IF EXISTS p",
+            "ALTER FUNCTION f()", "ALTER FUNCTION f DETERMINISTIC", "ALTER PROCEDURE p NOT DETERMINISTIC",
+            "ALTER PROCEDURE p LANGUAGE C", "ALTER PROCEDURE p SQL SECURITY", "ALTER FUNCTION f READS SQL",
+            "ALTER FUNCTION f COMMENT", "ALTER PROCEDURE p BEGIN SELECT 1; END",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+}
+
+test "Loadable MySQL functions require a result class and a library" {
+    for dialect in ["mysql", "mariadb"] {
+        for result in ["INT", "INT4", "INTEGER", "REAL", "STRING", "DEC", "DECIMAL"] {
+            check_utility("CREATE FUNCTION f RETURNS $result SONAME 'f.so'", dialect)?
+            check_utility("CREATE AGGREGATE FUNCTION IF NOT EXISTS f RETURNS $result SONAME 'f.so'", dialect)?
+        }
+        for sql in [
+            "CREATE FUNCTION db.f RETURNS INTEGER SONAME 'f.so'", "CREATE FUNCTION f RETURNS INTEGER SONAME",
+            "CREATE FUNCTION f RETURNS BIGINT SONAME 'f.so'", "CREATE FUNCTION f RETURNS DECIMAL(2) SONAME 'f.so'",
+            "CREATE DEFINER=u FUNCTION f RETURNS INTEGER SONAME 'f.so'",
+            "CREATE FUNCTION f RETURNS STRING SONAME X'00'", "CREATE AGGREGATE FUNCTION f RETURNS STRING",
+            "CREATE AGGREGATE PROCEDURE p() SELECT 1", "CREATE FUNCTION f() RETURNS INT SONAME 'f.so'",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("CREATE OR REPLACE FUNCTION f RETURNS STRING SONAME 'f.so'", "mariadb")?
+    assert (try parse_sql_with_dialect("CREATE AGGREGATE FUNCTION f(x INT) RETURNS INT RETURN x", "mysql")).is_err()
+}
+
+test "MariaDB sequence options accept integer bounds and precede any engine options" {
+    for sql in [
+        "CREATE TEMPORARY SEQUENCE .s START=2 INCREMENT:=1 CACHE +5 ENGINE=InnoDB",
+        "CREATE SEQUENCE s MINVALUE=-9 MAXVALUE=9 INCREMENT BY -1 NOCYCLE ENGINE=Aria, COMMENT='descending'",
+        "CREATE OR REPLACE SEQUENCE d.select NO MINVALUE NO MAXVALUE NOCACHE",
+        "CREATE SEQUENCE s START WITH 10 NO MINVALUE MINVALUE=1 COLUMN_FORMAT=fixed",
+        "ALTER SEQUENCE IF EXISTS .s RESTART WITH 2 START 3 CACHE=1",
+        "ALTER SEQUENCE s RESTART INCREMENT BY +1", "ALTER SEQUENCE s RESTART:=1 MAXVALUE 9223372036854775807",
+    ] {
+        check_utility(sql, "mariadb")?
+    }
+    for sql in [
+        "CREATE SEQUENCE select", "CREATE SEQUENCE a.b.c", "CREATE SEQUENCE s NO CYCLE", "CREATE SEQUENCE s NO CACHE",
+        "CREATE SEQUENCE s START 1 START 2", "CREATE SEQUENCE s MAXVALUE=1 NOMAXVALUE",
+        "CREATE SEQUENCE s MINVALUE=1 NO MINVALUE", "CREATE SEQUENCE s COLUMN_FORMAT=",
+        "CREATE SEQUENCE s CACHE=1, ENGINE=Aria", "CREATE SEQUENCE s ENGINE=Aria CACHE=1",
+        "CREATE SEQUENCE s RESTART", "CREATE SEQUENCE s MINVALUE ?", "CREATE SEQUENCE s PARTITION BY HASH(n)",
+        "ALTER SEQUENCE s ENGINE=Aria", "ALTER SEQUENCE s", "ALTER SEQUENCE s RESTART WITH",
+        "ALTER SEQUENCE s RESTART 1.5", "ALTER SEQUENCE s CACHE 0x02", "ALTER SEQUENCE s INCREMENT 1e2",
+        "ALTER SEQUENCE s START WITH =2", "ALTER SEQUENCE s START +2147483648", "ALTER SEQUENCE s CACHE 9223372036854775808",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}

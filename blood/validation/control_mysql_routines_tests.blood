@@ -1,0 +1,64 @@
+namespace flowscope
+
+test "MySQL block declarations enforce identifier classes and ordering within each block" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE PROCEDURE p() BEGIN DECLARE e CONDITION FOR SQLSTATE '45000'; DECLARE x INT DEFAULT 1; DECLARE c CURSOR FOR SELECT x; DECLARE EXIT HANDLER FOR e, NOT FOUND SET @caught=1; BEGIN DECLARE x INT; END; END", dialect)?
+        check_utility("BEGIN DECLARE `order`, a INT; DECLARE `continue` CONDITION FOR 1051; DECLARE CONTINUE HANDLER FOR SQLWARNING, SQLEXCEPTION BEGIN SET a=1; END; END", dialect)?
+        for body in ["DECLARE order CHAR", "DECLARE a,select INT", "DECLARE @v INT", "DECLARE x,y CURSOR FOR SELECT 1",
+            "DECLARE add CONDITION FOR SQLSTATE '02000'", "DECLARE EXIT HANDLER FOR add SET @n=1",
+            "DECLARE c CURSOR FOR SELECT 1; DECLARE x INT", "DECLARE CONTINUE HANDLER FOR NOT FOUND SET @n=1; DECLARE c CURSOR FOR SELECT 1",
+            "SELECT 1; DECLARE x INT", "IF x THEN DECLARE y INT; END IF", "DECLARE EXIT HANDLER FOR 0 SET @e=1",
+            "DECLARE e CONDITION FOR SQLSTATE '00000'", "DECLARE e CONDITION FOR SQLSTATE 'abcde'",
+            "DECLARE c CURSOR FOR UPDATE t SET x=1", "DECLARE c CURSOR FOR SELECT x INTO @v FROM t"] {
+            assert (try parse_sql_with_dialect("CREATE PROCEDURE p() BEGIN $body; END", dialect)).is_err()
+        }
+    }
+}
+
+test "MySQL script labels compare the unquoted name and require a nonempty loop or conditional arm" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE PROCEDURE p() `begin`: BEGIN SELECT 1; END `BEGIN`", dialect)?
+        check_utility("CREATE PROCEDURE p() OuterLoop: LOOP LEAVE OuterLoop; END LOOP `outerloop`", dialect)?
+        check_utility("CREATE PROCEDURE p() BEGIN END", dialect)?
+        check_utility("CREATE PROCEDURE p() BEGIN DECLARE x INT; DECLARE `` CURSOR FOR SELECT 1; FETCH `` INTO x; END", dialect)?
+        check_utility("CREATE PROCEDURE p() BEGIN DECLARE `` INT; DECLARE `` CONDITION FOR 1051; DECLARE c CURSOR FOR SELECT 1; DECLARE EXIT HANDLER FOR `` SET @n=1; FETCH c INTO ``; END", dialect)?
+        for body in ["continue: BEGIN SELECT 1; END", "cache: BEGIN SELECT 1; END", "a: BEGIN END b",
+            "label1: BEGIN", "label1: IF 1 THEN SELECT 1; END IF", "LOOP END LOOP", "WHILE 1 DO END WHILE",
+            "REPEAT UNTIL TRUE END REPEAT", "IF 1 THEN END IF", "IF 1 THEN SELECT 1; ELSE END IF",
+            "CASE WHEN 1 THEN END CASE", "CASE WHEN 1 THEN SELECT 1; END"] {
+            assert (try parse_sql_with_dialect("CREATE PROCEDURE p() $body", dialect)).is_err()
+        }
+    }
+    check_utility("CREATE PROCEDURE p() open: BEGIN SELECT 1; END open", "mysql")?
+    check_val_error("CREATE PROCEDURE p() open: BEGIN SELECT 1; END open", "mariadb", "block or loop label")
+    check_val_error("DECLARE EXIT HANDLER FOR system_time SET @n=1", "mariadb", "a handler condition")
+    check_utility("DECLARE EXIT HANDLER FOR 1052, system_time SET @n=1", "mariadb")?
+    check_utility("DECLARE EXIT HANDLER FOR `system_time` SET @n=1", "mariadb")?
+}
+
+test "MariaDB FOR accepts range, named cursor and implicit query forms" {
+    check_utility("CREATE PROCEDURE p(n INT) BEGIN FOR i IN REVERSE 1..n DO FOR j IN 1 .. i DO SELECT i,j; END FOR; END FOR; END", "mariadb")?
+    check_utility("BEGIN NOT ATOMIC DECLARE cur CURSOR(IN n INT) FOR SELECT n AS a; FOR rec IN cur(3) DO SELECT rec.a; END FOR; END", "mariadb")?
+    check_utility("q: FOR rec IN (WITH x AS (SELECT 1 AS a) SELECT a FROM x) DO SELECT rec.a; END FOR q", "mariadb")?
+    check_utility("CREATE PROCEDURE p() BEGIN DECLARE v INT; DECLARE c CURSOR (n INT) FOR SELECT n; OPEN c(1); FETCH NEXT FROM c INTO v; CLOSE c; END", "mariadb")?
+    for sql in ["FOR i IN 1..2 DO SELECT i; END FOR", "OPEN c(1)", "DECLARE c CURSOR(n INT) FOR SELECT n"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["FOR i IN 1 TO 2 DO SELECT 1; END FOR", "FOR i IN 1 DO SELECT 1; END FOR", "FOR i IN SELECT 1 DO SELECT 1; END FOR",
+        "FOR i IN 1.. DO SELECT 1; END FOR", "FOR i IN cur(1,) DO SELECT 1; END FOR", "OPEN c()", "OPEN c(1,)",
+        "DECLARE c CURSOR() FOR SELECT 1", "DECLARE c CURSOR(OUT n INT) FOR SELECT n", "DECLARE c CURSOR(n INT DEFAULT 1) FOR SELECT 1"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for dialect in ["mysql", "mariadb"] {
+        let ranges: Vec<Span> = []
+        for sql in ["FETCH c INTO @x, @y", "DECLARE UNDO HANDLER FOR SQLEXCEPTION SELECT 1", "DECLARE EXIT HANDLER FOR SQLSTATE VALUE '1' SET @x=1"] {
+            let tokens = lex(sql, dialect)
+            assert (try val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges)).is_err()
+            let _ = val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges, true)?
+            assert ranges.len() == 1
+        }
+        for sql in ["FETCH NEXT c INTO x", "FETCH c INTO @x", "FETCH c INTO x,y.z", "OPEN @x", "CLOSE select"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}

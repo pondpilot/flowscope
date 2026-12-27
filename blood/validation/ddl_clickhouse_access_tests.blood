@@ -1,0 +1,147 @@
+namespace flowscope
+
+test "ClickHouse access names accept nonempty literal names and reject empty list elements" {
+    check_utility("CREATE PROFILE ' ', x'ff', b'1'", "clickhouse")?
+    check_utility("CREATE ROLE r IN 'local'", "clickhouse")?
+    check_utility("CREATE USER x'ff' HOST NAME ''", "clickhouse")?
+    check_val_error("CREATE PROFILE ''", "clickhouse", "a non-empty access name")
+    check_val_error("DROP SETTINGS PROFILE p, x''", "clickhouse", "a non-empty access name")
+    check_val_error("ALTER PROFILE p RENAME TO ''", "clickhouse", "a non-empty access name")
+    check_val_error("CREATE ROLE r SETTINGS PROFILE p, ''", "clickhouse", "a non-empty access name")
+    check_val_error("ALTER ROLE r ADD PROFILE ''", "clickhouse", "a non-empty access name")
+    check_val_error("CREATE QUOTA ''", "clickhouse", "a non-empty access name")
+    check_val_error("ALTER QUOTA q RENAME TO ''", "clickhouse", "a non-empty access name")
+    check_val_error("DROP QUOTA q FROM ''", "clickhouse", "a non-empty access name")
+    check_val_error("CREATE ROW POLICY '' ON t", "clickhouse", "a non-empty access name")
+    check_val_error("ALTER ROW POLICY p ON t RENAME TO ''", "clickhouse", "a non-empty access name")
+    check_val_error("CREATE MASKING POLICY '' ON t UPDATE x=1", "clickhouse", "a non-empty access name")
+}
+
+test "ClickHouse row policies separate table sets from named policies and role sets" {
+    check_utility("CREATE ROW POLICY OR REPLACE p ON db.* AS RESTRICTIVE FOR SELECT USING id > 0 WITH CHECK enabled TO ALL EXCEPT guest ON CLUSTER prod", "clickhouse")?
+    check_utility("CREATE POLICY IF NOT EXISTS p, q ON db.t FOR ALL USING 1 TO analyst", "clickhouse")?
+    check_utility("ALTER ROW POLICY p ON db.t, db.u USING NONE TO CURRENT_USER()", "clickhouse")?
+    check_utility("ALTER ROW POLICY p ON db.t RENAME TO p2 AS PERMISSIVE IN local", "clickhouse")?
+    check_utility("DROP POLICY IF EXISTS p ON CLUSTER prod ON db.t FROM local", "clickhouse")?
+    check_utility("DROP ROW POLICY p ON t, q ON u", "clickhouse")?
+    check_val_error("CREATE OR REPLACE ROW POLICY p ON t USING id > 0", "clickhouse", "OR REPLACE after the access object type")
+    check_val_error("CREATE ROW POLICY p ON *.* USING 1", "clickhouse", "a single policy database")
+    check_val_error("CREATE ROW POLICY p, q ON t, u", "clickhouse", "end of statement, found: ,")
+    check_val_error("CREATE ROW POLICY p ON t FOR SELECT", "clickhouse", "USING or WITH CHECK")
+    check_val_error("CREATE ROW POLICY p ON t FOR INSERT WITH CHECK x>0", "clickhouse", "SELECT, found: INSERT")
+    check_val_error("CREATE ROW POLICY p ON t USING (x AS y)", "clickhouse", "an unaliased row filter")
+    check_val_error("CREATE ROW POLICY p ON t USING 1 TO ALL EXCEPT", "clickhouse", "identifier, found: EOF")
+}
+
+test "ClickHouse masking policies require an update on a concrete table" {
+    check_utility("CREATE MASKING POLICY m ON db.t UPDATE a=0, b=lower(b) WHERE id > 0 PRIORITY 42 TO ALL EXCEPT admin", "clickhouse")?
+    check_utility("ALTER MASKING POLICY m ON db.t RENAME TO n PRIORITY 0", "clickhouse")?
+    check_utility("DROP MASKING POLICY IF EXISTS m ON db.t ON CLUSTER prod", "clickhouse")?
+    check_val_error("CREATE MASKING POLICY m ON db.t TO ALL", "clickhouse", "UPDATE in a masking policy")
+    check_val_error("CREATE MASKING POLICY m ON db.* UPDATE a=0", "clickhouse", "a concrete table")
+    check_val_error("CREATE MASKING POLICY m ON t UPDATE a=1 PRIORITY -1", "clickhouse", "a nonnegative Int64 priority")
+    check_val_error("ALTER MASKING POLICY m ON t PRIORITY 9223372036854775808", "clickhouse", "a nonnegative Int64 priority")
+    check_val_error("DROP MASKING POLICY p, q ON t", "clickhouse", "ON, found: ,")
+}
+
+test "ClickHouse account names distinguish parameters, whole strings and host patterns" {
+    check_utility("CREATE USER OR REPLACE {name:Identifier}@'%' ON CLUSTER prod HOST LOCAL, NAME 'example.org' DEFAULT DATABASE db", "clickhouse")?
+    check_utility("CREATE USER 'team@host', ' {p:Identifier}', '{1:Identifier}', '{a b:Identifier}'", "clickhouse")?
+    check_utility("CREATE USER ‘alice’ HOST NAME ‘test.local’", "clickhouse")?
+    check_utility("CREATE USER u ROLE analyst DEFAULT ROLE analyst GRANTEES ANY EXCEPT guest", "clickhouse")?
+    check_utility("ALTER USER IF EXISTS u RENAME TO {v:Identifier} ADD HOST LIKE '%.org' DROP HOST LOCAL", "clickhouse")?
+    check_utility("DROP USER IF EXISTS u, v FROM local ON CLUSTER prod", "clickhouse")?
+    check_val_error("CREATE OR REPLACE USER u", "clickhouse", "OR REPLACE after the access object type")
+    check_val_error("CREATE USER ''", "clickhouse", "a non-empty account name")
+    check_val_error("ALTER USER u RENAME TO ‘’", "clickhouse", "a non-empty account name")
+    check_val_error("CREATE USER '{u:Identifier}@host'", "clickhouse", "an unquoted Identifier parameter")
+    check_val_error("CREATE USER 'u'@'host'", "clickhouse", "end of statement, found: @")
+    check_val_error("CREATE USER u@''", "clickhouse", "a non-empty host pattern")
+    check_val_error("ALTER USER u", "clickhouse", "an ALTER USER change")
+    check_val_error("ALTER USER a, b RENAME TO c", "clickhouse", "an ALTER USER change, found: RENAME")
+    check_val_error("ALTER USER u ADD HOST LIKE", "clickhouse", "string literal, found: EOF")
+}
+
+test "ClickHouse typed authentication methods allow individual validity clauses and grants" {
+    check_utility("CREATE USER u IDENTIFIED BY {password:String} VALID FOR INTERVAL 1 DAY", "clickhouse")?
+    check_utility("CREATE USER u IDENTIFIED WITH sha256_hash BY 'hash' SALT 'salt', ldap SERVER 'directory' VALID UNTIL '2027-01-01'", "clickhouse")?
+    check_utility("CREATE USER u IDENTIFIED WITH ssl_certificate SAN 'example.org', 'example.net'", "clickhouse")?
+    check_utility("ALTER USER u ADD IDENTIFIED WITH http SERVER 'srv' SCHEME 'response'", "clickhouse")?
+    check_utility("ALTER USER u RESET AUTHENTICATION METHODS TO NEW", "clickhouse")?
+    check_utility("ALTER USER u RESET AUTHENTICATION METHODS TO NEW VALID UNTIL '2028-01-01'", "clickhouse")?
+    check_utility("CREATE USER u VALID UNTIL '2029-01-01' IDENTIFIED BY 'x' VALID UNTIL '2027-01-01', BY 'y' VALID FOR INTERVAL 1 DAY", "clickhouse")?
+    check_utility("CREATE USER u IDENTIFIED WITH no_password GRANTS (SELECT, INSERT ON db.t) HOST ANY", "clickhouse")?
+    check_val_error("CREATE USER u IDENTIFIED WITH jwt BY 'x'", "clickhouse", "a ClickHouse authentication method")
+    check_val_error("ALTER USER u ADD IDENTIFIED WITH no_password", "clickhouse", "a ClickHouse authentication method")
+    check_val_error("CREATE USER u IDENTIFIED WITH sha256_password BY unquoted", "clickhouse", "string literal")
+    check_val_error("CREATE USER u IDENTIFIED WITH plaintext_password BY 'x' SALT 's'", "clickhouse", "end of statement, found: SALT")
+    check_val_error("CREATE USER u IDENTIFIED WITH ldap", "clickhouse", "SERVER, found: EOF")
+    check_val_error("CREATE USER u IDENTIFIED WITH ssl_certificate", "clickhouse", "SAN, found: EOF")
+    check_val_error("CREATE USER u VALID UNTIL 1", "clickhouse", "string literal, found: 1")
+    check_val_error("CREATE USER u IDENTIFIED BY 'x' VALID UNTIL 'a' VALID UNTIL 'b'", "clickhouse", "end of statement, found: VALID")
+    check_val_error("ALTER USER u IDENTIFIED BY 'x' HOST ANY VALID UNTIL 'b'", "clickhouse", "end of statement, found: VALID")
+    check_val_error("ALTER USER u RESET AUTHENTICATION METHODS TO", "clickhouse", "NEW, found: EOF")
+}
+
+test "ClickHouse roles and setting profiles parse inheritance, constraints and ordered actions" {
+    check_utility("CREATE ROLE IF NOT EXISTS r, s IN local SETTINGS PROFILE p, q, threads=2 MIN 1 MAX 4 CHANGEABLE_IN_READONLY", "clickhouse")?
+    check_utility("ALTER ROLE r DROP ALL SETTINGS", "clickhouse")?
+    check_utility("CREATE SETTINGS PROFILE p INHERIT base, extra SETTINGS readonly=1 CONST TO ALL", "clickhouse")?
+    check_utility("ALTER PROFILE p DROP SETTING a, ADD PROFILE q, MODIFY SETTING b=1", "clickhouse")?
+    check_utility("DROP SETTINGS PROFILE IF EXISTS p, q FROM local ON CLUSTER prod", "clickhouse")?
+    check_val_error("CREATE ROLE r SETTINGS key", "clickhouse", "a setting value or constraint")
+    check_val_error("CREATE PROFILE p SETTINGS x=foo", "clickhouse", "a setting value")
+    check_val_error("CREATE PROFILE p SETTINGS x=1 MIN", "clickhouse", "a setting value")
+    check_val_error("ALTER USER u ADD SETTINGS x=1, DROP SETTINGS y", "clickhouse", "DROP before additions")
+    check_val_error("ALTER ROLE r MODIFY PROFILE q", "clickhouse", "ADD or DROP for profiles")
+    check_val_error("ALTER ROLE r DROP ALL SETTINGS, x", "clickhouse", "an action after DROP ALL")
+}
+
+test "ClickHouse quota IP keys constrain address masks in either order" {
+    check_utility("CREATE QUOTA OR REPLACE q KEYED BY forwarded_ip_address IPV4_PREFIX_BITS 32 IPV6_PREFIX_BITS 128 TO ALL", "clickhouse")?
+    check_utility("CREATE QUOTA q KEY BY client_key, user_name", "clickhouse")?
+    check_utility("CREATE QUOTA q KEYED BY 'client key or ip address'", "clickhouse")?
+    check_utility("ALTER QUOTA q IPV6_PREFIX_BITS 56 RENAME TO r KEYED BY ip_address", "clickhouse")?
+    check_utility("DROP QUOTA q FROM local ON CLUSTER prod", "clickhouse")?
+    check_val_error("CREATE QUOTA q KEY BY user", "clickhouse", "a quota key")
+    check_val_error("CREATE QUOTA q KEY BY client_key, forwarded_ip_address", "clickhouse", "user_name or ip_address")
+    check_val_error("CREATE QUOTA q KEYED BY ip_address IPV4_PREFIX_BITS 33", "clickhouse", "an IP prefix length from 0 to 32")
+    check_val_error("CREATE QUOTA q KEYED BY ip_address IPV6_PREFIX_BITS 129", "clickhouse", "an IP prefix length from 0 to 128")
+    check_val_error("CREATE QUOTA q KEYED BY ip_address IPV4_PREFIX_BITS 24.9", "clickhouse", "an IP prefix length")
+    check_val_error("CREATE QUOTA q IPV4_PREFIX_BITS 24 KEYED BY user_name", "clickhouse", "an IP key")
+    check_val_error("CREATE QUOTA q NOT KEYED IPV6_PREFIX_BITS 0", "clickhouse", "an IP key")
+}
+
+test "ClickHouse quota intervals separate counters from durations and parse size literals" {
+    check_utility("CREATE QUOTA q FOR RANDOMIZED INTERVAL 1 HOUR MAX queries=10, read_bytes='12Gi', execution_time=0.5, FOR 2 DAYS TRACKING ONLY TO CURRENT_USER", "clickhouse")?
+    check_utility("ALTER QUOTA q FOR 1 MINUTE result rows MAX 3, errors MAX 1, FOR 1 DAY NO LIMITS", "clickhouse")?
+    check_utility("CREATE QUOTA q FOR 1 HOUR MAX SelectedRows=100, S3GetObject 20, MAX query_selects=2", "clickhouse")?
+    check_val_error("CREATE QUOTA q FOR 1 DAY", "clickhouse", "identifier, found: EOF")
+    check_val_error("CREATE QUOTA q FOR 1 PERIOD MAX queries=10", "clickhouse", "a quota interval unit")
+    check_val_error("CREATE QUOTA q FOR 1 DAY errors 1", "clickhouse", "MAX, found: 1")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=", "clickhouse", "a quota number")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors='1.5'", "clickhouse", "an unsigned quota size")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors='1KiB'", "clickhouse", "an unsigned quota size")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors='10000000000000Ti'", "clickhouse", "an unsigned quota size")
+    check_val_error("CREATE QUOTA q FOR 1 DAY NO LIMITS, FOR 2 DAYS TRACKING", "clickhouse", "MAX, found: EOF")
+}
+
+test "ClickHouse quota durations use signed seconds and time limits use unsigned nanoseconds" {
+    check_utility("CREATE QUOTA q FOR -9223372036854775808 SECOND MAX execution_time=18446744073", "clickhouse")?
+    check_utility("CREATE QUOTA q FOR 0x20 DAY MAX EXECUTION TIME=0x1.2p3, errors=0b10", "clickhouse")?
+    check_utility("CREATE QUOTA q FOR 1e30 MILLISECOND MAX execution_time='12Gi'", "clickhouse")?
+    check_utility("CREATE QUOTA q FOR 1 DAY MAX errors=18446744073709551615, queries=-2", "clickhouse")?
+    check_utility("CREATE QUOTA q FOR 1 DAY MAX errors=0xffffffffffffffff, queries=-0x8000000000000000", "clickhouse")?
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=-0x8000000000000001", "clickhouse", "a 64-bit quota counter")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=-1.0", "clickhouse", "a 64-bit quota counter")
+    check_utility("CREATE QUOTA q FOR 1 DAY MAX errors=1.5, execution_time=1.99e9", "clickhouse")?
+    check_val_error("CREATE QUOTA q FOR 1e19 SECOND MAX errors=3", "clickhouse", "a quota duration within Int64 seconds")
+    check_val_error("CREATE QUOTA q FOR -1e12 YEAR MAX errors=3", "clickhouse", "a quota duration within Int64 seconds")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=18446744073709551616", "clickhouse", "a 64-bit quota counter")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=-1.5", "clickhouse", "a 64-bit quota counter")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX errors=1e20", "clickhouse", "a 64-bit quota counter")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX execution_time=-0.01", "clickhouse", "execution time within UInt64 nanoseconds")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX EXECUTION TIME=18446744074", "clickhouse", "execution time within UInt64 nanoseconds")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX execution_time=0x1p35", "clickhouse", "execution time within UInt64 nanoseconds")
+    check_val_error("CREATE QUOTA q FOR 1 DAY MAX execution_time='19G'", "clickhouse", "an unsigned quota size")
+}

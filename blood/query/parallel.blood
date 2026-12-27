@@ -1,0 +1,132 @@
+namespace flowscope
+
+// A nested statement has a fresh SQL scope but its tokens still index
+// the original document. An expression input produces no client result.
+priv fn query_statement_part(t: Vec<Token>, first: u64, end: u64, dialect: str,
+                             input: bool = false) -> ParsedStatement {
+    let tokens = t.slice(first, end)
+    let depth = tokens[0].depth
+    if depth > 0 {
+        for token in mut tokens { token.depth -= depth }
+    }
+    let kind = if input { "SCRIPT_INPUT" } else { val_statement_type(tokens, dialect) }
+    let span = Span { start: t[first].start, end: t[end - 1].end }
+    ParsedStatement { tokens, kind, span, dialect: dialect.clone() }
+}
+
+// ClickHouse combines complete statements at one level. Reuse the
+// statement grammar so strings, aliases and an EXPLAIN AST containing
+// its own PARALLEL WITH cannot split the enclosing statement.
+priv fn query_compound_parts(t: Vec<Token>, dialect: str) -> Vec<ParsedStatement> {
+    if dialect == "bigquery" { return query_bigquery_parts(t) }
+    if dialect == "oracle" { return query_oracle_open_parts(t) }
+    if dialect == "mariadb" { return query_mariadb_parts(t) }
+    if dialect != "clickhouse" || t.len() < 4 || !(t.any { token =>
+        token.depth == 0 && token.word("PARALLEL")
+    }) { return [] }
+    let p = ValParser { t: t.view_of(), dialect, sql: "", level: 1 }
+    let parts: Vec<ParsedStatement> = []
+    loop {
+        let first = p.i
+        if (try val_statement_body(mut p)).is_err() || p.i <= first { return [] }
+        if first == 0 && p.i == t.len() { return [] }
+        parts.push(query_statement_part(t, first, p.i, dialect))
+        if p.i == t.len() { return move parts }
+        if !val_pair(mut p, "PARALLEL", "WITH") { return [] }
+    }
+}
+
+// All operands see the same producer history and schema. Defer the small
+// list of changes instead of copying the entire metadata catalog per query.
+priv enum ParallelUpdate {
+    Produce(str, str)
+    Define(ResolvedSchemaTable, str, Option<Span>)
+    Drop(Vec<Token>)
+}
+
+priv fn parallel_apply(mut ctx: Context, move updates: Vec<ParallelUpdate>) {
+    for update in move updates {
+        match move update {
+            .Produce(name, kind) => record_produced(mut ctx, name, kind),
+            .Define(table, kind, span) => {
+                let before = ctx.issues.len()
+                schema_register_as(mut ctx.reg, table, false, kind, mut ctx.issues)
+                if ctx.issues.len() > before { ctx.issues[before].span = span }
+            },
+            .Drop(tokens) => dml_drop(mut ctx, tokens),
+        }
+    }
+    register_sources(mut ctx)
+}
+
+// A diagnostic text search must stay within its own operand. Token spans
+// already refer to the original document, even following multibyte text.
+priv fn compound_source(ctx: Context, span: Span) -> str {
+    let base = ctx.diagnostic_offset
+    if span.start < base || span.end > base + ctx.diagnostic_sql.len() { return "" }
+    ctx.diagnostic_sql[span.start - base..span.end - base].clone()
+}
+
+// Nested statements have separate SQL scopes. A script can use an
+// earlier definition, while PARALLEL WITH applies all catalog changes
+// together after the last branch.
+priv fn analyze_compound(mut ctx: Context, t: Vec<Token>, move parts: Vec<ParsedStatement>) {
+    let parallel = ctx.reg.dialect == "clickhouse"
+    let conditional = ctx.reg.dialect == "bigquery" && query_bigquery_conditional(t)
+    if conditional || (ctx.reg.dialect == "oracle" && parts.any { part => part.kind == "CONDITIONAL_INPUT" }) {
+        ctx.issues.push(Issue {
+            severity: "info", code: "APPROXIMATE_LINEAGE", statement_index: .Some(ctx.index)
+            message: "Script lineage includes possible statements across branches and loops"
+        })
+    }
+    let updates: Vec<ParallelUpdate> = []
+    for part in move parts {
+        let approximate = conditional || part.kind == "CONDITIONAL_INPUT"
+        if part.kind == "CONDITIONAL_INPUT" { part.kind = "SCRIPT_INPUT" }
+        let first = query_after_hint(part.tokens, 0, part.tokens.len(), part.dialect)
+        if part.kind == "UNKNOWN" && (parallel || val_at(part.tokens.view_of(), first) != "EXPORT") {
+            ctx.issues.push(Issue {
+                severity: "warning", code: "UNSUPPORTED_SYNTAX", statement_index: .Some(ctx.index)
+                message: "Statement type not fully supported for lineage analysis", span: .Some(part.span)
+            })
+            continue
+        }
+        if parallel && part.kind == "DROP" { updates.push(.Drop(move part.tokens)); continue }
+        let diagnostic_sql = compound_source(ctx, part.span)
+        let branch = Context {
+            reg: move ctx.reg, tracker: move ctx.tracker, requested_dialect: ctx.requested_dialect.clone()
+            index: ctx.index, column_lineage: ctx.column_lineage, next_scope_id: ctx.next_scope_id
+            diagnostic_sql, diagnostic_offset: part.span.start, part_start: .Some(part.span.start)
+        }
+        let meta = StatementMeta { statement_index: ctx.index, statement_type: part.kind, span: .Some(part.span) }
+        let stmt = PreparedStatement { meta, tokens: move part.tokens, grammar: part.dialect }
+        analyze_statement(mut branch, stmt, false)
+        ctx.reg = move branch.reg
+        ctx.tracker = move branch.tracker
+        ctx.next_scope_id = branch.next_scope_id
+        updates.append_move(move branch.parallel_updates)
+        // Resolve local names before combining implied columns. A CTE in
+        // another branch may have the same name as this physical table.
+        for column in move branch.implied_columns {
+            if !branch.ctes.contains(column.table) && !branch.subquery_aliases.contains(column.table) {
+                ctx.implied_columns.push(move column)
+            }
+        }
+        for key in move branch.foreign_keys.keys() {
+            if branch.foreign_keys.remove(key) is .Some(fk) { ctx.foreign_keys.insert(move key, move fk) }
+        }
+        for node in move branch.nodes {
+            if ctx.node_index.lookup(node.id) is .Some(i) { graph_merge_node(mut ctx.nodes[i], node) }
+            else { let _ = add_node(mut ctx, move node) }
+        }
+        for edge in move branch.edges {
+            if approximate && (edge.edge_type is "data_flow" | "derivation") { edge.approximate = .Some(true) }
+            add_edge(mut ctx, move edge)
+        }
+        for key in branch.joins.keys_view() {
+            if branch.joins.lookup(key) is .Some(kind) { ctx.joins.insert(key.clone(), kind) }
+        }
+        ctx.issues.append_move(move branch.issues)
+    }
+    if parallel { parallel_apply(mut ctx, move updates) } else { register_sources(mut ctx) }
+}

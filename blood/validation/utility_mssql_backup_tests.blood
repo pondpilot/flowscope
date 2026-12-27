@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "T-SQL backups and restores keep files, devices and options distinct" {
+    let restore = "RESTORE DATABASE mydb FROM DISK='backup.bak' WITH NO_TRUNCATE, NORECOVERY"
+    assert (try parse_sql_with_dialect(restore, "mssql")).is_err()
+    assert !fix_errors(lint_source(restore, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "BACKUP DATABASE d FILE='f', FILEGROUP=(@a,N'b') TO TAPE=@path WITH RESTART, STATS=@pct",
+            "BACKUP DATABASE d TO DISK, DISK=@path MIRROR TO @dev WITH BUFFERCOUNT=@n, MAXTRANSFERSIZE=@size",
+            "BACKUP LOG @db WITH TRUNCATE_ONLY", "RESTORE LOG d WITH KEEP_TEMPORAL_RETENTION",
+            "RESTORE DATABASE d FROM @dev WITH FILESTREAM(DIRECTORY_NAME=NULL)",
+            "RESTORE DATABASE d FROM d1 WITH STOPATMARK='m', STOPBEFOREMARK='m2' AFTER @somedate",
+            "RESTORE VERIFYONLY FROM d WITH FILE=@position, LOADHISTORY",
+            "RESTORE DATABASE d WITH RECOVERY, KEEP_REPLICATION"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "BACKUP DATABASE 'db' TO disk1", "BACKUP DATABASE d FILEGROUP=() TO disk1",
+            "BACKUP DATABASE d FILE=(1,2) TO disk1", "BACKUP DATABASE d TO 'logical'",
+            "BACKUP DATABASE d TO DISK='t' WITH BUFFERCOUNT=1.2", "BACKUP LOG db FILE='f' TO t",
+            "RESTORE DATABASE d PAGE=('x','y') FROM d", "RESTORE DATABASE d FROM dev WITH STOPATMARK=2",
+            "RESTORE LOG d FROM dev WITH STOPBEFOREMARK='m' AFTER", "RESTORE DATABASE d WITH FILESTREAM()",
+            "RESTORE VERIFYONLY", "RESTORE LOG d WITH FILE='1'"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "SQL Server backup validates device, filegroup and media options" {
+    check_utility("BACKUP DATABASE @db FILEGROUP='fg' TO DISK=@path, DISK=N'backup2' MIRROR TO TAPE='tape1', TAPE='tape2' WITH FORMAT, CHECKSUM, STATS=5", "mssql")?
+    check_utility("BACKUP DATABASE db TO URL='https://store/db.bak' WITH COMPRESSION (ALGORITHM=ZSTD, LEVEL=HIGH), ENCRYPTION (ALGORITHM=AES_256, SERVER CERTIFICATE=backupcert)", "mssql")?
+    check_utility("BACKUP LOG db TO device WITH NORECOVERY, NO_TRUNCATE, EXPIREDATE='2027-01-01'", "fabric")?
+    check_val_error("BACKUP DATABASE TO DISK='a'", "mssql", "database name, found: TO")
+    check_val_error("BACKUP DATABASE db FROM DISK='a'", "mssql", "TO, found: FROM")
+    check_val_error("BACKUP DATABASE db TO DISK=42", "mssql", "string or variable, found: 42")
+    check_val_error("BACKUP DATABASE db TO DISK='a' WITH REPLACE", "mssql", "backup or restore option, found: REPLACE")
+    check_val_error("BACKUP DATABASE db TO device WITH COMPRESSION (ALGORITHM=no)", "mssql", "compression algorithm, found: no")
+    check_val_error("BACKUP DATABASE db TO device", "postgres", "an SQL statement, found: BACKUP")
+}
+
+test "SQL Server restore leaves following statements outside the device list" {
+    let sql = "BACKUP DATABASE db TO device\nRESTORE DATABASE db FROM device WITH MOVE 'old' TO @new, REPLACE, STATS\nSELECT 1"
+    assert parse_sql_with_dialect(sql, "mssql")?.len() == 3
+    check_utility("RESTORE VERIFYONLY FROM DISK='a' WITH FILE=1, CHECKSUM; RESTORE DATABASE db WITH RECOVERY", "mssql")?
+    check_utility("RESTORE DATABASE db PAGE='2:142' FROM TAPE='backup' WITH NORECOVERY; RESTORE LOG db FROM @dev WITH STOPAT='2026-12-25'", "mssql")?
+    check_val_error("RESTORE LOG db FROM WITH NORECOVERY", "mssql", "backup device, found: WITH")
+    check_val_error("RESTORE VERIFYONLY WITH RECOVERY", "mssql", "FROM, found: WITH")
+    check_val_error("RESTORE DATABASE db FROM d WITH MOVE 'x'", "mssql", "TO, found: EOF")
+    check_val_error("RESTORE DATABASE db FROM d WITH COPY_ONLY", "mssql", "backup or restore option, found: COPY_ONLY")
+    check_val_error("RESTORE DATABASE db FROM d WITH STATS = foo", "mssql", "literal int, found: foo")
+}

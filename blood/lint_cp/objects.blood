@@ -1,0 +1,181 @@
+namespace flowscope
+
+// The same spelling can denote an object name, a keyword or a data type.
+// Resolve the role in the statement that owns the declaration. A compound
+// PL/SQL body may itself contain many statement delimiters.
+priv fn cp_statement_context(t: [Token], spans: [Span], dialect: str, mut words: Map<u64, CpWord>) {
+    if dialect == "generic" { return }
+    let bit = rf_dialect_bit(dialect)
+    let cursor: u64 = 0
+    for span in spans {
+        cursor = lint_seek(t, span.start, cursor)
+        let first = cursor
+        while cursor < t.len() && t[cursor].end <= span.end { cursor += 1 }
+        if first == cursor { continue }
+        let stmt = t[first..cursor]
+        cp_query_value_names(stmt, dialect, mut words)
+        if !(dialect is "oracle" | "exasol") {
+            if dialect == "trino" && stmt[0].word("EXPLAIN") && stmt.len() > 1 {
+                let body: u64 = 1
+                if stmt[1].text == "(" { body = cp_group_end(stmt, 1) }
+                else if stmt[1].word("ANALYZE") { body = if val_at(stmt, 2) == "VERBOSE" { 3 } else { 2 } }
+                cp_mark_words(stmt[..body], .Keyword, mut words)
+                if body >= stmt.len() { continue }
+                stmt = stmt[body..]
+                cp_query_names(stmt, dialect, mut words)
+            }
+            if dialect_family(dialect) == "databricks" && stmt[0].word("EXPLAIN") && stmt.len() > 1 {
+                let start: u64 = if stmt[1].upper is "EXTENDED" | "FORMATTED" | "CODEGEN" | "COST" { 2 } else { 1 }
+                cp_mark_words(stmt[..start], .Keyword, mut words)
+                if start >= stmt.len() { continue }
+                stmt = stmt[start..]
+                if stmt[0].upper is "SELECT" | "WITH" | "VALUES" | "FROM" { cp_query_names(stmt, dialect, mut words) }
+            }
+            cp_shared_statement(stmt, dialect, bit, mut words)
+            cp_select_arguments(stmt, dialect, mut words)
+            continue
+        }
+        if dialect == "oracle" && val_client_start(stmt, 0, dialect) {
+            cp_sqlplus(stmt, mut words)
+            continue
+        }
+        match stmt[0].upper {
+            "CREATE" | "ALTER" | "DROP" => cp_object_words(stmt, dialect, mut words),
+            "DECLARE" | "BEGIN" | "PROCEDURE" | "FUNCTION" if dialect == "oracle" =>
+                cp_oracle_declaration(stmt, "", mut words),
+            "GRANT" | "REVOKE" => cp_privileges(stmt, dialect, mut words),
+            "COMMENT" => cp_object_comment(stmt, mut words),
+            "SELECT" | "WITH" | "UPDATE" | "DELETE" | "INSERT" | "MERGE" | "VALUES" | "EXPLAIN" =>
+                cp_dialect_query(stmt, dialect, mut words),
+            "COMMIT" | "ROLLBACK" => words.insert(stmt[0].start, .Keyword),
+            _ if dialect == "exasol" => cp_exasol_command(stmt, mut words),
+            _ => (),
+        }
+        cp_select_arguments(stmt, dialect, mut words)
+    }
+    if dialect_family(dialect) == "databricks" { cp_spark_references(t, dialect, mut words) }
+}
+
+priv fn cp_mark_words(t: [Token], role: CpWord, mut words: Map<u64, CpWord>) {
+    for token in t {
+        if token.kind == "word" { words.insert(token.start, role) }
+    }
+}
+
+priv fn cp_object_name(t: [Token], start: u64, role: CpWord, mut words: Map<u64, CpWord>) -> u64 {
+    if start >= t.len() || !t[start].ident() { return start }
+    let end = cp_path_end(t, start)
+    // A qualified function is case-sensitive. Its qualifier isn't an
+    // independently editable identifier either.
+    let kind: CpWord = if role == .Function && end > start + 1 { .Protected } else { role }
+    cp_mark_words(t[start..end], kind, mut words)
+    end
+}
+
+priv fn cp_name_list(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let i = start
+    while i < t.len() && t[i].ident() {
+        i = cp_object_name(t, i, .Identifier, mut words)
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+    i
+}
+
+priv fn cp_object_words(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { sql: "", t, dialect, i: 1 }
+    let create = t[0].word("CREATE")
+    let alter = t[0].word("ALTER")
+    if create && (try val_create_prefix(mut p)).is_err() { return }
+    let language = p.i
+    if dialect == "exasol" {
+        if val_next(p) == "SCRIPT" || (val_at(t, p.i + 2) == "SCRIPT" &&
+            (val_next(p) is "SCALAR" | "SET" | "ADAPTER")) {
+            if val_next(p) != "SCRIPT" { p.i += 1 }
+            p.i += 1
+        } else {
+            let _ = val_take(mut p, "FORCE")
+            let _ = val_take(mut p, "VIRTUAL")
+        }
+    } else {
+        let _ = val_take(mut p, "SHARED")
+        let _ = val_take(mut p, "PUBLIC")
+        let _ = val_take(mut p, "BITMAP")
+    }
+    if p.i >= t.len() { return }
+    let object = p.i
+    let kind = t[object].upper
+    if !(kind is "DATABASE" | "TABLE" | "VIEW" | "SCRIPT" | "SEQUENCE" | "INDEX" | "TYPE" |
+        "PACKAGE" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "USER" | "ROLE" | "SCHEMA" |
+        "SYNONYM" | "CONNECTION" | "CONSUMER" | "SYSTEM" | "SESSION" | "CLUSTER" | "PROFILE") { return }
+    p.i += 1
+    if kind == "DATABASE" {
+        if !val_take(mut p, "LINK") { return }
+    } else if kind == "CONSUMER" { let _ = val_take(mut p, "GROUP") }
+    else if kind is "TYPE" | "PACKAGE" { let _ = val_take(mut p, "BODY") }
+    if create { val_if_not_exists(mut p) } else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    if kind == "SCRIPT" && language < object && !(t[language].upper is
+        "LUA" | "R" | "JAVA" | "PYTHON" | "SET" | "SCALAR" | "ADAPTER") {
+        words.insert(t[language].start, .Identifier)
+    }
+    if kind is "SYSTEM" | "SESSION" {
+        if dialect == "exasol" && val_take(mut p, "SET") && p.i < t.len() {
+            words.insert(t[p.i].start, .Protected)
+        } else if dialect == "oracle" { cp_oracle_session(t[p.i..], mut words) }
+        return
+    }
+    let function = if dialect == "oracle" {
+        (kind is "FUNCTION" | "PROCEDURE") || (alter && kind == "TRIGGER")
+    } else { !create && kind == "FUNCTION" }
+    let start = cp_object_name(t, p.i, if function { .Function } else { .Identifier }, mut words)
+    if start >= t.len() { return }
+    let tail = t[start..]
+    if t[0].word("DROP") || kind == "SEQUENCE" || kind == "CONSUMER" {
+        cp_mark_words(tail, .Keyword, mut words)
+    } else if kind == "SCRIPT" {
+        let udf = object > 1 && (t[object - 1].upper is "SCALAR" | "SET")
+        cp_script_header(tail, udf, mut words)
+    } else if dialect == "exasol" && create && kind == "FUNCTION" {
+        cp_exasol_function(tail, mut words)
+    } else if dialect == "oracle" && create && kind == "INDEX" {
+        cp_oracle_index(tail, mut words)
+    } else if kind is "TABLE" | "VIEW" {
+        cp_table_declaration(tail, dialect, alter, kind == "VIEW", mut words)
+    } else if dialect == "oracle" && create && (kind is "TYPE" | "PACKAGE" | "FUNCTION" | "PROCEDURE" | "TRIGGER") {
+        cp_oracle_declaration(tail, kind, mut words)
+    } else if (kind is "USER" | "ROLE" | "CONNECTION" | "DATABASE" | "SCHEMA" | "SYNONYM") ||
+        (alter && (kind is "INDEX" | "FUNCTION" | "PROCEDURE" | "PACKAGE" | "TRIGGER")) {
+        cp_object_options(tail, dialect, kind, create, mut words)
+    }
+}
+
+// Account names and schema properties can use keyword spellings. Their
+// introducers, not a global reserved-word list, identify those slots.
+priv fn cp_object_options(t: [Token], dialect: str, kind: str, create: bool, mut words: Map<u64, CpWord>) {
+    let i: u64 = 0
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" { continue }
+        let key = t[at].upper
+        let prev = if at > 0 { t[at - 1].upper } else { "" }
+        if (key is "K" | "M" | "G" | "T" | "P" | "E") && at > 0 && t[at - 1].kind == "number" {
+            words.insert(t[at].start, .Protected)
+        } else if dialect == "exasol" && kind == "SCHEMA" && prev == "=" && (key is "TRUE" | "FALSE" | "NULL") {
+            words.insert(t[at].start, .Ordinary)
+        } else if dialect == "exasol" && kind == "SCHEMA" && key != "RAW_SIZE_LIMIT" &&
+            val_at(t, cp_path_end(t, at)) == "=" {
+            i = cp_object_name(t, at, if create { .Protected } else { .Identifier }, mut words)
+        } else if (prev is "TABLESPACE" | "COLLATION" | "FOR" | "OWNER" | "ON" | "TABLES" | "," | "USING") ||
+            (prev == "PROFILE" && key != "DEFAULT") || (prev == "TO" && key != "CURRENT_USER") ||
+            (prev == "WITH" && kind == "DATABASE") || (prev == "BY" && at >= 2 &&
+                !(dialect == "exasol" && (key is "KERBEROS" | "OPENID")) &&
+                (t[at - 2].upper is "IDENTIFIED" | "AUTHENTICATED")) ||
+            (prev == "=" && dialect == "exasol" && key != "NULL") || prev == "@" {
+            i = cp_object_name(t, at, if kind == "TRIGGER" { .Function } else { .Identifier }, mut words)
+        } else {
+            words.insert(t[at].start, .Keyword)
+        }
+    }
+}

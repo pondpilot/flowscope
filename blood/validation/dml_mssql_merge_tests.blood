@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "T-SQL MERGE parses joined sources separately from the match predicate" {
+    for dialect in ["mssql", "fabric"] {
+        let tail = "ON t.id=s.id WHEN MATCHED THEN UPDATE SET t.v=s.v OUTPUT inserted.v;"
+        for source in [
+            "src s INNER JOIN map m ON m.id=s.id",
+            "src s LEFT OUTER HASH JOIN b ON b.k=s.k JOIN c ON c.k=b.k",
+            "src s CROSS JOIN b", "src s CROSS APPLY dbo.f(s.id) f",
+            "src s CROSS JOIN (x JOIN y ON y.k=x.k)", "(SELECT * FROM src) s FULL JOIN b ON b.id=s.id"
+        ] { check_val_accept("MERGE INTO t USING $source $tail", dialect) }
+        check_val_accept("MERGE t USING s USING (NOLOCK) ON t.k=s.k WHEN MATCHED THEN DELETE;", dialect)
+        check_val_accept("MERGE t USING s USING ON t.k=s.k WHEN MATCHED THEN DELETE;", dialect)
+        for sql in [
+            "MERGE t USING s JOIN r ON s.k=r.k WHEN MATCHED THEN DELETE;",
+            "MERGE t USING s, b $tail", "MERGE t USING s JOIN b $tail",
+            "MERGE t USING (DELETE src OUTPUT deleted.id) s $tail",
+            "UPDATE t SET v=s.v FROM (UPDATE src SET v=1 OUTPUT inserted.v) s",
+            "DELETE t FROM t JOIN (DELETE src OUTPUT deleted.id) s ON t.id=s.id"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL MERGE permits indexed targets and a single alias after hints" {
+    for dialect in ["mssql", "fabric"] {
+        let tail = "USING s ON t.k=s.k WHEN MATCHED THEN DELETE;"
+        for target in [
+            "dbo.t WITH (INDEX(ix), ROWLOCK) AS t", "dst WITH (FORCESEEK(ix(k))) t",
+            "dbo.f(1, (SELECT n FROM limits)) AS t", "dbo.f(@id)", "@t AS t", "dst output",
+            "OPENQUERY(s,'cmd') q AS t", "OPENROWSET(BULK 'f', SINGLE_CLOB) q(k) AS t"
+        ] { check_val_accept("MERGE INTO $target $tail", dialect) }
+        for target in [
+            "(SELECT k FROM dst) t", "(a JOIN b ON a.id=b.id)", "dbo.f(k)", "t TABLESAMPLE (1)",
+            "dst AS t WITH (ROWLOCK)", "dst WITH (ROWLOCK) AS t(x)", "dst WITH (1)",
+            "dst (HOLDLOCK) AS t", "dst FOR SYSTEM_TIME ALL", "dst WITH (INDEX())"
+        ] { assert (try parse_sql_with_dialect("MERGE INTO $target $tail", dialect)).is_err() }
+    }
+}
+
+test "T-SQL MERGE insert lists allow system columns and unqualified names" {
+    for dialect in ["mssql", "fabric"] {
+        let head = "MERGE t USING s ON t.k=s.k WHEN NOT MATCHED BY TARGET THEN INSERT"
+        for name in ["id", "[t.id]", "[DEFAULT]", "[@id]", r"$node_id", r"$action", r"$rowguid"] {
+            check_val_accept("$head ($name) VALUES (s.k);", dialect)
+        }
+        for name in ["t.id", ".id", "DEFAULT", "@id", r"$unknown", "[]", "id,"] {
+            assert (try parse_sql_with_dialect("$head ($name) VALUES (s.k);", dialect)).is_err()
+        }
+    }
+}

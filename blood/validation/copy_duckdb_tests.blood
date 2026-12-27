@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "DuckDB COPY accepts dynamic file names and typed CSV and parquet options" {
+    check_utility("COPY t FROM 'in' (DELIMITER '||', FORCE_NOT_NULL x, NULLSTR ['','none','nil'], QUOTE '', SAMPLE_SIZE -1)", "duckdb")?
+    check_utility("COPY t TO foo.csv.gz (COMPRESSION ['gzip'], HEADER)", "duckdb")?
+    check_utility("COPY t TO (getvariable('output')) (PARTITION BY (a,b), ORDER BY (lower(x) DESC NULLS LAST, a), PARTITION_PATH coalesce(a, 'none'))", "duckdb")?
+    check_utility("COPY t TO 'd' (PARTITION BY *, WRITE_EMPTY_FILE false, RETURN_COLUMN_TYPES)", "duckdb")?
+    check_utility(r"PREPARE p AS COPY t TO $1 (DELIMITER ?, HEADER $2, ROW_GROUP_SIZE 100_000, ENCRYPTION_CONFIG {footer_key: 'k'})", "duckdb")?
+    check_val_error("COPY (SELECT 1) FROM 'input'", "duckdb", "TO, found: FROM")
+    check_val_error("COPY t TO 'a' (HEADER, header false)", "duckdb", "distinct COPY option, found: header")
+    check_val_error("COPY t TO 'a' (PARTITIONED BY x, PARTITION_BY y)", "duckdb", "distinct COPY option")
+    check_val_error("COPY t TO 'a' (ORDER BY (x DESC NULLS))", "duckdb", "), found: NULLS")
+    check_val_error("COPY t TO 'a' (PARTITION BY (x DESC))", "duckdb", "), found: DESC")
+    check_val_error("COPY t TO 'a' (PARTITION_PATH (x,y))", "duckdb", "), found: ,")
+    check_val_error("COPY t TO 'a' (NULLSTR ['a', 42])", "duckdb", "string literal, found: 42")
+    check_val_error("COPY t TO 'a' (FORMAT parquet) CSV", "duckdb", "end of statement, found: CSV")
+    check_val_error("COPY t TO 'a' (HEADER, UNKNOWN true)", "duckdb", "option, found: UNKNOWN")
+    check_val_error("COPY t TO (getvariable('output'))", "postgres", "string literal, found: (")
+    check_val_error("COPY t TO 'a' (DELIMITER '||')", "postgres", "Expect a char")
+}
+
+test "DuckDB COPY binds split file and option parameters in the prepared query's mode" {
+    check_utility(r"PREPARE q AS COPY (SELECT $ name) TO $ /*c*/ out (FORMAT CSV, HEADER $ opt)", "duckdb")?
+    check_utility(r"COPY t FROM ? /*c*/ 2 (DELIMITER $ 1, HEADER ? 3)", "duckdb")?
+    check_val_error(r#"PREPARE q AS COPY (SELECT $ 1) TO $ /*c*/ "out""#, "duckdb", "Cannot mix named and positional parameters")
+    check_val_error(r"PREPARE q AS COPY t TO $ 1 (HEADER $ flag)", "duckdb", "Cannot mix named and positional parameters")
+    for path in ["$ 0", "$ 1.2", "? /*c*/ 0", "# 1", "$ (FORMAT CSV)"] {
+        assert (try parse_sql_with_dialect("COPY t TO $path", "duckdb")).is_err()
+    }
+}
+
+test "DuckDB COPY and EXPORT legacy options require complete values and lists" {
+    check_utility("COPY t TO 'dir' PARTITIONED BY (a,b), HEADER", "duckdb")?
+    check_utility("COPY t FROM 's' USING DELIMITERS '||' CSV QUOTE '*' ESCAPE '!'", "duckdb")?
+    check_utility("EXPORT DATABASE db TO 'folder' CSV QUOTE '*' FORCE QUOTE *", "duckdb")?
+    check_utility("EXPORT DATABASE 'dir' DELIMITER AS '|' HEADER", "duckdb")?
+    check_val_error("COPY t TO 'a' USING DELIMITERS", "duckdb", "string literal, found: EOF")
+    check_val_error("COPY t TO 'a' CSV FORCE QUOTE", "duckdb", "identifier, found: EOF")
+    check_val_error("COPY t TO 'a' WITH", "duckdb", "COPY option, found: EOF")
+    check_val_error("COPY t TO 'a' CSV HEADER,", "duckdb", "COPY option, found: EOF")
+    check_val_error("EXPORT DATABASE 'a' (FORMAT parquet, FORMAT csv)", "duckdb", "distinct COPY option")
+    check_val_error("EXPORT DATABASE 'a' (FORMAT lower('csv'))", "duckdb", "), found: (")
+}
+
+test "DuckDB COPY sizes and column options bind parameters and scalar expressions" {
+    check_utility(r"PREPARE q AS COPY t TO $ file (FILE_SIZE_BYTES $ /*c*/ size, FORCE_QUOTE (a, $ col))", "duckdb")?
+    check_utility(r"PREPARE q AS COPY t TO 'out' (FORMAT parquet, ROW_GROUP_SIZE_BYTES $ 1)", "duckdb")?
+    check_utility(r"COPY t FROM 'in' (FORCE_NOT_NULL ($ n, b), HEADER)", "duckdb")?
+    check_utility("COPY t FROM 'in' (FORCE_NOT_NULL (), HEADER)", "duckdb")?
+    check_utility("COPY t FROM 'in' (FORCE_NOT_NULL 42)", "duckdb")?
+    check_val_error("EXPORT DATABASE 'db' (FORCE_NOT_NULL ['A'])", "duckdb", "an export option")
+    check_utility("COPY t TO 'out' (FORCE_QUOTE (a, lower('B')), FILE_SIZE_BYTES '1MB')", "duckdb")?
+    for star in ["(*)", "* EXCLUDE a", "(t.* EXCLUDE (a))", "(COLUMNS(*),)", "(* REPLACE (a + 1 AS a))"] {
+        check_utility("COPY t TO 'out' (FORCE_QUOTE $star)", "duckdb")?
+    }
+    check_val_error(r"PREPARE q AS COPY t TO $ file (FORCE_QUOTE ($ 1))", "duckdb", "Cannot mix named and positional parameters")
+    for option in ["FILE_SIZE_BYTES $ 0", "ROW_GROUP_SIZE_BYTES $", "FORCE_QUOTE ()", "FORCE_QUOTE (a,,b)",
+        "FORCE_NOT_NULL", "FORCE_NOT_NULL (,)",
+        "FORCE_QUOTE (a, *)", "FORCE_QUOTE (*, a)", "FORCE_QUOTE (a, t.*)", "FORCE_QUOTE (COLUMNS(*), a)",
+        "FORCE_QUOTE (* EXCLUDE (a), b)", "FORCE_QUOTE (* + 1)", "FORCE_QUOTE ((SELECT 'a'))", "HEADER ((SELECT true))"] {
+        assert (try parse_sql_with_dialect("COPY t TO 'out' ($option)", "duckdb")).is_err()
+    }
+    for option in ["CSV FORCE QUOTE $ n", "PARTITION BY ($ 1)"] {
+        assert (try parse_sql_with_dialect("COPY t TO 'out' $option", "duckdb")).is_err()
+    }
+    check_utility("COPY t TO 'out' (FORCE_QUOTE (*)); SELECT (SELECT k FROM src)", "duckdb")?
+}

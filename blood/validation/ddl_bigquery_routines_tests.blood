@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "BigQuery scalar and aggregate functions delimit SQL expressions and language bodies" {
+    check_utility("CREATE TEMP AGGREGATE FUNCTION SumPositive(x FLOAT64) RETURNS FLOAT64 LANGUAGE js AS r'''export function initialState() { return 0; }'''", "bigquery")?
+    check_utility("CREATE OR REPLACE AGGREGATE FUNCTION ds.w(x INT64, w FLOAT64, divisor INT64 NOT AGGREGATE) RETURNS FLOAT64 LANGUAGE js OPTIONS(description='weight') AS 'return x * w;'", "bigquery")?
+    check_utility("CREATE AGGREGATE FUNCTION ds.w(x INT64, divisor INT64 DEFAULT 2 NOT AGGREGATE) AS (SUM(x) / divisor) OPTIONS(description='scaled')", "bigquery")?
+    check_utility("CREATE FUNCTION f(x STRING COLLATE 'und:ci') RETURNS STRING COLLATE 'und:ci' SQL SECURITY INVOKER AS (x)", "bigquery")?
+    check_utility("CREATE FUNCTION ds.f(x INT64) RETURNS INT64 AS ((SELECT MAX(n) FROM src WHERE n = x))", "bigquery")?
+    check_utility("CREATE FUNCTION ds.f(x INT64) RETURNS INT64 NOT DETERMINISTIC LANGUAGE js AS 'return x;' OPTIONS(library=['gs://bucket/f.js'])", "bigquery")?
+    check_val_error("CREATE FUNCTION f(proto INT64) AS (1)", "bigquery", "identifier, found: proto")
+    check_val_error("CREATE FUNCTION f(x INT64 = 5) AS (x)", "bigquery", "Expected: ), found: =")
+    check_val_error("CREATE FUNCTION f(x ANY TYPE) RETURNS ANY TYPE AS (x)", "bigquery", "a data type name, found: ANY")
+    check_val_error("CREATE AGGREGATE FUNCTION f() RETURNS ANY TYPE AS (1)", "bigquery", "a data type name, found: ANY")
+    check_val_error("CREATE AGGREGATE FUNCTION f(x INT64 NOT AGGREGATE DEFAULT 2) AS (sum(x))", "bigquery", "Expected: ), found: DEFAULT")
+    check_val_error("CREATE AGGREGATE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE js AS", "bigquery", "Expected: (, found: EOF")
+    check_val_error("CREATE FUNCTION f(x INT64) AS x+1", "bigquery", "Expected: (, found: x")
+    check_val_error("CREATE FUNCTION f(x INT64) AS (1, 2)", "bigquery", "Expected: ), found: ,")
+    check_val_error("CREATE FUNCTION f(x INT64) AS (WITH q AS (SELECT 1) SELECT 1)", "bigquery", "a function expression, found: WITH")
+    check_val_error("CREATE FUNCTION f() LANGUAGE js AS b'bytes'", "bigquery", "string literal, found:")
+    check_val_error("CREATE FUNCTION f() OPTIONS(a=1) AS (1) OPTIONS(b=2)", "bigquery", "end of statement, found: OPTIONS")
+}
+
+test "BigQuery procedure modes, script terminators and external bodies are separate" {
+    check_utility("CREATE PROCEDURE ds.p(IN x INT64, OUT y STRING, INOUT z ANY TYPE) OPTIONS(strict_mode=false) BEGIN SET y = CAST(x AS STRING); END", "bigquery")?
+    check_utility("CREATE PROCEDURE ds.p() BEGIN END", "bigquery")?
+    check_utility("CREATE PROCEDURE ds.p(IN x INT64) EXTERNAL SECURITY INVOKER WITH CONNECTION p.us.c OPTIONS(runtime_version='2.2') LANGUAGE PYTHON AS 'print(x)'", "bigquery")?
+    check_utility("CREATE PROCEDURE ds.p() WITH CONNECTION DEFAULT OPTIONS(main_file_uri='gs://bucket/job.py') LANGUAGE PYTHON", "bigquery")?
+    check_val_error("CREATE PROCEDURE p(OUT INT64) BEGIN END", "bigquery", "a data type name, found: )")
+    check_val_error("CREATE PROCEDURE p(IN x INT64 DEFAULT 1) BEGIN END", "bigquery", "Expected: ), found: DEFAULT")
+    check_val_error("CREATE PROCEDURE p(IN x INT64 = 1) BEGIN END", "bigquery", "Expected: ), found: =")
+    check_val_error("CREATE PROCEDURE p(x INT64,) BEGIN END", "bigquery", "identifier, found: )")
+    check_val_error("CREATE PROCEDURE p() BEGIN", "bigquery", "END, found: EOF")
+    check_val_error("CREATE PROCEDURE p() BEGIN SELECT 1 END", "bigquery", "Expected: ;, found: END")
+    check_val_error("CREATE PROCEDURE p() EXTERNAL SECURITY UNKNOWN WITH CONNECTION c LANGUAGE PYTHON", "bigquery", "INVOKER, found: UNKNOWN")
+    check_val_error("CREATE PROCEDURE p() WITH CONNECTION c LANGUAGE PYTHON AS (SELECT 1)", "bigquery", "string literal, found: (")
+}
+
+test "BigQuery routine and connection paths require quoted dashed identifiers" {
+    check_utility("CREATE FUNCTION `my-project`.ds.f(x FLOAT64) RETURNS FLOAT64 LANGUAGE python WITH CONNECTION `my-project.us.c` OPTIONS(entry_point='square', packages=['numpy']) AS 'def square(x): return x*x'", "bigquery")?
+    check_utility("CREATE FUNCTION ds.f(x INT64) RETURNS INT64 REMOTE WITH CONNECTION DEFAULT OPTIONS(endpoint='url')", "bigquery")?
+    check_utility("CREATE FUNCTION f() RETURNS INT64 LANGUAGE js REMOTE WITH CONNECTION p.us.c", "bigquery")?
+    check_val_error("CREATE FUNCTION project-id.ds.f(x INT64) AS (x)", "bigquery", "Expected: (, found: -")
+    check_val_error("CREATE FUNCTION f(x INT64) RETURNS INT64 REMOTE WITH CONNECTION 'a.b.c'", "bigquery", "identifier, found:")
+    check_val_error("CREATE FUNCTION f(x INT64) RETURNS INT64 REMOTE WITH CONNECTION a-b.ds.id", "bigquery", "end of statement, found: -")
+    check_val_error("CREATE FUNCTION f(x INT64) RETURNS INT64 REMOTE WITH CONNECTION", "bigquery", "identifier, found: EOF")
+    check_val_error("CREATE EXTERNAL TABLE t WITH CONNECTION `` OPTIONS(format='CSV')", "bigquery", "identifier, found:")
+    check_val_error("CREATE TABLE t (x INT64) WITH CONNECTION @id", "bigquery", "identifier, found: @id")
+}
+
+test "BigQuery table functions and overloaded DROP signatures parse nested and anonymous fields" {
+    check_utility("CREATE TABLE FUNCTION f(t TABLE<id INT64, STRING>, n INT64 DEFAULT 1) RETURNS TABLE<ARRAY<INT64>> AS SELECT [id] FROM t", "bigquery")?
+    check_utility("CREATE TABLE FUNCTION f(t ANY TABLE) RETURNS TABLE<STRUCT<a STRING>> SQL SECURITY INVOKER AS SELECT * FROM t", "bigquery")?
+    check_utility("DROP FUNCTION IF EXISTS ds.f(TABLE<v INT64>, x ANY TABLE, INT64 AS t, STRING NOT AGGREGATE)", "bigquery")?
+    check_val_error("CREATE TABLE FUNCTION f(t TABLE<id INT64 NOT NULL>) AS SELECT * FROM t", "bigquery", "Expected: >, found: NOT")
+    check_val_error("CREATE TABLE FUNCTION f() RETURNS ANY TABLE AS SELECT 1", "bigquery", "TABLE, found: ANY")
+    check_val_error("CREATE TABLE FUNCTION f() AS INSERT INTO t SELECT 1", "bigquery", "a SELECT query, found: INSERT")
+    check_val_error("DROP TABLE FUNCTION IF EXISTS f(x INT64)", "bigquery", "end of statement, found: (")
+    check_val_error("DROP FUNCTION f(x ANY)", "bigquery", "TYPE, found: )")
+}
+
+test "BigQuery lint retries SQLFluff function bodies without accepting unfinished expressions" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "CREATE FUNCTION add() RETURNS integer AS 'select $1 + $2;' LANGUAGE SQL",
+        "CREATE FUNCTION f(x INT64) AS (SELECT x)",
+        "CREATE TABLE FUNCTION IF NOT EXISTS a-b.ds.func() AS SELECT 1",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "CREATE FUNCTION f() AS 'select 1' LANGUAGE",
+        "CREATE FUNCTION f() AS 'select 1' LANGUAGE python",
+        "CREATE FUNCTION f(x INT64) AS (SELECT x + )",
+        "CREATE TABLE FUNCTION IF NOT EXISTS a-b.ds.func() AS",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)).is_err()
+    }
+}

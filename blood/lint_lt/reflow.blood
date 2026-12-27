@@ -1,0 +1,55 @@
+namespace flowscope
+
+// A gap can be correct in the source and need a change only because of
+// another edit (e.g. shortening the longest field in an aligned column).
+// Include that adjustment in the triggering fix, without reporting a new
+// violation on the original line. Offsets point to the following token.
+priv struct LtDependent {
+    priv trigger: u64
+    priv edit: IssuePatchEdit
+}
+
+priv fn lt_comment_markers(sql: str) -> bool {
+    sql.contains("--") || sql.contains("/*") || sql.contains("#") || sql.contains("//")
+}
+
+priv fn lt_attach_dependents(doc: LintInput, first: u64, move changes: Vec<LtDependent>, mut issues: Vec<Issue>,
+                             projected: bool = false) {
+    if changes.is_empty() { return }
+    let by_end: Map<u64, u64> = []
+    for i in first..issues.len() {
+        // The visible diagnostic may highlight the token after a
+        // zero-width insertion. Dependencies use the gap's own endpoint.
+        if issues[i].autofix is .Some(fix) && !fix.edits.is_empty() {
+            by_end.insert(fix.edits[0].span.end, i)
+        }
+    }
+    // A multi-line correction must respect suppression on each line,
+    // including the ones which need no independent diagnostic.
+    // Let the dialect's lexer decide whether // is a comment or division.
+    let noqa = if !projected && lt_comment_markers(doc.sql) {
+        lint_noqa_ranges(doc.sql, lint_source_tokens(doc.sql, doc.dialect), doc.config)
+    } else { LintNoqa {} }
+    let sort = false
+    for change in move changes {
+        let .Some(i) = by_end.lookup(change.trigger) else { continue }
+        if projected {
+            if lint_noqa_suppressed(doc.template_regions.primary, change.edit.span.start, issues[i].code) ||
+                lint_region_suppressed(doc.template_regions, change.edit.span.start, issues[i].code) { continue }
+        } else if lint_noqa_suppressed(noqa, change.edit.span.start, issues[i].code) { continue }
+        if std.mem.replace(mut issues[i].autofix, .None) is .Some(fix) {
+            if change.edit.span.start < change.trigger { sort = true }
+            fix.edits.push(move change.edit)
+            issues[i].autofix = .Some(move fix)
+        }
+    }
+    // A later clause can force a break in an earlier expression. Keep
+    // each public patch in source order regardless of the trigger's side.
+    if !sort { return }
+    for i in first..issues.len() {
+        if std.mem.replace(mut issues[i].autofix, .None) is .Some(fix) {
+            if fix.edits.len() > 1 { fix.edits.sort_by { a, b => a.span.start.cmp(b.span.start) } }
+            issues[i].autofix = .Some(move fix)
+        }
+    }
+}

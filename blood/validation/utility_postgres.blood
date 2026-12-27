@@ -1,0 +1,309 @@
+namespace flowscope
+
+priv fn val_pg_do(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let language = val_take(mut p, "LANGUAGE")
+    if language { val_ident(mut p)? }
+    val_text_literal(mut p)?
+    if !language && val_take(mut p, "LANGUAGE") { val_ident(mut p)? }
+}
+
+priv fn val_pg_security_label(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "LABEL")?
+    if val_take(mut p, "FOR") { val_ident(mut p)? }
+    val_need(mut p, "ON")?
+    if !(val_key(p) is "AGGREGATE" | "COLUMN" | "DATABASE" | "DOMAIN" | "EVENT" | "FOREIGN" |
+        "FUNCTION" | "LARGE" | "MATERIALIZED" | "PROCEDURAL" | "LANGUAGE" | "PROCEDURE" | "PUBLICATION" |
+        "ROLE" | "ROUTINE" | "SCHEMA" | "SEQUENCE" | "SUBSCRIPTION" | "TABLE" | "TABLESPACE" | "TYPE" | "VIEW") {
+        fail val_expected(p, "security label object")
+    }
+    val_pg_comment_target(mut p)?
+    val_comment_text(mut p)?
+}
+
+@derive(Copy, Eq)
+priv enum PgMaintenance { Cluster, Reindex, Vacuum, Analyze }
+
+priv fn val_pg_cluster(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let grouped = val_take(mut p, "(")
+    if grouped {
+        val_pg_maintenance_options(mut p, .Cluster)?
+    } else { let _ = val_take(mut p, "VERBOSE") }
+    if val_key(p) is "ON" | "USING" { fail val_expected(p, "table name") }
+    if !val_ident_at(p) { return }
+    let start = p.i
+    val_ddl_name(mut p, true)?
+    if val_take(mut p, "USING") { val_ddl_ident(mut p)? }
+    else if val_matches(p, "ON") {
+        // The legacy index ON table form takes one unqualified index
+        // name. SQLFluff also permits parenthesized VERBOSE here.
+        if p.dialect == "postgres" {
+            if grouped && !p.lint_extensions { return }
+            for token in p.t[start..p.i] { if token.text == "." { return } }
+        }
+        p.i += 1
+        val_ddl_name(mut p, true)?
+    }
+}
+
+priv fn val_pg_cursor_options(mut p: ValParser) fails { ValError } {
+    let binary = false
+    let sensitivity = false
+    let scroll = false
+    loop {
+        if !binary && val_take(mut p, "BINARY") { binary = true }
+        else if !sensitivity && (val_take(mut p, "ASENSITIVE") || val_take(mut p, "INSENSITIVE")) { sensitivity = true }
+        else if !scroll && (val_take(mut p, "SCROLL") || val_pair(mut p, "NO", "SCROLL")) { scroll = true }
+        else { break }
+    }
+    if p.dialect == "greenplum" && val_take(mut p, "PARALLEL") { val_need(mut p, "RETRIEVE")? }
+}
+
+priv fn val_pg_cursor_count(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+    if val_kind(p, "number") { val_uint(mut p)? }
+    else if val_key(p).starts_with("$") || val_question_param(p) || (val_key(p) is ":" | "@") {
+        val_utility_value(mut p, false)?
+    } else { fail val_expected(p, "cursor count") }
+}
+
+priv fn val_pg_fetch(mut p: ValParser) fails { ValError } {
+    let fetch = val_matches(p, "FETCH")
+    p.i += 1
+    // FETCH next refers to a cursor named next. An additional argument
+    // disambiguates a direction keyword from an unquoted cursor name.
+    if !(val_next(p) is "" | ";" | "INTO") {
+        if val_key(p) is "NEXT" | "PRIOR" | "FIRST" | "LAST" | "ALL" { p.i += 1 }
+        else if val_take(mut p, "ABSOLUTE") || val_take(mut p, "RELATIVE") { val_pg_cursor_count(mut p)? }
+        else if val_take(mut p, "FORWARD") || val_take(mut p, "BACKWARD") {
+            if !val_take(mut p, "ALL") && (val_kind(p, "number") || val_question_param(p) || (val_key(p) is "+" | "-" | ":" | "@") ||
+                val_key(p).starts_with("$")) { val_pg_cursor_count(mut p)? }
+        } else if val_kind(p, "number") || val_question_param(p) || (val_key(p) is "+" | "-" | ":" | "@") || val_key(p).starts_with("$") {
+            val_pg_cursor_count(mut p)?
+        }
+    }
+    if !val_take(mut p, "FROM") { let _ = val_take(mut p, "IN") }
+    val_ident(mut p)?
+    if fetch && val_take(mut p, "INTO") { val_name(mut p)? }
+}
+
+priv fn val_pg_import_schema(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "FOREIGN")?
+    val_need(mut p, "SCHEMA")?
+    val_ident(mut p)?
+    if val_pair(mut p, "LIMIT", "TO") || val_take(mut p, "EXCEPT") { val_names(mut p)? }
+    val_need(mut p, "FROM")?
+    val_need(mut p, "SERVER")?
+    val_ident(mut p)?
+    val_need(mut p, "INTO")?
+    val_ident(mut p)?
+    if val_take(mut p, "OPTIONS") { val_pg_foreign_options(mut p, false)? }
+}
+
+priv fn val_pg_maintenance(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "LOCK") {
+        val_pg_lock(mut p)?
+        return
+    }
+    let command: PgMaintenance = match val_key(p) {
+        "REINDEX" => .Reindex,
+        "VACUUM" => .Vacuum,
+        _ => .Analyze,
+    }
+    let plain_targets = false
+    p.i += 1
+    if val_take(mut p, "(") {
+        val_pg_maintenance_options(mut p, command)?
+    } else if command == .Vacuum {
+        let _ = val_take(mut p, "FULL")
+        let _ = val_take(mut p, "FREEZE")
+        let _ = val_take(mut p, "VERBOSE")
+        if !val_take(mut p, "ANALYZE") { let _ = val_take(mut p, "ANALYSE") }
+    } else if command == .Analyze {
+        // Preserve the standalone ANALYZE TABLE shorthand without
+        // treating TABLE as a valid relation or column name.
+        if val_matches(p, "TABLE") && (val_next(p) is "" | ";") { p.i += 1; return }
+        // PostgreSQL permits a single VERBOSE before an optional relation
+        // list. SQLGlot's extra bare options require named tables.
+        if p.dialect == "postgres" { let _ = val_take(mut p, "VERBOSE") }
+        while val_pg_analyze_option(p, plain_targets) {
+            plain_targets = p.dialect == "postgres"
+            val_pg_maintenance_option(mut p, .Analyze, false)?
+        }
+        if p.dialect == "greenplum" && val_take(mut p, "ROOTPARTITION") {
+            if val_take(mut p, "ALL") { return }
+            if !val_ident_at(p) { fail val_expected(p, "root partition name or ALL") }
+        }
+    }
+    if command == .Reindex {
+        let relation = val_key(p) is "INDEX" | "TABLE"
+        let database = val_key(p) is "DATABASE" | "SYSTEM"
+        if !relation && !database && !val_matches(p, "SCHEMA") {
+            fail val_expected(p, "INDEX, TABLE, SCHEMA, DATABASE or SYSTEM")
+        }
+        p.i += 1
+        let _ = val_take(mut p, "CONCURRENTLY")
+        if relation { val_ddl_name(mut p, true)? }
+        else if !database || val_ident_at(p) { val_ddl_ident(mut p)? }
+        return
+    }
+    if !plain_targets && !val_ident_at(p) { return }
+    loop {
+        if plain_targets { val_ddl_name(mut p, true)? }
+        else { val_pg_ddl_relation(mut p)? }
+        if val_matches(p, "(") {
+            if p.dialect == "postgres" { val_pg_column_names(mut p)? }
+            else { val_names(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// SQLGlot accepts these extra options without parentheses. In PostgreSQL
+// both names can also introduce a relation with a qualifier, descendant
+// marker, or column list. Once a bare option selects SQLGlot's grammar,
+// successive option names belong to that same list.
+priv fn val_pg_analyze_option(p: ValParser, plain_targets: bool = false) -> bool {
+    if val_matches(p, "VERBOSE") { return true }
+    if !(val_key(p) is "SKIP_LOCKED" | "BUFFER_USAGE_LIMIT") { return false }
+    if p.dialect != "postgres" || plain_targets { return true }
+    if val_next(p) is "." | "," | "(" | "*" { return false }
+    if val_next(p) is "" | ";" { return !p.lint_extensions && val_matches(p, "BUFFER_USAGE_LIMIT") }
+    true
+}
+
+priv fn val_pg_maintenance_options(mut p: ValParser, command: PgMaintenance) fails { ValError } {
+    loop {
+        val_pg_maintenance_option(mut p, command, true)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_maintenance_option(mut p: ValParser, command: PgMaintenance, grouped: bool) fails { ValError } {
+    let key = val_key(p).to_owned()
+    if grouped && p.dialect == "postgres" && val_kind(p, "quoted") && val_ident_at(p) {
+        // Quoted option names must match the lowercase catalog spelling.
+        let name = unquote(p.t[p.i].text)
+        if lower(name) == name && name != "analyse" { key = upper(name) }
+    }
+    let stats = command == .Vacuum || command == .Analyze
+    if command == .Reindex && key == "TABLESPACE" {
+        p.i += 1
+        if p.dialect == "postgres" { val_pg_utility_arg(mut p, "identifier")? }
+        else { val_ident(mut p)? }
+    } else if stats && key == "BUFFER_USAGE_LIMIT" {
+        p.i += 1
+        if (grouped || p.dialect != "postgres") && val_kind(p, "string") { p.i += 1 }
+        else { val_uint(mut p)? }
+    } else if command == .Vacuum && key == "PARALLEL" {
+        p.i += 1
+        if p.dialect == "postgres" { val_pg_worker_count(mut p)? }
+        else { val_uint(mut p)? }
+    } else if command == .Vacuum && key == "INDEX_CLEANUP" {
+        p.i += 1
+        if p.dialect == "postgres" && (val_key(p) is "," | ")") { return }
+        if !val_take(mut p, "AUTO") && !val_pg_maintenance_boolean(mut p, true) {
+            fail val_expected(p, "AUTO, ON or OFF")
+        }
+    } else {
+        let flag = match key {
+            "VERBOSE" => true,
+            "CONCURRENTLY" => command == .Reindex,
+            "SKIP_LOCKED" => stats,
+            "FULL" | "FREEZE" | "ANALYZE" | "ANALYSE" | "DISABLE_PAGE_SKIPPING" |
+            "PROCESS_TOAST" | "PROCESS_MAIN" | "TRUNCATE" | "SKIP_DATABASE_STATS" |
+            "ONLY_DATABASE_STATS" => command == .Vacuum,
+            _ => false,
+        }
+        if !flag { fail val_expected(p, if command == .Cluster { "VERBOSE" } else { "maintenance option" }) }
+        p.i += 1
+        if grouped { let _ = val_pg_maintenance_boolean(mut p) }
+        else if p.dialect != "postgres" { let _ = val_pg_boolean(mut p) }
+    }
+}
+
+priv fn val_pg_worker_count(mut p: ValParser) fails { ValError } {
+    let negative = val_take(mut p, "-")
+    if !negative { let _ = val_take(mut p, "+") }
+    if !val_kind(p, "number") { fail val_expected(p, "literal int") }
+    let workers = pg_integer_value(p.t[p.i])
+    if workers > 1024 || negative && workers != 0 { fail val_expected(p, "a worker count from 0 to 1024") }
+    p.i += 1
+}
+
+// PostgreSQL's defGetBoolean accepts the integer values zero and one.
+// Quoted values must spell a boolean word, so '1' is not a synonym for 1.
+priv fn val_pg_maintenance_boolean(mut p: ValParser, auto: bool = false) -> bool {
+    if val_pg_boolean(mut p) { return true }
+    if p.dialect != "postgres" { return false }
+    let signed = val_key(p) is "+" | "-"
+    let at = if signed { p.i + 1 } else { p.i }
+    if at >= p.t.len() { return false }
+    if p.t[at].kind == "number" {
+        let n = pg_integer_value(p.t[at])
+        if n > 1 || n == 1 && val_matches(p, "-") { return false }
+    } else {
+        if signed { return false }
+        let text = pg_maintenance_text(p.t[at])
+        if !(text is "TRUE" | "FALSE" | "ON" | "OFF") && !(auto && text == "AUTO") { return false }
+    }
+    p.i = at + 1
+    true
+}
+
+priv fn pg_maintenance_text(token: Token) -> str {
+    if token.kind == "quoted" && !val_backtick_unsupported(token, "postgres") { return upper(unquote(token.text)) }
+    if token.kind != "string" { return "" }
+    let s = token.upper
+    if s.starts_with("$") {
+        let width = (s.find_from("$", 1) ?? s.len()) + 1
+        if s.len() < width * 2 || !s.ends_with(s[..width]) { return "" }
+        return s[width..s.len() - width].clone()
+    }
+    if !s.starts_with("'") && !s.starts_with("E'") && !s.starts_with("U&'") { return "" }
+    let decoded = upper(val_display_literal(token, "postgres"))
+    let first: u64 = if s.starts_with("E'") { 2 } else if s.starts_with("U&'") { 3 } else { 1 }
+    if decoded.len() <= first || !decoded.ends_with("'") { return "" }
+    decoded[first..decoded.len() - 1].clone()
+}
+
+priv fn val_pg_boolean(mut p: ValParser) -> bool {
+    if !(val_key(p) is "TRUE" | "FALSE" | "ON" | "OFF" | "1" | "0") { return false }
+    p.i += 1
+    true
+}
+
+priv fn val_pg_lock(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "TABLE")
+    loop {
+        val_pg_ddl_relation(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, "IN") {
+        if val_take(mut p, "SHARE") {
+            if val_take(mut p, "ROW") || val_take(mut p, "UPDATE") { val_need(mut p, "EXCLUSIVE")? }
+        } else if val_take(mut p, "ACCESS") || val_take(mut p, "ROW") {
+            if !val_take(mut p, "SHARE") { val_need(mut p, "EXCLUSIVE")? }
+        } else { val_need(mut p, "EXCLUSIVE")? }
+        val_need(mut p, "MODE")?
+    }
+    let _ = val_take(mut p, "NOWAIT")
+}
+
+priv fn val_refresh_view(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "MATERIALIZED")?
+    val_need(mut p, "VIEW")?
+    let postgres = val_in_family(p, "postgres")
+    let concurrent = postgres && val_take(mut p, "CONCURRENTLY")
+    if val_matches(p, "WITH") { fail val_expected(p, "materialized view name") }
+    val_ddl_name(mut p, true)?
+    if postgres && val_take(mut p, "WITH") {
+        if !concurrent { let _ = val_take(mut p, "NO") }
+        val_need(mut p, "DATA")?
+    }
+}

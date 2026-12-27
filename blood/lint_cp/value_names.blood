@@ -1,0 +1,113 @@
+namespace flowscope
+
+// In SQLite and Redshift several clause names are valid operands. The
+// grammar for window bounds, nested queries and pattern operators wins
+// over an identifier even at the beginning of a group.
+priv fn cp_fallback_operand(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    let sqlite = dialect == "sqlite"
+    if (next is "(" | ".") || cp_value_word(key, dialect) ||
+        !(cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i) ||
+            sqlite && (key is "GLOB" | "EXCLUDE" | "INDEXED") || !sqlite && (key is "TIMESTAMP" | "DATETIME")) { return false }
+    let prev = t[i - 1]
+    if sqlite && !val_sqlite_ident_at(ValParser { t, i, dialect, sql: "" }) { return false }
+    let reserved = cp_reserved_word(key, dialect)
+    // A reserved spelling cannot act as the left side of arithmetic.
+    // A typed literal can include a leading sign on a numeric value.
+    if (prev.upper is "SELECT" | "DISTINCT" | "ALL" | ",") && i + 1 < t.len() &&
+        (sqlite && (t[i + 1].kind is "string" | "number") ||
+            reserved && (next is "+" | "-") && i + 2 < t.len() && t[i + 2].kind == "number") &&
+        cp_literal_datatype(key, dialect, false) {
+        words.insert(t[i].start, .Type)
+        return true
+    }
+    if reserved || key == "WITH" && prev.text == "(" && i + 1 < t.len() && t[i + 1].ident() { return false }
+    if (prev.upper is "LIKE" | "GLOB" | "MATCH" | "REGEXP") &&
+        words.lookup(prev.start) == .Some(CpWord.Identifier) { return false }
+    if prev.word("NOT") && (key is "LIKE" | "GLOB" | "MATCH" | "REGEXP") && i > 1 &&
+        !cp_expression_boundary(t[i - 2].upper) && t[i - 2].text != "(" { return false }
+    if prev.kind != "operator" && !(prev.upper is "SELECT" | "DISTINCT" | "ALL" | "BY" | "WHERE" | "HAVING" |
+        "AND" | "OR" | "NOT" | "LIKE" | "GLOB" | "REGEXP" | "MATCH" | "BETWEEN" | "ON" | "CASE" | "WHEN" |
+        "THEN" | "ELSE" | "(" | "," | "=" | "+" | "-" | "*" | "/" | "%" | "||") { return false }
+    if prev.text == ":" || key == "PARTITION" && next == "BY" || key == "CURRENT" && next == "ROW" ||
+        key == "GROUPING" && next == "SETS" ||
+        key == "UNBOUNDED" && (next is "PRECEDING" | "FOLLOWING") ||
+        (key is "RANGE" | "ROWS" | "GROUPS") && ((next is "BETWEEN" | "CURRENT" | "UNBOUNDED") ||
+            i + 1 < t.len() && t[i + 1].kind == "number") { return false }
+    words.insert(t[i].start, .Identifier)
+    true
+}
+
+// Unreserved value spellings can also name a relation, an alias or a CTE.
+// Resolve these before the document visitor splits identifiers, literals
+// and functions between the three independent capitalization policies.
+priv fn cp_query_value_names(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let direct = t[0].upper is "SELECT" | "WITH" | "FROM" | "VALUES" | "("
+    if !direct && !(t[0].upper is "CREATE" | "INSERT") { return }
+    let query = direct
+    let roles: Vec<CpRole> = []
+    let spark = dialect_family(dialect) == "databricks"
+    let keyword_names = spark || (dialect is "sqlite" | "redshift")
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        // A view, CTAS or INSERT can also carry a paged query.
+        if !query && key == "SELECT" { query = true }
+        if !query || !direct && !cp_page_label(key) { continue }
+        let next = val_at(t, i + 1)
+        let literal = key is "TRUE" | "FALSE" | "NULL"
+        let existing = words.lookup(t[i].start) ?? CpWord.Ordinary
+        if cp_page_label(key) && (existing is .Ordinary | .Keyword) && next != "." {
+            cp_paging(t, i, dialect, mut roles, mut words)
+            continue
+        }
+        if !direct { continue }
+        if !(existing is .Ordinary | .Function | .Identifier) { continue }
+        // LATERAL and ONLY have no prefix role in SQLite. Redshift
+        // permits VALUES as a relation when no row follows it.
+        if (t[i - 1].upper is "FROM" | "JOIN") && next != "(" &&
+            (dialect == "sqlite" && (key is "LATERAL" | "ONLY" | "WITH") ||
+                dialect == "redshift" && key == "VALUES") {
+            words.insert(t[i].start, .Identifier)
+            cp_source_names(t, i, dialect, mut words)
+            continue
+        }
+        if next == "(" {
+            if literal && (t[i - 1].upper is "SELECT" | "DISTINCT" | "ALL" | "," | "(" | "WHERE" | "THEN" | "ELSE") {
+                words.insert(t[i].start, .Function)
+            }
+            continue
+        }
+        if next == "." {
+            if (literal || cp_bare_function(key, dialect)) && !cp_reserved_word(key, dialect) &&
+                val_at(t, cp_path_end(t, i)) != "(" { words.insert(t[i].start, .Identifier) }
+            else if cp_reserved_word(key, dialect) && (literal || cp_bare_function(key, dialect)) &&
+                !(t[i - 1].upper is "FROM" | "JOIN" | "INTO") {
+                if !literal { words.insert(t[i].start, .Function) }
+                if dialect is "sparksql" | "snowflake" {
+                    cp_mark_words(t[i + 1..cp_path_end(t, i)], .Protected, mut words)
+                }
+            }
+            continue
+        }
+        let label = keyword_names && existing == .Ordinary && (cp_syntax_word(t, i) || cp_keyword_at(t, i, dialect))
+        if !label && !literal && !(key is "ALL" | "DISTINCT" | "INTERVAL" | "ROW" | "ROWS" | "GROUPS" | "RANGE") && existing != .Function &&
+            !(dialect == "db2" && val_db2_register_end(t, i) == i + 1) { continue }
+        if (t[i - 1].upper is "SELECT" | "WHERE" | "HAVING" | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" |
+            "ON" | "IS" | "NOT" | "BY" | "IN" | "DEFAULT") || cp_reserved_word(key, dialect) { continue }
+        if roles.is_empty() { roles = cp_identifier_roles(t, dialect) }
+        if spark && key == "AS" && roles[i - 1] == .Name && (t[i - 1].upper is "FROM" | "JOIN") {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        match roles[i] {
+            .TableAlias => words.insert(t[i].start, .TableAlias),
+            .ColumnAlias => words.insert(t[i].start, .ColumnAlias),
+            .CteName => words.insert(t[i].start, .Identifier),
+            .Name if literal || spark && ((key is "SELECT" | "WITH") || key == "VALUES" && next == "AS") =>
+                words.insert(t[i].start, .Identifier),
+            _ => (),
+        }
+    }
+}

@@ -1,0 +1,156 @@
+namespace flowscope
+
+// A wildcard exclusion is part of one target. The following comma can
+// still separate arguments. EXCEPT (SELECT ...) starts a query operand.
+priv fn val_lint_call_operator(t: [Token], i: u64) -> bool {
+    if i >= t.len() || !lint_set_operator(t[i]) { return false }
+    !(i > 0 && t[i].word("EXCEPT") && t[i - 1].text == "*" && val_at(t, i + 1) == "(" &&
+        !(val_at(t, i + 2) is "SELECT" | "WITH" | "VALUES" | "("))
+}
+
+// Inside a repeated expression list, a keyword followed by a value
+// can be a typed constant even when the same word is reserved as a
+// column name. For example, a PostgreSQL call can read LIMIT 1 this way.
+priv fn val_lint_argument_literal(t: [Token], i: u64, dialect: str) -> bool {
+    i + 1 < t.len() && ((t[i + 1].kind is "number" | "string") ||
+        (t[i + 1].upper is "NULL" | "TRUE" | "FALSE")) &&
+        val_lint_literal_datatype(t[i].upper, dialect, false)
+}
+
+@derive(Copy, Eq)
+priv enum ValLintSetRole { Operator, Function, Column, Alias }
+
+// A repeated call expression can end one SELECT and begin another
+// function, as in F(SELECT 1 UNION (SELECT 1, 2)). The second SELECT
+// then ends at its own first argument comma. If the remaining tokens
+// require a full query, a non-reserved word can stand on its own in
+// front of that parenthesized query.
+priv fn val_lint_set_role(t: [Token], open: u64, dialect: str) -> ValLintSetRole {
+    if open == 0 || open + 1 >= t.len() || t[open].text != "(" || !t[open + 1].word("SELECT") {
+        return .Operator
+    }
+    let mask = rf_dialect_bit(dialect) << 32
+    let name = t[open - 1]
+    let family = dialect_family(dialect)
+    if family == "mssql" { return if name.word("MINUS") { .Alias } else { .Operator } }
+    let fallback: ValLintSetRole = if (rf_keyword_mask(RF_KEYWORDS, name.upper) & mask) != 0 { .Operator } else { .Column }
+    let split = val_lint_call_query_end(t, open + 1, t.len(), dialect)
+    for i in open + 2..t.len() {
+        if t[i].depth <= t[open].depth { break }
+        if t[i].depth != t[open + 1].depth || t[i - 1].text == "." { continue }
+        if lint_set_operator(t[i]) && (val_at(t, i + 1) is "ALL" | "DISTINCT" | "SELECT") &&
+            !(family is "postgres" | "redshift" | "duckdb" | "vertica") { return fallback }
+        if i > split && (t[i].upper is "AS" | "FROM" | "JOIN" | "WHERE" | "GROUP" | "HAVING" |
+            "LIMIT" | "OFFSET" | "FETCH" | "QUALIFY") && t[i].kind == "word" && (rf_keyword_mask(RF_KEYWORDS, t[i].upper) & mask) != 0 &&
+            val_at(t, i + 1) != "(" && !val_lint_argument_literal(t, i, dialect) &&
+            !(dialect == "duckdb" && t[i].word("FROM")) { return fallback }
+    }
+    .Function
+}
+
+// PostgreSQL's function grammar can take an entire set expression before
+// the first argument delimiter. In that case commas on either side of
+// the operator belong to the query, including its projection and sources.
+priv fn val_lint_argument_set(p: ValParser, end: u64) -> u64 fails { ValError } {
+    let t = p.t
+    let start = p.i
+    if val_at(t, end) != "," { return end }
+    let depth = t[start].depth
+    let found = false
+    for i in start + 1..t.len() {
+        if t[i].depth < depth { return if found { i } else { end } }
+        if t[i].depth > depth || t[i - 1].text == "." || found { continue }
+        if t[i].word("SELECT") { return end }
+        if val_lint_call_operator(t, i) &&
+            (val_at(t, i + 1) is "(" | "ALL" | "DISTINCT" | "SELECT" | "VALUES" | "WITH") {
+            // DuckDB still delimits its left projection at the argument
+            // comma, even when the call starts with a set expression.
+            if p.dialect == "duckdb" {
+                if i > end && val_at(t, i + 1) == "(" && val_at(t, i + 2) == "SELECT" {
+                    fail val_expected(p, "a single projection before a set operator")
+                }
+                return end
+            }
+            found = true
+        }
+    }
+    end
+}
+
+// Other profiles parse F(SELECT x UNION (SELECT y)) as two adjacent
+// expressions in F. UNION is a routine name, so it takes ordinary call
+// arguments. This does not admit a bare UNION SELECT or UNION ALL.
+priv fn val_lint_set_call(t: [Token], i: u64, d: view str, after_query: bool = true) -> bool {
+    if !val_lint_call_operator(t, i) || val_at(t, i + 1) != "(" { return false }
+    if d == "duckdb" { return !t[i].word("UNION") }
+    if d is "mssql" | "fabric" { return t[i].word("MINUS") }
+    if d == "bigquery" {
+        if after_query { return false }
+        // ARRAY binds a complete query. A later projection must not
+        // turn an invalid set operand into a separate function call.
+        let first = i
+        while first > 0 && t[first - 1].depth >= t[i].depth { first -= 1 }
+        return first < 2 || !t[first - 2].word("ARRAY") || first > 2 && t[first - 3].text == "."
+    }
+    if !after_query { return true }
+    if t[i].word("EXCEPT") && (d is "clickhouse" | "trino" | "sqlite") { return false }
+    if t[i].word("MINUS") && (d is "trino" | "sqlite") { return false }
+    true
+}
+
+priv fn val_lint_set_tail(mut p: ValParser, after_query: bool = true) fails { ValError } {
+    val_enter(mut p)?
+    defer { p.level -= 1 }
+    while val_lint_set_call(p.t, p.i, p.dialect, after_query) {
+        p.i += 1
+        val_lint_set_contents(mut p, after_query)?
+    }
+}
+
+priv fn val_lint_set_contents(mut p: ValParser, after_query: bool) fails { ValError } {
+    let first = p.i + 1
+    let depth = p.t[p.i].depth
+    if val_at(p.t, first) is "DELETE" | "INSERT" | "UPDATE" | "MERGE" | "DROP" | "ALTER" | "CREATE" {
+        fail val_expected(p, "a read-only argument")
+    }
+    let query = val_at(p.t, first) == "SELECT"
+    let tsql = after_query && (p.dialect is "mssql" | "fabric")
+    let role = if query && (after_query || !(p.dialect is "mssql" | "fabric")) {
+        val_lint_set_role(p.t, p.i, p.dialect)
+    } else { ValLintSetRole.Function }
+    if query {
+        if role == .Operator { fail val_expected(p, "a function argument") }
+        if val_at(p.t, first + 1) is "" | ")" | "," { fail val_expected(p, "a SELECT expression") }
+        let split = if role == .Column { val_lint_call_query_end(p.t, first, p.t.len(), p.dialect) } else { p.t.len() }
+        let source = false
+        for i in first + 1..p.t.len() {
+            if p.t[i].depth <= depth { break }
+            if p.t[i].depth != depth + 1 || p.t[i - 1].text == "." { continue }
+            if p.t[i].word("INTO") { fail val_expected(p, "a read-only argument") }
+            if i > split {
+                // DuckDB can start a FROM-first argument after the
+                // delimiter, but not another clause of the first SELECT.
+                if p.t[i].word("FROM") { source = true }
+                if p.dialect == "duckdb" && !source &&
+                    (p.t[i].upper is "AS" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "OFFSET") {
+                    fail val_expected(p, "a complete argument after the comma")
+                }
+                if p.t[i].word("AS") && i + 1 < p.t.len() && p.t[i + 1].kind == "word" &&
+                    (rf_keyword_mask(RF_KEYWORDS, p.t[i + 1].upper) & (rf_dialect_bit(p.dialect) << 32)) != 0 {
+                    fail val_expected(p, "an alias")
+                }
+            }
+            if tsql && (p.t[i].word("LIMIT") || p.t[i].word("SELECT") && p.t[i - 1].text == ",") {
+                fail val_expected(p, "a single T-SQL query")
+            }
+        }
+    }
+    // In T-SQL, MINUS is the first target's alias. Its following
+    // parentheses contain an ordinary expression or read-only query.
+    if tsql || role == .Column {
+        p.i += 1
+        if query { val_query(mut p, .ReadOnly)? }
+        else { val_expr(mut p)? }
+        val_need(mut p, ")")?
+    } else { val_arguments(mut p)? }
+}

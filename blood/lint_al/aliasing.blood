@@ -46,26 +46,32 @@ priv struct AlStatement {
     priv end: u64
     priv offset: u64
     priv original: Vec<Token> = []
+    priv duck_named_inputs: Set<u64> = []
     priv tokenizer_failed: bool = false
     priv reparsed: bool = false
 }
 
 priv struct AlFindings {
     priv duplicate_table: bool = false
+    priv duplicate_aliases: Set<u64> = []
     priv duplicate_column: bool = false
     priv forbidden: bool = false
-    priv unused: Vec<(u64, str)> = []
+    priv unused: Vec<AlUnused> = []
+    priv shadowed: Set<u64> = []
+    priv hint_names: Set<str> = []
     priv self_aliases: Vec<u64> = []
     priv issues: Vec<Issue> = []
 }
 
+// As in lint_names, supply a single token for each DuckDB parameter.
+// al_rf_duck_parameters preserves source spans on separated markers.
 pub fn lint_al(doc: LintInput, mut issues: Vec<Issue>) {
     if (doc.dialect is "bigquery" | "clickhouse") && doc.sql.contains("\\") &&
         (doc.tokens.any { t => al_escaped(t, false) }) {
         let parsed = doc.clone()
         for t in mut parsed.tokens {
-            if al_escaped(t, true) {
-                t.text = al_recover_identifier(t.text)
+            if al_escaped(t, true) && val_escaped_name(t, doc.dialect) is .Some(name) {
+                t.text = move name
                 t.upper = upper(t.text)
             }
         }
@@ -82,48 +88,69 @@ priv fn al_lint_input(doc: LintInput, recovered: bool, mut issues: Vec<Issue>) {
         if options.forbid && doc.dialect == "mssql" && !doc.tokens.is_empty() {
             al_fallback_forbid(doc, stmt, mut issues)
         }
-        if al_fragment_duplicates(doc.sql, options.column_case) {
+        if !doc.tokens.is_empty() && lint_select_keyword(doc.tokens[0], doc.dialect) &&
+            doc.tokens[doc.tokens.len() - 1].text == "," && doc.dialect != "generic" {
+            // A trailing comma may leave the SELECT without a valid
+            // statement. Its completed projection items still have spans.
+            let found = AlFindings {}
+            let expressions = AlExpressions { skip: [] }
+            al_projection(doc, options, stmt, AlQuery { start: 0, end: stmt.end }, mut expressions, mut found)
+            for issue in move found.issues {
+                if issue.code == "LINT_AL_008" { issues.push(move issue) }
+            }
+        } else if al_fragment_duplicates(doc.sql, options.column_case) {
             issues.push(al_duplicate_column_issue(stmt))
         }
         return
     }
-    let reparsed = al_separate_statements(doc)
+    // Escaped identifiers retain their physical token boundaries. The
+    // normalized spelling can be shorter or longer than the source, so
+    // mapping it back by column would shift every later alias on the line.
+    let reparsed = !recovered && al_separate_statements(doc)
     let ranges = lint_query_ranges(doc)
+    let hints = cp_spark_hint_references(doc)
     for index in 0..doc.spans.len() {
         let span = doc.spans[index]
         let (first, pos) = ranges[index]
         if first == pos { continue }
         let stmt = AlStatement { index, first, end: pos, offset: span.start, reparsed }
-        if recovered {
-            stmt.original = lex_primary(doc.sql[span.start..span.end], doc.dialect)
-            stmt.tokenizer_failed = lex_failed(stmt.original, doc.dialect)
-            stmt.original.retain { token => token.kind != "comment" }
-            for token in mut stmt.original {
-                token.start += span.start
-                token.end += span.start
-            }
+        if options.forbid && doc.dialect == "duckdb" {
+            stmt.duck_named_inputs = al_rf_duck_named_inputs(doc.tokens, first, pos)
+        }
+        if recovered && doc.tokenizer_fallback {
+            stmt.tokenizer_failed = lex_failed(doc.tokens.slice(first, pos), doc.dialect)
         } else if reparsed && span.start > 0 {
             stmt.original = doc.tokens.slice(first, pos)
         }
         let found = AlFindings {}
+        // Spark hints do not count toward AL05 usage. Removing a name
+        // that an optimizer hint references could still change its target.
+        if !hints.is_empty() {
+            let range = al_rf_hint_range(hints.view_of(), doc.tokens, first, pos)
+            for i in range.start..range.end {
+                let _ = found.hint_names.insert(al_prefix(hints[i], "dialect", doc.dialect))
+            }
+        }
         al_walk(doc, options, stmt, mut found)
         if found.duplicate_table {
             found.issues.push(al_issue(stmt, "LINT_AL_004", "Table aliases should be unique within a statement."))
         }
-        if found.duplicate_column || (doc.tokens[pos - 1].text == "," &&
+        if found.duplicate_column || (doc.dialect == "generic" && doc.tokens[pos - 1].text == "," &&
             al_fragment_duplicates(doc.sql[span.start..span.end], options.column_case)) {
             found.issues.push(al_duplicate_column_issue(stmt))
         }
         if !found.unused.is_empty() {
             // AL05 visits CTEs and derived queries before their enclosing
             // SELECT. Their earlier closing tokens preserve that order.
-            found.unused.sort_by_key { entry => entry.0 }
-            al_emit_unused(doc, options, stmt, found.unused, mut found.issues)
+            found.unused.sort_by_key { entry => entry.close }
+            al_emit_unused(doc, options, stmt, found.unused, found.shadowed, mut found.issues)
         }
         if options.forbid && !found.forbidden && doc.dialect == "mssql" {
             al_fallback_forbid(doc, stmt, mut found.issues)
         }
-        al_emit_self(doc, options, stmt, found.self_aliases, mut found.issues)
+        if doc.dialect == "generic" {
+            al_emit_self(doc, stmt, found.self_aliases, mut found.issues)
+        }
         issues.append_move(move found.issues)
     }
 }
@@ -163,6 +190,7 @@ priv fn al_fold(name: str, quoted: bool, mode: str) -> str {
 priv struct AlNames {
     priv exact: Set<str> = []
     priv naked: Set<str> = []
+    priv columns: Map<str, u64> = []
 }
 
 priv fn al_duplicate(mut seen: AlNames, token: Token, mode: str) -> bool {

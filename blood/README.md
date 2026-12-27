@@ -63,7 +63,10 @@ workloads, timings and how to save the individual samples.
 Build with `just build-wasm`. Ship the [adapter](../packages/core/wasm/flowscope_wasm.js)
 beside the generated `flowscope_wasm_bg.wasm`. In a browser, module worker or
 Node, `await init()` loads the sibling file. An explicit URL, response, byte
-buffer or compiled module also works.
+buffer or compiled module also works. Use the asynchronous loader on the
+browser main thread. It supports streaming when the response has the
+`application/wasm` MIME type and avoids browser limits on synchronous
+compilation of large modules.
 
 ```js
 import { readFile } from 'node:fs/promises';
@@ -195,6 +198,70 @@ Wasmtime package with SIMD, threads and other optional features disabled.
 It compares the five APIs byte for byte against Node using a fixed clock and
 different initial output buffer sizes. The WASM module must have zero imports.
 Supply `--requests PATH` or `--sqlfluff PATH` to append more inputs.
+
+## Dialect completion comparisons
+
+[The completion report](hints/measure.py) compares `SELECT`, `FROM` and
+qualified function suggestions with the names that SQLGlot 30.41.0 adds to
+its base parser for each dialect. Run it from the repository root.
+
+```sh
+just build-blood
+uv run --script blood/hints/measure.py --extended
+```
+
+The raw count includes names inherited from another parser. For example,
+[Redshift](https://docs.aws.amazon.com/redshift/latest/dg/hash-functions.html)
+uses `SHA2(value, bits)` where SQLGlot also accepts PostgreSQL's `SHA256`,
+`SHA384` and `SHA512`. The [catalog](hints/catalog.mjs) records dialect
+availability, argument order and insertion sites. Function details flag
+optional extensions such as [SQLite spellfix1](https://sqlite.org/spellfix1.html).
+
+To replay editor positions, use the JSONL exported by the
+[parser comparison](../scripts/dialect-parity.py) with local SQLGlot and
+SQLFluff source trees.
+
+```sh
+uv run --script scripts/dialect-parity.py "$SQLGLOT_CHECKOUT" "$SQLFLUFF_CHECKOUT" \
+  --export "$TMPDIR/dialect-cases.jsonl"
+uv run --script blood/hints/measure.py --extended --cases "$TMPDIR/dialect-cases.jsonl" --clauses --calls
+```
+
+The report places the cursor inside existing identifiers in the complete
+fixture. It checks the replacement span, insertion text and item kind among
+the first five suggestions. Probes supply a small synthetic schema for
+physical tables and nested fields. When two tables share a name, qualified
+column probes match the schema and any explicit catalog to a unique source.
+CTE names and columns must come from the query itself. A table alias hides
+the CTE's original name as a qualifier.
+A ClickHouse scalar alias must stay out of the table list.
+Separate checks expect no popup inside quoted names, on a rename destination
+or for an already listed index column. Only positions with a resolvable owner
+are eligible. The report counts parse failures, computed names, missing spans
+and identifiers rewritten by SQLGlot separately and lists each missed position.
+
+The optional `--calls` pass examines an unqualified name followed by an
+argument list at a source position supplied by SQLGlot. It keeps the
+original spelling, such as MySQL `IFNULL`, even when the parser normalizes
+the call. The report separates calls offered in an ordinary expression or
+table source from other names, including context-specific functions and
+user-defined calls. Both groups count toward the overall edit result.
+Each probe checks the first five items at the actual position, with up to
+three trailing letters left to replace. It requires the full UTF-8 name
+span and keeps the existing argument list. The pass excludes generic
+SQL, whole documents, invalid controls, qualified calls and synthesized
+expressions without an editable name. Check unlisted calls against the
+target engine. They can include local functions, type names and unsupported
+examples.
+
+The optional `--clauses` pass checks the first occurrence of each recognized
+top-level keyword in a single SELECT. It compares replacing the complete word
+with completing its first three letters in a truncated query. It skips whole
+documents, inputs marked invalid and other statement types. SQLGlot can
+still parse a negative optimizer fixture such as `SELECT a JOIN b USING (a)`
+without a `FROM`. The report retains that miss, along with unsupported dialect
+keywords such as ANSI `LIMIT` and SQL Server `QUALIFY`. Check the target
+grammar before adding missing keywords to the catalog.
 
 ## Frozen Rust reference
 

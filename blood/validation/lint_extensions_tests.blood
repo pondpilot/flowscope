@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "standalone lint and strict fix verification stop before constructing lineage" {
+    let sql = "SELECT * FROM (VALUES (1,2)) v(x);;"
+    let config = fix_config(["LINT_ST_012"])
+    let request = AnalyzeRequest {
+        sql: sql.clone(), dialect: "sparksql", options: .Some(AnalysisOptions { lint: .Some(config.clone()) })
+    }
+    let full = analyze_at(request, 0)
+    assert fix_errors(full.issues, "SCHEMA_CONFLICT") && fix_errors(full.issues, "LINT_ST_012")
+    for extensions in [false, true] {
+        let issues = fix_lint(sql, "sparksql", config, .None, true, extensions)
+        assert issues.len() == 1 && issues[0].code == "LINT_ST_012"
+        assert issues[0].span == .Some(Span { start: sql.len() - 2, end: sql.len() - 1 })
+    }
+    assert fix_sql(sql, "sparksql", config, FixOptions {}).sql == "SELECT * FROM (VALUES (1,2)) v(x);"
+}
+
+test "wildcard fanout has no effect on lint and fix positions" {
+    let sql = "WITH q0 AS (SELECT 1 AS x, 2 AS y)"
+    for i in 1..14 {
+        let prev = i - 1
+        sql.push(", q$i AS (SELECT l.*, r.* FROM q$prev l JOIN q$prev r ON l.x = r.x)")
+    }
+    sql.push(" SELECT * FROM q13;;")
+    let config = fix_config(["LINT_ST_012"])
+    let issues = lint_source(sql, "postgres", config, .None)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_012"
+    assert issues[0].span == .Some(Span { start: sql.len() - 2, end: sql.len() - 1 })
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == sql[0..sql.len() - 1]
+}
+
+test "standalone lint visits SQLFluff casts and calls without widening native analysis" {
+    for (dialect, sql) in [
+        ("sqlite", "SELECT 1::unsigned big int, 'a'::varying character(255)"),
+        ("sqlite", "SELECT db.f(:x) FROM t"),
+        ("trino", "SELECT 1::json -> 'key' FROM t"),
+        ("trino", "SELECT t.payload::json -> 'x' FROM t"),
+        ("mysql", "SELECT 1::int::text FROM t"),
+        ("mysql", "SELECT CONVERT(CONVERT(1, int), text) FROM t"),
+        ("mysql", "SELECT CONVERT(x, unavailable_type)"),
+        ("mariadb", "SELECT t.x::SIGNED FROM t"),
+    ] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let request = AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }
+        assert fix_errors(analyze_at(request, 0).issues, "PARSE_ERROR")
+        let issues = lint_source(sql, dialect, fix_config(["LINT_LT_001"]), .None)
+        assert !fix_errors(issues, "PARSE_ERROR")
+    }
+    let sql = "SELECT my_schema.random() = my_schema.random();"
+    let findings = lint_source(sql, "sqlite", fix_config(["LINT_ST_010"]), .None)
+    assert findings.len() == 1 && findings[0].code == "LINT_ST_010"
+    assert findings[0].span == .Some(Span { start: 26, end: 27 })
+    let ddl = "CREATE TABLE t (user TEXT NOT NULL)"
+    assert (try parse_sql_with_dialect(ddl, "postgres")).is_err()
+    let reserved = lint_source(ddl, "postgres", fix_config(["LINT_RF_004"]), .None)
+    assert reserved.len() == 1 && reserved[0].code == "LINT_RF_004"
+}
+
+test "CV11 can convert a chain without introducing a native error into valid MySQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CV11"],"ruleConfigs":{"CV11":{"preferred_type_casting_style":"convert"}}}"#)?
+    let original = "SELECT 1::int::text FROM t"
+    let converted = "SELECT convert(convert(1, int), text) FROM t"
+    let options = FixOptions { include_unsafe: true }
+    assert !fix_sql(original, "mysql", config, FixOptions {}).changed
+    assert fix_sql(original, "mysql", config, options).sql == converted
+    assert !fix_sql(converted, "mysql", config, options).changed
+    assert fix_sql("SELECT CAST(x AS SIGNED) FROM t", "mysql", config, options).sql ==
+        "SELECT convert(x, SIGNED) FROM t"
+    check_val_error("SELECT CAST(x AS INT)", "mysql", "SIGNED or UNSIGNED")
+    check_val_accept("SELECT CAST(x AS INT)", "mariadb")
+}
+
+test "standalone lint keeps malformed extension diagnostics and SQLite parameter boundaries" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, sql) in [
+        ("sqlite", "SELECT 1::"), ("sqlite", "SELECT db.f("), ("trino", "SELECT 1::json ->"),
+        ("trino", "SELECT x::"), ("sqlite", "SELECT 1::int; SELECT * FROM"),
+        ("mysql", "SELECT x::"), ("mysql", "SELECT CONVERT(x, )"),
+        ("mariadb", "SELECT x::; SELECT * FROM t"),
+    ] {
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    let sql = "SELECT :::key, :ns::key(a;b), @ns::name, #x::arg"
+    check_val_accept(sql, "sqlite")
+    assert lex(sql, "sqlite")[1].text == ":::key"
+    assert !fix_errors(lint_source(sql, "sqlite", config, .None), "PARSE_ERROR")
+    let mixed = lint_source("SELECT 1::int; SELECT * FROM", "sqlite", config, .None)
+    assert mixed.len() == 1 && mixed[0].code == "PARSE_ERROR"
+}

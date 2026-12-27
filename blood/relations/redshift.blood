@@ -1,0 +1,105 @@
+namespace flowscope
+
+// A PartiQL input can be an earlier collection value by itself, even
+// without a dot. An ordinary range name alone still denotes a table.
+@derive(Copy)
+priv struct RelRedshiftPath {
+    priv input: Span
+    priv value: u64
+    priv index: Option<u64>
+    priv end: u64
+    priv explicit: bool
+    priv qualified: bool
+}
+
+priv fn rel_redshift_path(t: Vec<Token>, start: u64, end: u64, prefix: bool = false) -> Option<RelRedshiftPath> {
+    if start >= end { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "redshift" }
+    let object = val_take(mut p, "UNPIVOT")
+    let grouped = val_take(mut p, "(")
+    let first = p.i
+    if (try val_redshift_path(mut p)).is_err() { return .None }
+    let input = Span { start: first, end: p.i }
+    if grouped && !val_take(mut p, ")") { return .None }
+    if val_key(p) is "(" | "*" || val_redshift_time_start(p.t, p.i) { return .None }
+    let explicit = val_take(mut p, "AS")
+    let label = p.i
+    if object {
+        if explicit && (try val_redshift_field(mut p)).is_err() { return .None }
+    } else if (try val_alias_label(mut p, explicit, true)).is_err() { return .None }
+    let alias = p.i > label
+    let index: Option<u64> = .None
+    if alias && val_take(mut p, "AT") {
+        index = .Some(p.i)
+        if (try val_redshift_field(mut p)).is_err() { return .None }
+    }
+    // Reject table-only suffixes (inheritance, snapshots, calls) and
+    // preserve a schema-qualified JOIN even if its schema is an alias.
+    if !prefix && p.i != end || val_key(p) is "(" | "TABLESAMPLE" | "PIVOT" | "UNPIVOT" ||
+        !object && index.is_none() && p.i < t.len() && t[p.i].upper is "ON" | "USING" {
+        return .None
+    }
+    let value = if alias { label } else { rel_name_end(t, first, input.end, "redshift") - 1 }
+    .Some(RelRedshiftPath {
+        input, value, index, end: p.i, explicit: object || index.is_some(),
+        qualified: first + 1 < input.end && t[first + 1].text == "."
+    })
+}
+
+priv fn rel_redshift_unnest_value(t: Vec<Token>, start: u64, end: u64) -> Option<str> {
+    if start + 1 >= end || !t[start].word("UNNEST") || t[start + 1].text != "(" { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "redshift" }
+    let .Ok(info) = try val_redshift_unnest(mut p) else { return .None }
+    let .Some(alias) = info.alias else { return .None }
+    let name = rel_alias_start(t, alias.start, alias.end, "redshift") + 2
+    .Some(projection_alias_name(t[name], "redshift"))
+}
+
+priv fn rel_redshift_iteration(mut ctx: Context, t: Vec<Token>, start: u64, end: u64) -> bool {
+    if ctx.scopes.is_empty() { return false }
+    let .Some(path) = rel_redshift_path(t, start, end) else { return false }
+    if !path.explicit {
+        let scope = ctx.scopes[ctx.scopes.len() - 1]
+        let prefix = projection_alias_name(t[path.input.start], "redshift")
+        let key = normalize_identifier(ctx.reg, prefix)
+        let range = path.qualified && (rel_range_instance(ctx, scope, prefix).is_some() ||
+            scope.subquery_aliases.contains(prefix) || scope.subquery_aliases.contains(key))
+        if !range && !(scope.generated_fields.any { field => field.collection && field.name == key }) { return false }
+    }
+    let sources = rel_redshift_inputs(mut ctx, t, path.input.start, path.input.end, false)
+    let name = projection_alias_name(t[path.value], "redshift")
+    column_bind_alias(mut ctx, .None, name, move sources)
+    rel_generated_field(mut ctx, name, .None, .None, true)
+    rel_subquery_alias(mut ctx, t, .Some(path.value))
+    if path.index is .Some(index) { rel_generated_index(mut ctx, t, index - 1, end) }
+    true
+}
+
+// SUPER paths used as collection sources read the root column and
+// each subscript expression. Dotted object keys add no physical fields.
+priv fn rel_redshift_inputs(mut ctx: Context, t: Vec<Token>, first: u64, end: u64,
+                            unnest: bool) -> Vec<ColumnRef> {
+    let root = if first + 2 < end && t[first + 1].text == "." { first + 3 } else { first + 1 }
+    if root == first + 3 && !ctx.scopes.is_empty() {
+        // In UNPIVOT and UNNEST a dotted input can start directly at a
+        // known SUPER column. Never infer such a column from an unknown
+        // qualifier, even when only one table is visible.
+        let scope = ctx.scopes[ctx.scopes.len() - 1]
+        let name = projection_alias_name(t[first], "redshift")
+        let key = normalize_identifier(ctx.reg, name)
+        if rel_range_instance(ctx, scope, name).is_none() && !scope.subquery_aliases.contains(key) &&
+            (scope.relations.any { relation => column_candidate(ctx, relation, key, true) }) {
+            root = first + 1
+        }
+    }
+    let refs = rel_expansion_sources(mut ctx, t, first, root, unnest)
+    let i = root
+    while i < end {
+        let next = infer_step(t, i, end)
+        if t[i].text == "[" && i + 2 < next {
+            refs.append_move(rel_expansion_sources(mut ctx, t, i + 1, next - 1, false))
+        }
+        i = next
+    }
+    move refs
+}

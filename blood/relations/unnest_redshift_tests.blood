@@ -1,0 +1,188 @@
+namespace flowscope
+
+test "Redshift offset labels do not hide physical tables in a later source" {
+    for source in ["o.b AS arr AT idx", "UNNEST(o.b) WITH OFFSET AS up(arr,idx)"] {
+        let sql = "SELECT o.a FROM src o, $source, idx AS t"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src","idx"]
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.nodes.filter { n => n.node_type == "table" }.len() == 2
+    }
+    let query = "SELECT * FROM users u, u.id AS arr, (orders) x"
+    assert !items_scoped_names("redshift", "SELECT q.| FROM ($query) q").contains("x")
+}
+
+test "Redshift explicit iteration only reads known unqualified field roots" {
+    for source in ["UNPIVOT b.items AS val", "UNNEST(b.items) AS up(val)", "b.items AS val AT idx"] {
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, "SELECT val FROM src o, $source")
+        assert query_source_flow(ctx, "src", "b", "val") && ctx.issues.is_empty()
+    }
+    let ctx = rel_alias_context("redshift")
+    let _ = query_test_sql(mut ctx, "SELECT val FROM src o, UNPIVOT unknown.items AS val")
+    assert !query_source_flow(ctx, "src", "unknown", "val")
+}
+
+test "Redshift nested arrays iterate a previous value by name without reading another table" {
+    for source in ["o.b AS arr, arr", "o.b AS arr, (arr)", "o.b AS arr, arr[0]",
+        "o.b AS arr, arr AS nested, nested", "UNNEST(o.b) AS u(arr), arr", "o.b AS array, array"] {
+        let sql = "SELECT element FROM src o, $source AS element"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "b", "element") && ctx.issues.is_empty()
+    }
+    for source in ["u.id AS arr, arr", "u.id AS arr, (arr)", "UNNEST(u.id) AS up(arr), arr"] {
+        let sql = "SELECT * FROM users u, $source AS element"
+        assert items_scoped_names("redshift", "SELECT q.| FROM ($sql) q") == ["arr","element","email","id"]
+    }
+}
+
+test "Redshift table suffixes and join keys keep physical names distinct from collections" {
+    for (tail, name) in [(", o AS x", "o"), (", other.at x", "other.at"), (", other.b AS x", "other.b"),
+        (", o.b * AS x", "o.b"), (", o.b AS OF TIMESTAMP '2026-12-01' AS x", "o.b"),
+        ("JOIN o.b AS x USING(a)", "o.b"), ("JOIN o.b AS x ON o.a=x.a", "o.b")] {
+        let sql = "SELECT o.a FROM src o $tail"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src", name.clone()]
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.nodes.filter { node => node.node_type == "table" }.len() == 2
+        let request = completion_test_request("SELECT o.| FROM src o $tail")
+        request.dialect = "redshift"
+        let tables = completion_context(request).tables_in_scope
+        assert tables.len() == 2 && tables[1].name == name
+    }
+}
+
+test "Redshift can unpivot a previous array element or an unqualified SUPER field" {
+    for source in ["o.b AS item, UNPIVOT item", "UNPIVOT b", "(b)", "b"] {
+        let sql = "SELECT val,attr FROM src o, $source AS val AT attr"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["val","attr"] && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "src", "b", "val")
+        assert !query_source_flow(ctx, "src", "b", "attr")
+    }
+}
+
+test "Redshift editor expands collection aliases and AT labels only on their own bare stars" {
+    for path in ["u.id", "(u.id[0].orders)", "UNPIVOT u.id", "UNPIVOT (u.id)", "id"] {
+        let source = "users u, $path AS item AT idx"
+        let request = completion_test_request("SELECT it| FROM $source")
+        request.dialect = "redshift"
+        let context = completion_context(request)
+        assert context.tables_in_scope.len() == 2 && context.tables_in_scope[1].name.is_empty()
+        assert context.columns_in_scope.any { c => c.name == "item" && c.table.is_none() }
+        assert context.columns_in_scope.any { c => c.name == "idx" && c.table.is_none() }
+        assert items_scoped_names("redshift", "SELECT it| FROM $source").contains("item")
+        assert items_scoped_names("redshift", "SELECT q.| FROM (SELECT * FROM $source) q") == ["email","id","idx","item"]
+        assert items_scoped_names("redshift", "SELECT q.| FROM (SELECT u.* FROM $source) q") == ["email","id"]
+    }
+    let query = "SELECT * FROM users u, u.id AS item, UNPIVOT item AS val AT attr"
+    assert items_scoped_names("redshift", "SELECT q.| FROM ($query) q") == ["attr","email","id","item","val"]
+}
+
+test "Redshift UNPIVOT aliases remain local to later collection paths" {
+    for path in ["o.b", "(o.b[o.a].items)"] {
+        let sql = "SELECT part FROM src o, UNPIVOT $path AS val AT attr, val.child AS part"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "b", "part")
+        assert query_source_flow(ctx, "src", "a", "part") == path.contains("o.a")
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Redshift generated record stars normalize the decoded alias before physical lookup" {
+    for alias in ["up", "UP", "\"Up\""] {
+        let sql = "SELECT $alias.* FROM src o, UNNEST(o.b) WITH OFFSET AS \"Up\"(\"Item\")"
+        let ctx = rel_alias_context("redshift")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["item","offset_col"]
+        assert query_source_flow(ctx, "src", "b", "item") && ctx.issues.is_empty()
+    }
+}
+
+test "Redshift collection paths read the SUPER root and the subscript without inventing a table" {
+    for (item, extra, source) in [
+        ("item", "idx", "(o.b[0].items) AS item AT idx"),
+        ("item", "idx", "o.b[o.a].items AS item AT idx"),
+        ("val", "attr", "UNPIVOT (o.b[o.a].items) AS val AT attr"),
+        ("item", "offset_col", "UNNEST(o.b[o.a+1].items) WITH OFFSET AS up(item)"),
+    ] {
+        let sql = "SELECT $item,$extra FROM src o, $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == [item.clone(),extra.clone()]
+        assert query_source_flow(ctx, "src", "b", item)
+        assert query_source_flow(ctx, "src", "a", item) == source.contains("o.a")
+        assert !query_source_flow(ctx, "src", "b", extra)
+        assert !query_source_flow(ctx, "src", extra, extra)
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Redshift time travel and inheritance keep the source alias after the table" {
+    for suffix in ["*", "AS OF TIMESTAMP '2026-12-01'", "AS OF TIMESTAMP (DATEADD(hour,-6,SYSDATE))"] {
+        let sql = "SELECT o.a FROM src $suffix AS o"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "a") && ctx.issues.is_empty()
+    }
+}
+
+test "Redshift offsets are generated after the value and respect explicit names" {
+    for (labels, offset) in [("item", "offset_col"), ("item, idx", "idx")] {
+        let source = "src o, UNNEST(o.b) WITH OFFSET AS up($labels)"
+        for projection in ["*", "up.*", "up.item,up.$offset", "item,$offset"] {
+            let sql = "SELECT $projection FROM $source"
+            assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+            let ctx = rel_alias_context("redshift")
+            let fields = query_test_sql(mut ctx, sql)
+            let names: Vec<str> = if projection == "*" { ["a","b","item",offset.clone()] }
+                else { ["item",offset.clone()] }
+            assert fields.map { c => c.name.clone() } == names
+            assert query_source_flow(ctx, "src", "b", "item") && !query_source_flow(ctx, "src", "b", offset)
+            assert !query_source_flow(ctx, "src", offset, offset)
+            assert ctx.issues.is_empty()
+        }
+        let editor = "users u, UNNEST(u.id) WITH OFFSET AS up($labels)"
+        let names: Vec<str> = if offset == "idx" { ["idx","item"] } else { ["item","offset_col"] }
+        assert items_scoped_names("redshift", "SELECT up.| FROM $editor") == names
+        assert items_scoped_names("redshift", "SELECT q.| FROM (SELECT up.* FROM $editor) q") == names
+        assert items_scoped_names("redshift", "SELECT u.| FROM $editor") == ["email","id"]
+    }
+    let source = "src o, UNNEST(o.b) WITH OFFSET AS up(item)"
+    let sql = "WITH q AS (SELECT * FROM $source) SELECT q.item,q.offset_col,q.a FROM q"
+    let result = analyze_at(AnalyzeRequest { dialect: "redshift", sql }, 0)
+    assert !result.summary.has_errors
+    assert !(result.nodes.any { n => n.qualified_name == .Some("src.item") ||
+        n.qualified_name == .Some("src.offset_col") })
+}
+
+test "Redshift UNNEST records expose only their declared elements" {
+    let source = "src o, UNNEST(o.b) AS up(product)"
+    for item in ["up.product", "up.*", "*"] {
+        let sql = "SELECT $item FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+        let ctx = rel_alias_context("redshift")
+        let outputs = query_test_sql(mut ctx, sql)
+        let names: Vec<str> = if item == "*" { ["a","b","product"] } else { ["product"] }
+        assert outputs.map { c => c.name.clone() } == names
+        assert query_source_flow(ctx, "src", "b", "product")
+        assert !query_source_flow(ctx, "src", "product", "product")
+    }
+    let other = rel_alias_context("redshift")
+    let original = query_test_sql(mut other, "SELECT o.* FROM $source")
+    assert original.map { c => c.name.clone() } == ["a","b"]
+    let path = rel_alias_context("redshift")
+    let _ = query_test_sql(mut path, "SELECT up.product.specs.size AS x, product.price AS y FROM $source")
+    assert query_source_flow(path, "src", "b", "x") && query_source_flow(path, "src", "b", "y")
+    let editor = "users u, UNNEST(u.id) AS up(product)"
+    assert items_scoped_names("redshift", "SELECT up.| FROM $editor") == ["product"]
+    assert items_scoped_names("redshift", "SELECT q.| FROM (SELECT up.* FROM $editor) q") == ["product"]
+}

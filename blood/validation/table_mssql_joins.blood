@@ -1,0 +1,140 @@
+namespace flowscope
+
+// SQL Server hints need an explicit join type. Fabric uses distribution
+// hints instead of REMOTE or LOCAL, including an optional column count.
+priv fn val_mssql_join_head(mut p: ValParser) -> Option<ValJoin> fails { ValError } {
+    if val_take(mut p, "CROSS") {
+        if !val_take(mut p, "JOIN") { val_need(mut p, "APPLY")? }
+        return .Some(.Unconstrained)
+    }
+    if val_take(mut p, "OUTER") {
+        val_need(mut p, "APPLY")?
+        return .Some(.Unconstrained)
+    }
+    // Keep the established NATURAL and USING spellings for ported SQL.
+    let natural = val_take(mut p, "NATURAL")
+    if val_take(mut p, "INNER") || val_take(mut p, "LEFT") || val_take(mut p, "RIGHT") || val_take(mut p, "FULL") {
+        if !p.t[p.i - 1].word("INNER") { let _ = val_take(mut p, "OUTER") }
+        if p.dialect == "fabric" && val_take(mut p, "REDISTRIBUTE") {
+            if val_take(mut p, "(") {
+                val_mssql_integer(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else if !(p.dialect == "fabric" && val_take(mut p, "REPLICATE")) {
+            let local = p.dialect == "mssql" && val_take(mut p, "LOCAL")
+            if (val_key(p) is "HASH" | "MERGE" | "LOOP") || p.dialect == "mssql" && !local && val_matches(p, "REMOTE") {
+                p.i += 1
+            } else if local { fail val_expected(p, "HASH, MERGE or LOOP after LOCAL") }
+        }
+    } else if !natural && !val_matches(p, "JOIN") { return .None }
+    val_need(mut p, "JOIN")?
+    if natural { .Some(.Unconstrained) } else { .Some(.Ordinary) }
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlJoinScope { Source, Group, Odbc }
+
+// A qualified JOIN opens a pending predicate. Closing the innermost
+// JOIN can introduce a pivot before another ON closes the outer JOIN.
+// The ODBC escape requires a qualified join at the root of this tree.
+priv fn val_mssql_join_tail(mut p: ValParser, visit: (Span, bool) -> (), mut info: ValFactorInfo,
+                            scope: ValMssqlJoinScope, first: u64, pivot: (u64, Span) -> ()) fails { ValError } {
+    let odbc = scope == .Odbc
+    if scope == .Group && info.wrapped { fail val_expected(p, "a join inside parentheses") }
+    let parents: Vec<u64> = []
+    let left = first
+    let qualified = false
+    loop {
+        let .Some(join) = val_mssql_join_head(mut p)? else { break }
+        let start = p.i
+        let using_name = val_matches(p, "USING") && !(val_next(p) is "(" | ".")
+        let escape = val_matches(p, "{")
+        if val_matches(p, "ON") || escape && join != .Ordinary { fail val_expected(p, "a relation after JOIN") }
+        // CROSS JOIN and APPLY take a single element. Any following
+        // PIVOT transforms the join, including its left input.
+        // USING can name the result of an APPLY or CROSS JOIN unless
+        // its column list closes a pending qualified join.
+        let pending = join == .Ordinary || !parents.is_empty()
+        let right = val_factor(mut p, pending, join == .Ordinary)?
+        if join == .Ordinary && (using_name || escape) && !val_matches(p, "ON") {
+            p.i = start
+            fail val_expected(p, "a relation after JOIN")
+        }
+        visit(Span { start, end: p.i }, right.wrapped)
+        info = ValFactorInfo { joined: true }
+        qualified = false
+        if join == .Ordinary {
+            parents.push(left)
+            left = start
+        }
+        loop {
+            while val_key(p) is "PIVOT" | "UNPIVOT" {
+                if scope == .Group && parents.is_empty() { fail val_expected(p, "a pivot outside the parenthesized join") }
+                let suffix = p.i
+                info = val_mssql_pivot(mut p)?
+                pivot(left, Span { start: suffix, end: p.i })
+                qualified = false
+            }
+            if parents.is_empty() || odbc && !val_matches(p, "ON") || !val_join_constraint(mut p)? { break }
+            left = parents[parents.len() - 1]
+            parents.truncate(parents.len() - 1)
+            info = ValFactorInfo { joined: true }
+            qualified = true
+        }
+    }
+    if !parents.is_empty() { fail val_expected(p, "ON or USING after JOIN") }
+    if odbc && !qualified { fail val_expected(p, "a qualified JOIN inside an ODBC escape") }
+}
+
+// Enter after '{'. The visitor sees one brace-inclusive factor and
+// walks its internal joins separately, like a parenthesized source.
+priv fn val_mssql_odbc_join(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "OJ")?
+    let first = p.i
+    let info = val_factor(mut p)?
+    if p.t[first].text != "{" {
+        val_mssql_join_tail(mut p, { _, _ => () }, mut info, .Odbc, first, { _, _ => () })?
+    }
+    val_need(mut p, "}")?
+}
+
+priv fn val_mssql_fixed_column(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    val_mssql_object_name(mut p, 4)?
+    if p.i > start + 1 && (p.i == start + 2 || p.t[p.i - 3].text == ".") {
+        fail val_expected(p, "a table before the column")
+    }
+}
+
+// The aggregate and FOR argument use fixed column references in
+// T-SQL. PIVOT creates names in its IN list, UNPIVOT reads columns.
+priv fn val_mssql_pivot(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    let pivot = val_take(mut p, "PIVOT")
+    if !pivot { val_need(mut p, "UNPIVOT")? }
+    val_need(mut p, "(")?
+    if pivot {
+        val_mssql_object_name(mut p, 4)?
+        val_need(mut p, "(")?
+        val_mssql_fixed_column(mut p)?
+        while val_take(mut p, ",") { val_mssql_fixed_column(mut p)? }
+        val_need(mut p, ")")?
+        val_need(mut p, "FOR")?
+        val_mssql_fixed_column(mut p)?
+        val_need(mut p, "IN")?
+        val_mssql_name_list(mut p)?
+    } else {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "FOR")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "IN")?
+        val_need(mut p, "(")?
+        val_mssql_fixed_column(mut p)?
+        while val_take(mut p, ",") { val_mssql_fixed_column(mut p)? }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, ")")?
+    let start = p.i
+    let _ = val_take(mut p, "AS")
+    val_mssql_source_ident(mut p)?
+    ValFactorInfo { wrapped: true, alias: .Some(Span { start, end: p.i }) }
+}

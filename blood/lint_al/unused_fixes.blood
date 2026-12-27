@@ -1,86 +1,80 @@
 namespace flowscope
 
-// Rust builds a single patch for simple FROM/JOIN declarations across the
-// whole statement. Its conservative text check also sees references inside
-// comments or strings, independent of semantic scope and liveness.
-priv fn al_unused_edits(doc: LintInput, stmt: AlStatement, mode: str) -> Vec<IssuePatchEdit> {
+// Plan against the exact declarations that failed AL05. Rescanning every
+// FROM clause by name would also remove unrelated aliases in other scopes.
+priv fn al_unused_edits(doc: LintInput, stmt: AlStatement, unused: Vec<AlUnused>,
+                        mode: str, shadowed: Set<u64>) -> Vec<IssuePatchEdit> {
     if stmt.tokenizer_failed { return [] }
-    let used = al_text_qualifiers(doc, stmt, mode)
-    if al_batch_go(doc, stmt.end - 1) {
-        let _ = used.insert(al_prefix(doc.tokens[stmt.end - 1], mode, doc.dialect))
-    }
-    if !stmt.original.is_empty() {
-        return al_unused_declarations(stmt.original, 0, stmt.original.len(), doc.dialect, mode, used)
-    }
-    al_unused_declarations(doc.tokens, stmt.first, stmt.end, doc.dialect, mode, used)
-}
-
-priv fn al_unused_declarations(tokens: Vec<Token>, first: u64, end: u64, dialect: str,
-                               mode: str, used: Set<str>) -> Vec<IssuePatchEdit> {
-    let decided: Map<str, bool> = []
+    let used = al_text_qualifiers(doc, stmt, mode, shadowed)
     let edits: Vec<IssuePatchEdit> = []
-    let i = first
-    while i < end {
-        if !tokens[i].word("FROM") && !tokens[i].word("JOIN") {
-            i += 1
+    for entry in unused {
+        let token = doc.tokens[entry.alias]
+        let name = unquote(token.text)
+        if al_protected_alias(name) ||
+            used.contains(al_prefix(token, mode, doc.dialect)) || token.text != doc.sql[token.start..token.end] {
             continue
         }
-        i += 1
-        while i < end {
-            let .Some(factor) = al_simple_declaration(tokens, i, end, dialect) else { break }
-            if factor.alias is .Some(alias) {
-                let token = tokens[alias]
-                let name = unquote(token.text)
-                let key = lower(name)
-                if token.text.starts_with("'") || (token.ident() && al_raw_name(name, true)) {
-                    if !decided.contains(key) {
-                        let remove = !al_protected_alias(name) && !used.contains(al_prefix(token, mode, dialect)) &&
-                            !(dialect == "redshift" && al_qualify_prefix(tokens, first, end, name))
-                        decided.insert(key.clone(), remove)
-                    }
-                    if decided.get(key) ?? false {
-                        edits.push(al_patch(tokens[factor.end - 1].end, tokens[factor.next - 1].end, ""))
-                    }
-                }
-            }
-            i = factor.next
-            if i >= end || tokens[i].text != "," { break }
-            i += 1
-        }
+        if al_unused_edit(doc, entry) is .Some(edit) { edits.push(move edit) }
     }
     move edits
 }
 
-priv fn al_simple_declaration(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) -> Option<AlFactor> {
-    if tokens[start].word("LATERAL") || (dialect == "databricks" && tokens[start].text == "(") {
-        let .Some(parsed) = al_factor(tokens, start, limit, dialect) else { return .None }
-        let factor = parsed
-        if factor.kind == .Values { return .Some(factor) }
-        if factor.kind == .Lateral && factor.name_end == factor.start + 1 {
-            if factor.alias is .Some(alias) { factor.next = alias + 1 }
-            return .Some(factor)
-        }
-        return .None
-    }
-    let end = if dialect == "sqlite" {
-        al_object_end(tokens, start, limit, dialect)
-    } else {
-        std.num.min(qualified_end(tokens, start), limit)
-    }
-    if end == start { return .None }
-    for i in start..end {
-        if tokens[i].text != "." && !al_raw_name(unquote(tokens[i].text), true) { return .None }
-    }
-    let factor = AlFactor { start, name_end: end, end, next: end, kind: .Table }
-    let alias = if end < limit && tokens[end].word("AS") { end + 1 } else { end }
-    if alias < limit && al_alias_token(tokens[alias]) {
-        factor.alias = .Some(alias)
-        factor.next = alias + 1
-    }
-    .Some(move factor)
+priv fn al_unused_edit(doc: LintInput, entry: AlUnused) -> Option<IssuePatchEdit> {
+    let token = doc.tokens[entry.alias]
+    if entry.blocked || entry.leading > token.start || lex_split_number(token.text, doc.dialect) ||
+        token.text != doc.sql[token.start..token.end] ||
+        !lint_is_literal(doc, Span { start: entry.leading, end: token.end }) { return .None }
+    let gap = doc.sql[entry.leading..token.start].trim()
+    if !gap.is_empty() && !std.text.eq_ignore_ascii_case(gap, "AS") { return .None }
+    let span = Span { start: entry.leading, end: token.end }
+    .Some(al_patch(entry.leading, token.end, al_rf_separate(doc, span, "")))
 }
 
-priv fn al_text_qualifiers(doc: LintInput, stmt: AlStatement, mode: str) -> Set<str> {
+// A correlated table path can start with a parent alias. BigQuery can
+// delimit the entire path, so its first token may already include a dot.
+priv fn al_path_input(doc: LintInput, i: u64, end: u64, mode: str) -> Option<str> {
+    if !(doc.dialect is "bigquery" | "redshift") || i == 0 ||
+        !(doc.tokens[i - 1].upper is "FROM" | "JOIN" | ",") || !doc.tokens[i].ident() { return .None }
+    let t = doc.tokens[i]
+    if i + 1 < end && doc.tokens[i + 1].text == "." { return .Some(al_prefix(t, mode, doc.dialect)) }
+    if doc.dialect == "bigquery" && t.kind == "quoted" {
+        let path = unquote(t.text)
+        let dot = path.find(".") ?? path.len()
+        if dot < path.len() { return .Some(al_usage_key(path[..dot].clone(), true, mode, doc.dialect)) }
+    }
+    .None
+}
+
+// An opaque expression may still contain a real qualifier. Check the
+// significant tokens of just this query, ignoring comments, string values,
+// and references resolved to an alias in a nested scope.
+priv fn al_unvisited_qualifiers(doc: LintInput, query: AlQuery, mode: str, shadowed: Set<u64>) -> Set<str> {
+    let blocked: Set<str> = []
+    if doc.dialect == "generic" { return move blocked }
+    for i in query.start + 1..query.end - 1 {
+        let t = doc.tokens[i]
+        // MySQL's lock targets are table bindings even when they are
+        // not counted as column references by the unused-alias rule.
+        if t.word("FOR") && dialect_family(doc.dialect) == "mysql" &&
+            al_rf_lock_targets(doc, i, query.end) is .Some(names) {
+            for target in names.start..names.end {
+                if doc.tokens[target].ident() { let _ = blocked.insert(al_prefix(doc.tokens[target], mode, doc.dialect)) }
+            }
+        }
+        if al_path_input(doc, i, query.end, mode) is .Some(input) && !shadowed.contains(t.start) {
+            let _ = blocked.insert(move input)
+        }
+        if doc.tokens[i + 1].text != "." || shadowed.contains(t.start) || al_rf_dash_suffix(doc.tokens, i, doc.dialect) ||
+            (doc.tokens[i - 1].upper is "." | "AS" | "JOIN") ||
+            t.depth == doc.tokens[query.start].depth && al_table_from(doc.tokens, query.start, i - 1, doc.dialect) { continue }
+        if t.ident() || al_rf_string_name(t, doc.dialect) {
+            let _ = blocked.insert(al_prefix(t, mode, doc.dialect))
+        }
+    }
+    move blocked
+}
+
+priv fn al_text_qualifiers(doc: LintInput, stmt: AlStatement, mode: str, shadowed: Set<u64>) -> Set<str> {
     let used: Set<str> = []
     // SQLite accepts single-quoted identifiers on either side of a dot.
     // They are string tokens to the expression visitor, but removing a
@@ -95,6 +89,7 @@ priv fn al_text_qualifiers(doc: LintInput, stmt: AlStatement, mode: str) -> Set<
     let end = doc.spans[stmt.index].end
     let i = stmt.offset
     while i < end {
+        let at = i
         let b = doc.sql.byte(i)
         let quoted = b == '"' || b == '`' || b == '['
         let start = i
@@ -113,22 +108,11 @@ priv fn al_text_qualifiers(doc: LintInput, stmt: AlStatement, mode: str) -> Set<
         }
         let stop = i
         if quoted { i += 1 }
-        if i < end && doc.sql.byte(i) == '.' {
+        if i < end && doc.sql.byte(i) == '.' && !shadowed.contains(at) {
             let _ = used.insert(al_usage_key(doc.sql[start..stop].clone(), quoted, mode, doc.dialect))
         }
     }
     move used
-}
-
-priv fn al_qualify_prefix(tokens: Vec<Token>, first: u64, end: u64, name: str) -> bool {
-    let qualify = false
-    let prefix = "${upper(name)}_"
-    for i in first..end {
-        if !qualify && tokens[i].word("WHERE") { return false }
-        if tokens[i].word("QUALIFY") { qualify = true }
-        if qualify && tokens[i].ident() && upper(unquote(tokens[i].text)).starts_with(prefix) { return true }
-    }
-    false
 }
 
 priv fn al_protected_alias(name: str) -> bool {

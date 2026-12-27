@@ -1,0 +1,275 @@
+namespace flowscope
+
+test "ST09 and ST11 resolve string-delimited aliases separately from table names" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, tables) in [
+        ("ansi", "a AS 't' LEFT JOIN b AS 'u'"), ("mysql", "a AS \"t\" LEFT JOIN b AS \"u\""),
+        ("sqlite", "'t' LEFT JOIN 'u'"), ("duckdb", "'t' LEFT JOIN 'u'"),
+        ("hive", "\"t\" LEFT JOIN \"u\""), ("sparksql", "db.\"t\" LEFT JOIN db.\"u\""),
+        ("mssql", "db.'t' LEFT JOIN db.'u'"),
+    ] {
+        let sql = "SELECT t.k FROM $tables ON u.id=t.id"
+        let start = sql.find("u.id")?
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        let expected = sql.replace("u.id=t.id", "t.id=u.id")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span {
+            start: sql.find("JOIN ")? + 5, end: sql.find(" ON")?,
+        })
+        assert lint_test_findings(sql.replace("t.k", "t.k, u.k"), dialect, "LINT_ST_011")?.is_empty()
+    }
+    let quoted = "SELECT * FROM a AS 't' LEFT JOIN b AS 'u' ON u.id=t.id"
+    assert lint_test_findings(quoted, "snowflake", "LINT_ST_009")?.is_empty()
+    assert lint_test_findings(quoted, "snowflake", "LINT_ST_011")?.is_empty()
+}
+
+test "ST02 and ST06 distinguish a delimited reference from an ordinary string" {
+    for (dialect, name) in [("sqlite", "'t'.id"), ("databricks", "'t'.id"), ("hive", "\"t\".id")] {
+        let sql = "SELECT CASE WHEN $name IS NOT NULL THEN $name END FROM t"
+        let simple = fix_config(["LINT_ST_002"])
+        assert fix_sql(sql, dialect, simple, FixOptions {}).sql == "SELECT $name FROM t"
+        let plain = "SELECT CASE WHEN 't' IS NOT NULL THEN 't' END FROM t"
+        assert lint_test_findings(plain, dialect, "LINT_ST_002")?.is_empty()
+        let order = fix_config(["LINT_ST_006"])
+        let target = "SELECT 1+1, $name FROM t"
+        assert fix_sql(target, dialect, order, FixOptions {}).sql == "SELECT $name, 1+1 FROM t"
+    }
+    let label = "SELECT t.'label', b FROM a"
+    assert lint_test_findings(label, "mssql", "LINT_ST_006")?.is_empty()
+}
+
+test "ST07 requires a table binding for each qualifier" {
+    let config = fix_config(["LINT_ST_007"])
+    for (dialect, tables) in [
+        ("bigquery", "t JOIN UNNEST(t.ids) AS x"), ("postgres", "t JOIN UNNEST(t.ids) AS x (id)"),
+        ("duckdb", "generate_series(1,4) AS x JOIN t"), ("postgres", "t JOIN generate_series(1,4) AS x"),
+        ("sqlite", "'t' JOIN 'u'"), ("mysql", "t JOIN `mixed name`"), ("mysql", "t JOIN `SELECT`"),
+    ] {
+        let sql = "SELECT t.id FROM $tables USING(id)"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        let start = sql.find("USING")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 5 })
+        assert issues[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    for (dialect, tables) in [
+        ("postgres", "t JOIN json_each(t.info) AS x"), ("mysql", "`t` JOIN `x`"),
+        ("sparksql", "`t` JOIN `x`"), ("flink", "`t` JOIN `x`"),
+        ("sqlite", "a AS 't' JOIN b AS 'x'"),
+    ] {
+        let sql = "SELECT t.id FROM $tables USING(id)"
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("USING(id)", "ON t.id = x.id")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST07 respects MySQL column case and conditional alias visibility" {
+    let config = fix_config(["LINT_ST_007"])
+    let cases: Vec<(str, u64)> = [
+        ("SELECT ID FROM a JOIN b USING(id)", 1),
+        ("SELECT a.name FROM a JOIN b USING(id) WHERE `ID`>2", 1),
+        ("SELECT a.id FROM a JOIN b USING(id) JOIN c USING(ID)", 2),
+        ("SELECT 1 FROM a /*!50120 AS x */ JOIN b USING(id)", 1),
+        ("SELECT a.id FROM a JOIN b /*!50120 AS tmp */ USING(id)", 1),
+        ("SELECT a.id FROM a JOIN b /*!50130 AS tmp */ /*!50120 USING(id) */", 1),
+    ]
+    for dialect in ["mysql", "mariadb"] {
+        for (sql, count) in cases {
+            let start = sql.find("USING")?
+            let issues = lint_test_findings(sql, dialect, "LINT_ST_007")?
+            assert issues.len() == count
+            assert issues[0].span == .Some(Span { start, end: start + 5 })
+            assert !issues.any { issue => issue.autofix.is_some() }
+            for unsafe in [false, true] {
+                assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe }).changed
+            }
+        }
+        for sql in [
+            "SELECT a.name FROM a JOIN b AS tmp USING(id)",
+            "SELECT a.name FROM a /*!50120 JOIN b AS tmp USING(id) */",
+        ] {
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == sql.replace("USING(id)", "ON a.id = tmp.id")
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        }
+    }
+    let sql = "SELECT \"ID\" FROM a JOIN b USING(id)"
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == sql.replace("USING(id)", "ON a.id = b.id")
+}
+
+test "ST07 keeps identifiers and keywords separate when removing USING parentheses" {
+    let config = fix_config(["LINT_ST_007"])
+    for dialect in ["ansi", "postgres"] {
+        for (suffix, gap) in [
+            ("WHERE a.id>0", " "), ("ORDER BY a.id", " "), ("JOIN c ON TRUE", " "),
+            (";", ""), ("/* keep */WHERE a.id>0", ""),
+        ] {
+            let sql = "SELECT a.id FROM a JOIN b USING(id)$suffix"
+            let expected = "SELECT a.id FROM a JOIN b ON a.id = b.id$gap$suffix"
+            assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+            assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+        }
+        let sql = "SELECT a.id FROM a JOIN b AS \"x\"USING(id)WHERE a.id>0"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace("USING(id)", " ON a.id = \"x\".id ")
+        let merged = "SELECT a.id FROM a JOIN b USING(id)WHERE id>0"
+        assert !fix_sql(merged, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST07 preserves DuckDB ASOF inequalities and rewrites ordinary equality joins" {
+    let config = fix_config(["LINT_ST_007"])
+    for op in ["ASOF", "ASOF LEFT", "ASOF INNER", "ASOF FULL OUTER", "ASOF SEMI", "ASOF ANTI"] {
+        let sql = "SELECT t.symbol, p.price FROM trades AS t $op JOIN prices AS p USING (symbol, ts)"
+        let hit = lint_test_findings(sql, "duckdb", "LINT_ST_007")?
+        let start = sql.find("USING")?
+        assert hit.len() == 1 && hit[0].span == .Some(Span { start, end: start + 5 })
+        assert hit[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    let sql = "SELECT t.symbol, p.price FROM trades AS t LEFT JOIN prices AS p USING (symbol, ts)"
+    assert fix_sql(sql, "duckdb", config, FixOptions {}).sql ==
+        sql.replace("USING (symbol, ts)", "ON t.symbol = p.symbol AND t.ts = p.ts")
+}
+
+test "ST07 distinguishes names excluded from a qualified wildcard from inputs to REPLACE" {
+    let config = fix_config(["LINT_ST_007"])
+    for (dialect, target) in [
+        ("bigquery", "a.*, b.* EXCEPT(id)"), ("bigquery", "b.* EXCEPT(id) REPLACE (a.id + 1 AS val)"),
+        ("sparksql", "b.* EXCEPT(id, val)"), ("databricks", "b.* EXCEPT(id)"),
+        ("snowflake", "a.*, b.* EXCLUDE (id)"), ("snowflake", "a.* RENAME (id AS new_id)"),
+    ] {
+        let sql = "SELECT $target FROM a LEFT JOIN b USING(id)"
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("USING(id)", "ON a.id = b.id")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    for (dialect, target) in [
+        ("bigquery", "b.* EXCEPT(id) REPLACE (id + 1 AS val)"), ("bigquery", "b.* EXCEPT(id), id"),
+        ("sparksql", "* EXCEPT(id.field)"), ("databricks", "* EXCEPT(other.id)"),
+        ("duckdb", "b.* EXCLUDE id"), ("redshift", "b.* EXCLUDE id"),
+    ] {
+        let sql = "SELECT $target FROM a LEFT JOIN b USING(id)"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        assert found.len() == 1 && found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST05 respects declaration order and nesting of BigQuery WITH expression variables" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let head = "SELECT t.id FROM oth AS t JOIN"
+    for expr in [
+        "WITH(t AS 1, t)", "WITH(t AS 1, x AS t, x)", "WITH(t AS ARRAY[1,2], y AS t[0], y)",
+        "COALESCE(WITH(t AS 1, WITH(a AS t, a)), 0)", "WITH(`t` AS STRUCT(1 AS f), T.f)",
+        "WITH(t AS 1, (SELECT t FROM child))", "a.* EXCEPT (t)",
+    ] {
+        let child = "SELECT $expr FROM a"
+        let sql = "$head ($child) AS q ON TRUE"
+        let hit = lint_test_findings(sql, "bigquery", "LINT_ST_005")?
+        assert hit.len() == 1 && hit[0].span == .Some(Span { start: head.len() + 1, end: head.len() + 2 })
+        let expected = "WITH q AS ($child)\n$head q ON TRUE"
+        assert fix_sql(sql, "bigquery", config, opts).sql == expected
+        assert !fix_sql(expected, "bigquery", config, opts).changed
+    }
+    for expr in [
+        "WITH(t AS t, t)", "WITH(a AS t, a)", "COALESCE(WITH(z AS t.k, z),0)",
+        "WITH(z AS SAFE_CAST(t AS INT64), z)", "WITH(a AS WITH(t AS 1,t), t)",
+        "(WITH(t AS 1, (SELECT t FROM c)) + t)", "a.* EXCEPT (v) REPLACE (t+1 AS k)",
+    ] {
+        let sql = "$head (SELECT $expr FROM a) AS q ON TRUE"
+        assert lint_test_findings(sql, "bigquery", "LINT_ST_005")?.is_empty()
+        assert !fix_sql(sql, "bigquery", config, opts).changed
+    }
+    let nested = "$head (SELECT WITH(t AS (SELECT t FROM child), t) FROM a) AS q ON TRUE"
+    let blocked = lint_test_findings(nested, "bigquery", "LINT_ST_005")?
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    assert !fix_sql(nested, "bigquery", config, opts).changed
+}
+
+test "ST07 checks BigQuery WITH initializers before making local variables visible" {
+    let config = fix_config(["LINT_ST_007"])
+    for expr in ["WITH(id AS 1, id)", "WITH(id AS a.id, id)", "WITH(id AS 2, x AS id, x)"] {
+        let sql = "SELECT $expr AS v FROM a JOIN b USING (id)"
+        assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == sql.replace("USING (id)", "ON a.id = b.id")
+    }
+    for expr in ["WITH(x AS id, x)", "WITH(id AS id+1, id)", "(WITH(x AS id, x))", "WITH(id AS 1, id)+id"] {
+        let sql = "SELECT $expr AS v FROM a JOIN b USING (id)"
+        let hits = lint_test_findings(sql, "bigquery", "LINT_ST_007")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, "bigquery", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST10 and ST11 distinguish BigQuery WITH expressions from nested queries" {
+    let compare = "SELECT COALESCE(WITH(v AS a.id, v=v), false) FROM a"
+    let op = compare.find("=")?
+    let constant = lint_test_findings(compare, "bigquery", "LINT_ST_010")?
+    assert constant.len() == 1 && constant[0].span == .Some(Span { start: op, end: op + 1 })
+    let from = "FROM a LEFT JOIN oth AS t ON a.id=t.id"
+    for expr in ["WITH(t AS a.id, a.t)", "a.* EXCEPT(t)", "WITH(t AS 1, 2)"] {
+        let sql = "SELECT $expr $from"
+        let found = lint_test_findings(sql, "bigquery", "LINT_ST_011")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: sql.find("oth")?, end: sql.find(" ON")? })
+    }
+    for expr in ["COALESCE(WITH(x AS t, x),0)", "(WITH(t AS 1, t))", "WITH(t AS STRUCT(1 AS f), t.f)"] {
+        assert lint_test_findings("SELECT $expr $from", "bigquery", "LINT_ST_011")?.is_empty()
+    }
+}
+
+test "ST09 and ST11 distinguish aliases before a join type from ClickHouse strictness" {
+    for (dialect, alias, join) in [
+        ("postgres", "ASOF", "LEFT"), ("sqlite", "SEMI", "RIGHT"), ("trino", "ANTI", "FULL OUTER"),
+        ("snowflake", "SEMI", "LEFT"), ("sparksql", "ASOF", "LEFT"), ("clickhouse", "ANY", "FULL"),
+        ("clickhouse", "ALL", "LEFT OUTER"), ("clickhouse", "ASOF", "LEFT OUTER"),
+    ] {
+        let sql = "SELECT a.id FROM a $alias $join JOIN b ON b.k=a.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: 17, end: 19 + alias.len() })
+        assert lint_test_findings(sql, dialect, "LINT_ST_009")?.is_empty()
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_009"]), FixOptions {}).changed
+    }
+    for op in ["ALL FULL OUTER", "ANY INNER", "ASOF LEFT"] {
+        let sql = "SELECT a.id FROM a $op JOIN b ON b.k=a.k"
+        assert lint_test_findings(sql, "clickhouse", "LINT_ST_009")?.len() == 1
+    }
+}
+
+test "ST05 checks Redshift EXCLUDE for outer references before moving a subquery" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let head = "SELECT * FROM tbl AS a LEFT JOIN"
+    for excluded in ["a.id", "(a.id, b.id)"] {
+        let sql = "$head (SELECT b.*, 1 EXCLUDE $excluded FROM b) AS x ON x.id=a.id"
+        assert lint_test_findings(sql, "redshift", "LINT_ST_005")?.is_empty()
+        assert !fix_sql(sql, "redshift", config, opts).changed
+    }
+    for excluded in ["b.id", "(b.id, b.col)"] {
+        let child = "SELECT b.*, 1 EXCLUDE $excluded FROM b"
+        let sql = "$head ($child) AS x ON x.id=a.id"
+        let hits = lint_test_findings(sql, "redshift", "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len() + 1, end: head.len() + 2 })
+        assert fix_sql(sql, "redshift", config, opts).sql == "WITH x AS ($child)\n$head x ON x.id=a.id"
+    }
+}
+
+test "ST06 keeps Redshift EXCLUDE after the entire reordered list" {
+    let config = fix_config(["LINT_ST_006"])
+    for excluded in ["(col2, col3)", "(b.col2, b.col3)", "b.col2", "b.col2, b.col3"] {
+        let sql = "SELECT a.col1, b.* EXCLUDE $excluded FROM table1 AS a, table2 AS b"
+        let hit = lint_test_findings(sql, "redshift", "LINT_ST_006")?
+        assert hit.len() == 1 && hit[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        let expected = sql.replace("a.col1, b.*", "b.*, a.col1")
+        assert fix_sql(sql, "redshift", config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, "redshift", config, FixOptions {}).changed
+    }
+    let sql = "SELECT a + 1, EXCLUDE(n) FROM t"
+    assert lint_test_findings(sql, "redshift", "LINT_ST_006")?.is_empty()
+}

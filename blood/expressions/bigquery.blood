@@ -1,0 +1,52 @@
+namespace flowscope
+
+priv const BIGQUERY_WEEKDAYS: [str; 7] = [
+    "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY",
+]
+
+priv fn bigquery_weekday(name: view str) -> bool {
+    for day in BIGQUERY_WEEKDAYS { if day == name { return true } }
+    false
+}
+
+// The first argument of a chained call is its receiver. A qualified UDF
+// can have the same name as a builtin without sharing its date argument.
+// Return the name token and the one-based position inside the parentheses.
+priv fn bigquery_date_argument(t: [Token], open: u64) -> (u64, u64) {
+    if open == 0 { return (0, 0) }
+    let name = open - 1
+    let chained = false
+    if t[name].text == ")" {
+        if name < 3 { return (0, 0) }
+        name -= 1
+        let head = if name >= 2 && t[name - 1].text == "." && t[name - 2].word("SAFE") { name - 2 } else { name }
+        if head < 2 || t[head - 1].text != "(" || t[head - 2].text != "." { return (0, 0) }
+        chained = true
+    } else if name > 0 && t[name - 1].text == "." {
+        if name < 2 { return (0, 0) }
+        let prefix = t[name - 2]
+        chained = prefix.text is ")" | "]" || prefix.kind == "string"
+        if !chained && (!prefix.word("SAFE") || name >= 3 && t[name - 3].text == ".") { return (0, 0) }
+    }
+    if t[name].kind != "word" { return (0, 0) }
+    let argument: u64 = match t[name].upper {
+        "EXTRACT" if !chained => 1,
+        "DATE_DIFF" | "DATETIME_DIFF" | "TIME_DIFF" | "TIMESTAMP_DIFF" => if chained { 2 } else { 3 },
+        "DATE_TRUNC" | "DATETIME_TRUNC" | "TIME_TRUNC" | "TIMESTAMP_TRUNC" | "LAST_DAY" =>
+            if chained { 1 } else { 2 },
+        _ => 0,
+    }
+    (name, argument)
+}
+
+// WEEK(MONDAY) is one date part. A field access or an expression in
+// the same position still has to be visited when inspecting partial SQL.
+priv fn expr_bigquery_part(t: Vec<Token>, start: u64, end: u64) -> bool {
+    if end == start + 4 {
+        return t[start].word("WEEK") && t[start + 1].text == "(" && t[start + 2].kind == "word" &&
+            bigquery_weekday(t[start + 2].upper) && t[start + 3].text == ")"
+    }
+    end == start + 1 && t[start].kind == "word" && t[start].upper is
+        "DAY" | "WEEK" | "ISOWEEK" | "MONTH" | "QUARTER" | "YEAR" | "ISOYEAR" |
+        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND"
+}

@@ -1,0 +1,96 @@
+namespace flowscope
+
+test "Exasol connections and consumer groups require complete options" {
+    let valid = [
+        "CREATE OR REPLACE CONNECTION source_db TO 'dsn:x' USER 'reader' IDENTIFIED BY 'abc'",
+        "ALTER CONNECTION source_db TO 'one.example:123'",
+        "DROP CONNECTION IF EXISTS \"source_db\"",
+        "CREATE CONSUMER GROUP reporting WITH PRECEDENCE='10', CPU_WEIGHT='50', QUERY_TIMEOUT=10",
+        "ALTER CONSUMER GROUP reporting SET GROUP_TEMP_DB_RAM_LIMIT='1G', IDLE_TIMEOUT=10",
+        "DROP CONSUMER GROUP reporting",
+        "ALTER ROLE analyst SET CONSUMER_GROUP = NULL",
+        "CREATE ROLE [admin]",
+        "ALTER USER [admin] SET CONSUMER_GROUP = [day]",
+        "ALTER SESSION SET TIME_ZONE='Europe/London'",
+        "ALTER SYSTEM SET USER_TEMP_DB_RAM_LIMIT='1G'",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "exasol") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE CONNECTION c TO 'dsn' USER 'me'", "exasol", "IDENTIFIED, found: EOF")
+    check_val_error("ALTER CONNECTION c TO", "exasol", "identifier, found: EOF")
+    check_val_error("CREATE CONSUMER GROUP g WITH BAD_OPT=1", "exasol", "consumer group parameter")
+    check_val_error("ALTER CONSUMER GROUP g SET PRECEDENCE", "exasol", "=, found: EOF")
+    check_val_error("ALTER ROLE r SET CONSUMER_GROUP =", "exasol", "identifier, found: EOF")
+    check_val_error("ALTER SESSION SET USER_TEMP_DB_RAM_LIMIT=1", "exasol", "session parameter")
+    check_val_error("ALTER SYSTEM SET NICE=1", "exasol", "system parameter")
+    assert (try parse_sql_with_dialect("CREATE CONSUMER GROUP g WITH PRECEDENCE=1", "ansi")).is_err()
+}
+
+test "Exasol virtual schemas parse property assignments, refresh lists and ownership" {
+    let valid = [
+        "CREATE VIRTUAL SCHEMA IF NOT EXISTS ext USING adapters.jdbc WITH USERNAME='app' TIMEOUT=15",
+        "ALTER VIRTUAL SCHEMA ext SET CONNECTION_STRING='jdbc:sql' OPTIONS='abc'",
+        "ALTER VIRTUAL SCHEMA ext REFRESH TABLES ext.people, ext.events",
+        "ALTER VIRTUAL SCHEMA ext CHANGE OWNER db_admin",
+        "ALTER SCHEMA s SET RAW_SIZE_LIMIT=64*1024*1024",
+        "ALTER SCHEMA s CHANGE OWNER \"user\"",
+        "DROP FORCE VIRTUAL SCHEMA IF EXISTS s CASCADE",
+        "DROP ADAPTER SCRIPT IF EXISTS adapters.jdbc",
+        "DROP SCRIPT s.run",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "exasol") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE VIRTUAL SCHEMA ext USING a WITH k", "exasol", "=, found: EOF")
+    check_val_error("ALTER VIRTUAL SCHEMA ext REFRESH TABLES a,", "exasol", "identifier, found: EOF")
+    check_val_error("ALTER SCHEMA s SET RAW_SIZE_LIMIT=3*", "exasol", "literal int, found: EOF")
+    check_val_error("DROP ADAPTER SCRIPT IF EXISTS", "exasol", "identifier, found: EOF")
+    assert (try parse_sql_with_dialect("CREATE VIRTUAL SCHEMA ext USING adapter", "oracle")).is_err()
+}
+
+test "Exasol table layouts and comments have distinct boundaries from query aliases" {
+    let valid = [
+        "CREATE TABLE s.t (id INT IDENTITY PRIMARY KEY DISABLE, LIKE src INCLUDING DEFAULTS, v DOUBLE, DISTRIBUTE BY a,b)",
+        "CREATE TABLE t (id INT, dt DATE, PARTITION BY dt, DISTRIBUTE BY id) COMMENT IS 'Log'",
+        "CREATE TABLE t (x INTERVAL DAY(2) TO SECOND(3), d INTERVAL YEAR(4) TO MONTH)",
+        "CREATE TABLE t LIKE source_table (old AS new) EXCLUDING DEFAULTS INCLUDING COMMENTS",
+        "CREATE OR REPLACE FORCE VIEW v (id COMMENT IS 'key', val) AS SELECT id, val FROM t COMMENT IS 'v'",
+        "CREATE TABLE summary AS SELECT * FROM t WITH NO DATA COMMENT IS 'empty'",
+        "DROP TABLE IF EXISTS s.t CASCADE CONSTRAINTS",
+        "DROP TABLE s.t CASCADE CASCADE CONSTRAINTS",
+    ]
+    for sql in valid { check_val_accept(sql, "exasol") }
+    let ctas = "CREATE OR REPLACE TABLE summary AS SELECT * FROM src COMMENT IS 'snapshot'"
+    check_val_accept(ctas, "exasol")
+    assert val_statement_type(lex(ctas, "exasol"), "exasol") == "CREATE_TABLE_AS"
+    check_val_error("CREATE TABLE t (id INT, DISTRIBUTE BY id, DISTRIBUTE BY b)", "exasol", "distinct distribution")
+    check_val_error("CREATE TABLE t (id INT, PARTITION BY )", "exasol", "identifier, found: )")
+    check_val_error("CREATE TABLE t (id INT, DISTRIBUTE BY (id))", "exasol", "identifier, found: (")
+    check_val_error("CREATE FORCE VIEW v AS SELECT * FROM t COMMENT IS", "exasol", "found: EOF")
+    check_val_error("DROP TABLE t CASCADE CASCADE", "exasol", "end of statement")
+}
+
+test "Exasol alter table validates column, key and constraint operations" {
+    let valid = [
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS price DECIMAL(18,2)",
+        "ALTER TABLE t ADD (notes VARCHAR(10) DEFAULT 'none')",
+        "ALTER TABLE t MODIFY (qty INT NOT NULL)",
+        "ALTER TABLE t ALTER COLUMN id SET IDENTITY 10",
+        "ALTER TABLE t ALTER id SET IDENTITY(20)",
+        "ALTER TABLE t ALTER id DROP IDENTITY",
+        "ALTER TABLE t DROP COLUMN IF EXISTS old_col CASCADE CONSTRAINTS",
+        "ALTER TABLE t MODIFY CONSTRAINT ref DISABLE",
+        "ALTER TABLE t RENAME CONSTRAINT ref TO fk",
+        "ALTER TABLE t DROP DISTRIBUTION AND PARTITION KEYS",
+        "ALTER TABLE t DISTRIBUTE BY id, dept, PARTITION BY dt",
+    ]
+    for sql in valid { check_val_accept(sql, "exasol") }
+    check_val_error("ALTER TABLE t ADD (x INT", "exasol", "), found: EOF")
+    check_val_error("ALTER TABLE t ALTER id SET IDENTITY()", "exasol", "literal int, found: )")
+    check_val_error("ALTER TABLE t DROP PARTITION AND KEYS", "exasol", "DISTRIBUTION, found: KEYS")
+    check_val_error("ALTER TABLE t MODIFY CONSTRAINT fk", "exasol", "DISABLE, found: EOF")
+    check_val_error("ALTER TABLE t RENAME CONSTRAINT fk", "exasol", "TO, found: EOF")
+}

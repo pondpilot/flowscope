@@ -1,0 +1,85 @@
+namespace flowscope
+
+// An unreserved clause name immediately before FROM can complete a
+// projection as an implicit alias. Keep the clause intact when it has
+// an argument of its own, e.g. GROUP BY or QUALIFY <predicate>.
+priv fn cp_projection_label(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    if !(t[i].upper is "ORDER" | "GROUP" | "HAVING" | "INTO" | "QUALIFY" | "RETURNING") ||
+        val_at(t, i + 1) != "FROM" || !cp_implicit_column(t, i, dialect) || cp_reserved_word(t[i].upper, dialect) {
+        return false
+    }
+    let p = ValParser { t, i, dialect, sql: "", lint_extensions: true }
+    if (try val_alias(mut p, false)).is_err() || p.i != i + 1 { return false }
+    words.insert(t[i].start, .ColumnAlias)
+    words.insert(t[i + 1].start, .Keyword)
+    true
+}
+
+// A join modifier and an alias can share a spelling. Ask the source
+// grammar where the preceding relation ends before attributing either
+// the join or a following column list to the word.
+priv fn cp_relation_label(t: Vec<Token>, i: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    if i == 0 || (dialect is "generic" | "clickhouse" | "soql") { return false }
+    let key = t[i].upper
+    let raw = t.view_of()
+    let next = val_at(raw, i + 1)
+    let modifier = key is "NATURAL" | "ASOF" | "SEMI" | "ANTI" | "GLOBAL" | "POSITIONAL" | "ONLY" | "OUTER"
+    if !(next is "(" | "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "ANTI" | "SEMI" |
+        "CROSS" | "NATURAL" | "WHERE") && !modifier { return false }
+    let join = val_lint_join_after(raw, i + 1, dialect)
+    // In consecutive joins the first keyword after JOIN can be a
+    // relation name. It cannot be the previous relation's alias.
+    if t[i - 1].upper is "JOIN" | "FROM" | "," {
+        if next != "JOIN" || !join || cp_reserved_word(key, dialect) { return false }
+        words.insert(t[i].start, .Identifier)
+        return true
+    }
+    let explicit = t[i - 1].word("AS")
+    // AS can introduce an anonymous output list. OVER, FILTER and
+    // WITHIN GROUP can belong to a function in the FROM clause.
+    if !explicit && key == "AS" && next == "(" { return false }
+    let before = i - if explicit { 1 } else { 0 }
+    if before < 2 { return false }
+    let start = before - 1
+    if t[start].text == ")" {
+        start = lt_group_start(raw, start)
+        if start == 0 || start >= before { return false }
+        if t[start - 1].ident() && !(t[start - 1].upper is "FROM" | "JOIN") {
+            if !explicit && (key is "OVER" | "FILTER" | "WITHIN") { return false }
+            start -= 1
+        }
+    } else if !t[start].ident() { return false }
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    if start == 0 || !(t[start - 1].upper is "FROM" | "JOIN" | ",") ||
+        (t[start].upper is "LATERAL" | "ONLY") { return false }
+    if !explicit && key == "AS" && join && am_join_after_as(t, i + 1, dialect) {
+        words.insert(t[i].start, .TableAlias)
+        words.insert(t[i + 1].start, .Keyword)
+        return true
+    }
+    if explicit && words.lookup(t[i - 1].start) == .Some(CpWord.TableAlias) { return true }
+    let p = ValParser { t: raw, i, dialect, sql: "", lint_extensions: true }
+    if join && (explicit || val_lint_join_label(p) || key == "NATURAL" && lint_natural_alias(dialect) ||
+        am_bare_alias(t[i], dialect) || (key is "INTO" | "MINUS" | "ANY" | "ARRAY" | "ONLY") &&
+            !cp_reserved_word(key, dialect)) {
+        words.insert(t[i].start, .TableAlias)
+        return true
+    }
+    if next != "(" && !(key == "INTO" && next == "WHERE") &&
+        !(modifier && (cp_alias_end(raw, i, dialect) || (next is "ON" | "USING"))) { return false }
+    if !explicit && cp_reserved_word(key, dialect) { return false }
+    if dialect_family(dialect) == "mssql" && (key is "ANTI" | "SEMI" | "GLOBAL") && cp_alias_end(raw, i, dialect) {
+        words.insert(t[i].start, .TableAlias)
+        return true
+    }
+    if key == "WITH" && next == "(" && dialect_family(dialect) != "mssql" {
+        p.i += 1
+        if (try val_alias_columns(mut p)).is_err() { return false }
+    } else {
+        p.i = before
+        if (try val_alias(mut p, true)).is_err() || p.i <= i || val_key(p) == "AS" { return false }
+    }
+    if key == "INTO" && next == "WHERE" { words.insert(t[i + 1].start, .Keyword) }
+    words.insert(t[i].start, .TableAlias)
+    true
+}

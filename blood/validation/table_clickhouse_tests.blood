@@ -1,0 +1,129 @@
+namespace flowscope
+
+test "ClickHouse streams combine a cursor, watermark and one time window in order" {
+    check_val_accept("SELECT * FROM events STREAM", "clickhouse")
+    check_val_accept("SELECT * FROM events AS e FINAL SAMPLE 1/2 STREAM BOUNDED UNORDERED CURSOR {'a':1,'b':{'x':0}} WATERMARK FOR ts AS ts - INTERVAL 5 SECOND IDLE TIMEOUT INTERVAL 1 MINUTE TUMBLE INTERVAL 2 SECOND WHERE e.x>1", "clickhouse")
+    check_val_accept("SELECT * FROM events STREAM CURSOR {} WATERMARK FOR ts AS {wm:DateTime64(3)} HOP INTERVAL 1 MINUTE EVERY INTERVAL 5 SECOND", "clickhouse")
+    check_val_accept("SELECT * FROM events STREAM BOUNDED JOIN d AS t STREAM UNORDERED ON events.id=t.id", "clickhouse")
+    check_val_accept("SELECT stream AS stream FROM events AS stream", "clickhouse")
+    for suffix in ["AS s", "FINAL", "SAMPLE 1", "UNORDERED BOUNDED", "BOUNDED BOUNDED", "WATERMARK",
+        "WATERMARK FOR t.ts AS ts", "WATERMARK FOR 'ts' AS ts", "WATERMARK FOR {n:Identifier} AS ts",
+        "WATERMARK FOR ts AS", "WATERMARK FOR ts AS ts IDLE TIMEOUT 1 SECOND", "TUMBLE INTERVAL 5",
+        "TUMBLE INTERVAL -1 SECOND", "TUMBLE INTERVAL 1.1 MINUTE", "TUMBLE INTERVAL 5 UNKNOWN",
+        "TUMBLE INTERVAL 1 SECOND HOP INTERVAL 2 SECOND EVERY INTERVAL 1 SECOND",
+        "HOP INTERVAL 1 SECOND", "HOP INTERVAL 5 SECOND EVERY 1 SECOND"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM events STREAM $suffix", "clickhouse")).is_err()
+    }
+    check_val_error("SELECT x stream FROM events", "clickhouse", "end of statement, found: stream")
+    check_val_error("SELECT * FROM events STREAM BOUNDED", "postgres", "found: BOUNDED")
+}
+
+test "ClickHouse stream cursors require bounded integer leaves and share the recursion budget" {
+    check_val_accept("SELECT * FROM t STREAM CURSOR {'p':{'k':9223372036854775807},'empty':{}}", "clickhouse")
+    for cursor in ["'{}'", "{a:1}", "{'a':-1}", "{'a':2.0}", "{'a':0x10}", "{'a':1,}",
+        "{'a':9223372036854775808}", "{'a':18446744073709551616}", "{'a':{q:UInt32}}", "{'a':'1'}"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t STREAM CURSOR $cursor", "clickhouse")).is_err()
+    }
+    let cursor = "{}"
+    for _ in 0..54 { cursor = "{'n':$cursor}" }
+    check_val_error("SELECT * FROM t STREAM CURSOR $cursor", "clickhouse", "recursion limit exceeded")
+    let sql = "STREAM WATERMARK FOR ts AS ts - 1 IDLE TIMEOUT INTERVAL 2 SECOND TUMBLE INTERVAL 1 MINUTE WHERE ok"
+    let t = lex(sql, "clickhouse")
+    let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+    let span = val_click_stream(mut p)?.get()?
+    assert span.start == 5 && span.end == 8 && val_key(p) == "WHERE"
+}
+
+test "ClickHouse column aliases attach to each table expression before FINAL SAMPLE and STREAM" {
+    for source in ["(SELECT x FROM src)", "numbers(1)", "(a CROSS JOIN b)", "(a, b)",
+        "{db:Identifier}.{name:Identifier}", "t AS q"] {
+        check_val_accept("SELECT * FROM $source(x) FINAL SAMPLE 1/2 OFFSET 1/4 STREAM BOUNDED", "clickhouse")
+        check_val_accept("SELECT * FROM $source(x, y) WHERE x>0", "clickhouse")
+        for columns in ["()", "(1)", "(x,)", "('x')", "(a Int64)", "(x) AS q"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source$columns", "clickhouse")).is_err()
+        }
+    }
+    check_val_accept("SELECT * FROM t SAMPLE 1 / .3", "clickhouse")
+    check_val_accept("SELECT * FROM t SAMPLE 1.2e-2/3 OFFSET 1/10 LIMIT 5", "clickhouse")
+    check_val_accept("SELECT * FROM t SAMPLE 1/2 OFFSET 1/4 OFFSET 3", "clickhouse")
+    for suffix in ["SAMPLE x", "SAMPLE .1", "SAMPLE -1", "SAMPLE 0x10", "SAMPLE 1+2", "SAMPLE (1)", "SAMPLE 1/2 FINAL",
+        "SAMPLE 1 ROWS", "SAMPLE 1 OFFSET x", "TABLESAMPLE SYSTEM (2)", "WITH ORDINALITY", "WITH (x)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t $suffix", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse joins separate locality, strictness, natural keys and predicate requirements" {
+    for join in ["LOCAL LEFT ONLY JOIN", "GLOBAL ONLY RIGHT JOIN", "LOCAL INNER JOIN",
+        "LEFT ANTI OUTER JOIN", "LEFT ANY JOIN", "ANY LEFT JOIN"] {
+        check_val_accept("SELECT a.id FROM src AS a $join dim AS d ON a.id=d.id", "clickhouse")
+    }
+    check_val_accept("SELECT * FROM t LOCAL NATURAL LEFT OUTER JOIN d", "clickhouse")
+    check_val_accept("SELECT * FROM t GLOBAL PASTE JOIN d", "clickhouse")
+    check_val_accept("FROM t |> LOCAL CROSS JOIN d |> NATURAL LEFT JOIN n", "clickhouse")
+    check_val_accept("FROM t |> ONLY JOIN d USING id", "clickhouse")
+    check_val_accept("SELECT * FROM t AS local ARRAY JOIN local.arr AS n", "clickhouse")
+    check_val_accept("SELECT * FROM t LOCAL LEFT ARRAY JOIN local.arr AS n", "clickhouse")
+    for join in ["INNER SEMI JOIN", "ANTI FULL JOIN", "FULL ONLY JOIN", "SEMI INNER JOIN"] {
+        check_val_error("SELECT * FROM t $join u ON 1", "clickhouse", "LEFT or RIGHT for SEMI or ANTI JOIN")
+    }
+    for join in ["NATURAL SEMI JOIN", "NATURAL PASTE JOIN", "LOCAL NATURAL CROSS JOIN",
+        "ANY CROSS JOIN", "GLOBAL ARRAY JOIN", "CROSS APPLY"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t $join u", "clickhouse")).is_err()
+    }
+    check_val_error("SELECT * FROM t NATURAL JOIN u ON 1", "clickhouse", "found: ON")
+    check_val_error("SELECT * FROM t LEFT JOIN u USING ()", "clickhouse", "identifier, found: )")
+    for suffix in ["JOIN u", "LOCAL JOIN u", "GLOBAL LEFT JOIN u", "LEFT SEMI JOIN u", "JOIN u SETTINGS max_threads=2"] {
+        let sql = "SELECT * FROM t $suffix"
+        check_val_error(sql, "clickhouse", "ON or USING after JOIN")
+        let ranges: Vec<Span> = []
+        val_parse_attempt(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)?
+    }
+    check_val_accept("SELECT * FROM t ANY JOIN u", "clickhouse")
+    check_val_accept("SELECT * FROM t ASOF JOIN u", "clickhouse")
+}
+
+test "ClickHouse LATERAL distinguishes physical names, function calls and derived sources" {
+    for sql in ["SELECT id FROM lateral", "SELECT id FROM lateral AS l", "SELECT id FROM lateral x"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["lateral"]
+    }
+    let regular = "SELECT t.id FROM t LEFT JOIN lateral l ON t.id=l.id"
+    assert extract_tables(parse_sql_with_dialect(regular, "clickhouse")?) == ["t", "lateral"]
+    check_val_accept("SELECT * FROM t JOIN lateral(1, 2) l ON true", "clickhouse")
+    check_val_accept("SELECT * FROM t JOIN LATERAL (a CROSS JOIN b) AS q ON true", "clickhouse")
+    let correlated = "SELECT t.id FROM t JOIN LATERAL (SELECT s.x FROM src s WHERE t.id=s.id) q ON true"
+    assert extract_tables(parse_sql_with_dialect(correlated, "clickhouse")?) == ["t", "src"]
+    check_val_error("SELECT * FROM a LEFT JOIN LATERAL (SELECT 1) q", "clickhouse", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a CROSS JOIN LATERAL (SELECT 1)", "clickhouse", "without LATERAL")
+    check_val_error("SELECT * FROM a, LATERAL (SELECT 1)", "clickhouse", "without LATERAL")
+    for source in ["LATERAL (SELECT 1)", "t JOIN LATERAL numbers(2) ON true"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $source", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse ARRAY JOIN accepts matchers but labels only scalar expressions" {
+    for item in ["*", "a.*", "* EXCEPT x", "COLUMNS(x,y)", "arr AS {name:Identifier}", "array(1,2) AS x"] {
+        check_val_accept("SELECT * FROM a ARRAY JOIN $item", "clickhouse")
+    }
+    for item in ["* AS x", "a.* AS x", "COLUMNS(x,y) AS x", "arr AS 'x'", "arr x"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM a ARRAY JOIN $item", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse lint accepts LATERAL subqueries at comma and cross joins" {
+    let config = fix_config(["LINT_LT_001"])
+    for op in [",", " CROSS JOIN"] {
+        for body in ["SELECT 1", "SELECT id FROM u WHERE u.k=t.k", "WITH q AS (SELECT 1) SELECT * FROM q",
+            "SELECT * FROM (SELECT 1 UNION ALL SELECT 2) q"] {
+            let inner = "SELECT id FROM t$op LATERAL ($body) a"
+            for sql in [inner, "SELECT * FROM src WHERE value <> ALL($inner)"] {
+                assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+                assert !fix_errors(lint_source(sql, "clickhouse", config, .None), "PARSE_ERROR")
+            }
+        }
+        for body in ["SELECT id FROM", "SELECT 1 AS", "a JOIN b ON a.id=b.id", "SELECT id FROM t JOIN",
+            "SELECT 1 UNION ALL SELECT 2", "WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 1"] {
+            let sql = "SELECT * FROM t$op LATERAL ($body) a"
+            assert fix_errors(lint_source(sql, "clickhouse", config, .None), "PARSE_ERROR")
+        }
+    }
+}

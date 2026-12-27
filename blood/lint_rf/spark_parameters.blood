@@ -1,0 +1,66 @@
+namespace flowscope
+
+// Spark uses the same colon in a parameter, JSON path and array slice.
+// A marker begins a value. After an identifier or grouped value a colon
+// normally starts an accessor instead.
+priv fn rf_spark_parameter(t: Vec<Token>, first: u64, i: u64, end: u64) -> bool {
+    if i + 1 >= end || t[i].text != ":" || !t[i + 1].ident() || t[i].end != t[i + 1].start { return false }
+    if i == first { return true }
+    if i > first + 1 && (t[i - 2].text is "." | ":") { return false }
+    am_operand_position(t, i) || (t[i - 1].upper is "*" | "CASE" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" |
+        "ESCAPE" | "DIV" | "XOR" | "LIMIT" | "OFFSET")
+}
+
+// Only simple identifiers participate in qualification. In a dynamic
+// path the wrapper and its string fragments are syntax, and the bound
+// names can be separated by expressions rather than single dots.
+priv fn rf_spark_parts(t: Vec<Token>, first: u64, end: u64) -> Vec<u64> {
+    let parts: Vec<u64> = []
+    for i in first..end {
+        if !t[i].ident() || (i + 1 < end && t[i + 1].text == "(") { continue }
+        if i > first && t[i - 1].text == ":" && !rf_spark_parameter(t, first, i - 1, end) &&
+            (i == first + 1 || t[i - 2].text != ".") && t[i].kind != "quoted" { continue }
+        if i > first && !(t[i - 1].text is ":" | ".") &&
+            ((t[i - 1].upper is "AS" | "::") || rf_syntax(t, i, "databricks")) { continue }
+        parts.push(i)
+    }
+    move parts
+}
+
+// Visit the input to IDENTIFIER independently of the column it forms.
+// Arguments can contain functions, constants or nested SQL expressions.
+priv fn rf_spark_column(
+    doc: LintInput, first: u64, piece: RfPiece, expr: RfRange, scope: RfScope, rules: RfOptions,
+    mut pending: Vec<RfPiece>, mut check: RfStyleCheck, mut out: RfFindings
+) -> u64 {
+    let t = doc.tokens
+    let end = piece.end
+    let marker = t[first].text == ":"
+    let i = first
+    let walk = piece.walk
+    walk.editable = false
+    loop {
+        if i + 1 < end && t[i].text == ":" && t[i + 1].ident() {
+            if walk.identifiers { rf_candidate(t[i + 1], .Other, rules, mut out, walk.aliased) }
+            i += 2
+        } else if al_rf_spark_identifier(t, i + 1, end, rules.dialect) {
+            let close = rf_close(t, i + 1, end)
+            rf_piece(mut pending, i + 2, close, walk, piece.params)
+            i = std.num.min(close + 1, end)
+        } else if i < end && t[i].ident() {
+            if walk.identifiers && !(i + 1 < end && t[i + 1].text == "(" && t[i].kind == "word") {
+                rf_candidate(t[i], .Other, rules, mut out, walk.aliased)
+            }
+            i += 1
+        } else { break }
+        if i + 1 >= end || t[i].text != "." || !(t[i + 1].ident() || t[i + 1].text == ":") { break }
+        i += 1
+    }
+    if i <= first { return first + 1 }
+    if i < end && t[i].text == "(" { return i }
+    if !marker || i > first + 2 || rf_dynamic_key(t, first, first + 2, end, expr, false) {
+        let parts = rf_spark_parts(t, first, i)
+        rf_dynamic_reference(doc, first, i, parts, expr.role, scope, rules, walk, mut check, mut out)
+    }
+    i
+}

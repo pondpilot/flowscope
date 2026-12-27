@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "GoogleSQL keeps adjacent chunks separate and preserves mixed case raw bytes" {
+    let sql = r#"SELECT 'foo''bar', rb"abc", rB'foo', Br"foo", BR'''a';b''', b'it\'s'"#
+    let tokens = lex(sql, "bigquery")
+    assert tokens.len() == 13
+    assert tokens[1].text == "'foo'" && tokens[2].text == "'bar'" && tokens[1].end == tokens[2].start
+    for i in [4u64,6,8,10,12] {
+        assert tokens[i].kind == "string" && !tokens[i].unterminated("bigquery")
+        assert sql[tokens[i].start..tokens[i].end] == tokens[i].text
+    }
+    assert lex("SELECT 'foo''bar'", "postgres")[1].text == "'foo''bar'"
+    assert lex("SELECT br, rb, bramble, rbt FROM t", "bigquery")[1].kind == "word"
+    assert lex_failed(lex_primary("SELECT Rb'''abc", "bigquery"), "bigquery")
+    lex_assert_split("$sql; SELECT 2", "bigquery", [sql.clone(), "SELECT 2"])
+    let triple = r#"SELECT r"""ends with \"""""#
+    assert lex(triple, "bigquery").len() == 2 && parse_sql_with_dialect(triple, "bigquery")?.len() == 1
+    assert lex_failed(lex_primary(r#"SELECT r"""ends with \""""#, "bigquery"), "bigquery")
+}
+
+test "ANSI digit-leading identifiers require a letter and keep complete exponents numeric" {
+    for s in ["123column", "123_is", "00_a", "1BD", "2e1suffix"] {
+        let t = lex(s, "ansi")
+        assert t.len() == 1 && t[0].kind == "word"
+    }
+    for s in ["1e2", "9E+3", "1e-2", ".42e5", "123."] {
+        let t = lex(s, "ansi")
+        assert t.len() == 1 && t[0].kind == "number"
+    }
+    assert parse_sql_with_dialect("SELECT 123_tab.45_id AS 0x FROM 123_tab", "ansi")?.len() == 1
+    assert lex("123_column", "postgres")[0].text == "123"
+}
+
+test "Spark digit-leading names compete with numeric suffixes and exponents" {
+    for dialect in ["databricks", "sparksql"] {
+        let ids = lex("123t 1_a 1yx 19e 0d0 2bd_name 1e23abc", dialect)
+        assert ids.len() == 7 && ids.all { t => t.kind == "word" }
+        let numbers = lex("1BD 2y 1.2d 3.0F 4s 1L 3e+05 1E12 42 .125", dialect)
+        assert numbers.len() == 10 && numbers.all { t => t.kind == "number" }
+        let field = lex("t.2id", dialect)
+        assert field.len() == 3 && field[1].text == "." && field[2].text == "2id"
+        assert parse_sql_with_dialect("SELECT t.1_a FROM 123t AS t", dialect)?.len() == 1
+    }
+    assert lex("123t", "postgres").len() == 2
+}
+
+test "Trino binary literals count hex digits without Unicode whitespace" {
+    for dialect in ["trino", "presto", "athena", "dune"] {
+        let valid = "SELECT X'0 0\tF\nF\u{a0}', x'', X' '"
+        assert !lex_failed(lex_primary(valid, dialect), dialect)
+        assert parse_sql_with_dialect(valid, dialect)?.len() == 1
+        for body in ["0 FF", "F\u{1c}F", "0g", "F''F", "☃"] {
+            let sql = "SELECT X'$body'"
+            assert lex_failed(lex_primary(sql, dialect), dialect)
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    assert !lex_failed(lex_primary("SELECT X'ABC'", "postgres"), "postgres")
+}

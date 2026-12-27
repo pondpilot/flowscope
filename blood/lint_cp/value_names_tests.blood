@@ -1,0 +1,73 @@
+namespace flowscope
+
+test "A VALUES relation keeps boolean operands in each row separate from the alias" {
+    let sql = "select any(col) from values (true), (false) as tab(col)"
+    for dialect in ["ansi", "databricks", "db2", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE").replace("false", "FALSE")
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select any(COL) from values (true), (false) as TAB(COL)"
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("tab", "TAB")
+    }
+    let pairs = "select x from values (true, null), (false, true) as tab(x,y)"
+    assert cp_test_fixed(pairs, cp_object_issues(pairs, "databricks")?, "LINT_CP_001") ==
+        "SELECT x FROM VALUES (true, NULL), (false, true) AS tab(x,y)"
+}
+
+test "Unreserved boolean spellings in table and alias positions are identifiers" {
+    let sql = "select true, false from true as false where true"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select true, false from TRUE as FALSE where true"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "select TRUE, FALSE from true as false where TRUE"
+    assert cp_test_alias_scope(sql, "ansi", "table_aliases")? == "select true, false from true as FALSE where true"
+    let aliases = "select x as true from t true"
+    assert cp_test_alias_scope(aliases, "ansi", "column_aliases")? == "select x as TRUE from t true"
+    assert cp_test_alias_scope(aliases, "ansi", "table_aliases")? == "select x as true from t TRUE"
+    let cte = "with true as (select 1) select x from true"
+    assert cp_test_upper(cte, "ansi")? == "with TRUE as (select 1) select X from TRUE"
+}
+
+test "Unreserved bare functions can be aliases in the same statement as a call" {
+    let sql = "select x current_timestamp, current_timestamp, true from t current_timestamp"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select x current_timestamp, CURRENT_TIMESTAMP, true from t current_timestamp"
+    assert cp_test_alias_scope(sql, "ansi", "column_aliases")? ==
+        "select x CURRENT_TIMESTAMP, current_timestamp, true from t current_timestamp"
+    assert cp_test_alias_scope(sql, "ansi", "table_aliases")? ==
+        "select x current_timestamp, current_timestamp, true from t CURRENT_TIMESTAMP"
+    let names = "select x current_date, current_timestamp from t current_date"
+    assert cp_test_upper(names, "db2")? == "select X CURRENT_DATE, current_timestamp from T CURRENT_DATE"
+}
+
+test "ClickHouse join strictness and Oracle flashback clauses are not table aliases" {
+    let join = "select * from t global left all outer join u on t.id = u.id"
+    assert cp_test_fixed(join, cp_object_issues(join, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT * FROM t GLOBAL LEFT ALL OUTER JOIN u ON t.id = u.id"
+    let alias = "select x from t as all join u on t.id=u.id"
+    assert cp_test_fixed(alias, cp_object_issues(alias, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT x FROM t AS all JOIN u ON t.id=u.id"
+    let history = "select x from t as of timestamp systimestamp - interval '1' hour"
+    assert cp_test_fixed(history, cp_object_issues(history, "oracle")?, "LINT_CP_003") ==
+        history.replace("systimestamp", "SYSTIMESTAMP")
+    assert cp_test_alias_scope(history, "oracle", "table_aliases")? == history
+}
+
+test "A reserved Spark field accessor ends the identifier path only for expressions" {
+    let sql = "select t.from, t.table.test, t.foo.current_timestamp from tbl t"
+    assert cp_test_upper(sql, "sparksql")? == "select T.from, T.table.test, T.FOO.current_timestamp from TBL T"
+    let fields = "select a.current_date, a.select, a.false, a.true, a.all from tbl a"
+    assert cp_test_upper(fields, "databricks")? == "select A.CURRENT_DATE, A.SELECT, A.FALSE, A.TRUE, A.ALL from TBL A"
+    let property = "show tblproperties customer (created.by.user)"
+    assert cp_test_upper(property, "sparksql")? == "show tblproperties CUSTOMER (CREATED.BY.USER)"
+}
+
+test "Values following a DISTINCT FROM predicate belong to the expression" {
+    let sql = "select x from t where x is distinct from interval"
+    assert cp_test_upper(sql, "trino")? == "select X from T where X is distinct from INTERVAL"
+    let date = "select x from t where x is distinct from date"
+    assert cp_test_fixed(date, cp_object_issues(date, "vertica")?, "LINT_CP_001") ==
+        "SELECT x FROM t WHERE x IS DISTINCT FROM DATE"
+    let interval = "select x interval from t"
+    assert cp_test_fixed(interval, cp_object_issues(interval, "vertica")?, "LINT_CP_005") ==
+        "select X interval from t"
+}

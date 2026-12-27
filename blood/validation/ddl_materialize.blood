@@ -1,0 +1,138 @@
+namespace flowscope
+
+priv fn val_materialize_in_cluster(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "IN", "CLUSTER") { val_name(mut p)? }
+}
+
+// Keep PostgreSQL objects on their ordinary paths. A default index has
+// neither an index name nor an expression list, unlike CREATE INDEX.
+priv fn val_materialize_create(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "CLUSTER") { val_materialize_cluster(mut p)? }
+    else if val_pair(mut p, "DEFAULT", "INDEX") {
+        val_materialize_in_cluster(mut p)?
+        val_need(mut p, "ON")?
+        val_table_name(mut p)?
+        if val_take(mut p, "USING") { val_ident(mut p)? }
+    } else if val_take(mut p, "SECRET") {
+        val_if_not_exists(mut p)
+        val_name(mut p)?
+        val_need(mut p, "AS")?
+        val_expr(mut p)?
+    } else if val_take(mut p, "CONNECTION") { val_materialize_connection(mut p)? }
+    else if val_take(mut p, "SOURCE") { val_materialize_source(mut p)? }
+    else if val_take(mut p, "SINK") { val_materialize_sink(mut p)? }
+    else { return false }
+    true
+}
+
+priv fn val_materialize_drop(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "CLUSTER") { let _ = val_take(mut p, "REPLICA") }
+    else if val_key(p) is "CONNECTION" | "SOURCE" | "SINK" | "SECRET" | "ROLE" { p.i += 1 }
+    else { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if val_key(p) is "CASCADE" | "RESTRICT" { fail val_expected(p, "object name") }
+    val_ddl_name_list(mut p)?
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}
+
+// Composite, enum and range types retain PostgreSQL's implementation.
+priv fn val_materialize_type(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "LIST") {
+        val_need(mut p, "(")?
+        val_need(mut p, "ELEMENT_TYPE")?
+        val_need(mut p, "=")?
+        val_type(mut p)?
+    } else if val_take(mut p, "MAP") {
+        val_need(mut p, "(")?
+        let key_first = val_take(mut p, "KEY_TYPE")
+        if !key_first { val_need(mut p, "VALUE_TYPE")? }
+        val_need(mut p, "=")?
+        val_type(mut p)?
+        val_need(mut p, ",")?
+        val_need(mut p, val_choice(key_first, "VALUE_TYPE", "KEY_TYPE"))?
+        val_need(mut p, "=")?
+        val_type(mut p)?
+    } else { return false }
+    val_need(mut p, ")")?
+    true
+}
+
+priv fn val_materialize_size(mut p: ValParser, named: bool = false) fails { ValError } {
+    let _ = val_take(mut p, "=")
+    // The lexer separates the leading integer in an unquoted 3xsmall.
+    if val_kind(p, "number") && (val_next(p) is "XSMALL" | "XLARGE") && p.t[p.i].end == p.t[p.i + 1].start {
+        if val_key(p) is "2" | "3" || val_next_is(p, "XLARGE") && (val_key(p) is "4" | "5" | "6") {
+            p.i += 2
+            return
+        }
+    }
+    if !named && val_kind(p, "string") && !val_matches(p, "''") { val_comment_value(mut p)?; return }
+    let size = unquote(val_key(p).to_owned())
+    if !(size is "3XSMALL" | "2XSMALL" | "XSMALL" | "SMALL" | "MEDIUM" | "LARGE" | "XLARGE" |
+        "2XLARGE" | "3XLARGE" | "4XLARGE" | "5XLARGE" | "6XLARGE") { fail val_expected(p, "instance size") }
+    p.i += 1
+}
+
+priv fn val_materialize_strings(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_comment_value(mut p)?
+    while val_take(mut p, ",") { val_comment_value(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_materialize_interval(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "=")
+    if val_kind(p, "number") { val_uint(mut p)? }
+    else {
+        let _ = val_take(mut p, "INTERVAL")
+        val_comment_value(mut p)?
+    }
+}
+
+priv fn val_materialize_cluster(mut p: ValParser) fails { ValError } {
+    let replica = val_take(mut p, "REPLICA")
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    let wrapped = val_take(mut p, "(")
+    if !wrapped && (val_key(p) is "" | ";") { return }
+    val_materialize_cluster_options(mut p, replica)?
+    if wrapped { val_need(mut p, ")")? }
+}
+
+priv fn val_materialize_cluster_options(mut p: ValParser, replica: bool) fails { ValError } {
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if !replica && val_take(mut p, "REPLICAS") {
+            let _ = val_take(mut p, "=")
+            val_need(mut p, "(")?
+            loop {
+                val_ident(mut p)?
+                val_need(mut p, "(")?
+                val_materialize_cluster_options(mut p, true)?
+                val_need(mut p, ")")?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        } else if val_take(mut p, "SIZE") { val_materialize_size(mut p)? }
+        else if !replica && val_pair(mut p, "REPLICATION", "FACTOR") {
+            let _ = val_take(mut p, "=")
+            val_uint(mut p)?
+        } else if val_pair(mut p, "INTROSPECTION", "INTERVAL") { val_materialize_interval(mut p)? }
+        else if val_pair(mut p, "AVAILABILITY", "ZONE") {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else if val_pair(mut p, "AVAILABILITY", "ZONES") {
+            let _ = val_take(mut p, "=")
+            val_materialize_strings(mut p)?
+        } else if val_take(mut p, "DISK") || (!replica && val_take(mut p, "MANAGED")) ||
+            val_pair(mut p, "INTROSPECTION", "DEBUGGING") {
+            if key == "INTROSPECTION" { key = "DEBUGGING" }
+            let _ = val_take(mut p, "=")
+            if !val_pg_boolean(mut p) { fail val_expected(p, "boolean value") }
+        } else { fail val_expected(p, "cluster option") }
+        if key != "AVAILABILITY" && !seen.insert(move key) { fail val_expected(p, "distinct cluster option") }
+        if !val_take(mut p, ",") { break }
+    }
+}

@@ -1,0 +1,239 @@
+namespace flowscope
+
+test "BigQuery RANGE typed values and window frames use separate capitalization policies" {
+    let sql = "select f(range 3), (range @v), sum(x) over (order by y range 1 preceding) from t"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT f(range 3), (range @v), sum(x) OVER (ORDER BY y RANGE 1 PRECEDING) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(RANGE 3), (RANGE @v), sum(x) over (order by y range 1 preceding) from t"
+    let literals = r#"select array<struct<field int64>> @input, f(range br"MiXeD"), date r'2024-12-31' from t"#
+    let typed = cp_object_issues(literals, "bigquery")?
+    assert cp_test_fixed(literals, typed, "LINT_CP_005") ==
+        r#"select ARRAY<STRUCT<field INT64>> @input, f(RANGE br"MiXeD"), date r'2024-12-31' from t"#
+    assert cp_test_fixed(literals, typed, "LINT_CP_002") == literals.replace("from t", "from T")
+}
+
+test "BigQuery LOAD DATA uses typed columns, parameter keys and layout expression roles" {
+    let sql = "load data into ds.dest (name string, time date) partitions(region=12) partition by time cluster by name from files(format='CSV', uris=['gs://b/F']) with partition columns(part date)"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "LOAD DATA INTO ds.dest (name string, time date) PARTITIONS(region=12) PARTITION BY time CLUSTER BY name FROM FILES(format='CSV', uris=['gs://b/F']) WITH PARTITION COLUMNS(part date)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "load data into DS.DEST (NAME string, TIME date) partitions(region=12) partition by TIME cluster by NAME from files(format='CSV', uris=['gs://b/F']) with partition columns(PART date)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("string", "STRING").replace("date", "DATE")
+    assert cp_test_alias_scope(sql, "bigquery", "column_aliases")? == sql.replace("(name string, time", "(NAME string, TIME")
+    assert cp_test_alias_scope(sql, "bigquery", "table_aliases")? == sql
+    let create = "create external table t (x int64) with partition columns(day date) options(format='CSV')"
+    assert cp_test_alias_scope(create, "bigquery", "column_aliases")? == create.replace("(x ", "(X ").replace("(day ", "(DAY ")
+    let replace = "load data overwrite ds.dest (ts timestamp) partition by date(ts) from files(format='CSV')"
+    assert cp_test_upper(replace, "bigquery")? ==
+        "load data overwrite DS.DEST (TS timestamp) partition by date(TS) from files(format='CSV')"
+    assert cp_test_fixed(replace, cp_object_issues(replace, "bigquery")?, "LINT_CP_003") == replace.replace("date(", "DATE(")
+}
+
+test "BigQuery adjacent LOAD statements share style but own distinct name spans" {
+    let first = "LOAD DATA INTO ds.orders (Sku STRING) FROM FILES(format='CSV')"
+    let second = "LOAD DATA INTO ds.items (Cost INT64) FROM FILES(format='AVRO')"
+    let sql = "$first\r\n-- deuxième\r\n$second\r\n"
+    let config = fix_config(["LINT_CP_002"])
+    let issues = lint_source(sql, "bigquery", config, .None)
+    // A LOAD command may also carry an independent lineage warning.
+    assert !issues.any { issue => issue.severity == "error" }
+    issues.retain { issue => issue.code != "UNSUPPORTED_SYNTAX" }
+    assert issues.len() == 2
+    for i in 0..issues.len() {
+        let name = if i == 0 { "Sku" } else { "Cost" }
+        let start = sql.find(name)?
+        assert issues[i].code == "LINT_CP_002" && issues[i].span == .Some(Span { start, end: start + name.len() })
+        assert issues[i].statement_index == .Some(i)
+    }
+    for unsafe in [false, true] {
+        let mode = FixOptions { include_unsafe: unsafe }
+        let fixed = fix_sql(sql, "bigquery", config, mode, .None)
+        assert fixed.sql == sql.replace("Sku", "sku").replace("Cost", "cost")
+        assert !fix_sql(fixed.sql, "bigquery", config, mode, .None).changed
+    }
+}
+
+test "BigQuery table arguments and ML calls follow the complete table expression" {
+    let sql = "select * from vector_search(table ds.base, 'col', table ds.query)"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT * FROM vector_search(table ds.base, 'col', table ds.query)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select * from vector_search(TABLE DS.BASE, 'col', TABLE DS.QUERY)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("vector_search", "VECTOR_SEARCH")
+    let simple = "select * from ml.predict(model ds.m, (select x from src))"
+    let call = "select * from ml.predict(model ds.m, (select x from src), struct(1 as n))"
+    assert cp_test_upper(simple, "bigquery")? == "select * from ml.PREDICT(model DS.M, (select X from SRC))"
+    assert cp_test_upper(call, "bigquery")? == "select * from ml.predict(MODEL DS.M, (select X from SRC), struct(1 as N))"
+    assert cp_test_fixed(call, cp_object_issues(call, "bigquery")?, "LINT_CP_003") == call
+    assert cp_test_upper("select * from ai.forecast(table t, data_col => 'val', timestamp_col => 'ts')", "bigquery")? ==
+        "select * from ai.forecast(TABLE T, DATA_COL => 'val', TIMESTAMP_COL => 'ts')"
+}
+
+test "BigQuery subscript names, unpivot outputs and LOAD option keys retain distinct roles" {
+    let sql = "select arr[offset], arr[offset(1)], string(data.1e10) from t"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select ARR[OFFSET], ARR[offset(1)], string(DATA.1e10) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select arr[offset], arr[OFFSET(1)], STRING(data.1e10) from t"
+    assert cp_test_upper("select * from q unpivot(values for quarter in (a, b))", "bigquery")? ==
+        "select * from Q unpivot(VALUES for QUARTER in (A, B))"
+    let load = "load data into ds.dest from files(format='AVRO', uris=['gs://Bucket/file.avro'])"
+    let opts = cp_object_issues(load, "bigquery")?
+    assert cp_test_fixed(load, opts, "LINT_CP_001") ==
+        "LOAD DATA INTO ds.dest FROM FILES(format='AVRO', uris=['gs://Bucket/file.avro'])"
+    assert cp_test_fixed(load, opts, "LINT_CP_002") == load.replace("ds.dest", "DS.DEST")
+    let union = "select 1 as x union all strict corresponding by (x) select 2 as x"
+    assert cp_test_fixed(union, cp_object_issues(union, "bigquery")?, "LINT_CP_001") ==
+        "SELECT 1 AS x UNION ALL STRICT CORRESPONDING BY (x) SELECT 2 AS x"
+}
+
+test "BigQuery numeric dash suffixes keep the digits inside each identifier span" {
+    let sql = "select 'é', amount-1 as total from main-23orders.ds-04abc.sales-1x src"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select 'é', AMOUNT-1 as TOTAL from MAIN-23ORDERS.DS-04ABC.SALES-1X SRC"
+    for value in ["23orders", "04abc", "1x"] {
+        let start = sql.find(value)?
+        let span = Span { start, end: start + value.len() }
+        assert issues.any { issue => issue.code == "LINT_CP_002" && issue.span == .Some(span) }
+    }
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "bigquery")?, "LINT_CP_002") ==
+        "select 'é', amount-1 as TOTAL from main-23orders.ds-04abc.sales-1x SRC"
+    let table = "create table a-1a.b.c (id int64)"
+    let fields = cp_object_issues(table, "bigquery")?
+    assert cp_test_fixed(table, fields, "LINT_CP_002") == "create table A-1A.B.C (ID int64)"
+    assert cp_test_fixed(table, fields, "LINT_CP_005") == "create table a-1a.b.c (id INT64)"
+    let alias = "select * from events-23 a"
+    assert cp_test_fixed(alias, cp_test_upper_aliases(alias, "bigquery")?, "LINT_CP_002") ==
+        "select * from events-23 A"
+}
+
+test "BigQuery temporal constructors, typed literals and expression grammar select one editor" {
+    let sql = r#"select date '2024-01-01', date "2024-01-01", numeric '1.2', array[1,2], cast(x as string format 'ASCII'), a[offset(0)] from src"#
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        r#"SELECT DATE '2024-01-01', date "2024-01-01", numeric '1.2', array[1,2], cast(x AS string FORMAT 'ASCII'), a[offset(0)] FROM src"#
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("cast(", "CAST(").replace("offset(", "OFFSET(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        r#"select date '2024-01-01', DATE "2024-01-01", NUMERIC '1.2', ARRAY[1,2], cast(x as STRING format 'ASCII'), a[offset(0)] from src"#
+    let query = "select any_value(name having max ts), date_add(dt, interval cast(x as int64) day), t.current.id from t"
+    let inner = cp_object_issues(query, "bigquery")?
+    assert cp_test_fixed(query, inner, "LINT_CP_001") ==
+        "SELECT any_value(name HAVING MAX ts), date_add(dt, INTERVAL cast(x AS int64) DAY), t.current.id FROM t"
+    assert cp_test_fixed(query, inner, "LINT_CP_002") ==
+        "select any_value(NAME having max TS), date_add(DT, interval cast(X as int64) day), T.current.ID from T"
+}
+
+test "BigQuery method names stay distinct from receivers and arguments" {
+    let sql = "select (s.x).(MyLib.KeepCase)(v).(upper)(), (ts).(safe.date_trunc)(week(monday)) from src s"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select (S.X).(MyLib.KeepCase)(V).(upper)(), (TS).(safe.date_trunc)(week(monday)) from SRC S"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("(upper)", "(UPPER)")
+    let config = std.json.Value.parse(r#"{
+        "enabledRules":["CP02","CP03"],"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"lower"}}
+    }"#)?
+    for unsafe in [false, true] {
+        let mode = FixOptions { include_unsafe: unsafe }
+        let fixed = fix_sql("SELECT (x).(MyLib.KeepCase)(y) FROM t", "bigquery", config, mode, .None)
+        assert !fixed.changed
+    }
+}
+
+test "BigQuery quotes keep a function name diagnostic without editing its external binding" {
+    let sql = "select `my-project.ds.MixedUdf`(x), ds.KeepCase(x), lower(x) from src;\r\n"
+    let config = std.json.Value.parse(r#"{
+        "enabledRules":["CP03"],"ruleConfigs":{"CP03":{"extended_capitalisation_policy":"upper"}}
+    }"#)?
+    let issues = lint_source(sql, "bigquery", config, .None)
+    let end = sql.find("(x)")?
+    assert issues.len() == 2 && issues[0].code == "LINT_CP_003"
+    assert issues[0].span == .Some(Span { start: 7, end }) && issues[0].autofix.is_none()
+    for unsafe in [false, true] {
+        let fixed = fix_sql(sql, "bigquery", config, FixOptions { include_unsafe: unsafe }, .None)
+        assert fixed.sql == sql.replace("lower(", "LOWER(")
+        assert !fix_sql(fixed.sql, "bigquery", config, FixOptions { include_unsafe: unsafe }, .None).changed
+    }
+    let table = "create table if not exists `project.ds.MixedTable` (id int64)"
+    let found = cp_object_issues(table, "bigquery")?
+    assert !(found.any { issue => issue.code == "LINT_CP_003" })
+}
+
+test "BigQuery expressions use column aliases for STRUCT fields and pipe outputs" {
+    let sql = "from orders |> extend struct(id as key, name as label) as item |> rename price as cost |> call ds.keep(item) as result"
+    let aliases = cp_test_upper_aliases(sql, "bigquery")?
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") ==
+        "from orders |> extend struct(id as KEY, name as LABEL) as ITEM |> rename price as COST |> call ds.keep(item) as RESULT"
+    let query = "select with(a as sum(x), b as count(y), a / b) as ratio from t"
+    let issues = cp_object_issues(query, "bigquery")?
+    assert cp_test_fixed(query, issues, "LINT_CP_003") == query.replace("sum(", "SUM(").replace("count(", "COUNT(")
+    let stage = "from src |> call my_proc(id) |> rename id as value"
+    assert cp_test_fixed(stage, cp_object_issues(stage, "bigquery")?, "LINT_CP_001") ==
+        "FROM src |> CALL my_proc(id) |> RENAME id AS value"
+}
+
+test "BigQuery function declarations distinguish table signatures from scalar parameters" {
+    let sql = "create table function ds.items(input_table table<item string>, n int64) returns table<name string> as select item as name from input_table where id = n"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE FUNCTION ds.items(input_table table<item string>, n int64) RETURNS TABLE<name string> AS SELECT item AS name FROM input_table WHERE id = n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create table function ds.items(input_table TABLE<item STRING>, n INT64) returns table<name STRING> as select item as name from input_table where id = n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table function DS.ITEMS(INPUT_TABLE table<item string>, N int64) returns table<name string> as select ITEM as NAME from INPUT_TABLE where ID = N"
+    let scalar = "create function fn(value any type) as (mydataset.keep(value))"
+    let checked = cp_object_issues(scalar, "bigquery")?
+    assert cp_test_fixed(scalar, checked, "LINT_CP_001") == "CREATE FUNCTION fn(value ANY TYPE) AS (mydataset.keep(value))"
+    assert cp_test_fixed(scalar, checked, "LINT_CP_002") == "create function fn(value any type) as (mydataset.keep(VALUE))"
+    assert cp_test_fixed(scalar, checked, "LINT_CP_003") == scalar.replace("fn(", "FN(")
+}
+
+test "BigQuery procedures recover SQL names and data types inside the outer statement" {
+    let sql = "create procedure ds.p(in name string, out id int64) begin set id = length(name); create temp table tmp (id int64, name string); insert into tmp(id,name) values (id,name); select id as label from tmp; end;"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create procedure DS.p(in name string, out id int64) begin set ID = length(NAME); create temp table TMP (ID int64, NAME string); insert into TMP(ID,NAME) values (ID,NAME); select ID as LABEL from TMP; end;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("string", "STRING").replace("int64", "INT64")
+    let loop_sql = "for user in (select count(*) as count from src) do assert (count > 0); end for"
+    assert cp_test_upper(loop_sql, "bigquery")? ==
+        "for USER in (select count(*) as COUNT from SRC) do assert (COUNT > 0); end for"
+}
+
+test "BigQuery table paths resolve before declarations and preserve subtraction" {
+    let sql = "create table my-project.ds.t (id int64, col struct<name string options(description='Text')>) partition by date(ts) cluster by id"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table MY-PROJECT.DS.T (ID int64, COL struct<name string options(description='Text')>) partition by date(TS) cluster by ID"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("date(", "DATE(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int64", "INT64").replace("struct", "STRUCT").replace("string", "STRING")
+    let grant = "grant `roles/bigquery.dataViewer` on table abc-x.ds.t to 'user:a@example.com'"
+    assert cp_test_upper(grant, "bigquery")? == grant.replace("abc-x.ds.t", "ABC-X.DS.T")
+    let query = "select price-tax as after_tax from bigquery-public-data.samples.sales"
+    assert cp_test_upper(query, "bigquery")? == "select PRICE-TAX as AFTER_TAX from BIGQUERY-PUBLIC-DATA.SAMPLES.SALES"
+}
+
+test "BigQuery nested column options do not create extra ALTER actions or consume expressions" {
+    let sql = "alter table t add column a struct<b geography, c array<int64>, d int64 not null, e timestamp options(description='Keep')>, add column f date"
+    let issues = cp_object_issues(sql, "bigquery")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table T add column A struct<b geography, c array<int64>, d int64 not null, e timestamp options(description='Keep')>, add column F date"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "alter table t add column a STRUCT<b GEOGRAPHY, c ARRAY<INT64>, d INT64 not null, e TIMESTAMP options(description='Keep')>, add column f DATE"
+    assert cp_test_alias_scope(sql, "bigquery", "aliases")? == sql.replace("column a", "column A").replace("column f", "column F")
+    let expression = "create table t (a struct<x int64 options(description = if(b > c, 'ok', 'no')), y string>, b string)"
+    let nested = cp_object_issues(expression, "bigquery")?
+    assert cp_test_fixed(expression, nested, "LINT_CP_002") ==
+        "create table T (A struct<x int64 options(description = if(B > C, 'ok', 'no')), y string>, B string)"
+    assert cp_test_fixed(expression, nested, "LINT_CP_003") == expression.replace("if(", "IF(")
+    assert cp_test_fixed(expression, nested, "LINT_CP_005") ==
+        "create table t (a STRUCT<x INT64 options(description = if(b > c, 'ok', 'no')), y STRING>, b STRING)"
+}
+
+test "BigQuery constructor expressions and qualified array elements keep their own identifiers" {
+    let typed = "select struct<x int64, y string>(1, lower(t.str_col)) as payload from tbl t"
+    assert cp_test_upper(typed, "bigquery")? == "select struct<x int64, y string>(1, lower(T.STR_COL)) as PAYLOAD from TBL T"
+    let array = "select array<struct<n int64, v string>>[(t.id, t.other)] as payload from tbl t"
+    assert cp_test_upper(array, "bigquery")? ==
+        "select array<struct<n int64, v string>>[(T.ID, T.OTHER)] as PAYLOAD from TBL T"
+}

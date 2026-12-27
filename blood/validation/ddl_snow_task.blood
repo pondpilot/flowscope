@@ -1,0 +1,93 @@
+namespace flowscope
+
+// Alert conditions permit SHOW and CALL in addition to a query. The inner
+// statement, and the task or alert body, still use normal statement grammar.
+priv fn val_snow_alert_condition(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "EXISTS")?
+    val_need(mut p, "(")?
+    if !(val_key(p) is "CALL" | "SHOW" | "SELECT" | "WITH") { fail val_expected(p, "alert condition statement") }
+    val_statement(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_task(mut p: ValParser, kind: str, alter: bool, define: bool) fails { ValError } {
+    let alert = kind == "ALERT"
+    if alter {
+        if val_take(mut p, "SUSPEND") || val_take(mut p, "RESUME") { return }
+        if !alert && (val_pair(mut p, "ADD", "AFTER") || val_pair(mut p, "REMOVE", "AFTER")) {
+            val_ddl_name_list(mut p)?
+            return
+        }
+        if !alert && val_pair(mut p, "REMOVE", "WHEN") { return }
+        if val_take(mut p, "MODIFY") {
+            if alert && val_take(mut p, "CONDITION") { val_snow_alert_condition(mut p)? }
+            else if !alert && val_take(mut p, "WHEN") { val_expr(mut p)? }
+            else {
+                if alert { val_need(mut p, "ACTION")? }
+                else { val_need(mut p, "AS")? }
+                val_snow_action(mut p)?
+            }
+            return
+        }
+        val_snow_object_options(mut p, kind, true)?
+        return
+    }
+    if !alert && val_take(mut p, "CLONE") {
+        val_name(mut p)?
+        return
+    }
+    val_snow_object_options(mut p, kind, false)?
+    if alert {
+        val_need(mut p, "IF")?
+        val_need(mut p, "(")?
+        val_snow_alert_condition(mut p)?
+        val_need(mut p, ")")?
+        val_need(mut p, "THEN")?
+    } else {
+        if val_take(mut p, "AFTER") { val_ddl_name_list(mut p)? }
+        if val_take(mut p, "EXECUTE") { val_snow_execute_as(mut p, false)? }
+        if val_take(mut p, "WHEN") { val_expr(mut p)? }
+        if define && !val_take(mut p, "STARTED") { let _ = val_take(mut p, "SUSPENDED") }
+        val_need(mut p, "AS")?
+    }
+    val_snow_action(mut p)?
+}
+
+priv fn val_snow_stream(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "WITH" | "TAG" { val_snow_governance(mut p)? }
+    let copy = val_pair(mut p, "COPY", "GRANTS")
+    let clone = val_take(mut p, "CLONE")
+    if !clone {
+        val_need(mut p, "ON")?
+        if val_key(p) is "EVENT" | "EXTERNAL" | "DYNAMIC" | "ICEBERG" {
+            p.i += 1
+            val_need(mut p, "TABLE")?
+        } else if !val_take(mut p, "TABLE") && !val_take(mut p, "STAGE") && !val_take(mut p, "VIEW") {
+            fail val_expected(p, "stream source type")
+        }
+    }
+    val_name(mut p)?
+    if val_key(p) is "AT" | "BEFORE" { val_table_version(mut p)? }
+    if clone && !copy { let _ = val_pair(mut p, "COPY", "GRANTS") }
+    val_snow_object_options(mut p, "STREAM", false)?
+}
+
+priv fn val_snow_pipe(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter && val_take(mut p, "REFRESH") {
+        if val_take(mut p, "PREFIX") {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        }
+        if val_take(mut p, "MODIFIED_AFTER") {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        }
+        return
+    }
+    val_snow_object_options(mut p, "PIPE", alter)?
+    if alter { return }
+    val_need(mut p, "AS")?
+    val_need(mut p, "COPY")?
+    val_need(mut p, "INTO")?
+    val_copy_into(mut p)?
+}

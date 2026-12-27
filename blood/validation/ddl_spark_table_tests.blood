@@ -1,0 +1,89 @@
+namespace flowscope
+
+test "Spark implicit CTAS starts after the provider and options" {
+    let prefix = "CREATE TABLE dest USING parquet OPTIONS (note 'SELECT x FROM ghost')"
+    for query in ["TABLE src", "VALUES (1)", "(VALUES (1))", "WITH c AS (SELECT x FROM src) SELECT * FROM c",
+        "FROM src SELECT x", "SELECT x FROM src"] {
+        let parsed = parse_sql_with_dialect("$prefix $query", "sparksql")?
+        assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE_AS"
+    }
+    let plain = parse_sql_with_dialect(prefix, "sparksql")?
+    assert plain.len() == 1 && plain[0].kind == "CREATE_TABLE"
+    check_val_error("CREATE TABLE t PARTITIONED BY (x INT) AS SELECT 1", "sparksql", "end of statement, found: AS")
+    check_val_error("CREATE TABLE t LIKE source AS SELECT 1", "sparksql", "end of statement, found: AS")
+}
+
+test "Spark table paths are string options and supply the location exactly once" {
+    check_val_accept("CREATE TABLE t USING csv OPTIONS (path=('a' 'b'), header=true)", "sparksql")
+    check_val_accept("CREATE TABLE t USING csv OPTIONS (path=1, path='data')", "sparksql")
+    check_val_accept("CREATE TEMPORARY TABLE t USING csv OPTIONS (header='true', path='data')", "sparksql")
+    check_val_error("CREATE TABLE t USING csv OPTIONS (path=1)", "sparksql", "a string literal for this table option")
+    check_val_error("CREATE TABLE t USING csv OPTIONS (path=upper('x'))", "sparksql", "a string literal for this table option")
+    check_val_error("CREATE TABLE t USING csv OPTIONS (path='a', PATH='b')", "sparksql", "a single path option")
+    check_val_error("CREATE TABLE t USING csv OPTIONS (path='a') LOCATION 'b'", "sparksql", "end of statement, found: LOCATION")
+    check_val_error("CREATE TABLE t LOCATION 'b' OPTIONS (path='a')", "sparksql", "a single table location")
+    check_val_error("CREATE TEMP TABLE t USING csv OPTIONS (header=true)", "sparksql", "a string literal for this table option")
+    check_val_error("CREATE TEMPORARY TABLE t (x int)", "sparksql", "USING and no IF NOT EXISTS")
+    check_val_error("CREATE TEMPORARY TABLE IF NOT EXISTS t USING csv", "sparksql", "USING and no IF NOT EXISTS")
+}
+
+test "Spark validates row formats and storage together in either order" {
+    check_val_accept("CREATE TABLE t (c INT) STORED AS custom", "sparksql")
+    check_val_accept("CREATE TABLE t (c INT) STORED AS SEQUENCEFILE ROW FORMAT SERDE 'codec'", "sparksql")
+    check_val_accept("CREATE TABLE t ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' ESCAPED BY '!' NULL DEFINED AS 'n' STORED AS TEXTFILE", "sparksql")
+    check_val_accept("CREATE TABLE t LIKE src LOCATION '/warehouse' USING csv", "sparksql")
+    check_val_accept("CREATE TEMP TABLE t USING parquet STORED AS ORC", "sparksql")
+    check_val_accept("CREATE TEMP TABLE t USING parquet ROW FORMAT SERDE 'codec' STORED AS TEXTFILE", "sparksql")
+    check_val_error("CREATE TEMP TABLE t USING parquet ROW FORMAT SERDE 'codec' STORED AS ORC", "sparksql", "a file format compatible")
+    check_val_accept("CREATE TABLE t (x INT) CLUSTERED BY (x) SORTED BY (x DESC) INTO 4 BUCKETS", "sparksql")
+    check_val_accept("CREATE TABLE t CLUSTER BY (a, nested.b)", "sparksql")
+    check_val_error("CREATE TABLE t ROW FORMAT SERDE 'codec' STORED AS PARQUET", "sparksql", "a file format compatible")
+    check_val_error("CREATE TABLE t STORED AS ORC ROW FORMAT DELIMITED", "sparksql", "a file format compatible")
+    check_val_error("CREATE TABLE t ROW FORMAT DELIMITED ROW FORMAT SERDE 'codec'", "sparksql", "end of statement, found: ROW")
+    check_val_error("CREATE TABLE t ROW FORMAT DELIMITED FIELDS TERMINATED BY 3", "sparksql", "string literal, found: 3")
+    check_val_error("CREATE TABLE t STORED AS TEXTFILE STORED AS PARQUET", "sparksql", "end of statement, found: STORED")
+    check_val_error("CREATE TABLE t LIKE src ROW FORMAT SERDE 'codec'", "sparksql", "STORED AS, found: EOF")
+    check_val_error("CREATE TABLE t CLUSTER BY (a+b)", "sparksql", "Expected: ), found: +")
+    check_val_error("CREATE TABLE t CLUSTERED BY (id) INTO 0 BUCKETS", "sparksql", "a positive bucket count")
+}
+
+test "Spark lint accepts complete SQLFluff storage and schema extensions" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "CREATE TABLE t USING csv PARTITIONED BY (region) STORED AS PARQUET",
+        "CREATE TABLE t (id INT) USING parquet AS SELECT 1",
+        "CREATE TABLE t PARTITIONED BY (x INT) AS SELECT 1",
+        "CREATE TABLE t LIKE src USING parquet ROW FORMAT DELIMITED STORED AS PARQUET",
+        "CREATE TABLE t USING parquet CLUSTER BY NONE",
+        "CREATE TEMPORARY TABLE t USING csv OPTIONS (header=true)",
+        "CREATE TEMP VIEW v TBLPROPERTIES (k=1) AS SELECT 1",
+        "ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'new'",
+        "ALTER TABLE t CHANGE COLUMN c d INT",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "CREATE TABLE t USING csv STORED AS",
+        "CREATE TABLE t USING csv OPTIONS (x=) STORED AS PARQUET",
+        "CREATE TABLE t USING csv OPTIONS (path=CAST('x' AS STRING))",
+        "CREATE TEMPORARY TABLE t USING csv OPTIONS (header=1+2)",
+        "CREATE TABLE t (a INT) AS SELECT",
+        "CREATE TABLE t (a INT) AS",
+        "CREATE TABLE t CLUSTER BY AUTO",
+        "ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT",
+        "ALTER TABLE t CHANGE COLUMN c d",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges, true)).is_err()
+    }
+}
+
+test "Spark table modifiers survive a qualified name and optional existence check" {
+    let sql = "CREATE STREAMING TABLE db.events (id INT) AS SELECT id FROM STREAM src"
+    let parsed = parse_sql_with_dialect(sql, "sparksql")?
+    assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE_AS"
+    check_val_accept("CREATE TABLE IF NOT EXISTS db.events USING parquet", "sparksql")
+    check_val_error("CREATE TEMPORARY TABLE IF NOT EXISTS db.events USING parquet", "sparksql", "USING and no IF NOT EXISTS")
+    check_val_error("CREATE OR REPLACE TABLE db.events LIKE src", "sparksql", "CREATE TABLE before LIKE")
+}

@@ -1,0 +1,15 @@
+namespace flowscope
+
+test "Recovered procedure headers separate CV05 defaults and CV06 body terminators" {
+    let head = "CREATE PROC db.dbo.p @x INT=NULL AS "
+    let sql = "${head}SELECT x FROM t WHERE x=NULL"
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    let _ = parse_sql_input(sql, "mssql", true)?
+    let checks = lint_test_findings(sql, "mssql", "LINT_CV_005")?
+    assert checks.len() == 1 && cv_fixed(sql, checks) == "${head}SELECT x FROM t WHERE x IS NULL"
+
+    let conditional = "${head}IF @x=1 SELECT 1;"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let endings = lint_test_findings(conditional, "mssql", "LINT_CV_006", options)?
+    assert endings.len() == 1 && endings[0].autofix.is_none()
+}

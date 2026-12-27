@@ -1,0 +1,212 @@
+namespace flowscope
+
+test "DuckDB macro and function bodies support typed parameters, defaults and overloads" {
+    let macros = [
+        "CREATE MACRO IF NOT EXISTS add_one(a) AS a + 1",
+        "CREATE TEMPORARY FUNCTION IF NOT EXISTS main.add_default(a, b := 5) AS a + b",
+        "CREATE TEMP MACRO IF NOT EXISTS one_row() AS TABLE SELECT 1 AS value",
+        "CREATE OR REPLACE FUNCTION func(a INT, b FLOAT) AS TABLE SELECT a",
+        "CREATE MACRO m(a INT[], b DECIMAL(10,2) := 4, c STRUCT(k INT) => {'k':2},) AS a[1] + b + c.k",
+        "CREATE OR REPLACE MACRO foo(a) AS a, (a, b) AS a + b, (a, b, c) AS a + b + c",
+        "CREATE MACRO is_maximal(a TINYINT) AS a = 127, (a INT) AS a = 2147483647",
+        "CREATE MACRO tbl(a) AS TABLE (SELECT a AS x), (a,b) AS TABLE (SELECT a AS x,b AS y)",
+        "CREATE MACRO lookup(k) AS (WITH x AS (SELECT id FROM src) SELECT id FROM x WHERE id=k)",
+        "CREATE MACRO if(x, \"select\" INT) AS x,",
+    ]
+    for sql in macros {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].span == Span { start: 0, end: sql.len() }
+        assert rows[0].kind == "UNKNOWN"
+    }
+    check_val_error("CREATE MACRO IF EXISTS m(x) AS x", "duckdb", "NOT, found: EXISTS")
+    check_val_error("CREATE OR REPLACE MACRO IF NOT EXISTS m() AS 1", "duckdb", "both OR REPLACE and IF NOT EXISTS")
+    check_val_error("CREATE MACRO f(a, \"A\") AS a", "duckdb", "distinct macro parameter")
+    check_val_error("CREATE MACRO f(x:=1, y) AS x", "duckdb", "default for each remaining macro parameter")
+    check_val_error("CREATE MACRO f(x INT) AS x, (y) AS TABLE SELECT y", "duckdb", "Cannot mix table and scalar")
+    check_val_error("CREATE MACRO f(x) AS x, (a,b) a+b", "duckdb", "AS, found: a")
+    check_val_error("CREATE MACRO f(x) AS SELECT x", "duckdb", "scalar expression or TABLE query")
+    check_val_error("CREATE MACRO f(x) AS x,, (x INT) AS x", "duckdb", "(, found: ,")
+    check_val_error("CREATE MACRO f(select INT) AS 1", "duckdb", "macro parameter name, found: select")
+    check_val_error("CREATE MACRO f(x SELECT) AS 1", "duckdb", "data type name, found: SELECT")
+    check_val_error("CREATE OR ALTER MACRO f(x) AS x", "duckdb", "TEMPORARY or PERSISTENT, found: OR")
+    check_val_error("CREATE PERSISTENT FUNCTION f(x) AS x", "duckdb", "SECRET, found: FUNCTION")
+    check_val_error("CREATE MACRO f(x INT) AS x", "generic", "Expected: ), found: INT")
+}
+
+test "DuckDB type aliases consume complete scalar, compound and enum definitions" {
+    for sql in [
+        "CREATE TYPE main.id AS BIGINT",
+        "CREATE OR REPLACE TYPE \"main\".\"mytype2\" AS main.mytype",
+        "CREATE TYPE IF NOT EXISTS amounts AS MAP(VARCHAR,DECIMAL(18,4)[])",
+        "CREATE TYPE nested AS STRUCT(k INTEGER, l VARCHAR, details STRUCT(id INT, ts TIMESTAMP))",
+        "CREATE OR REPLACE TYPE one_thing AS UNION (number INTEGER, string VARCHAR)",
+        "CREATE OR REPLACE TYPE mood AS ENUM ('happy','sad')",
+        "CREATE TYPE colors AS ENUM (SELECT color FROM labels UNION SELECT 'gray')",
+        "CREATE TYPE keys AS ENUM (FROM src SELECT k)",
+        "CREATE TYPE signed_labels AS ENUM (-1, 0, 1)",
+        "CREATE TYPE bins AS ENUM ('a','b')[]",
+    ] { check_val_accept(sql, "duckdb") }
+    check_val_error("CREATE TYPE x AS SELECT", "duckdb", "data type name, found: SELECT")
+    check_val_error("CREATE TYPE x AS ENUM (a,b)", "duckdb", "enum label or query, found: a")
+    check_val_error("CREATE TYPE x AS MAP(INT)", "duckdb", "Expected: ,, found: )")
+    check_val_error("CREATE TYPE x AS STRUCT(a INT, b)", "duckdb", "Expected: ), found: EOF")
+    check_val_error("CREATE OR REPLACE TYPE x AS UNION(a INT)", "postgres", "after CREATE OR REPLACE, found: TYPE")
+}
+
+test "DuckDB secret properties preserve nested expressions and storage boundaries" {
+    let sql = "CREATE SECRET connection_secret IN connection (TYPE http, EXTRA_HTTP_HEADERS MAP {'X-Example': 'sample', 'X-Test': 'value'},)"
+    check_utility(sql, "duckdb")?
+    check_utility("CREATE SECRET IN memory (TYPE s3, PROVIDER credential_chain)", "duckdb")?
+    check_utility("CREATE SECRET IF NOT EXISTS s (PROVIDER local, TYPE 'http', SCOPE ['one','two'])", "duckdb")?
+    check_utility("CREATE OR REPLACE TEMP SECRET \"quoted name\" (type http, url lower('EXAMPLE'))", "duckdb")?
+    check_utility("CREATE PERSISTENT SECRET s IN local_file (TYPE s3, USE_SSL true, RETRY_COUNT 3)", "duckdb")?
+    check_utility("DROP SECRET IF EXISTS s FROM memory", "duckdb")?
+    check_utility("DROP TEMP SECRET s", "duckdb")?
+    check_utility("CREATE SECRET s (TYPE http, HEADER => 'example')", "duckdb")?
+    check_val_error("CREATE SECRET s (TYPE http, TYPE s3)", "duckdb", "distinct secret option")
+    check_val_error("CREATE SECRET s (TYPE s3, REGION)", "duckdb", "found: )")
+    check_val_error("CREATE SECRET s (TYPE http, HEADER MAP {'key':})", "duckdb", "found: {")
+    check_val_error("CREATE SECRET s IN (TYPE http)", "duckdb", "identifier, found: (")
+    check_val_error("DROP SECRET s FROM", "duckdb", "identifier, found: EOF")
+    check_val_error("DROP SECRET IF EXISTS FROM local_file", "duckdb", "secret name, found: FROM")
+}
+
+test "DuckDB DROP MACRO distinguishes table macros from function signatures" {
+    for sql in [
+        "DROP MACRO mcr", "DROP MACRO TABLE mt", "DROP FUNCTION TABLE mt",
+        "DROP MACRO IF EXISTS myschema.f CASCADE", "DROP MACRO TABLE IF EXISTS \"myschema\".f RESTRICT",
+        "DROP FUNCTION f(x int,)",
+    ] { check_val_accept(sql, "duckdb") }
+    check_val_error("DROP MACRO IF EXISTS TABLE f", "duckdb", "macro name, found: TABLE")
+    check_val_error("DROP MACRO TABLE IF EXISTS", "duckdb", "identifier, found: EOF")
+    check_val_error("DROP MACRO m CASCADE RESTRICT", "duckdb", "end of statement, found: RESTRICT")
+    check_val_error("DROP MACRO main.'m'", "duckdb", "identifier, found: 'm'")
+    check_val_error("DROP TEMPORARY MACRO m", "duckdb", "SECRET, found: MACRO")
+    check_val_error("DROP MACRO m", "postgres", "after DROP, found: MACRO")
+}
+
+test "DuckDB views accept a quoted or bare DEFER_BINDING option" {
+    check_val_accept("CREATE VIEW v (a) WITH (DEFER_BINDING) AS SELECT * FROM t", "duckdb")
+    check_val_accept("CREATE VIEW v WITH (\"defer_binding\") AS SELECT * FROM t", "duckdb")
+    check_val_accept("CREATE VIEW v WITH (\"defer_binding\" = TRUE) AS SELECT * FROM t", "duckdb")
+    check_val_accept("CREATE VIEW v WITH (DEFER_BINDING = FALSE,) AS SELECT * FROM t", "duckdb")
+    check_val_error("CREATE VIEW v WITH (DEFER_BINDING = 1) AS SELECT 1", "duckdb", "a boolean, found: 1")
+    check_val_error("CREATE VIEW v WITH (SECURITY_BARRIER) AS SELECT 1", "duckdb", "DEFER_BINDING, found: SECURITY_BARRIER")
+    check_val_error("CREATE VIEW v WITH (DEFER_BINDING, DEFER_BINDING) AS SELECT 1", "duckdb", "Expected: ), found: DEFER_BINDING")
+    check_val_error("CREATE VIEW v WITH (DEFER_BINDING) AS SELECT 1", "generic", "Expected: =, found: )")
+}
+
+test "DuckDB infers column types only from complete generated expressions" {
+    for sql in [
+        "CREATE TABLE t1 (x FLOAT, two_x AS (2 * x))",
+        "CREATE TABLE t1 (x FLOAT, two_x FLOAT GENERATED ALWAYS AS (2 * x) VIRTUAL)",
+        "CREATE TABLE t1 (x FLOAT, two_x GENERATED ALWAYS AS (2 * x), y AS (two_x + 1) VIRTUAL)",
+        "CREATE TABLE t1 (x INT, positive_x AS (abs(x)) NOT NULL CHECK (positive_x >= 0))",
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == "CREATE_TABLE"
+    }
+    check_val_error("CREATE TABLE t (x int, y AS x + 1)", "duckdb", "Expected: (, found: x")
+    check_val_error("CREATE TABLE t (x int, y AS ())", "duckdb", "an expression, found: )")
+    check_val_error("CREATE TABLE t (x int, y AS (x + ))", "duckdb", "an expression, found: )")
+    check_val_error("CREATE TABLE t (x int, y AS (x + 1) DEFAULT 0)", "duckdb", "generated column constraint, found: DEFAULT")
+    check_val_error("CREATE TABLE t (x int, y AS (x) AS (x + 1))", "duckdb", "generated column constraint, found: AS")
+    check_val_error("CREATE TABLE t (x int, y AS (2 * x))", "postgres", "a data type name, found: AS")
+}
+
+test "DuckDB triggers own one event, transition tables and a DML statement" {
+    for sql in [
+        "CREATE TRIGGER tr AFTER UPDATE ON t REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT INSERT INTO audit SELECT n.val-o.val FROM o JOIN n ON o.id=n.id",
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.id, NEW.val)",
+        "CREATE OR REPLACE TRIGGER tr AFTER DELETE ON t FOR EACH ROW DELETE FROM audit WHERE id = OLD.id",
+        "CREATE TRIGGER IF NOT EXISTS \"my tr\" BEFORE UPDATE OF val, qty ON main.t FOR EACH STATEMENT UPDATE audit SET val=val+1",
+        "CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT MERGE INTO audit USING n ON audit.id=n.id WHEN MATCHED THEN UPDATE SET val=n.val WHEN NOT MATCHED THEN INSERT VALUES (n.id, n.val)",
+        "CREATE TRIGGER tr INSTEAD OF UPDATE ON v REFERENCING NEW TABLE AS n OLD TABLE AS o WITH q AS (SELECT * FROM n) INSERT INTO audit SELECT * FROM q",
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == "CREATE_TRIGGER"
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    let head = "CREATE TRIGGER tr AFTER INSERT ON t "
+    check_val_error("CREATE TEMP TRIGGER tr AFTER INSERT ON t DELETE FROM a", "duckdb", "Temporary triggers")
+    check_val_error("CREATE OR REPLACE TRIGGER IF NOT EXISTS tr AFTER INSERT ON t DELETE FROM a", "duckdb", "both OR REPLACE and IF NOT EXISTS")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t INSERT INTO a VALUES (1)", "duckdb", "trigger timing")
+    check_val_error("CREATE TRIGGER tr BEFORE TRUNCATE ON t DELETE FROM a", "duckdb", "INSERT, UPDATE or DELETE")
+    check_val_error("CREATE TRIGGER tr AFTER UPDATE OF ON t DELETE FROM a", "duckdb", "identifier, found: ON")
+    check_val_error("CREATE TRIGGER tr AFTER INSERT OR UPDATE ON t DELETE FROM a", "duckdb", "ON, found: OR")
+    check_val_error("${head}REFERENCING NEW TABLE n DELETE FROM a", "duckdb", "AS, found: n")
+    check_val_error("${head}REFERENCING NEW TABLE AS n NEW TABLE AS m DELETE FROM a", "duckdb", "duplicate transition table")
+    check_val_error("${head}REFERENCING NEW TABLE AS n OLD TABLE AS \"N\" DELETE FROM a", "duckdb", "distinct transition table aliases")
+    check_val_error("${head}FOR ROW DELETE FROM a", "duckdb", "EACH, found: ROW")
+    check_val_error("${head}FOR EACH ROW EXECUTE FUNCTION f()", "duckdb", "trigger body, found: EXECUTE")
+    check_val_error("${head}WITH q AS (SELECT 1) SELECT * FROM q", "duckdb", "trigger body, found: SELECT")
+    check_val_error("${head}UPDATE audit SET val =", "duckdb", "an expression, found: EOF")
+    check_val_error("${head}MERGE INTO a USING b ON a.id=b.id", "duckdb", "WHEN, found: EOF")
+}
+
+test "DuckDB DROP TRIGGER qualifies the table and leaves later statements independent" {
+    let sql = "DROP TRIGGER IF EXISTS \"audit t\" ON \"main\".\"t\" CASCADE; SELECT 1;"
+    let rows = parse_sql_with_dialect(sql, "duckdb")?
+    assert rows.len() == 2 && rows[0].kind == "DROP_TRIGGER" && rows[1].kind == "SELECT"
+    check_val_accept("DROP TRIGGER tr ON t", "duckdb")
+    check_val_accept("DROP TRIGGER tr ON db.main.t RESTRICT", "duckdb")
+    check_val_error("DROP TRIGGER main.tr ON t", "duckdb", "ON, found: .")
+    check_val_error("DROP TRIGGER tr", "duckdb", "ON, found: EOF")
+    check_val_error("DROP TRIGGER tr ON ONLY t", "duckdb", "trigger table, found: ONLY")
+    check_val_error("DROP TRIGGER tr ON t RESTRICT CASCADE", "duckdb", "end of statement, found: CASCADE")
+    check_val_error("DROP TEMPORARY TRIGGER tr ON t", "duckdb", "SECRET, found: TRIGGER")
+}
+
+test "DuckDB extension repositories separate host-only names from explicit prefix and key lists" {
+    let ext = parse_sql_with_dialect("CREATE EXTENSION repository", "postgres")?
+    assert ext.len() == 1 && ext[0].kind == "CREATE_EXTENSION"
+    for sql in [
+        "CREATE EXTENSION REPOSITORY example.org",
+        r"CREATE EXTENSION REPOSITORY $host$example.org$host$ PREFIX $url$local$url$ PUBLIC KEY $$abc$$",
+        "CREATE OR REPLACE EXTENSION REPOSITORY team-1.example.org",
+        "CREATE EXTENSION REPOSITORY IF NOT EXISTS 'team repo' WITH PREFIX 'local' USING PUBLIC KEYS 'one', 'two'",
+        "CREATE EXTENSION REPOSITORY repo PREFIX E'local' PUBLIC KEY 'a', 'b',",
+        "CREATE EXTENSION REPOSITORY public PREFIX ''\n'local' PUBLIC KEYS X'ABC'",
+        r"CREATE EXTENSION REPOSITORY example PREFIX $$local$$",
+        "CREATE EXTENSION REPOSITORY 127.0.0.1",
+        "CREATE EXTENSION REPOSITORY select.example",
+        "CREATE EXTENSION REPOSITORY if",
+        "DROP EXTENSION REPOSITORY example.org",
+        "DROP EXTENSION REPOSITORY IF EXISTS \"Example.Repo\"",
+        "DROP EXTENSION REPOSITORY IF EXISTS 'a'\n'b'",
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == "UNKNOWN"
+    }
+    for sql in [
+        "CREATE EXTENSION repository",
+        r"CREATE EXTENSION REPOSITORY $host",
+        r"CREATE EXTENSION REPOSITORY r PREFIX $1",
+        r"CREATE EXTENSION REPOSITORY r PREFIX 'local' PUBLIC KEY $key",
+        r"DROP EXTENSION REPOSITORY $name",
+        "CREATE EXTENSION extension_name",
+        "CREATE OR REPLACE EXTENSION REPOSITORY IF NOT EXISTS r",
+        "CREATE TEMP EXTENSION REPOSITORY r",
+        "CREATE EXTENSION REPOSITORY r WITH",
+        "CREATE EXTENSION REPOSITORY r WITH PREFIX ''",
+        "CREATE EXTENSION REPOSITORY r PREFIX E''",
+        r"CREATE EXTENSION REPOSITORY r PREFIX $$$$",
+        r"CREATE EXTENSION REPOSITORY r PREFIX $tag$$tag$",
+        "CREATE EXTENSION REPOSITORY r WITH PREFIX name",
+        "CREATE EXTENSION REPOSITORY r WITH PREFIX 'u' USING KEY 'k1'",
+        "CREATE EXTENSION REPOSITORY r PREFIX 'u' PUBLIC KEYS",
+        "CREATE EXTENSION REPOSITORY r PREFIX 'u' PUBLIC KEY ('k1','k2')",
+        "CREATE EXTENSION REPOSITORY r PREFIX 'u' PUBLIC KEY 'k', 3",
+        "CREATE EXTENSION REPOSITORY r PUBLIC KEY 'k'",
+        "CREATE EXTENSION REPOSITORY a-b",
+        "CREATE EXTENSION REPOSITORY a .b",
+        "CREATE EXTENSION REPOSITORY a..b",
+        "CREATE EXTENSION REPOSITORY \"my-repo\".org",
+        "CREATE EXTENSION REPOSITORY left",
+        "DROP EXTENSION REPOSITORY IF EXISTS",
+        "DROP PERSISTENT EXTENSION REPOSITORY r",
+        "DROP EXTENSION REPOSITORY r CASCADE",
+        "DROP EXTENSION REPOSITORY r,r2",
+        "DROP EXTENSION r",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}

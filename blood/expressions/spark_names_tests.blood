@@ -1,0 +1,49 @@
+namespace flowscope
+
+test "Spark literal IDENTIFIER columns preserve name components and escaped spelling" {
+    for dialect in ["sparksql", "databricks"] {
+        for (sql, expected) in [
+            ("IDENTIFIER('t.x')", "t.x"),
+            ("IDENTIFIER('q.' '`MiX``Ed`')", "q.MiX`Ed"),
+            ("IDENTIFIER('CURRENT_DATE')", "CURRENT_DATE"),
+            ("IDENTIFIER('NULL')", "NULL"),
+        ] { assert expr_test_refs(sql, dialect) == [expected.clone()] }
+        let t = lex("IDENTIFIER('`literal.dot`')", dialect)
+        assert column_refs(t, 0, t.len(), dialect) == [ColumnRef { column: "literal.dot" }]
+        assert derive_column_name(t, 0, t.len(), 1, dialect) == "literal.dot"
+        assert expr_test_refs("IDENTIFIER('t.x') + t.y", dialect) == ["t.x", "t.y"]
+    }
+}
+
+test "Spark identifier functions and computed inputs retain ordinary argument lineage" {
+    for dialect in ["sparksql", "databricks"] {
+        assert expr_test_refs("t.IDENTIFIER('x')", dialect).is_empty()
+        assert expr_test_refs("t.IDENTIFIER(x)", dialect) == ["x"]
+        assert expr_test_refs("IDENTIFIER('fn')(t.x)", dialect) == ["t.x"]
+        assert expr_test_refs("IDENTIFIER(:x)", dialect).is_empty()
+        assert expr_test_refs("IDENTIFIER(col)", dialect) == ["col"]
+        assert expr_test_refs("IDENTIFIER('t.' || suffix)", dialect) == ["suffix"]
+        assert expr_test_refs("IDENTIFIER('x..y')", dialect).is_empty()
+    }
+    for dialect in ["postgres", "generic", "hive"] {
+        assert expr_test_refs("IDENTIFIER('t.x')", dialect).is_empty()
+    }
+}
+
+test "Spark IDENTIFIER binds to the exact case of an imported column" {
+    for dialect in ["sparksql", "databricks"] {
+        let ctx = query_test_context(dialect)
+        ctx.reg = schema_new(.Some(SchemaMetadata {
+            case_sensitivity: .Some("exact")
+            tables: [SchemaTable { name: "src", columns: [
+                ColumnSchema { name: "mixed" }, ColumnSchema { name: "MiXeD" }, ColumnSchema { name: "a`b" },
+            ] }]
+        }), dialect, mut ctx.issues)
+        let sql = "SELECT IDENTIFIER('s.MiXeD') AS result, IDENTIFIER('s.`a``b`') AS escaped FROM src s"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "MiXeD", "result")
+        assert !query_source_flow(ctx, "src", "mixed", "result")
+        assert query_source_flow(ctx, "src", "a`b", "escaped")
+    }
+}

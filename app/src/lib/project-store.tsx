@@ -51,34 +51,54 @@ export type Dialect = CoreDialect;
 const DIALECT_LABELS: Record<Dialect, string> = {
   generic: 'Generic SQL',
   ansi: 'ANSI SQL',
+  athena: 'Amazon Athena',
   bigquery: 'BigQuery',
   clickhouse: 'ClickHouse',
   databricks: 'Databricks',
+  db2: 'IBM Db2',
+  doris: 'Apache Doris',
+  dremio: 'Dremio',
+  drill: 'Apache Drill',
+  druid: 'Apache Druid',
   duckdb: 'DuckDB',
+  dune: 'DuneSQL',
+  exasol: 'Exasol',
+  fabric: 'Microsoft Fabric',
+  flink: 'Apache Flink',
+  greenplum: 'Greenplum',
   hive: 'Hive',
+  impala: 'Apache Impala',
+  mariadb: 'MariaDB',
+  materialize: 'Materialize',
   mssql: 'MS SQL Server',
   mysql: 'MySQL',
   oracle: 'Oracle',
   postgres: 'PostgreSQL',
+  presto: 'Presto',
   redshift: 'Redshift',
+  risingwave: 'RisingWave',
+  singlestore: 'SingleStore',
   snowflake: 'Snowflake',
+  solr: 'Apache Solr',
+  soql: 'Salesforce SOQL',
+  sparksql: 'Spark SQL',
   sqlite: 'SQLite',
+  starrocks: 'StarRocks',
+  teradata: 'Teradata',
+  trino: 'Trino',
+  vertica: 'Vertica',
 };
 
 /** All valid dialect values for runtime validation. */
 export const VALID_DIALECTS: readonly Dialect[] = CORE_VALID_DIALECTS;
 
-/**
- * Dialect options for UI dropdowns, derived from VALID_DIALECTS.
- * This ensures the UI options are always in sync with valid dialect values.
- * Note: 'ansi' is excluded from UI since 'generic' serves the same purpose for users.
- */
-export const DIALECT_OPTIONS: readonly { value: Dialect; label: string }[] = VALID_DIALECTS.filter(
-  (d) => d !== 'ansi' // 'ansi' is valid but not shown in UI (use 'generic' instead)
-).map((value) => ({
-  value,
-  label: DIALECT_LABELS[value],
-}));
+/** The generic and ANSI grammars have distinct quoting and case rules. */
+export const DIALECT_OPTIONS: readonly { value: Dialect; label: string }[] = VALID_DIALECTS.map(
+  (value) => ({
+    value,
+    label: DIALECT_LABELS[value],
+  })
+);
 
 /**
  * Type guard to check if a value is a valid Dialect.

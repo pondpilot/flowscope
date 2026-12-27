@@ -1,0 +1,162 @@
+namespace flowscope
+
+// The colon in a JSON key/value pair is not a bind parameter prefix.
+priv fn cp_json_value(t: [Token], i: u64, groups: Vec<CpCall>) -> bool {
+    if i == 0 || t[i - 1].text != ":" || groups.is_empty() { return false }
+    let open = groups[groups.len() - 1].open
+    open > 0 && (t[open - 1].upper is "JSON_OBJECT" | "JSON_OBJECTAGG")
+}
+
+priv fn cp_json_predicate(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let end = at + 1
+    if val_at(t, end) is "OBJECT" | "ARRAY" | "VALUE" | "SCALAR" { end += 1 }
+    if (val_at(t, end) is "WITH" | "WITHOUT") && val_at(t, end + 1) == "UNIQUE" {
+        end += 2
+        if val_at(t, end) == "KEYS" { end += 1 }
+    }
+    cp_mark_words(t[at..end], .Keyword, mut words)
+}
+
+// Standard SQL/JSON query clauses operate on the enclosing argument.
+// Do not consume nested expressions or column names such as "error".
+priv fn cp_json_query(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let key = t[at].upper
+    let prev = t[at - 1].upper
+    let next = val_at(t, at + 1)
+    if (dialect is "trino" | "flink") && (key is "OMIT" | "KEEP") && next == "QUOTES" {
+        cp_mark_words(t[at..at + 2], .Identifier, mut words)
+        return
+    }
+    if key == "RETURNING" && !(prev is "(" | "," | ".") {
+        words.insert(t[at].start, .Keyword)
+        let _ = cp_declared_type(t, at + 1, dialect, mut words)
+        return
+    }
+    if dialect == "trino" && prev == "ENCODING" && (key is "UTF8" | "UTF16" | "UTF32") {
+        words.insert(t[at].start, .Keyword)
+        return
+    }
+    if prev is "AS" | "ENCODING" {
+        words.insert(t[at].start, .Identifier)
+        return
+    }
+    if (key == "FORMAT" && next == "JSON") || (key == "JSON" && prev == "FORMAT") ||
+        (key == "ENCODING" && prev == "JSON") || (key == "PASSING" && !(prev is "(" | ",")) ||
+        (key == "ON" && (next is "EMPTY" | "ERROR" | "SCALAR")) ||
+        ((key is "TRUE" | "FALSE" | "NULL" | "UNKNOWN") && next == "ON" && prev != "DEFAULT") ||
+        ((key is "ERROR" | "EMPTY") && (prev == "ON" || next is "ON" | "OBJECT" | "ARRAY")) ||
+        (key == "DEFAULT" && !(prev is "(" | ",")) || ((key is "OMIT" | "KEEP") && next == "QUOTES") ||
+        (key == "QUOTES" && (prev is "OMIT" | "KEEP")) || (key == "SCALAR" && next == "STRING") ||
+        (key == "STRING" && prev == "SCALAR") || (key == "ARRAY" && next == "WRAPPER") ||
+        ((key is "ARRAY" | "OBJECT") && prev == "EMPTY") ||
+        ((key is "WITH" | "WITHOUT" | "CONDITIONAL" | "UNCONDITIONAL") &&
+            (next is "CONDITIONAL" | "UNCONDITIONAL" | "ARRAY" | "WRAPPER")) ||
+        (key == "WRAPPER" && (prev is "WITH" | "WITHOUT" | "CONDITIONAL" | "UNCONDITIONAL" | "ARRAY")) {
+        words.insert(t[at].start, .Keyword)
+    }
+}
+
+priv fn cp_json_table(t: [Token], call: CpCall) -> bool {
+    call.json_columns || (call.open > 0 && t[call.open - 1].word("JSON_TABLE"))
+}
+
+// In PostgreSQL constructors the expression grammar sees a typed NULL
+// before trying a NULL ON NULL option. A simple type name may have one
+// schema qualifier. A completed call or CASE expression is still a value.
+priv fn cp_pg_constructor_null(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let i = at - 1
+    let name = t[i]
+    if !name.ident() || (name.upper is "END" | "NOT") ||
+        name.word("VALUE") && words.lookup(name.start) == .Some(CpWord.Keyword) { return }
+    if name.kind == "word" {
+        let forbidden = (rf_keyword_mask(RF_FUNCTION_SYNTAX, name.upper) & (rf_dialect_bit("postgres") << 32)) != 0
+        if !rf_bare(name.text) || forbidden && !val_builtin_type(t, i, "postgres") {
+            words.insert(name.start, .Identifier)
+            return
+        }
+    }
+    if i >= 2 && t[i - 1].text == "." {
+        if i >= 3 && t[i - 3].text == "." { return }
+        words.insert(t[i - 2].start, .Protected)
+    }
+    if name.kind == "word" { words.insert(name.start, .Type) }
+}
+
+// JSON_TABLE has its own column definitions, nested paths and error
+// policies. In DEFAULT NULL ON EMPTY the null is a literal. In NULL ON
+// ERROR it specifies the behavior and is a keyword.
+priv fn cp_json_context(t: [Token], at: u64, call: CpCall, dialect: str, mut words: Map<u64, CpWord>) {
+    let function = t[call.open - 1].upper
+    let key = t[at].upper
+    let prev = t[at - 1].upper
+    let next = val_at(t, at + 1)
+    // SQLFluff parses these XMLTABLE options as typed literals. The
+    // actual declared column type and the path string keep their roles.
+    if ((function == "XMLTABLE" && (dialect is "oracle" | "postgres") && (key is "PATH" | "DEFAULT")) ||
+        (dialect == "postgres" && (function is "XMLPARSE" | "XMLSERIALIZE") &&
+            (key is "CONTENT" | "DOCUMENT") && prev == "(")) && at + 1 < t.len() &&
+        ((t[at + 1].kind is "string" | "number") || (next is "NULL" | "TRUE" | "FALSE")) {
+        words.insert(t[at].start, .Type)
+        return
+    }
+    if dialect == "postgres" && function == "XMLSERIALIZE" && key == "NO" && next == "INDENT" {
+        words.insert(t[at].start, .Identifier)
+        return
+    }
+    if dialect == "postgres" && (function is "JSON_OBJECT" | "JSON_OBJECTAGG" | "JSON_ARRAY" | "JSON_ARRAYAGG" |
+        "JSON_SERIALIZE") {
+        if key == "ROW" && prev == "VALUE" && next == "(" { words.insert(t[at].start, .Function) }
+        else if (key == "FORMAT" && next == "JSON") || (key == "JSON" && prev == "FORMAT") ||
+            (key == "ENCODING" && prev == "JSON") {
+            words.insert(t[at].start, .Identifier)
+        } else if key == "VALUE" && (function is "JSON_OBJECT" | "JSON_OBJECTAGG") &&
+            !(prev is "(" | "," | "." | ":") && !(next is "," | ")" | ":") &&
+            !(prev == "VALUE" && words.lookup(t[at - 1].start) == .Some(CpWord.Keyword)) {
+            words.insert(t[at].start, .Keyword)
+        } else if key == "ON" && (prev is "NULL" | "ABSENT") && next == "NULL" {
+            // In the PostgreSQL constructor grammar ON prefixes a typed
+            // null literal. NULL itself stays a literal on both sides.
+            words.insert(t[at].start, .Type)
+        } else if key == "NULL" && next == "ON" && val_at(t, at + 2) == "NULL" {
+            words.insert(t[at].start, .Literal)
+            cp_pg_constructor_null(t, at, mut words)
+        } else { cp_json_query(t, at, dialect, mut words) }
+        return
+    }
+    if dialect == "trino" && (function is "JSON_ARRAY" | "JSON_OBJECT") {
+        if (key is "ABSENT" | "NULL") && next == "ON" && val_at(t, at + 2) == "NULL" {
+            cp_mark_words(t[at..at + 3], .Keyword, mut words)
+        } else { cp_json_query(t, at, dialect, mut words) }
+        return
+    }
+    if ((function is "JSON_QUERY" | "JSON_VALUE" | "JSON_EXISTS") &&
+        (dialect is "postgres" | "flink" | "mssql" | "fabric" | "trino")) ||
+        (function == "JSON_VALUE" && dialect_family(dialect) == "mysql") {
+        cp_json_query(t, at, dialect, mut words)
+    } else if (dialect is "mssql" | "fabric") && function == "ISJSON" && prev == "," &&
+        (key is "SCALAR" | "OBJECT" | "ARRAY" | "VALUE") {
+        words.insert(t[at].start, .Keyword)
+    } else if (dialect is "mssql" | "fabric") && (function is "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG") {
+        if (key == "RETURNING" && next == "JSON") || (key == "JSON" && prev == "RETURNING") ||
+            ((key is "ABSENT" | "NULL") && next == "ON") || (key == "NULL" && prev == "ON") {
+            words.insert(t[call.open - 1].start, .Keyword)
+            words.insert(t[at].start, .Keyword)
+        }
+    } else if function == "XMLATTRIBUTES" && key == "EVALNAME" && prev == "AS" && dialect == "oracle" {
+        words.insert(t[at].start, .Keyword)
+    } else if dialect == "oracle" && (function is "JSON_OBJECT" | "JSON_OBJECTAGG" | "JSON_ARRAY" |
+        "JSON_ARRAYAGG" | "JSON_QUERY" | "JSON_VALUE" | "JSON_EXISTS") {
+        cp_oracle_json(t, at, call.open, mut words)
+    } else if cp_json_table(t, call) {
+        if call.json_columns && (prev is "(" | ",") && key != "NESTED" {
+            words.insert(t[at].start, .Identifier)
+            if !(next is "FOR" | "PATH" | "FORMAT" | "EXISTS") {
+                let _ = cp_declared_type(t, at + 1, dialect, mut words)
+            }
+        } else if (key is "COLUMNS" | "NESTED" | "PATH" | "FOR" | "ORDINALITY" | "EXISTS" |
+            "FORMAT" | "JSON" | "DEFAULT" | "EMPTY" | "ERROR" | "PASSING") ||
+            ((key is "NULL" | "TRUE" | "FALSE" | "UNKNOWN") && next == "ON" && prev != "DEFAULT") {
+            words.insert(t[at].start, .Keyword)
+        } else if dialect == "postgres" { cp_json_query(t, at, dialect, mut words) }
+    }
+}

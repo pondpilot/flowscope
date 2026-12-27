@@ -1,0 +1,112 @@
+namespace flowscope
+
+test "BigQuery sample weights follow each source and are excluded from qualified stars" {
+    let sample = "TABLESAMPLE reservoir (10 ROWS PARTITION BY a) WITH WEIGHT AS scale REPEATABLE(1)"
+    let cases: Vec<(str, Vec<str>)> = [
+        ("*", ["a","b","scale","weight"]), ("s.*", ["a","b"]), ("* EXCEPT(b,scale)", ["a","b","weight"]),
+        ("s.* EXCEPT (b)", ["a","b"]), ("* EXCEPT(b)", ["a","b","scale","weight"]),
+        ("* EXCEPT (scale) REPLACE (UPPER(b) AS b)", ["a","b","weight"]),
+        ("* REPLACE (UPPER(b) AS b)", ["a","b","scale","weight"]),
+        ("s.*, scale", ["a","b","scale"]), ("scale, weight, s.a", ["scale","weight","a"]),
+    ]
+    for (select, expected) in cases {
+        let sql = "SELECT $select FROM src AS s $sample TABLESAMPLE bernoulli (5 PERCENT) WITH WEIGHT"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == expected
+        assert query_source_flow(ctx, "src", "a", "a")
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("src.weight") || n.qualified_name == .Some("src.scale") }
+        assert ctx.issues.is_empty()
+    }
+    let ctx = rel_alias_context("bigquery")
+    let fields = query_test_sql(mut ctx, "SELECT * FROM src $sample CROSS JOIN src AS t")
+    assert fields.map { c => c.name.clone() } == ["a","b","scale","a","b"]
+    assert fields[2].data_type == .Some("DOUBLE")
+}
+
+test "BigQuery samples after a value table, derived relation or pipe preserve the actual row layout" {
+    let sample = "TABLESAMPLE r (1 ROWS) WITH WEIGHT AS w"
+    for sql in [
+        "SELECT * FROM (SELECT a,b FROM src) q $sample",
+        "SELECT * FROM f(TABLE src) f $sample", "FROM src |> $sample", "FROM src |> $sample |> SELECT *",
+        "FROM src |> $sample |> SELECT a,b,w", "SELECT * FROM src $sample",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a","b","w"]
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("src.w") }
+    }
+    let ctx = rel_alias_context("bigquery")
+    let fields = query_test_sql(mut ctx, "SELECT * FROM src s, UNNEST(s.a) AS elem WITH OFFSET AS pos $sample")
+    assert fields.map { c => c.name.clone() } == ["a","b","elem","pos","w"]
+    for star in ["*", "* EXCEPT(w)"] {
+        let sql = "WITH q AS (SELECT $star FROM events $sample) SELECT x,w FROM q"
+        let unknown = analyze_at(AnalyzeRequest { sql, dialect: "bigquery" }, 0)
+        assert !unknown.summary.has_errors
+        assert unknown.nodes.any { n => n.qualified_name == .Some("events.x") }
+        assert !unknown.nodes.any { n => n.qualified_name == .Some("events.w") }
+    }
+}
+
+test "BigQuery EXCEPT filters only synthetic fields across mixed wildcard scopes" {
+    let source = "src s, UNNEST(s.a AS x, s.b AS y) WITH OFFSET AS pos TABLESAMPLE r (1 ROWS) WITH WEIGHT AS w"
+    let cases: Vec<(str, Vec<str>)> = [
+        ("* EXCEPT (x, pos, w, b)", ["a","b","y"]),
+        ("* EXCEPT (y, w) REPLACE (1 AS a)", ["a","b","x","pos"]),
+        ("s.* EXCEPT (a) REPLACE (UPPER(b) AS b)", ["a","b"]),
+        ("* EXCEPT (x, y, pos, w), s.*", ["a","b","a","b"]),
+    ]
+    for (star, names) in cases {
+        let sql = "SELECT $star FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == names
+        assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "src", "b", "b")
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("src.w") || n.qualified_name == .Some("src.pos") }
+    }
+}
+
+test "BigQuery sample key and seed expressions contribute their nested reads only once" {
+    let sample = "TABLESAMPLE r (CAST(@n AS INT64) ROWS PARTITION BY s.a, (SELECT y FROM side)) "
+    sample.push("WITH WEIGHT AS w REPEATABLE(CAST(1 AS STRING FORMAT (SELECT fmt FROM cfg)))")
+    for sql in ["SELECT * FROM src s $sample", "FROM src s |> $sample"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a","b","w"]
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","side","cfg"]
+    }
+}
+
+test "BigQuery sampling completion retains columns and appends only visible weight names" {
+    let sample = "TABLESAMPLE r (1 ROWS) WITH WEIGHT AS scale"
+    let sql = "SELECT q.| FROM (SELECT * FROM users u $sample) q"
+    assert items_scoped_names("bigquery", sql) == ["email","id","scale"]
+    assert items_scoped_names("bigquery", "SELECT q.| FROM (SELECT u.* FROM users u $sample) q") == ["email","id"]
+    assert items_scoped_names("bigquery", "SELECT sca| FROM users u $sample").contains("scale")
+    assert !items_scoped_names("bigquery", "SELECT u.| FROM users u $sample").contains("scale")
+    let request = completion_test_request("SELECT * FROM users TABLESAMPLE r (1 ROWS PARTITION BY sca|) WITH WEIGHT AS scale")
+    request.dialect = "bigquery"
+    assert !completion_context(request).columns_in_scope.any { c => c.name == "scale" }
+}
+
+test "BigQuery GROUP ROWS and conditional or lateral table calls avoid fictitious objects" {
+    for sql in [
+        "SELECT * FROM GROUP ROWS", "SELECT g.x FROM GROUP ROWS AS g",
+        "WITH f() AS GROUP ROWS SELECT * FROM f()", "SELECT * FROM IF(flag, a, b) AS f",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "bigquery" }, 0)
+        assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "table" }
+    }
+    for src in ["LATERAL f(TABLE src) @1 AS s", "IF(TABLE src) AS s"] {
+        let sql = "SELECT s.* FROM $src"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a","b"]
+    }
+}

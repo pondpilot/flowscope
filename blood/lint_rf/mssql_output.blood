@@ -1,0 +1,86 @@
+namespace flowscope
+
+priv fn rf_mssql_output(
+    t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings,
+    role: RfRole = .TableInput
+) {
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect: rules.dialect, sql: "", lint_extensions: true }
+    while val_take(mut p, "OUTPUT") {
+        let first = p.i
+        if (try val_mssql_output_list(mut p)).is_err() { return }
+        rf_output_items(t, first, p.i, role, rules, mut block, mut out)
+        if !val_take(mut p, "INTO") { return }
+        let target = p.i
+        if (try val_mssql_output_target(mut p)).is_err() { return }
+        if block.scope.names != .None {
+            rf_relation_parts(t, target, p.i, rules, mut out)
+            p.i = rf_name_list(t, p.i, end, rules, mut out)
+        } else if val_key(p) == "(" && (try val_names(mut p)).is_err() { return }
+    }
+}
+
+// OUTPUT has its own production for source.column and source.*. Only
+// full scalar expressions in the list are ordinary column references.
+priv fn rf_output_items(
+    t: Vec<Token>, start: u64, end: u64, role: RfRole, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let first = start
+    for i in start..=end {
+        if i != end && (t[i].depth != t[start].depth || t[i].text != ",") { continue }
+        let item = ValParser { t: t.view_of()[..i], i: first, dialect: rules.dialect, sql: "" }
+        if (try val_wildcard_expr(mut item)).is_err() { return }
+        let named = block.scope.names != .None
+        if item.i < i && named { rf_candidate(t[i - 1], .ColumnAlias, rules, mut out) }
+        if item.i == first + 3 && t[first].ident() && t[first + 1].text == "." &&
+            (t[first + 2].ident() || t[first + 2].text == "*") {
+            if named {
+                if !(t[first].upper is "INSERTED" | "DELETED") { rf_candidate(t[first], .Other, rules, mut out) }
+                if t[first + 2].ident() { rf_candidate(t[first + 2], .Other, rules, mut out) }
+            }
+        } else if item.i != first + 1 || t[first].upper != r"$ACTION" {
+            rf_add(mut block, first, item.i, role)
+        }
+        first = i + 1
+    }
+}
+
+// An OUTPUT-producing mutation is a table input, not a nested SELECT.
+// SQLFluff visits its column references in the enclosing SELECT. Never
+// qualify these with the derived table's alias, which is not in scope.
+priv fn rf_output_source(
+    doc: LintInput, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) -> bool {
+    let t = doc.tokens
+    if t[start].word("INSERT") {
+        let .Ok(body) = try dml_insert_ranges(t, start + 1, end, rules.dialect) else { return false }
+        if body.targets.is_empty() { return false }
+        let target = body.targets[0]
+        if block.scope.names != .None { rf_relation_parts(t, target.start, target.end, rules, mut out) }
+        let i = target.end
+        if i + 1 < end && t[i].word("WITH") && t[i + 1].text == "(" { i = rf_close(t, i + 1, end) + 1 }
+        if i < end && t[i].text == "(" {
+            let close = rf_close(t, i, end)
+            rf_add(mut block, i + 1, close, .TableInput)
+            i = close + 1
+        }
+        rf_mssql_output(t, i, end, rules, mut block, mut out)
+        let source = body.source
+        if source.start < source.end {
+            if t[source.start].word("VALUES") { rf_rows(t, source.start + 1, source.end, .TableInput, mut block) }
+            else { rf_add(mut block, source.start, source.end, .Derived) }
+        }
+        return true
+    }
+    let .Some(body) = lint_mutation_ranges(t, start, end, rules.dialect) else { return false }
+    let inner = RfBlock { scope: RfScope { names: block.scope.names } }
+    rf_tables(doc, body.target.start, body.target.end, false, true, rules, mut inner, mut out)
+    rf_add(mut block, body.values.start, body.values.end, .TableInput)
+    rf_mssql_output(t, std.num.max(body.values.end, body.target.end), end, rules, mut block, mut out)
+    rf_tables(doc, body.source.start, body.source.end, false, true, rules, mut inner, mut out)
+    for expr in inner.expressions {
+        let role: RfRole = if expr.role == .Candidates { .TableInput } else { expr.role }
+        rf_add(mut block, expr.start, expr.end, role, expr.aliased)
+    }
+    rf_add(mut block, body.selection.start, body.selection.end, .MutationFilter)
+    true
+}

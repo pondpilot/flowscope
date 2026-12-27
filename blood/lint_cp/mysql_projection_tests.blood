@@ -1,0 +1,68 @@
+namespace flowscope
+
+test "MySQL SELECT modifiers end at the first operand" {
+    let sql = "select high_priority sql_buffer_result a as item, database as db_name, current_date from orders src"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT HIGH_PRIORITY SQL_BUFFER_RESULT a AS item, database AS db_name, current_date FROM orders src"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select high_priority sql_buffer_result A as ITEM, database as DB_NAME, current_date from ORDERS SRC"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("current_date", "CURRENT_DATE")
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace("item", "ITEM").replace("db_name", "DB_NAME")
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("src", "SRC")
+    }
+    let later = "select x, high_priority as label, row as row_name from src"
+    assert cp_test_upper(later, "mysql")? == "select X, high_priority as LABEL, ROW as ROW_NAME from SRC"
+    assert cp_test_upper(later, "doris")? == "select X, HIGH_PRIORITY as LABEL, row as ROW_NAME from SRC"
+}
+
+test "MySQL expression words leave the real FROM clause and its aliases visible" {
+    let sql = "select as as label, group(id), join(x) from tbl src where offset(id)>1"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT as AS label, group(id), join(x) FROM tbl src WHERE offset(id)>1"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select as as label, GROUP(id), JOIN(x) from tbl src where OFFSET(id)>1"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace("label", "LABEL")
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("src", "SRC")
+        let query = "select high_priority window as result from db.tbl t where group(x)=1"
+        assert cp_test_alias_scope(query, dialect, "table_aliases")? == query.replace(" t where", " T where")
+    }
+}
+
+test "MySQL variables and character set introducers remain untouched by both fix modes" {
+    let sql = "select 'é', @var, @@session.sql_mode, _utf8mb4'Keep', binary name, binary(name) from src;\r\n"
+    let fixed = "SELECT 'é', @var, @@session.sql_mode, _utf8mb4'Keep', BINARY NAME, BINARY(NAME) FROM SRC;\r\n"
+    let config = std.json.Value.parse(r#"{
+        "enabledRules":["CP01","CP02","CP03"],"ruleConfigs":{
+            "CP01":{"capitalisation_policy":"upper"},"CP02":{"extended_capitalisation_policy":"upper"},
+            "CP03":{"extended_capitalisation_policy":"upper"}}
+    }"#)?
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = lint_source(sql, dialect, config, .None)
+        let at = sql.find("name")?
+        assert issues.any { issue => issue.code == "LINT_CP_002" && issue.span == .Some(Span { start: at, end: at + 4 }) }
+        let first = sql.find("@var")?
+        let last = sql.find("binary")?
+        assert !issues.any { issue => issue.span is .Some(s) && s.start >= first && s.start < last }
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, dialect, config, options).sql == fixed
+            assert !fix_sql(fixed, dialect, config, options).changed
+        }
+    }
+}
+
+test "Only MySQL CONVERT with a type or transcoding name contributes a keyword diagnostic" {
+    let sql = "select convert(coalesce(x,y)), convert(s, f(y)), convert(s, f(4)), convert(s using utf8mb4) from src"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT convert(coalesce(x,y)), convert(s, f(y)), CONVERT(s, f(4)), CONVERT(s USING utf8mb4) FROM src"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select CONVERT(COALESCE(x,y)), CONVERT(s, F(y)), convert(s, f(4)), convert(s using utf8mb4) from src"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("f(4)", "F(4)")
+    }
+}

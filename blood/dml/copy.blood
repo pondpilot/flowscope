@@ -1,0 +1,145 @@
+namespace flowscope
+
+// A COPY may have a table on either side, or neither (stage to stage
+// and database copies). Keep file names, credentials and options outside
+// the relation visitor even when they happen to contain SQL keywords.
+@derive(Copy)
+priv struct DmlCopy {
+    priv target: Option<Span> = .None
+    priv source: Option<RelInput> = .None
+}
+
+priv fn dml_copy_input(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelInput> {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    if dialect == "materialize" && val_key(p) == "(" && val_next(p) == "SUBSCRIBE" { p.i += 2 }
+    if p.i >= end { return .None }
+    if val_key(p) == "(" {
+        let close = matching_paren(t, p.i)
+        if close >= end || close <= p.i + 1 { return .None }
+        return .Some(RelInput { start: p.i + 1, end: close, query: true })
+    }
+    if dialect == "snowflake" {
+        if val_key(p) == "TABLE" && val_next(p) == "(" { return .None }
+        if (try val_copy_stage_or_uri(mut p)).is_ok() { return .None }
+    }
+    let first = p.i
+    if (try val_name(mut p)).is_err() { return .None }
+    .Some(RelInput { start: first, end: p.i })
+}
+
+priv fn dml_copy_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> DmlCopy fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, sql: "", dialect }
+    let ranges = DmlCopy {}
+    if t[start].word("SUBSCRIBE") && dialect == "materialize" {
+        ranges.source = dml_copy_input(t, p.i, end, dialect)
+        return ranges
+    }
+    if t[start].word("LOAD") && dialect == "hive" {
+        p.i = dml_find(t, p.i, end, "INTO")
+        if !val_pair(mut p, "INTO", "TABLE") { return ranges }
+        let first = p.i
+        val_name(mut p)?
+        ranges.target = .Some(Span { start: first, end: p.i })
+        return ranges
+    }
+    if !t[start].word("COPY") { return ranges }
+    if val_generic_copy_into(p) { p.i += 1 }
+    if dialect == "duckdb" && val_pair(mut p, "FROM", "DATABASE") { return ranges }
+    let files = dialect == "snowflake" && val_pair(mut p, "FILES", "INTO")
+    if files || ((dialect is "snowflake" | "databricks" || dialect_family(dialect) == "mssql") &&
+        val_take(mut p, "INTO")) {
+        let first = p.i
+        let unload = dialect == "snowflake" && (try val_copy_stage_or_uri(mut p)).is_ok()
+        if !unload {
+            if dialect == "databricks" {
+                val_spark_identifier(mut p)?
+                if t[first].text != ":" { ranges.target = .Some(Span { start: first, end: p.i }) }
+            } else {
+                val_name(mut p)?
+                ranges.target = .Some(Span { start: first, end: p.i })
+            }
+        }
+        let from = dml_find(t, p.i, end, "FROM")
+        if from + 1 < end && (unload || t[from + 1].text == "(") {
+            ranges.source = dml_copy_input(t, from + 1, end, dialect)
+        }
+        return ranges
+    }
+    if val_key(p) == "(" {
+        ranges.source = dml_copy_input(t, p.i, end, dialect)
+        return ranges
+    }
+    // INTO is also an ordinary PostgreSQL table name. The direction
+    // follows the table and optional column list, never the first token.
+    if dialect == "postgres" { let _ = val_take(mut p, "BINARY") }
+    let first = p.i
+    val_name(mut p)?
+    let last = p.i
+    if val_key(p) == "(" { val_copy_columns(mut p)? }
+    if val_key(p) == "TO" {
+        ranges.source = .Some(RelInput { start: first, end: last })
+    } else if val_key(p) == "FROM" {
+        ranges.target = .Some(Span { start: first, end: last })
+    }
+    ranges
+}
+
+// COPY TO in a DuckDB CTE exposes generated file metadata. A path
+// expression, a selected column and an option can all share a spelling.
+// Only inspect flags at the head of a top-level option list.
+priv fn dml_copy_fields(t: Vec<Token>, after: u64, end: u64) -> Vec<str> {
+    let to = dml_find(t, after, end, "TO")
+    if to + 2 >= end || t[end - 1].text != ")" { return ["count"] }
+    for i in to + 2..end - 1 {
+        if t[i].text != "(" || t[i].depth != t[to].depth || matching_paren(t, i) != end - 1 { continue }
+        for (first, last) in dml_list(t, i + 1, end - 1) {
+            if !(t[first].upper is "RETURN_STATS" | "RETURN_FILES") { continue }
+            if first + 1 < last {
+                if first + 2 != last { return [] }
+                let value = upper(projection_alias_name(t[first + 1], "duckdb"))
+                if value is "FALSE" | "OFF" | "0" { continue }
+                if !(value is "TRUE" | "ON" | "1") { return [] }
+            }
+            if t[first].word("RETURN_FILES") { return ["count", "files"] }
+            return ["filename", "count", "file_size_bytes", "footer_size_bytes",
+                "column_statistics", "partition_keys", "extra_info"]
+        }
+    }
+    ["count"]
+}
+
+priv fn dml_copy_cte(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    let .Ok(ranges) = try dml_copy_ranges(t, start, end, "duckdb") else { return }
+    let .Some(source) = ranges.source else { return }
+    push_scope(mut ctx)
+    if source.query {
+        let input = rel_derived_query(mut ctx, t, source.start, source.end, .None)
+        if target is .Some(id) { column_flow(mut ctx, input.id, id, .None, false) }
+        rel_register(mut ctx, move input, false)
+    } else {
+        let raw = rel_table_name(t, source.start, source.end, "duckdb")
+        rel_source(mut ctx, t, raw, .None, target)
+    }
+    if ctx.column_lineage {
+        for name in dml_copy_fields(t, source.end, end) {
+            if add_output(mut ctx, target, name, [], .Some("COPY"), .None, .None, false) is .Some(column) {
+                ctx.query_columns.push(move column)
+            }
+        }
+    }
+    pop_scope(mut ctx)
+}
+
+priv fn dml_copy(mut ctx: Context, t: Vec<Token>) {
+    let .Ok(ranges) = try dml_copy_ranges(t, 0, t.len(), ctx.reg.dialect) else { return }
+    let target: Option<str> = .None
+    if ranges.target is .Some(name) { target = dml_write_target(mut ctx, t, name) }
+    let .Some(source) = ranges.source else { return }
+    if source.query {
+        let _ = analyze_query(mut ctx, t, source.start, source.end, target)
+    } else {
+        let .Some(raw) = ddl_object_name(t, source.start, source.end, ctx.reg.dialect) else { return }
+        let canonical = normalize_table(ctx.reg, raw)
+        let _ = dml_table(mut ctx, t, source.start, source.end, raw, canonical, false)
+    }
+}

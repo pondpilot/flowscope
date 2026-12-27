@@ -1,69 +1,40 @@
 namespace flowscope
 
-priv fn tq_batches(doc: LintInput, mut issues: Vec<Issue>) {
-    if doc.tokenizer_fallback || !doc.sql.contains("\n") || !tq_repeated_go(doc.sql, doc.tokens) { return }
-    // Comments can only invalidate a candidate. Check the full token stream
-    // when a pair appeared adjacent with comments omitted.
-    if (doc.sql.contains("--") || doc.sql.contains("/*")) &&
-        !tq_repeated_go(doc.sql, lex_with_comments(doc.sql, doc.dialect)) { return }
-    let issue = Issue {
-        severity: "warning", code: "LINT_TQ_003", statement_index: .Some(0),
-        message: "Empty TSQL batch detected between GO separators."
-    }
-    let edits = tq_go_edits(doc.sql)
-    if !edits.is_empty() {
-        issue.autofix = .Some(IssueAutofix { applicability: "safe", edits })
-    }
-    issues.push(issue)
-}
-
-// Two adjacent tokens, each alone on its line, also cover whitespace-only
-// lines between GO separators. SQL Server delimited identifiers are words.
-priv fn tq_repeated_go(sql: str, tokens: Vec<Token>) -> bool {
-    if tokens.len() < 2 { return false }
-    let last_end: u64 = 0
-    let last_go = false
-    let pair = false
-    for t in tokens {
-        let new_line = last_end == 0 || sql[last_end..t.start].contains("\n")
-        // Wait for a line break or EOF before accepting the second GO.
-        if pair && new_line { break }
-        let go = new_line && (t.upper == "GO" || t.upper == "[GO]" || t.upper == "\"GO\"")
-        pair = last_go && go
-        last_go = go
-        last_end = t.end
-    }
-    pair && !lex_failed(tokens, "mssql")
-}
-
-priv fn tq_go_space(sql: str, from: u64) -> u64 {
-    let i = from
-    while i < sql.len() && sql.byte(i) != '\n' && std.text.is_ascii_space(sql.byte(i)) {
-        i += 1
-    }
-    i
-}
-
-// Rust collects edits from the raw text after verifying a real batch.
-// This can also match GO inside strings. Blank lines break an edit run.
-priv fn tq_go_edits(sql: str) -> Vec<IssuePatchEdit> {
-    let edits: Vec<IssuePatchEdit> = []
-    let i: u64 = 0
-    while i < sql.len() {
-        i = std.bytes.find_byte(sql, i, sql.len(), '\n')
-        if i == sql.len() { break }
-        let cursor = i
-        let count: u64 = 0
-        while cursor < sql.len() && sql.byte(cursor) == '\n' {
-            let start = tq_go_space(sql, cursor + 1)
-            if !tq_keyword(sql, start, "GO") { break }
-            cursor = tq_go_space(sql, start + 2)
-            count += 1
+// Linting rescans the physical source to retain comments and trivia.
+// Only a GO outside the parser's statement spans is a separator. A
+// name or alias spelled GO inside a statement stays an identifier.
+priv fn lint_mssql_batches(spans: Vec<Span>, mut tokens: Vec<Token>) {
+    let index: u64 = 0
+    for i in 1..tokens.len() {
+        if !tokens[i].word("GO") || tokens[i].depth != 0 { continue }
+        while index < spans.len() && spans[index].end <= tokens[i].start { index += 1 }
+        if index == 0 || (index < spans.len() && spans[index].start <= tokens[i].start) { continue }
+        if tokens[i - 1].end == spans[index - 1].end || tq_go(tokens[i - 1]) {
+            tokens[i].kind = "batch"
+            tokens[i].upper = ";"
         }
-        if count >= 2 {
-            edits.push(IssuePatchEdit { span: Span { start: i, end: cursor }, replacement: "\nGO" })
-        }
-        i = if count == 0 { i + 1 } else { cursor }
     }
-    edits
+}
+
+// The lexer also marks SQLCMD commands as batch boundaries. They supply
+// content, so neither a command nor the GO that follows it is empty.
+priv fn tq_go(token: Token) -> bool {
+    token.kind == "batch" && token.text.len() >= 2 &&
+        std.text.ascii_upper(token.text.byte(0)) == 'G' && std.text.ascii_upper(token.text.byte(1)) == 'O'
+}
+
+priv fn tq_empty_batch(doc: LintInput, index: u64, mut issues: Vec<Issue>) {
+    let token = doc.tokens[index]
+    if !tq_go(token) || (index > 0 && !tq_go(doc.tokens[index - 1])) { return }
+    if lint_ignored_anchor(doc, token.span()) { return }
+    let previous = if index == 0 { 0 } else { doc.tokens[index - 1].start }
+    // Removing an inline GO and its newline could join two statements.
+    // The first physical GO after it may still delimit a real batch.
+    let physical = lex_go_line(doc.sql, token.start).is_some() &&
+        (index == 0 || lex_go_line(doc.sql, previous).is_some())
+    issues.push(Issue {
+        severity: "warning", code: "LINT_TQ_003", span: .Some(token.span()),
+        message: "Empty batch with only GO statement should be removed.",
+        autofix: if physical { lint_empty_batch_fix(doc, previous, token) } else { .None },
+    })
 }

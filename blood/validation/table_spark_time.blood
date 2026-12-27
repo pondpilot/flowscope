@@ -1,0 +1,117 @@
+namespace flowscope
+
+priv fn val_spark_temporal_start(p: ValParser) -> bool {
+    let i = if val_matches(p, "FOR") { p.i + 1 } else { p.i }
+    (val_at(p.t, i) is "VERSION" | "SYSTEM_VERSION" | "TIMESTAMP" | "SYSTEM_TIME") &&
+        val_at(p.t, i + 1) == "AS" && val_at(p.t, i + 2) == "OF"
+}
+
+// Spark passes the original digits or string to the catalog. Even an
+// empty string and a version longer than a machine integer are valid.
+priv fn val_spark_version_value(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") && val_number_suffix(val_key(p), "") { p.i += 1; return }
+    if p.i >= p.t.len() || !val_spark_string(p.t[p.i]) { fail val_expected(p, "a version number or string") }
+    while p.i < p.t.len() && val_spark_string(p.t[p.i]) { p.i += 1 }
+}
+
+// The lexer may join a numeric version to V. The @V prefix itself
+// must be adjacent. An unprefixed timestamp uses yyyyMMddHHmmssSSS.
+priv fn val_spark_at_time(mut p: ValParser) fails { ValError } {
+    if p.i < p.t.len() && p.t[p.i - 1].end == p.t[p.i].start {
+        if val_number_suffix(val_key(p), "V") { p.i += 1; return }
+        if val_take(mut p, "V") { val_spark_version_value(mut p)?; return }
+    }
+    let raw = val_key(p)
+    if val_kind(p, "number") && raw.len() == 17 && val_number_suffix(raw, "") {
+        let date = "${raw[..4]}-${raw[4..6]}-${raw[6..8]}"
+        let clock = "${raw[8..10]}:${raw[10..12]}:${raw[12..14]}.${raw[14..]}"
+        if val_spark_date("$date $clock", "TIMESTAMP") { p.i += 1; return }
+    }
+    fail val_expected(p, "a Delta version or timestamp")
+}
+
+// A timestamp is evaluated without a row. Reject a direct column path,
+// while retaining typed literals, qualified calls and scalar subqueries.
+// Resolution and evaluation of general expressions belong to the catalog.
+priv fn val_spark_time_column(t: [Token], start: u64, end: u64) -> bool {
+    let i = start
+    loop {
+        while i < end && (t[i].text is "(" | "+" | "-" | "~") { i += 1 }
+        if i + 1 >= end || t[i + 1].text != "(" || !(t[i].upper is "CAST" | "TRY_CAST" |
+            "DATE_ADD" | "DATE_SUB" | "ADD_MONTHS" | "TO_DATE" | "TO_TIMESTAMP") { break }
+        i += 2
+    }
+    if i == end || !t[i].ident() || (t[i].upper is "NULL" | "TRUE" | "FALSE" | "INTERVAL" |
+        "CASE" | "SELECT" | "WITH" | "FROM" | "TABLE" | "VALUES" | "MAP" | "REDUCE" | "NOT") { return false }
+    if i + 1 < end && val_spark_string(t[i + 1]) { return false }
+    while i + 2 < end && t[i + 1].text == "." {
+        if t[i + 2].text == "*" { return false }
+        i += 2
+    }
+    i + 1 == end || t[i + 1].text != "("
+}
+
+priv fn val_spark_time_value(mut p: ValParser, changes: bool, visit: Span -> ()) fails { ValError } {
+    let start = p.i
+    if val_reserved(p, false) || (val_key(p) is "AS" | "TO" | "AND" | "JOIN" | "ON") {
+        fail val_expected(p, "a time travel value")
+    }
+    let root = val_expr_root(mut p, 19)?
+    if val_spark_time_column(p.t, start, p.i) {
+        p.i = start
+        fail val_expected(p, "a time travel expression without column references")
+    }
+    if changes {
+        // Change ranges are resolved when the statement is parsed.
+        // A snapshot, in contrast, can use a scalar query as its time.
+        for i in start..p.i {
+            if p.t[i].text == "(" && ((val_at(p.t, i + 1) is "WITH" | "SELECT") ||
+                val_scalar_relation(p.t, i + 1, p.dialect)) {
+                p.i = i
+                fail val_expected(p, "a change timestamp without subqueries")
+            }
+        }
+        let first = p.t[start]
+        if val_scalar_comparison(val_at(p.t, root), "sparksql") || (val_at(p.t, root) is "==" | "<=>") ||
+            root == p.t.len() && (first.word("INTERVAL") || first.word("X") && p.i == start + 2 ||
+                (first.upper is "CAST" | "TRY_CAST") && val_at(p.t, start + 2) == "NULL") ||
+            p.i == start + 1 && ((first.upper is "NULL" | "TRUE" | "FALSE" | "*") ||
+                val_spark_string(first) && !val_spark_date(val_spark_literal_text(first).trim(), "TIMESTAMP")) {
+            p.i = start
+            fail val_expected(p, "a change timestamp")
+        }
+    }
+    visit(Span { start, end: p.i })
+}
+
+priv fn val_spark_temporal(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    if val_take(mut p, "@") { val_spark_at_time(mut p)?; return }
+    if !val_spark_temporal_start(p) { return }
+    let _ = val_take(mut p, "FOR")
+    let version = val_key(p) is "VERSION" | "SYSTEM_VERSION"
+    p.i += 3
+    if version { val_spark_version_value(mut p)? }
+    else { val_spark_time_value(mut p, false, visit)? }
+}
+
+// Batch reads have a start and an optional end in the same domain.
+// Streaming reads can start unbounded and never take an end bound.
+priv fn val_spark_changes(mut p: ValParser, stream: bool, visit: Span -> ()) fails { ValError } {
+    p.i += 1
+    if stream && !val_matches(p, "FROM") { return }
+    val_need(mut p, "FROM")?
+    let version = val_key(p) is "VERSION" | "SYSTEM_VERSION"
+    for bound in 0..2 {
+        if version {
+            if !val_take(mut p, "VERSION") { val_need(mut p, "SYSTEM_VERSION")? }
+            val_spark_version_value(mut p)?
+        } else {
+            if !val_take(mut p, "TIMESTAMP") { val_need(mut p, "SYSTEM_TIME")? }
+            val_spark_time_value(mut p, true, visit)?
+        }
+        if !val_take(mut p, "EXCLUSIVE") { let _ = val_take(mut p, "INCLUSIVE") }
+        if stream || bound == 1 || !val_matches(p, "TO") ||
+            !(val_next(p) is "VERSION" | "SYSTEM_VERSION" | "TIMESTAMP" | "SYSTEM_TIME") { return }
+        p.i += 1
+    }
+}

@@ -10,8 +10,12 @@ and the [web app](../app/). Shared SQL inputs live in [tests/fixtures](../tests/
 Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
 Clang, `wasm-ld` (from LLD), Node.js 24 with npm, Yarn 1, `just` and `uv`.
 Linux builds need Clang 16 or newer. Set `BLOOD_WASM_LD` to the absolute
-linker path if needed. The browser check looks for Chrome or Chromium and
-honors `CHROME_BIN`. Use a Bash shell for the root recipes.
+linker path if needed. The release build reserves a 4 MiB stack so deeply
+nested SQL can return a recursion diagnostic. The browser build uses
+the Binaryen optimizer installed by `just install` to reduce the final
+module size. The browser check looks for
+Chrome or Chromium and honors `CHROME_BIN`. Use a Bash shell for the root
+recipes.
 
 ```sh
 just install

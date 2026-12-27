@@ -59,7 +59,7 @@ priv fn fmt_string_body(
     let quote = target ?? delimiter
     let n: u64 = if triple { 3 } else { 1 }
     let body = token.text[first + n..token.text.len() - n]
-    let escape = (prefix is "E" | "U&" | "X") || (token.kind == "string" && !(prefix is "R" | "B") &&
+    let escape = (prefix is "E" | "U&" | "X") || (token.kind == "string" && !(prefix is "R" | "B" | "RB" | "BR") &&
         (dialect is "mysql" | "bigquery" | "snowflake" | "redshift" | "clickhouse"))
     let i: u64 = 0
     let previous: u32 = 0
@@ -110,15 +110,29 @@ priv fn fmt_plain_string(t: Token) -> bool {
         t.text.byte(0) == t.text.byte(t.text.len() - 1)
 }
 
-// MySQL joins adjacent plain strings. Redshift requires a newline between
-// single-quoted strings, outside any intervening comment.
+// MySQL joins adjacent plain strings. DuckDB, PostgreSQL and Redshift
+// require a newline between single-quoted strings.
 priv fn fmt_join_literals(first: Token, next: Token, dialect: str) -> bool {
     if !fmt_plain_string(first) || !fmt_plain_string(next) { return false }
-    dialect == "mysql" || (dialect == "redshift" && next.newline_before &&
+    dialect_family(dialect) == "mysql" || ((dialect_family(dialect) is "postgres" | "redshift" | "duckdb") && next.newline_before &&
         first.text.starts_with("'") && next.text.starts_with("'"))
 }
 
 priv fn fmt_literals(mut out: str, tokens: Vec<Token>, mut i: u64, end: u64, dialect: str) {
+    if val_unicode_token(tokens[i], dialect) {
+        let next = i + 1
+        while next < end && tokens[next].newline_before && fmt_plain_string(tokens[next]) { next += 1 }
+        if tokens[i].kind == "quoted" || (next < end && tokens[next].word("UESCAPE")) {
+            // Backslashes are ordinary text when another escape is selected.
+            out.push(tokens[i].text)
+            while i + 1 < next {
+                i += 1
+                out.push("\n")
+                out.push(tokens[i].text)
+            }
+            return
+        }
+    }
     if i + 1 < end && fmt_join_literals(tokens[i], tokens[i + 1], dialect) {
         let quote = tokens[i].text.byte(0).to_u32()
         out.push_scalar(quote)
@@ -130,12 +144,21 @@ priv fn fmt_literals(mut out: str, tokens: Vec<Token>, mut i: u64, end: u64, dia
         out.push_scalar(quote)
     } else {
         fmt_literal(mut out, tokens[i], dialect)
+        // An escape or bit-string prefix also applies to later parts.
+        // Retain their raw spelling and required newline.
+        if (dialect_family(dialect) is "postgres" | "duckdb") && tokens[i].kind == "string" {
+            while i + 1 < end && tokens[i + 1].newline_before && fmt_plain_string(tokens[i + 1]) {
+                i += 1
+                out.push("\n")
+                out.push(tokens[i].text)
+            }
+        }
     }
 }
 
 priv fn fmt_literal(mut out: str, token: Token, dialect: str) {
     let s = token.text
-    if token.kind == "number" && s.starts_with("0x") {
+    if token.kind == "number" && s.starts_with("0x") && !(dialect_family(dialect) is "postgres" | "mssql" | "clickhouse") {
         out.push("X'")
         out.push(s[2..s.len()])
         out.push("'")

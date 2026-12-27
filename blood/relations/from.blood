@@ -7,87 +7,162 @@ priv struct RelFromItem {
     priv end: u64
     priv kind: str = ""
     priv natural: bool = false
+    priv array: bool = false
+    priv join_pivot: Option<Span> = .None
+    priv nested: Option<RelOracleNested> = .None
+    priv matching: Option<Span> = .None
+    priv partition: Option<Span> = .None
+    priv hint: QueryRange = QueryRange {}
     priv clause: u64 = 0
     priv clause_end: u64 = 0
 }
 
-priv fn rel_operator(tokens: Vec<Token>, start: u64, end: u64) -> Option<RelFromItem> {
-    let i = start
-    if tokens[i].word("GLOBAL") { i += 1 }
-    let natural = i < end && tokens[i].word("NATURAL")
-    if natural { i += 1 }
-    if i >= end { return .None }
-    let kind = match tokens[i].upper {
-        "JOIN" | "STRAIGHT_JOIN" => "INNER",
-        "CROSS" | "OUTER" if i + 1 < end && tokens[i + 1].word("APPLY") => {
-            let name = "${tokens[i].upper}_APPLY"
-            i += 1
-            name
-        },
-        "INNER" | "CROSS" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" | "ASOF" => {
-            let name = match tokens[i].upper {
-                "ANTI" | "SEMI" => "LEFT_${tokens[i].upper}",
-                "ASOF" => "AS_OF",
-                _ => tokens[i].upper.clone(),
-            }
-            i += 1
-            if i < end && tokens[i].word("OUTER") && (name is "LEFT" | "RIGHT" | "FULL") {
-                i += 1
-            } else if i < end && (name is "LEFT" | "RIGHT") && (tokens[i].upper is "SEMI" | "ANTI") {
-                name.push("_")
-                name.push(tokens[i].upper)
-                i += 1
-            }
-            if i >= end || !tokens[i].word("JOIN") { return .None }
-            name
-        },
-        _ => return .None,
+// Let the grammar consume hints and dialect-specific prefixes in their
+// legal order. The graph only carries the join semantics, not strategy hints.
+priv fn rel_operator(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelFromItem> {
+    if tokens[start].kind != "word" { return .None }
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    // Without a MATCH_CONDITION, Spark reads ASOF as the preceding
+    // factor's alias and the following JOIN as an ordinary join.
+    if dialect == "sparksql" && tokens[start].word("ASOF") && !val_spark_asof(p) { return .None }
+    let .Some(join) = val_join_head(mut p) ?? .None else { return .None }
+    let first = p.i
+    if join == .Array {
+        if (try val_array_join(mut p)).is_err() { return .None }
+        return .Some(RelFromItem { start: first, end: p.i, array: true })
     }
-    .Some(RelFromItem { start: i + 1, end, kind, natural })
+    let natural = false
+    let kind = "INNER"
+    let strictness = ""
+    for i in start..first {
+        let word = tokens[i].upper
+        if dialect == "duckdb" && word.ends_with("_JOIN") { word = word[..word.len() - 5] }
+        match word {
+            "NATURAL" => natural = true,
+            "LEFT" | "RIGHT" if dialect == "sqlite" && (kind == "FULL" ||
+                kind == "LEFT" && word == "RIGHT" || kind == "RIGHT" && word == "LEFT") => kind = "FULL",
+            "LEFT" | "RIGHT" | "FULL" | "CROSS" | "RIGHT_SEMI" | "RIGHT_ANTI" => kind = word.clone(),
+            "APPLY" => kind = "${tokens[i - 1].upper}_APPLY",
+            "ANTI" | "SEMI" => strictness = word.clone(),
+            "ONLY" if dialect == "clickhouse" => strictness = "ANTI",
+            "SEMIALL" => strictness = "SEMI",
+            "POSITIONAL" => kind = "FULL",
+            _ => (),
+        }
+    }
+    if join is .Match | .AsOf { kind = "AS_OF" }
+    else if !strictness.is_empty() {
+        kind = if kind == "RIGHT" { "RIGHT_$strictness" } else { "LEFT_$strictness" }
+    }
+    let matching: Option<Span> = .None
+    if (dialect is "sparksql" | "snowflake") && join == .Match && (try val_factor(mut p)).is_ok() &&
+        val_key(p) == "MATCH_CONDITION" && val_next(p) == "(" {
+        let close = matching_paren(tokens, p.i + 1)
+        if close < end { matching = .Some(Span { start: p.i, end: close + 1 }) }
+    }
+    // The grammar attaches a GoogleSQL hint to JOIN before the right
+    // factor. Its expressions cannot change the type of join.
+    let source = query_after_hint(tokens, first, end, dialect)
+    let hint = if source > first { QueryRange { start: first, end: source } } else { QueryRange {} }
+    .Some(RelFromItem { start: source, end, kind, natural, matching, hint })
 }
 
 priv fn rel_from_items(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<RelFromItem> {
     let items: Vec<RelFromItem> = [RelFromItem { start, end }]
+    let pivots = rel_join_pivots(tokens, start, end, dialect)
     let pending: Vec<u64> = []
     let active: u64 = 0
     let i = start
     while i < end {
         let last = items.len() - 1
-        if i == items[last].start || tokens[i - 1].text == "." {
+        let first = i == items[last].start
+        if first && pivots.lookup(i) is .Some(pivot) {
+            items[last].join_pivot = .Some(pivot)
+            i = pivot.end
+            continue
+        }
+        if first && rel_prefix_alias(tokens, i, end, dialect) { i += 2 }
+        if first && rel_values_factor(tokens, i, end, dialect) && dialect != "exasol" {
+            let p = ValParser { t: tokens.view_of()[..end], i: i + 1, sql: "", dialect }
+            if (try val_values(mut p, true)).is_ok() {
+                i = p.i
+                continue
+            }
+        }
+        if first || tokens[i - 1].text == "." {
             i = infer_step(tokens, i, end)
             continue
         }
+        if dialect == "oracle" && active == 0 && (tokens[i].upper is "JOIN" | "NESTED") {
+            let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+            if items.len() == 1 && val_key(p) == "JOIN" && val_next(p) == "TO" && val_at(p.t, i + 2) == "ONE" {
+                let joined = rel_oracle_to_one(mut p, tokens) ?? []
+                if !joined.is_empty() {
+                    items[last].end = i
+                    items.append_move(move joined)
+                    i = p.i
+                    continue
+                }
+            } else if val_oracle_nested_start(p) && (try val_oracle_nested(mut p)) is .Ok((path, columns)) {
+                // A comma between the document and a row path belongs
+                // to NESTED, even when there is no surrounding group.
+                items[last].nested = .Some(RelOracleNested { start: i, path, columns })
+                i = p.i
+                continue
+            }
+        }
+        // Oracle attaches PARTITION BY to either input of an outer join,
+        // after its alias. PARTITION (name) is a separate table suffix.
+        if dialect == "oracle" && tokens[i].word("PARTITION") && i + 1 < end && tokens[i + 1].word("BY") {
+            let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+            if (try val_oracle_join_partition(mut p)) is .Ok(.Some(keys)) {
+                if active != 0 {
+                    items[active].clause_end = i
+                    active = 0
+                } else { items[last].end = i }
+                items[last].partition = .Some(keys)
+                i = p.i
+                continue
+            }
+        }
         // Consume an explicit alias together with AS. Either word may
         // itself be called "as", "join", "on", or "using".
-        if active == 0 && tokens[i].word("AS") && i + 1 < end && rel_name_part(tokens[i + 1]) {
+        if active == 0 && rel_explicit_alias(tokens[i], dialect) && i + 1 < end && rel_name_part(tokens[i + 1]) {
             i += 2
             continue
         }
-        if !pending.is_empty() && (tokens[i].upper is "ON" | "USING") &&
+        let nearest = !pending.is_empty() && (dialect is "duckdb" | "sparksql") && val_nearest_start(
+            ValParser { t: tokens.view_of()[..end], i, sql: "", dialect })
+        if !pending.is_empty() && ((tokens[i].upper is "ON" | "USING") || nearest) &&
             (active == 0 || query_after_value(tokens, i, items[active].clause + 1, dialect)) {
             if active != 0 { items[active].clause_end = i }
-            else { items[last].end = i }
+            else if items[last].partition.is_none() { items[last].end = i }
             active = pending.pop() ?? last
+            if items[active].kind.is_empty() { items[active].kind = "INNER" }
             items[active].clause = i
             items[active].clause_end = end
+            // Ungrouped ClickHouse USING keys can contain commas. The next
+            // key is still part of the predicate, never a new FROM source.
+            if dialect == "clickhouse" && tokens[i].word("USING") {
+                let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }
+                if val_join_constraint(mut p) ?? false {
+                    i = p.i
+                    continue
+                }
+            }
             i += 1
             continue
         }
         let next = if tokens[i].text == "," {
-            // The rows of an unparenthesized VALUES factor are comma-separated.
-            if tokens[items[last].start].word("VALUES") && i + 1 < end && tokens[i + 1].text == "(" {
-                i += 1
-                continue
-            }
             RelFromItem { start: i + 1, end }
         } else {
-            if dialect == "mysql" && i >= 2 && tokens[i - 1].word("FOR") &&
+            if dialect_family(dialect) == "mysql" && i >= 2 && tokens[i - 1].word("FOR") &&
                 (tokens[i - 2].upper is "INDEX" | "KEY") && tokens[i].word("JOIN") {
                 i += 1
                 continue
             }
-            let .Some(op) = rel_operator(tokens, i, end) else {
-                i = infer_step(tokens, i, end)
+            let .Some(op) = rel_operator(tokens, i, end, dialect) else {
+                i = if dialect == "duckdb" { infer_expr_step(tokens, i, end, dialect) } else { infer_step(tokens, i, end) }
                 continue
             }
             // In an ON expression, a join keyword may instead supply
@@ -101,25 +176,38 @@ priv fn rel_from_items(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -
         if active != 0 {
             items[active].clause_end = i
             active = 0
-        } else {
+        } else if items[last].partition.is_none() && items[last].end == end {
             items[last].end = i
         }
-        // Snowflake accepts "a JOIN b JOIN c ON ... ON ...". The innermost
+        // A deferred JOIN accepts "a JOIN b JOIN c ON ... ON ...". The innermost
         // pending join receives the next constraint in this form.
-        if dialect != "snowflake" || !(tokens[i].upper is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL") {
+        if tokens[i].text == "," || !(dialect_family(dialect) is "generic" | "snowflake" | "mssql" |
+            "ansi" | "postgres" | "mysql" | "bigquery" | "duckdb" | "trino") {
             pending.clear()
         }
-        if !next.natural && !(next.kind is "" | "CROSS" | "CROSS_APPLY" | "OUTER_APPLY") {
+        // SQLite also allows an immediate ON or USING on a comma or
+        // CROSS join. Leave unconstrained comma sources unannotated.
+        if !next.natural && (dialect == "sqlite" ||
+            !(next.kind is "" | "CROSS" | "CROSS_APPLY" | "OUTER_APPLY")) {
             pending.push(items.len())
         }
-        i = next.start
+        i = if next.array { next.end } else { next.start }
         items.push(move next)
+    }
+    if dialect == "snowflake" {
+        for item in mut items {
+            item.clause_end = rel_snow_predicate_end(tokens, item.clause, item.clause_end)
+        }
     }
     items
 }
 
 priv fn rel_condition(item: RelFromItem, tokens: Vec<Token>, dialect: str) -> Option<str> {
     if item.natural { return .Some("NATURAL") }
+    if item.matching is .Some(span) {
+        let end = if item.clause > 0 { item.clause_end } else { span.end }
+        return .Some(format_sql(tokens, span.start, end, dialect))
+    }
     if item.clause == 0 || item.clause + 1 >= item.clause_end { return .None }
     if tokens[item.clause].word("USING") {
         let columns = ""
@@ -129,16 +217,33 @@ priv fn rel_condition(item: RelFromItem, tokens: Vec<Token>, dialect: str) -> Op
         }
         return .Some("USING $columns")
     }
-    .Some(format_sql(tokens, item.clause + 1, item.clause_end, dialect))
+    let start = if tokens[item.clause].word("ON") { item.clause + 1 } else { item.clause }
+    .Some(format_sql(tokens, start, item.clause_end, dialect))
 }
 
 priv fn rel_visit_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
                        target: Option<str>, nesting: u64) {
     if start >= end || end > tokens.len() { return }
+    if ctx.reg.dialect == "sparksql" {
+        let groups = rel_spark_groups(tokens, start, end)
+        if !groups.is_empty() { rel_spark_visit(mut ctx, tokens, groups, target, nesting); return }
+    }
     let items = rel_from_items(tokens, start, end, ctx.reg.dialect)
-    let pending: Vec<u64> = []
+    rel_visit_items(mut ctx, tokens, items, end, target, nesting)
+}
+
+priv fn rel_visit_items(mut ctx: Context, tokens: Vec<Token>, items: Vec<RelFromItem>, end: u64,
+                        target: Option<str>, nesting: u64) {
+    let pending: Vec<(u64, u64)> = []
+    let merged: Map<str, Vec<ColumnRef>> = Map.new()
     for i in 0..items.len() {
         let item = items[i]
+        if item.array {
+            rel_array_join(mut ctx, tokens, item.start, item.end)
+            continue
+        }
+        if item.hint.end > 0 { query_clause_queries(mut ctx, tokens, item.hint, target) }
+        let before = if ctx.scopes.is_empty() { 0 } else { ctx.scopes[ctx.scopes.len() - 1].relations.len() }
         if !item.kind.is_empty() {
             ctx.current_join = .Some(item.kind.clone())
             ctx.current_condition = rel_condition(item, tokens, ctx.reg.dialect)
@@ -147,19 +252,53 @@ priv fn rel_visit_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u6
             } else {
                 .Some("${item.kind}_JOIN")
             }
-            pending.push(i)
+            pending.push((i, before))
         }
-        rel_factor(mut ctx, tokens, item.start, item.end, target, nesting)
+        let stop = if item.matching is .Some(span) { span.start } else { item.end }
+        let resample: Option<RelSnowResample> = if ctx.reg.dialect == "snowflake" {
+            rel_snow_resample(tokens, item.start, stop)
+        } else { .None }
+        let sample = if ctx.reg.dialect == "bigquery" { rel_bigquery_sample_start(tokens, item.start, stop) }
+            else if resample is .Some(spec) { spec.start } else { stop }
+        if item.join_pivot is .Some(pivot) {
+            rel_join_output(mut ctx, tokens, item.start, pivot, target, nesting)
+        } else if item.nested is .Some(nested) {
+            rel_factor(mut ctx, tokens, item.start, nested.start, target, nesting)
+            rel_oracle_nested(mut ctx, tokens, nested, item.end, before, target)
+        } else { rel_factor(mut ctx, tokens, item.start, sample, target, nesting) }
+        if resample is .Some(spec) { rel_snow_metadata(mut ctx, tokens, spec, before) }
+        else if ctx.reg.dialect == "flink" && rel_flink_window(tokens, item.start, stop) is .Some(window) {
+            rel_flink_metadata(mut ctx, tokens, window, before)
+        } else if sample < stop { rel_bigquery_samples(mut ctx, tokens, sample, stop, target) }
+        if item.matching is .Some(span) { analyze_expression(mut ctx, tokens, span.start + 2, span.end - 1, "") }
+        if item.partition is .Some(keys) { rel_oracle_queries(mut ctx, tokens, keys, target) }
         let next = if i + 1 < items.len() { items[i + 1].start } else { end }
         while !pending.is_empty() {
-            let joined = items[pending[pending.len() - 1]]
+            let (index, right) = pending[pending.len() - 1]
+            let joined = items[index]
             if joined.clause_end > next { break }
-            let _ = pending.pop() ?? 0
+            let _ = pending.try_pop()
+            if ctx.reg.dialect == "duckdb" && (joined.natural ||
+                joined.clause != 0 && tokens[joined.clause].word("USING")) {
+                let left = if pending.is_empty() { 0 } else { pending[pending.len() - 1].1 }
+                rel_duck_join_keys(mut ctx, tokens, joined, left, right)
+            }
             if joined.clause != 0 && tokens[joined.clause].word("ON") {
                 let first = joined.clause + 1
                 analyze_expression(mut ctx, tokens, first, joined.clause_end, "")
                 rel_join_foreign_keys(mut ctx, tokens, first, joined.clause_end)
+            } else if joined.clause != 0 && tokens[joined.clause].word("USING") {
+                // A deferred USING consumes the merged right-hand keys
+                // before publishing the outer join's preserved values.
+                let left = if pending.is_empty() { 0 } else { pending[pending.len() - 1].1 }
+                rel_using(mut ctx, tokens, joined, left, right, mut merged)
+            } else if joined.clause != 0 {
+                // NEAREST [n] BY DISTANCE/SIMILARITY is the predicate
+                // of an ordinary INNER or LEFT JOIN.
+                let first = dml_find(tokens, joined.clause, joined.clause_end, "BY") + 2
+                analyze_expression(mut ctx, tokens, first, joined.clause_end, "")
             }
+            if pending.is_empty() { merged.clear() }
             ctx.current_join = .None
             ctx.current_condition = .None
         }
@@ -170,4 +309,5 @@ priv fn rel_visit_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u6
 /// A derived SELECT enters its own scope through analyze_query.
 pub fn analyze_from(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, target: Option<str>) {
     rel_visit_from(mut ctx, tokens, start, end, target, 0)
+    if ctx.reg.dialect is "oracle" | "flink" { rel_generated_conflicts(mut ctx) }
 }

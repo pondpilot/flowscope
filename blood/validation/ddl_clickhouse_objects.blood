@@ -1,0 +1,127 @@
+namespace flowscope
+
+priv fn val_clickhouse_string_parameter(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "{") { val_click_typed_parameter(mut p)? }
+    else { val_comment_value(mut p)? }
+}
+
+// Metadata accepts compact and hyphenated UUIDs. A zero UUID can ask
+// CREATE to allocate one, but cannot identify an existing object.
+priv fn val_clickhouse_uuid(mut p: ValParser, existing: bool) fails { ValError } {
+    if !val_comment_string(p) { fail val_expected(p, "a UUID string") }
+    let text = val_click_unit_text(p.t[p.i])
+    if text.len() != 32 && text.len() != 36 { fail val_expected(p, "a UUID string") }
+    let nonzero = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if text.len() == 36 && (i is 8 | 13 | 18 | 23) {
+            if c != '-' { fail val_expected(p, "a UUID string") }
+        } else if !std.text.is_ascii_hexdigit(c) { fail val_expected(p, "a UUID string") }
+        else if c != '0' { nonzero = true }
+    }
+    if existing && !nonzero { fail val_expected(p, "a non-zero UUID") }
+    p.i += 1
+}
+
+priv fn val_clickhouse_object(mut p: ValParser, attach: bool, database: bool = false) -> bool fails { ValError } {
+    val_if_not_exists(mut p)
+    if database { val_click_identifier(mut p)? }
+    else { val_click_table(mut p)? }
+    if val_take(mut p, "UUID") { val_clickhouse_uuid(mut p, attach)? }
+    let before = p.i
+    val_click_cluster(mut p)?
+    before != p.i
+}
+
+priv fn val_clickhouse_view(mut p: ValParser, materialized: bool, attach: bool = false) fails { ValError } {
+    let cluster = val_clickhouse_object(mut p, attach)?
+    let refresh = materialized && val_take(mut p, "REFRESH")
+    let target = false
+    if materialized {
+        if refresh { val_clickhouse_refresh(mut p)? }
+        if val_take(mut p, "TO") {
+            if val_pair(mut p, "INNER", "UUID") { val_clickhouse_uuid(mut p, true)? }
+            else { val_click_table(mut p)?; target = true }
+        }
+    }
+    let primary = false
+    if val_ctas_columns(p) { val_names(mut p)? }
+    else if val_matches(p, "(") { primary = val_clickhouse_columns(mut p)? }
+    if !cluster { val_click_cluster(mut p)? }
+    // SQLFluff also accepts an explicit destination together with ENGINE.
+    if materialized && (!target || p.lint_extensions && val_matches(p, "ENGINE")) {
+        val_clickhouse_layout(mut p, false, primary)?
+    }
+    let populate = materialized && val_clickhouse_populate(mut p, target, refresh)
+    val_clickhouse_security(mut p)?
+    if materialized && !populate { populate = val_clickhouse_populate(mut p, target, refresh) }
+    let comment = val_take(mut p, "COMMENT")
+    if comment { val_comment_value(mut p)? }
+    if materialized && !populate { let _ = val_clickhouse_populate(mut p, target, refresh) }
+    val_need(mut p, "AS")?
+    val_query(mut p, .ReadOnly)?
+    if !comment && val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    val_click_output(mut p)?
+}
+
+priv fn val_clickhouse_populate(mut p: ValParser, target: bool, refresh: bool) -> bool {
+    (!refresh && val_take(mut p, "POPULATE")) || ((!target || refresh) && val_take(mut p, "EMPTY"))
+}
+
+// ATTACH reuses the corresponding CREATE body, with a short form that
+// loads metadata by name. A view still needs its defining query.
+priv fn val_clickhouse_attach(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ATTACH")?
+    if val_pair(mut p, "OR", "REPLACE") {
+        val_need(mut p, "FUNCTION")?
+        val_clickhouse_function(mut p, true, true)?
+    } else if val_take(mut p, "FUNCTION") {
+        val_clickhouse_function(mut p, true)?
+    } else if val_take(mut p, "DATABASE") {
+        let _ = val_clickhouse_object(mut p, true, true)?
+        val_clickhouse_layout(mut p, true)?
+    } else if val_take(mut p, "DICTIONARY") {
+        val_clickhouse_dictionary(mut p, true)?
+    } else if val_take(mut p, "VIEW") {
+        val_clickhouse_view(mut p, false, true)?
+    } else if val_pair(mut p, "MATERIALIZED", "VIEW") {
+        val_clickhouse_view(mut p, true, true)?
+    } else {
+        let _ = val_take(mut p, "TEMPORARY")
+        val_need(mut p, "TABLE")?
+        let _ = val_clickhouse_table(mut p, true)?
+    }
+}
+
+priv fn val_clickhouse_replication(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "NOT")
+    val_need(mut p, "REPLICATED")?
+}
+
+priv fn val_clickhouse_drop_table(mut p: ValParser) fails { ValError } {
+    let database = val_matches(p, "DATABASE")
+    p.i += 1
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    let _ = val_pair(mut p, "IF", "EMPTY")
+    if database { val_click_identifier(mut p)? }
+    else {
+        val_click_table(mut p)?
+        while val_take(mut p, ",") { val_click_table(mut p)? }
+    }
+    val_click_cluster(mut p)?
+    if !val_take(mut p, "SYNC") { let _ = val_pair(mut p, "NO", "DELAY") }
+    val_click_output(mut p)?
+}
+
+// SQLFluff's DROP SETTINGS PROFILE production also accepts a list of
+// specific setting names in place of the SETTINGS keyword.
+priv fn val_clickhouse_lint_profile(mut p: ValParser) -> bool fails { ValError } {
+    if val_matches(p, "SETTINGS") || !(val_next(p) is "," | "PROFILE") { return false }
+    val_clickhouse_ident(mut p)?
+    while val_take(mut p, ",") { val_clickhouse_ident(mut p)? }
+    val_need(mut p, "PROFILE")?
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_clickhouse_ident(mut p)?
+    val_click_cluster(mut p)?
+    true
+}

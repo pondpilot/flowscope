@@ -1,5 +1,23 @@
 namespace flowscope
 
+// Lint-only syntax such as a T-SQL derived WITH or a leading VALUE(S)
+// set operand must still open a query scope. Require the whole group
+// to parse so parentheses around a join remain table expressions.
+priv fn al_rf_derived_query(doc: LintInput, start: u64, end: u64) -> bool {
+    let t = doc.tokens
+    if doc.dialect != "generic" && start < end && (t[start].upper is "VALUE" | "VALUES") {
+        return al_rf_values_group(t, start, end, doc.dialect)
+    }
+    if rel_is_query(t, start, end, doc.dialect) { return true }
+    let first = start
+    while first < end && t[first].text == "(" { first += 1 }
+    if first >= end || doc.dialect == "generic" ||
+        !(t[first].upper is "SELECT" | "WITH") && !((doc.dialect is "duckdb" | "postgres") && t[first].word("TABLE")) &&
+        !lint_values_keyword(t, first, end, doc.dialect) { return false }
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start, lint_extensions: true }
+    rel_parsed_query(mut p, end)
+}
+
 priv fn rf_table_boundary(token: Token) -> bool {
     match token.upper {
         "," | "JOIN" | "STRAIGHT_JOIN" | "APPLY" | "ON" | "USING" | "NATURAL" | "CROSS" |
@@ -13,23 +31,51 @@ priv fn rf_table_boundary(token: Token) -> bool {
 }
 
 priv fn rf_table_modifier(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
-    if i + 1 >= end { return false }
-    match tokens[i].upper {
-        "FORCE" | "USE" | "IGNORE" => dialect == "mysql" && (tokens[i + 1].upper is "INDEX" | "KEY"),
-        "TIMESTAMP" | "VERSION" => dialect == "databricks" && i + 2 < end &&
-            tokens[i + 1].word("AS") && tokens[i + 2].word("OF"),
-        _ => false,
-    }
+    lint_table_reserved(tokens, i, end, dialect) ||
+        (dialect_family(dialect) == "databricks" && (tokens[i].upper is "TIMESTAMP" | "VERSION") &&
+            i + 2 < end && tokens[i + 1].word("AS") && tokens[i + 2].word("OF"))
 }
 
-priv fn rf_join_end(tokens: Vec<Token>, start: u64, end: u64, depth: u64) -> u64 {
+priv fn rf_join_end(tokens: Vec<Token>, start: u64, end: u64, depth: u64, dialect: str) -> u64 {
+    // In ON a.x LIKE semi JOIN b the name is the right operand.
+    // A later JOIN still starts a new source. Prefer the same parsed
+    // boundary as the alias and clause visitors whenever possible.
+    if start > 0 {
+        let stop = al_rf_join_condition(tokens, start - 1, end, dialect)
+        if stop > start { return stop }
+    }
     for i in start..end {
-        if tokens[i].depth != depth { continue }
+        if tokens[i].depth != depth || (i > start && (tokens[i - 1].text is "." | ":")) { continue }
+        // T-SQL can defer an outer ON until all nested JOINs have
+        // consumed their own predicates. A hint is part of the next JOIN.
+        if dialect_family(dialect) == "mssql" {
+            if tokens[i].word("ON") { return i }
+            if tokens[i].upper is "INNER" | "LEFT" | "RIGHT" | "FULL" {
+                let p = ValParser { t: tokens.view_of()[..end], i, dialect, sql: "" }
+                if (val_mssql_join_head(mut p) ?? .None).is_some() { return i }
+            }
+        }
+        // A transformation can take the completed join as its input.
+        // Keep ordinary functions named pivot() inside the predicate.
+        if lint_transform_at(tokens, i, end) {
+            let p = ValParser { t: tokens.view_of()[..end], i, dialect, sql: "", lint_extensions: true }
+            if tokens[i].word("MATCH_RECOGNIZE") || dialect == "sparksql" || val_join_pivot(p) {
+                let open = al_rf_transform_open(tokens, i, end, dialect)
+                if open < end && tokens[open].text == "(" {
+                    let close = rf_close(tokens, open, end)
+                    let keyword = if tokens[i].word("MATCH_RECOGNIZE") { "PATTERN" } else { "FOR" }
+                    if rf_next_keyword(tokens, open + 1, close, depth + 1, keyword) < close { return i }
+                }
+            }
+        }
+        if i + 1 < end && tokens[i + 1].word("JOIN") &&
+            val_join_hint(ValParser { t: tokens.view_of()[..end], sql: "", i, dialect }) { return i }
         match tokens[i].upper {
             "," | "JOIN" | "STRAIGHT_JOIN" | "APPLY" => return i,
             "GLOBAL" | "NATURAL" | "CROSS" | "INNER" | "OUTER" | "LEFT" | "RIGHT" | "FULL" | "ANTI" |
             "SEMI" | "ASOF" => {
-                if i + 1 < end && rf_table_boundary(tokens[i + 1]) { return i }
+                if i + 1 < end && (rf_table_boundary(tokens[i + 1]) ||
+                    val_join_hint(ValParser { t: tokens.view_of()[..end], sql: "", i: i + 1, dialect })) { return i }
             },
             _ => (),
         }
@@ -37,62 +83,194 @@ priv fn rf_join_end(tokens: Vec<Token>, start: u64, end: u64, depth: u64) -> u64
     end
 }
 
-// BigQuery table paths can be quoted as a whole or component by component.
-// Unquoted hyphens are part of a table path only in relation position.
-priv fn rf_bigquery_path(tokens: Vec<Token>, start: u64, end: u64) -> (u64, Vec<(str, bool)>) {
+// Reconstruct the components after the relation grammar has established
+// the boundary. A quoted path or a numeric token can itself contain dots.
+priv fn rf_bigquery_path(tokens: Vec<Token>, start: u64, end: u64) -> Vec<(str, bool)> {
     let i = start
     let parts: Vec<(str, bool)> = []
-    while i < end && tokens[i].ident() {
+    while i < end {
         let quoted = tokens[i].kind == "quoted"
         let name = unquote(tokens[i].text)
         i += 1
-        while !quoted && i + 1 < end && tokens[i].text == "-" &&
-            tokens[i - 1].end == tokens[i].start && tokens[i].end == tokens[i + 1].start &&
-            (tokens[i + 1].kind == "word" || tokens[i + 1].kind == "number") {
-            name.push("-")
-            name.push(tokens[i + 1].text)
-            i += 2
+        while !quoted && i < end && tokens[i].kind != "quoted" {
+            name.push(tokens[i].text)
+            i += 1
         }
         for part in name.split(".") {
             if !part.is_empty() { parts.push((part.clone(), quoted)) }
         }
-        // In foo-123.bar the number token itself can contain the period.
-        if i < end && tokens[i].text == "." { i += 1 }
-        else if quoted || !name.ends_with(".") { break }
     }
-    (i, move parts)
+    move parts
 }
 
 priv fn rf_factor(
-    tokens: Vec<Token>, start: u64, end: u64, nested: bool, dml: bool,
-    rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+    doc: LintInput, start: u64, end: u64, from: u64, nested: bool, dml: bool,
+    rules: RfOptions, mut block: RfBlock, mut out: RfFindings, promoted: bool = false
 ) -> u64 {
+    let tokens = doc.tokens
     let i = start
-    let lateral = tokens[i].word("LATERAL")
-    if lateral { i += 1 }
+    let lateral = tokens[i].word("LATERAL") || (i > 0 && tokens[i - 1].word("APPLY"))
+    if tokens[i].word("LATERAL") { i += 1 }
+    // SQLFluff parses the grouped PartiQL input as a call. Its
+    // argument is a reference to the enclosing FROM inputs.
+    if i + 1 < end && rules.dialect == "redshift" && tokens[i].word("UNPIVOT") &&
+        tokens[i + 1].text != "(" { i += 1 }
+    if dml && rules.dialect != "generic" {
+        if i + 1 < end && tokens[i].word("ONLY") && dialect_family(rules.dialect) == "postgres" { i += 1 }
+        if dialect_family(rules.dialect) == "mysql" {
+            while i + 1 < end && (tokens[i].upper is "LOW_PRIORITY" | "QUICK" | "IGNORE") { i += 1 }
+        }
+    }
+    i = lint_source_start(tokens, i, end, rules.dialect)
     if i >= end { return end }
     let factor = i
-    let candidates = !dml && (block.scope.names is .All | .Select | .Declarations)
+    let sql_server = dialect_family(rules.dialect) == "mssql"
+    let candidates = (!dml || rules.dialect != "generic") && (block.scope.names is .All | .Select | .Declarations)
     let first_expr = block.expressions.len()
+    let prior_tables = block.scope.normal
     let value_table = false
+    let redshift_offset = false
+    let values = false
+    let row_label = false
     let prefix = ""
+    let prefix_token: Option<u64> = .None
+    let rowset: Option<Span> = .None
+    let target: Vec<str> = []
     let name_end: u64 = 0
-    if !nested { block.scope.factors += 1 }
+    if !dml && tokens[i].word("ML") && (rules.dialect is "bigquery" | "flink") &&
+        rf_ml_table(doc, i, end, candidates, rules, mut block, mut out) is .Some(stop) { return stop }
     if tokens[i].text == "(" {
         let close = rf_close(tokens, i, end)
         let first = i + 1
         // A parenthesized first operand can introduce either a set operation
         // or a joined table. Use the same whole-group check as lineage.
-        if rel_is_query(tokens, first, close, rules.dialect) {
+        if lint_output_source(tokens, first, close, rules.dialect) {
             block.scope.normal += 1
-            rf_add(mut block, first, close, if lateral { .Lateral } else { .Derived })
-        } else if first < close {
-            rf_tables(tokens, first, close, true, dml, rules, mut block, mut out)
+            if !rf_output_source(doc, first, close, rules, mut block, mut out) {
+                rf_add(mut block, first, close, if lateral { .Lateral } else { .Derived })
+            }
+        } else if al_rf_derived_query(doc, first, close) {
+            if rules.dialect == "duckdb" && !lateral && (prior_tables > 0 ||
+                block.scope.factors > 1 || !block.scope.values.is_empty()) {
+                lateral = !rf_duck_disjoint(tokens, first, close, block)
+            }
+            values = first < close && (tokens[first].word("VALUES") ||
+                rules.dialect != "generic" && tokens[first].word("VALUE"))
+            block.scope.normal += 1
+            let rows = values && rules.dialect != "generic"
+            if rows && !lint_set_source(tokens, i, close, rules.dialect, doc.sql) {
+                // The SELECT containing a VALUES source sees the
+                // expressions in its rows, including scalar subqueries.
+                rf_value_items(tokens, first + 1, close, rules.dialect, .TableInput, mut block)
+            } else {
+                rf_add(mut block, first, close, if lateral { .Lateral } else { .Derived })
+            }
+        } else if rules.dialect == "exasol" && first < close && tokens[first].word("IMPORT") {
+            if candidates { rf_exasol_transfer(tokens, first, close, rules, mut out) }
+        } else if rules.dialect == "exasol" && am_pair(tokens, first, close, "EXPLAIN", "VIRTUAL") {
+            block.scope.normal += 1
+            rf_add(mut block, first + 2, close, .Derived)
+        } else if (dialect_family(rules.dialect) is "duckdb" | "databricks") &&
+            lint_metadata_query(tokens, first, close, rules.dialect) {
+            out.pending.push(RfTask { start: first, end: close, scope: RfScope {} })
+        } else if first < close && !lint_metadata_query(tokens, first, close, rules.dialect) {
+            // A whole bracketed FROM expression has no direct table
+            // elements in SQLFluff. Nested ON references are still part
+            // of this SELECT. Brackets around a JOIN target, on the other
+            // hand, expose all the tables inside that target.
+            let group = if promoted && st_mssql_join_expression(tokens, i, close, rules.dialect) {
+                AlMsGroup.Relation(al_rf_mssql_left(tokens, i, close, rules.dialect))
+            } else { al_rf_mssql_group(tokens, i, close, end, rules.dialect) }
+            let visible = if nested || dml { AlGroupNames.All } else {
+                al_from_group(tokens, first, close, end, rules.dialect)
+            }
+            if promoted || visible != .All || !nested && !dml && i > 0 && (tokens[i - 1].upper is "FROM" | ",") &&
+                !(group is .Ordinary) {
+                // Hidden native bindings can still supply columns.
+                // A remaining visible relation is not a safe qualifier.
+                block.scope.unsafe_alias = true
+                let inner = RfBlock { scope: RfScope { names: block.scope.names } }
+                let tail = if visible == .First {
+                    rf_factor(doc, first, close, from, false, dml, rules, mut block, mut out, true)
+                } else { first }
+                rf_tables(doc, tail, close, true, dml, rules, mut inner, mut out, visible == .First)
+                for expr in inner.expressions { block.expressions.push(expr) }
+                if visible == .First {
+                    block.table_suffix = .None
+                    return close + 1
+                }
+                if group is .Relation(path) {
+                    // Only the first name and the alias are visible
+                    // to the lint grammar for this single source.
+                    if path.start < path.end {
+                        rf_register_name(mut block.scope.sources, tokens, path.start, path.end, rules.dialect)
+                    }
+                    block.scope.normal += 1
+                } else if promoted {
+                    // A bracketed table inside another element is
+                    // anonymous unless the element supplies an alias.
+                    block.scope.normal += 1
+                } else if group is .Procedure {
+                    if candidates { rf_candidate(tokens[close + 1], .Other, rules, mut out) }
+                    return end
+                }
+            } else { rf_tables(doc, first, close, true, dml, rules, mut block, mut out) }
         }
         i = std.num.min(close + 1, end)
+    } else if rules.dialect == "exasol" && am_pair(tokens, i, end, "VALUES", "BETWEEN") {
+        i = lint_values_between(tokens, i, end, rules.dialect)
+        block.scope.normal += 1
+    } else if al_rf_oracle_source(tokens, i, end, rules.dialect) is .Some(after) {
+        // An alias can qualify references, but the substitution itself
+        // is unknown until execution and supplies no implicit qualifier.
+        if candidates {
+            for k in i + 1..after {
+                if tokens[k].ident() { rf_candidate(tokens[k], .LiteralName, rules, mut out) }
+            }
+        }
+        i = after
+        block.scope.normal += 1
+    } else if al_rf_snow_stage(tokens[i], rules.dialect) {
+        let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect: rules.dialect, i }
+        if (try val_stage_source(mut p)).is_err() { return i + 1 }
+        // Named formats participate in reference checks, but are inputs
+        // to the stage and may never be qualified with its output alias.
+        for k in i + 1..p.i {
+            if k + 2 < p.i && tokens[k].word("FILE_FORMAT") && tokens[k + 1].text == "=>" &&
+                tokens[k + 2].ident() {
+                rf_add(mut block, k + 2, std.num.min(qualified_end(tokens, k + 2), p.i), .TableInput)
+            }
+        }
+        if !nested && tokens[p.i - 1].text != ")" { block.scope.stage = true }
+        i = p.i
+        block.scope.normal += 1
+    } else if al_rf_inline_values(tokens, i, end, rules.dialect) is .Some(stop) {
+        // A VALUES list counts for RF02 even when its column
+        // mapping does not supply a relation name.
+        values = true
+        value_table = al_rf_row_mapping(tokens, i, stop, rules.dialect)
+        block.scope.normal += 1
+        rf_value_items(tokens, i + 1, stop, rules.dialect, .TableInput, mut block)
+        i = al_rf_values_table_alias(tokens, stop, end, rules.dialect)
+        if i > stop {
+            row_label = true
+            // Keep the row label and its optional column mapping out
+            // of the surrounding table's reference namespace.
+            if candidates {
+                let label = if tokens[stop].word("AS") { stop + 1 } else { stop }
+                if label < i && tokens[label].text != "(" {
+                    rf_candidate(tokens[label], .TableAlias, rules, mut out)
+                    label += 1
+                }
+                if label < i && tokens[label].text == "(" {
+                    rf_alias_fields(tokens, label, i, rules, mut out)
+                }
+            }
+            value_table = false
+        }
     } else if tokens[i].word("VALUES") && i + 1 < end && tokens[i + 1].text == "(" &&
-        (rules.dialect is "snowflake" | "databricks" | "generic") {
-        // Unparenthesized VALUES rows form a single derived source.
+        (rules.dialect == "generic" || rules.dialect == "snowflake" && i + 2 < end && tokens[i + 2].text != ")") {
+        values = true
         block.scope.normal += 1
         i += 1
         loop {
@@ -101,87 +279,392 @@ priv fn rf_factor(
             i += 1
         }
         rf_add(mut block, factor, i, .Derived)
+    } else if al_rf_mssql_remote(tokens, i, end, rules.dialect) is .Some(remote) {
+        if candidates { rf_relation_parts(tokens, remote.start, remote.end, rules, mut out) }
+        block.scope.normal += 1
+        target = rf_parts(tokens, remote.start, remote.end, rules.dialect)
+        rf_register_name(mut block.scope.sources, tokens, remote.start, remote.end, rules.dialect)
+        i = remote.end
+        name_end = i
+        prefix = tokens[i - 1].text.clone()
+        prefix_token = .Some(i - 1)
     } else if rf_alias_token(tokens[i]) {
         let quoted_string = tokens[i].kind == "string"
-        i = if quoted_string { i + 1 } else { std.num.min(qualified_end(tokens, i), end) }
-        let call = i < end && tokens[i].text == "("
+        i = if quoted_string { i + 1 }
+            else if sql_server || rules.dialect == "bigquery" { al_object_end(tokens, i, end, rules.dialect) }
+            else { std.num.min(qualified_end(tokens, i), end) }
+        let plain = i
+        i = al_rf_spark_name(tokens, factor, plain, end, rules.dialect)
+        let call = i < end && tokens[i].text == "(" && al_rf_mssql_hint_end(tokens, i, end, rules.dialect) == i
         let unnest = call && tokens[factor].word("UNNEST")
-        value_table = unnest && (rules.dialect == "bigquery" || rules.dialect == "postgres")
+        value_table = call && i == factor + 1 && al_rf_value_table(tokens[factor], rules.dialect_bit)
         if !value_table { block.scope.normal += 1 }
-        if tokens[factor].text.starts_with("@") { block.scope.skip_style = true }
-        if !call && !quoted_string && rules.dialect == "bigquery" {
-            let (next, path) = rf_bigquery_path(tokens, factor, end)
-            i = next
-            let parts: Vec<str> = []
-            for (part, quoted) in path {
-                parts.push(upper(rf_clean(part)))
-                prefix = if quoted { "`$part`" } else { part.clone() }
-                if candidates { rf_identifier(part, if quoted { '`' } else { 0 }, .Other, rules, mut out) }
+        let bare_function = !dml && !call && i == factor + 1 && tokens[factor].kind == "word" &&
+            rules.dialect_bit != 0 && (rf_keyword_mask(RF_FUNCTION_SYNTAX, tokens[factor].upper) & rules.dialect_bit) != 0
+        if i > plain {
+            // IDENTIFIER(expr) alone produces no implied table alias.
+            // A multipart name can contribute a real final component.
+            let path = rf_spark_parts(tokens, factor, i)
+            let part = factor
+            while part < i {
+                if part + 1 < i && tokens[part + 1].text == "(" {
+                    let close = rf_close(tokens, part + 1, i)
+                    rf_add(mut block, part + 2, close, .TableInput)
+                    part = close + 1
+                } else {
+                    if candidates && tokens[part].ident() { rf_candidate(tokens[part], .Relation, rules, mut out) }
+                    part += 1
+                }
+                if part < i && tokens[part].text == "." { part += 1 }
             }
-            rf_register_parts(mut block.scope, parts)
-        } else if !call || (!unnest && !lateral && !tokens[factor].word("TABLE") &&
-            !tokens[factor].word("JSON_TABLE") && !tokens[factor].word("OPENJSON")) {
-            rf_register_name(mut block.scope, tokens, factor, i)
-            let displayed = ""
-            fmt_literal(mut displayed, tokens[i - 1], rules.dialect)
-            let segments = displayed.split(".")
-            prefix = segments[segments.len() - 1].clone()
+            if !call && !path.is_empty() && !al_rf_parameter_alias(tokens, i, end, rules.dialect) &&
+                (plain > factor + 1 || rf_close(tokens, plain, i) + 1 < i) {
+                let last = path[path.len() - 1]
+                target = rf_dynamic_keys(tokens, path, path.len(), rules.dialect, false)
+                rf_register_parts(mut block.scope.sources.names, target)
+                rf_register_parts(mut block.scope.sources.raw, rf_dynamic_keys(tokens, path, path.len(), rules.dialect, true))
+                prefix = tokens[last].text.clone()
+            }
+        } else if nested && !dml && !call && al_rf_anonymous_target(tokens, factor, i, rules.dialect) {
+            if candidates { rf_relation_parts(tokens, factor, i, rules, mut out) }
+        } else if !call && !quoted_string && rules.dialect == "bigquery" {
+            let path = rf_bigquery_path(tokens, factor, i)
+            let raw: Vec<str> = []
+            for (part, quoted) in path {
+                raw.push(part.clone())
+                target.push(al_rf_identifier_key(part, quoted, rules.dialect))
+                prefix = if quoted && !tokens[i - 1].text.contains(".") { tokens[i - 1].text.clone() } else { part.clone() }
+            }
+            if candidates { rf_relation_parts(tokens, factor, i, rules, mut out) }
+            // BigQuery folds column references and aliases, while physical
+            // table names retain their case in both RF01 comparisons.
+            rf_register_parts(mut block.scope.sources.names, raw)
+            rf_register_parts(mut block.scope.sources.raw, raw)
+        } else if (!call && !bare_function) || (rules.dialect == "generic" && call && !unnest && !lateral &&
+            !(tokens[factor].upper is "TABLE" | "JSON_TABLE" | "OPENJSON")) {
+            // A function name, file path or variable does not supply an
+            // implicit relation name. A following alias can still do so.
+            let file = rf_spark_file(tokens, factor, i, rules.dialect)
+            if !file && !al_rf_parameter_alias(tokens, i, end, rules.dialect) &&
+                (!(rules.dialect is "databricks" | "hive") || !al_rf_parameter(tokens[i - 1], rules.dialect)) {
+                target = rf_parts(tokens, factor, i, rules.dialect)
+                rf_register_name(mut block.scope.sources, tokens, factor, i, rules.dialect)
+                prefix = tokens[i - 1].text.clone()
+                if rules.dialect == "oracle" && tokens[i - 1].kind == "word" && prefix.contains("@") {
+                    let parts = prefix.split("@")
+                    prefix = parts[parts.len() - 1].clone()
+                }
+            }
             if !call && candidates {
                 for j in factor..i {
-                    if rf_alias_token(tokens[j]) { rf_candidate(tokens[j], .Other, rules, mut out) }
+                    if !rf_alias_token(tokens[j]) || rf_keyword_component(tokens, factor, j, rules) { continue }
+                    // Spark parses the provider as syntax and the path
+                    // as one quoted name. It is never a table qualifier.
+                    if file && j == factor { continue }
+                    rf_candidate(tokens[j], if file { .File } else { .Relation }, rules, mut out)
                 }
             }
         }
-        if !prefix.is_empty() { name_end = i }
+        if !prefix.is_empty() {
+            name_end = i
+            prefix_token = .Some(i - 1)
+        }
         if call {
+            if candidates && i == plain { rf_function_or_type_path(tokens, factor, i, false, rules, mut out) }
             let close = rf_close(tokens, i, end)
-            if unnest || lateral || tokens[factor].word("TABLE") || tokens[factor].word("JSON_TABLE") ||
-                tokens[factor].word("OPENJSON") || tokens[factor].word("XMLTABLE") {
-                rf_add(mut block, i + 1, close, .TableArg)
+            if candidates && dml && rules.dialect == "sparksql" && factor > 0 && tokens[factor - 1].word("UPDATE") &&
+                tokens[factor].word("IDENTIFIER") {
+                // SparkSQL parses this UPDATE target as a table and a
+                // column list. Literal arguments must retain their quotes.
+                rf_candidate(tokens[factor], .Relation, rules, mut out)
+                if close == i + 2 && tokens[i + 1].kind == "string" {
+                    rf_candidate(tokens[i + 1], .LiteralName, rules, mut out)
+                }
+            }
+            if rules.dialect == "snowflake" {
+                if candidates { rf_snow_identifier(tokens, i, end, false, rules, mut out) }
+                if tokens[factor].word("SEMANTIC_VIEW") {
+                    rf_semantic_view(doc, i + 1, close, rules, mut block, mut out)
+                }
+            }
+            if candidates && dialect_family(rules.dialect) == "databricks" {
+                for key in i + 1..close {
+                    if tokens[key].depth == tokens[i].depth + 1 && (tokens[key - 1].text is "(" | ",") &&
+                        tokens[key].ident() && key + 1 < close && tokens[key + 1].text == "=>" {
+                        rf_candidate(tokens[key], .Other, rules, mut out)
+                    }
+                }
+            }
+            let json_table = tokens[factor].word("JSON_TABLE")
+            if candidates && rules.dialect == "generic" && json_table {
+                rf_json_table_names(tokens, i, close, rules, mut out)
+            }
+            if rules.dialect == "databricks" && i == factor + 1 && tokens[factor].word("STREAM") &&
+                i + 1 < close && qualified_end(tokens, i + 1) == close {
+                // SQLFluff treats STREAM(table) as a wrapped table
+                // reference only in Databricks. In SparkSQL this is
+                // a call, with arguments in the input scope.
+                target = rf_parts(tokens, i + 1, close, rules.dialect)
+                rf_register_name(mut block.scope.sources, tokens, i + 1, close, rules.dialect)
+                prefix = tokens[close - 1].text.clone()
+                prefix_token = .Some(close - 1)
+                if candidates { rf_relation_parts(tokens, i + 1, close, rules, mut out) }
+            } else if json_table && (dialect_family(rules.dialect) is "postgres" | "duckdb" | "mysql" | "oracle") {
+                rf_json_table_inputs(doc, i, close, candidates, rules, mut block, mut out)
+            } else if sql_server && al_rf_mssql_rowset(tokens, factor, i, close, rules.dialect) is .Some(input) {
+                let hidden = Span { start: from, end: close + 1 }
+                rowset = .Some(hidden)
+                rf_mssql_rowset_inputs(tokens, factor, hidden, input, candidates, rules, mut block, mut out)
+            } else if !sql_server || !rf_mssql_inputs(tokens, factor, i, close, candidates, rules, mut block, mut out) {
+                if i > plain || rules.dialect == "sparksql" && tokens[factor].word("IDENTIFIER") {
+                    rf_add(mut block, i + 1, close, .TableInput)
+                } else if rules.dialect != "generic" && !(tokens[factor].upper is
+                    "SEMANTIC_VIEW" | "OPENROWSET" | "EXTERNAL_QUERY" | "IDENTIFIER") {
+                    // An argument can refer to a preceding relation, but the
+                    // result alias of the function is not in scope inside it.
+                    rf_add(mut block, factor, std.num.min(close + 1, end), if value_table { .Condition } else { .TableInput })
+                } else if unnest || lateral || tokens[factor].word("TABLE") || tokens[factor].word("JSON_TABLE") ||
+                    tokens[factor].word("OPENJSON") || tokens[factor].word("XMLTABLE") {
+                    rf_add(mut block, i + 1, close, .TableArg)
+                }
             }
             i = std.num.min(close + 1, end)
-            if i + 1 < end && tokens[i].word("WITH") && tokens[i + 1].word("ORDINALITY") { i += 2 }
-            if tokens[factor].word("OPENJSON") && i + 1 < end && tokens[i].word("WITH") && tokens[i + 1].text == "(" {
-                i = std.num.min(rf_close(tokens, i + 1, end) + 1, end)
+            redshift_offset = al_rf_redshift_offset(tokens, factor, i, end, rules.dialect)
+            if redshift_offset || am_pair(tokens, i, end, "WITH", "ORDINALITY") { i += 2 }
+            let schema = al_rf_schema_end(tokens, factor, i, end, rules.dialect)
+            if candidates && schema > i && !(sql_server && tokens[factor].word("VECTOR_SEARCH")) {
+                if sql_server { rf_mssql_rowset_columns(tokens, i + 1, schema, rules, mut out) }
+                else { let _ = rf_name_list(tokens, i + 1, schema, rules, mut out) }
             }
+            i = schema
         }
     } else {
         return i + 1
     }
 
-    if rules.dialect == "snowflake" && i + 1 < end &&
-        (tokens[i].word("AT") || tokens[i].word("BEFORE")) && tokens[i + 1].text == "(" {
-        i = std.num.min(rf_close(tokens, i + 1, end) + 1, end)
+    let path_end = al_rf_source_path_end(tokens, i, end, rules.dialect)
+    if rules.dialect == "redshift" && path_end > i {
+        // Each subscript is an input expression. The following dot
+        // segments are object fields, not extra relation references.
+        let depth: u64 = 0
+        let value = i
+        for j in i..path_end {
+            if depth == 0 && tokens[j].text == "[" { value = j + 1 }
+            if rf_bracketed(tokens[j], mut depth, rules.dialect) {
+                if depth == 0 { rf_add(mut block, value, j, .TableInput) }
+            } else if candidates && tokens[j].ident() && tokens[j - 1].text == "." {
+                rf_candidate(tokens[j], .Relation, rules, mut out)
+            }
+        }
     }
-    let explicit = i < end && tokens[i].word("AS")
-    if explicit { i += 1 }
-    let trailing_go = rules.trailing_go && i == end && i + 1 == tokens.len()
-    if (i < end || trailing_go) && rf_alias_token(tokens[i]) &&
-        (explicit || (!rf_table_boundary(tokens[i]) && !rf_table_modifier(tokens, i, end, rules.dialect))) {
-        prefix = unquote(tokens[i].text)
-        rf_alias(mut block.scope.sources, prefix)
-        let _ = block.scope.local.insert(upper(prefix))
-        if value_table { let _ = block.scope.values.insert(upper(prefix)) }
-        if candidates { rf_candidate(tokens[i], .TableAlias, rules, mut out) }
-        i += 1
+    if sql_server {
+        let hints = al_rf_mssql_hints(tokens, path_end, end, rules.dialect)
+        for index in rf_mssql_hint_names(tokens, hints, rules, mut out, candidates, !dml && hints.start == path_end) {
+            rf_add(mut block, index.start, index.end, .IndexReference)
+        }
+        i = hints.end
+    } else { i = lint_version_end(tokens, path_end, end, rules.dialect) }
+    if rules.dialect == "flink" && path_end + 4 < i && am_pair(tokens, path_end, i, "FOR", "SYSTEM_TIME") {
+        rf_add(mut block, path_end + 4, i, .Expressions)
+    }
+    if i + 1 < end && dialect_family(rules.dialect) == "mysql" && tokens[i].word("PARTITION") && tokens[i + 1].text == "(" {
+        let close = rf_close(tokens, i + 1, end)
+        if candidates { rf_column_aliases(tokens, i + 2, close, false, rules, mut out) }
+        i = std.num.min(close + 1, end)
+    }
+    if i < end && tokens[i].word("TABLESAMPLE") && (dialect_family(rules.dialect) is "hive" | "databricks") {
+        let sample = i
+        i = al_after_modifiers(tokens, i, end)
+        // In Hive the alias belongs to the sample expression rather
+        // than the relation. The original name is no longer safe to add.
+        if dialect_family(rules.dialect) == "hive" {
+            if sample + 1 < i && tokens[sample + 1].text == "(" {
+                let close = rf_close(tokens, sample + 1, i)
+                let on = rf_next_keyword(tokens, sample + 2, close, tokens[sample].depth + 1, "ON")
+                rf_add(mut block, on + 1, close, .Expressions)
+            }
+            if rules.dialect == "hive" && i < end && tokens[i].word("FOR") {
+                // With a snapshot the following name belongs to the relation.
+                i = lint_version_end(tokens, i, end, rules.dialect)
+            } else {
+                let alias = if i < end && tokens[i].word("AS") { i + 1 } else { i }
+                if alias < end && rf_alias_token(tokens[alias]) &&
+                    (alias > i || !lint_table_reserved(tokens, alias, end, rules.dialect)) {
+                    if candidates { rf_candidate(tokens[alias], .TableAlias, rules, mut out) }
+                    block.scope.transformed = true
+                    i = alias + 1
+                }
+            }
+        }
+    }
+    if al_rf_parameter_alias(tokens, i, end, rules.dialect) {
+        // A Databricks marker contributes identifier diagnostics but
+        // supplies no binding for reference resolution or safe edits.
+        if candidates { rf_candidate(tokens[i + 2], .Other, rules, mut out) }
+        block.scope.normal = prior_tables
+        block.scope.unsafe_alias = true
+        i += 3
         if i < end && tokens[i].text == "(" {
             let close = rf_close(tokens, i, end)
             if candidates { rf_column_aliases(tokens, i + 1, close, false, rules, mut out) }
             i = std.num.min(close + 1, end)
         }
+        return i
+    }
+    let as_name = !dml && val_lint_as_label(tokens.view_of()[..end], i, rules.dialect)
+    let explicit = !as_name && i < end && tokens[i].word("AS")
+    if explicit { i += 1 }
+    let anonymous_mapping = i < end && tokens[i].text == "(" &&
+        (values && value_table || dialect_family(rules.dialect) == "databricks" ||
+            explicit && rf_record_fields(tokens, i, std.num.min(rf_close(tokens, i, end) + 1, end), rules.dialect))
+    if anonymous_mapping {
+        // A positional mapping without a relation alias suppresses
+        // the implicit qualifier even on a named Spark table.
+        prefix = ""
+        prefix_token = .None
+        let close = rf_close(tokens, i, end)
+        if candidates && close < end { rf_alias_fields(tokens, i, close + 1, rules, mut out) }
+        i = std.num.min(close + 1, end)
+    }
+    let has_alias = !anonymous_mapping && i < end && rf_alias_token(tokens[i]) &&
+        (explicit || as_name || row_label || !dml && al_rf_global_join(tokens, i, end, rules.dialect) ||
+            !dml && al_rf_join_alias(tokens, i, end, rules.dialect) ||
+            values && al_rf_values_alias(tokens, factor, i, end, rules.dialect) ||
+            tokens[i].word("NATURAL") && lint_natural_alias(rules.dialect) ||
+            al_rf_mssql_using(tokens, i, end, rules.dialect) ||
+            // These dialects allow other engines' join modifiers as
+            // ordinary table aliases. Let the native grammar decide.
+            ((!rf_table_boundary(tokens[i]) || !dml && rules.dialect == "duckdb" ||
+                !dml && rules.dialect != "generic" &&
+                (tokens[i].upper is "LIMIT" | "OFFSET" | "FETCH" | "RETURNING" | "QUALIFY" | "INTO") ||
+                (sql_server || rules.dialect == "bigquery") &&
+                (tokens[i].upper is "ASOF" | "SEMI" | "ANTI" | "GLOBAL")) &&
+                !rf_table_modifier(tokens, i, end, rules.dialect)))
+    if has_alias {
+        prefix = if tokens[i].kind == "string" || (dialect_family(rules.dialect) == "mysql" &&
+            tokens[i].text.starts_with("\"")) { unquote(tokens[i].text) } else { tokens[i].text.clone() }
+        if rowset is .Some(hidden) {
+            block.scope.sources.rowsets.push(AlRfRowsetBinding { name: rf_key(tokens[i], rules.dialect), token: i, hidden })
+        } else if !values || !value_table { rf_register_name(mut block.scope.sources, tokens, i, i + 1, rules.dialect) }
+        prefix_token = .Some(i)
+        if first_expr < block.expressions.len() && block.expressions[first_expr].start == factor + 1 &&
+            (block.expressions[first_expr].role is .Derived | .Lateral) {
+            block.expressions[first_expr].owner = .Some(i)
+        }
+        target = [rf_key(tokens[i], rules.dialect)]
+        if value_table && !values { let _ = block.scope.values.insert(target[0].clone()) }
+        if candidates {
+            let element = rules.dialect == "redshift" &&
+                ((factor > start && tokens[factor - 1].word("UNPIVOT")) ||
+                (i + 2 < end && tokens[i + 1].word("AT") && tokens[i + 2].ident()))
+            rf_candidate(tokens[i], if element { .Other } else { .TableAlias }, rules, mut out)
+        }
+        i += 1
+        if i < end && tokens[i].text == "(" && al_rf_mssql_hint_end(tokens, i, end, rules.dialect, true) == i {
+            let close = rf_close(tokens, i, end)
+            if candidates {
+                if close < end && (values || rf_record_fields(tokens, i, close + 1, rules.dialect)) {
+                    rf_alias_fields(tokens, i, close + 1, rules, mut out)
+                }
+                else { rf_column_aliases(tokens, i + 1, close, false, rules, mut out) }
+            }
+            if value_table && !values {
+                for col in i + 1..close {
+                    if !tokens[col].ident() { continue }
+                    let key = rf_key(tokens[col], rules.dialect)
+                    if rules.dialect == "redshift" { let _ = block.scope.mapped_columns.insert(unicode_lower(key)) }
+                    else { let _ = block.scope.values.insert(move key) }
+                }
+                if redshift_offset && close == i + 2 { let _ = block.scope.mapped_columns.insert("offset_col") }
+            }
+            i = std.num.min(close + 1, end)
+        }
+        name_end = i
+        if sql_server {
+            let hints = al_rf_mssql_hints(tokens, i, end, rules.dialect, true)
+            if candidates { let _ = rf_mssql_hint_names(tokens, hints, rules, mut out) }
+            i = hints.end
+        }
+    }
+    if dml && rules.dialect == "mariadb" && i + 4 < end &&
+        am_pair(tokens, i, end, "FOR", "PORTION") && tokens[i + 2].word("OF") {
+        if candidates { rf_candidate(tokens[i + 3], .Other, rules, mut out) }
+        i += 4
+    }
+    if i < end {
+        let hints = am_index_hint_end(doc, i, end)
+        // Only the names inside the key lists are identifiers. The
+        // scope of each hint (FOR JOIN, ORDER BY or GROUP BY) is syntax.
+        if candidates && hints > i {
+            for at in i..hints {
+                if tokens[at].depth > tokens[i].depth && tokens[at].ident() && !tokens[at].word("PRIMARY") {
+                    rf_candidate(tokens[at], .Other, rules, mut out)
+                }
+            }
+        }
+        i = hints
+    }
+    if rules.dialect == "sqlite" && i + 2 < end && tokens[i].word("INDEXED") && tokens[i + 1].word("BY") {
+        if candidates { rf_candidate(tokens[i + 2], .Other, rules, mut out) }
+        i += 3
+    }
+    // A FROM expression consisting entirely of a bracketed VALUES
+    // clause has no direct table element. An explicit join or alias
+    // makes the VALUES operand a relation in its own right.
+    if values && rules.dialect != "generic" && prefix_token.is_none() && tokens[factor].text == "(" &&
+        factor > 0 && (tokens[factor - 1].upper is "FROM" | ",") && (i == end || tokens[i].text == ",") {
+        block.scope.normal -= 1
+        value_table = true
+    }
+    if rules.dialect == "redshift" && i + 1 < end && tokens[i].word("AT") && tokens[i + 1].ident() {
+        // PartiQL array iteration and object UNPIVOT expose the element
+        // and its index/key as standalone names.
+        if !target.is_empty() { let _ = block.scope.values.insert(target[target.len() - 1].clone()) }
+        let _ = block.scope.values.insert(rf_key(tokens[i + 1], rules.dialect))
+        if candidates { rf_candidate(tokens[i + 1], .Other, rules, mut out) }
+        i += 2
         name_end = i
     }
-    if !nested { block.scope.prefix = prefix }
-    if first_expr < block.expressions.len() && block.expressions[first_expr].role == .Derived &&
+    if !target.is_empty() && !value_table {
+        rf_register_parts(mut block.scope.local, target)
+        // A BigQuery table path has no single identifier segment for
+        // RF02's row exemption. A declared alias does.
+        if !prefix.starts_with("@") && (rules.dialect != "bigquery" || has_alias) {
+            let _ = block.scope.rows.insert(target[target.len() - 1].clone())
+        }
+    }
+    if !nested && !value_table {
+        if prefix.starts_with("@") { block.scope.skip_style = true }
+        if has_alias { block.scope.stage = false }
+        block.scope.prefix = prefix
+        block.scope.prefix_token = prefix_token
+    }
+    if rules.dialect == "generic" && first_expr < block.expressions.len() && block.expressions[first_expr].role == .Derived &&
         (nested || (i < end && (tokens[i].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE"))) {
         block.expressions[first_expr].role = .Wrapped
     }
-    if value_table && i + 1 < end && tokens[i].word("WITH") && tokens[i + 1].word("OFFSET") {
+    if (value_table || rules.dialect == "bigquery" || rules.dialect == "ansi" && has_alias &&
+        tokens[factor].word("UNNEST")) && am_pair(tokens, i, end, "WITH", "OFFSET") {
         i += 2
-        if i < end && tokens[i].word("AS") { i += 1 }
-        if i < end && tokens[i].ident() && !rf_table_boundary(tokens[i]) {
-            let _ = block.scope.values.insert(upper(unquote(tokens[i].text)))
-            i += 1
+        if al_rf_offset_alias(tokens, i, end, rules.dialect) is .Some(offset) {
+            if candidates { rf_candidate(tokens[offset], .TableAlias, rules, mut out) }
+            if value_table {
+                let _ = block.scope.values.insert(rf_key(tokens[offset], rules.dialect))
+            } else {
+                if rules.dialect == "bigquery" && !has_alias {
+                    // The first alias on an ordinary call or implicit
+                    // array path can belong to OFFSET. It is an index,
+                    // so never use it as a qualifier in a fix.
+                    block.scope.prefix = tokens[offset].text.clone()
+                    block.scope.prefix_token = .Some(offset)
+                    block.scope.unsafe_alias = true
+                } else { block.scope.normal += 1 }
+                rf_register_name(mut block.scope.sources, tokens, offset, offset + 1, rules.dialect)
+                let key = rf_key(tokens[offset], rules.dialect)
+                rf_register_parts(mut block.scope.local, [key.clone()])
+                let _ = block.scope.rows.insert(move key)
+            }
+            i = offset + 1
             name_end = i
         }
     }
@@ -196,69 +679,104 @@ priv fn rf_factor(
 // Collect every source before checking expressions, including ON predicates.
 // A parenthesized join contributes one factor to RF03 and all its leaves to RF02.
 priv fn rf_tables(
-    tokens: Vec<Token>, start: u64, end: u64, nested: bool, dml: bool,
-    rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+    doc: LintInput, start: u64, end: u64, nested: bool, dml: bool,
+    rules: RfOptions, mut block: RfBlock, mut out: RfFindings, after_source: bool = false
 ) {
+    let tokens = doc.tokens
     if start >= end { return }
     let depth = tokens[start].depth
     let i = start
-    let expect = true
+    let expect = !after_source
     while i < end {
         if tokens[i].depth != depth {
             i += 1
             continue
         }
         if expect {
-            i = rf_factor(tokens, i, end, nested, dml, rules, mut block, mut out)
             expect = false
+            if tokens[i].text == "{" && lint_odbc_source(tokens, i, end, rules.dialect) is .Some(inner) {
+                rf_tables(doc, inner.start, inner.end, nested, dml, rules, mut block, mut out)
+                i = inner.end + 1
+                continue
+            }
+            if !nested { block.scope.factors += 1 }
+            i = rf_factor(doc, i, end, start, nested, dml, rules, mut block, mut out)
             continue
         }
         match tokens[i].upper {
             "JOIN" if i > start && tokens[i - 1].word("FOR") => (),
+            "JOIN" if lint_array_join(tokens, i, rules.dialect) => {
+                // ARRAY JOIN emits elements, not relation factors.
+                let items = al_rf_array_items(doc, i + 1, end)
+                i += 1
+                for (value, alias) in items {
+                    rf_add(mut block, value.start, value.end, .Expressions)
+                    i = value.end
+                    if alias is .Some(at) {
+                        rf_candidate(tokens[at], .ColumnAlias, rules, mut out)
+                        i = at + 1
+                    }
+                }
+                continue
+            },
             "," | "JOIN" | "STRAIGHT_JOIN" | "APPLY" => expect = true,
+            "USING" if rules.dialect == "clickhouse" && i + 1 < end && tokens[i + 1].text != "(" => {
+                // Only a bracketed USING list exempts names from RF02.
+                let p = ValParser { t: tokens.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: i + 1 }
+                if (try val_expr_list(mut p)).is_ok() && p.i > i + 1 {
+                    rf_add(mut block, i + 1, p.i, .Expressions)
+                    i = p.i
+                    continue
+                }
+            },
+            "USING" if i + 1 < end && tokens[i + 1].text == "(" => {
+                let close = rf_close(tokens, i + 1, end)
+                for j in i + 2..close {
+                    if !tokens[j].ident() { continue }
+                    let _ = block.scope.using_columns.insert(rf_key(tokens[j], rules.dialect))
+                    if rules.dialect != "generic" && block.scope.names != .None {
+                        rf_candidate(tokens[j], .Other, rules, mut out)
+                    }
+                }
+                i = close + 1
+                continue
+            },
             "ON" => {
-                let stop = rf_join_end(tokens, i + 1, end, depth)
-                let role: RfRole = if dml { .Candidates } else if nested { .NestedJoin } else { .Join }
+                let stop = rf_join_end(tokens, i + 1, end, depth, rules.dialect)
+                // Nested predicates belong to this SELECT even when
+                // the enclosing element hides its table declarations.
+                let role: RfRole = if dml { .Candidates }
+                    else if nested && rules.dialect == "generic" { .NestedJoin } else { .Join }
                 rf_add(mut block, i + 1, stop, role)
                 i = stop
                 continue
             },
+            "MATCH_CONDITION" if rules.dialect == "snowflake" && i + 1 < end && tokens[i + 1].text == "(" => {
+                let stop = rf_close(tokens, i + 1, end)
+                rf_add(mut block, i + 2, stop, .Expressions)
+                i = stop + 1
+                continue
+            },
             "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => {
-                if tokens[i].word("PIVOT") { block.scope.skip_style = true }
-                let open = i + 1
-                if tokens[i].word("UNPIVOT") && open + 1 < end &&
-                    (tokens[open].upper is "INCLUDE" | "EXCLUDE") && tokens[open + 1].word("NULLS") { open += 2 }
-                if open < end && tokens[open].text == "(" {
-                    let close = rf_close(tokens, open, end)
-                    // The PIVOT value list can contain a query, which is
-                    // excluded from the Rust reference visitors.
-                    let stop = if tokens[i].word("PIVOT") {
-                        rf_next_keyword(tokens, open + 1, close, depth + 1, "IN")
-                    } else { close }
-                    rf_add(mut block, open + 1, stop, .TableArg)
-                    if stop < close {
-                        let default = rf_next_keyword(tokens, stop + 1, close, depth + 1, "DEFAULT")
-                        rf_add(mut block, default + 1, close, .TableArg)
-                    }
-                    i = std.num.min(close + 1, end)
-                    if !nested {
-                        block.scope.prefix = ""
-                        block.table_suffix = .None
-                    }
-                    if i < end && tokens[i].word("AS") { i += 1 }
-                    if i < end && tokens[i].ident() && !rf_table_boundary(tokens[i]) {
-                        rf_alias(mut block.scope.sources, unquote(tokens[i].text))
-                        if !nested { block.scope.prefix = unquote(tokens[i].text) }
-                        if !dml && (block.scope.names is .All | .Select | .Declarations) {
-                            rf_candidate(tokens[i], .TableAlias, rules, mut out)
-                        }
-                        i += 1
-                    }
-                    continue
-                }
+                let stop = rf_transform(doc, i, end, nested, dml, rules, mut block, mut out)
+                if stop > i { i = stop; continue }
             },
             _ => (),
         }
         i += 1
+    }
+}
+
+// JSON_TABLE declares result columns inside one or more COLUMNS lists.
+// NESTED PATH introduces another list, not a column named NESTED.
+priv fn rf_json_table_names(tokens: Vec<Token>, open: u64, close: u64, rules: RfOptions, mut out: RfFindings) {
+    for i in open + 1..close {
+        if i + 1 >= close || !tokens[i].word("COLUMNS") || tokens[i + 1].text != "(" { continue }
+        for (name, stop) in ddl_items(tokens, i + 1, rules.dialect) {
+            if stop > close || name >= stop || !tokens[name].ident() { continue }
+            if tokens[name].word("NESTED") && name + 1 < stop &&
+                (tokens[name + 1].word("PATH") || tokens[name + 1].kind == "string") { continue }
+            rf_candidate(tokens[name], .Other, rules, mut out)
+        }
     }
 }

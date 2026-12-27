@@ -1,0 +1,55 @@
+namespace flowscope
+
+// PREPARE takes a query or a data modification. EXPLAIN also supports
+// cursors, prepared executions and commands which populate a relation.
+priv fn val_pg_preparable(head: str) -> bool {
+    head is "SELECT" | "TABLE" | "VALUES" | "WITH" | "(" | "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+}
+
+priv fn val_pg_explain(mut p: ValParser) fails { ValError } {
+    // A parenthesized query may itself be the left operand of a set.
+    // VALUES, unlike SELECT, is also a nonreserved option name.
+    if val_matches(p, "(") && !(val_next(p) is "SELECT" | "TABLE" | "WITH" | "(") &&
+        !(val_next_is(p, "VALUES") && val_at(p.t, p.i + 2) == "(") {
+        p.i += 1
+        loop {
+            // The PostgreSQL scanner expands N'...' into NCHAR and a
+            // string. Here that is a complete name/value pair.
+            if val_kind(p, "string") && val_key(p).starts_with("N'") { val_text_literal(mut p)? }
+            else {
+                if !val_take(mut p, "ANALYZE") && !val_take(mut p, "ANALYSE") { val_pg_ident(mut p)? }
+                if !(val_key(p) is "," | ")") { val_pg_utility_arg(mut p)? }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else {
+        if !val_take(mut p, "ANALYZE") { let _ = val_take(mut p, "ANALYSE") }
+        let _ = val_take(mut p, "VERBOSE")
+    }
+    if val_take(mut p, "CREATE") {
+        if val_pair(mut p, "MATERIALIZED", "VIEW") { val_create_view(mut p, true)?; return }
+        if val_take(mut p, "LOCAL") || val_take(mut p, "GLOBAL") {
+            if !val_take(mut p, "TEMP") { val_need(mut p, "TEMPORARY")? }
+        } else if !val_take(mut p, "TEMP") && !val_take(mut p, "TEMPORARY") { let _ = val_take(mut p, "UNLOGGED") }
+        val_need(mut p, "TABLE")?
+        val_create_table(mut p, true)?
+        return
+    }
+    if !val_pg_preparable(val_key(p)) && !(val_key(p) is "DECLARE" | "EXECUTE" | "REFRESH") {
+        fail val_expected(p, "statement after EXPLAIN")
+    }
+    val_statement(mut p)?
+}
+
+// PostgreSQL leaves validation of individual option names to the
+// command, but each argument must be one scalar, never a SQL expression.
+priv fn val_pg_utility_arg(mut p: ValParser, expected: str = "an expression") fails { ValError } {
+    if val_take(mut p, "+") || val_take(mut p, "-") {
+        if !val_kind(p, "number") { fail val_expected(p, "number") }
+        p.i += 1
+    } else if val_kind(p, "number") || (val_key(p) is "TRUE" | "FALSE" | "ON") { p.i += 1 }
+    else if val_kind(p, "string") && !val_key(p).starts_with("N'") { val_text_literal(mut p)? }
+    else if val_ident_at(p) && !val_pg_reserved(p) { val_pg_ident(mut p)? }
+    else { fail val_expected(p, expected) }
+}

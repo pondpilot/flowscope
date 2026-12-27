@@ -1,5 +1,149 @@
 namespace flowscope
 
+// Angle-bracket type parameters can contain commas at projection depth.
+// Require a cast, typed literal or constructor so that comparisons like
+// "map < x, y > z" still delimit two independent output expressions.
+priv fn lint_angle_type_end(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if i + 1 >= end || tokens[i + 1].text != "<" || !val_angle_type(tokens[i].upper) { return i }
+    let stop = fmt_type_end(tokens, i, end, dialect)
+    if stop <= i + 1 { return i }
+    // SQLFluff accepts a typed number, boolean or parameter after a
+    // BigQuery type. Its inner commas cannot split the projection.
+    if dialect == "bigquery" && stop < end &&
+        val_lint_typed_end(tokens.view_of()[..end], i, dialect) > stop { return stop }
+    if (i > 0 && tokens[i - 1].text == "::") ||
+        (stop < end && ((tokens[stop].text is "(" | "[") || tokens[stop].kind == "string")) { return stop }
+    i
+}
+
+priv fn al_rf_cast_alias(tokens: Vec<Token>, start: u64, last: u64, dialect: str) -> bool {
+    if last <= start + 3 || !(tokens[last - 1].text is ">" | ">>") { return false }
+    for i in start + 1..last {
+        if tokens[i - 1].text == "::" && lint_angle_type_end(tokens, i, last, dialect) == last { return true }
+    }
+    false
+}
+
+priv fn lint_skip_top(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start + 1 >= end || !tokens[start].word("TOP") { return start }
+    let i = start + 1
+    if tokens[i].text == "(" {
+        i = std.num.min(matching_paren(tokens, i) + 1, end)
+    } else if tokens[i].kind == "number" {
+        i += 1
+    } else {
+        return start
+    }
+    if i < end && tokens[i].word("PERCENT") { i += 1 }
+    if am_pair(tokens, i, end, "WITH", "TIES") { i += 2 }
+    i
+}
+
+// TOP can be an unrestricted datatype name, followed by a literal,
+// an expression suffix and an optional label. Keep a genuine wildcard
+// and a count followed by a qualified column in the row-limit grammar.
+priv fn al_rf_top_literal(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if at + 1 >= end || !t[at].word("TOP") || !(dialect is "ansi" | "clickhouse" ||
+        dialect == "teradata" && at > 0 && (t[at - 1].upper is "ALL" | "DISTINCT")) { return false }
+    let p = ValParser { t: t.view_of()[..end], i: at, dialect, sql: "", lint_extensions: true }
+    if val_lint_top_literal(p) { return true }
+    if t[at + 1].text == "." && at + 2 < end && t[at + 2].kind == "number" &&
+        t[at + 1].end == t[at + 2].start && (dialect != "clickhouse" || t[at].end < t[at + 1].start) { return true }
+    if t[at + 1].kind != "number" { return false }
+    p.i = at + 2
+    if val_key(p) == "*" { return !val_lint_label_end(p, false) }
+    if dialect == "teradata" && val_teradata_postfix(p.t, p.i) { return true }
+    if val_key(p) is "" | "," | "AS" | "+" | "-" | "/" | "%" { return true }
+    !(val_key(p) is "PERCENT" | "WITH" | "FROM") && val_ident_at(p) && val_lint_label_end(p, false)
+}
+
+// AL, AM and RF need exactly the same SELECT list. In particular a
+// modifier before * is neither the operand of a multiplication nor a
+// column to which the first projection expression could be an alias.
+priv fn lint_projection_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, Option<u64>) {
+    if start >= end { return (end, .None) }
+    if dialect_family(dialect) == "mssql" { return st_mssql_modifiers(tokens, start, end, dialect) }
+    let i = start
+    let distinct: Option<u64> = .None
+    if dialect == "bigquery" {
+        // AS STRUCT/VALUE affects the output shape independently of
+        // DISTINCT, which still belongs to this SELECT.
+        let mode = if i < end && (tokens[i].word("DISTINCT") || tokens[i].word("ALL")) { i + 1 } else { i }
+        if am_pair(tokens, mode, end, "AS", "STRUCT") || am_pair(tokens, mode, end, "AS", "VALUE") {
+            if tokens[i].word("DISTINCT") { distinct = .Some(i) }
+            i = mode + 2
+        }
+    }
+    if dialect_family(dialect) == "mysql" {
+        // The lint grammar has ordered slots. A second quantifier
+        // can start an expression instead of modifying this SELECT.
+        let first = st_modifier_prefix(tokens, start, end, dialect)
+        if first > start && tokens[start].word("DISTINCT") { distinct = .Some(start) }
+        return (first, distinct)
+    }
+    if dialect == "redshift" && i + 1 < end && tokens[i + 1].kind == "number" {
+        i = lint_skip_top(tokens, i, end)
+    }
+    if i < end {
+        match tokens[i].upper {
+            "ALL" => i += 1,
+            "DISTINCT" => {
+                distinct = .Some(i)
+                i += 1
+                if i + 1 < end && tokens[i].word("ON") && tokens[i + 1].text == "(" &&
+                    (dialect == "generic" || lint_distinct_on(dialect)) {
+                    i = std.num.min(matching_paren(tokens, i + 1) + 1, end)
+                }
+            },
+            "UNIQUE" if dialect == "oracle" => i += 1,
+            _ => (),
+        }
+    }
+    if dialect != "redshift" && i + 1 < end && tokens[i].word("TOP") {
+        // Most dialects read TOP(x) as a call, including when it
+        // has a trailing alias. Teradata accepts an expression before
+        // the first projection. Snowflake accepts only a row count.
+        let grouped = tokens[i + 1].text == "("
+        if al_rf_top_literal(tokens, i, end, dialect) { return (i, distinct) }
+        if dialect == "teradata" && i == start {
+            if grouped && i + 2 < end && tokens[i + 2].text == ")" { return (i, distinct) }
+            let p = ValParser { t: tokens.view_of()[..end], i, dialect, sql: "", lint_extensions: true }
+            if (try val_top(mut p)).is_ok() && p.i < end && !(tokens[p.i].upper is "," | "FROM" | "AS") {
+                i = st_top_end(tokens, i, p.i, end, dialect)
+            }
+        } else if !grouped || dialect == "generic" {
+            let after = lint_skip_top(tokens, i, end)
+            if after < end && !(tokens[after].upper is "," | "FROM") &&
+                (dialect == "generic" || !tokens[after].word("AS")) { i = after }
+        } else if dialect == "snowflake" {
+            // A call followed by one label, or by arithmetic, stays
+            // part of the projection in the lint grammar.
+            let p = ValParser { t: tokens.view_of()[..end], i, dialect, sql: "" }
+            if val_select_top(p) && (try val_top(mut p)).is_ok() && p.i < end &&
+                !(val_key(p) is "+" | "-") && !(val_ident_at(p) && val_lint_label_end(p, false)) { i = p.i }
+        }
+    }
+    if dialect == "teradata" && i < end && tokens[i].word("NORMALIZE") {
+        i += 1
+        if i + 1 < end && tokens[i].word("ON") && (tokens[i + 1].upper is "MEETS" | "OVERLAPS") {
+            i += 2
+            if i + 1 < end && tokens[i].word("OR") && (tokens[i + 1].upper is "MEETS" | "OVERLAPS") { i += 2 }
+        }
+    }
+    (i, distinct)
+}
+
+// The server can accept a modifier where SQLFluff sees an expression
+// with a one-word alias, e.g. MariaDB UNIQUE id or a repeated optimizer
+// option. Neither the alias nor the preceding word is safe to rewrite.
+priv fn al_rf_mysql_modifier(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mysql" || start + 2 != end || start == 0 || t[start - 1].text == "," {
+        return false
+    }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions: true }
+    (try val_mysql_select_modifiers(mut p)).is_ok() && p.i > start
+}
+
 priv fn al_projection(doc: LintInput, options: AlOptions, stmt: AlStatement, query: AlQuery,
                       mut expressions: AlExpressions, mut found: AlFindings) {
     let tokens = doc.tokens
@@ -10,41 +154,21 @@ priv fn al_projection(doc: LintInput, options: AlOptions, stmt: AlStatement, que
         while first < end && (tokens[first].depth != depth || !tokens[first].word("SELECT")) { first += 1 }
         if first == end { return }
     }
-    let start = first + 1
-    while start < end {
-        if tokens[start].word("ALL") || tokens[start].word("DISTINCT") ||
-            (doc.dialect == "mysql" && tokens[start].word("DISTINCTROW")) {
-            start += 1
-            if start + 1 < end && tokens[start].word("ON") && tokens[start + 1].text == "(" {
-                start = matching_paren(tokens, start + 1) + 1
-            }
-        } else if doc.dialect == "mysql" && (tokens[start].upper is "HIGH_PRIORITY" | "STRAIGHT_JOIN" |
-            "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" | "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS") {
-            start += 1
-        } else if tokens[start].word("TOP") && start + 1 < end {
-            start += 1
-            start = if tokens[start].text == "(" { matching_paren(tokens, start) + 1 } else { start + 1 }
-            if start < end && tokens[start].word("PERCENT") { start += 1 }
-            if start + 1 < end && tokens[start].word("WITH") && tokens[start + 1].word("TIES") { start += 2 }
-        } else if start + 1 < end && tokens[start].word("AS") &&
-            (tokens[start + 1].word("STRUCT") || tokens[start + 1].word("VALUE")) {
-            start += 2
-        } else {
-            break
-        }
-    }
+    let (start, _) = lint_projection_start(tokens, first + 1, end, doc.dialect)
     if start >= end { return }
+    // TRANSFORM ... USING names a script and an output schema. Neither
+    // is an expression alias. A lambda TRANSFORM remains an expression.
+    if val_transform_start(ValParser { t: tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }) { return }
     let seen = AlNames {}
+    let projection = start
     let brackets: u64 = 0
     let type_end = start
     let cases: u64 = 0
     for i in start..end {
         let t = tokens[i]
         if t.depth != depth || i < type_end { continue }
-        if (t.upper is "ARRAY" | "STRUCT") && i + 1 < end && tokens[i + 1].text == "<" {
-            type_end = fmt_type_end(tokens, i, end, doc.dialect)
-            continue
-        }
+        type_end = lint_angle_type_end(tokens, i, end, doc.dialect)
+        if i < type_end { continue }
         if t.text == "[" || t.text == "{" { brackets += 1 }
         if t.text == "]" || t.text == "}" {
             if brackets > 0 { brackets -= 1 }
@@ -57,24 +181,67 @@ priv fn al_projection(doc: LintInput, options: AlOptions, stmt: AlStatement, que
         }
         let comma = t.text == ","
         if !comma && !al_projection_end(tokens, start, i, end, doc.dialect) { continue }
-        if i > start { al_item(doc, options, stmt, query, start, i, mut seen, mut expressions, mut found) }
+        if i > start {
+            let single = start == projection && (!comma || i + 1 == end || tokens[i + 1].word("FROM"))
+            al_item(doc, options, stmt, query, start, i, single, mut seen, mut expressions, mut found)
+        }
         if !comma { return }
         start = i + 1
     }
-    if start < end { al_item(doc, options, stmt, query, start, end, mut seen, mut expressions, mut found) }
+    if start < end {
+        al_item(doc, options, stmt, query, start, end, start == projection, mut seen, mut expressions, mut found)
+    }
+}
+
+// LIMIT, OFFSET, FETCH and RETURNING can be ordinary names, even
+// in a predicate following a JOIN. WITH OFFSET and array subscripts
+// also leave later source aliases visible.
+priv fn al_rf_tail_start(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if dialect == "generic" { return true }
+    if am_operand_position(t, i) || (i + 1 < end && t[i + 1].text == ".") ||
+        i >= 2 && (t[i - 1].upper is "ALL" | "DISTINCT") && lint_select_keyword(t[i - 2], dialect) { return false }
+    let p = ValParser { t: t.view_of()[..end], i, dialect, sql: "", lint_extensions: true }
+    // A delimiter or a new clause leaves no operand for this keyword.
+    if val_lint_label_end(p, true) || val_next(p) == "FROM" { return false }
+    if dialect != "snowflake" || val_snow_reserved(p, true) { return true }
+    val_take(mut p, "OFFSET") && (try val_lint_offset_rows(mut p)).is_ok()
 }
 
 // The table and projection grammars reserve different sets of words. In
 // particular FORMAT can be a function and QUALIFY can be a column alias.
 priv fn al_projection_end(tokens: Vec<Token>, start: u64, i: u64, end: u64, dialect: str) -> bool {
     let t = tokens[i]
+    if dialect_family(dialect) == "mysql" {
+        // OFFSET, RETURNING and END can be ordinary operands. AS
+        // itself can be a local variable in the same position.
+        if i == start && !t.word("FROM") { return false }
+        if (t.upper is "END" | "OFFSET" | "RETURNING" | "QUALIFY" | "WINDOW") &&
+            am_operand_position(tokens, i) && !st_reserved(t, dialect) { return false }
+        if i == start + 1 && t.word("FROM") && tokens[start].word("AS") { return true }
+    }
     if i > start && (tokens[i - 1].upper is "AS" | "." | ":") { return false }
+    if !t.word("FROM") && al_rf_pattern_name(tokens, start, i, end, dialect) { return false }
+    if dialect != "generic" && (t.upper is "LIMIT" | "OFFSET" | "FETCH" | "RETURNING") &&
+        (i == start || !al_rf_tail_start(tokens, i, end, dialect)) { return false }
+    if t.word("INTO") && dialect != "generic" && i > start {
+        // Some grammars allow a trailing INTO alias but still have an
+        // INTO clause when a target follows the keyword.
+        let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect, lint_extensions: true }
+        return !val_lint_query_alias(p, false, false)
+    }
     if t.word("END") { return dialect != "snowflake" }
+    if dialect == "redshift" && i > start && t.word("EXCLUDE") && i + 1 < end &&
+        (tokens[i + 1].text == "(" || tokens[i + 1].ident() && !al_clause(tokens[i + 1])) { return true }
+    if dialect == "exasol" && (t.upper is "WITH" | "INVALID") &&
+        val_invalid_key_start(ValParser { t: tokens.view_of()[..end], i, dialect, sql: "" }) { return true }
+    if dialect == "oracle" && am_pair(tokens, i, end, "BULK", "COLLECT") { return true }
     if !al_clause(t) { return false }
+    if t.word("FOR") && i >= start + 2 && al_rf_sequence(tokens, i - 2, end, dialect) { return false }
     if t.word("GROUP") && i > start && tokens[i - 1].word("WITHIN") { return false }
     if t.word("FROM") && i >= start + 2 {
         if tokens[i - 1].word("DISTINCT") && (tokens[i - 2].upper is "IS" | "NOT") { return false }
-        if tokens[i - 1].kind == "operator" && tokens[i - 2].text != "." && !al_scalar(tokens[i - 1]) {
+        if tokens[i - 1].kind == "operator" && tokens[i - 2].text != "." && !al_scalar(tokens[i - 1]) &&
+            !al_rf_postfix(tokens[i - 1], dialect) {
             return false
         }
     }
@@ -112,7 +279,8 @@ priv fn al_fragment_duplicates(sql: str, mode: str) -> bool {
 // A qualified wildcard can follow an arbitrary expression, including
 // BigQuery function calls with OFFSET subscripts. Match the projection's
 // own level so COUNT(t.*) still reports a computed expression.
-priv fn al_wildcard(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+priv fn al_wildcard(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if dialect != "generic" { return lint_wildcard_target(tokens, start, end, dialect) }
     if tokens[start].text == "*" { return true }
     for i in start + 2..end {
         if tokens[i].text == "*" && tokens[i - 1].text == "." && tokens[i].depth == tokens[start].depth &&
@@ -123,50 +291,262 @@ priv fn al_wildcard(tokens: Vec<Token>, start: u64, end: u64) -> bool {
     false
 }
 
+// A regular function call wins over a PostgreSQL record declaration
+// when its arguments are expressions. A reserved parameter name such
+// as BINARY can instead begin a field declaration in f(BINARY u.k).
+// Keep actual constants, unary operators and aggregate syntax in calls.
+priv fn al_rf_record_argument(t: Token, first: bool, d: str) -> bool {
+    if t.kind != "word" || val_lint_row_name(t, d) { return true }
+    match t.upper {
+        "SELECT" | "NULL" | "NOT" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" |
+        "CURRENT_TIMESTAMP" => true,
+        "DISTINCT" => first,
+        "RETURNING" => first && d != "redshift",
+        "CURRENT_ROLE" | "CURRENT_CATALOG" | "CURRENT_SCHEMA" | "SESSION_USER" |
+        "LOCALTIME" | "LOCALTIMESTAMP" | "VARIADIC" => d != "redshift",
+        "CURRENT_USER" | "CURRENT_USER_ID" | "USER" | "SYSDATE" => d == "redshift",
+        _ => false,
+    }
+}
+
+priv fn al_rf_record_call(t: Vec<Token>, start: u64, open: u64, end: u64, d: str) -> bool {
+    if !rf_record_fields(t, open, end, d) || !t[start].ident() || qualified_end(t, start) != open { return false }
+    let record = false
+    let p = ValParser { t: t.view_of()[..end], i: open + 1, dialect: d, sql: "", lint_extensions: true }
+    loop {
+        if p.i + 1 >= end || !t[p.i].ident() { return false }
+        if !al_rf_record_argument(t[p.i], p.i == open + 1, d) { record = true }
+        p.i += 1
+        if (try val_lint_projection_type(mut p)).is_err() { return false }
+        if !val_take(mut p, ",") { break }
+    }
+    record && p.i + 1 == end
+}
+
+// A repeated SELECT inside a scalar subquery can start a target
+// expression, as in (SELECT 1, SELECT x FROM y). Inserting AS before
+// x would convert the SELECT keyword into a column reference.
+priv fn al_rf_scalar_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start > 0 && start + 1 < end && t[start].depth > 0 && t[start].word("SELECT") &&
+        t[start - 1].text == "," && dialect != "generic" && !(t[start + 1].upper is "." | "AS")
+}
+
+// Output lists may follow a projection directly, with or without AS.
+// Return the opening parenthesis so callers keep the whole expression.
+priv fn al_rf_output_list(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if end < start + 4 || t[end - 1].text != ")" { return .None }
+    let postgres = dialect_family(dialect) == "postgres" || dialect == "redshift"
+    if !postgres && !(dialect is "hive" | "impala" | "vertica" | "databricks" | "sparksql" | "exasol") {
+        return .None
+    }
+    let open = cv_open_paren(t, start, end - 1)
+    if open <= start || open + 2 >= end || t[open].depth != t[start].depth { return .None }
+    let i = open - 1
+    if dialect == "exasol" {
+        return if i > start && t[i].word("EMITS") && t[i - 1].text == ")" { .Some(open) } else { .None }
+    }
+    let explicit = i > start && t[i].word("AS")
+    // A backtick atom can end an expression in these dialects. After
+    // another value or AS it names the output and owns its field list.
+    let atom = (dialect is "hive" | "impala" | "sparksql") && t[i].text.starts_with("`") &&
+        (i == start || !t[i - 1].word("AS") && am_operand_position(t, i))
+    let suffix = i > start && (dialect == "vertica" && t[i - 1].text == "::" ||
+        dialect == "databricks" && t[i - 1].word("COLLATE"))
+    if !explicit && !atom && !suffix && t[i].text != ")" && !al_rf_star_alias(t, start, open, dialect) {
+        if postgres && al_rf_record_call(t, start, open, end, dialect) { return .Some(open) }
+        return .None
+    }
+    let label = if explicit { i } else { open }
+    let p = ValParser { t: t.view_of()[..end], i: label, sql: "", dialect, lint_extensions: true }
+    if val_lint_field_label(mut p, label) && p.i == end { .Some(open) } else { .None }
+}
+
+// An output label can have a list of field names, as in t.* AS r(a,b).
+// Keep the ordinary alias checks on r and exclude its fields from
+// input references. Prefer complete calls, casts and window suffixes.
+priv fn al_rf_star_columns(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if end < start + 5 || t[end - 1].text != ")" || dialect == "generic" { return .None }
+    let open = cv_open_paren(t, start, end - 1)
+    if open < start + 2 || open + 2 >= end || !al_rf_column_label(t[open - 1], dialect) { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions: true }
+    if val_lint_star_label(mut p) && p.i == end { return .Some(open) }
+    if t[open - 2].text == "." { return .None }
+    let label = if t[open - 2].word("AS") { open - 2 } else { open - 1 }
+    p.i = start
+    if label <= start || (try val_expr(mut p)).is_err() || p.i != label { return .None }
+    if val_lint_scalar_fields(mut p, start) && p.i == end { .Some(open) } else { .None }
+}
+
+// Spark's lint grammar consumes only the primitive part of a postfix
+// cast before trying an alias. In particular a trailing Databricks
+// marker is an alias there, but can be a field selector to the engine.
+priv fn al_rf_spark_alias(t: Vec<Token>, first: u64, end: u64, dialect: str) -> Option<u64> {
+    if dialect_family(dialect) != "databricks" || end < first + 4 || !t[end - 1].ident() { return .None }
+    if t[end - 3].text == "::" && ((t[end - 2].word("DOUBLE") && t[end - 1].word("PRECISION")) ||
+        t[end - 2].word("INTERVAL") && val_interval_field(t[end - 1].upper, dialect)) {
+        return .Some(end - 1)
+    }
+    if dialect != "databricks" || t[end - 2].text != ":" || t[end - 2].end != t[end - 1].start { return .None }
+    if t[end - 3].word("AS") { return .Some(end - 2) }
+    let at = end - 2
+    while at > first + 1 {
+        at -= 1
+        if t[at].depth == t[first].depth && t[at].text == "::" {
+            if fmt_type_end(t, at + 1, end - 2, dialect) == end - 2 { return .Some(end - 2) }
+            break
+        }
+    }
+    .None
+}
+
 priv fn al_item(doc: LintInput, options: AlOptions, stmt: AlStatement, query: AlQuery,
-                start: u64, end: u64, mut seen: AlNames, mut expressions: AlExpressions, mut found: AlFindings) {
+                start: u64, target_end: u64, single: bool, mut seen: AlNames, mut expressions: AlExpressions,
+                mut found: AlFindings) {
     let tokens = doc.tokens
-    if al_wildcard(tokens, start, end) {
-        // The wildcard visitor reads only the qualifier before the first
-        // dot. It never descends into arguments or wildcard modifiers.
-        expressions.skip.insert(start, end)
+    let end = target_end
+    // With a gap after the dot, the projection is an expression
+    // containing a wildcard. AL03 then checks for an output alias.
+    if al_wildcard(tokens, start, end, doc.dialect) {
+        // The generic visitor only reads the qualifier. Other dialects
+        // also visit expressions in modifiers such as REPLACE.
+        if doc.dialect == "generic" { expressions.skip.insert(start, end) }
+        if tokens[start].text == "*" { expressions.all_columns = true }
         if start + 1 < end && tokens[start].ident() && tokens[start + 1].text == "." {
             expressions.wildcard_prefixes.push(start)
+        }
+        return
+    }
+    if al_rf_assignment_rhs(tokens, start, end, doc.dialect) is .Some(rhs) {
+        expressions.skip.insert(start, rhs)
+        return
+    }
+    if al_rf_output_list(tokens, start, end, doc.dialect) is .Some(open) {
+        if doc.dialect != "exasol" {
+            // The same spelling can invoke a quoted UDF. Inserting
+            // AS before its arguments would change the expression.
+            let ambiguous = tokens[open - 1].text.starts_with("`") ||
+                rf_record_fields(tokens, open, end, doc.dialect) && qualified_end(tokens, start) == open
+            al_style(doc, stmt, open, false, options.implicit_column, mut found.issues, true, ambiguous)
+        }
+        expressions.skip.insert(if tokens[open - 1].upper is "AS" | "EMITS" { open - 1 } else { open }, end)
+        return
+    }
+    if al_rf_star_columns(tokens, start, end, doc.dialect) is .Some(open) {
+        expressions.skip.insert(open, end)
+        end = open
+    }
+    if al_rf_spark_alias(tokens, start, end, doc.dialect) is .Some(at) {
+        expressions.skip.insert(at, end)
+        al_style(doc, stmt, at, false, options.implicit_column, mut found.issues, false, true)
+        if query.unique_columns && at == end - 1 {
+            al_column_alias(doc, stmt, start, tokens[at], options.column_case, mut seen, mut found.issues)
         }
         return
     }
     let lo = start
     let hi = end
     let alias: Option<u64> = .None
-    let assignment = doc.dialect == "mssql" && start + 2 < end && tokens[start].ident() &&
+    let assignment = dialect_family(doc.dialect) == "mssql" && start + 2 < end && tokens[start].ident() &&
         tokens[start + 1].text == "="
     if assignment {
         lo += 2
         alias = .Some(start)
-    } else if end >= start + 3 && tokens[end - 2].word("AS") && al_alias_token(tokens[end - 1]) {
+    } else if end >= start + 3 && tokens[end - 2].word("AS") &&
+        al_rf_column_label(tokens[end - 1], doc.dialect) {
         hi -= 2
         alias = .Some(end - 1)
-    } else if al_implicit_column(tokens, start, end, doc.dialect) {
+    } else if !al_rf_scalar_target(tokens, start, end, doc.dialect) && al_implicit_column(doc, start, end) {
         hi -= 1
         alias = .Some(end - 1)
     }
+    // Snowflake keeps the column directly under the SELECT element
+    // after a hierarchy prefix. AL08 and AL09 see its name, while
+    // AL03 still checks the complete expression.
+    let column = if doc.dialect == "snowflake" && lo + 1 < hi &&
+        (tokens[lo].upper is "PRIOR" | "CONNECT_BY_ROOT") && tokens[lo + 1].ident() { lo + 1 } else { lo }
     let projected = alias
     if alias is .Some(at) {
-        if !assignment { al_style(doc, stmt, at, false, options.implicit_column, mut found.issues) }
-        if al_column_name(tokens, lo, hi, doc.dialect, true) is .Some(source) &&
+        expressions.skip.insert(at, at + 1)
+        if !assignment {
+            let modifier = al_rf_mysql_modifier(tokens, start, end, doc.dialect)
+            // A leading numeric TOP can also be a native row limit
+            // followed by a column. Changing AS would change the input.
+            if (doc.dialect is "clickhouse" | "snowflake") && start > 0 &&
+                (tokens[start - 1].upper is "SELECT" | "ALL" | "DISTINCT") && tokens[start].word("TOP") {
+                let p = ValParser { t: tokens.view_of()[..hi], i: start, dialect: doc.dialect, sql: doc.sql }
+                modifier = (try val_top(mut p)).is_ok() && p.i == hi
+            }
+            // Do not turn an alias into an interval qualifier or split
+            // a unit that the native grammar consumes as syntax.
+            let duration = at > hi && al_rf_duration(tokens, start, hi, tokens[at], doc.dialect) ||
+                al_interval_alias(tokens, start, hi, tokens[at], doc.dialect)
+            let as_value = at == start + 1 && tokens[start].word("AS") && dialect_family(doc.dialect) == "mysql"
+            // Removing AS can concatenate adjacent BigQuery strings.
+            // Inserting it can split one value into a value and a label.
+            let chunks = doc.dialect == "bigquery" && hi > start && val_bigquery_chunk(tokens[hi - 1]) &&
+                val_bigquery_chunk(tokens[at]) && val_bigquery_bytes(tokens[hi - 1]) == val_bigquery_bytes(tokens[at])
+            let typed = chunks || at > hi && al_rf_typed_suffix(tokens, start, hi, at, doc.dialect) ||
+                al_rf_native_literal(tokens, start, hi, at, doc.dialect)
+            al_style(doc, stmt, at, false, options.implicit_column, mut found.issues, false, modifier || duration || typed, as_value)
+        }
+        if al_self_column(tokens, column, hi, doc.dialect) is .Some(source) &&
             al_self_match(tokens[source], tokens[at], options.self_case, doc.dialect) {
-            found.self_aliases.push(at)
+            if doc.dialect == "generic" {
+                found.self_aliases.push(at)
+            } else {
+                al_named_self(doc, stmt, start, source, at, assignment, mut found.issues)
+            }
         }
     } else {
         projected = al_column_name(tokens, lo, hi, doc.dialect, false)
+        if projected.is_none() && al_extended_label(doc, lo, hi) is .Some(label) {
+            if query.unique_columns {
+                al_column_alias(doc, stmt, start, label, options.column_case, mut seen, mut found.issues)
+            }
+            return
+        }
+        let generic = doc.dialect == "generic"
+        // SQLFluff's allow_scalar applies to the *whole* one-item
+        // projection. A literal alongside another column needs a label.
         if query.computed && !query.columns_bound && projected.is_none() &&
-            al_computed(tokens, lo, hi, doc.dialect, query.allow_scalar) {
-            let label = al_expression_label(tokens, lo, hi, doc.dialect)
-            found.issues.push(al_issue(stmt, "LINT_AL_003", "Expression '$label' has no explicit alias. Add AS <name>."))
+            (generic || !single || !query.allow_scalar) &&
+            al_computed(tokens, lo, hi, doc.dialect, generic && query.allow_scalar) {
+            if generic {
+                let label = al_expression_label(tokens, lo, hi, doc.dialect)
+                found.issues.push(al_issue(stmt, "LINT_AL_003", "Expression '$label' has no explicit alias. Add AS <name>."))
+            } else {
+                let issue = al_issue(stmt, "LINT_AL_003", "Column expression without alias. Use explicit `AS` clause.")
+                issue.span = .Some(Span { start: tokens[lo].start, end: tokens[hi - 1].end })
+                found.issues.push(move issue)
+            }
         }
     }
-    if query.unique_columns && !found.duplicate_column && projected is .Some(name) {
-        found.duplicate_column = al_duplicate(mut seen, tokens[name], options.column_case)
+    if alias.is_none() && column > lo {
+        projected = al_column_name(tokens, column, hi, doc.dialect, false)
+    }
+    if query.unique_columns && projected is .Some(name) {
+        if doc.dialect == "generic" {
+            if al_duplicate(mut seen, tokens[name], options.column_case) { found.duplicate_column = true }
+        } else {
+            al_column_alias(doc, stmt, start, tokens[name], options.column_case, mut seen, mut found.issues)
+        }
+    }
+}
+
+// AL08 compares output labels without case or quoting. Record the start
+// of the first projection element, which may precede AS by several lines.
+priv fn al_column_alias(doc: LintInput, stmt: AlStatement, start: u64, token: Token, mode: str,
+                        mut seen: AlNames, mut issues: Vec<Issue>) {
+    let key = if mode is "dialect" | "case_insensitive" {
+        upper(token.text.trim_bytes { b => b == '"' || b == '\'' || b == '`' })
+    } else { al_fold(unquote(token.text), token.kind != "word", mode) }
+    if seen.columns.lookup(key) is .Some(first) {
+        let line = 1 + doc.sql[..first].count("\n")
+        let issue = al_issue(stmt, "LINT_AL_008", "Reuse of column alias ${rf_label(token.text)} from line $line.")
+        issue.span = .Some(token.span())
+        issues.push(move issue)
+    } else {
+        seen.columns.insert(move key, doc.tokens[start].start)
     }
 }
 
@@ -190,38 +570,59 @@ priv fn al_expression_label(tokens: Vec<Token>, start: u64, end: u64, dialect: s
     al_truncate(format_sql(tokens, start, end, dialect))
 }
 
-priv fn al_implicit_column(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+priv fn al_implicit_column(doc: LintInput, start: u64, end: u64) -> bool {
+    let tokens = doc.tokens
+    let dialect = doc.dialect
     if end <= start + 1 { return false }
     let last = tokens[end - 1]
     let prev = tokens[end - 2]
-    if !al_alias_token(last) || last.depth != tokens[start].depth ||
-        (prev.kind == "operator" && !(al_scalar(prev) && start + 2 == end)) ||
+    // A digit-leading name or a literal with a numeric suffix may be
+    // split by the lexer. Inserting AS inside it changes the value.
+    if dialect != "generic" && prev.kind == "number" && prev.end == last.start && last.kind == "word" &&
+        !prev.text.contains(".") && !last.text.starts_with("$") &&
+        !(dialect_family(dialect) == "mssql" && prev.upper.starts_with("0X")) &&
+        !(dialect == "oracle" && (last.upper is "K" | "M" | "G" | "T" | "P" | "E")) { return false }
+    if al_rf_syntax_suffix(tokens, start, end - 1, dialect) { return false }
+    if !al_rf_column_label(last, dialect) || last.depth != tokens[start].depth ||
+        (prev.kind == "operator" && !al_rf_postfix(prev, dialect) && !al_rf_star_alias(tokens, start, end - 1, dialect) &&
+            !(al_scalar(prev) && (start + 2 == end || dialect == "duckdb")) &&
+            !al_rf_cast_alias(tokens, start, end - 1, dialect)) ||
         prev.text == "." || prev.text == "(" { return false }
-    if (last.upper is "WITH" | "SELECT") ||
-        (last.word("END") && (dialect != "snowflake" || tokens[start].word("CASE"))) ||
-        (dialect != "snowflake" && (last.upper is "EXPLAIN" | "ANALYZE" | "TOP" | "LATERAL" | "VIEW" | "EXCLUDE")) {
+    if prev.kind == "string" && last.kind == "string" && (dialect_family(dialect) == "mysql" ||
+        ((dialect_family(dialect) == "postgres" || dialect == "redshift") && doc.sql[prev.end..last.start].contains("\n"))) {
         return false
     }
+    if al_rf_star_alias(tokens, start, end - 1, dialect) ||
+        dialect_family(dialect) == "mssql" && end >= start + 5 && tokens[end - 3].text == "*" &&
+        tokens[end - 4].text == "." && prev.word("ILIKE") { return true }
+    if (last.upper is "WITH" | "SELECT") ||
+        (last.word("END") && (dialect != "snowflake" || tokens[start].word("CASE"))) ||
+        (dialect == "generic" && last.word("TOP")) ||
+        (dialect != "snowflake" && (last.upper is "EXPLAIN" | "ANALYZE" | "LATERAL" | "VIEW" | "EXCLUDE")) {
+        return false
+    }
+    if end == start + 2 && (al_rf_interval_name(tokens, start, end, dialect) || al_rf_teradata_name(prev, dialect) ||
+        !prev.word("NOT") && !(prev.upper is "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL") &&
+            st_mysql_variable(prev, dialect)) { return true }
     if prev.upper is "NOT" | "IS" | "AND" | "OR" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" |
         "BETWEEN" | "IN" | "ESCAPE" | "COLLATE" | "OVER" | "AT" | "DIV" | "MOD" |
         "WHEN" | "THEN" | "ELSE" | "EXISTS" | "SIMILAR" | "TO" | "XOR" { return false }
     if prev.word("FROM") && end >= start + 3 && tokens[end - 3].word("DISTINCT") { return false }
     if prev.word("ZONE") && end >= start + 4 && tokens[end - 4].word("AT") { return false }
-    // A lone trailing N 'text' parses as a string alias. When another
-    // spaced national string occurs inside the same expression, the ANSI
-    // parser retries with every N joined to its literal.
-    if dialect == "ansi" && prev.word("N") && last.text.starts_with("'") {
-        for i in start..end - 2 {
-            if tokens[i].word("N") && tokens[i + 1].text.starts_with("'") { return false }
-        }
-    }
-    if last.kind == "string" && (prev.upper is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "TIMETZ" |
+    if last.kind == "string" && (prev.upper is "ZONE" | "INTERVAL" ||
+        (prev.upper is "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") &&
+        cp_date_constructor(prev.upper, last, dialect)) { return false }
+    if dialect == "generic" && last.kind == "string" && (prev.upper is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "TIMETZ" |
         "TIMESTAMP_NTZ" | "DATETIME" | "ZONE" | "INTERVAL" | "JSON" | "JSONB" | "NUMERIC" | "BIGNUMERIC" |
         "DEC" | "DECIMAL" | "BIGDECIMAL" | "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "DOUBLE" | "BOOL" |
         "BOOLEAN" | "TEXT" | "CHAR" | "VARCHAR" | "STRING" | "BYTES" | "BYTEA" | "UUID" | "BIT") { return false }
-    if last.upper is "DAY" | "YEAR" | "MONTH" | "WEEK" | "HOUR" | "MINUTE" | "SECOND" {
+    if al_rf_interval_field(last, dialect) {
         for i in start..end - 1 {
-            if tokens[i].word("INTERVAL") && tokens[i].depth == last.depth { return false }
+            if tokens[i].word("INTERVAL") && tokens[i].depth == last.depth &&
+                (!(dialect_family(dialect) is "databricks" | "hive" | "flink") && !(dialect is "athena" | "oracle") ||
+                    rf_interval_parts(tokens, i, end, dialect).1 == end) {
+                return false
+            }
         }
     }
     if (prev.word("DOUBLE") && last.word("PRECISION")) || (prev.word("TIME") && last.word("ZONE")) ||
@@ -235,6 +636,8 @@ priv fn al_scalar(token: Token) -> bool {
 }
 
 priv fn al_special_function(t: Token, dialect: str) -> bool {
+    if t.kind == "word" && dialect != "generic" && (rf_keyword_mask(RF_FUNCTION_SYNTAX, t.upper) &
+        rf_dialect_bit(dialect)) != 0 { return true }
     match t.upper {
         "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "CURRENT_DATE" | "LOCALTIME" | "LOCALTIMESTAMP" => true,
         "CURRENT_CATALOG" | "CURRENT_USER" | "SESSION_USER" | "USER" => dialect == "generic" || dialect == "postgres",
@@ -249,27 +652,59 @@ priv fn al_column_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str, n
         lo += 1
         hi -= 1
     }
-    if lo >= hi || qualified_end(tokens, lo) != hi { return .None }
-    if lo + 1 == hi && (al_scalar(tokens[lo]) || al_special_function(tokens[lo], dialect)) { return .None }
+    if lo >= hi || al_rf_parameter(tokens[lo], dialect) && (lo + 1 == hi || dialect_family(dialect) != "mssql") ||
+        dialect == "mssql" && tokens[lo].word("DEFAULT") {
+        return .None
+    }
+    // A positional stage column ($1 or t.$1) has a name even though
+    // the lexer also accepts dollar-prefixed session variables.
+    if dialect == "snowflake" && val_number_suffix(tokens[hi - 1].upper, "$") &&
+        (hi == lo + 1 || hi >= lo + 3 && tokens[hi - 2].text == "." && qualified_end(tokens, lo) == hi - 2) {
+        return .Some(hi - 1)
+    }
+    if al_rf_column_end(tokens, lo, hi, dialect) != hi ||
+        (lo + 1 == hi && al_rf_hive_literal(tokens[lo], dialect)) { return .None }
+    if al_rf_reference_end(tokens, lo, hi, dialect) != hi { return .None }
+    if lo + 1 == hi && (al_scalar(tokens[lo]) || al_special_function(tokens[lo], dialect) ||
+        st_mysql_variable(tokens[lo], dialect) || dialect == "oracle" && tokens[lo].word("LEVEL")) { return .None }
     .Some(hi - 1)
 }
 
 // Parentheses and PostgreSQL double-colon casts preserve simple output
 // names. Only a literal at the root is affected by allow_scalar.
 priv fn al_computed(tokens: Vec<Token>, start: u64, end: u64, dialect: str, allow_scalar: bool) -> bool {
+    // DuckDB expands a COLUMNS expression even inside arithmetic,
+    // casts and subqueries. One alias would label all expanded outputs.
+    if dialect == "duckdb" {
+        for i in start..end {
+            if tokens[i].word("COLUMNS") && (i == start || tokens[i - 1].text != ".") &&
+                i + 1 < end && tokens[i + 1].text == "(" { return false }
+        }
+    }
     let lo = start
     let hi = end
     while lo < hi {
         if (lo + 1 == hi && al_scalar(tokens[lo])) ||
             (lo + 2 == hi && dialect == "ansi" && tokens[lo].word("N") && tokens[lo + 1].text.starts_with("'")) ||
-            (lo + 2 == hi && lint_parameter_prefix(tokens[lo], dialect) && tokens[lo + 1].ident()) {
+            (lo + 2 == hi && lint_parameter_prefix(tokens.view_of(), lo, dialect) && tokens[lo + 1].ident()) {
             return !allow_scalar && lo == start && hi == end
         }
         if al_column_name(tokens, lo, hi, dialect, false).is_some() { return false }
         if tokens[lo].text == "(" && matching_paren(tokens, lo) == hi - 1 {
+            if dialect != "generic" {
+                for i in lo + 1..hi - 1 {
+                    if tokens[i].word("SELECT") { return true }
+                }
+                return false
+            }
             lo += 1
             hi -= 1
             continue
+        }
+        if dialect != "generic" {
+            if dialect == "oracle" && lo + 2 == hi && (tokens[lo].text is "&" | "&&") &&
+                tokens[lo + 1].kind == "number" { return false }
+            return !al_simple_cast(tokens, lo, hi, dialect)
         }
         let cast = hi
         for i in lo..hi {
@@ -287,8 +722,8 @@ priv fn al_computed(tokens: Vec<Token>, start: u64, end: u64, dialect: str, allo
     false
 }
 
-// COLUMNS() can be wrapped in other functions or parentheses and still
-// expand to multiple distinct outputs. Arithmetic around it is computed.
+// The generic visitor recognizes COLUMNS under function wrappers,
+// but treats arithmetic on its result as a computed expression.
 priv fn al_columns_macro(tokens: Vec<Token>, start: u64, end: u64) -> bool {
     let pending: Vec<(u64, u64)> = [(start, end)]
     while pending.try_pop() is .Some(bounds) {
@@ -323,4 +758,39 @@ priv fn al_truncate(expression: str) -> str {
         }
     }
     expression.clone()
+}
+
+// ClickHouse ARRAY JOIN emits column aliases even though its arguments
+// occur in FROM. Parse each expression before looking for its AS so a
+// cast or a comma inside an array cannot create another alias.
+priv fn al_array_aliases(doc: LintInput, stmt: AlStatement, query: AlQuery, implicit: bool, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    for i in query.start + 1..query.end {
+        if t[i].depth != t[query.start].depth || !lint_array_join(t, i, doc.dialect) { continue }
+        for (_, alias) in al_rf_array_items(doc, i + 1, query.end) {
+            // The lint parser accepts an omitted AS. ClickHouse needs
+            // the keyword, so only insertion can be an automatic edit.
+            if alias is .Some(at) { al_style(doc, stmt, at, false, implicit, mut issues, true) }
+        }
+    }
+}
+
+priv fn al_rf_array_items(doc: LintInput, first: u64, end: u64) -> Vec<(Span, Option<u64>)> {
+    let items: Vec<(Span, Option<u64>)> = []
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], i: first, dialect: doc.dialect, sql: doc.sql, lint_extensions: true }
+    while p.i < end {
+        let start = p.i
+        if (try val_argument_expr(mut p)).is_err() || p.i <= start { break }
+        let value = Span { start, end: p.i }
+        let explicit = val_take(mut p, "AS")
+        let alias: Option<u64> = .None
+        if p.i < end && t[p.i].ident() && (explicit || !val_reserved(p, true)) {
+            alias = .Some(p.i)
+            p.i += 1
+        }
+        items.push((value, alias))
+        if !val_take(mut p, ",") { break }
+    }
+    move items
 }

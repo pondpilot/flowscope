@@ -1,0 +1,270 @@
+namespace flowscope
+
+// PostgreSQL permits a zero-column SELECT, including inside a set
+// operation. DISTINCT still requires a nonempty target list.
+priv fn val_empty_projection(p: ValParser) -> bool {
+    if val_lint_duck_query(p, p.i + 1) && !(val_key(p) is "WHERE" | "HAVING") { return true }
+    if val_matches(p, "FROM") { return dialect_family(p.dialect) is "generic" | "postgres" }
+    if p.dialect != "postgres" || val_pg_lint_clause_name(p) { return false }
+    match val_key(p) {
+        "" | ";" | ")" | "UNION" | "EXCEPT" | "INTERSECT" | "WHERE" | "HAVING" |
+        "INTO" | "LIMIT" | "FETCH" | "OFFSET" | "FOR" | "RETURNING" => true,
+        "ORDER" | "GROUP" => val_next_is(p, "BY"),
+        "WINDOW" => val_at(p.t, p.i + 2) == "AS",
+        _ => false,
+    }
+}
+
+// Start immediately after INTO. Leave the relation name for the caller.
+// In PostgreSQL GLOBAL/LOCAL belongs to TEMP, and an unlogged table is
+// a separate alternative to a temporary table.
+priv fn val_into_table_prefix(mut p: ValParser) {
+    if p.dialect == "postgres" && (val_key(p) is "GLOBAL" | "LOCAL") &&
+        (val_next(p) is "TEMP" | "TEMPORARY") { p.i += 1 }
+    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+    if !temporary || p.dialect != "postgres" { let _ = val_take(mut p, "UNLOGGED") }
+    let _ = val_take(mut p, "TABLE")
+}
+
+// Projection modifiers that impose a requirement on a later clause
+// belong to this SELECT, never to a nested query or a set sibling.
+@derive(Copy, Eq)
+priv enum ValSelectMode { None, Unique, Foreign, Approximate, Top, Ties }
+
+priv fn val_invalid_key_start(p: ValParser) -> bool {
+    let i = if val_matches(p, "WITH") { p.i + 1 } else { p.i }
+    val_at(p.t, i) == "INVALID" && (val_at(p.t, i + 1) is "FOREIGN" | "PRIMARY" | "UNIQUE")
+}
+
+priv fn val_invalid_key(mut p: ValParser) -> ValSelectMode fails { ValError } {
+    if !val_invalid_key_start(p) { return .None }
+    let _ = val_take(mut p, "WITH")
+    val_need(mut p, "INVALID")?
+    let foreign = val_take(mut p, "FOREIGN")
+    if foreign || val_take(mut p, "PRIMARY") { val_need(mut p, "KEY")? }
+    else { val_need(mut p, "UNIQUE")? }
+    val_names(mut p)?
+    if foreign { .Foreign } else { .Unique }
+}
+
+priv fn val_preferring(mut p: ValParser) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    loop {
+        if !val_take(mut p, "HIGH") { let _ = val_take(mut p, "LOW") }
+        if val_key(p) is "PARTITION" | "PLUS" | "PRIOR" | "INVERSE" {
+            fail val_expected(p, "a preference expression")
+        }
+        val_expr(mut p)?
+        if !val_take(mut p, "PLUS") && !val_pair(mut p, "PRIOR", "TO") &&
+            !val_take(mut p, "INVERSE") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
+}
+
+// Oracle trigger targets may be qualified binds such as :NEW.price.
+// Reuse the expression parser's adjacency check for a bind's first token.
+priv fn val_into_targets(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mysql") && (val_key(p) is "OUTFILE" | "DUMPFILE") {
+        val_mysql_outfile(mut p)?
+        return
+    }
+    loop {
+        if (p.dialect is "mysql" | "mariadb") && val_key(p).starts_with("@") {
+            val_mysql_user_variable(mut p, true)?
+        } else if p.dialect is "mysql" | "mariadb" {
+            if !val_mysql_identifier_at(p) { fail val_expected(p, "an INTO target") }
+            p.i += 1
+            if p.dialect == "mariadb" && val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+        } else if val_in_family(p, "mysql") && val_matches(p, "@") ||
+            (p.dialect is "oracle" | "snowflake" | "db2") && val_matches(p, ":") {
+            val_value(mut p)?
+            while p.dialect == "oracle" && val_take(mut p, ".") {
+                if val_matches(p, "FROM") { fail val_expected(p, "a bind field") }
+                val_ident(mut p)?
+            }
+        } else {
+            if val_reserved(p, true) || val_kind(p, "string") { fail val_expected(p, "an INTO target") }
+            val_name(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_query_string(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "string") { fail val_expected(p, "a string literal") }
+    p.i += 1
+}
+
+priv fn val_mysql_outfile(mut p: ValParser) fails { ValError } {
+    let out = val_take(mut p, "OUTFILE")
+    if !out { val_need(mut p, "DUMPFILE")? }
+    if p.dialect is "mysql" | "mariadb" {
+        if !val_plain_literal(p) { fail val_expected(p, "a string literal") }
+        p.i += 1
+        if out {
+            val_mysql_file_charset(mut p)?
+            val_mysql_separators(mut p)?
+        }
+        return
+    }
+    val_query_string(mut p)?
+    if !out { return }
+    if val_pair(mut p, "CHARACTER", "SET") { val_ident(mut p)? }
+    if val_take(mut p, "FIELDS") || val_take(mut p, "COLUMNS") {
+        let start = p.i
+        if val_pair(mut p, "TERMINATED", "BY") { val_query_string(mut p)? }
+        let optional = val_take(mut p, "OPTIONALLY")
+        if optional || val_matches(p, "ENCLOSED") {
+            val_need(mut p, "ENCLOSED")?
+            val_need(mut p, "BY")?
+            val_query_string(mut p)?
+        }
+        if val_pair(mut p, "ESCAPED", "BY") { val_query_string(mut p)? }
+        if start == p.i { fail val_expected(p, "a field option") }
+    }
+    if val_take(mut p, "LINES") {
+        let start = p.i
+        if val_pair(mut p, "STARTING", "BY") { val_query_string(mut p)? }
+        if val_pair(mut p, "TERMINATED", "BY") { val_query_string(mut p)? }
+        if start == p.i { fail val_expected(p, "a line option") }
+    }
+}
+
+// SQLFluff accepts an unparenthesized expression after TOP. A star
+// immediately before a clause or comma starts the projection instead
+// of multiplying the last operand of the count.
+priv fn val_lint_top_count(mut p: ValParser) fails { ValError } {
+    val_subexpr(mut p, 40)?
+    while val_key(p) is "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "||" | "<<" | ">>" {
+        if val_matches(p, "*") && (val_next(p) is "" | ")" | ";" | "," | "INTO" | "FROM" | "WHERE" |
+            "GROUP" | "HAVING" | "WINDOW" | "QUALIFY" | "ORDER" | "FOR" | "OPTION" |
+            "UNION" | "INTERSECT" | "EXCEPT") { return }
+        p.i += 1
+        val_subexpr(mut p, 40)?
+    }
+}
+
+// SQLFluff can read TOP as a type name in a select item, as in
+// SELECT TOP 2, k. A lone star still follows a count, and TOP 2
+// immediately before FROM still lacks a projection.
+priv fn val_lint_top_literal(p: ValParser) -> bool {
+    if !p.lint_extensions || !val_matches(p, "TOP") { return false }
+    if p.dialect == "clickhouse" && val_click_lint_top_literal(p) { return true }
+    if !(p.dialect is "ansi" | "clickhouse") &&
+        !(p.dialect == "teradata" && p.i > 0 && (p.t[p.i - 1].upper is "ALL" | "DISTINCT")) { return false }
+    if p.i + 1 >= p.t.len() || p.t[p.i + 1].kind != "number" { return false }
+    val_at(p.t, p.i + 2) == "," || val_at(p.t, p.i + 2) == "*" &&
+        p.i + 3 < p.t.len() && p.t[p.i + 3].kind == "number"
+}
+
+// TOP can be a column, a function or a path root. A parenthesized
+// modifier must still be followed by a projection.
+priv fn val_select_top(p: ValParser) -> bool {
+    if !val_matches(p, "TOP") ||
+        (p.dialect is "oracle" | "duckdb" | "trino" | "sqlite" | "sparksql" | "bigquery" | "mysql" | "mariadb") { return false }
+    // The structural query walker also handles unvalidated, mixed-dialect
+    // SQL. A numeric TOP is unambiguous there, unlike a call to top(...).
+    if p.dialect == "postgres" { return p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number" }
+    // These native grammars always read a leading TOP as a modifier.
+    if val_in_family(p, "mssql") ||
+        !p.lint_extensions && (p.dialect is "clickhouse" | "teradata" | "redshift") { return true }
+    if val_lint_top_literal(p) { return false }
+    // Teradata's lint grammar has a single modifier slot. After ALL
+    // or DISTINCT, TOP(...) is a call and TOP + n is arithmetic.
+    if p.dialect == "teradata" && p.lint_extensions && p.i > 0 &&
+        (p.t[p.i - 1].upper is "ALL" | "DISTINCT") && (val_next_is(p, "(") ||
+            (val_next(p) is "+" | "-") && p.i + 2 < p.t.len() && p.t[p.i + 2].kind == "number") { return false }
+    if val_next_is(p, "(") {
+        let end = val_group_end(p.t, p.i + 1)
+        let tail = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: end }
+        if p.lint_extensions && (p.dialect == "clickhouse" && val_key(tail) == "(" ||
+            p.dialect == "teradata" && end == p.i + 3) { return false }
+        if val_key(tail) is "PERCENT" | "WITH" { return true }
+        let integer = end == p.i + 4 && p.t[p.i + 2].kind == "number" &&
+            val_number_suffix(p.t[p.i + 2].text, "")
+        // A unary projection or a Teradata cast can immediately follow
+        // a grouped count. Keep that count out of the first target.
+        if integer && (p.dialect is "teradata" | "snowflake") && (val_key(tail) is "+" | "-") { return true }
+        if p.dialect == "teradata" && (val_key(tail) is "*" | "/" | "(") { return true }
+        if val_key(tail) is "" | "," | ";" | ")" | "AS" | "OVER" | "FILTER" | "WITHIN" | "." |
+            "[" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT" |
+            "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" { return false }
+        // A lone star begins the projection. With a right operand it
+        // multiplies a scalar call, as in top(v) * 2 AS score.
+        if val_key(tail) == "*" {
+            return (val_next(tail) is "" | "," | ";" | ")" | "FROM" | "EXCLUDE" | "REPLACE" | "ILIKE" |
+                "WHERE" | "ORDER" | "LIMIT" | "UNION" | "INTERSECT" | "EXCEPT")
+        }
+        if val_precedence(tail) > 0 { return false }
+        // TOP (1) column remains a row limit in structural queries.
+        // A Redshift count cannot use parentheses. Its editor also
+        // accepts incomplete TOP (...) PERCENT WITH TIES modifiers.
+        if p.lint_extensions && p.dialect != "teradata" && val_ident_at(tail) &&
+            val_lint_label_end(tail, false) && ((p.dialect is "redshift" | "clickhouse") || !integer) { return false }
+        return true
+    }
+    if p.lint_extensions && (p.dialect is "ansi" | "snowflake") &&
+        p.i + 1 < p.t.len() && p.t[p.i + 1].ident() &&
+        !(val_next(p) is "ALL" | "DISTINCT" | "PERCENT" | "WITH" | "AS") &&
+        (val_at(p.t, p.i + 2) is "FROM" | ",") { return false }
+    if p.lint_extensions && (p.dialect is "ansi" | "clickhouse" | "databricks" | "snowflake" | "teradata") &&
+        (val_next(p) is "+" | "-" | "*") && p.i + 2 < p.t.len() {
+        let rhs = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 2 }
+        if !val_kind(rhs, "number") && (!val_ident_at(rhs) || val_reserved(rhs, false) ||
+            (val_key(rhs) is "AS" | "FROM" | "JOIN" | "AND" | "OR")) { return true }
+        if val_next_is(p, "*") { return false }
+        if p.dialect != "teradata" {
+            let tail = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 3 }
+            if (val_key(tail) is "" | "," | ";" | ")" | "AS" | "FROM") ||
+                val_ident_at(tail) && val_lint_label_end(tail, false) { return false }
+            if (val_key(tail) is "*" | "/" | "+" | "-") && p.i + 4 < p.t.len() &&
+                (val_next(tail) == "(" || p.t[p.i + 4].kind == "number") { return false }
+        }
+    }
+    if !p.lint_extensions && !(p.dialect is "snowflake" | "generic") || p.dialect == "redshift" { return true }
+    if p.dialect == "snowflake" && val_next_is(p, ":") { return val_snow_bind_after(p) }
+    !(val_next(p) is "" | "," | ";" | ")" | "." | ":" | "FROM" | "AS")
+}
+
+// Do not complete an unfinished expression with the next clause word,
+// e.g. SELECT amount + FROM sales. A field after a dot is consumed by
+// the access parser. Quoted identifiers and calls keep their own rules.
+priv fn val_missing_query_operand(p: ValParser) -> bool {
+    let key = val_key(p)
+    if val_lint_duck_query(p, p.i + 1) && !(val_key(p) is "WHERE" | "HAVING") { return true }
+    // Redshift reserves TOP even after ALL or DISTINCT. An actual
+    // limit precedes the quantifier and was consumed by val_top.
+    if key == "TOP" && p.dialect == "redshift" && !p.lint_extensions && !p.editing { return true }
+    if !(key is "FROM" | "WHERE" | "HAVING" | "GROUP" | "ORDER" | "JOIN") ||
+        !(p.dialect is "ansi" | "teradata" | "redshift" | "snowflake" | "oracle") ||
+        (val_next(p) is "." | "(") || !val_kind(p, "word") { return false }
+    // Oracle does not reserve JOIN, and Snowflake only restricts it
+    // as a table or alias name in the FROM list.
+    if key == "JOIN" { return !(p.dialect is "oracle" | "snowflake") }
+    if p.lint_extensions && (p.dialect is "ansi" | "teradata") {
+        // SQLFluff can read GROUP or HAVING as names in an expression.
+        // FROM and WHERE are also identifiers in delimited arguments
+        // and predicates, but cannot open a second clause as an alias.
+        if key is "GROUP" | "HAVING" { return val_next_is(p, "BY") }
+        if (key is "FROM" | "WHERE") && p.i > 0 {
+            let before = p.t[p.i - 1].upper
+            let after = val_next(p)
+            if (after is "" | ";" | ")" | "ORDER") && (before is "(" | "=" | ">" | "<" | "BY" | "-") { return false }
+            // FROM and WHERE are legal on either side of an explicit
+            // comparison in the lint predicate grammar. Requiring a
+            // delimiter keeps the following WHERE x=y intact.
+            if !p.lint_predicate { return true }
+            if (before is "ON" | "WHERE" | "HAVING" | "AND" | "OR" | "(") &&
+                (val_scalar_comparison(after, p.dialect) || (after is "LIKE" | "IS")) { return false }
+            let right = val_scalar_comparison(before, p.dialect) || (before is "LIKE" | "RLIKE" | "ESCAPE" | "AND") ||
+                before == "FROM" && p.i >= 2 && p.t[p.i - 2].word("DISTINCT")
+            if right {
+                if after is "" | ";" | ")" | "AND" | "OR" | "JOIN" | "WHERE" { return false }
+                if after == "GROUP" && val_at(p.t, p.i + 2) == "BY" { return false }
+                if (after is "CROSS" | "INNER" | "LEFT" | "RIGHT" | "FULL") && val_at(p.t, p.i + 2) == "JOIN" { return false }
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,348 @@
+namespace flowscope
+
+test "AL05 visits all operands of a set beginning with a grouped VALUE clause" {
+    let rule = "LINT_AL_005"
+    let qualify = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for d in ["mysql", "mariadb", "bigquery"] {
+        for left in ["VALUE (1)", "(VALUE (1))", "(VALUES (1))"] {
+            let sql = "SELECT x FROM ($left UNION ALL SELECT y FROM sales s) v"
+            let unused = lint_test_findings(sql, d, rule)?
+            assert unused.len() == 1 && al_test_fix(sql, unused[0]) == sql.replace("sales s", "sales")
+            if d != "bigquery" {
+                let refs = lint_test_findings(sql, d, "LINT_RF_003", qualify)?
+                assert rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT v.x FROM ($left UNION ALL SELECT s.y FROM sales s) v"
+            }
+        }
+    }
+}
+
+test "RF03 counts a scalar query in a VALUES row as the first SELECT of its set" {
+    let rule = "LINT_RF_003"
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let row = "VALUES ((SELECT c FROM tbl))"
+    let query = "SELECT y FROM sales s"
+    for (body, target) in [("$row UNION ALL $query", "c"), ("$query UNION ALL $row", "y")] {
+        let sql = "SELECT x FROM ($body) v"
+        let refs = lint_test_findings(sql, "mysql", rule, options)?
+        assert refs.len() == 2
+        let .Some(second) = refs[1].span else { assert false; continue }
+        assert sql[second.start..second.end] == target
+        assert rf_test_fix(sql, refs, rule) == "SELECT v.x FROM ($body) v"
+    }
+    let single = "SELECT x FROM ($row) v"
+    let refs = lint_test_findings(single, "mysql", rule, options)?
+    assert rf_test_fix(single, refs, rule) == "SELECT v.x FROM (VALUES ((SELECT tbl.c FROM tbl))) v"
+}
+
+test "AL05 distinguishes grouped sources and preserves deeply bracketed derived aliases" {
+    let rule = "LINT_AL_005"
+    let direct = "SELECT x FROM (VALUES (1)) v"
+    assert lint_test_findings(direct, "postgres", rule)?.is_empty()
+    for source in ["((TABLE z))", "((VALUES (1)))", "(VALUE (1))"] {
+        let sql = "SELECT x FROM $source v"
+        let unused = lint_test_findings(sql, "postgres", rule)?
+        assert unused.len() == 1 && al_test_fix(sql, unused[0]) == "SELECT x FROM $source"
+    }
+    for dialect in ["greenplum", "materialize"] {
+        assert lint_test_findings(direct, dialect, rule)?.len() == 1
+    }
+    let nested = "SELECT x FROM (((SELECT 1))) v"
+    let deep = lint_test_findings(nested, "postgres", rule)?
+    assert deep.len() == 1 && deep[0].autofix.is_none()
+    assert lint_test_findings("SELECT v.x FROM (((SELECT 1))) v", "postgres", rule)?.is_empty()
+}
+
+test "Repeated MySQL modifiers can look like column aliases but remain protected in edits" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for (dialect, head) in [("mariadb", "UNIQUE"), ("mysql", "HIGH_PRIORITY HIGH_PRIORITY"),
+                            ("mysql", "SQL_CALC_FOUND_ROWS SQL_NO_CACHE")] {
+        let sql = "SELECT $head id FROM t"
+        let aliases = lint_test_findings(sql, dialect, "LINT_AL_002")?
+        assert aliases.len() == 1 && aliases[0].autofix.is_none()
+        let refs = lint_test_findings(sql, dialect, "LINT_RF_003", options)?
+        if head.ends_with("SQL_NO_CACHE") { assert refs.len() == 1 && refs[0].autofix.is_none() }
+        else { assert refs.is_empty() }
+    }
+    let qualified = "SELECT SQL_NO_CACHE.k FROM tab"
+    let findings = lint_test_findings(qualified, "mysql", "LINT_RF_001")?
+    assert findings.len() == 1 && findings[0].span == .Some(Span { start: 7, end: 19 })
+}
+
+test "AL04 and AL05 distinguish standalone value aliases from table function names" {
+    let duplicate = "LINT_AL_004"
+    let unused = "LINT_AL_005"
+    for d in ["postgres", "duckdb", "materialize", "greenplum", "redshift"] {
+        let sql = "SELECT * FROM generate_series(1,2) AS u"
+        assert lint_test_findings(sql, d, unused)?.is_empty()
+        let both = "SELECT * FROM UNNEST(arr) u, z u"
+        assert lint_test_findings(both, d, duplicate)?.is_empty()
+        let alias = lint_test_findings(both, d, unused)?
+        assert alias.len() == 1 && al_test_fix(both, alias[0]) == "SELECT * FROM UNNEST(arr) u, z"
+    }
+    assert lint_test_findings("SELECT * FROM foo(a), foo(a)", "postgres", duplicate)?.is_empty()
+    let names = "SELECT * FROM dbo.unnest(a) AS u, z AS u"
+    assert lint_test_findings(names, "postgres", duplicate)?.len() == 1
+    assert lint_test_findings("SELECT * FROM foo(a) AS u, bar(b) AS u", "postgres", duplicate)?.len() == 1
+}
+
+test "AL05 diagnoses unused rowset aliases but respects native JSON_TABLE requirements" {
+    let rule = "LINT_AL_005"
+    let json = r"SELECT * FROM json_table(doc, '$' columns (x int path '$.x')) AS u"
+    let required = lint_test_findings(json, "mysql", rule)?
+    assert required.len() == 1 && required[0].autofix.is_none()
+    for (d, sql) in [("postgres", json), ("snowflake", "SELECT * FROM TABLE(f()) AS u"),
+        ("postgres", "SELECT * FROM xmltable('/' PASSING doc COLUMNS x int PATH 'a') AS u")] {
+        let optional = lint_test_findings(sql, d, rule)?
+        assert optional.len() == 1 && al_test_fix(sql, optional[0]) == sql.replace(" AS u", "")
+    }
+}
+
+test "Only direct aliases participate in grouped FROM and JOIN style checks" {
+    let style = "LINT_AL_001"
+    let length = "LINT_AL_006"
+    let options = r#"{"AL06":{"min_alias_length":4}}"#
+    let body = "t tt JOIN g gg ON tt.x=gg.x"
+    for d in ["mssql", "ansi", "postgres", "mysql"] {
+        let single = "SELECT x FROM ($body)"
+        let double = "SELECT x FROM (($body))"
+        assert lint_test_findings(single, d, style)?.len() == 2
+        let grouped = lint_test_findings(double, d, style)?
+        assert grouped.len() == 1 && al_test_fix(double, grouped[0]) == double.replace("g gg", "g AS gg")
+        assert lint_test_findings(double, d, length, options)?.len() == 1
+        let join = "SELECT x FROM tbl JOIN ($body) ON 1=1"
+        assert lint_test_findings(join, d, style)?.len() == 1
+    }
+    let plain = "SELECT x FROM ((t tt))"
+    assert lint_test_findings(plain, "sqlite", style)?.is_empty()
+    assert lint_test_findings(plain, "redshift", style)?.len() == 1
+    assert lint_test_findings(plain, "sparksql", style)?.len() == 1
+    let apply = "SELECT x FROM tbl CROSS APPLY ($body)"
+    assert lint_test_findings(apply, "mssql", style)?.len() == 1
+}
+
+test "Bare VALUE and VALUES sources bind row aliases after the last row" {
+    let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let style = "LINT_AL_001"
+    let rule = "LINT_RF_003"
+    for d in ["mysql", "mariadb", "mssql"] {
+        let sql = "SELECT x FROM VALUE ROW(1),ROW(2) v"
+        let implicit = lint_test_findings(sql, d, style)?
+        assert implicit.len() == 1 && al_test_fix(sql, implicit[0]) == sql.replace(" v", " AS v")
+        let refs = lint_test_findings(sql, d, rule, qualified)?
+        assert refs.len() == 1 && rf_test_fix(sql, refs, rule) == "SELECT v.x FROM VALUE ROW(1),ROW(2) v"
+        let unused = lint_test_findings(sql, d, "LINT_AL_005")?
+        if d == "mysql" {
+            assert unused.len() == 1 && al_test_fix(sql, unused[0]) == "SELECT x FROM VALUE ROW(1),ROW(2)"
+        } else { assert unused.is_empty() }
+        let single = "SELECT x FROM VALUES (1), tab"
+        assert lint_test_findings(single, d, "LINT_RF_002")?.len() == 1
+    }
+    let named = "SELECT x FROM value WITH (NOLOCK)"
+    let refs = lint_test_findings(named, "mssql", rule, qualified)?
+    assert rf_test_fix(named, refs, rule) == "SELECT value.x FROM value WITH (NOLOCK)"
+    let row = "SELECT x FROM value (NOLOCK) AS v"
+    let inputs = lint_test_findings(row, "mssql", rule, qualified)?
+    assert inputs.len() == 2 && rf_test_fix(row, inputs, rule) == "SELECT v.x FROM value (NOLOCK) AS v"
+}
+
+test "AL05 keeps an earlier alias referenced by a VALUES expression" {
+    let code = "LINT_AL_005"
+    let sql = "SELECT * FROM orders AS v, (VALUES (v.a)) AS g"
+    assert lint_test_findings(sql, "postgres", code)?.is_empty()
+    let nested = sql.replace("v.a", "(SELECT v.a)")
+    assert lint_test_findings(nested, "postgres", code)?.is_empty()
+    let unused = sql.replace("v.a", "1")
+    let issues = lint_test_findings(unused, "postgres", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 24, end: 25 })
+    assert al_test_fix(unused, issues[0]) == unused.replace("orders AS v", "orders")
+    let mysql = lint_test_findings(sql, "mysql", code)?
+    assert mysql.len() == 1 && mysql[0].span == .Some(Span { start: 45, end: 46 })
+    assert al_test_fix(sql, mysql[0]) == sql.replace(" AS g", "")
+    assert lint_test_findings(sql.replace("(VALUES (v.a))", "VALUES (v.a)"), "databricks", code)?.is_empty()
+}
+
+test "VALUES expressions keep the containing SELECT in scope for RF01, RF02 and AL04" {
+    let sql = "SELECT g.c FROM orders AS v, (VALUES ((SELECT v.a))) AS g"
+    let cfg = r#"{"RF01":{"force_enable":true},"RF02":{"force_enable":true}}"#
+    for dialect in ["postgres", "mysql", "duckdb"] {
+        assert lint_test_findings(sql, dialect, "LINT_RF_001", cfg)?.is_empty()
+        let bad = sql.replace("v.a", "q.a")
+        assert lint_test_findings(bad, dialect, "LINT_RF_001", cfg)?.len() == 1
+        let direct = sql.replace("(SELECT v.a)", "a")
+        assert lint_test_findings(direct, dialect, "LINT_RF_002", cfg)?.len() == 1
+        let shadow = sql.replace("SELECT v.a", "SELECT v.a FROM src v")
+        let duplicate = lint_test_findings(shadow, dialect, "LINT_AL_004")?
+        assert duplicate.len() == 1 && duplicate[0].span == .Some(Span { start: 26, end: 27 })
+        assert lint_test_findings(shadow.replace("v.a FROM src v", "g.a FROM src g"), dialect, "LINT_AL_004")?.is_empty()
+    }
+}
+
+test "DuckDB and Exasol bare VALUES aliases belong to the rows" {
+    let sql = "SELECT * FROM orders AS v, VALUES (v.a) AS g"
+    for dialect in ["duckdb", "exasol"] {
+        assert lint_test_findings(sql, dialect, "LINT_AL_005")?.is_empty()
+        assert lint_test_findings(sql.replace("AS g", "g"), dialect, "LINT_AL_001")?.is_empty()
+        let duplicate = sql.replace("AS g", "AS v")
+        assert lint_test_findings(duplicate, dialect, "LINT_AL_004")?.is_empty()
+        let grouped = duplicate.replace("VALUES (v.a)", "(VALUES (v.a))")
+        assert lint_test_findings(grouped, dialect, "LINT_AL_004")?.len() == 1
+    }
+}
+
+test "Grouped FROM visibility preserves nested declaration style and the first binding" {
+    for d in ["mssql", "ansi", "postgres", "duckdb", "bigquery"] {
+        let sql = "SELECT a.k FROM (orders a JOIN detail b ON a.k=b.k) JOIN cities c ON c.k=a.k"
+        let cfg = r#"{"RF01":{"force_enable":true}}"#
+        let refs = lint_test_findings(sql, d, "LINT_RF_001", cfg)?
+        assert refs.len() == 1
+        let at = sql.find("b.k")?
+        assert refs[0].span == .Some(Span { start: at, end: at + 1 }) && refs[0].autofix.is_none()
+        let style = lint_test_findings(sql, d, "LINT_AL_001")?
+        assert style.len() == 2
+        assert rf_test_fix(sql, style, "LINT_AL_001") ==
+            "SELECT a.k FROM (orders a JOIN detail AS b ON a.k=b.k) JOIN cities AS c ON c.k=a.k"
+        let group = "SELECT * FROM (a JOIN b ON a.k=b.k)"
+        let another = "$group JOIN b ON a.k=b.k"
+        assert lint_test_findings(another, d, "LINT_AL_004")?.is_empty()
+        let dup = "$group JOIN a ON a.k=b.k"
+        assert lint_test_findings(dup, d, "LINT_AL_004")?.len() == 1
+        let target = "SELECT x.k FROM x JOIN (a JOIN b ON a.k=b.k) ON x.k=a.k JOIN b ON x.k=b.k"
+        assert lint_test_findings(target, d, "LINT_AL_004")?.len() == 1
+    }
+}
+
+test "A grouped join feeding a transform does not justify rebinding a bare name" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT x FROM (a JOIN b ON a.k=b.k) PIVOT (SUM(v) FOR k IN (z,y)) p"
+    let found = lint_test_findings(sql, "mssql", "LINT_RF_003", cfg)?
+    assert found.len() == 1 && found[0].autofix.is_none()
+    assert lint_test_findings(sql, "mssql", "LINT_RF_002")?.is_empty()
+    let label = "SELECT * FROM (aa a JOIN bb b ON a.k=b.k) UNPIVOT (v FOR k IN (x,y)) p"
+    for d in ["mssql", "duckdb"] {
+        let style = lint_test_findings(label, d, "LINT_AL_001")?
+        assert style.len() == 1 && al_test_fix(label, style[0]) == label.replace("bb b", "bb AS b")
+    }
+}
+
+test "Joined tables expose only the declarations belonging to the enclosing FROM element" {
+    let group = "((a JOIN b ON b.k=a.k) JOIN c ON c.k=b.k)"
+    let sql = "SELECT a.k FROM $group LEFT JOIN u ON u.k=a.k"
+    let rf = "LINT_RF_001"
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    for d in ["mssql", "fabric"] {
+        let names = lint_test_findings(sql, d, rf, cfg)?
+        assert names.len() == 3
+        for (i, at) in [(0u64, 30u64), (1u64, 49u64), (2u64, 53u64)] {
+            assert names[i].span == .Some(Span { start: at, end: at + 1 })
+        }
+        let rhs = "SELECT a.k FROM u JOIN $group ON c.k=u.k"
+        assert lint_test_findings(rhs, d, rf, cfg)?.is_empty()
+        let alias = "SELECT a.k FROM $group AS z"
+        assert lint_test_findings(alias, d, rf, cfg)?.len() == 3
+        let unused = lint_test_findings(alias, d, "LINT_AL_005")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 61, end: 62 })
+        let apply = "SELECT x.k FROM (a CROSS APPLY f(a.k) b) AS x"
+        assert lint_test_findings(apply, d, "LINT_AL_005")?.is_empty()
+        assert lint_test_findings(apply, d, "LINT_AL_001")?.len() == 1
+    }
+    for d in ["ansi", "postgres", "duckdb", "mysql"] {
+        let names = lint_test_findings(sql, d, rf, cfg)?
+        assert names.len() == 6 && names[0].span == .Some(Span { start: 7, end: 8 })
+    }
+}
+
+test "Repeated T-SQL joins with separate predicates are a complete FROM expression" {
+    let sql = "SELECT a.k FROM (a JOIN b ON b.k=a.k JOIN c ON c.k=b.k) z"
+    assert lint_test_findings(sql, "mssql", "LINT_AL_001")?.is_empty()
+    assert lint_test_findings(sql, "mssql", "LINT_AL_005")?.is_empty()
+    rf_write_names(sql, "mssql", "a k a b b k a k c c k b k z")?
+    let labels = "SELECT a.k FROM ((a JOIN b ON b.k=a.k) JOIN c ON c.k=b.k) z"
+    let style = lint_test_findings(labels, "mssql", "LINT_AL_001")?
+    assert style.len() == 1 && style[0].autofix.is_none()
+}
+
+test "A grouped source feeding MATCH_RECOGNIZE promotes the first relation" {
+    let sql = "SELECT a.k FROM (a JOIN b ON b.k=a.k) MATCH_RECOGNIZE (PARTITION BY id ORDER BY v PATTERN (A+) DEFINE A AS v > 0) p"
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    let refs = lint_test_findings(sql, "trino", "LINT_RF_001", cfg)?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 29, end: 30 })
+    rf_write_names(sql, "trino", "a k a b b k a k id v A A v p")?
+}
+
+test "Grouped JOIN predicates remain references even where the table list is hidden" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let rhs = "SELECT x FROM u JOIN (a JOIN b ON k=k) ON z=z"
+    for d in ["mssql", "ansi", "duckdb"] {
+        assert lint_test_findings(rhs, d, "LINT_RF_002")?.len() == 5
+    }
+    let hidden = "SELECT x FROM ((a JOIN b ON k=k)) JOIN u ON z=z"
+    let refs = lint_test_findings(hidden, "ansi", "LINT_RF_003", cfg)?
+    assert refs.len() == 5
+    assert rf_test_fix(hidden, refs, "LINT_RF_003") == hidden
+    let visible = "SELECT x FROM u WHERE z=0"
+    let ordinary = lint_test_findings(visible, "ansi", "LINT_RF_003", cfg)?
+    assert rf_test_fix(visible, ordinary, "LINT_RF_003") == "SELECT u.x FROM u WHERE u.z=0"
+}
+
+test "Anonymous joined table expressions keep the inner relation as an identifier only" {
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    let rule = "LINT_RF_001"
+    let sql = "SELECT a.k FROM u JOIN ((a) JOIN b ON b.k=a.k) ON a.k=u.k"
+    for d in ["mssql", "ansi", "mysql"] {
+        assert lint_test_findings(sql, d, rule, cfg)?.len() == 3
+        rf_write_names(sql, d, "a k u a b b k a k a k u k")?
+        let plain = sql.replace("(a)", "a")
+        assert lint_test_findings(plain, d, rule, cfg)?.is_empty()
+    }
+    let nested = "SELECT a.k FROM u JOIN (((a JOIN b ON b.k=a.k))) ON a.k=u.k"
+    assert lint_test_findings(nested, "mssql", rule, cfg)?.len() == 3
+    assert lint_test_findings(nested, "ansi", rule, cfg)?.is_empty()
+}
+
+test "MySQL DELETE USING distinguishes a grouped source from a JOIN constraint" {
+    let sql = "WITH b AS (SELECT 1 k) DELETE FROM t USING (a JOIN t b ON b.k=a.k)"
+    let rule = "LINT_AL_001"
+    let refs = lint_test_findings(sql, "mysql", rule)?
+    assert refs.len() == 1 && al_test_fix(sql, refs[0]) == sql.replace("t b ON", "t AS b ON")
+    let joined = "DELETE t FROM t JOIN u USING (id)"
+    assert lint_test_findings(joined, "mysql", rule)?.is_empty()
+    rf_write_names(joined, "mysql", "t t u id")?
+}
+
+test "A projected DuckDB FROM query preserves both visits to its derived siblings" {
+    let sql = "FROM (SELECT c FROM tab t) q JOIN (SELECT x FROM other) u ON q.k=x.k SELECT q.k, k"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let refs = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+    assert refs.len() == 4
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("SELECT c", "SELECT t.c").replace("SELECT x", "SELECT other.x")
+}
+
+test "AL01 checks the alias inside its own group independently of enclosing joins" {
+    for d in ["ansi", "mysql", "postgres", "mssql", "bigquery"] {
+        for sql in [
+            "SELECT x.k FROM (((a x)) JOIN b ON b.k=x.k) LEFT JOIN u ON u.k=x.k",
+            "SELECT x.k FROM ((((a x)) JOIN b ON b.k=x.k))",
+        ] {
+            let labels = lint_test_findings(sql, d, "LINT_AL_001")?
+            assert labels.len() == 1 && al_test_fix(sql, labels[0]) == sql.replace("a x", "a AS x")
+            let bracketed = sql.replace("((a x))", "(a x)")
+            assert lint_test_findings(bracketed, d, "LINT_AL_001")?.is_empty()
+        }
+    }
+}
+
+test "RF01 resolves a bracketed table element separately from a wrapped joined target" {
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    for d in ["ansi", "postgres", "mssql", "bigquery", "mysql"] {
+        let base = "SELECT a.k FROM u LEFT JOIN (((a)) JOIN b ON b.k=a.k) ON a.k=u.k"
+        let wrapped = "SELECT a.k FROM u LEFT JOIN ((((a)) JOIN b ON b.k=a.k)) ON a.k=u.k"
+        let visible = wrapped.replace("((a))", "(a)")
+        for sql in [base, wrapped] {
+            assert lint_test_findings(sql, d, "LINT_RF_001", cfg)?.len() == 3
+        }
+        assert lint_test_findings(visible, d, "LINT_RF_001", cfg)?.is_empty()
+    }
+    let joined = "SELECT a.k FROM u LEFT JOIN (((a JOIN d ON d.k=a.k)) JOIN b ON b.k=a.k) ON a.k=u.k"
+    assert lint_test_findings(joined, "mssql", "LINT_RF_001", cfg)?.len() == 4
+    assert lint_test_findings(joined, "ansi", "LINT_RF_001", cfg)?.is_empty()
+}

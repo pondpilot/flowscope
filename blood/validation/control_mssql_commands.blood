@@ -1,0 +1,63 @@
+namespace flowscope
+
+priv fn val_mssql_command_value(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "?") { fail val_expected(p, "a scalar expression") }
+    val_mssql_scalar(mut p)?
+}
+
+priv fn val_mssql_command(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    match p.t[start].upper {
+        "KILL" => val_mssql_kill(mut p)?,
+        "GOTO" => {
+            if !val_kind(p, "word") { fail val_expected(p, "identifier") }
+            val_mssql_source_ident(mut p)?
+        },
+        "SHUTDOWN" => { if val_take(mut p, "WITH") { val_need(mut p, "NOWAIT")? } },
+        "SETUSER" => {
+            if val_kind(p, "string") || val_key(p).starts_with("@") {
+                val_mssql_string_arg(mut p)?
+                if val_take(mut p, "WITH") { val_need(mut p, "NORESET")? }
+            }
+        },
+        "REVERT" => {
+            if val_take(mut p, "WITH") {
+                val_need(mut p, "COOKIE")?
+                val_need(mut p, "=")?
+                val_mssql_command_value(mut p)?
+            }
+        },
+        "WAITFOR" if val_matches(p, "(") => {
+            p.i += 1
+            let _ = val_mssql_queue(mut p)?
+            val_need(mut p, ")")?
+            if val_take(mut p, ",") {
+                val_need(mut p, "TIMEOUT")?
+                val_mssql_integer_arg(mut p, true)?
+            }
+        },
+        _ => {
+            if !val_take(mut p, "TIME") { val_need(mut p, "DELAY")? }
+            val_mssql_string_arg(mut p, "time expression")?
+        },
+    }
+}
+
+// STATUSONLY refers to a session or transaction, never a notification
+// subscription or a statistics job.
+priv fn val_mssql_kill(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "QUERY") {
+        val_need(mut p, "NOTIFICATION")?
+        val_need(mut p, "SUBSCRIPTION")?
+        if !val_take(mut p, "ALL") { val_mssql_integer(mut p)? }
+        return
+    }
+    let job = val_pair(mut p, "STATS", "JOB")
+    if !job && val_kind(p, "string") { val_mssql_literal_string(mut p, "a transaction id")? }
+    else {
+        let _ = val_take(mut p, "-")
+        val_mssql_integer(mut p)?
+    }
+    if !job && val_take(mut p, "WITH") { val_need(mut p, "STATUSONLY")? }
+}

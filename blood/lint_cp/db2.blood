@@ -1,0 +1,151 @@
+namespace flowscope
+
+// ADD and DROP can govern table attributes as well as columns. Use the
+// validated action boundary so adjacent actions can each have their own
+// keyword, type and name roles even when the comma is omitted.
+priv fn cp_db2_table_action(t: [Token], at: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let key = val_at(t, at + 1)
+    if !(key is "VERSIONING" | "SECURITY" | "RESTRICT" | "DISTRIBUTE" | "MATERIALIZED" | "PERIOD") { return at }
+    let p = ValParser { t, sql: "", i: at, dialect: "db2" }
+    if !(val_db2_action(mut p) ?? false) { return at }
+    if key == "MATERIALIZED" && t[at].word("ADD") {
+        let open = at + 3
+        let end = cp_group_end(t, open)
+        cp_mark_words(t[at..open], .Keyword, mut words)
+        if end > open + 1 {
+            cp_query_names(t[open + 1..end - 1], "db2", mut words)
+            cp_mark_words(t[end..p.i], .Keyword, mut words)
+        }
+    } else {
+        cp_mark_words(t[at..p.i], .Keyword, mut words)
+        if t[at].word("ADD") {
+            if key == "VERSIONING" { let _ = cp_object_name(t, at + 5, .Identifier, mut words) }
+            else if key == "SECURITY" { let _ = cp_object_name(t, at + 3, .Identifier, mut words) }
+            else if key is "DISTRIBUTE" | "PERIOD" {
+                for i in at + 2..p.i {
+                    if t[i].text == "(" { let _ = cp_name_list(t, i + 1, mut words); break }
+                }
+            }
+        }
+    }
+    p.i
+}
+
+priv fn cp_db2_comment(t: [Token], mut words: Map<u64, CpWord>) {
+    if t.len() <= 2 || !t[2].ident() { return }
+    let kind = t[2].upper
+    if (kind is "FUNCTION" | "PROCEDURE") && val_at(t, 3) != "MAPPING" {
+        let open = cp_object_name(t, 3, .Function, mut words)
+        let _ = cp_signature(t, open, "db2", mut words)
+    } else {
+        // A single COMMENT ON table (column IS ..., ...) can describe
+        // multiple columns. There is no TABLE keyword in this form.
+        let open = cp_path_end(t, 2)
+        if val_at(t, open) == "(" {
+            cp_mark_words(t[2..open], .Identifier, mut words)
+            for i in open + 1..cp_group_end(t, open) {
+                if (t[i - 1].text is "(" | ",") && t[i].kind == "word" && val_at(t, i + 1) == "IS" {
+                    words.insert(t[i].start, .Identifier)
+                }
+            }
+        }
+    }
+}
+
+priv fn cp_db2_temporary(t: [Token], mut words: Map<u64, CpWord>) {
+    cp_mark_words(t[..4], .Keyword, mut words)
+    let after = cp_object_name(t, 4, .Identifier, mut words)
+    if val_at(t, after) == "(" { cp_columns(t, after, "db2", false, mut words) }
+    else if val_at(t, after) == "LIKE" { let _ = cp_object_name(t, after + 1, .Identifier, mut words) }
+    else if val_at(t, after) == "AS" && val_at(t, after + 1) == "(" {
+        let end = cp_group_end(t, after + 1)
+        if end > after + 2 { cp_query_names(t[after + 2..end - 1], "db2", mut words) }
+    }
+}
+
+priv fn cp_db2_definition(t: [Token], mut words: Map<u64, CpWord>) {
+    for i in 2..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key == "EXCLUDE" && next == "NULL" && val_at(t, i + 2) == "KEYS" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if key == "EXTEND" && next == "USING" && val_at(t, i + 2) == "(" {
+            let _ = cp_object_name(t, i + 3, .Identifier, mut words)
+        } else if key == "AS" && next == "(" && i >= 2 && t[i - 2].word("GENERATED") && t[i - 1].word("ALWAYS") {
+            cp_ddl_expression(t, i + 2, cp_group_end(t, i + 1), "db2", mut words)
+        } else if key == "OPTIONS" && next == "(" && t[i].depth == t[0].depth {
+            for j in i + 2..cp_group_end(t, i + 1) {
+                if t[j].kind == "word" && (t[j - 1].text is "(" | ",") { words.insert(t[j].start, .Protected) }
+            }
+        } else if (key is "RANGE" | "HASH") && next == "(" && (t[i - 1].upper is "BY" | "ON") &&
+            (t[i - 2].upper is "PARTITION" | "DISTRIBUTE") {
+            cp_mark_words(t[i - 2..i + 1], .Keyword, mut words)
+            let _ = cp_constraint_group(t, i + 1, "db2", mut words)
+        } else if (key is "STARTING" | "ENDING" | "EVERY") && next == "(" && t[i].depth == 1 {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "WITH" && t[i].depth == t[0].depth {
+            let row = if next == "NO" { i + 2 } else { i + 1 }
+            if val_at(t, row) == "ROW" && val_at(t, row + 1) == "MOVEMENT" {
+                cp_mark_words(t[i..row + 2], .Keyword, mut words)
+            }
+        }
+    }
+}
+
+// SQLFluff groups Db2 special registers as bare functions consisting
+// entirely of keyword segments. Explicit calls still use function names.
+priv fn cp_db2_query(t: [Token], mut words: Map<u64, CpWord>) {
+    let roles = cp_identifier_roles(t, "db2")
+    let query = (t[0].upper is "SELECT" | "WITH" | "VALUES" | "(") || cp_dml(t[0].upper)
+    for i in 1..t.len() {
+        if t[i].kind != "word" { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if key == "SELECT" { query = true }
+        if prev is "." | "AS" { continue }
+        if !query {
+            // Calls and column defaults may contain a register outside
+            // a query. A declared column with the same spelling is a name.
+            if !(prev is "(" | "," | "DEFAULT" | "=" | "+" | "-" | "*" | "/") ||
+                (next is "." | "(") || words.lookup(t[i].start) == .Some(CpWord.ColumnAlias) { continue }
+            let end = val_db2_register_end(t, i)
+            if end > i { cp_mark_words(t[i..end], .Keyword, mut words) }
+            continue
+        }
+        if key == "WITH" && (next is "UR" | "CS" | "RR" | "RS") &&
+            !(val_at(t, i + 2) is "AS" | "(") {
+            let p = ValParser { t, sql: "", dialect: "db2", i }
+            if (try val_db2_isolation(mut p)).is_ok() { cp_mark_words(t[i..p.i], .Keyword, mut words) }
+        } else if key == "FIRST" && prev == "FETCH" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "DEFAULT" && (prev is "(" | "," | "VALUES") && (t[0].upper is "VALUES" | "INSERT") {
+            words.insert(t[i].start, .Keyword)
+        } else if !(next is "." | "(") && !(roles[i] is .TableAlias | .CteName) {
+            let end = val_db2_register_end(t, i)
+            if end > i {
+                if roles[i] != .ColumnAlias && words.lookup(t[i].start) != .Some(CpWord.Identifier) {
+                    cp_mark_words(t[i..end], .Keyword, mut words)
+                }
+            } else if val_db2_duration(key) && !cp_expression_boundary(prev) && !cp_fetch_count(t, i) &&
+                words.lookup(t[i].start) != .Some(CpWord.ColumnAlias) && words.lookup(t[i].start) != .Some(CpWord.ArgumentName) &&
+                (t[i - 1].ident() || (t[i - 1].kind is "number" | "string") || prev == ")") {
+                words.insert(t[i].start, .Keyword)
+            }
+        }
+    }
+}
+
+priv fn cp_db2_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    if head == "COMMENT" && val_at(t, 1) == "ON" { cp_db2_comment(t, mut words) }
+    else if head == "CALL" {
+        let open = cp_object_name(t, 1, .Function, mut words)
+        if val_at(t, open) == "(" { cp_ddl_expression(t, open + 1, t.len(), "db2", mut words) }
+    } else if head == "DECLARE" && val_at(t, 1) == "GLOBAL" && val_at(t, 2) == "TEMPORARY" &&
+        val_at(t, 3) == "TABLE" { cp_db2_temporary(t, mut words) }
+    else if head is "CREATE" | "ALTER" { cp_db2_definition(t, mut words) }
+    if (head is "SELECT" | "WITH" | "VALUES" | "(" | "CREATE" | "ALTER" | "DECLARE" | "CALL") ||
+        cp_dml(head) { cp_db2_query(t, mut words) }
+}

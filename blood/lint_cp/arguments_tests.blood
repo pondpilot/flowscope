@@ -1,0 +1,142 @@
+namespace flowscope
+
+test "SQLite DISTINCT sees a date constructor or a separately typed argument" {
+    let sql = "select f(distinct datetime '2020-01-01'), f(distinct time '08:03:04'), f(distinct timestamp '2020-01-01')"
+    let issues = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT f(distinct DATETIME '2020-01-01'), f(DISTINCT time '08:03:04'), f(DISTINCT timestamp '2020-01-01')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(DISTINCT datetime '2020-01-01'), f(distinct TIME '08:03:04'), f(distinct TIMESTAMP '2020-01-01')"
+}
+
+test "Common datetime calls classify complete unit arguments independently" {
+    let sql = "select datediff(day, y, x), dateadd(month, year, y + 1), datediff(day, t.y, fn(y)) from t"
+    let issues = cp_object_issues(sql, "redshift")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT datediff(DAY, Y, x), dateadd(MONTH, YEAR, y + 1), datediff(DAY, t.y, fn(y)) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select datediff(day, y, X), dateadd(month, year, Y + 1), datediff(day, T.Y, fn(Y)) from T"
+    let extract = "select extract(day, month), extract(year from d) from t"
+    assert cp_test_upper(extract, "ansi")? == "select extract(DAY, MONTH), extract(year from D) from T"
+}
+
+test "Aggregate separators are keywords after an expression and names as operands" {
+    let sql = "select group_concat(id order by x separator ',') over (partition by dept) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "exasol")?, "LINT_CP_001") ==
+        "SELECT group_concat(id ORDER BY x SEPARATOR ',') OVER (PARTITION BY dept) FROM t"
+    let args = "select f(distinct separator), f(separator 'x'), f(x + separator) from t"
+    let issues = cp_object_issues(args, "ansi")?
+    assert cp_test_fixed(args, issues, "LINT_CP_002") ==
+        "select f(distinct SEPARATOR), f(separator 'x'), f(X + SEPARATOR) from T"
+    assert cp_test_fixed(args, issues, "LINT_CP_005") == args.replace("separator 'x'", "SEPARATOR 'x'")
+    let snow = "select f(x separator ', '), f(x separator name), f(x separator date '2020-01-01') from t"
+    assert cp_test_fixed(snow, cp_object_issues(snow, "snowflake")?, "LINT_CP_001") ==
+        "SELECT f(x SEPARATOR ', '), f(x separator name), f(x SEPARATOR DATE '2020-01-01') FROM t"
+}
+
+test "ClickHouse parametric aggregates apply DISTINCT rules to the row arguments" {
+    let sql = "select groupConcat(', ')(distinct part_name), quantile(0.5)(distinct 1), f(1)(distinct (x)), f(2)(distinct (x),y) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT groupConcat(', ')(DISTINCT part_name), quantile(0.5)(distinct 1), f(1)(distinct (x)), f(2)(DISTINCT (x),y) FROM t"
+}
+
+test "Aggregate modifiers distinguish a single typed argument from a list" {
+    let sql = "select f(all x), count(distinct x), f(distinct 1), f(all 1), f(distinct 1, 2) from t"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT f(all x), count(DISTINCT x), f(distinct 1), f(all 1), f(DISTINCT 1, 2) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select f(ALL X), count(distinct X), f(distinct 1), f(all 1), f(distinct 1, 2) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(all x), count(distinct x), f(DISTINCT 1), f(ALL 1), f(distinct 1, 2) from t"
+}
+
+test "A parenthesized argument can form a call before the DISTINCT list grammar" {
+    let sql = "select sum(all(x)), count(distinct(x)), count(distinct (x),y), count(*) from t"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select SUM(ALL(x)), COUNT(DISTINCT(x)), COUNT(distinct (x),y), COUNT(*) from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT sum(all(x)), count(distinct(x)), count(DISTINCT (x),y), count(*) FROM t"
+}
+
+test "A prefix FILTER and multi-argument aggregates allow unreserved ALL references" {
+    let sql = "select percentile_approx(all x, 0.5), regr_slope(all y, x), filter(all 1), filter(distinct x) from t"
+    for dialect in ["databricks", "trino"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select percentile_approx(ALL X, 0.5), regr_slope(ALL Y, X), filter(ALL 1), filter(distinct X) from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT percentile_approx(all x, 0.5), regr_slope(all y, x), filter(all 1), filter(DISTINCT x) FROM t"
+    }
+}
+
+test "PostgreSQL signature parameters are separate from the function reference and catalog type" {
+    let sql = "select count(all x), test.f(all t.x), count(distinct amount) from sal"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select COUNT(all x), TEST.F(all t.x), count(distinct AMOUNT) from SAL"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select count(all X), test.f(all t.X), count(distinct amount) from sal"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select count(all x), test.f(all t.x), COUNT(distinct amount) from sal"
+}
+
+test "Oracle date and timestamp typed arguments leave DISTINCT as a keyword" {
+    let sql = "select count(distinct date '2001-01-01'), f(distinct timestamp '2021-01-01 00:00:00') from dual"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        sql.replace("select", "SELECT").replace("distinct", "DISTINCT").replace("from", "FROM")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("date", "DATE").replace("timestamp", "TIMESTAMP")
+}
+
+test "A catalog signature may include a sized type or a reserved Redshift date type" {
+    let sql = "select f(all foo(1, 2)), f(distinct foo(1, 2)), f(all foo.bar(3)) from tbl"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select F(all foo(1, 2)), f(distinct foo(1, 2)), F(all foo.bar(3)) from TBL"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "select f(all FOO(1, 2)), f(distinct foo(1, 2)), f(all foo.BAR(3)) from tbl"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select f(all foo(1, 2)), F(distinct FOO(1, 2)), f(all foo.bar(3)) from tbl"
+    let rs = "select count(distinct /* type */ timestamp), s.f(distinct datetime), count(distinct t.timestamp), count(distinct date) from tbl"
+    let roles = cp_object_issues(rs, "redshift")?
+    assert cp_test_fixed(rs, roles, "LINT_CP_002") ==
+        "select COUNT(distinct /* type */ timestamp), S.F(distinct datetime), count(distinct T.timestamp), count(distinct DATE) from TBL"
+    assert cp_test_fixed(rs, roles, "LINT_CP_005") ==
+        "select count(distinct /* type */ TIMESTAMP), s.f(distinct DATETIME), count(distinct t.timestamp), count(distinct date) from tbl"
+    assert cp_test_upper_aliases(rs, "redshift")?.is_empty()
+}
+
+test "SELECT modifiers and postfix FILTER remain keywords outside argument slots" {
+    let sql = "select all x, count(distinct a), sum(x) filter (where x > 10) from t group by x"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "ansi")?, "LINT_CP_001") ==
+        "SELECT ALL x, count(DISTINCT a), sum(x) FILTER (WHERE x > 10) FROM t GROUP BY x"
+}
+
+test "Modifiers in expression positions can name a reference, call or implicit alias" {
+    let names = "select x, all a, distinct b, x + all, x + distinct from t"
+    assert cp_test_upper(names, "ansi")? == "select X, ALL A, DISTINCT B, X + ALL, X + DISTINCT from T"
+    for dialect in ["ansi", "mysql"] {
+        let sql = "select x, all a, distinct b from t"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == "select x, all A, distinct B from t"
+    }
+    let typed = "select x, distinct 'v', all true, x is distinct from null from t"
+    let issues = cp_object_issues(typed, "ansi")?
+    assert cp_test_fixed(typed, issues, "LINT_CP_005") ==
+        "select x, DISTINCT 'v', ALL true, x is distinct from null from t"
+    assert cp_test_fixed(typed, issues, "LINT_CP_001") ==
+        "SELECT x, distinct 'v', all true, x IS DISTINCT FROM null FROM t"
+    let call = "select x from t where distinct (x)"
+    assert cp_test_fixed(call, cp_object_issues(call, "ansi")?, "LINT_CP_003") == call.replace("distinct", "DISTINCT")
+}
+
+test "A qualified call has the same DISTINCT list precedence as an unqualified call" {
+    let sql = "select x, t.fn(distinct c), t.fn(distinct 1), sum(distinct c) from t"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == sql.replace("select", "SELECT")
+            .replace("distinct", "DISTINCT").replace("from", "FROM")
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("sum", "SUM")
+    }
+}

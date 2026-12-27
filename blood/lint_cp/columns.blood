@@ -1,0 +1,316 @@
+namespace flowscope
+
+// CP02's aliases policy includes a name directly in a column definition.
+// Some dialects put it under a column reference instead. A name-only
+// CTAS list and a computed T-SQL column also have separate grammars.
+priv fn cp_column_alias(t: [Token], open: u64, at: u64, dialect: str) -> bool {
+    let next = val_at(t, at + 1)
+    if dialect is "duckdb" | "exasol" | "greenplum" | "redshift" | "teradata" | "vertica" { return false }
+    if dialect_family(dialect) == "databricks" {
+        let typed = !(next is "," | ")" | "(")
+        return typed && open >= 2 &&
+            ((t[open - 2].word("PARTITIONED") && t[open - 1].word("BY")) ||
+             (t[open - 2].word("REPLACE") && t[open - 1].word("COLUMNS")))
+    }
+    if (next is "," | ")") && (dialect is "postgres" | "snowflake" | "trino" | "mssql") { return false }
+    if (next is "," | ")") && dialect_family(dialect) == "hive" && open >= 2 &&
+        t[open - 2].word("PARTITIONED") && t[open - 1].word("BY") { return false }
+    if dialect == "postgres" && open >= 3 {
+        let name = open - 1
+        while name >= 2 && t[name - 1].text == "." && t[name - 2].ident() { name -= 2 }
+        if name >= 2 && t[name - 2].word("PARTITION") && t[name - 1].word("OF") { return false }
+    }
+    if dialect == "snowflake" && (next == "COMMENT" || (next == "WITH" && val_at(t, at + 2) == "TAG")) { return false }
+    if dialect_family(dialect) == "mssql" && next == "AS" { return false }
+    !(dialect == "snowflake" && cp_snow_computed_column(t, at))
+}
+
+// Follow the column list's own depth. A precision, CHECK expression or
+// nested STRUCT can include commas which don't start another column.
+priv fn cp_columns(t: [Token], open: u64, dialect: view str, names_only: bool, mut words: Map<u64, CpWord>,
+    schema_only: bool = false) {
+    if val_at(t, open) != "(" { return }
+    let depth = t[open].depth + 1
+    let i = open + 1
+    while i < t.len() && t[i].depth >= depth {
+        let at = i
+        i += 1
+        if t[at].depth != depth || !t[at].ident() { continue }
+        if !(t[at - 1].text is "(" | ",") {
+            if t[at].word("NULL") && (cp_column_keyword(t, at) || words.lookup(t[at - 1].start) == .Some(CpWord.Type)) {
+                words.insert(t[at].start, .Keyword)
+            } else if dialect == "redshift" && t[at].word("DEFAULT") && !names_only {
+                let p = ValParser { t, i, dialect, sql: "", lint_extensions: true }
+                if (try val_expr(mut p)).is_ok() {
+                    cp_ddl_expression(t, i, p.i, dialect, mut words)
+                    i = p.i
+                }
+            }
+            continue
+        }
+        if !names_only && cp_constraint_head(t, at, dialect) {
+            i = cp_column_key(t, at, dialect, mut words)
+            continue
+        }
+        if dialect == "flink" && !names_only {
+            i = cp_flink_column(t, at, mut words)
+            continue
+        }
+        if dialect == "athena" && open >= 2 && t[open - 2].word("PARTITIONED") && t[open - 1].word("BY") {
+            if val_at(t, i) == "(" {
+                words.insert(t[at].start, .Function)
+                i = cp_constraint_group(t, i, dialect, mut words)
+                continue
+            }
+            if val_at(t, i) is "," | ")" { words.insert(t[at].start, .Identifier); continue }
+        }
+        if dialect == "clickhouse" && t[at].word("PROJECTION") && (val_at(t, i + 1) is "(" | "INDEX") {
+            words.insert(t[at].start, .Keyword)
+            words.insert(t[i].start, .Identifier)
+            continue
+        }
+        let alias = !names_only && !schema_only && cp_column_alias(t, open, at, dialect)
+        words.insert(t[at].start, if alias { .ColumnAlias } else { .Identifier })
+        if !names_only && dialect_family(dialect) == "databricks" && val_at(t, i) == "." {
+            i = cp_object_name(t, at, .Identifier, mut words)
+        }
+        if !names_only { i = cp_column_type(t, i, dialect, mut words) }
+    }
+}
+
+priv fn cp_constraint_head(t: [Token], at: u64, dialect: str) -> bool {
+    let next = val_at(t, at + 1)
+    match t[at].upper {
+        // ANSI parses a named CHECK as a column named CONSTRAINT whose
+        // declared type precedes the column-level check expression.
+        "CONSTRAINT" => !(dialect == "ansi" && val_at(t, at + 2) == "CHECK"),
+        "LIKE" => !(dialect is "sqlite" | "clickhouse"),
+        "EXCLUDE" => !(dialect is "snowflake" | "sqlite"),
+        "PRIMARY" | "FOREIGN" => next == "KEY",
+        "CHECK" => next is "(" | "NOT",
+        "UNIQUE" => (next is "(" | "KEY" | "INDEX" | "CLUSTERED" | "NONCLUSTERED" | "NULLS") ||
+            (dialect_family(dialect) == "mysql" && ((next is "USING" | "IF") || (val_at(t, at + 2) is "(" | "USING"))),
+        "INDEX" if dialect == "snowflake" => val_at(t, at + 2) == "(",
+        "INDEX" | "KEY" | "FULLTEXT" | "SPATIAL" => dialect_family(dialect) is "mysql" | "mssql",
+        "PERIOD" => next == "FOR",
+        "WATERMARK" => dialect == "flink" && next == "FOR",
+        _ => false,
+    }
+}
+
+priv fn cp_column_key(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    let i = at + 1
+    words.insert(t[at].start, .Keyword)
+    if dialect == "flink" && t[at].word("WATERMARK") { return cp_flink_column(t, at, mut words) }
+    if t[at].word("LIKE") { return cp_object_name(t, i, .Identifier, mut words) }
+    if t[at].word("CONSTRAINT") && i < t.len() && t[i].ident() && !cp_constraint_head(t, i, dialect) {
+        i = cp_object_name(t, i, .Identifier, mut words)
+    }
+    if dialect_family(dialect) == "mssql" && t[at].word("INDEX") &&
+        !(val_at(t, i) is "CLUSTERED" | "NONCLUSTERED") { i = cp_object_name(t, i, .Identifier, mut words) }
+    let mysql = dialect is "mysql" | "mariadb"
+    while i < t.len() && t[i].depth == t[at].depth && t[i].text != "," {
+        if dialect == "clickhouse" && (t[i].upper is "CHECK" | "ASSUME") {
+            // ClickHouse accepts a bare predicate. Its names, literals
+            // and operators are expressions even without parentheses.
+            words.insert(t[i].start, .Keyword)
+            let p = ValParser { t, i: i + 1, sql: "", dialect, lint_extensions: true }
+            if (try val_expr(mut p)).is_ok() && p.i > i + 1 {
+                cp_ddl_expression(t, i + 1, p.i, dialect, mut words)
+                return p.i
+            }
+        }
+        if t[i].text == "(" {
+            let index = !(t[at].upper is "CHECK" | "PERIOD") && !t[i - 1].word("CHECK")
+            return std.num.max(i + 1, cp_constraint_group(t, i, dialect, mut words, index))
+        }
+        if t[i].kind == "word" {
+            let option = mysql && (t[i - 1].word("USING") || (t[i].word("EXISTS") && t[i - 1].word("NOT")))
+            let name = !option && (val_at(t, i + 1) == "(" || (mysql && val_at(t, i + 1) == "USING")) &&
+                !(t[i].upper is "KEY" | "PRIMARY" | "INDEX" |
+                "UNIQUE" | "CHECK" | "CLUSTERED" | "NONCLUSTERED" | "HASH" | "DISTINCT" | "SYSTEM_TIME" | "EXPECT" | "ASSUME")
+            words.insert(t[i].start, if name { .Identifier } else { .Keyword })
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn cp_column_type(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    if val_at(t, start) == "AS" && dialect_family(dialect) == "mssql" {
+        let p = ValParser { t, i: start + 1, sql: "", dialect }
+        if (try val_expr(mut p)).is_ok() {
+            words.insert(t[start].start, .Keyword)
+            cp_ddl_expression(t, start + 1, p.i, dialect, mut words)
+            return p.i
+        }
+    }
+    if start >= t.len() || !t[start].ident() || (t[start].word("IDENTITY") && dialect != "vertica") ||
+        (dialect == "clickhouse" && (t[start].upper is "ALIAS" | "REMOVE" | "TYPE" | "MATERIALIZED" | "TTL")) ||
+        (t[start].upper is "COMMENT" | "SET" | "DROP" | "NOT" |
+        "NULL" | "DEFAULT" | "REFERENCES" | "PRIMARY" | "CHECK" | "UNIQUE" | "COLLATE" |
+        "AS" | "GENERATED" | "RENAME" | "TO" | "UNSET" | "BEFORE" | "AFTER" | "FIRST" | "CONSTRAINT" | "WITH") {
+        return start
+    }
+    let i = cp_declared_type(t, start, dialect, mut words)
+    if i <= start { return start }
+    let family = dialect_family(dialect)
+    if (family == "mysql" || dialect is "doris" | "starrocks") && (t[start].upper is "TIMESTAMP" | "DATETIME") {
+        words.insert(t[start].start, .Keyword)
+        if dialect is "mysql" | "mariadb" { cp_mysql_temporal_default(t, start, i, mut words) }
+    }
+    while family == "mysql" && (val_at(t, i) is "ZEROFILL" | "UNSIGNED" | "SIGNED") {
+        words.insert(t[i].start, .Type)
+        i += 1
+    }
+    if (dialect is "snowflake" | "starrocks" | "doris") && val_at(t, i) == "AS" {
+        let p = ValParser { t, sql: "", dialect, i: i + 1 }
+        if (try val_expr(mut p)).is_ok() {
+            words.insert(t[i].start, .Keyword)
+            cp_ddl_expression(t, i + 1, p.i, dialect, mut words)
+            i = p.i
+            if dialect == "snowflake" && i >= 3 && t[i - 1].word("NULL") && t[i - 2].word("NOT") &&
+                !t[i - 3].word("IS") { words.insert(t[i - 1].start, .Keyword) }
+        }
+    }
+    i
+}
+
+// ADD COLUMN [IF NOT EXISTS] name type and ALTER COLUMN name TYPE type
+// have different name boundaries. Some dialects also allow a list of
+// actions to share one verb, e.g. ADD COLUMN a int, b varchar(10).
+priv fn cp_alter_columns(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let verb = ""
+    let i = start
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].depth != t[0].depth { continue }
+        if dialect == "db2" && (t[at].upper is "ADD" | "DROP") {
+            let after = cp_db2_table_action(t, at, mut words)
+            if after > at { i = after; verb = ""; continue }
+        }
+        if dialect == "redshift" && (at == start || t[at - 1].text == ",") {
+            let after = cp_redshift_table_action(t, at, mut words)
+            if after > at { i = after; verb = ""; continue }
+        }
+        if (dialect is "mysql" | "mariadb") && (at == start || t[at - 1].text == ",") {
+            let after = cp_mysql_table_action(t, at, dialect, mut words)
+            if after > at { i = after; verb = ""; continue }
+        }
+        if t[at].word("NULL") && cp_column_keyword(t, at) { words.insert(t[at].start, .Keyword) }
+        if dialect_family(dialect) == "mssql" && verb == "ALTER" && (t[at].upper is "ADD" | "DROP") &&
+            (val_at(t, i) is "MASKED" | "ROWGUIDCOL" | "PERSISTED" | "NOT" | "SPARSE" | "HIDDEN") {
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+            continue
+        }
+        if dialect == "postgres" && t[at].word("ADD") && (val_at(t, i) is "GENERATED" | "EXCLUDE" | "NOT") {
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+            verb = ""
+            continue
+        }
+        if (dialect is "snowflake" | "mysql" | "mariadb" | "bigquery" | "trino" | "db2" | "vertica" | "postgres" | "duckdb") &&
+            t[at].word("DROP") && (val_at(t, i) is "DEFAULT" | "NOT") &&
+            (verb is "ALTER" | "MODIFY") {
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+            continue
+        }
+        if t[at].word("TYPE") && (verb is "ALTER" | "MODIFY" | "CHANGE") {
+            words.insert(t[at].start, .Keyword)
+            i = cp_column_type(t, i, dialect, mut words)
+            continue
+        }
+        if (dialect is "bigquery" | "redshift" | "trino" | "duckdb") && verb == "RENAME" && t[at].word("TO") {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            continue
+        }
+        if (dialect is "mysql" | "mariadb") && ((verb == "RENAME" && t[at].word("TO")) ||
+            (t[at].word("RENAME") && (val_at(t, i) is "TO" | "AS")) ||
+            ((verb is "ADD" | "MODIFY" | "CHANGE") && t[at].word("AFTER"))) {
+            if t[at].word("RENAME") { i += 1 }
+            cp_mark_words(t[at..i], .Keyword, mut words)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            continue
+        }
+        if t[at].upper is "ADD" | "ALTER" | "MODIFY" | "CHANGE" | "RENAME" | "DROP" | "REPLACE" {
+            verb = t[at].upper.clone()
+        } else if t[at].text != "," || !(verb is "ADD" | "ALTER" | "MODIFY" | "DROP") { continue }
+        if t[at].text == "," && ((val_at(t, i) is "ADD" | "ALTER" | "MODIFY" | "CHANGE" | "RENAME" |
+            "DROP" | "COMMENT" | "ALGORITHM" | "LOCK" | "CONVERT" | "SET" | "UNSET" | "ENGINE") ||
+            ((dialect is "mysql" | "mariadb") && (val_at(t, i) is "CHARACTER" | "CHARSET" | "COLLATE" | "DEFAULT")) ||
+            val_at(t, i + 1) == "=") { continue }
+        if dialect == "snowflake" && ((val_at(t, i) == "DATA" && val_at(t, i + 1) == "METRIC") ||
+            (val_at(t, i) == "STORAGE" && val_at(t, i + 1) == "LIFECYCLE") ||
+            (val_at(t, i) == "ALL" && val_at(t, i + 1) == "ROW") || val_at(t, i) == "EXPECTATION") {
+            verb = ""
+            continue
+        }
+        if dialect == "clickhouse" && (val_at(t, i) is "ALIAS" | "PROJECTION" | "TTL" | "COMMENT" | "PART" | "QUERY") {
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+            if val_at(t, i) == "QUERY" { return }
+            verb = ""
+            continue
+        }
+        if val_at(t, i) is "COLUMN" | "COLUMNS" { i += 1 }
+        else if val_at(t, i) is "INDEX" | "PARTITION" | "PARTITIONS" | "PRIMARY" | "UNIQUE" | "FOREIGN" |
+            "CHECK" | "FULLTEXT" | "SPATIAL" | "CONSTRAINT" | "KEY" | "POLICY" | "PERIOD" | "ROW" | "SEARCH" |
+            "CLUSTERING" | "SYSTEM" | "DISTRIBUTION" | "MASKING" | "STATISTICS" | "TO" | "AS" {
+            verb = ""
+            continue
+        }
+        if val_at(t, i) == "IF" {
+            let exists = if val_at(t, i + 1) == "NOT" { i + 2 } else { i + 1 }
+            if val_at(t, exists) == "EXISTS" { i = exists + 1 }
+        }
+        cp_mark_words(t[at..i], .Keyword, mut words)
+        // In the short form the operation is a table option, not a
+        // keyword. DROP COLUMN and DROP IF EXISTS retain their keywords.
+        if (dialect is "ansi" | "athena") && t[at].word("DROP") &&
+            i == at + 1 && i < t.len() && t[i].ident() { words.insert(t[at].start, .Protected) }
+        if dialect == "flink" && (val_at(t, i) == "PARTITION" ||
+            (verb == "DROP" && val_at(t, i) == "WATERMARK")) {
+            words.insert(t[i].start, .Keyword)
+            verb = ""
+            continue
+        }
+        if val_at(t, i) == "(" {
+            cp_columns(t, i, dialect, verb == "DROP", mut words)
+            continue
+        }
+        if i >= t.len() || !t[i].ident() { continue }
+        if dialect == "flink" && (verb is "ADD" | "MODIFY") {
+            i = cp_flink_column(t, i, mut words)
+            continue
+        }
+        let family = dialect_family(dialect)
+        let name = i
+        let alias = ((dialect is "trino" | "sqlite" | "bigquery") && verb == "ADD") ||
+            ((dialect is "ansi" | "db2" | "athena" || family is "mysql" | "hive") && (verb is "ADD" | "MODIFY")) ||
+            (family == "mssql" && (verb is "ADD" | "ALTER") && i + 1 < t.len() && t[i + 1].ident() &&
+                !(t[i + 1].upper is "AS" | "ADD" | "DROP"))
+        if dialect == "duckdb" && val_at(t, i + 1) == "." {
+            // ALTER can address a nested field. Like expression paths,
+            // reserved field labels after a dot are protected.
+            cp_qualified_word(t, i, dialect, mut words)
+            i = cp_path_end(t, i)
+        } else { i = cp_object_name(t, i, if alias { .ColumnAlias } else { .Identifier }, mut words) }
+        if verb == "CHANGE" && ((dialect_family(dialect) is "mysql" | "databricks" | "hive") || dialect == "athena") &&
+            !(val_at(t, i) is "COMMENT" | "AFTER" | "FIRST") {
+            i = cp_object_name(t, i, if family == "mysql" { .ColumnAlias } else { .Identifier }, mut words)
+        }
+        if (verb is "ADD" | "MODIFY" | "CHANGE") ||
+            (verb == "ALTER" && dialect_family(dialect) == "mssql" && val_at(t, i) != "ADD") {
+            let data_type = i
+            i = cp_column_type(t, i, dialect, mut words)
+            if dialect == "snowflake" && (verb is "ADD" | "MODIFY") && i > data_type &&
+                cp_snow_column_definition(t, data_type, i, verb == "ADD") {
+                words.insert(t[name].start, .ColumnAlias)
+            }
+            if (dialect is "trino" | "athena") && val_at(t, i) == "AFTER" {
+                words.insert(t[i].start, .Keyword)
+                i = cp_object_name(t, i + 1, .Identifier, mut words)
+            }
+        }
+    }
+}

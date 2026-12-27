@@ -3,13 +3,32 @@ namespace flowscope
 // Relative binding powers from sqlparser's default and PostgreSQL dialects.
 // Include operators without a type rule so they still separate their operands.
 priv fn fmt_precedence(op: str, dialect: str) -> u64 {
-    let pg = dialect == "postgres"
+    let pg = dialect_family(dialect) == "postgres"
     match op {
+        "?" if dialect == "clickhouse" => 3,
         "OR" => 5,
         "AND" => 10,
         "IS" | "NOTNULL" => 17,
+        "ISNULL" if pg || (dialect is "sqlite" | "duckdb" | "vertica") => 17,
+        _ if dialect == "duckdb" && val_duck_range_or_pattern(op) => 20,
+        "GLOB" if dialect is "sqlite" | "generic" => 19,
+        "??" if dialect == "generic" => 21,
+        "-|-" if dialect is "generic" | "postgres" => 23,
+        "IREGEXP" if dialect_family(dialect) == "hive" => 19,
+        "REGEXP_LIKE" if dialect == "exasol" => 19,
+        "SOUNDS" if dialect_family(dialect) == "mysql" => 19,
+        "MOD" if dialect_family(dialect) is "mysql" | "oracle" | "teradata" | "exasol" | "clickhouse" => 40,
+        "MULTISET" if dialect == "oracle" => 30,
+        "SUBMULTISET" if dialect == "oracle" => 19,
+        "EQ" | "NE" | "GE" | "GT" | "LE" | "LT" if dialect == "teradata" => 20,
+        _ if dialect == "doris" && val_doris_match(op) => 19,
+        ":>" | "!:>" | "::$" | "::%" | "::?" if dialect == "singlestore" => 50,
         "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" | "MATCH" | "MEMBER" =>
             if pg { 21 } else { 19 },
+        "IN" | "BETWEEN" if dialect_family(dialect) == "databricks" => 19,
+        _ if dialect == "duckdb" && val_duck_other_symbol(op) => 21,
+        _ if dialect == "duckdb" && val_scalar_comparison(op, dialect) => 18,
+        "OPERATOR" if dialect == "postgres" => 23,
         "IN" | "BETWEEN" | "OVERLAPS" | "OPERATOR" => if pg { 21 } else { 20 },
         "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>" | ":=" |
         "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" => 20,
@@ -25,7 +44,7 @@ priv fn fmt_precedence(op: str, dialect: str) -> u64 {
         "XOR" => 24,
         "+" | "-" => 30,
         "||" => if pg { 23 } else if dialect == "oracle" { 30 } else { 40 },
-        "*" | "/" | "%" | "DIV" | "//" => 40,
+        "*" | "/" | "%" | "DIV" | "//" | "**" => 40,
         "AT" => 43,
         "COLLATE" => 44,
         "^@" | "!" => if pg { 23 } else { 50 },
@@ -40,7 +59,7 @@ priv fn fmt_comparison(op: str) -> bool {
 }
 
 priv fn fmt_quantified(tokens: Vec<Token>, i: u64, end: u64, scope: FmtScope, dialect: str) -> bool {
-    if i <= scope.start || !(tokens[i].upper is "ANY" | "ALL" | "SOME") ||
+    if i <= scope.start || !val_quantified_rhs(tokens.view_of()[..end], i, dialect) ||
         !fmt_comparison(tokens[i - 1].upper) { return false }
     !(i >= scope.start + 2 && fmt_argument_start(tokens, i - 2, scope) &&
         fmt_named_argument(tokens, i - 2, end, dialect))

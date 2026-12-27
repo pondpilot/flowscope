@@ -1,0 +1,184 @@
+namespace flowscope
+
+test "layout may join and wrap only complete runs of nested type closers" {
+    for (dialect, sql, wrapped) in [
+        ("bigquery", "CREATE TABLE t (a STRUCT<ids ARRAY<INT64>>)",
+            "CREATE TABLE t (a STRUCT<\n    ids ARRAY<INT64>\n>)"),
+        ("bigquery", "CREATE TABLE FUNCTION f(s TABLE<x ARRAY<INT64>>) RETURNS TABLE<x ARRAY<INT64>> AS SELECT x FROM s",
+            "CREATE TABLE FUNCTION f(s TABLE<x ARRAY<INT64> >) RETURNS TABLE<x ARRAY<INT64>\n> AS SELECT x FROM s"),
+        ("sparksql", "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<INT>>>), n >>> 2",
+            "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<INT>>\n>), n >>> 2"),
+        ("databricks", "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<INT>>>), n >>> 2",
+            "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<INT>\t>>), n >>> 2"),
+        ("hive", "SELECT x::ARRAY<ARRAY<INT>>[i], y::ARRAY<ARRAY<INT>> FROM t",
+            "SELECT x::ARRAY<ARRAY<INT> >[i], y::ARRAY<ARRAY<INT> > FROM t"),
+        ("flink", "CREATE TABLE t (a ROW<x ARRAY<ARRAY<INT>>, y ARRAY<INT>>)",
+            "CREATE TABLE t (a ROW<x ARRAY<ARRAY<INT> >, y ARRAY<INT>\r\n>)"),
+        ("trino", "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<ARRAY<INT>>>>)",
+            "SELECT CAST(x AS ARRAY<ARRAY<ARRAY<ARRAY<INT> >> >)")
+    ] {
+        assert fix_same_tokens(sql, wrapped, dialect)
+        assert fix_same_tokens(wrapped, sql, dialect, true)
+    }
+}
+
+test "layout rejects reinterpreting shifts or changing content around type closers" {
+    for dialect in ["databricks", "sparksql"] {
+        for (before, after) in [
+            ("SELECT x > > y", "SELECT x >> y"),
+            ("SELECT x >> > y", "SELECT x >>> y"),
+            ("SELECT x >>\n> y", "SELECT x >>> y"),
+            ("SELECT x > >> y", "SELECT x >>> y"),
+            ("SELECT array < array < x > > y", "SELECT array < array < x >> y"),
+            ("SELECT array < array < x > > (y)", "SELECT array < array < x >> (y)"),
+            ("SELECT array < array < x > > [2]", "SELECT array < array < x >> [2]"),
+            ("SELECT array < array < x > > 'ice'", "SELECT array < array < x >> 'ice'"),
+            ("SELECT t.array < array < x > > y", "SELECT t.array < array < x >> y"),
+            ("SELECT CAST(x AS ARRAY<INT> >)", "SELECT CAST(x AS ARRAY<INT>>)"),
+            ("SELECT CAST(x AS ARRAY<ARRAY<INT> >)", "SELECT CAST(x AS ARRAY<ARRAY<INT>>>)"),
+            ("SELECT CAST(x AS ARRAY<ARRAY<INT> >)", "SELECT CAST(y AS ARRAY<ARRAY<INT>>)"),
+            ("SELECT CAST(x AS ARRAY<ARRAY<INT> /*keep*/ >)", "SELECT CAST(x AS ARRAY<ARRAY<INT>>)"),
+            ("SELECT CAST(x AS ARRAY<ARRAY<INT> >), 'a > >'", "SELECT CAST(x AS ARRAY<ARRAY<INT>>), 'a >>'"),
+            ("SELECT x::ARRAY<ARRAY<INT>> > y", "SELECT x::ARRAY<ARRAY<INT>>> y"),
+            ("SELECT CAST(x AS ARRAY<ARRAY<INT> >), a >> > b", "SELECT CAST(x AS ARRAY<ARRAY<INT>>), a >>> b")
+        ] {
+            assert !fix_same_tokens(before, after, dialect, true)
+            assert !fix_same_tokens(after, before, dialect)
+        }
+    }
+    assert !fix_same_tokens("SELECT x::ARRAY<ARRAY<INT> >", "SELECT x::ARRAY<ARRAY<INT>>", "generic", true)
+}
+
+test "LT01 fixes sibling expressions alongside parsed array and struct closers" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (dialect, input, expected) in [
+        ("bigquery", "SELECT ARRAY<STRUCT<v INT64> >[STRUCT(1)], a+b", "SELECT ARRAY<STRUCT<v INT64>>[STRUCT(1)], a + b"),
+        ("databricks", "SELECT CAST(arr AS ARRAY<ARRAY<ARRAY<INT> > >), x>>>y",
+            "SELECT CAST(arr AS ARRAY<ARRAY<ARRAY<INT>>>), x >>> y"),
+        ("sparksql", "SELECT CAST(arr AS ARRAY\n    <ARRAY<INT\n  >\n>), x>>2",
+            "SELECT CAST(arr AS ARRAY<ARRAY<INT>>), x >> 2"),
+        ("bigquery", "SELECT CAST(arr AS STRUCT\n    <v ARRAY<INT64\r\n  >\r\n>), a+b",
+            "SELECT CAST(arr AS STRUCT<v ARRAY<INT64>\r\n>), a + b"),
+        ("sparksql", "SELECT CAST(arr AS ARRAY<ARRAY<INT> /* field */ >), a+b",
+            "SELECT CAST(arr AS ARRAY<ARRAY<INT> /* field */ >), a + b"),
+        ("hive", "SELECT CAST(arr AS STRUCT<v: ARRAY<INT> >), a+b",
+            "SELECT CAST(arr AS STRUCT<v: ARRAY<INT>>), a + b")
+    ] {
+        let result = fix_sql("$input FROM t", dialect, config, FixOptions {})
+        assert result.changed && result.sql == "$expected FROM t"
+        assert lint_source(result.sql, dialect, config, .None).is_empty()
+        assert !fix_sql(result.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "LT01 keeps field list line breaks and comparisons independent of inline ARRAY types" {
+    for (dialect, sql) in [
+        ("sparksql", "SELECT x::ARRAY<ARRAY<INT>> > y FROM t"),
+        ("sparksql", "SELECT array < array < x >> (y) FROM t"),
+        ("databricks", "SELECT t.array < array < x >> [2] FROM t"),
+        ("bigquery", "CREATE TABLE t (a STRUCT<\n    ids ARRAY<INT64>\n>)"),
+        ("databricks", "SELECT CAST(arr AS MAP <STRING, ARRAY<INT>\n>) FROM t"),
+        ("flink", "SELECT CAST(arr AS ARRAY <ARRAY <INT>\n>) FROM t")
+    ] {
+        assert lt_test_rule(sql, dialect, .Null, "LINT_LT_001").is_empty()
+    }
+    let fields = "SELECT CAST(x AS STRUCT< id INT64,  `name` STRING>) FROM t"
+    let issues = lt_test_rule(fields, "bigquery", .Null, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Unexpected whitespace before parameter."
+    assert issues[1].message == "Expected only single space before parameter. Found '  '."
+    assert lt_fixed(fields, issues) == "SELECT CAST(x AS STRUCT<id INT64, `name` STRING>) FROM t"
+}
+
+test "BigQuery column options and constructor arguments keep their angle boundaries" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for (before, after) in [
+        ("ALTER TABLE t ADD COLUMN IF NOT EXISTS a STRUCT<\n    b INT64 NOT NULL,\n    c STRING OPTIONS(description='x')\n>",
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS a STRUCT<\n    b INT64 NOT NULL,\n    c STRING OPTIONS (description = 'x')\n>"),
+        ("SELECT n>>2 FROM src;\nCREATE TABLE t (x ARRAY < STRUCT < k INT64 NOT NULL, v STRING OPTIONS(description='y') > >)",
+            "SELECT n >> 2 FROM src;\nCREATE TABLE t (x ARRAY<STRUCT<k INT64 NOT NULL, v STRING OPTIONS (description = 'y')>>)"),
+        ("ALTER TABLE t ALTER COLUMN a SET DATA TYPE ARRAY < STRING NOT NULL OPTIONS(description='x') >",
+            "ALTER TABLE t ALTER COLUMN a SET DATA TYPE ARRAY<STRING NOT NULL OPTIONS (description = 'x')>"),
+        ("SELECT STRUCT < a INT64, b STRING > ( k,v ), STRUCT < a INT64 > ( 1 ) FROM t",
+            "SELECT STRUCT<a INT64, b STRING>(k, v), STRUCT<a INT64>(1) FROM t")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(before, "bigquery", cfg, options).sql == after
+            assert !fix_sql(after, "bigquery", cfg, options).changed
+        }
+        assert lint_source(after, "bigquery", cfg, .None).is_empty()
+    }
+}
+
+test "BigQuery layout validates array constraints only inside a column schema" {
+    let typ = "STRUCT<k ARRAY<INT64 NOT NULL"
+    for (prefix, suffix, valid) in [
+        ("CREATE TABLE t (x ", ")", true),
+        ("ALTER TABLE t ADD COLUMN IF NOT EXISTS y ", "", true),
+        ("ALTER TABLE t ALTER COLUMN x SET DATA TYPE ", "", true),
+        ("SELECT CAST(x AS ", ") FROM t", false),
+        ("SELECT ", "(x) FROM t", false)
+    ] {
+        let tight = "$prefix$typ>>$suffix"
+        let split = "$prefix$typ>\n>$suffix"
+        assert fix_same_tokens(tight, split, "bigquery") == valid
+        assert fix_same_tokens(split, tight, "bigquery", true) == valid
+    }
+    let column = "CREATE TABLE t (x STRUCT<v INT64 OPTIONS (description = "
+    let end = ")>)"
+    assert !fix_same_tokens("$column(n >> 2)$end", "$column(n > > 2)$end", "bigquery")
+}
+
+test "BigQuery field options nest independent comparisons, shifts and array types" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    let start = "CREATE TABLE t (v ARRAY<STRUCT<x STRING OPTIONS (k = "
+    let finish = "), y INT64>>)"
+    let moved = "IF(a\n    > 2, b >> 1, 0)"
+    let input = "${start}IF(a >\n    2, b>>1, 0)$finish"
+    let fixed = "$start$moved$finish"
+    let issues = lt_test_rule(input, "bigquery", cfg, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between naked identifier and raw comparison operator '>'."
+    let typed = "ARRAY<STRUCT<k INT64>>[STRUCT(1), STRUCT(2)]"
+    let loose = "ARRAY < STRUCT < k INT64 > > [STRUCT(1),STRUCT(2)]"
+    let shift = "IF(a > 2, b > > 1, 0)"
+    assert !fix_same_tokens(fixed, "$start$shift$finish", "bigquery")
+    for (before, after) in [(input, fixed), ("$start$loose$finish", "$start$typed$finish")] {
+        assert fix_same_tokens(before, after, "bigquery", true)
+        assert fix_same_tokens(after, before, "bigquery")
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(before, "bigquery", cfg, options).sql == after
+            assert !fix_sql(after, "bigquery", cfg, options).changed
+        }
+        assert lint_source(after, "bigquery", cfg, .None).is_empty()
+    }
+}
+
+test "BigQuery compact empty STRUCT brackets are not inequality operators" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT STRUCT <> ( ), a<>b FROM t", "SELECT STRUCT<>(), a <> b FROM t"),
+        ("SELECT CAST(x AS STRUCT <>) FROM t", "SELECT CAST(x AS STRUCT<>) FROM t"),
+        ("CREATE TABLE t (k STRUCT <>, b ARRAY<STRUCT<>>)", "CREATE TABLE t (k STRUCT<>, b ARRAY<STRUCT<>>)"),
+        ("SELECT ARRAY<STRUCT<>>[STRUCT<>(),STRUCT<>()] FROM t",
+            "SELECT ARRAY<STRUCT<>>[STRUCT<>(), STRUCT<>()] FROM t"),
+        ("SELECT STRUCT < >() FROM t", "SELECT STRUCT< >() FROM t"),
+        ("SELECT STRUCT< /* keep */ >() FROM t", "SELECT STRUCT< /* keep */ >() FROM t"),
+        ("SELECT t.struct<>\n  x FROM t", "SELECT t.struct\n  <> x FROM t")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "bigquery", cfg, options).sql == fixed
+            assert !fix_sql(fixed, "bigquery", cfg, options).changed
+        }
+        assert lint_source(fixed, "bigquery", cfg, .None).is_empty()
+    }
+    assert !fix_same_tokens("SELECT x < > y", "SELECT x <> y", "bigquery", true)
+    let issues = lt_test_rule("SELECT t.struct<>x FROM t", "bigquery", cfg, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between naked identifier all and raw comparison operator '<'."
+    let path = "SELECT t.date [1], t.select [1] FROM t"
+    lt_check_reflow(path, "SELECT t.date[1], t.select[1] FROM t", "bigquery", cfg, "LINT_LT_001")
+}

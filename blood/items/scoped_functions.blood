@@ -1,0 +1,31 @@
+namespace flowscope
+
+// Trino's inline functions are visible to later declarations and the
+// following query. Parse complete declarations so a comma within a body
+// cannot expose a parameter as a sibling function or hide the main query.
+priv fn items_inline_functions(
+    sql: str, t: Vec<Token>, before: u64, prefix: str, call: bool,
+) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    let p = ValParser { t: t.view_of(), i: 1, sql, dialect: "trino" }
+    if val_trino_session(p) {
+        if (try val_cte_item(mut p, false)).is_err() || !val_take(mut p, "WITH") { return [] }
+    }
+    while p.i + 2 < before && val_inline_function(p) {
+        let name = p.i + 1
+        if (try val_trino_function(mut p)).is_err() || p.i >= before { break }
+        let label = unquote(t[name].text)
+        if !label.is_empty() && !label.contains(".") && upper(label).starts_with(prefix) {
+            let close = matching_paren(t, name + 1)
+            let spelling = t[name].text
+            items.push(CompletionItem {
+                label, kind: "function", category: "function", clause_specific: true,
+                score: if call { 600 } else { 100 },
+                insert_text: if call { spelling.clone() } else { "$spelling(" },
+                detail: .Some(format_sql(t, name, close + 1, "trino")),
+            })
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    move items
+}

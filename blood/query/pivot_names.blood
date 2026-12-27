@@ -1,0 +1,124 @@
+namespace flowscope
+
+// Canonicalize only simple literal values. A computed expression, a
+// decimal coerced to another scale or a cast needs the database's type
+// resolution before its displayed value can be known.
+priv fn query_pivot_literal(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<(str, str)> {
+    let first = start
+    let last = end
+    while first + 2 < last && t[first].text == "(" && matching_paren(t, first) == last - 1 {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return .None }
+    if first + 1 == last {
+        if t[first].word("NULL") { return .Some(("null", "NULL")) }
+        if t[first].upper is "TRUE" | "FALSE" { return .Some(("boolean", lower(t[first].text))) }
+        if fmt_plain_string(t[first]) {
+            if dialect == "sparksql" && (!t[first].text.starts_with("'") || t[first].text.contains("\\")) { return .None }
+            let value = projection_alias_name(t[first], dialect)
+            return .Some(("string", if dialect == "duckdb" && value.is_empty() { "''" } else { move value }))
+        }
+    }
+    let negative = t[first].text == "-"
+    if negative || t[first].text == "+" { first += 1 }
+    if first + 1 != last || t[first].kind != "number" { return .None }
+    let digits = t[first].text.replace("_", "")
+    let raw = if negative { "-$digits" } else { move digits }
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    let .Some(value) = parsed else { return .None }
+    .Some(("integer", "$value"))
+}
+
+// Spark prints an unaliased multi-key value as a struct. An explicit
+// label takes precedence, including a literal IDENTIFIER clause.
+priv fn query_spark_pivot_tuple(t: Vec<Token>, first: u64, end: u64) -> Option<str> {
+    if first + 4 >= end || t[first].text != "(" || matching_paren(t, first) != end - 1 { return .None }
+    let fields: Vec<str> = []
+    for (a, b) in dml_list(t, first + 1, end - 1) {
+        let .Some((ty, label)) = query_pivot_literal(t, a, b, "sparksql") else { return .None }
+        if ty == "null" { return .None }
+        fields.push(move label)
+    }
+    if fields.len() < 2 { return .None }
+    let contents = std.text.join(fields, ", ")
+    .Some("{$contents}")
+}
+
+// A VALUES subquery supplies distinct non-null labels in input order.
+// Mixed literal types and clauses such as LIMIT can change the sequence,
+// so keep those dynamic along with other data-dependent queries.
+priv fn query_duck_pivot_labels(t: Vec<Token>, start: u64, end: u64) -> Option<Vec<str>> {
+    if start + 3 >= end || !t[start].word("VALUES") { return .None }
+    let labels: Vec<str> = []
+    let seen: Set<str> = []
+    let kind = ""
+    let i = start + 1
+    while i < end {
+        if t[i].text != "(" { return .None }
+        let close = matching_paren(t, i)
+        if close >= end || close <= i + 1 { return .None }
+        let stop = if t[close - 1].text == "," { close - 1 } else { close }
+        let .Some((ty, value)) = query_pivot_literal(t, i + 1, stop, "duckdb") else { return .None }
+        if ty != "null" {
+            if !kind.is_empty() && kind != ty { return .None }
+            kind = move ty
+            if seen.insert(value.clone()) { labels.push(move value) }
+        }
+        i = close + 1
+        if i < end && t[i].text != "," { return .None }
+        i += 1
+    }
+    .Some(move labels)
+}
+
+// DuckDB disambiguates complete output names after appending the
+// measure alias. Grouping keys reserve their names first.
+priv fn query_duck_pivot_output(move label: str, mut used: Map<str, u64>) -> str {
+    let key = lower(label)
+    if used.lookup(key) is .Some(count) {
+        let n = count + 1
+        while used.contains("${key}_$n") { n += 1 }
+        used.insert(key.clone(), n)
+        label.push("_$n")
+        key.push("_$n")
+    }
+    used.insert(move key, 0)
+    // Generated labels such as the two quotes denoting an empty string
+    // are column data. Protect them from identifier quote removal.
+    if schema_quoted(label) { return "\"$label\"" }
+    move label
+}
+
+// BigQuery derives default labels from the value's type. Only statically
+// recognizable numbers and DATE literals use these naming rules.
+priv fn query_bigquery_pivot_name(t: Vec<Token>, start: u64, end: u64, prefixed: bool) -> Option<str> {
+    let first = start
+    let last = end
+    while first < last && t[first].text == "(" && matching_paren(t, first) + 1 == last {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return .None }
+    let prefix = if prefixed { "" } else { "_" }
+    if first + 1 == last && t[first].kind == "number" {
+        return .Some("$prefix${t[first].text.replace(".", "_point_")}")
+    }
+    if first + 2 == last && t[first].text == "-" && t[first + 1].kind == "number" {
+        return .Some("minus_${t[first + 1].text.replace(".", "_point_")}")
+    }
+    let literal = if first + 2 == last && t[first].word("DATE") { first + 1 }
+        else if first + 6 == last && t[first].word("CAST") && t[first + 1].text == "(" &&
+            t[first + 3].word("AS") && t[first + 4].word("DATE") { first + 2 }
+        else { return .None }
+    if t[literal].kind != "string" { return .None }
+    let parts = unquote(t[literal].text).split("-")
+    if parts.len() != 3 { return .None }
+    let year = std.num.parse_u64(parts[0]) ?? 0
+    let month = std.num.parse_u64(parts[1]) ?? 0
+    let day = std.num.parse_u64(parts[2]) ?? 0
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let mm = if month < 10 { "0$month" } else { "$month" }
+    let dd = if day < 10 { "0$day" } else { "$day" }
+    .Some("$prefix${year}_${mm}_$dd")
+}

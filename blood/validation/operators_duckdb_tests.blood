@@ -1,0 +1,224 @@
+namespace flowscope
+
+test "DuckDB symbols stop at comments, parameters and trailing arithmetic signs" {
+    for op in ["+*", "*++++++++*", "@*", "!~~~", "!~~*", "!=", "!=-", "||-", "<->", "->>", "=>", "~~~", "//"] {
+        for gap in ["", "/*é*/", "-- kept\n"] {
+            let sql = "x $op$gap y"
+            let tokens = lex(sql, "duckdb")
+            // In !=--- the first minus already starts the comment.
+            let expected = if op.ends_with("-") && gap.starts_with("--") { op[..op.len() - 1] } else { op }
+            assert tokens.len() == 3 && tokens[1].text == expected && tokens[1].kind == "operator"
+            assert tokens[1].start == 2 && tokens[1].end == 2 + expected.len()
+            assert tokens[2].text == "y" && tokens[2].end == sql.len()
+        }
+    }
+    for (text, first, last) in [("<=-", "<=", "-"), ("<-", "<", "-"), ("*+", "*", "+"),
+        ("@?2", "@", "?2"), ("#-", "#", "-"), ("#>", "#", ">")] {
+        let tokens = lex(text, "duckdb")
+        assert tokens.len() == 2 && tokens[0].text == first && tokens[1].text == last
+    }
+    for sql in ["SELECT x|/**/* FROM t", "SELECT x|/* nested /* a */ */y FROM t",
+        "SELECT #-- kept\n3 FROM t", "SELECT x//**/2 FROM t"] {
+        let native = parse_sql_with_dialect(sql, "duckdb")?
+        let lint = parse_sql_input(sql, "duckdb", true)?
+        assert native == lint && native.len() == 1
+    }
+    for sql in ["SELECT x|/*", "SELECT |/* unterminated", "SELECT x #-- kept\n3 FROM t"] {
+        assert (try parse_sql_input(sql, "duckdb", true)).is_err()
+    }
+    assert lex("#>", "postgres").len() == 1
+    assert lex("+*", "generic").len() == 2
+    assert lex("~~", "sqlite").len() == 2
+    assert fix_same_tokens("SELECT x<=-1", "SELECT x <= -1", "duckdb", true)
+    assert !fix_same_tokens("SELECT x!=-1", "SELECT x != -1", "duckdb", true)
+    assert !fix_same_tokens("SELECT x*=y", "SELECT x * = y", "duckdb", true)
+}
+
+test "DuckDB scans long operators as one token while separate unary signs share the depth limit" {
+    let signs = "+".repeat(8192)
+    let sql = "SELECT x *$signs* y FROM t"
+    let tokens = lex(sql, "duckdb")
+    assert tokens.len() == 6 && tokens[2].text == "*$signs*"
+    assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+    assert parse_sql_input(sql, "duckdb", true)?.len() == 1
+    let tail = lex("<=$signs", "duckdb")
+    assert tail.len() == 8193 && tail[0].text == "<=" && tail[8192].text == "+"
+    let repeated = "SELECT $signs 1"
+    for lint in [false, true] {
+        let .Err(failure) = try parse_sql_input(repeated, "duckdb", lint) else { fail NotFound {} }
+        assert failure.message.contains("recursion limit exceeded")
+    }
+}
+
+test "DuckDB distinguishes symbolic expressions, qualified operators and postfix factorial" {
+    // The arrow example comes from DuckDB's lambda_scope_deprecated.test.
+    for sql in [
+        "SELECT list_reduce([1,2,3,4], x *++++++++* y -> x - y) AS l",
+        "SELECT a +* b, a !~~~ b, x @* 2, x !=-1, x <- y, x <=-1, !t.x, x ! result FROM t",
+        "SELECT x OPERATOR(main.=>) y, OPERATOR(db.main.+) 2, OPERATOR(?) AS v FROM t",
+        "SELECT 1||'x', 4 // 2, 3**2, 'abc' ^@ 'a', [1] <-> [2], x ~~~ 'id*' FROM t",
+        "SELECT t.*+1, t.*/* kept */=2, x @@-- keep\n y FROM t",
+        "SELECT x+*0.25 AS n, 1e-2*-3 AS f, 0x41, x! label FROM t",
+        "CREATE TABLE t(x INT, y INT, z AS (x *++++++++* y), CHECK (x !~~~ y))",
+        "SELECT x ! [i].a, x ! .field, x ! .f(y), x ! ! [1] FROM t",
+    ] { check_val_accept(sql, "duckdb") }
+    for expr in [
+        "(x ! y)", "(x *++++++++*)", "x !~~~ 'a' ESCAPE '!'", "x @* ANY (SELECT y FROM t)",
+        "(+*)", "(~~ x)", "(-> x)", "x OPERATOR(main.?) y", "x OPERATOR(db.main.+) y",
+        "x OPERATOR(+ -) y", "OPERATOR(left.+) 2", "OPERATOR(main.?)", "x ! . *", "1 +*",
+    ] { assert (try parse_sql_with_dialect("SELECT $expr FROM t", "duckdb")).is_err() }
+}
+
+test "DuckDB field qualifiers and predicate suffixes require the right receiver" {
+    for sql in [
+        "SELECT x::INT.field, x::STRUCT(a INT).a, x::s.ty, s.\"field\", t.left FROM t",
+        "SELECT x.'b'.name, x.y.'b'.name, x.'b'.name.f(), x.'b'.i[1] FROM t",
+        "SELECT x IN (1,2)::BOOL, x IN (1) LIKE y, x IN ys + 1, x IN () + 2 FROM t",
+        "SELECT x NOT IN (SELECT k FROM u) IS FALSE, (x IN (1)) + z FROM t",
+        "SELECT (x IN (1)) OPERATOR(+) y, x IN xs OPERATOR(+) y, x IN () OPERATOR(+) y FROM t",
+    ] { check_val_accept(sql, "duckdb") }
+    for expr in [
+        "t.?", "t.'field'", "t. 2", r"t.$1", "t.(x).y", "CAST(x AS INT.field)", "(s).*",
+        "t.'b'.f()", "t.'b'.'c'.x", "t.y.z.'b'.x", "(t).'b'.x", "t.E'b'.x", "t.'b'.*",
+        "x IN (y) + z", "x NOT IN (1,2)::BOOL !", "x IN (SELECT y FROM u) @* z",
+        "x IN (y) COLLATE nocase", "x NOT IN (y) -> 2",
+        "x IN (y) OPERATOR(+) 2", "x NOT IN (SELECT v FROM u)::INT OPERATOR(main.+) 2",
+    ] { assert (try parse_sql_with_dialect("SELECT $expr FROM t", "duckdb")).is_err() }
+    for sql in ["CREATE TABLE t(x INT.field)", "CREATE TABLE t(x INT, y AS (x.'b'.name))"] {
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+    }
+}
+
+test "DuckDB MAP keys distinguish a colon separator from a typed placeholder without leaking state" {
+    for sql in [
+        "SELECT MAP {'key' || i: val, a = b: 2}, MAP {a @@ b: c} FROM t",
+        "SELECT MAP {date:v, x+int:1, text:2, x ! [i]:v}, MAP {t.date:v} FROM t",
+        "SELECT MAP {x + date:MAP {text:k}, MAP {int:y}:v}, DATE :arg FROM t",
+        "SELECT MAP {(SELECT DATE :arg):v, f(DATE :arg):v}, DATE :arg FROM t",
+        "CREATE TABLE t(x INT, y AS (MAP {x + date:v}))",
+    ] { check_val_accept(sql, "duckdb") }
+    for sql in ["MAP {date:}", "MAP {x || : 1}", "MAP {k || y 1}", "MAP {date:1}", "MAP {date:MAP {text:v}}"] {
+        let p = ValParser { sql, t: lex(sql, "duckdb"), dialect: "duckdb", i: 1, duck_map_key_depth: 4 }
+        assert (try val_dictionary(mut p, true)).is_ok() == (sql is "MAP {date:1}" | "MAP {date:MAP {text:v}}")
+        assert p.duck_map_key_depth == 4
+    }
+    assert (try parse_sql_with_dialect("SELECT MAP {x + date:}", "duckdb")).is_err()
+}
+
+test "DuckDB split parameter and column positions retain their source bytes and integer limits" {
+    for sql in [
+        "SELECT $$ name, $$ SELECT, $$ /*c*/ \"value\" AS label FROM t",
+        "SELECT ? 1, ? /*note*/ 4, $$ 2, # 3, x @? 2, DATE @? 4::INT FROM t",
+        "SELECT ? 9_223_372_036_854_775_807 AS p, # 9223372036854775807 FROM t",
+        "SELECT ? 1, $$ 2, # 3, x FROM t AS src WHERE x > ? 4",
+        "SELECT * FROM t WHERE x = $$ /*c*/ select AND y = $$ \"name\"",
+    ] {
+        for lint in [false, true] {
+            let parsed = parse_sql_input(sql, "duckdb", lint)?
+            assert parsed.len() == 1
+            for t in parsed[0].tokens { assert t.text == sql[t.start..t.end] }
+        }
+    }
+    let split = lex("$$ /*é*/ from AS c", "duckdb")
+    assert split.len() == 4 && val_duck_named_marker(split, 0) && split[1].word("FROM")
+    assert !val_duck_named_marker(lex(r"$name AS c", "duckdb"), 0)
+    for expr in [
+        r"$", r"$ 'name'", "? 0", "? /*c*/ 1.5", r"$ 1e1", r"$ 9223372036854775808",
+        "# 9223372036854775808", "# 0", "x @? 0", "? 2 3",
+    ] {
+        for lint in [false, true] {
+            assert (try parse_sql_input("SELECT $expr", "duckdb", lint)).is_err()
+        }
+    }
+}
+
+test "DuckDB retries native-only operators per statement and keeps physical lint boundaries" {
+    let first = "SELECT t.*=1 FROM t"
+    let middle = "SELECT 'λ', f(x *= y) AS n /* tail */"
+    let last = "SELECT 0x41"
+    let sql = ";;$first; /*🚀*/ $middle;; $last;"
+    assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+    let parsed = parse_sql_input(sql, "duckdb", true)?
+    assert parsed.len() == 3
+    let sources = [first, middle, last]
+    for i in 0..sources.len() {
+        let expected = sources[i]
+        let span = parsed[i].span
+        assert sql[span.start..span.end] == expected && parsed[i].kind == "SELECT"
+        for token in parsed[i].tokens { assert sql[token.start..token.end] == token.text }
+    }
+    assert parsed[0].tokens[3].text == "*" && parsed[0].tokens[4].text == "="
+    assert parsed[1].tokens[6].text == "*=" && parsed[1].tokens[6].depth == 1
+    assert parsed[2].tokens.len() == 2 && parsed[2].tokens[1].text == "0x41"
+    let doc = lint_prepare(sql, "duckdb", .Null, statement_spans(sql, "duckdb"), false)
+    assert doc.provenance.parser_fallback
+    assert !doc.input.tokens.any { t => t.text == "*=" }
+    let .Some(recovered) = doc.recovered else { fail NotFound {} }
+    assert (recovered.tokens.filter { t => t.text == "*=" }).len() == 1
+    for t in recovered.tokens { assert t.text == sql[t.start..t.end] }
+    assert recovered.tokens.any { t => t.text == "0x41" }
+    for op in ["!==", "*==", "*>=", "*="] {
+        let statement = "SELECT x $op y AS a FROM t"
+        let result = parse_sql_input(statement, "duckdb", true)?
+        assert result.len() == 1 && result[0].tokens[2].text == op
+        assert !parser_fallback_used(statement, lex(statement, "duckdb"), "duckdb")
+    }
+}
+
+test "DuckDB operator retries retain the original error and discard stale ranges" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "SELECT 'λ'; SELECT x *= ; SELECT 3",
+        "SELECT t.*=1 FROM t; SELECT x *= y; SELECT (",
+        "SELECT x *= y /* unfinished",
+        "SELECT x * = y FROM t",
+        "SELECT x * /*keep*/ = y FROM t",
+        "SELECT x *= y; SELECT FROM t",
+    ] {
+        let split = lex_tokens(sql, "duckdb", .LintDocument, { _ => () })
+        let .Err(primary) = try val_parse_attempt(sql, split, "duckdb", mut ranges) else { fail NotFound {} }
+        let .Err(error) = try val_parse_ranges_with_dialect(sql, split, "duckdb", mut ranges, true)
+            else { fail NotFound {} }
+        assert ranges.is_empty() && error.text == primary.text && error.offset == primary.offset
+    }
+    let open = "(".repeat(55)
+    let close = ")".repeat(55)
+    let nested = "SELECT x *= ${open}1$close"
+    assert (try parse_sql_input(nested, "duckdb", true)).is_err()
+}
+
+test "DuckDB operator recovery keeps templated source and later literal edits distinct" {
+    let config = lint_test_selection("LINT_CV_004")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for prefix in ["SELECT 'λ', x {{ '*=' }} y, ", "SELECT '🚀', x *{{ '=' }} y, "] {
+        let sql = "${prefix}COUNT(1) FROM t"
+        let issues = lint_source(sql, "duckdb", config, template)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_004"
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 8 })
+        for unsafe in [false, true] {
+            let fixed = fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: unsafe }, template)
+            assert fixed.sql == "${prefix}COUNT(*) FROM t"
+            assert lint_source(fixed.sql, "duckdb", config, template).is_empty()
+        }
+    }
+}
+
+test "DuckDB batches keep native operator and lint-only grammars on independent statements" {
+    let native = "SELECT x *= y AS amount FROM t"
+    for extension in ["SELECT x MINUS SELECT y", "SELECT (s).* FROM t", "SELECT sum(x IGNORE NULLS) FROM t",
+        "ALTER TABLE s.t RENAME TO s.u"] {
+        assert (try parse_sql_with_dialect(extension, "duckdb")).is_err()
+        let sql = "$extension;; $native; $extension; $native"
+        let parsed = parse_sql_input(sql, "duckdb", true)?
+        assert parsed.len() == 4
+        for i in 0..parsed.len() {
+            let span = parsed[i].span
+            let expected = if i % 2 == 0 { extension } else { native }
+            assert sql[span.start..span.end] == expected
+            if i % 2 == 1 { assert parsed[i].tokens[2].text == "*=" }
+        }
+        for invalid in ["$sql; SELECT x *=", "SELECT * FROM; $sql", "$extension; SELECT x *= y +; $native"] {
+            assert (try parse_sql_input(invalid, "duckdb", true)).is_err()
+        }
+    }
+}

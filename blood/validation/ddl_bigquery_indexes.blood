@@ -1,0 +1,119 @@
+namespace flowscope
+
+// SEARCH, VECTOR and AI indexes are scoped to the table following ON.
+// Their column paths may have nested fields, unlike an ALTER COLUMN name.
+priv fn val_bigquery_index_target(mut p: ValParser, create: bool) fails { ValError } {
+    p.i += 2
+    if create { val_if_not_exists(mut p) }
+    else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_bigquery_path(mut p)?
+    val_need(mut p, "ON")?
+    if create { val_bigquery_object_path(mut p)? }
+    else { val_bigquery_path(mut p)? }
+}
+
+priv fn val_bigquery_index_columns(mut p: ValParser, options: bool) fails { ValError } {
+    loop {
+        val_bigquery_path(mut p)?
+        if options && val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Ordinary GoogleSQL indexes admit ordering expressions rather than
+// the column paths required by Cloud search, vector and AI indexes.
+priv fn val_bigquery_index_terms(mut p: ValParser) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        if val_take(mut p, "COLLATE") { val_bigquery_text_or_parameter(mut p)? }
+        val_order_options(mut p)
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_index_source(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_bigquery_path(mut p)?
+    val_need(mut p, "ON")?
+    val_bigquery_object_path(mut p)?
+    val_bigquery_alias(mut p)?
+    while val_matches(p, "UNNEST") {
+        val_bigquery_unnest(mut p)?
+        val_bigquery_alias(mut p)?
+        if val_pair(mut p, "WITH", "OFFSET") { val_bigquery_alias(mut p)? }
+    }
+}
+
+priv fn val_bigquery_create_index(mut p: ValParser) fails { ValError } {
+    let search = val_matches(p, "SEARCH")
+    let vector = val_matches(p, "VECTOR")
+    let ordinary = val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX")
+    if ordinary { val_bigquery_index_source(mut p)? }
+    else { val_bigquery_index_target(mut p, true)? }
+    val_need(mut p, "(")?
+    if (search || ordinary) && val_pair(mut p, "ALL", "COLUMNS") {
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "COLUMN")?
+            val_need(mut p, "OPTIONS")?
+            val_need(mut p, "(")?
+            if ordinary { val_bigquery_index_terms(mut p)? }
+            else { val_bigquery_index_columns(mut p, true)? }
+        }
+        val_need(mut p, ")")?
+    } else if !search && !vector && val_pair(mut p, "AUTO", "COLUMNS") {
+        val_need(mut p, ")")?
+    } else if ordinary { val_bigquery_index_terms(mut p)? }
+    else { val_bigquery_index_columns(mut p, search)? }
+    if ordinary {
+        if val_take(mut p, "STORING") { val_ddl_exprs(mut p)? }
+        if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
+        if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        return
+    }
+    if vector {
+        if val_take(mut p, "STORING") {
+            val_need(mut p, "(")?
+            val_bigquery_index_columns(mut p, false)?
+        }
+        if val_pair(mut p, "PARTITION", "BY") { val_expr(mut p)? }
+    } else if !search && val_pair(mut p, "WITH", "CONNECTION") {
+        val_bigquery_connection(mut p)?
+    }
+    if vector || val_matches(p, "OPTIONS") {
+        val_need(mut p, "OPTIONS")?
+        val_sql_options(mut p, false)?
+    }
+}
+
+priv fn val_bigquery_alter_index(mut p: ValParser) fails { ValError } {
+    let vector = val_matches(p, "VECTOR")
+    val_bigquery_index_target(mut p, false)?
+    if vector { val_need(mut p, "REBUILD")?; return }
+    loop {
+        if val_take(mut p, "REBUILD") { return }
+        if val_take(mut p, "ADD") {
+            val_need(mut p, "COLUMN")?
+            val_if_not_exists(mut p)
+            val_bigquery_identifier(mut p)?
+            if val_take(mut p, "OPTIONS") { val_sql_options(mut p, false)? }
+        } else if val_take(mut p, "DROP") {
+            val_need(mut p, "COLUMN")?
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_bigquery_identifier(mut p)?
+        } else {
+            if val_take(mut p, "ALTER") {
+                val_need(mut p, "COLUMN")?
+                let _ = val_pair(mut p, "IF", "EXISTS")
+                val_bigquery_identifier(mut p)?
+            }
+            val_need(mut p, "SET")?
+            val_need(mut p, "OPTIONS")?
+            val_sql_options(mut p, false)?
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}

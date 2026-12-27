@@ -1,0 +1,13 @@
+namespace flowscope
+
+test "ClickHouse scalar EXPLAIN keeps query columns out of the outer expression" {
+    check_val_accept("SELECT (EXPLAIN AST SELECT x FROM src) AS plan", "clickhouse")
+    check_val_accept("SELECT coalesce((EXPLAIN SELECT 1), x) FROM t", "clickhouse")
+    check_val_accept("SELECT (explain + 1) FROM t", "clickhouse")
+    assert expr_test_refs("(EXPLAIN AST SELECT x FROM src)", "clickhouse").is_empty()
+    assert expr_test_refs("(explain)", "clickhouse") == ["explain"]
+    for sql in ["SELECT (EXPLAIN PIPELINE)", "SELECT (EXPLAIN AST SELECT)",
+        "SELECT (EXPLAIN SYNTAX SELECT 1 FORMAT JSON)", "SELECT f(EXPLAIN AST SELECT 1)"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+}

@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "T-SQL expression slots require ODBC syntax, scalar values and complete subqueries" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SELECT {D '2025-01-01'}, {ts N'2025-01-01 01:00'}, {guid 'a'}, {t '12:10'}",
+            "SELECT {FN CURRENT_TIME}, {fn current_timestamp(2)}, {fn CURRENT_DATE()}, {fn user()}",
+            "SELECT {fn LEFT(x,1)}, {fn truncate(t.x, 2)}, {fn CONVERT(t.y, SQL_INTEGER)} FROM t",
+            "SELECT {fn extract([year] FROM hire_date)}, {fn length(value)} FROM employees",
+            "SELECT PARSE(t.x AS decimal(10, 2) USING t.culture), TRY_PARSE(x AS date) FROM t",
+            "SELECT [parse](x), dbo.parse(x, y), dbo.f(DEFAULT, t.k, DEFAULT) FROM t",
+            "SELECT t::a, t2::f(), dbo.[type 1]::[Property], [funcType]::f(DEFAULT, 1, @3 + t::Pi)",
+            "SELECT @a.[f1](c1, c2), a.b.c.d.f().g.h.k(1, 2, DEFAULT).l",
+            "SELECT x FROM t WHERE x LIKE 'a%' {ESCAPE t.escape_char} AND x NOT LIKE b ESCAPE concat(a,b)",
+            "SELECT 1 WHERE x IS NOT DISTINCT FROM ALL (SELECT a FROM t UNION SELECT b FROM u)",
+            "SELECT 1 WHERE x <> SOME ((SELECT a FROM t) UNION SELECT b FROM u)",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT {d 1}", "SELECT {d @v}", "SELECT {date '01-01-2025'}", "SELECT {fn [foo](x)}",
+            "SELECT {fn convert(x, [int])}", "SELECT {fn insert()}", "SELECT {fn truncate(x)}",
+            "SELECT {fn current_date(1)}", "SELECT {fn extract(year)}", "SELECT {fn f(a=b)}",
+            "SELECT TRY_PARSE(x, y)", "SELECT PARSE()", "SELECT PARSE(a=b AS int)",
+            "SELECT PARSE(x AS datetime USING)", "SELECT dbo.f(DEFAULT + 1)",
+            "SELECT 1 WHERE a LIKE b {ESCAPE }", "SELECT 1 WHERE a NOT LIKE b ESCAPE 1=1",
+            "SELECT 1 WHERE a IS DISTINCT FROM ANY (1)", "SELECT 1 WHERE a <> ALL (1,2)",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "Fabric AI routines enforce their arity and error policy on unqualified calls" {
+    for call in [
+        "AI_CLASSIFY(t.body, a, b DEFAULT N'other' ON ERROR)", "AI_TRANSLATE(t.body, 'en' NULL ON ERROR)",
+        "AI_EXTRACT(t.body, 'key' ERROR ON ERROR)", "AI_GENERATE_RESPONSE(prompt, model)",
+        "AI_FIX_GRAMMAR(body)", "AI_SUMMARIZE(body)", "AI_ANALYZE_SENTIMENT(body)",
+        "dbo.AI_TRANSLATE(x)", "[AI_EXTRACT](x)",
+    ] { check_val_accept("SELECT $call FROM t", "fabric") }
+    for call in [
+        "AI_CLASSIFY(x)", "AI_EXTRACT()", "AI_SUMMARIZE(a,b)", "AI_TRANSLATE(a,b,c)",
+        "AI_GENERATE_RESPONSE(a,b,c)", "AI_ANALYZE_SENTIMENT(x DEFAULT 0 ON ERROR)",
+        "AI_FIX_GRAMMAR(body ERROR ON EMPTY)", "AI_TRANSLATE(a, b NULL ON ERROR ERROR ON ERROR)",
+    ] { assert (try parse_sql_with_dialect("SELECT $call FROM t", "fabric")).is_err() }
+    check_val_accept("SELECT AI_TRANSLATE(a,b,c), AI_EXTRACT(x)", "mssql")
+    assert (try parse_sql_with_dialect("SELECT AI_TRANSLATE(a,b ERROR ON ERROR)", "mssql")).is_err()
+}
+
+test "T-SQL column paths and routines permit missing schema components" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SELECT .t.c, ..t.c, db..t.v, a..b..c.d FROM db..t ORDER BY db..t.v",
+            "SELECT .f(x), ..f(x), db..f(x), a..b..f(x)",
+            "SELECT [udt]::t1.f(a), [udt]::point.value.calc(b)",
+            "UPDATE t1 SET a.b.c.d.e = 100 - [udt]::t1.f()",
+            r"SELECT t.$node_id, .t.$edge_id, db..t.$action FROM db..t",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT .x", "SELECT t..x", "SELECT a..b..x", "SELECT .t.@x",
+            r"SELECT t.$unknown", r"SELECT .a.b.c.d.$node_id", "SELECT a.b.c.d.IDENTITYCOL",
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+priv fn mssql_scalar_complete(sql: str, dialect: str) -> bool {
+    let tokens = lex(sql, dialect)
+    let p = ValParser { t: tokens.view_of(), sql, dialect }
+    (try val_mssql_scalar(mut p)).is_ok() && p.i == tokens.len()
+}
+
+test "T-SQL scalar slots distinguish predicates from nested query conditions" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "1", "@v", "(a + b) * 2", "((SELECT 1 WHERE x=1))", "CASE WHEN a=1 THEN x ELSE y END",
+            "IIF(t.a = t.b, 0, 1)", "(p.v).ToString()", "match(x)", "(SELECT 1) + 2",
+        ] { assert mssql_scalar_complete(sql, dialect) }
+        for sql in [
+            "a=1", "@x=1", "(a=1)", "a + (x=y)", "-(x=y)", "a NOT IN (1)", "a IS NOT NULL",
+            "NOT (a=b)", "EXISTS (SELECT 1)", "CONTAINS(x,'abc')", "FREETEXT(t.x, 'y')",
+        ] { assert !mssql_scalar_complete(sql, dialect) }
+        check_val_accept("SELECT x MATCH FROM t", dialect)
+    }
+}

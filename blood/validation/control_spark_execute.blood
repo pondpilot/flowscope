@@ -1,0 +1,63 @@
+namespace flowscope
+
+priv fn val_spark_result_targets(mut p: ValParser) fails { ValError } {
+    if p.dialect == "databricks" { val_ddl_name_list(mut p)?; return }
+    val_spark_static_name(mut p)?
+    while val_take(mut p, ",") { val_spark_static_name(mut p)? }
+}
+
+// USING can wrap a list of named expressions or start with a scalar
+// subquery. A comma or alias outside the group belongs to the list.
+priv fn val_spark_using(mut p: ValParser, execute: bool) fails { ValError } {
+    let aliases: Set<str> = []
+    let query = val_query_statement(val_next(p), p.dialect) && !val_next_is(p, "(") &&
+        !(val_at(p.t, p.i + 2) is ")" | "," | "AS")
+    let grouped = !query && (val_after_group(p) is "" | ";") && val_take(mut p, "(")
+    loop {
+        val_expr(mut p)?
+        if p.dialect == "databricks" {
+            if val_take(mut p, "AS") || val_kind(p, "word") || val_kind(p, "quoted") { val_ident(mut p)? }
+        } else if !(val_key(p) is "" | ";" | "," | ")") {
+            // AS itself can be the implicit alias at a list boundary.
+            if val_matches(p, "AS") && !(val_next(p) is "" | ";" | "," | ")") { p.i += 1 }
+            if val_matches(p, "(") { val_spark_identifier_list(mut p)? }
+            else {
+                let name = p.i
+                val_spark_static_identifier(mut p)?
+                if execute && !aliases.insert(val_spark_identifier_text(p.t, name)) {
+                    fail ValError { text: "Duplicate EXECUTE IMMEDIATE argument alias", offset: .Some(p.t[name].start) }
+                }
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+priv fn val_spark_dynamic_sql(mut p: ValParser) fails { ValError } {
+    if p.dialect == "databricks" && (val_key(p) is "INTO" | "USING") { fail val_expected(p, "SQL expression") }
+    val_expr(mut p)?
+    if val_take(mut p, "INTO") {
+        if p.dialect == "databricks" && val_matches(p, "USING") { fail val_expected(p, "variable name") }
+        val_spark_result_targets(mut p)?
+    }
+    if val_take(mut p, "USING") { val_spark_using(mut p, true)? }
+}
+
+priv fn val_spark_cursor(mut p: ValParser) fails { ValError } {
+    let command = p.i
+    p.i += 1
+    if p.t[command].word("FETCH") {
+        if !val_pair(mut p, "NEXT", "FROM") && !val_next_is(p, "INTO") { let _ = val_take(mut p, "FROM") }
+    }
+    let start = p.i
+    val_spark_static_name(mut p)?
+    if val_spark_name_arity(p, start) > 2 {
+        fail ValError { text: "Expected: at most one cursor qualifier", offset: .Some(p.t[start].start) }
+    }
+    if p.t[command].word("OPEN") && val_take(mut p, "USING") { val_spark_using(mut p, false)? }
+    else if p.t[command].word("FETCH") {
+        val_need(mut p, "INTO")?
+        val_spark_result_targets(mut p)?
+    }
+}

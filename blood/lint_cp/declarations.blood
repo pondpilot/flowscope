@@ -1,0 +1,311 @@
+namespace flowscope
+
+// Use the validator's type boundary for qualified names, precision, and
+// multiword types. Oracle's anchored types refer to a table or column.
+priv fn cp_declared_type(t: [Token], start: u64, dialect: view str, mut words: Map<u64, CpWord>) -> u64 {
+    if start >= t.len() || !t[start].ident() { return start }
+    let end = cp_path_end(t, start)
+    if dialect == "oracle" && val_at(t, end) == "%" && (val_at(t, end + 1) is "TYPE" | "ROWTYPE") {
+        cp_mark_words(t[start..end], .Identifier, mut words)
+        words.insert(t[end + 1].start, .Keyword)
+        return end + 2
+    }
+    // PostGIS parses the parenthesized geometry syntax as keywords,
+    // including any nested subtypes. A bare geometry is a type name.
+    if dialect == "postgres" && val_at(t, end) == "(" && t[end - 1].kind == "word" &&
+        (t[end - 1].word("GEOGRAPHY") || val_postgis_subtype(t[end - 1].upper, false)) {
+        let after = cp_group_end(t, end)
+        if after > end {
+            cp_mark_words(t[start..end - 1], .Protected, mut words)
+            cp_mark_words(t[end - 1..after], .Keyword, mut words)
+            return after
+        }
+    }
+    // BigQuery permits NOT NULL and OPTIONS on nested fields. Consume
+    // the full schema before treating a comma as another ALTER action.
+    let bigquery = dialect == "bigquery"
+    let p = ValParser { sql: "", t, dialect, i: start, lint_extensions: bigquery || dialect_family(dialect) == "mssql" }
+    if bigquery && val_key(p) == "TABLE" && val_next(p) == "<" {
+        if (try val_bigquery_table_type(mut p)).is_err() { return start }
+    } else if bigquery && (val_key(p) is "STRUCT" | "ARRAY" | "RANGE") && (val_next(p) is "<" | "<>") {
+        // Constructor arguments after the closing angle are expressions.
+        if (try val_bigquery_angle_type(mut p, true)).is_err() { return start }
+    } else if (try val_type(mut p)).is_err() { return start }
+    if !(dialect is "oracle" | "exasol") {
+        cp_type_segments(t, start, p.i, dialect, mut words)
+        if dialect == "teradata" { return cp_teradata_attributes(t, p.i, mut words) }
+        return p.i
+    }
+    if dialect == "oracle" && t[start].word("INTERVAL") {
+        cp_mark_words(t[start..p.i], .Keyword, mut words)
+        return p.i
+    }
+    if dialect == "exasol" && (val_key(p) is "ASCII" | "UTF8") { p.i += 1 }
+    for i in start..p.i {
+        if t[i].kind != "word" { continue }
+        let role: CpWord = if i + 1 < end { .Protected }
+            else if t[i].depth == t[start].depth { .Type }
+            else if dialect == "exasol" && (t[i].upper is "BYTE" | "BIT" | "CHAR") { .Keyword }
+            else { cp_type_argument_role(t, i, dialect, cp_cast_context(t, start)) }
+        words.insert(t[i].start, role)
+    }
+    p.i
+}
+
+priv fn cp_script_header(t: [Token], udf: bool, mut words: Map<u64, CpWord>) {
+    let i: u64 = 0
+    let ordered = false
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind == "script" { break }
+        if t[at].text == ")" && t[at].depth == 0 { ordered = false }
+        if !t[at].ident() { continue }
+        if t[at].depth == 0 {
+            words.insert(t[at].start, .Keyword)
+            if udf && t[at].word("RETURNS") { i = cp_declared_type(t, i, "exasol", mut words) }
+        } else if t[at].word("ORDER") && val_at(t, i) == "BY" {
+            ordered = true
+        } else if ordered && t[at].depth == 1 && (t[at - 1].upper is "BY" | ",") && val_at(t, i) != "(" {
+            i = cp_object_name(t, at, .Identifier, mut words)
+        } else if !ordered && t[at].depth == 1 {
+            if !udf && t[at].word("ARRAY") { words.insert(t[at].start, .Keyword) }
+            else {
+                words.insert(t[at].start, .Identifier)
+                if udf { i = cp_declared_type(t, i, "exasol", mut words) }
+            }
+        }
+    }
+}
+
+priv fn cp_exasol_function(t: [Token], mut words: Map<u64, CpWord>) {
+    let i: u64 = 0
+    let body = false
+    while i < t.len() {
+        let at = i
+        i += 1
+        if !t[at].ident() { continue }
+        let key = t[at].upper
+        let prev = if at > 0 { t[at - 1].upper } else { "" }
+        let next = val_at(t, i)
+        if !body && t[at].depth == 1 && (prev is "(" | ",") {
+            words.insert(t[at].start, .Identifier)
+            if next == "IN" { words.insert(t[i].start, .Keyword); i += 1 }
+            i = cp_declared_type(t, i, "exasol", mut words)
+        } else if !body && key == "RETURN" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_declared_type(t, i, "exasol", mut words)
+        } else if key == "BEGIN" {
+            body = true
+            words.insert(t[at].start, .Keyword)
+        } else if !body && (prev is "AS" | "IS" | ";") {
+            words.insert(t[at].start, .Protected)
+            i = cp_declared_type(t, i, "exasol", mut words)
+        } else if next == "." {
+            let end = cp_path_end(t, at)
+            cp_mark_words(t[at..end], if val_at(t, end) == "(" { .Protected } else { .Identifier }, mut words)
+            i = end
+        } else if (next == ":=" && prev != "FOR") || (prev == ":=" && next == ";") {
+            words.insert(t[at].start, .Protected)
+        } else if key is "RETURN" | "IF" | "ELSEIF" | "FOR" | "TO" | "DO" | "WHILE" | "LOOP" {
+            words.insert(t[at].start, .Keyword)
+        }
+    }
+}
+
+// Mark references in a key, CHECK expression or index expression. Explicit
+// roles let even keyword-like column names participate in CP02.
+priv fn cp_constraint_group(t: [Token], open: u64, dialect: view str, mut words: Map<u64, CpWord>,
+    index_parts: bool = false) -> u64 {
+    let end = cp_group_end(t, open)
+    if index_parts && dialect == "postgres" { cp_pg_index_terms(t, open, end, mut words) }
+    if index_parts && (dialect is "mysql" | "mariadb") {
+        // A plain key part is a column, even for names like NULLS or
+        // a prefix length such as name(10). Expressions are grouped.
+        for i in open + 1..end {
+            if t[i].depth == t[open].depth + 1 && t[i].ident() && (t[i - 1].text is "(" | ",") &&
+                ((val_at(t, i + 1) is "," | ")" | "ASC" | "DESC" | "WITHOUT") ||
+                    (i + 3 < end && t[i + 1].text == "(" && t[i + 2].kind == "number" && t[i + 3].text == ")")) {
+                words.insert(t[i].start, .Identifier)
+            }
+        }
+    }
+    if dialect_family(dialect) == "postgres" || (dialect is "db2" | "mariadb") {
+        for i in open + 1..end {
+            if t[i].depth != t[open].depth + 1 { continue }
+            if t[i].word("WITHOUT") && val_at(t, i + 1) == "OVERLAPS" {
+                cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            } else if dialect != "mariadb" && t[i].word("PERIOD") && (t[i - 1].text is "(" | ",") && i + 1 < end &&
+                t[i + 1].ident() && (val_at(t, i + 2) is ")" | ",") {
+                words.insert(t[i].start, .Keyword)
+            } else if dialect == "db2" && (t[i].upper is "RANDOM" | "BUSINESS_TIME") {
+                words.insert(t[i].start, .Keyword)
+            }
+        }
+    }
+    if dialect is "mysql" | "mariadb" { cp_ddl_expression(t, open + 1, end, dialect, mut words) }
+    else { cp_expression_names(t, open + 1, end, dialect, mut words) }
+    end
+}
+
+priv fn cp_expression_names(t: [Token], start: u64, end: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    for i in start..end {
+        if t[i].kind != "word" || words.contains(t[i].start) || cp_value_word(t[i].upper, dialect) ||
+            cp_syntax_word(t, i) || cp_bare_function(t[i].upper, dialect) || val_at(t, i + 1) == "(" { continue }
+        if t[i].word("WITH") && val_at(t, i + 1) != "." ||
+            t[i].word("ARRAY") && val_at(t, i + 1) == "[" && dialect != "bigquery" {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        words.insert(t[i].start, .Identifier)
+    }
+}
+
+// In a declaration, AS can introduce an expression. A call at its
+// beginning is a function even though AS otherwise introduces an alias.
+priv fn cp_ddl_expression(t: [Token], start: u64, end: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    // Resolve qualified calls before collecting individual words. Their
+    // schema and function parts form one case-sensitive reference.
+    for i in start..end {
+        if t[i].ident() && val_at(t, i + 1) == "." && (i == start || t[i - 1].text != ".") {
+            cp_qualified_word(t, i, dialect, mut words)
+            if dialect == "redshift" && cp_bare_function(t[i].upper, dialect) && cp_reserved_word(t[i].upper, dialect) &&
+                val_at(t, cp_path_end(t, i)) != "(" {
+                words.insert(t[i].start, .Function)
+            }
+        } else if dialect == "redshift" && t[i].word("MAX") && val_at(t, i + 1) != "(" &&
+            (i == start || t[i - 1].text != ".") && !words.contains(t[i].start) {
+            words.insert(t[i].start, .Protected)
+        }
+    }
+    cp_expression_names(t, start, end, dialect, mut words)
+    for i in start..end {
+        if t[i].kind != "word" || words.contains(t[i].start) || (i > 0 && t[i - 1].text == ".") { continue }
+        if cp_bare_function(t[i].upper, dialect) || (val_at(t, i + 1) == "(" &&
+            !cp_syntax_word(t, i) && !cp_keyword_at(t, i, dialect)) { words.insert(t[i].start, .Function) }
+    }
+}
+
+// CTAS and views end with an ordinary query followed by optional DDL
+// clauses. Leave everything inside the query to the SELECT visitor.
+priv fn cp_query_suffix(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let end = t.len()
+    if dialect == "exasol" {
+        if end >= 3 && t[end - 3].word("COMMENT") && t[end - 2].word("IS") { end -= 3 }
+        if end >= 3 && t[end - 3].word("WITH") && t[end - 2].word("NO") && t[end - 1].word("DATA") {
+            end -= 3
+        } else if end >= 2 && t[end - 2].word("WITH") && t[end - 1].word("DATA") { end -= 2 }
+        cp_mark_words(t[end..], .Keyword, mut words)
+    } else {
+        if end >= 2 && t[end - 2].word("CONSTRAINT") { end -= 2 }
+        if end < 3 || !t[end - 3].word("WITH") { return }
+        if (t[end - 2].word("READ") && t[end - 1].word("ONLY")) ||
+            (t[end - 2].word("CHECK") && t[end - 1].word("OPTION")) {
+            cp_mark_words(t[end - 3..end], .Keyword, mut words)
+            if end < t.len() {
+                words.insert(t[end].start, .Keyword)
+                words.insert(t[end + 1].start, .Identifier)
+            }
+        }
+    }
+}
+
+priv fn cp_table_declaration(t: [Token], dialect: str, alter: bool, view_target: bool, mut words: Map<u64, CpWord>) {
+    let column = false
+    let alter_fields = alter && dialect == "oracle" && (val_at(t, 0) is "ADD" | "MODIFY")
+    let grouped_fields = alter_fields && val_at(t, 1) == "("
+    let keys = false
+    let i: u64 = 0
+    while i < t.len() {
+        let at = i
+        i += 1
+        if !t[at].ident() { continue }
+        let key = t[at].upper
+        let prev = if at == 0 { "" } else { t[at - 1].upper }
+        let next = val_at(t, i)
+        if t[at].depth == 0 && key == "AS" {
+            cp_query_suffix(t[i..], dialect, mut words)
+            return
+        }
+        if dialect == "oracle" && !alter && !view_target && t[at].depth == 0 {
+            let after = cp_oracle_physical(t, at, false, mut words)
+            if after > at { i = after; continue }
+        }
+        if dialect == "oracle" && key == "USING" && next == "INDEX" {
+            let after = cp_using_index(t, at, mut words)
+            if after > at { i = after; continue }
+        }
+        if dialect == "exasol" && (key is "DISTRIBUTE" | "PARTITION") && next == "BY" {
+            keys = true
+            cp_mark_words(t[at..i + 1], .Keyword, mut words)
+            i += 1
+            continue
+        }
+        if dialect == "exasol" && key == "LIKE" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if val_at(t, i) == "(" {
+                let end = cp_group_end(t, i)
+                for k in i + 1..end {
+                    if t[k].kind != "word" { continue }
+                    let role: CpWord = if t[k].word("AS") { .Keyword }
+                        else if t[k - 1].word("AS") { .ColumnAlias } else { .Identifier }
+                    words.insert(t[k].start, role)
+                }
+                i = end
+            }
+            continue
+        }
+        if (keys && (t[at].depth == 1 || alter)) || (prev is "LIKE" | "REFERENCES" | "TABLESPACE" | "TO") ||
+            (alter && prev == "EXISTS" && at >= 3 && t[at - 3].word("CONSTRAINT")) ||
+            (prev == "CONSTRAINT" && !(key is "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "IF")) {
+            i = cp_object_name(t, at, .Identifier, mut words)
+            continue
+        }
+        if next == "(" && (key is "KEY" | "UNIQUE" | "CHECK" | "IDENTITY") {
+            words.insert(t[at].start, .Keyword)
+            if key == "IDENTITY" {
+                let end = cp_group_end(t, i)
+                cp_mark_words(t[i..end], .Keyword, mut words)
+                i = end
+            } else { i = cp_constraint_group(t, i, dialect, mut words) }
+            continue
+        }
+        if alter && at == 0 && (key is "ADD" | "MODIFY" | "ALTER" | "DROP") {
+            column = val_at(t, i) != "DISTRIBUTION" && val_at(t, i) != "PARTITION"
+            words.insert(t[at].start, .Keyword)
+            continue
+        }
+        if (column && (key is "COLUMN" | "IF" | "NOT" | "EXISTS")) || (key == "IF" && prev == "CONSTRAINT") {
+            words.insert(t[at].start, .Keyword)
+            continue
+        }
+        if column || ((!alter || grouped_fields) && t[at].depth == 1 && (prev is "(" | ",")) {
+            column = false
+            if !(key is "LIKE" | "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "CHECK" | "UNIQUE") {
+                words.insert(t[at].start, if alter_fields { .ColumnAlias } else { .Identifier })
+                if !view_target && !(next is "COMMENT" | "SET" | "DROP" | "NOT" | "NULL" | "DEFAULT" | "IDENTITY") {
+                    i = cp_declared_type(t, i, dialect, mut words)
+                }
+                continue
+            }
+        }
+        if t[at].depth > 1 { continue }
+        if alter_fields && t[at].depth == 0 && key == "NULL" && cp_column_keyword(t, at) {
+            words.insert(t[at].start, .Keyword)
+            continue
+        }
+        if prev == "." && (key is "CURRVAL" | "NEXTVAL") {
+            words.insert(t[at].start, .Keyword)
+            continue
+        }
+        if (key is "COLUMN" | "PRIMARY" | "KEY" | "CONSTRAINT" | "FOREIGN" | "UNIQUE" | "CHECK" |
+            "LIKE" | "INCLUDING" | "EXCLUDING" | "DEFAULTS" | "IDENTITY" | "DISABLE" | "ENABLE" |
+            "MODIFY" | "RENAME" | "TO" | "DROP" | "DISTRIBUTION" | "KEYS" | "CONSTRAINTS" | "CASCADE" |
+            "DEFAULT" | "REFERENCES" | "COMMENT" | "COMMENTS" | "COMMIT" | "PRESERVE" | "DEFINITION" |
+            "RELY" | "NORELY" | "VALIDATE" | "NOVALIDATE" | "DEFERRABLE" | "INITIALLY" | "DEFERRED" |
+            "IMMEDIATE" | "BEQUEATH" | "DEFINER") || (key == "CURRENT_USER" && prev == "BEQUEATH") {
+            words.insert(t[at].start, .Keyword)
+        }
+    }
+}

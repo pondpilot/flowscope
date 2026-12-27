@@ -1,0 +1,73 @@
+namespace flowscope
+
+// Suggest bare date parts only where the grammar gives them a dedicated
+// argument. A qualified call can instead refer to a user-defined function.
+priv fn items_date_parts(t: Vec<Token>, end: u64, dialect: str) -> Option<Vec<str>> {
+    if dialect == "bigquery" { return items_bigquery_part(t, end) }
+    if end < 2 || t[end - 1].text != "(" || t[end - 2].kind != "word" ||
+        end > 2 && t[end - 3].text == "." { return .None }
+    let name = t[end - 2].upper
+    let extraction = name is "DATE_PART" | "EXTRACT"
+    match dialect {
+        "mssql" | "fabric" => {
+            if !(name is "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATENAME" | "DATEPART" |
+                "DATETRUNC" | "DATE_BUCKET") { return .None }
+            let units: Vec<str> = ["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND"]
+            if name != "DATE_BUCKET" {
+                units.append_move(["DAYOFYEAR", "MICROSECOND"])
+                if name != "DATETRUNC" { units.push("NANOSECOND") }
+                if !(name is "DATETRUNC" | "DATEDIFF_BIG") { units.push("WEEKDAY") }
+                if name is "DATEPART" | "DATENAME" | "DATETRUNC" { units.push("ISO_WEEK") }
+                if name is "DATEPART" | "DATENAME" { units.push("TZOFFSET") }
+            }
+            .Some(move units)
+        },
+        "mysql" | "mariadb" => {
+            if !(name is "TIMESTAMPADD" | "TIMESTAMPDIFF" | "EXTRACT") { return .None }
+            let units: Vec<str> = ["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "MICROSECOND"]
+            if extraction {
+                units.append_move(["YEAR_MONTH", "DAY_HOUR", "DAY_MINUTE", "DAY_SECOND", "DAY_MICROSECOND",
+                    "HOUR_MINUTE", "HOUR_SECOND", "HOUR_MICROSECOND", "MINUTE_SECOND", "MINUTE_MICROSECOND",
+                    "SECOND_MICROSECOND"])
+            }
+            .Some(move units)
+        },
+        "redshift" => {
+            if !extraction && !(name is "DATEADD" | "DATEDIFF") { return .None }
+            let units: Vec<str> = ["MILLENNIUM", "CENTURY", "DECADE", "YEAR", "QUARTER", "MONTH", "WEEK", "DAY",
+                "HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND"]
+            if extraction { units.push("DAYOFWEEK") }
+            if name == "EXTRACT" {
+                units.append_move(["DAYOFYEAR", "EPOCH", "TIMEZONE", "TIMEZONE_HOUR", "TIMEZONE_MINUTE"])
+            }
+            .Some(move units)
+        },
+        "snowflake" => {
+            if !extraction && !(name is "DATEADD" | "TIMEADD" | "TIMESTAMPADD" | "DATEDIFF" | "TIMEDIFF" |
+                "TIMESTAMPDIFF" | "DATE_TRUNC") { return .None }
+            let units: Vec<str> = ["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "NANOSECOND"]
+            if !extraction { units.append_move(["MILLISECOND", "MICROSECOND"]) }
+            if extraction || name == "DATE_TRUNC" { units.append_move(["WEEK_ISO", "YEAROFWEEKISO"]) }
+            if extraction {
+                units.append_move(["DAYOFWEEK", "DAYOFWEEK_ISO", "DAYOFYEAR", "YEAROFWEEK",
+                    "EPOCH_SECOND", "EPOCH_MILLISECOND", "EPOCH_MICROSECOND", "EPOCH_NANOSECOND",
+                    "TIMEZONE_HOUR", "TIMEZONE_MINUTE"])
+            }
+            .Some(move units)
+        },
+        "sparksql" | "databricks" => {
+            if !val_spark_datetime_call(t.view_of(), end) { return .None }
+            // DATE_ADD and DATEDIFF also take two date/value arguments.
+            // Wait for evidence of the unit overload in ambiguous calls.
+            if !(name is "TIMESTAMPADD" | "TIMESTAMPDIFF" | "TIMEDIFF") {
+                let close = matching_paren(t, end - 1)
+                let first = infer_arg_end(t, end, close, dialect)
+                if first == close || t[first].text != "," { return .None }
+                let second = infer_arg_end(t, first + 1, close, dialect)
+                if second == close || t[second].text != "," { return .None }
+            }
+            .Some(["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND"])
+        },
+        _ => .None,
+    }
+}

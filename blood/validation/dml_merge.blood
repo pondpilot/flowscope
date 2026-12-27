@@ -1,0 +1,194 @@
+namespace flowscope
+
+// SQLFluff inherits the ANSI MERGE grammar for these dialects even
+// though their native parsers have no MERGE statement.
+priv fn val_merge_lint_only(dialect: view str) -> bool {
+    dialect is "clickhouse" | "mysql" | "mariadb"
+}
+
+// A query or function may supply rows. The target is always a named
+// table, and neither position takes joins, version clauses or hints.
+priv fn val_lint_merge_relation(mut p: ValParser, source: bool) fails { ValError } {
+    if source && val_take(mut p, "(") { val_derived(mut p)? }
+    else {
+        val_table_name(mut p, true)?
+        if source && val_matches(p, "(") { val_table_arguments(mut p, true)? }
+    }
+    if p.dialect == "clickhouse" { val_click_lint_alias(mut p)? }
+    else { val_alias(mut p, true)? }
+}
+
+// A joined source has its own ON or USING clauses before the merge
+// predicate. Keep the same boundary for statement validation and lineage.
+priv fn val_merge_source(mut p: ValParser) fails { ValError } {
+    if dialect_family(p.dialect) is "postgres" | "duckdb" { let _ = val_joins(mut p)? }
+    else if val_in_family(p, "mssql") { val_mssql_mutation_source(mut p, true)? }
+    else if val_in_family(p, "databricks") { val_spark_merge_source(mut p)? }
+    else if p.dialect == "bigquery" { val_bigquery_merge_source(mut p)? }
+    else if val_merge_lint_only(p.dialect) { val_lint_merge_relation(mut p, true)? }
+    else { let _ = val_factor(mut p)? }
+}
+
+priv fn val_merge(mut p: ValParser) fails { ValError } {
+    let derived = p.dialect == "generic" && p.i >= 2 && p.t[p.i - 2].text == "("
+    if val_in_family(p, "mssql") { val_top(mut p)? }
+    if val_in_family(p, "databricks") {
+        let _ = val_triple(mut p, "WITH", "SCHEMA", "EVOLUTION")
+        val_need(mut p, "INTO")?
+        val_spark_mutation_target(mut p)?
+    } else if p.dialect == "bigquery" {
+        let _ = val_take(mut p, "INTO")
+        val_bigquery_target(mut p, true)?
+    } else if val_in_family(p, "mssql") {
+        let _ = val_take(mut p, "INTO")
+        let _ = val_mssql_merge_target(mut p)?
+    } else if p.dialect == "redshift" {
+        val_need(mut p, "INTO")?
+        val_redshift_target(mut p)?
+    } else if val_merge_lint_only(p.dialect) {
+        val_need(mut p, "INTO")?
+        val_lint_merge_relation(mut p, false)?
+    } else {
+        if p.dialect == "duckdb" { val_need(mut p, "INTO")? }
+        else { let _ = val_take(mut p, "INTO") }
+        let _ = val_factor(mut p)?
+    }
+    val_need(mut p, "USING")?
+    val_merge_source(mut p)?
+    if p.dialect == "duckdb" && val_take(mut p, "USING") { val_names(mut p)? }
+    else {
+        val_need(mut p, "ON")?
+        val_join_condition(mut p, true)?
+    }
+    if p.dialect == "redshift" && val_pair(mut p, "REMOVE", "DUPLICATES") { return }
+    // The generic derived-table grammar also models the join portion of
+    // a MERGE as a complete relation. Top-level MERGE still needs an action.
+    if derived && (val_key(p) is ")" | "") { return }
+    if !val_matches(p, "WHEN") { fail val_expected(p, "WHEN") }
+    val_merge_clauses(mut p)?
+    if val_merge_lint_only(p.dialect) || (dialect_family(p.dialect) is "databricks" | "bigquery") { return }
+    if val_in_family(p, "mssql") {
+        val_mssql_output(mut p)?
+        val_mssql_query_options(mut p)?
+    } else if val_take(mut p, "OUTPUT") {
+        val_projection(mut p)?
+        if val_take(mut p, "INTO") { val_name(mut p)? }
+    } else { val_dml_returning(mut p)? }
+}
+
+@derive(Copy, Eq)
+priv enum ValMergeGroup { Matched, ByTarget, BySource }
+
+priv fn val_merge_clauses(mut p: ValParser) fails { ValError } {
+    let previous: ValMergeGroup = .Matched
+    let conditional = true
+    while val_take(mut p, "WHEN") {
+        let negated = val_take(mut p, "NOT")
+        val_need(mut p, "MATCHED")?
+        if val_merge_lint_only(p.dialect) && val_matches(p, "BY") { fail val_expected(p, "AND or THEN") }
+        let source = negated && val_pair(mut p, "BY", "SOURCE")
+        let target = negated && !source && val_pair(mut p, "BY", "TARGET")
+        if p.dialect == "sparksql" {
+            // Catalyst groups actions by match type. In each group only
+            // the final action can omit AND. SQLFluff accepts an earlier
+            // unconditional action, but still requires a complete clause.
+            let group: ValMergeGroup = if source { .BySource } else if negated { .ByTarget } else { .Matched }
+            if group != previous && (previous == .BySource || group == .Matched) {
+                fail val_error(p, "Out-of-order MERGE clause")
+            }
+            if group == previous && !conditional && !p.lint_extensions {
+                fail val_error(p, "Non-final MERGE clause requires a condition")
+            }
+            previous = group
+        }
+        conditional = val_take(mut p, "AND")
+        if conditional { val_search_condition(mut p)? }
+        val_need(mut p, "THEN")?
+        val_merge_action(mut p, negated, source, target)?
+    }
+}
+
+priv fn val_merge_action(mut p: ValParser, negated: bool, source: bool, target: bool) fails { ValError } {
+    let insert = negated && !source
+    if (insert && (val_key(p) is "UPDATE" | "DELETE")) || (!insert && val_matches(p, "INSERT")) {
+        let clause = if source { "NOT MATCHED BY SOURCE" } else if target { "NOT MATCHED BY TARGET" }
+            else if negated { "NOT MATCHED" } else { "MATCHED" }
+        fail val_error(p, "${val_key(p)} is not allowed in a $clause merge clause")
+    }
+    if (dialect_family(p.dialect) is "postgres" | "duckdb") && val_take(mut p, "DO") {
+        val_need(mut p, "NOTHING")?
+        return
+    }
+    if p.dialect == "duckdb" && val_take(mut p, "ERROR") {
+        if !(val_key(p) is "WHEN" | "RETURNING" | ";" | "" | ")") { val_expr(mut p)? }
+        return
+    }
+    if val_take(mut p, "DELETE") { return }
+    let inserting = val_take(mut p, "INSERT")
+    if !inserting && !val_take(mut p, "UPDATE") {
+        fail val_error(p, "expected UPDATE, DELETE or INSERT in merge clause")
+    }
+    if p.dialect == "snowflake" && val_take(mut p, "ALL") {
+        val_need(mut p, "BY")?
+        val_need(mut p, "NAME")?
+        return
+    }
+    if p.dialect == "duckdb" {
+        if val_take(mut p, "BY") {
+            if !val_take(mut p, "POSITION") { val_need(mut p, "NAME")? }
+            if inserting { let _ = val_take(mut p, "*") }
+            return
+        }
+        if inserting && (val_take(mut p, "*") || val_pair(mut p, "DEFAULT", "VALUES")) { return }
+        if val_key(p) is "WHEN" | "RETURNING" | ";" | "" | ")" { return }
+    }
+    if p.dialect == "generic" && val_take(mut p, "*") { return }
+    if !inserting && !(p.dialect == "sparksql" && val_matches(p, "*")) { val_need(mut p, "SET")? }
+    if !inserting && p.dialect == "duckdb" && val_take(mut p, "*") { return }
+    if val_in_family(p, "databricks") {
+        val_spark_merge_action(mut p, inserting, source)?
+        return
+    }
+    if val_merge_lint_only(p.dialect) {
+        if !inserting { val_assignments(mut p)?; return }
+        // SQLFluff makes both the column list and VALUES optional.
+        if val_matches(p, "(") { let _ = val_dml_columns(mut p)? }
+        if val_take(mut p, "VALUES") {
+            loop {
+                let _ = val_take(mut p, "ROW")
+                val_ddl_exprs(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        return
+    }
+    if inserting && p.dialect == "bigquery" {
+        if val_matches(p, "(") { val_bigquery_key_columns(mut p)? }
+        if !val_take(mut p, "ROW") {
+            val_need(mut p, "VALUES")?
+            val_bigquery_values(mut p, true)?
+        }
+        return
+    }
+    if inserting {
+        if val_matches(p, "(") {
+            if val_in_family(p, "mssql") { val_mssql_insert_columns(mut p, true)? }
+            else if val_in_family(p, "mysql") && val_next_is(p, ")") { p.i += 2 }
+            else { let _ = val_dml_columns(mut p)? }
+        }
+        if p.dialect != "duckdb" { val_insert_override(mut p)? }
+        if (dialect_family(p.dialect) is "postgres" | "mssql") && val_pair(mut p, "DEFAULT", "VALUES") { return }
+        if p.dialect != "generic" || !val_take(mut p, "ROW") {
+            val_need(mut p, "VALUES")?
+            if dialect_family(p.dialect) is "postgres" | "duckdb" { val_ddl_exprs(mut p)? }
+            else if val_in_family(p, "mssql") { val_mssql_insert_rows(mut p, true)? }
+            else { val_values(mut p)? }
+        }
+    } else { val_assignments(mut p)? }
+    if dialect_family(p.dialect) is "postgres" | "duckdb" | "bigquery" | "mssql" { return }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if !inserting && val_take(mut p, "DELETE") {
+        val_need(mut p, "WHERE")?
+        val_expr(mut p)?
+    }
+}

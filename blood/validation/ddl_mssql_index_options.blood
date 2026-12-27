@@ -1,0 +1,168 @@
+namespace flowscope
+
+// ScriptDom checks each index option against the statement that owns it.
+// A table constraint, an inline INDEX and ALTER TABLE ADD have different
+// option sets even when all three build an index on the same column.
+@derive(Copy, Eq)
+priv enum ValMssqlIndex {
+    Create, Columnstore, NonclusteredStore, Inline, InlineStore, Constraint, Add, TableType, Variable,
+    Table, Rebuild, RebuildPartition, RebuildTable, RebuildTablePartition, Set, Resume,
+    Reorganize, Drop, Xml, Spatial,
+}
+
+priv fn val_mssql_index_allowed(context: ValMssqlIndex, key: view str) -> bool {
+    match context {
+        .Set => return key is "ALLOW_ROW_LOCKS" | "ALLOW_PAGE_LOCKS" | "STATISTICS_NORECOMPUTE" |
+            "IGNORE_DUP_KEY" | "COMPRESSION_DELAY" | "OPTIMIZE_FOR_SEQUENTIAL_KEY",
+        .Resume => return key is "MAXDOP" | "MAX_DURATION" | "WAIT_AT_LOW_PRIORITY",
+        .Reorganize => return key is "LOB_COMPACTION" | "COMPRESS_ALL_ROW_GROUPS",
+        .TableType => return key is "IGNORE_DUP_KEY" | "BUCKET_COUNT",
+        .RebuildPartition | .RebuildTablePartition => return (key is "SORT_IN_TEMPDB" | "MAXDOP" |
+            "DATA_COMPRESSION" | "XML_COMPRESSION" | "ONLINE") ||
+            (context == .RebuildPartition && (key is "RESUMABLE" | "MAX_DURATION")),
+        .Columnstore | .NonclusteredStore => return (key is "DATA_COMPRESSION" | "SORT_IN_TEMPDB" |
+            "COMPRESSION_DELAY" | "ONLINE" | "DROP_EXISTING" | "MAXDOP") ||
+            (context == .Columnstore && key == "ORDER"),
+        _ => {},
+    }
+    let inline = context is .Inline | .InlineStore
+    match key {
+        "BUCKET_COUNT" => inline || context == .Constraint,
+        "DROP_EXISTING" => inline || (context is .Create | .Xml | .Spatial),
+        "MAXDOP" | "ONLINE" | "SORT_IN_TEMPDB" => !(context is .Constraint | .Variable),
+        "OPTIMIZE_FOR_SEQUENTIAL_KEY" => inline || (context is .Create | .Constraint | .Variable | .Add),
+        "RESUMABLE" | "MAX_DURATION" => inline || (context is .Create | .Add | .Rebuild),
+        "COMPRESS_ALL_ROW_GROUPS" => !(context is .Xml | .Spatial),
+        "COMPRESSION_DELAY" => context == .InlineStore,
+        "ORDER" => context is .Xml | .Spatial,
+        "LOB_COMPACTION" => false,
+        "DATA_COMPRESSION" => context != .Xml,
+        "XML_COMPRESSION" => context != .Spatial,
+        _ => true,
+    }
+}
+
+priv fn val_mssql_wait_priority(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WAIT_AT_LOW_PRIORITY")?
+    val_need(mut p, "(")?
+    val_need(mut p, "MAX_DURATION")?
+    val_need(mut p, "=")?
+    let duration = val_mssql_bounded_integer(mut p, 0, 71582)?
+    let _ = val_take(mut p, "MINUTES")
+    val_need(mut p, ",")?
+    val_need(mut p, "ABORT_AFTER_WAIT")?
+    val_need(mut p, "=")?
+    if duration == 0 && val_matches(p, "SELF") { fail val_expected(p, "NONE or BLOCKERS") }
+    if !(val_key(p) is "NONE" | "SELF" | "BLOCKERS") { fail val_expected(p, "NONE, SELF or BLOCKERS") }
+    p.i += 1
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_partition_ranges(mut p: ValParser, integers: bool = false) fails { ValError } {
+    if val_pair(mut p, "ON", "PARTITIONS") { val_mssql_ranges(mut p, integers)? }
+}
+
+priv fn val_mssql_ranges(mut p: ValParser, integers: bool, grouped: bool = true) fails { ValError } {
+    if grouped { val_need(mut p, "(")? }
+    loop {
+        if integers { val_mssql_integer(mut p)? }
+        else { val_mssql_scalar(mut p)? }
+        if val_take(mut p, "TO") {
+            if integers || (val_key(p) is ")" | "," | "") { val_mssql_integer(mut p)? }
+            else { val_mssql_scalar(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+priv fn val_mssql_index_option(mut p: ValParser, context: ValMssqlIndex) fails { ValError } {
+    if !val_kind(p, "word") || !val_mssql_index_allowed(context, val_key(p)) {
+        fail val_expected(p, "index option")
+    }
+    if val_matches(p, "WAIT_AT_LOW_PRIORITY") { val_mssql_wait_priority(mut p)?; return }
+    if val_take(mut p, "ORDER") { val_mssql_name_list(mut p)?; return }
+    let key = p.i
+    p.i += 1
+    val_need(mut p, "=")?
+    match p.t[key].upper {
+        "FILLFACTOR" => { let _ = val_mssql_bounded_integer(mut p, 1, 100)? },
+        "MAXDOP" => { let _ = val_mssql_bounded_integer(mut p, 0, 32767)? },
+        "BUCKET_COUNT" => val_mssql_integer(mut p)?,
+        "MAX_DURATION" => {
+            val_mssql_integer(mut p)?
+            let _ = val_take(mut p, "MINUTES")
+        },
+        "COMPRESSION_DELAY" => {
+            let _ = val_mssql_bounded_integer(mut p, 0, 10080)?
+            if !val_take(mut p, "MINUTES") { let _ = val_take(mut p, "MINUTE") }
+        },
+        "ONLINE" => {
+            if val_take(mut p, "ON") {
+                if (context is .Create | .Rebuild | .RebuildPartition | .RebuildTable | .RebuildTablePartition | .Drop) &&
+                    val_take(mut p, "(") {
+                    val_mssql_wait_priority(mut p)?
+                    val_need(mut p, ")")?
+                }
+            } else { val_need(mut p, "OFF")? }
+        },
+        "DATA_COMPRESSION" => {
+            let columnstore = val_key(p) is "COLUMNSTORE" | "COLUMNSTORE_ARCHIVE"
+            if columnstore && (context is .Create | .Inline | .InlineStore | .Constraint | .Variable | .Spatial) ||
+                !columnstore && ((context is .Columnstore | .NonclusteredStore) || !(val_key(p) is "NONE" | "ROW" | "PAGE")) {
+                fail val_expected(p, "data compression mode")
+            }
+            p.i += 1
+            val_mssql_partition_ranges(mut p)?
+        },
+        "XML_COMPRESSION" => {
+            val_mssql_ddl_switch(mut p)?
+            val_mssql_partition_ranges(mut p)?
+        },
+        "IGNORE_DUP_KEY" => {
+            if !(context is .Xml | .Spatial) && val_take(mut p, "ON") {
+                if val_take(mut p, "(") {
+                    val_need(mut p, "SUPPRESS_MESSAGES")?
+                    val_need(mut p, "=")?
+                    val_mssql_ddl_switch(mut p)?
+                    val_need(mut p, ")")?
+                }
+            } else { val_need(mut p, "OFF")? }
+        },
+        "PAD_INDEX" | "SORT_IN_TEMPDB" | "DROP_EXISTING" | "RESUMABLE" | "STATISTICS_NORECOMPUTE" |
+        "STATISTICS_INCREMENTAL" | "ALLOW_ROW_LOCKS" | "ALLOW_PAGE_LOCKS" | "OPTIMIZE_FOR_SEQUENTIAL_KEY" |
+        "COMPRESS_ALL_ROW_GROUPS" | "LOB_COMPACTION" => val_mssql_ddl_switch(mut p)?,
+        "OPTIMIZE_FOR_ARRAY_SEARCH" if p.dialect == "mssql" => val_mssql_ddl_switch(mut p)?,
+        "METRIC" if p.dialect == "mssql" => {
+            if !(val_key(p) is "'COSINE'" | "'EUCLIDEAN'" | "'DOT'") { fail val_expected(p, "a vector metric") }
+            p.i += 1
+        },
+        "TYPE" if p.dialect == "mssql" => val_need(mut p, "'DISKANN'")?,
+        _ => {
+            p.i = key
+            fail val_expected(p, "index option")
+        },
+    }
+}
+
+priv fn val_mssql_index_options(mut p: ValParser, context: ValMssqlIndex) fails { ValError } {
+    val_need(mut p, "(")?
+    val_mssql_index_option(mut p, context)?
+    while val_take(mut p, ",") { val_mssql_index_option(mut p, context)? }
+    val_need(mut p, ")")?
+}
+
+// The legacy form has bare flags, with a numeric value only for
+// FILLFACTOR. SQLFluff also permits ungrouped DATA_COMPRESSION.
+priv fn val_mssql_legacy_index(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_matches(p, "FILLFACTOR") || p.lint_extensions && val_matches(p, "DATA_COMPRESSION") ||
+            val_has_pair(p, "ONLINE", "=") &&
+            val_at(p.t, p.i + 2) == "ON" && val_at(p.t, p.i + 3) == "(" {
+            val_mssql_index_option(mut p, .Create)?
+        } else if val_key(p) is "PAD_INDEX" | "IGNORE_DUP_KEY" | "DROP_EXISTING" | "STATISTICS_NORECOMPUTE" | "SORT_IN_TEMPDB" {
+            p.i += 1
+        } else { fail val_expected(p, "a legacy index option") }
+        if !val_take(mut p, ",") { break }
+    }
+}

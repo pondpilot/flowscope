@@ -85,8 +85,9 @@ pub fn types_compatible(source: str, target: str) -> bool {
 
 // sqlparser gives certain aliases distinct DataType variants that the analyzer
 // leaves unknown. Only custom type names fall back to the schema alias table.
-priv fn infer_data_type(tokens: Vec<Token>, start: u64, end: u64, typed_literal: bool) -> InferredType {
+priv fn infer_data_type(tokens: Vec<Token>, start: u64, end: u64, typed_literal: bool, dialect: str) -> InferredType {
     if start >= end || !tokens[start].ident() { return .Unknown }
+    if end > start + 1 && tokens[end - 1].word("ARRAY") && tokens[end - 2].text != "." { return .Array }
     if tokens[end - 1].text == "]" {
         // Dimensions after a merged >> belong to the inner field, so a
         // STRUCT containing that field still has no inferred scalar type.
@@ -100,11 +101,19 @@ priv fn infer_data_type(tokens: Vec<Token>, start: u64, end: u64, typed_literal:
     if tokens[end - 1].word("UNSIGNED") { return .Unknown }
     if start + 1 < end && tokens[start + 1].text == "." { return .Unknown }
     match tokens[start].upper {
+        name if val_duck_timestamp(name, dialect) => .Timestamp,
+        "TIME_NS" if dialect == "duckdb" => .Time,
+        "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" if dialect_family(dialect) == "databricks" => .Timestamp,
         "INT128" | "INT256" | "UINT8" | "UINT16" | "UINT32" | "UINT64" | "UINT128" |
         "UINT256" => .Integer,
         "BOOL" | "FLOAT4" | "FLOAT8" | "NVARCHAR" | "CHARACTER" | "BYTES" |
         "TIMESTAMP_NTZ" => .Unknown,
         "CHAR" if start + 1 < end && (tokens[start + 1].upper is "VARYING" | "LARGE") => .Unknown,
+        "NATIONAL" if start + 1 < end && (tokens[start + 1].upper is "CHAR" | "CHARACTER") => .Text,
+        "VARYING" if start + 1 < end && tokens[start + 1].word("CHARACTER") => .Text,
+        "UNSIGNED" if start + 2 < end && tokens[start + 1].word("BIG") && tokens[start + 2].word("INT") => .Integer,
+        "LONG" if start + 1 < end && tokens[start + 1].word("VARCHAR") => .Text,
+        "LONG" if start + 1 < end && tokens[start + 1].word("VARBINARY") => .Binary,
         "NUMBER" | "NCHAR" | "VARIANT" | "OBJECT" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ"
             if typed_literal => .Unknown,
         name => infer_schema_name(name),

@@ -1,5 +1,29 @@
 namespace flowscope
 
+test "PostgreSQL parenthesized VALUES retains the entire INSERT query and following source" {
+    for (sql, tables) in [
+        ("INSERT INTO t (VALUES (1)) UNION ALL SELECT a FROM u", ["t","u"]),
+        ("WITH q AS (SELECT a FROM u) INSERT INTO t (VALUES (1)) UNION ALL SELECT * FROM q", ["t","q"]),
+        ("WITH q AS (SELECT a FROM u) INSERT INTO t (SELECT a FROM q)", ["t","q"]),
+        ("WITH q AS (SELECT a FROM u) INSERT INTO t (v) (WITH x AS (SELECT a FROM q) SELECT a FROM x)", ["t","x"]),
+        ("WITH q AS (SELECT a FROM u) INSERT INTO t (v) (SELECT a FROM q) RETURNING v", ["t","q"]),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == tables
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "postgres" }, 0)
+        assert !result.summary.has_errors
+        assert result.nodes.any { n => n.qualified_name == .Some("u") }
+        assert result.edges.any { e => e.target == node_id("table","t") && e.edge_type == "data_flow" }
+        if !sql.contains("RETURNING") { assert !result.nodes.any { n => n.node_type == "output" } }
+    }
+    for field in ["values", "values.x", "values[1]"] {
+        let sql = "INSERT INTO t ($field) VALUES (1)"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["t"]
+        let ctx = dml_test_context("postgres", .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.contains("t") && ctx.tracker.consumed.is_empty()
+    }
+}
+
 priv fn dml_test_context(dialect: str, schema: Option<SchemaMetadata>) -> Context {
     let issues: Vec<Issue> = []
     let reg = schema_new(schema, dialect, mut issues)
@@ -28,6 +52,26 @@ test "DML rename inherits catalog and schema, retaining the original spelling an
     assert ctx.edges[0].operation == .Some("RENAME")
     assert ctx.tracker.consumed[0].canonical == "catalog.sales.oldname"
     assert ctx.tracker.produced.lookup("catalog.sales.newname") == .Some(3)
+}
+
+test "DuckDB nested field renames never produce a table rename" {
+    for action in ["RENAME COLUMN s.element TO item", "RENAME s.element TO item",
+        "ADD COLUMN s.k INTEGER", "ADD COLUMN k INTEGER USING COMPRESSION RLE"] {
+        let sql = "ALTER TABLE db.t $action"
+        let parsed = parse_sql_with_dialect(sql, "duckdb")?
+        assert extract_tables(parsed).is_empty()
+        let ctx = dml_test_context("duckdb", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.nodes.is_empty() && ctx.edges.is_empty()
+    }
+    let sql = r#"ALTER TABLE db.t RENAME TO "new.name""#
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    let ctx = dml_test_context("duckdb", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.nodes.len() == 2 && ctx.edges.len() == 1
+    assert ctx.nodes[0].qualified_name == .Some("db.t") && ctx.nodes[1].label == r#""new.name""#
+    let span = ctx.nodes[1].name_spans[0]
+    assert sql[span.start..span.end] == "new.name" && ctx.edges[0].operation == .Some("RENAME")
 }
 
 test "DML COPY distinguishes direction, stage paths, and optional columns" {

@@ -1,0 +1,82 @@
+namespace flowscope
+
+test "Spark labels and row variables are visible only inside their owning statements" {
+    for body in [
+        "a: BEGIN b: LOOP LEAVE a; END LOOP B; END A",
+        "l: FOR r AS SELECT 1 DO BEGIN ITERATE L; END; END FOR l",
+        "l: WHILE true DO BEGIN LEAVE l; END; END WHILE",
+        "l: REPEAT ITERATE l; UNTIL true END REPEAT `L`",
+        "a: BEGIN SELECT 1; END; a: LOOP LEAVE a; END LOOP a",
+        "IDENTIFIER('a'): BEGIN LEAVE IDENTIFIER('A'); END `a`",
+        "`a.b`: BEGIN LEAVE `a.b`; END `a.b`", "IDENTIFIER('left'): BEGIN LEAVE `left`; END",
+        "FOR IDENTIFIER('r') AS (SELECT 1) DO SELECT 1; END FOR; r: BEGIN LEAVE r; END",
+        "a: BEGIN DECLARE a CONDITION; DECLARE a INT; END",
+        "s: LOOP FOR row AS VALUES 1 DO ITERATE s; END FOR; END LOOP s",
+        "BEGIN DECLARE e CONDITION; END; BEGIN DECLARE E CONDITION; END",
+    ] { check_utility("BEGIN $body; END", "sparksql")? }
+    for body in [
+        "LEAVE a", "ITERATE a", "a: BEGIN ITERATE a; END", "a: LOOP LEAVE b; END LOOP",
+        "a: BEGIN END; LEAVE a", "a: LOOP LEAVE a; END LOOP b", "BEGIN SELECT 1; END a",
+        "a: FOR a AS SELECT 1 DO SELECT 1; END FOR",
+        "a: BEGIN A: LOOP SELECT 1; END LOOP; END", "a: LOOP BEGIN a: BEGIN END; END; END LOOP",
+        "FOR x AS SELECT 1 DO LEAVE x; END FOR", "FOR x AS SELECT 1 DO ITERATE x; END FOR",
+        "FOR x AS SELECT 1 DO FOR X AS SELECT 1 DO SELECT 1; END FOR; END FOR",
+        "FOR x AS SELECT 1 DO x: BEGIN SELECT 1; END; END FOR",
+    ] { assert (try check_utility("BEGIN $body; END", "sparksql")).is_err() }
+    for bad in ["SESSION", "sys", "SyStemX", "`BUILTIN`", "IDENTIFIER('sys1')", "UNION", "IDENTIFIER(:a)", "IDENTIFIER('a.b')"] {
+        assert (try check_utility("BEGIN $bad: BEGIN SELECT 1; END; END", "sparksql")).is_err()
+        assert (try check_utility("BEGIN FOR $bad AS SELECT 1 DO SELECT 1; END FOR; END", "sparksql")).is_err()
+    }
+}
+
+test "Spark script keywords can label statements without consuming colon parameters" {
+    for name in ["END", "ELSE", "ELSEIF", "WHEN", "EXCEPTION", "LOOP", "FOR", "IF", "SELECT", "DECLARE", "SET", "RESET"] {
+        check_utility("BEGIN IF true THEN $name: BEGIN LEAVE $name; END $name; END IF; END", "sparksql")?
+    }
+    for key in ["begin", "loop", "for", "while", "repeat"] {
+        check_utility("BEGIN SELECT :$key; SELECT : $key FROM t; SELECT :$key + 1; VALUES :$key; END", "sparksql")?
+    }
+    assert (try check_utility("SELECT: BEGIN SELECT 1; END SELECT", "sparksql")).is_err()
+}
+
+test "Spark parser unwinds nested controls after errors and retries" {
+    for sql in [
+        "BEGIN DECLARE err CONDITION; a: FOR x AS SELECT 1 DO BEGIN LEAVE nope; END; END FOR a; END",
+        "BEGIN DECLARE err CONDITION; DECLARE EXIT HANDLER FOR err BEGIN DECLARE ERR CONDITION; END; END",
+        "BEGIN a: LOOP ITERATE a; END LOOP other; END",
+        "BEGIN a: BEGIN DECLARE err CONDITION; DECLARE `ERR` CONDITION; END a; END",
+    ] {
+        let t = lex(sql, "sparksql")
+        let p = ValParser { t: t.view_of(), sql, dialect: "sparksql" }
+        assert (try val_statement(mut p)).is_err()
+        assert p.spark_scopes.is_empty()
+    }
+    let block = "BEGIN DECLARE e CONDITION; a: LOOP LEAVE a; END LOOP; END"
+    check_utility("$block; $block", "sparksql")?
+    let merge = "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET x=1 WHEN MATCHED THEN DELETE"
+    let retry = "BEGIN DECLARE e CONDITION; a: LOOP $merge; LEAVE a; END LOOP; END"
+    let sql = "$block; $retry; $block"
+    let ranges: Vec<Span> = []
+    let t = lex(sql, "sparksql")
+    assert (try val_parse_ranges_with_dialect(sql, t.view_of(), "sparksql", mut ranges)).is_err()
+    assert ranges.is_empty()
+    let _ = val_parse_ranges_with_dialect(sql, t.view_of(), "sparksql", mut ranges, true)?
+    assert ranges.len() == 3
+    let bad = "$retry; BEGIN a: BEGIN ITERATE a; END; END"
+    assert (try val_parse_ranges_with_dialect(bad, lex(bad, "sparksql"), "sparksql", mut ranges, true)).is_err()
+    assert ranges.is_empty()
+}
+
+test "Spark scope sizes follow block nesting and support many sibling declarations" {
+    let deep = ""
+    for _ in 0..54 { deep.push("BEGIN ") }
+    for _ in 0..54 { deep.push("END;") }
+    let t = lex(deep, "sparksql")
+    let p = ValParser { t: t.view_of(), sql: deep, dialect: "sparksql" }
+    let .Err(error) = try val_statement(mut p) else { assert false; return }
+    assert error.text == "recursion limit exceeded" && p.spark_scopes.is_empty()
+    let many = "BEGIN "
+    for i in 0..512 { many.push("DECLARE e$i CONDITION; ") }
+    check_utility("$many END", "sparksql")?
+    check_val_error("$many BEGIN DECLARE E0 CONDITION; END; END", "sparksql", "Duplicate condition in scope")
+}

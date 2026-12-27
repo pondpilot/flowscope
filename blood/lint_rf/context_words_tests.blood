@@ -1,0 +1,220 @@
+namespace flowscope
+
+test "RF03 and AL02 keep both operands of dialect comparison operators" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (dialect, operator) in [
+        ("teradata", "EQ"), ("teradata", "LE"), ("teradata", "GT"),
+        ("sqlite", "GLOB"), ("sqlite", "NOT MATCH"), ("exasol", "REGEXP_LIKE"),
+    ] {
+        let sql = "SELECT a $operator b FROM tab"
+        assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert issues.len() == 2
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT tab.a $operator tab.b FROM tab"
+        rf_write_names(sql, dialect, "a b tab")?
+    }
+    let alias = "SELECT k EQ FROM tab"
+    let aliases = lint_test_findings(alias, "teradata", "LINT_AL_002")?
+    assert aliases.len() == 1 && al_test_fix(alias, aliases[0]) == "SELECT k AS EQ FROM tab"
+    rf_write_names("SELECT a EQ b, x LE y, my_func(GT) FROM tab", "teradata", "a b x y GT tab")?
+    rf_write_names("SELECT some_type 'x', t.c 'alias' FROM t", "teradata", "t c t")?
+    assert lint_test_findings("SELECT EQ + 1, my_func(LE) FROM t", "teradata", "LINT_RF_003", cfg)?.is_empty()
+}
+
+test "Postfix null tests are syntax while contextual projection aliases still supply names" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT a ISNULL, b NOTNULL FROM tab"
+    for dialect in ["postgres", "duckdb", "sqlite", "redshift", "vertica"] {
+        assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+        rf_write_names(sql, dialect, "a b tab")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT tab.a ISNULL, tab.b NOTNULL FROM tab"
+    }
+    let aliases = "SELECT k FIRST, v LAST FROM tab"
+    let issues = lint_test_findings(aliases, "postgres", "LINT_RF_003", cfg)?
+    assert rf_test_fix(aliases, issues, "LINT_RF_003") == "SELECT tab.k FIRST, tab.v LAST FROM tab"
+    rf_write_names(aliases, "postgres", "k FIRST v LAST tab")?
+    rf_write_names("SELECT k ASC, v DESC FROM tab", "sqlite", "k ASC v DESC tab")?
+}
+
+test "RF03 keeps PostgreSQL sort operators and collation names outside safe table edits" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT a OPERATOR(public.+) b FROM t ORDER BY k USING OPERATOR(pg_catalog.<)"
+    assert lint_test_findings(sql, "postgres", "LINT_AL_002")?.is_empty()
+    rf_write_names(sql, "postgres", "a public b t k pg_catalog")?
+    let issues = lint_test_findings(sql, "postgres", "LINT_RF_003", cfg)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+        "SELECT t.a OPERATOR(public.+) t.b FROM t ORDER BY t.k USING OPERATOR(pg_catalog.<)"
+    let collation = "SELECT a COLLATE c FROM tab"
+    let checks = lint_test_findings(collation, "postgres", "LINT_RF_003", cfg)?
+    assert checks.len() == 2 && checks[1].span == .Some(Span { start: 17, end: 18 })
+    assert checks[1].autofix.is_none()
+    assert rf_test_fix(collation, checks, "LINT_RF_003") == "SELECT tab.a COLLATE c FROM tab"
+    rf_write_names(collation, "postgres", "a c tab")?
+}
+
+test "RF03 skips MariaDB GROUP_CONCAT LIMIT variables and qualifies ordered values" {
+    let sql = "SELECT GROUP_CONCAT(a ORDER BY b LIMIT n OFFSET m) FROM tab"
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    rf_write_names(sql, "mariadb", "a b tab")?
+    let issues = lint_test_findings(sql, "mariadb", "LINT_RF_003", cfg)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+        "SELECT GROUP_CONCAT(tab.a ORDER BY tab.b LIMIT n OFFSET m) FROM tab"
+}
+
+test "Spark interval fields stop before an operand and an independent alias" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT INTERVAL -2 HOUR '3' MINUTE, INTERVAL 1 DAY + v FROM t"
+    for dialect in ["databricks", "sparksql"] {
+        rf_write_names(sql, dialect, "v t")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("+ v", "+ t.v")
+        assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+        let alias = "SELECT INTERVAL 1 DAY + x minute FROM t"
+        let labels = lint_test_findings(alias, dialect, "LINT_AL_002")?
+        assert labels.len() == 1 && al_test_fix(alias, labels[0]) == alias.replace("x minute", "x AS minute")
+    }
+    rf_write_names("SELECT INTERVAL '1 day' minute FROM t", "databricks", "t")?
+}
+
+test "RF06 visits Spark metadata names and named Athena ROW fields" {
+    rf_write_names("DESCRIBE HISTORY data.orders", "databricks", "data orders")?
+    rf_write_names("SELECT * FROM (DESCRIBE DETAIL data.orders) AS d", "databricks", "data orders d")?
+    rf_write_names("DESCRIBE HISTORY delta.`/my/path`", "databricks", "")?
+    rf_write_names("SELECT CAST(ROW(1, 2) AS ROW(x BIGINT, y DOUBLE)) FROM t", "athena", "x y t")?
+    rf_write_names("SELECT CAST(a AS ROW(x INT, y ROW(a VARCHAR, b INT))) FROM t", "athena", "a x y a b t")?
+}
+
+test "RF03 keeps DuckDB struct labels separate from MAP key and value expressions" {
+    let sql = "SELECT {id: x, label: y}, MAP {k: v, 'x': z} FROM t"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let issues = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+    assert issues.len() == 5
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT {id: t.x, label: t.y}, MAP {t.k: t.v, 'x': t.z} FROM t"
+    rf_write_names(sql, "duckdb", "id x label y k v z t")?
+    let nested = "SELECT {\"id\": a, 'label': b, xyz: MAP {k: v}} FROM t"
+    let checks = lint_test_findings(nested, "duckdb", "LINT_RF_003", cfg)?
+    assert rf_test_fix(nested, checks, "LINT_RF_003") == "SELECT {\"id\": t.a, 'label': t.b, xyz: MAP {t.k: t.v}} FROM t"
+    rf_write_names(nested, "duckdb", "a b xyz k v t")?
+    let multi = "SELECT {id: other.number, label: x} FROM t, r"
+    let scope = rf_test(multi, "duckdb", r#"{"RF01":{"force_enable":true},"RF02":{"force_enable":true}}"#)?
+    assert rf_test_count(scope, "LINT_RF_001") == 1
+    assert rf_test_count(scope, "LINT_RF_002") == 1
+    rf_write_names("SELECT map, map([a, b], [c, d]), MAP {} FROM t", "duckdb", "map a b c d t")?
+}
+
+test "RF06 reads MariaDB qualified declarations through the final field and its options" {
+    let sql = "CREATE TABLE t (t.c INT REFERENCES j(id), .z TEXT, db.t.x INT)"
+    rf_write_names(sql, "mariadb", "t t c j id z db t x")?
+    let cfg = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    assert lint_test_findings(sql, "mariadb", "LINT_RF_006", cfg)?.len() == 9
+    rf_write_names("CREATE TABLE t (`t`.`c` INT REFERENCES j(id), .`z` TEXT)", "mariadb", "t j id")?
+}
+
+test "RF visits SQL/JSON inputs, variable names and nested columns in separate roles" {
+    let sql = r"SELECT jt.k FROM orders AS o, JSON_TABLE(o.doc, '$' AS root PASSING o.key_id AS arg COLUMNS(k INT DEFAULT o.cost ON EMPTY, NESTED PATH '$.items[*]' AS items COLUMNS(seq FOR ORDINALITY, id INT))) AS jt"
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        rf_write_names(sql, dialect, "jt k orders o o doc root o key_id arg k o cost items seq id jt")?
+        assert lint_test_findings(sql, dialect, "LINT_RF_002")?.is_empty()
+        assert lint_test_findings(sql, dialect, "LINT_AL_005")?.is_empty()
+        let unqualified = sql.replace("o.key_id", "key_id").replace("o.cost", "cost")
+        assert lint_test_findings(unqualified, dialect, "LINT_RF_002")?.len() == 2
+        let unknown = sql.replace("o.cost", "supplier.cost")
+        assert lint_test_findings(unknown, dialect, "LINT_RF_001")?.len() == 1
+    }
+    let direct = r"SELECT jt.id FROM JSON_TABLE(doc, '$' COLUMNS(id INT PATH '$.id')) AS jt"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["postgres", "mysql", "mariadb", "oracle"] {
+        rf_write_names(direct, dialect, "jt id doc id jt")?
+        let inputs = lint_test_findings(direct, dialect, "LINT_RF_003", cfg)?
+        assert inputs.len() == 1 && inputs[0].autofix.is_none()
+    }
+}
+
+test "PostgreSQL XMLTABLE inputs retain diagnostics without introducing output qualifiers" {
+    let sql = "SELECT x.id FROM XMLTABLE('/a' PASSING payload COLUMNS id INT) AS x"
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    // SQLFluff 4.6.1 uses the ordinary function grammar here. Neither
+    // its keyword references nor the input can be bound to x.
+    let inputs = lint_test_findings(sql, "postgres", "LINT_RF_003", cfg)?
+    assert inputs.len() == 5
+    for issue in inputs { assert issue.autofix.is_none() }
+    rf_write_names(sql, "postgres", "x id PASSING payload COLUMNS id INT x")?
+    let outer = sql.replace("FROM XMLTABLE", "FROM docs AS d, XMLTABLE").replace("payload", "d.data")
+    assert lint_test_findings(outer, "postgres", "LINT_RF_001")?.is_empty()
+    assert lint_test_findings(outer.replace("d.data", "z.data"), "postgres", "LINT_RF_001")?.len() == 1
+}
+
+test "RF03 keeps nested DuckDB struct and MAP groups in a single grouping term" {
+    let sql = "SELECT x FROM t GROUP BY {m: MAP {k: v, x: y}, x: a}"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let issues = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT t.x FROM t GROUP BY {m: MAP {t.k: t.v, t.x: t.y}, x: t.a}"
+}
+
+test "Duration fields in Hive and Athena differ from aliases on functions and typed values" {
+    for dialect in ["hive", "impala", "athena"] {
+        for value in ["1", "'1'", "(id)", "id + (k)"] {
+            let sql = "SELECT $value DAY FROM tab"
+            assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+        }
+        rf_write_names("SELECT 'abc' DAY, (k) HOUR FROM t", dialect, "k t")?
+        for value in ["f(id)", "id", "DATE '2020-01-01'"] {
+            let sql = "SELECT $value DAY FROM tab"
+            let issues = lint_test_findings(sql, dialect, "LINT_AL_002")?
+            assert issues.len() == 1 && al_test_fix(sql, issues[0]) == "SELECT $value AS DAY FROM tab"
+        }
+        let cfg = r#"{"AL02":{"aliasing":"implicit"}}"#
+        let aliased = lint_test_findings("SELECT '1' AS DAY FROM tab", dialect, "LINT_AL_002", cfg)?
+        assert aliased.len() == 1 && aliased[0].autofix.is_none()
+    }
+    rf_write_names("SELECT '1-2' YEAR TO MONTH, '1 02:03:04' DAY TO SECOND FROM t", "hive", "t")?
+    rf_write_names("SELECT 1 DAYS, 1 NANO, 1 MICROSECOND FROM t", "hive", "MICROSECOND t")?
+    rf_write_names("SELECT 1 DAYS, 1 DAY FROM t", "athena", "DAYS t")?
+}
+
+test "Flink interval units and temporal ceiling syntax do not become input references" {
+    let sql = "SELECT CEILING(x TO DAY), FLOOR(y TO MINUTE), INTERVAL '1' MINUTE FROM tab"
+    rf_write_names(sql, "flink", "x y tab")?
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let issues = lint_test_findings(sql, "flink", "LINT_RF_003", mode)?
+    assert issues.len() == 2
+    let plural = "SELECT INTERVAL '1' MINUTES FROM tab"
+    rf_write_names(plural, "flink", "MINUTES tab")?
+    let lint = lint_test_findings(plural, "flink", "LINT_AL_002")?
+    assert lint.len() == 1 && lint[0].autofix.is_none()
+}
+
+test "Pattern operands can have clause names without becoming labels or ending a join" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for dialect in ["ansi", "teradata", "db2", "databricks"] {
+        let label = "SELECT u.x RLIKE FROM u"
+        let found = lint_test_findings(label, dialect, "LINT_AL_002")?
+        assert found.len() == 1 && al_test_fix(label, found[0]) == "SELECT u.x AS RLIKE FROM u"
+        for sql in ["SELECT u.x RLIKE having FROM u", "SELECT * FROM u WHERE u.x RLIKE having"] {
+            assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+            let refs = lint_test_findings(sql, dialect, code, cfg)?
+            assert rf_test_fix(sql, refs, code) == sql.replace("having", "u.having")
+        }
+        let joined = "SELECT * FROM u JOIN v ON u.x RLIKE having CROSS JOIN (SELECT 3)"
+        assert lint_test_findings(joined, dialect, "LINT_RF_002")?.len() == 2
+    }
+    for dialect in ["oracle", "sparksql"] {
+        let sql = "SELECT * FROM u JOIN v ON u.x RLIKE limit CROSS JOIN (SELECT 3)"
+        assert lint_test_findings(sql, dialect, "LINT_RF_002")?.len() == 2
+    }
+}
+
+test "T-SQL procedure arguments and cursor names stay outside the preceding SELECT" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for word in ["RLIKE", "REGEXP"] {
+        let sql = "SELECT k FROM u WHERE u.x $word col"
+        let refs = lint_test_findings(sql, "mssql", code, cfg)?
+        assert rf_test_fix(sql, refs, code) == "SELECT u.k FROM u WHERE u.x $word col"
+        assert rf_ddl_names(sql, "mssql")? == ["k", "u", "u", "x", word.clone(), "col"]
+    }
+    assert rf_ddl_names("SELECT t.k FETCH FROM t", "mssql")? == ["t", "k", "t"]
+    assert rf_ddl_names("FETCH NEXT FROM item_cursor INTO @v", "mssql")? == ["item_cursor"]
+}

@@ -1,0 +1,101 @@
+namespace flowscope
+
+// WITH FILL belongs to one sort key. Its bounds and step are expressions.
+// INTERPOLATE follows the complete list and declares its own target names.
+priv fn rf_click_order(doc: LintInput, start: u64, end: u64, mut orders: Vec<RfRange>) {
+    if start >= end { return }
+    let t = doc.tokens
+    let depth = t[start].depth
+    let first = start
+    let i = start
+    let fill = false
+    while i < end {
+        if t[i].depth != depth || i == start || t[i - 1].text == "." { i += 1; continue }
+        if t[i].word("WITH") && i + 1 < end && t[i + 1].word("FILL") {
+            if first < i { orders.push(RfRange { start: first, end: i, role: .Order }) }
+            fill = true
+            let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: i + 2 }
+            while val_key(p) is "FROM" | "TO" | "STEP" | "STALENESS" {
+                p.i += 1
+                let value = p.i
+                if (try val_expr(mut p)).is_err() { return }
+                if value < p.i { orders.push(RfRange { start: value, end: p.i, role: .Order }) }
+            }
+            i = p.i
+            if i < end && t[i].text == "," { i += 1 }
+            first = i
+            continue
+        }
+        if fill && t[i].word("INTERPOLATE") && (i + 1 == end || t[i + 1].text == "(") {
+            if first < i { orders.push(RfRange { start: first, end: i, role: .Order }) }
+            if i + 1 == end { return }
+            let close = rf_close(t, i + 1, end)
+            let p = ValParser { t: t.view_of()[..close], sql: doc.sql, dialect: doc.dialect, i: i + 2 }
+            while p.i < close && t[p.i].ident() {
+                // The native grammar requires a single identifier here.
+                // Expose the RF03 finding without creating an invalid edit.
+                orders.push(RfRange { start: p.i, end: p.i + 1, role: .SearchColumn })
+                p.i += 1
+                if val_take(mut p, "AS") {
+                    let value = p.i
+                    if (try val_expr(mut p)).is_err() { return }
+                    if value < p.i { orders.push(RfRange { start: value, end: p.i, role: .Order }) }
+                }
+                if !val_take(mut p, ",") { break }
+            }
+            return
+        }
+        i += 1
+    }
+    if first < end { orders.push(RfRange { start: first, end, role: .Order }) }
+}
+
+// LIMIT BY columns and SETTINGS names are identifiers outside the
+// SELECT's reference buffer. Neither may be qualified against its FROM.
+priv fn rf_click_limit(
+    doc: LintInput, at: u64, end: u64, names: RfNames, rules: RfOptions,
+    mut ranges: Vec<RfRange>, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: at + 1, lint_extensions: true }
+    let .Ok(limit) = try val_click_limit(mut p, true) else { return }
+    let by = if limit.by { rf_next_keyword(t, at + 1, p.i, t[at].depth, "BY") } else { p.i }
+    let offset = rf_next_keyword(t, at + 1, by, t[at].depth, "OFFSET")
+    if at + 2 == offset && t[at + 1].word("ALL") {
+        if names != .None { rf_candidate(t[at + 1], .Other, rules, mut out) }
+    } else if at + 1 < offset {
+        ranges.push(RfRange { start: at + 1, end: offset, role: .InputValue })
+    }
+    if offset + 1 < by { ranges.push(RfRange { start: offset + 1, end: by, role: .InputValue }) }
+    if by + 1 >= p.i || names == .None { return }
+    let item = by + 1
+    let stop = p.i
+    if t[item].text == "(" && rf_close(t, item, stop) == stop - 1 {
+        item += 1
+        stop -= 1
+    }
+    for i in item..=stop {
+        if i != stop && (t[i].text != "," || t[i].depth != t[item].depth) { continue }
+        if item < i && t[item].ident() && qualified_end(t, item) == i {
+            rf_relation_parts(t, item, i, rules, mut out, .Other)
+        }
+        item = i + 1
+    }
+}
+
+// A bare setting value (including true/false) is also parsed as a name.
+// Keep quoted strings, parameters and nested map values opaque.
+priv fn rf_click_settings(doc: LintInput, at: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: at + 1, lint_extensions: true }
+    while p.i < end && t[p.i].ident() {
+        let key = p.i
+        if (try val_name(mut p)).is_err() || !val_take(mut p, "=") { return }
+        rf_relation_parts(t, key, p.i - 1, rules, mut out, .Other)
+        let value = p.i
+        let parameter = t[key].text.starts_with("param_")
+        if (try val_click_setting_value(mut p, parameter, true)).is_err() { return }
+        if value + 1 == p.i && t[value].ident() { rf_candidate(t[value], .Other, rules, mut out) }
+        if !val_take(mut p, ",") { break }
+    }
+}

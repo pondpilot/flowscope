@@ -1,0 +1,84 @@
+namespace flowscope
+
+// Unlike an expression in a projection, function contents can match
+// several expressions without commas. A field left over from an interval
+// is a new reference or call. It cannot be a column alias.
+priv fn cp_argument_field(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, if val_at(t, at + 1) == "(" { .Function } else { .ArgumentName })
+}
+
+priv fn cp_interval_argument(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let value = at + 1
+    if val_at(t, value) is "+" | "-" { value += 1 }
+    if value >= t.len() { return }
+    let grouped = t[value].text == "("
+    let field = if grouped { cp_group_end(t, value) } else { value + 1 }
+    // T-SQL tries the name and numeric expressions independently.
+    if dialect_family(dialect) == "mssql" && t[value].kind == "number" {
+        words.insert(t[at].start, .ArgumentName)
+    }
+    if (dialect is "ansi" | "postgres") && (val_at(t, field) is "+" | "-" | "*" | "/") {
+        let p = ValParser { t, i: value, dialect, sql: "", lint_extensions: true }
+        if (try val_expr(mut p)).is_ok() { field = p.i }
+    }
+    if dialect == "db2" && val_at(t, field) == "TO" && val_db2_duration(val_at(t, field + 1)) {
+        words.insert(t[field + 1].start, .Keyword)
+    }
+    if field >= t.len() || !val_interval_field(t[field].upper, dialect) { return }
+    if !words.contains(t[field].start) && !(dialect == "db2" && val_db2_duration(t[field].upper)) {
+        cp_argument_field(t, field, mut words)
+    }
+    // ANSI's interval expression consumes just one unit. In DB2 the
+    // second unit can label a duration whose value is the name TO.
+    if !(dialect is "ansi" | "db2" | "teradata" | "trino" | "databricks") { return }
+    let p = ValParser { t, i: field + 1, dialect, sql: "" }
+    if (try val_precision(mut p)).is_err() || val_key(p) != "TO" || !infer_interval_field(val_next(p)) { return }
+    if dialect == "databricks" && p.i == field + 1 { return }
+    words.insert(t[p.i].start, .ArgumentName)
+    if dialect != "db2" { cp_argument_field(t, p.i + 1, mut words) }
+}
+
+// A comma continues the argument list only if the first expression
+// reaches it. A leftover field or aggregate ORDER BY starts a new match.
+priv fn cp_interval_list(t: [Token], end: u64, close: u64, dialect: str) -> bool {
+    if end >= close { return false }
+    if t[end].text == "," { return true }
+    if t[end].kind != "operator" && !(t[end].text is "+" | "-" | "*" | "/") { return false }
+    let p = ValParser { t: t[..close], i: end + 1, dialect, sql: "", lint_extensions: true }
+    (try val_expr(mut p)).is_ok() && val_key(p) == ","
+}
+
+// A typed constant such as ALL INTERVAL '1' consumes the constructor but
+// may leave its unit behind. A DISTINCT list wins only if it consumes
+// more input, e.g. another argument or a longer interval expression.
+priv fn cp_interval_modifier(t: [Token], call: CpCall, close: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let at = call.open + 1
+    let value = at + 2
+    let all = t[at].word("ALL")
+    let vertica = dialect == "vertica"
+    if value >= close || dialect == "sqlite" || !cp_literal_datatype(t[at].upper, dialect, false) { return false }
+    let quoted = t[value].kind == "string" && t[value].text.starts_with("'")
+    let expression = t[value].kind == "number" || (t[value].upper is "TRUE" | "FALSE" | "NULL" | "(")
+    if !quoted && (!vertica || (!all && expression)) { return false }
+    let field = if quoted { value + 1 } else { value }
+    let key = val_at(t, field)
+    let duration = dialect == "db2" && val_db2_duration(key)
+    let qualified = duration || (dialect is "oracle" | "vertica") && infer_interval_field(key)
+    if dialect == "oracle" && !qualified { return false }
+    let end = if qualified { field + 1 } else { field }
+    if qualified && !duration && val_at(t, end) == "TO" && infer_interval_field(val_at(t, end + 1)) {
+        end += 2
+        if vertica && val_at(t, end) == "(" { end = cp_group_end(t, end) }
+    }
+    if !all {
+        if quoted && !qualified && cp_date_unit(key, dialect) { return false }
+        if duration && val_db2_duration(val_at(t, end)) { return false }
+        if call.argument != 1 && cp_interval_list(t, end, close, dialect) { return false }
+    }
+    let pg = dialect_family(dialect) == "postgres" || dialect == "duckdb"
+    words.insert(t[at].start, .Type)
+    words.insert(t[at + 1].start, if pg { .Type } else { .Keyword })
+    if all && vertica && t[value].kind == "number" { end = value + 1 }
+    if val_interval_field(val_at(t, end), dialect) { cp_argument_field(t, end, mut words) }
+    true
+}

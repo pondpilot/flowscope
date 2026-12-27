@@ -1,0 +1,313 @@
+namespace flowscope
+
+test "completion distinguishes write destinations from readable CTE sources" {
+    for (dialect, sql) in [
+        ("postgres", "INSERT INTO us|"), ("postgres", "UPDATE |"), ("mysql", "DELETE FROM us|"),
+        ("bigquery", "MERGE INTO |"), ("bigquery", "INSERT us|"), ("bigquery", "MERGE us|"),
+        ("mssql", "BULK INSERT |"), ("hive", "INSERT OVERWRITE TABLE |"),
+        ("duckdb", "INSERT OR REPLACE INTO |"), ("postgres", "ALTER TABLE |"),
+        ("postgres", "DROP TABLE IF EXISTS |"), ("mysql", "TRUNCATE TABLE |"),
+        ("postgres", "CREATE INDEX idx ON |"), ("postgres", "WITH q AS (SELECT 1) INSERT INTO |"),
+    ] {
+        let result = items_scoped(dialect, sql)
+        assert items_test_top(result, "public.users")
+        for item in result.items { assert item.kind == "schemaTable" }
+    }
+    for sql in ["UPDATE main.public.|", "DELETE FROM main.public.|", "INSERT INTO main.public.|",
+        "ALTER TABLE IF EXISTS main.public.|", "MERGE INTO users u USING main.public.|"] {
+        assert items_scoped_names("postgres", sql) == ["orders", "users"]
+    }
+    for sql in ["UPDATE users u SET email=x.total FROM |", "DELETE FROM users USING |",
+        "MERGE INTO users u USING |"] {
+        let result = items_scoped("postgres", "WITH x AS (SELECT total FROM orders) $sql")
+        assert items_test_top(result, "x") && items_test_top(result, "public.orders")
+    }
+}
+
+test "completion keeps FROM-first insert destinations out of shared source projections" {
+    let first = "FROM orders o INSERT INTO users SELECT o.id"
+    for dialect in ["hive", "sparksql"] {
+        let insert = "FROM orders o INSERT INTO users (id, |) SELECT o.id, o.total"
+        assert items_scoped_names(dialect, insert) == ["email"]
+        assert items_scoped_names(dialect, "$first INSERT OVERWRITE TABLE archive.users (|)") == ["legacy"]
+        assert items_scoped_names(dialect, "$first INSERT OVERWRITE TABLE archive.users SELECT o.|") == ["id", "total"]
+        let names = items_scoped_names(dialect, "$first INSERT OVERWRITE TABLE archive.users SELECT |")
+        assert names.contains("total") && !names.contains("email") && !names.contains("legacy")
+    }
+    let execute = "EXECUTE INSERT INTO users (id, |) SELECT * FROM orders"
+    assert items_scoped_names("flink", execute) == ["email"]
+}
+
+test "completion offers table targets alongside optional write keywords" {
+    for (dialect, sql) in [
+        ("generic", "MERGE us|ers t USING orders s ON TRUE"),
+        ("teradata", "INSERT us|ers (1, 'ada')"), ("flink", "INSERT OVERWRITE us|ers SELECT * FROM orders"),
+        ("bigquery", "DELETE us|ers WHERE id=1"), ("postgres", "TRUNCATE us|ers"),
+        ("singlestore", "TRUNCATE us|"), ("postgres", "TRUNCATE TABLE ONLY orders, ONLY us|"),
+        ("starrocks", "INSERT OVERWRITE us|"), ("sparksql", "INSERT OVERWRITE us|ers SELECT * FROM orders"),
+        ("hive", "CREATE UNIQUE INDEX ix ON TABLE us|"), ("postgres", "CREATE INDEX ix ON ONLY us|"),
+        ("mssql", "CREATE NONCLUSTERED INDEX ix ON us|"),
+    ] {
+        assert items_test_top(items_scoped(dialect, sql), "public.users")
+    }
+    let spark = items_scoped_names("sparksql", "INSERT OVERWRITE main.public.|")
+    assert spark == ["orders", "users"]
+    let truncate = items_scoped("postgres", "TRUNCATE |")
+    assert items_test_top(truncate, "TABLE") && items_test_top(truncate, "public.users")
+    assert items_scoped_names("mssql", "TRUNCATE |") == ["TABLE"]
+}
+
+test "completion separates assignment lists and recognizes MERGE default values" {
+    for dialect in ["mysql", "mariadb"] {
+        let insert = "INSERT INTO users SET id=1, em|ail='a' AS u(n,m) ON DUPLICATE KEY UPDATE email=m"
+        assert items_scoped_names(dialect, insert) == ["email"]
+    }
+    let join = "UPDATE u JOIN users AS u ON TRUE JOIN orders o ON TRUE SET u.em|ail='a'"
+    assert items_test_top(items_scoped("mysql", join), "email")
+    let merge = "MERGE INTO users u USING orders o ON u.id=o.id WHEN NOT MATCHED THEN INSERT"
+    assert items_test_top(items_scoped("postgres", "$merge DEF|AULT VALUES"), "DEFAULT")
+    assert items_scoped_names("postgres", "$merge DEFAULT |") == ["VALUES"]
+}
+
+test "completion follows local index and ALTER column syntax" {
+    for (dialect, sql) in [
+        ("hive", "CREATE INDEX ix ON TABLE users(id, |)"),
+        ("mssql", "CREATE UNIQUE CLUSTERED INDEX ix ON users(id, |)"),
+        ("postgres", "CREATE INDEX ix ON ONLY users(id, |)"),
+        ("fabric", "ALTER TABLE users DROP COLUMN IF EXISTS id, |"),
+        ("mssql", "ALTER TABLE users DROP COLUMN |, id"),
+        ("snowflake", "ALTER TABLE users DROP COLUMN id, IF EXISTS |"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email"]
+    }
+    let drop = "ALTER TABLE users ON CLUSTER '{cluster}' DROP COLUMN IF EXISTS |"
+    assert items_scoped_names("clickhouse", drop) == ["email", "id"]
+    let rename = "ALTER TABLE users ON CLUSTER prod RENAME COLUMN | TO new_name"
+    assert items_scoped_names("clickhouse", rename) == ["email", "id"]
+    let another = "ALTER TABLE users DROP COLUMN id, ADD COLUMN |"
+    assert items_scoped_names("snowflake", another).is_empty()
+}
+
+test "completion decodes Unicode identifier escape clauses without changing cursor offsets" {
+    for dialect in ["postgres", "trino"] {
+        let target = r#"SELECT u.| FROM U&"us!0065rs" UESCAPE '!' u"#
+        assert items_scoped_names(dialect, target) == ["email", "id"]
+        let alias = r#"SELECT U&"!0075" UESCAPE '!'.| FROM users AS u"#
+        let result = items_scoped(dialect, alias)
+        assert result.items.len() == 2 && result.token is .Some(t) && t.span.end == (alias.find("|") ?? 0)
+    }
+    let insert = r#"INSERT INTO users (U&"!0069d" UESCAPE '!', |)"#
+    assert items_scoped_names("postgres", insert) == ["email"]
+}
+
+test "completion keeps PostgreSQL data-modifying CTE scopes separate" {
+    for sql in [
+        "WITH changed AS (UPDATE users SET | RETURNING *) SELECT * FROM changed",
+        "WITH changed AS (DELETE FROM users u WHERE u.| RETURNING u.id) SELECT * FROM changed",
+        "WITH changed AS (DELETE FROM users RETURNING *) SELECT c.| FROM changed c",
+        "WITH changed AS (INSERT INTO users VALUES(1) RETURNING id, email) SELECT c.| FROM changed c",
+        "WITH users AS (SELECT total FROM orders) UPDATE users u SET email=u.|",
+    ] {
+        assert items_scoped_names("postgres", sql) == ["email", "id"]
+    }
+    let prior = "WITH src AS (SELECT * FROM orders), changed AS (UPDATE users u SET email=s.| FROM src s RETURNING u.*)"
+    assert items_scoped_names("postgres", "$prior SELECT * FROM changed") == ["id", "total"]
+    let alias = "WITH changed AS (UPDATE users SET email=1 RETURNING id, email AS addr) SELECT c.| FROM changed c"
+    assert items_scoped_names("postgres", alias) == ["addr", "id"]
+    let merge = "WITH merged AS (MERGE INTO users t USING orders s ON t.id=s.id WHEN MATCHED THEN DELETE"
+    let output = "RETURNING merge_action() AS action, t.id) SELECT m.| FROM merged m"
+    assert items_scoped_names("postgres", "$merge $output") == ["action", "id"]
+    assert items_scoped_names("postgres", "WITH changed AS (INSERT INTO users (id, |") == ["email"]
+    let view = "WITH x AS (SELECT id,email AS name FROM users) UPDATE x SET |"
+    assert items_scoped_names("mssql", view) == ["id", "name"]
+}
+
+test "completion uses the active INSERT target and omits occupied columns on either side" {
+    for (dialect, sql) in [
+        ("postgres", "INSERT INTO users AS u (id, |"),
+        ("postgres", "INSERT INTO users (|, id) SELECT total, id FROM orders"),
+        ("sqlite", "INSERT OR IGNORE INTO users (id, |"),
+        ("mysql", "REPLACE INTO users (id, |"),
+        ("hive", "INSERT INTO TABLE users PARTITION (region='us') (id, |)"),
+        ("hive", "INSERT INTO TABLE users PARTITION (id=1, |) SELECT * FROM orders"),
+        ("sparksql", "INSERT INTO TABLE users (id, |)"),
+        ("bigquery", "INSERT `main.public.users` (id, |"),
+        ("mssql", "INSERT TOP (10) INTO [public].[users] ([id], |)"),
+        ("oracle", "INSERT ALL INTO orders (id) INTO users (id, |) SELECT * FROM orders"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email"]
+    }
+    assert items_scoped_names("postgres", "INSERT INTO unknown_table (|)").is_empty()
+    assert items_scoped_names("postgres", "INSERT INTO users (email, id, |)").is_empty()
+    assert items_scoped_names("postgres", "INSERT INTO users VALUES (1, users.|)").is_empty()
+    let replace = "INSERT INTO users REPLACE USING (id, |) SELECT * FROM orders"
+    assert items_scoped_names("databricks", replace) == ["email"]
+    let source = "INSERT INTO users (id,email) SELECT o.| FROM orders o"
+    assert items_scoped_names("postgres", source) == ["id", "total"]
+    let returned = "INSERT INTO users (id,email) SELECT id,total FROM orders RETURNING |"
+    let names = items_scoped_names("postgres", returned)
+    assert names.contains("email") && !names.contains("total")
+}
+
+test "completion separates SET assignment targets from expressions and correlated reads" {
+    for (dialect, sql) in [
+        ("postgres", "UPDATE ONLY public.users u SET | FROM orders o"),
+        ("postgres", "WITH x AS (SELECT * FROM orders) UPDATE users u SET | FROM x"),
+        ("mssql", "UPDATE u SET | FROM users AS u JOIN orders AS o ON u.id=o.id"),
+        ("mssql", "UPDATE TOP (1) users SET |"), ("mysql", "UPDATE LOW_PRIORITY IGNORE users u SET |"),
+        ("mysql", "INSERT INTO users SET |"), ("teradata", "UPD users SET |"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email", "id"]
+    }
+    for sql in ["UPDATE users SET (id, |)=(1,2)", "UPDATE users SET id=COALESCE(1,2), |",
+        "UPDATE users u SET id=o.id, | FROM orders o"] {
+        assert items_scoped_names("postgres", sql) == ["email"]
+    }
+    assert items_scoped_names("postgres", "UPDATE missing SET | FROM orders o").is_empty()
+    assert items_scoped_names("postgres", "UPDATE missing SET | FROM orders missing").is_empty()
+    assert items_scoped_names("postgres", "UPDATE users SET | FROM orders users") == ["email", "id"]
+    assert items_scoped_names("postgres", "UPDATE users u SET o.| FROM orders o").is_empty()
+    assert items_scoped_names("mysql", "UPDATE users u, orders o SET o.|") == ["id", "total"]
+    let multi = "UPDATE users u JOIN orders o ON u.id=o.id SET u.id=1, o.|"
+    assert items_scoped_names("mysql", multi) == ["id", "total"]
+    let derived = "UPDATE users u, (SELECT id,total AS amount FROM orders) o SET u.email=o.|"
+    assert items_scoped_names("mysql", derived) == ["amount", "id"]
+    assert items_scoped_names("postgres", "UPDATE users SET |, email=1") == ["id"]
+    for (dialect, sql) in [
+        ("postgres", "UPDATE users u SET email=o.| FROM orders o"),
+        ("postgres", "WITH x AS (SELECT id,total FROM orders) UPDATE users SET email=x.| FROM x"),
+        ("fabric", "UPDATE u SET email=s.| FROM users u JOIN orders s ON s.id=u.id"),
+        ("postgres", "DELETE FROM users u USING orders o WHERE o.|"),
+        ("mssql", "DELETE u FROM users u JOIN orders o ON o.|"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["id", "total"]
+    }
+    let subquery = "UPDATE users u SET email=(SELECT u.| FROM orders o)"
+    assert items_scoped_names("postgres", subquery) == ["email", "id"]
+    let outer = "UPDATE users u SET email=(SELECT q.| FROM orders o) FROM (SELECT id AS x FROM orders) q"
+    assert items_scoped_names("postgres", outer) == ["x"]
+    assert items_scoped_names("postgres", "SELECT 1; $outer") == ["x"]
+    let values = "DELETE FROM users USING (VALUES (2)) x(n) WHERE x.|"
+    assert items_scoped_names("duckdb", values) == ["n"]
+}
+
+test "completion resolves partial MERGE sources from derived queries, CTEs and row aliases" {
+    for sql in [
+        "MERGE INTO users t USING (SELECT id, total AS price FROM orders) s ON s.|",
+        "WITH x AS (SELECT id, total AS price FROM orders) MERGE INTO users t USING x s ON s.|",
+    ] {
+        assert items_scoped_names("postgres", sql) == ["id", "price"]
+    }
+    let values = "MERGE INTO users WITH (HOLDLOCK) AS t USING (VALUES (1,2)) AS s(k,v) ON"
+    assert items_scoped_names("mssql", "$values s.|") == ["k", "v"]
+    assert items_scoped_names("mssql", "$values t.|") == ["email", "id"]
+    let evolution = "MERGE WITH SCHEMA EVOLUTION INTO users t USING orders s ON s.|"
+    assert items_scoped_names("databricks", evolution) == ["id", "total"]
+    let source = "MERGE INTO users t USING (SELECT id, total FROM orders) s USING"
+    assert items_scoped_names("duckdb", "$source (|)") == ["id"]
+    assert items_scoped_names("duckdb", "$source (id, |)").is_empty()
+}
+
+test "completion enforces MERGE action and matched-row visibility" {
+    let head = "MERGE INTO users t USING orders s ON t.id=s.id WHEN"
+    let update = "$head MATCHED THEN UPDATE SET"
+    let insert = "$head NOT MATCHED THEN INSERT"
+    assert items_scoped_names("postgres", "$update id=s.id, |") == ["email"]
+    assert items_scoped_names("postgres", "$update s.|").is_empty()
+    assert items_scoped_names("postgres", "$update email=s.|") == ["id", "total"]
+    assert items_scoped_names("snowflake", "$insert (id, |)") == ["email"]
+    assert items_scoped_names("snowflake", "$insert (id) VALUES (t.|)").is_empty()
+    assert items_scoped_names("bigquery", "$insert (id) VALUES ((SELECT t.|))").is_empty()
+    assert items_scoped_names("snowflake", "$insert (id) VALUES (s.|)") == ["id", "total"]
+    assert items_scoped_names("bigquery", "$head NOT MATCHED BY SOURCE AND s.|").is_empty()
+    assert items_scoped_names("bigquery", "$head NOT MATCHED AND t.|").is_empty()
+    assert items_scoped_names("bigquery", "$head NOT MATCHED BY SOURCE THEN UPDATE SET email=t.|") == ["email", "id"]
+    assert items_scoped_names("postgres", "$update email=s.total WHEN NOT MATCHED THEN INSERT (|)") == ["email", "id"]
+    assert items_scoped_names("databricks", "$update * EXCEPT (id, |)") == ["email"]
+    let conditional = "$update email=CASE WHEN s.id=1 THEN s.total ELSE t.email END, |"
+    assert items_scoped_names("postgres", conditional) == ["id"]
+    let actions = items_scoped_names("postgres", "$head NOT MATCHED THEN |")
+    assert actions.contains("INSERT") && !actions.contains("UPDATE") && !actions.contains("DELETE")
+}
+
+test "completion limits conflict and OUTPUT aliases to the applicable operation" {
+    let insert = "INSERT INTO users(id) VALUES (1)"
+    for (dialect, sql) in [
+        ("postgres", "$insert ON CONFLICT (|)"),
+        ("postgres", "$insert ON CONFLICT (id) DO UPDATE SET email=EXCLUDED.|"),
+        ("sqlite", "$insert ON CONFLICT DO UPDATE SET email=excluded.|"),
+        ("mysql", "$insert ON DUPLICATE KEY UPDATE |"),
+        ("mysql", "$insert AS vals ON DUPLICATE KEY UPDATE email=vals.|"),
+        ("mssql", "INSERT INTO users(id) OUTPUT inserted.| VALUES (1)"),
+        ("mssql", "UPDATE users SET id=1 OUTPUT deleted.|"),
+        ("fabric", "DELETE FROM users OUTPUT deleted.|"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email", "id"]
+    }
+    assert items_scoped_names("fabric", "DELETE FROM users OUTPUT inserted.|").is_empty()
+    assert items_scoped_names("mssql", "INSERT INTO users OUTPUT deleted.|").is_empty()
+    assert items_scoped_names("postgres", "UPDATE users SET email=excluded.|").is_empty()
+    assert items_scoped_names("postgres", "$insert ON CONFLICT (id) WHERE excluded.|").is_empty()
+    let rows = "INSERT INTO users(id,email) VALUES (1,2) AS vals(n,m) ON DUPLICATE KEY UPDATE email="
+    assert items_scoped_names("mysql", "${rows}vals.|") == ["m", "n"]
+    let aliases = items_scoped_names("mysql", "$rows|")
+    assert aliases.contains("m") && aliases.contains("n")
+    let output = "UPDATE users SET id=1 OUTPUT DELETED.* INTO orders (|)"
+    assert items_scoped_names("mssql", output) == ["id", "total"]
+    let tail = items_scoped_names("mssql", "UPDATE users SET id=1 OUTPUT DELETED.* INTO orders |")
+    assert tail == ["FROM", "WHERE"]
+    let returning = "UPDATE users SET email=1 RETURNING WITH (OLD AS o, NEW AS n)"
+    assert items_scoped_names("postgres", "$returning n.|") == ["email", "id"]
+    assert items_scoped_names("postgres", "$returning old.|").is_empty()
+}
+
+test "completion resolves existing DDL columns and leaves new names empty" {
+    for (dialect, sql) in [
+        ("postgres", "ALTER TABLE users ALTER COLUMN |"),
+        ("bigquery", "ALTER TABLE `main.public.users` RENAME COLUMN IF EXISTS |"),
+        ("snowflake", "ALTER TABLE users MODIFY COLUMN |"),
+        ("mssql", "ALTER TABLE [public].[users] DROP COLUMN |"),
+        ("mysql", "ALTER TABLE users CHANGE COLUMN |"),
+        ("postgres", "ALTER TABLE users ADD FOREIGN KEY (|) REFERENCES orders(id)"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email", "id"]
+    }
+    let foreign = "ALTER TABLE users ADD FOREIGN KEY (id) REFERENCES orders (|)"
+    assert items_scoped_names("postgres", foreign) == ["id", "total"]
+    for sql in ["CREATE INDEX idx ON users (id, |)", "ALTER TABLE users ADD CONSTRAINT uq UNIQUE (id, |)"] {
+        assert items_scoped_names("postgres", sql) == ["email"]
+    }
+    assert items_scoped_names("postgres", "ALTER TABLE users RENAME COLUMN id TO |").is_empty()
+    assert items_scoped_names("postgres", "ALTER TABLE users ADD COLUMN |").is_empty()
+    assert items_scoped_names("postgres", "CREATE TABLE products (|)").is_empty()
+    let ctas = "CREATE TABLE products AS SELECT o.| FROM orders o"
+    assert items_scoped_names("postgres", ctas) == ["id", "total"]
+}
+
+test "completion ranks native write and DDL continuations at an incomplete prefix" {
+    let merge = "MERGE INTO users t USING orders s ON t.id=s.id"
+    for (dialect, sql, word) in [
+        ("postgres", "INSERT |", "INTO"), ("hive", "INSERT OVERWRITE |", "TABLE"),
+        ("postgres", "INSERT INTO users (email) |", "SELECT"), ("duckdb", "INSERT INTO users BY |", "NAME"),
+        ("postgres", "UPDATE users se|", "SET"), ("postgres", "DELETE FROM users |", "USING"),
+        ("snowflake", "MERGE |", "INTO"), ("postgres", "MERGE INTO users t |", "USING"),
+        ("postgres", "MERGE INTO users t USING orders s |", "ON"), ("postgres", "$merge |", "WHEN"),
+        ("postgres", "$merge WHEN NOT |", "MATCHED"), ("postgres", "$merge WHEN MATCHED |", "THEN"),
+        ("postgres", "$merge WHEN MATCHED THEN |", "UPDATE"),
+        ("snowflake", "$merge WHEN MATCHED THEN UPDATE ALL BY |", "NAME"),
+        ("postgres", "INSERT INTO users VALUES(1) ON CONFLICT (id) DO |", "UPDATE"),
+        ("mysql", "INSERT INTO users VALUES(1) ON DUPLICATE |", "KEY"),
+        ("postgres", "ALTER |", "TABLE"), ("postgres", "ALTER TABLE users |", "ADD"),
+        ("postgres", "ALTER TABLE users RENAME COLUMN email |", "TO"),
+        ("postgres", "ALTER TABLE users ADD COLUMN age INT|", "INTEGER"),
+        ("postgres", "ALTER TABLE users ALTER COLUMN email TYPE TEX|", "TEXT"),
+        ("mssql", "ALTER TABLE users ALTER COLUMN email NVAR|", "NVARCHAR"),
+        ("mysql", "ALTER TABLE users ADD COLUMN username VAR|", "VARCHAR"),
+        ("postgres", "ALTER TABLE users ADD COLUMN IF |", "NOT"),
+        ("postgres", "CREATE TEMP TABLE IF NOT EXISTS products (amount DECIMAL(9,2), name TE|)", "TEXT"),
+        ("bigquery", "CREATE TABLE foo (quantity INT|)", "INT64"),
+        ("mssql", "CREATE TABLE foo ([name] NVAR|)", "NVARCHAR"),
+    ] {
+        assert items_test_top(items_scoped(dialect, sql), word)
+    }
+}

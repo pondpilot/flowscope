@@ -1,0 +1,39 @@
+namespace flowscope
+
+// Keep the original byte offsets when a loop, condition or assignment
+// embeds a query. An expression's subqueries are independent scopes.
+// Dynamic SQL and stored routine bodies are opaque to this traversal.
+priv fn query_bigquery_ranges(t: Vec<Token>, first: u64, end: u64) -> Vec<(Span, ValBigQueryPart)> {
+    if first >= end || end > t.len() { return [] }
+    let ranges: Vec<(Span, ValBigQueryPart)> = []
+    for (part, kind) in val_bigquery_script_parts(t.view_of()[first..end]) {
+        let start = first + part.start
+        let stop = first + part.end
+        if kind == .Expr {
+            let scan = ExprScan { pass: .Subqueries }
+            expr_grouped_queries(mut scan, t, start, stop, "bigquery")
+            for query in scan.queries { ranges.push((Span { start: query.start, end: query.end }, kind)) }
+        } else { ranges.push((Span { start, end: stop }, kind)) }
+    }
+    move ranges
+}
+
+priv fn query_bigquery_parts(t: Vec<Token>) -> Vec<ParsedStatement> {
+    let parts: Vec<ParsedStatement> = []
+    for (range, part) in query_bigquery_ranges(t, 0, t.len()) {
+        parts.push(query_statement_part(t, range.start, range.end, "bigquery", part != .Statement))
+    }
+    move parts
+}
+
+// A SQL CASE expression or IF function within a statement does not
+// introduce control flow between statements.
+priv fn query_bigquery_conditional(t: Vec<Token>) -> bool {
+    for i in 0..t.len() {
+        if t[i].depth != 0 { continue }
+        if i > 0 && !(t[i - 1].upper is "BEGIN" | ":" | ";") { continue }
+        if (t[i].upper is "IF" | "WHILE" | "FOR" | "CASE" | "LOOP" | "REPEAT" | "EXCEPTION") &&
+            val_at(t.view_of(), i + 1) != ":" { return true }
+    }
+    false
+}

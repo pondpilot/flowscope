@@ -1,0 +1,79 @@
+namespace flowscope
+
+test "T-SQL assembly actions enforce scalar sources, file names and ordered changes" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE ASSEMBLY asm AUTHORIZATION dbo FROM @path + N'lib.dll', 0x20 WITH PERMISSION_SET=SAFE",
+            "CREATE ASSEMBLY [a.b] FROM 'src' WITH PERMISSION_SET=EXTERNAL_ACCESS",
+            "ALTER ASSEMBLY asm WITH VISIBILITY=OFF, UNCHECKED DATA, PERMISSION_SET=UNSAFE",
+            "ALTER ASSEMBLY asm FROM @path WITH VISIBILITY=ON DROP FILE N'old', 'f' ADD FILE FROM 'new', 0x02 AS N'file'",
+            "ALTER ASSEMBLY asm DROP FILE ALL",
+            "DROP ASSEMBLY IF EXISTS a, dbo.b WITH NO DEPENDENTS",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE ASSEMBLY dbo.asm FROM 'file'",
+            "CREATE ASSEMBLY asm FROM",
+            "CREATE ASSEMBLY asm FROM @x > 2",
+            "CREATE ASSEMBLY asm FROM 'file' WITH VISIBILITY=ON",
+            "CREATE ASSEMBLY asm FROM 'file' WITH PERMISSION_SET='SAFE'",
+            "ALTER ASSEMBLY asm",
+            "ALTER ASSEMBLY asm FROM 'a', 'b'",
+            "ALTER ASSEMBLY asm WITH VISIBILITY=ON, VISIBILITY=OFF",
+            "ALTER ASSEMBLY asm WITH UNCHECKED DATA, UNCHECKED DATA",
+            "ALTER ASSEMBLY asm DROP FILE @f",
+            "ALTER ASSEMBLY asm ADD FILE FROM @path AS label",
+            "ALTER ASSEMBLY asm ADD FILE FROM 'x' DROP FILE ALL",
+            "DROP ASSEMBLY db.dbo.asm",
+            "DROP ASSEMBLY asm WITH NO DEPENDENCIES",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "CLR aggregates and types name an optional class and omit method names" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TYPE dbo.code FROM VARCHAR(20) NOT NULL",
+            "CREATE TYPE ..item EXTERNAL NAME asm",
+            "CREATE TYPE dbo.item EXTERNAL NAME [Assembly].[Namespace.Item]",
+            "CREATE AGGREGATE dbo.concat(@v AS NVARCHAR(MAX) NULL, @sep NCHAR(1) NOT NULL) RETURNS NVARCHAR(MAX) EXTERNAL NAME [Assembly].[Namespace.Concat]",
+            "CREATE AGGREGATE a(@p XML(DOCUMENT dbo.doc)) RETURNS INT EXTERNAL NAME lib",
+            "DROP AGGREGATE IF EXISTS a, dbo.b",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE TYPE t",
+            "CREATE TYPE t AS ENUM ('x')",
+            "CREATE TYPE t AS (a INT)",
+            "CREATE TYPE t AS INT",
+            "CREATE TYPE db.dbo.item FROM INT",
+            "CREATE TYPE item EXTERNAL NAME .lib",
+            "CREATE TYPE item EXTERNAL NAME lib.Class.Method",
+            "CREATE AGGREGATE dbo.f() RETURNS INT EXTERNAL NAME lib",
+            "CREATE AGGREGATE dbo.f(id INT) RETURNS INT EXTERNAL NAME lib",
+            "CREATE AGGREGATE dbo.f(@id INT = 0) RETURNS INT EXTERNAL NAME lib",
+            "CREATE AGGREGATE dbo.f(@id INT) RETURNS INT NULL EXTERNAL NAME lib",
+            "CREATE AGGREGATE dbo.f(@id INT) RETURNS INT EXTERNAL NAME lib.Class.Method",
+            "DROP AGGREGATE a WITH NO DEPENDENTS",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL legacy defaults take a scalar and rules take a predicate" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DEFAULT dbo.initial AS (-10)",
+            "CREATE DEFAULT [app.initial] AS (3.14 * 2)",
+            "CREATE RULE dbo.range_rule AS @a > 10 AND @b BETWEEN 20 AND 39",
+            "DROP RULE IF EXISTS dbo.r, r2",
+            "DROP DEFAULT IF EXISTS dbo.d",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE DEFAULT db.dbo.d AS 1",
+            "CREATE DEFAULT d AS @x > 0",
+            "CREATE DEFAULT d AS *",
+            "CREATE RULE rule_name AS @x",
+            "CREATE RULE r AS 1 AND 2",
+            "CREATE RULE r AS @x BETWEEN 1 AND",
+            "DROP RULE dbo.r,",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

@@ -1,0 +1,39 @@
+namespace flowscope
+
+test "BigQuery UNNEST visits array values and leaves the outer alias to its caller" {
+    let sql = "UNNEST(t.a AS k, ARRAY(SELECT x FROM src) AS v, t.c, mode => @zip) AS item WITH OFFSET AS off"
+    let tokens = lex(sql, "bigquery")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "bigquery", i: 2 }
+    let inputs: Vec<str> = []
+    let aliases: Vec<str> = []
+    let modes: Vec<str> = []
+    val_bigquery_unnest_args(mut p, { input, alias =>
+        inputs.push(sql[tokens[input.start].start..tokens[input.end - 1].end].clone())
+        if alias is .Some(index) { aliases.push(tokens[index].text.clone()) }
+    }, { value =>
+        modes.push(sql[tokens[value.start].start..tokens[value.end - 1].end].clone())
+    })?
+    assert inputs == ["t.a", "ARRAY(SELECT x FROM src)", "t.c"]
+    assert aliases == ["k", "v"] && modes == ["@zip"]
+    assert val_key(p) == "AS" && val_next(p) == "ITEM" && p.level == 0
+}
+
+test "BigQuery UNNEST requires arrays before an optional final named argument" {
+    for args in ["[1,2]", "a AS k, b AS v, mode=>'PAD'", "a, proto=>1", "a, mode=>x -> x",
+        "a, mode=>MODEL m", "a, mode=>FUNCTION f", "a, mode=>SEQUENCE seq",
+        "(SELECT a FROM t) AS arr", "a AS `select`, b, mode=>?"] {
+        let sql = "UNNEST($args)"
+        let tokens = lex(sql, "bigquery")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "bigquery" }
+        val_bigquery_unnest(mut p)?
+        assert p.i == tokens.len()
+    }
+    for args in ["", "a x", "a AS", "a AS SELECT", "a,", "a AS x, b y", "SELECT a FROM t",
+        "mode=>'PAD'", "a, mode=>1, b", "a, mode=>1, mode=>2", "a, mode=>", "a, mode=>TABLE t",
+        "a, mode=>x AS k", "a, 'mode'=>1", "a, select=>1"] {
+        let sql = "UNNEST($args)"
+        let tokens = lex(sql, "bigquery")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "bigquery" }
+        assert (try val_bigquery_unnest(mut p)).is_err()
+    }
+}

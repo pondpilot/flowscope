@@ -1,0 +1,137 @@
+namespace flowscope
+
+// Parameters and columns share unordered, non-repeating descriptors.
+// Streaming schemas allow generated columns but no key or check constraints.
+@derive(Copy, Eq)
+priv enum ValSparkColumn { Parameter, Procedure, Added, Streaming, Table }
+
+priv fn val_spark_descriptors(mut p: ValParser, context: ValSparkColumn) fails { ValError } {
+    let required = false
+    let fallback = false
+    let comment = false
+    let position = false
+    let generated = false
+    loop {
+        if context != .Procedure && !required && val_pair(mut p, "NOT", "NULL") { required = true }
+        else if !fallback && val_take(mut p, "DEFAULT") {
+            fallback = true
+            if context is .Parameter | .Procedure { val_expr(mut p)? }
+            else { val_spark_stored_expression(mut p)? }
+        } else if !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            val_ddl_quoted(mut p)?
+        } else if context == .Added && !position && (val_key(p) is "FIRST" | "AFTER") {
+            position = true
+            val_column_position(mut p)?
+        } else if (context == .Table || context == .Streaming) && !generated && val_take(mut p, "GENERATED") {
+            generated = true
+            val_spark_stored_expression(mut p, true)?
+        } else if context == .Table && (val_key(p) is "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" |
+            "REFERENCES" | "FOREIGN" | "COLLATE") {
+            if val_take(mut p, "CONSTRAINT") { val_spark_static_identifier(mut p)? }
+            if !(val_key(p) is "PRIMARY" | "UNIQUE" | "CHECK" | "REFERENCES" | "FOREIGN" | "COLLATE") ||
+                !val_column_option(mut p)? { fail val_expected(p, "a column constraint") }
+        } else { break }
+    }
+}
+
+priv fn val_spark_streaming_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        val_spark_static_identifier(mut p)?
+        val_type(mut p)?
+        val_spark_descriptors(mut p, .Streaming)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Session functions and views can use either SESSION or SYSTEM.SESSION.
+// A dynamic IDENTIFIER expression resolves when Spark binds the command.
+priv fn val_spark_target(mut p: ValParser, temporary: bool, view: bool = false) fails { ValError } {
+    if temporary && p.dialect == "sparksql" {
+        if val_has_pair(p, "IDENTIFIER", "(") {
+            val_spark_relation_name(mut p)?
+            return
+        }
+        if val_next_is(p, ".") && unquote(p.t[p.i].upper) == "SYSTEM" &&
+            p.i + 3 < p.t.len() && unquote(p.t[p.i + 2].upper) == "SESSION" && val_at(p.t, p.i + 3) == "." {
+            p.i += 4
+        } else if val_next_is(p, ".") && unquote(p.t[p.i].upper) == "SESSION" { p.i += 2 }
+        if val_kind(p, "string") { fail val_expected(p, "identifier") }
+        val_spark_name_part(mut p)?
+        if val_matches(p, ".") { fail val_expected(p, "an unqualified name or a SESSION qualifier") }
+    } else { val_spark_relation_name(mut p, view && p.dialect == "databricks")? }
+}
+
+// A SQL view declares aliases. The USING form of a temporary view
+// declares data-source columns instead, each with its own data type.
+priv fn val_spark_view_columns(mut p: ValParser, temporary: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let first = true
+    let typed = false
+    loop {
+        if !typed && val_matches(p, "CONSTRAINT") {
+            let _ = val_table_constraint(mut p)?
+        } else {
+            if val_kind(p, "string") { fail val_expected(p, "identifier") }
+            val_spark_name_part(mut p)?
+            if first && temporary && !(val_key(p) is "COMMENT" | "," | ")") { typed = true }
+            if typed {
+                val_type(mut p)?
+                let _ = val_pair(mut p, "NOT", "NULL")
+            }
+            if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        }
+        first = false
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    if typed && !val_matches(p, "USING") { fail val_expected(p, "USING after typed view columns") }
+    if p.dialect == "sparksql" && !typed && val_matches(p, "USING") {
+        fail val_expected(p, "a type for each USING column")
+    }
+}
+
+// Spark DROP targets one identifier reference. PURGE applies to a table,
+// CASCADE and RESTRICT to namespaces, and TEMP is required for variables.
+priv fn val_spark_drop(mut p: ValParser) -> bool fails { ValError } {
+    let temporary = val_take(mut p, "TEMPORARY") || val_take(mut p, "TEMP")
+    let kind = p.i
+    if temporary {
+        if !(val_key(p) is "VAR" | "VARIABLE" | "FUNCTION") {
+            fail val_expected(p, "VAR, VARIABLE or FUNCTION")
+        }
+        p.i += 1
+    } else if val_key(p) is "DATABASE" | "SCHEMA" | "NAMESPACE" | "VIEW" | "TABLE" | "FUNCTION" | "INDEX" {
+        p.i += 1
+    } else if !val_pair(mut p, "MATERIALIZED", "VIEW") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if p.t[kind].word("INDEX") {
+        val_ident(mut p)?
+        val_need(mut p, "ON")?
+        let _ = val_take(mut p, "TABLE")
+    }
+    if val_kind(p, "string") { fail val_expected(p, "identifier") }
+    val_spark_target(mut p, temporary && p.t[kind].word("FUNCTION"))?
+    if p.t[kind].word("TABLE") { let _ = val_take(mut p, "PURGE") }
+    else if p.t[kind].upper is "DATABASE" | "SCHEMA" | "NAMESPACE" {
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    }
+    true
+}
+
+// A table-valued SQL function names returned columns. Their declarations
+// allow NOT NULL and COMMENT, without table constraints or defaults.
+priv fn val_spark_return_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_spark_name_part(mut p)?
+        val_type(mut p)?
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

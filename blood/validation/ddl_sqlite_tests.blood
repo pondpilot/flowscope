@@ -1,0 +1,32 @@
+namespace flowscope
+
+test "SQLite table options require distinct clauses separated by commas" {
+    check_val_accept("CREATE TABLE t (id INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID", "sqlite")
+    check_val_accept("CREATE TABLE t (id INTEGER PRIMARY KEY) WITHOUT ROWID, STRICT", "sqlite")
+    check_val_error("CREATE TABLE t (id INTEGER PRIMARY KEY) STRICT WITHOUT ROWID", "sqlite", "end of statement, found: WITHOUT")
+    check_val_error("CREATE TABLE t (id INTEGER PRIMARY KEY) STRICT, STRICT", "sqlite", "a new STRICT or WITHOUT ROWID option, found: STRICT")
+    check_val_error("CREATE TABLE t (id INTEGER PRIMARY KEY) WITHOUT ROWID,", "sqlite", "a new STRICT or WITHOUT ROWID option, found: EOF")
+    check_val_error("CREATE TABLE t (id INTEGER PRIMARY KEY) WITHOUT key", "sqlite", "ROWID, found: key")
+}
+
+test "SQLite conflict clauses bind to eligible column and table constraints" {
+    check_val_accept("CREATE TABLE t (id INTEGER PRIMARY KEY ASC ON CONFLICT FAIL AUTOINCREMENT, name TEXT NOT NULL ON CONFLICT ABORT, UNIQUE(name COLLATE NOCASE DESC) ON CONFLICT IGNORE)", "sqlite")
+    check_val_accept("CREATE TABLE t (x INT, CONSTRAINT chk CHECK (x > 0) ON CONFLICT ABORT)", "sqlite")
+    check_val_error("CREATE TABLE t (x INT NOT NULL ON CONFLICT UPDATE)", "sqlite", "one of ROLLBACK or ABORT or FAIL or IGNORE or REPLACE, found: UPDATE")
+    check_val_error("CREATE TABLE t (x INT ON CONFLICT ABORT)", "sqlite", "after column definition, found: ON")
+    check_val_error("CREATE TABLE t (x INT, FOREIGN KEY (x) REFERENCES y ON CONFLICT ABORT)", "sqlite", "after column definition, found: ON")
+    check_val_error("CREATE TABLE t (x INT UNIQUE ON CONFLICT ABORT ON CONFLICT IGNORE)", "sqlite", "after column definition, found: ON")
+    check_val_error("CREATE TABLE t (x INT, UNIQUE (x) ON CONFLICT IGNORE)", "postgres", "after column definition, found: ON")
+}
+
+test "SQLite FTS5 columns have an optional UNINDEXED marker and named settings" {
+    check_utility("CREATE VIRTUAL TABLE docs USING fts5(title, 'document id' UNINDEXED, body, content='', tokenize='porter ascii', prefix='2 3', detail=column, columnsize=0)", "sqlite")?
+    check_utility("CREATE VIRTUAL TABLE email USING fts5(unindexed, body UNINDEXED, content=main.emails, content_rowid='id', prefix=2)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body, bogus='x')", "sqlite", "FTS5 option, found: bogus")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body, prefix=bad)", "sqlite", "integer or quoted FTS5 prefix lengths, found: bad")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body, detail=bad)", "sqlite", "FULL, COLUMN or NONE, found: bad")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body, columnsize=2)", "sqlite", "0 or 1, found: 2")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body, content=)", "sqlite", "identifier, found: )")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts5(body UNINDEXED UNINDEXED)", "sqlite", "Expected: ), found: UNINDEXED")
+    check_val_error("CREATE VIRTUAL TABLE docs USING fts3(body UNINDEXED)", "sqlite", "Expected: ), found: UNINDEXED")
+}

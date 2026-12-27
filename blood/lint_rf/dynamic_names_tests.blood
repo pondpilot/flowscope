@@ -1,0 +1,121 @@
+namespace flowscope
+
+test "T-SQL multipart references retain the raw path while ignoring parameter segments" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT @v.k, @v.u.k, u.@v, @v.* FROM t JOIN u ON u.k=t.k"
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_002")?
+        assert issues.len() == 3
+        assert issues[0].message.contains("'@v.k'")
+        assert issues[1].message.contains("'u.@v'")
+        assert issues[2].message.contains("'@v.*'")
+        assert lint_test_findings(sql, dialect, "LINT_RF_001")?.is_empty()
+        rf_write_names(sql, dialect, "k u k u t u u k t k")?
+        let missing = "SELECT @v.missing.k FROM t JOIN u ON u.k=t.k"
+        let bad = lint_test_findings(missing, dialect, "LINT_RF_001")?
+        assert bad.len() == 1 && bad[0].message.contains("'@v.missing.k'")
+        assert bad[0].span == .Some(Span { start: 10, end: 17 })
+        assert lint_test_findings("SELECT @v, @x FROM t JOIN u ON u.k=t.k", dialect, "LINT_RF_002")?.is_empty()
+        assert lint_test_findings("SELECT [@v].k FROM t AS [@v] JOIN u ON u.k=[@v].k", dialect, "LINT_RF_002")?.is_empty()
+    }
+}
+
+test "T-SQL dynamic qualifiers and XML calls are diagnosed but never rebound to the result table" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT @v.k, @x.value('/a','int'), id FROM t"
+    let issues = lint_test_findings(sql, "mssql", "LINT_RF_003", cfg)?
+    assert issues.len() == 3 && issues[0].autofix.is_none() && issues[1].autofix.is_none()
+    assert issues[1].message.contains("@x.value('/a','int')")
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT @v.k, @x.value('/a','int'), t.id FROM t"
+    let inverse = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let explicit = lint_test_findings("SELECT @v.t.k FROM t", "mssql", "LINT_RF_003", inverse)?
+    assert explicit.len() == 1 && explicit[0].autofix.is_none()
+    assert lint_test_findings("SELECT @v.k FROM @v", "mssql", "LINT_RF_003", cfg)?.is_empty()
+    let mixed = "SELECT @v.k, t.k FROM t"
+    assert lint_test_findings(mixed, "mssql", "LINT_AL_003")?.is_empty()
+    assert lint_test_findings(mixed, "mssql", "LINT_AL_008")?.len() == 1
+    let alias = "SELECT @v.k AS k FROM t"
+    let redundant = lint_test_findings(alias, "mssql", "LINT_AL_009")?
+    assert redundant.len() == 1 && al_test_fix(alias, redundant[0]) == "SELECT @v.k FROM t"
+}
+
+test "A T-SQL argument is visible to its input but a table method is a relation" {
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let source = "SELECT T.c.query('.') FROM @x.nodes('/Root/row') T(c)"
+    assert lint_test_findings(source, "mssql", "LINT_RF_003", mode)?.is_empty()
+    rf_write_names(source, "mssql", "T c T c")?
+    let argument = "SELECT t.id FROM t JOIN fn(@v.k) a ON t.id=a.id"
+    let finding = lint_test_findings(argument, "mssql", "LINT_RF_002")?
+    assert finding.len() == 1 && finding[0].message.contains("'@v.k'")
+    assert lint_test_findings("SELECT [t].@v.[k] FROM src AS t", "mssql", "LINT_AL_005")?.is_empty()
+}
+
+test "A bare T-SQL parameter in an ordering or grouping key cannot be qualified" {
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for key in ["ORDER BY @x", "ORDER BY 1, @x DESC", "GROUP BY @x", "GROUP BY ALL @x"] {
+        let single = "SELECT t.k FROM t $key"
+        let style = lint_test_findings(single, "mssql", "LINT_RF_003", mode)?
+        assert style.len() == 1 && style[0].autofix.is_none() && style[0].message.contains("'@x'")
+        let multi = "SELECT t.k FROM t JOIN u ON t.id=u.id $key"
+        let issues = lint_test_findings(multi, "mssql", "LINT_RF_002")?
+        assert issues.len() == 1 && issues[0].message.contains("'@x'")
+    }
+    let plain = "SELECT @x, t.k FROM t JOIN u ON t.id=u.id WHERE u.k=@x ORDER BY @x + 1"
+    assert lint_test_findings(plain, "mssql", "LINT_RF_002")?.is_empty()
+    let window = "SELECT SUM(t.k) OVER (PARTITION BY @x ORDER BY @y) FROM t JOIN u ON t.id=u.id"
+    assert lint_test_findings(window, "mssql", "LINT_RF_002")?.len() == 2
+}
+
+test "Oracle substitution names are identifiers but cannot be qualified as columns" {
+    let sql = "SELECT &v, &&w, &1, &&2, id FROM tab"
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let style = lint_test_findings(sql, "oracle", "LINT_RF_003", mode)?
+    assert style.len() == 3
+    assert style[0].message.contains("'&1'") && style[0].autofix.is_none()
+    assert style[1].message.contains("'&&2'") && style[1].autofix.is_none()
+    assert rf_test_fix(sql, style, "LINT_RF_003") == "SELECT &v, &&w, &1, &&2, tab.id FROM tab"
+    rf_write_names(sql, "oracle", "v w id tab")?
+    let multi = "SELECT &v, &&1 FROM tab t JOIN tab2 u ON t.id=u.id"
+    let missing = lint_test_findings(multi, "oracle", "LINT_RF_002")?
+    assert missing.len() == 1 && missing[0].message.contains("'&&1'")
+    let quoted = lint_test_findings("SELECT &\"NAME\" FROM t", "oracle", "LINT_RF_006")?
+    assert quoted.len() == 1 && quoted[0].autofix.is_none()
+}
+
+test "Oracle substituted sources contribute to scope without supplying an implicit qualifier" {
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let single = "SELECT k FROM &source WHERE k=&&value"
+    assert lint_test_findings(single, "oracle", "LINT_RF_003", mode)?.is_empty()
+    rf_write_names(single, "oracle", "k source k value")?
+    assert lint_test_findings("SELECT source.k FROM &source", "oracle", "LINT_RF_001")?.len() == 1
+    assert lint_test_findings("SELECT k FROM &src, other", "oracle", "LINT_RF_002")?.len() == 1
+    let aliased = "SELECT k FROM &src s"
+    let style = lint_test_findings(aliased, "oracle", "LINT_RF_003", mode)?
+    assert style.len() == 1 && rf_test_fix(aliased, style, "LINT_RF_003") == "SELECT s.k FROM &src s"
+    let unused = lint_test_findings(aliased, "oracle", "LINT_AL_005")?
+    assert unused.len() == 1 && al_test_fix(aliased, unused[0]) == "SELECT k FROM &src"
+    for used in ["SELECT s.k FROM &&src s", "SELECT s.k FROM &src..tbl s", "SELECT s.k FROM &src..&tab s"] {
+        assert lint_test_findings(used, "oracle", "LINT_AL_005")?.is_empty()
+        assert lint_test_findings(used, "oracle", "LINT_RF_001")?.is_empty()
+    }
+}
+
+test "SQL Server omitted schema levels keep the remaining names and wildcard semantics" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT db..t.k, db..u.* FROM db..t JOIN db..u ON t.id=u.id"
+        rf_write_names(sql, dialect, "db t k db u db t db u t id u id")?
+        assert lint_test_findings(sql, dialect, "LINT_AL_003")?.is_empty()
+        assert lint_test_findings(sql, dialect, "LINT_RF_001")?.is_empty()
+        let missing = lint_test_findings("SELECT db..u.* FROM db..t", dialect, "LINT_RF_001")?
+        assert missing.len() == 1 && missing[0].message.contains("'db..u.*'")
+        assert missing[0].span == .Some(Span { start: 11, end: 12 })
+    }
+}
+
+test "T-SQL system variables remain parameters while GROUPING SETS can contain bare keys" {
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let system = "SELECT t.k FROM t GROUP BY @@ROWCOUNT"
+    assert lint_test_findings(system, "mssql", "LINT_RF_003", mode)?.is_empty()
+    let keys = "SELECT t.k FROM t GROUP BY GROUPING SETS ((@x), k, @y)"
+    let style = lint_test_findings(keys, "mssql", "LINT_RF_003", mode)?
+    assert style.len() == 2 && style[1].message.contains("'@y'") && style[1].autofix.is_none()
+}

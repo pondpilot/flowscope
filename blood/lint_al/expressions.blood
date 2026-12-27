@@ -3,6 +3,7 @@ namespace flowscope
 priv struct AlExpressions {
     priv skip: Map<u64, u64>
     priv wildcard_prefixes: Vec<u64> = []
+    priv all_columns: bool = false
 }
 
 // The shared SELECT visitor and the AL05 prefix collector visit many of the
@@ -17,8 +18,23 @@ priv struct AlGroup {
     priv order: Option<u64> = .None
 }
 
-priv fn al_expression_skips(tokens: Vec<Token>, query: AlQuery) -> Map<u64, u64> {
+priv fn al_expression_skips(tokens: Vec<Token>, query: AlQuery, dialect: str) -> Map<u64, u64> {
     let skip: Map<u64, u64> = []
+    // Only the generic visitor leaves specialized expression variants
+    // opaque. Explicit qualifiers inside a predicate, tuple, subscript or
+    // aggregate ORDER BY are ordinary uses in the SQLFluff dialects.
+    if dialect != "generic" {
+        // Snowflake ASOF MATCH_CONDITION is a separate join segment.
+        // Its qualifiers still prevent a destructive unused-alias fix.
+        if dialect == "snowflake" {
+            for i in query.start + 1..query.end - 1 {
+                if tokens[i].word("MATCH_CONDITION") && tokens[i + 1].text == "(" {
+                    skip.insert(i + 1, matching_paren(tokens, i + 1) + 1)
+                }
+            }
+        }
+        return move skip
+    }
     let groups: Vec<AlGroup> = []
     let i = query.start + 1
     while i < query.end {
@@ -37,7 +53,7 @@ priv fn al_expression_skips(tokens: Vec<Token>, query: AlQuery) -> Map<u64, u64>
         }
         if t.text == "(" {
             let prev = tokens[i - 1]
-            let subquery = i + 1 < query.end && al_query_start(tokens[i + 1])
+            let subquery = i + 1 < query.end && al_query_start(tokens[i + 1], dialect)
             let tuple = !subquery && (!prev.ident() || (prev.upper is "SELECT" | "WHERE" | "ON" | "WHEN" |
                 "THEN" | "ELSE" | "BY" | "AND" | "OR" | "HAVING" | "QUALIFY" | "OVERLAPS"))
             let call = !subquery && !tuple && !(prev.upper is "OVER" | "GROUP" | "AS" | "IN")

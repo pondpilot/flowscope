@@ -3,58 +3,108 @@ namespace flowscope
 // EXTERNAL selects the shared Hive storage grammar, including in dialects
 // such as Snowflake that otherwise have their own CREATE TABLE parser.
 priv fn val_external_table(mut p: ValParser) fails { ValError } {
+    if val_hive_storage(p.dialect) || val_in_family(p, "mssql") || p.dialect is "redshift" | "doris" | "starrocks" {
+        val_create_table(mut p)?
+        return
+    }
     val_if_not_exists(mut p)
     val_name(mut p)?
-    if val_key(p) == "(" { val_columns(mut p)? }
+    if val_matches(p, "(") { val_columns(mut p)? }
     val_partition_columns(mut p)?
     val_hive_formats(mut p)?
     if val_take(mut p, "TBLPROPERTIES") { val_sql_options(mut p)? }
 }
 
 priv fn val_partition_columns(mut p: ValParser) fails { ValError } {
-    if val_pair(mut p, "PARTITIONED", "BY") {
-        val_need(mut p, "(")?
-        val_column(mut p)?
-        while val_take(mut p, ",") {
-            if p.dialect == "duckdb" && val_list_end(p) { break }
-            val_column(mut p)?
+    if val_pair(mut p, "PARTITIONED", "BY") { let _ = val_partition_fields(mut p)? }
+}
+
+// Return whether PARTITIONED BY declares its own column types.
+priv fn val_partition_fields(mut p: ValParser) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let typed = val_partition_column(mut p)?
+    while val_take(mut p, ",") {
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+        let next = val_partition_column(mut p)?
+        if p.dialect == "sparksql" && next != typed {
+            fail val_expected(p, "either partition declarations or partition expressions throughout")
         }
-        val_need(mut p, ")")?
     }
+    val_need(mut p, ")")?
+    typed
+}
+
+// Iceberg transforms are calls, while a Hive partition can declare its
+// own typed column. A plain Spark reference inherits the table's type.
+priv fn val_partition_column(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect == "hive" && val_next_is(p, "(") && (val_key(p) is "YEARS" | "MONTHS" |
+        "DAYS" | "HOURS" | "BUCKET" | "TRUNCATE") {
+        let width = val_key(p) is "BUCKET" | "TRUNCATE"
+        p.i += 2
+        if width {
+            val_uint(mut p)?
+            val_need(mut p, ",")?
+        }
+        val_name(mut p)?
+        val_need(mut p, ")")?
+    } else if val_in_family(p, "databricks") || p.dialect == "athena" {
+        if val_next_is(p, "(") && !(p.dialect == "sparksql" && val_matches(p, "IDENTIFIER")) { val_expr(mut p)? }
+        else {
+            if p.dialect == "sparksql" { val_spark_static_name(mut p)? }
+            else { val_name(mut p)? }
+            if !(val_key(p) is "," | ")") {
+                val_type(mut p)?
+                val_column_options(mut p)?
+                return true
+            }
+        }
+    } else { val_column(mut p)? }
+    false
 }
 
 priv fn val_hive_distribution(mut p: ValParser) fails { ValError } {
     val_partition_columns(mut p)?
     if (p.dialect == "hive" || p.dialect == "generic") && val_pair(mut p, "CLUSTERED", "BY") {
-        if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
-        val_names(mut p)?
-        if val_pair(mut p, "SORTED", "BY") {
-            val_need(mut p, "(")?
-            val_order_list(mut p)?
-            val_need(mut p, ")")?
-        }
-        val_need(mut p, "INTO")?
-        val_ddl_number(mut p, false)?
-        val_need(mut p, "BUCKETS")?
+        val_hive_buckets(mut p)?
     }
+}
+
+priv fn val_hive_buckets(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "(") { fail val_expected(p, "a list of columns in parentheses") }
+    val_names(mut p)?
+    if val_pair(mut p, "SORTED", "BY") {
+        val_need(mut p, "(")?
+        val_order_list(mut p)?
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "INTO")?
+    val_ddl_number(mut p, false)?
+    val_need(mut p, "BUCKETS")?
 }
 
 priv fn val_hive_formats(mut p: ValParser) fails { ValError } {
     loop {
         if val_take(mut p, "STORED") {
+            if val_hive_storage(p.dialect) && p.dialect != "sparksql" && val_take(mut p, "BY") {
+                val_ddl_quoted(mut p)?
+                continue
+            }
             val_need(mut p, "AS")?
             if val_take(mut p, "INPUTFORMAT") {
                 val_expr(mut p)?
                 val_need(mut p, "OUTPUTFORMAT")?
                 val_expr(mut p)?
+            } else if val_in_family(p, "trino") && val_kind(p, "string") {
+                val_comment_value(mut p)?
             } else { val_file_format(mut p)? }
-        } else if val_take(mut p, "ROW") {
-            val_need(mut p, "FORMAT")?
-            if val_take(mut p, "SERDE") { val_literal_string(mut p)? }
+        } else if val_pair(mut p, "ROW", "FORMAT") {
+            if p.dialect == "sparksql" { val_spark_row_format(mut p)? }
+            else if val_take(mut p, "SERDE") { val_literal_string(mut p)? }
             else { val_delimited_row(mut p)? }
         } else if val_take(mut p, "LOCATION") {
-            val_literal_string(mut p)?
-        } else if val_pair(mut p, "WITH", "SERDEPROPERTIES") {
+            if val_hive_storage(p.dialect) { val_ddl_quoted(mut p)? }
+            else { val_literal_string(mut p)? }
+        } else if p.dialect != "sparksql" && val_pair(mut p, "WITH", "SERDEPROPERTIES") {
             val_sql_options(mut p)?
         } else { break }
     }
@@ -62,6 +112,7 @@ priv fn val_hive_formats(mut p: ValParser) fails { ValError } {
 
 priv fn val_file_format(mut p: ValParser) fails { ValError } {
     match val_key(p) {
+        "ICEBERG" if dialect_family(p.dialect) is "hive" | "databricks" => p.i += 1,
         "AVRO" | "JSONFILE" | "ORC" | "PARQUET" | "RCFILE" | "SEQUENCEFILE" | "TEXTFILE" => p.i += 1,
         _ => fail val_expected(p, "fileformat"),
     }

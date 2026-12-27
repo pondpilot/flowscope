@@ -1,0 +1,75 @@
+namespace flowscope
+
+priv fn val_spark_write_options(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "WITH") || !val_next_is(p, "(") { return }
+    p.i += 1
+    if p.dialect == "sparksql" { val_spark_property_list(mut p)? }
+    else { val_spark_properties(mut p, true)? }
+}
+
+// Join and set operators are available as ordinary names, but require
+// quoting in table aliases, labels, conditions and FOR row variables.
+priv fn val_spark_strict_keyword(word: str) -> bool {
+    word is "ANTI" | "CROSS" | "EXCEPT" | "FULL" | "INNER" | "INTERSECT" | "JOIN" |
+        "LATERAL" | "LEFT" | "NATURAL" | "ON" | "RIGHT" | "SEMI" | "MINUS" | "UNION" | "USING"
+}
+
+priv fn val_spark_dml_alias(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" {
+        if val_spark_strict_keyword(val_key(p)) { fail val_expected(p, "table alias") }
+        val_spark_raw_identifier(mut p)?
+    } else { val_spark_name_part(mut p)? }
+}
+
+priv fn val_spark_mutation_alias(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "AS") {
+        if p.i >= p.t.len() || !p.t[p.i].ident() || (val_key(p) is "ON" | "USING" | "WHEN" | "SET") { return }
+        if val_has_pair(p, "WITH", "(") { return }
+        // WHERE can name the target before a SET, USING or another
+        // WHERE. A single trailing WHERE must still require a predicate.
+        if val_matches(p, "WHERE") && !(val_next(p) is "SET" | "USING") {
+            if !val_next_is(p, "WHERE") || (val_at(p.t, p.i + 2) is "" | ";" | "=" | "==") { return }
+        }
+    }
+    val_spark_dml_alias(mut p)?
+}
+
+// Target options follow the alias. MERGE source options precede the
+// alias and are only legal on a named relation, never a grouped query.
+priv fn val_spark_mutation_target(mut p: ValParser) fails { ValError } {
+    val_spark_relation_name(mut p)?
+    val_spark_mutation_alias(mut p)?
+    val_spark_write_options(mut p)?
+}
+
+priv fn val_spark_merge_source(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_query(mut p, .ReadOnly)?
+        val_need(mut p, ")")?
+    } else {
+        val_spark_relation_name(mut p)?
+        val_spark_write_options(mut p)?
+    }
+    val_spark_mutation_alias(mut p)?
+}
+
+priv fn val_spark_merge_action(mut p: ValParser, inserting: bool, source: bool) fails { ValError } {
+    if !source && val_take(mut p, "*") {
+        if (p.dialect == "databricks" || p.lint_extensions) && val_take(mut p, "EXCEPT") {
+            let _ = val_dml_columns(mut p)?
+        }
+        return
+    }
+    if !inserting { val_assignments(mut p)?; return }
+    let columns = val_dml_columns(mut p)?
+    val_need(mut p, "VALUES")?
+    val_need(mut p, "(")?
+    let values: u64 = 0
+    loop {
+        val_expr(mut p)?
+        values += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    if values != columns { fail val_error(p, "MERGE INSERT expects $columns values, found $values") }
+}

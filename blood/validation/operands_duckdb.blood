@@ -1,0 +1,144 @@
+namespace flowscope
+
+// A named parameter can have whitespace or a comment after the dollar
+// sign. Compact $name is already one token.
+priv fn val_duck_named_marker(t: [Token], at: u64) -> bool {
+    at + 1 < t.len() && t[at].text == "$" && t[at + 1].ident()
+}
+
+// DuckDB 2.0.1 distinguishes a column base from an unqualified
+// routine name. A type or column keyword can still introduce one of
+// the dedicated expressions below. Dotted suffixes are unrestricted.
+priv fn val_duck_operand_name(p: ValParser) -> bool {
+    let key = val_key(p)
+    if !val_next_is(p, "(") {
+        return !val_duck_colid_reserved(p) || key == "ARRAY" && val_next_is(p, "[")
+    }
+    if key is "ARRAY" | "CAST" | "COALESCE" | "EXTRACT" | "GROUPING" | "GROUPING_ID" |
+        "NULLIF" | "OVERLAY" | "POSITION" | "ROW" | "SUBSTRING" | "TRIM" { return true }
+    !val_duck_reserved(p) && !val_duck_standard_type(key) && !val_duck_column_word(key)
+}
+
+// DuckDB type constructors use strings. Keep the shared numeric and
+// placeholder forms, but leave double-quoted aliases and infix @ to
+// the surrounding expression even when only tokens are available.
+priv fn val_duck_typed_value(mut p: ValParser, start: u64) -> bool {
+    if p.t[start].word("TIMESTAMP") && val_triple(mut p, "WITH", "TIME", "ZONE") {
+        return val_question_param(p) && val_take_value(mut p)
+    }
+    if val_matches(p, ":") && p.t[p.i].depth == p.duck_map_key_depth { return false }
+    if val_question_param(p) || val_matches(p, ":") { return val_take_value(mut p) }
+    if p.lint_extensions && val_kind(p, "string") && p.t[p.i].text.len() > 1 &&
+        std.text.is_ascii_digit(p.t[p.i].text.byte(1)) { return val_take_value(mut p) }
+    if val_kind(p, "number") && !(p.t[p.i - 1].upper is "]" | "ARRAY") &&
+        infer_numeric(infer_schema_name(p.t[start].upper)) {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+// A query nested in redundant parentheses is still a subquery.
+// A tuple or arithmetic expression containing one is a scalar value.
+priv fn val_duck_grouped_query(t: [Token], first: u64) -> bool {
+    if val_at(t, first) != "(" { return false }
+    let inner = first + 1
+    while val_at(t, inner) == "(" { inner += 1 }
+    if !(val_at(t, inner) is "SELECT" | "WITH") && !val_scalar_relation(t, inner, "duckdb") { return false }
+    if inner == first + 1 { return true }
+    let open = inner - 1
+    let after = val_group_end(t, open)
+    while open > first {
+        // The query parser validates the set, ordering or paging tail.
+        // Walk each wrapper once, including a tail inside a wrapper.
+        if val_group_query_tail(val_at(t, after)) {
+            while after < t.len() && t[after].depth >= t[open].depth { after += 1 }
+        }
+        if val_at(t, after) != ")" { return false }
+        after += 1
+        open -= 1
+    }
+    true
+}
+
+// DuckDB lowers a quantified comparison to a subquery even for a
+// list operand. Quantified regexes instead require a scalar or tuple.
+priv fn val_duck_quantified(mut p: ValParser, regex: bool) fails { ValError } {
+    if !regex && p.expression_context != .Ordinary {
+        fail val_expected(p, "a column expression without a subquery")
+    }
+    p.i += 1
+    let first = p.i
+    val_subexpr(mut p, 18)?
+    if regex && val_duck_grouped_query(p.t, first) {
+        fail val_expected(p, "a quantified regular expression value")
+    }
+}
+
+// In [catalog.]schema.'table'.column only the table can be a
+// single-quoted string. A call, field or grouped expression cannot
+// replace either qualifier. Further field access follows the column.
+priv fn val_duck_string_qualifier(p: ValParser, receiver_end: u64) -> bool {
+    val_plain_literal(p) && val_next_is(p, ".") && p.i + 2 < p.t.len() && p.t[p.i + 2].ident() &&
+        val_at(p.t, p.i + 3) != "(" && receiver_end > 0 && p.t[receiver_end - 1].ident() &&
+        (p.i == receiver_end + 1 || p.i == receiver_end + 3)
+}
+
+// Prefix comparisons, JSON arrows and pattern operators are not
+// arbitrary unary functions. * is always a wildcard in this position.
+priv fn val_duck_prefix_symbol(op: str) -> bool {
+    !op.is_empty() && lex_duck_symbol(op.byte(0)) && !(op is "*" | "->") &&
+        !val_scalar_comparison(op, "duckdb") && (op == "~" || !val_duck_pattern_operator(op))
+}
+
+// Symbols outside the arithmetic, bitwise, comparison and pattern
+// levels share DuckDB's "other operator" precedence.
+priv fn val_duck_other_symbol(op: str) -> bool {
+    val_duck_prefix_symbol(op) && !(op is "+" | "-" | "/" | "//" | "%" | "^" | "**" |
+        "&" | "|" | "<<" | ">>" | "!" | "~")
+}
+
+// OPERATOR can name a routine too. OPERATOR(?) takes a parameter.
+// Commit only when a symbol is the entire final name component.
+priv fn val_duck_operator_prefix(p: ValParser) -> bool {
+    let symbol = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 2 }
+    while val_next(symbol) == "." { symbol.i += 2 }
+    val_kind(symbol, "operator") && lex_duck_symbol(val_key(symbol).byte(0)) && val_next(symbol) == ")"
+}
+
+// These spellings are ordinary names in DuckDB. BETWEEN is also a
+// valid implicit label at the end of an item.
+priv fn val_duck_not_operator(p: ValParser) -> bool {
+    if val_matches(p, "BETWEEN") {
+        return val_next(p) is "" | "," | ")" | ";" | "FROM" | "WHERE" | "GROUP" | "ORDER" |
+            "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" | "FETCH" | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT"
+    }
+    let key = if val_matches(p, "NOT") { val_next(p) } else { val_key(p) }
+    key is "XOR" | "DIV" | "RLIKE" | "REGEXP" | "MEMBER" | "MATCH"
+}
+
+priv fn val_duck_parameter_names(mut p: ValParser, stop: view str) fails { ValError } {
+    loop {
+        if p.lint_extensions { val_ident(mut p)? }
+        else { val_duck_command_name(mut p, true)? }
+        if !val_take(mut p, ",") || val_key(p) == stop { break }
+    }
+}
+
+// A collation expression can name a qualified collation or supply
+// a constant. DDL uses a narrower, identifier-only production.
+priv fn val_duck_collation(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        val_enter(mut p)?
+        val_duck_collation(mut p)?
+        val_need(mut p, ")")?
+        p.level -= 1
+    } else if val_kind(p, "number") || val_kind(p, "string") || (val_key(p) is "-" | "TRUE" | "FALSE" | "NULL") {
+        val_duck_modifier(mut p, .Constant)?
+    } else { val_duck_qualified(mut p, .Identifier)? }
+    // Accesses and casts bind to the collation operand. Group the
+    // collated value itself to apply these suffixes to the result.
+    if (val_key(p) is "." | "::" | "[" | "!") || val_has_pair(p, "AT", "TIME") {
+        fail val_expected(p, "a collation name or constant")
+    }
+}

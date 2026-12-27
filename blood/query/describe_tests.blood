@@ -1,0 +1,115 @@
+namespace flowscope
+
+test "ClickHouse EXPLAIN visits only the plan's read inputs in statements, derived tables and CTEs" {
+    for sql in [
+        "EXPLAIN AST SELECT id FROM db.t",
+        "SELECT * FROM (EXPLAIN AST SELECT id FROM db.t)",
+        "SELECT * FROM (EXPLAIN QUERY TREE run_passes=1 SELECT id FROM db.t)",
+        "SELECT * FROM (EXPLAIN PLAN actions=1 SELECT id FROM db.t) e",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["db.t"]
+        let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        let physical = result.nodes.filter { n => n.node_type == "table" }
+        assert physical.len() == 1 && physical[0].qualified_name == .Some("db.t")
+    }
+    let sql = "WITH q AS (EXPLAIN QUERY TREE SELECT id FROM db.t) SELECT * FROM q"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["q"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql }, 0)
+    assert result.nodes.any { n => n.qualified_name == .Some("db.t") }
+    for statement in ["EXPLAIN CURRENT TRANSACTION", "SELECT * FROM (EXPLAIN CURRENT TRANSACTION)",
+        "EXPLAIN AST INSERT INTO dst SELECT id FROM src"] {
+        assert extract_tables(parse_sql_with_dialect(statement, "clickhouse")?).is_empty()
+        let empty = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: statement.clone() }, 0)
+        assert !empty.summary.has_errors && !(empty.nodes.any { n => n.node_type == "table" })
+    }
+}
+
+test "ClickHouse Identifier parameters never become partial or fabricated source names" {
+    for name in ["{db:Identifier}.src", "db.{tbl:Identifier}", "{db:Identifier}.{tbl:Identifier}", "{tbl:Identifier}"] {
+        let sql = "SELECT d.a,k.b FROM $name d CROSS JOIN real.events k"
+        assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["real.events"]
+        let ctx = query_test_context("clickhouse")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { t => t.canonical.clone() } == ["real.events"]
+        assert query_source_flow(ctx, "real.events", "b", "b")
+        assert !query_source_flow(ctx, "real.events", "a", "a")
+    }
+    let sql = "SELECT * FROM db.t AS {alias:Identifier}"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["db.t"]
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { t => t.canonical.clone() } == ["db.t"]
+}
+
+test "DuckDB SHOW distinguishes lists of objects from a qualified relation" {
+    for sql in [
+        "FROM (SHOW databases) d", "FROM (SHOW schemas) s", "DESCRIBE databases",
+        "FROM (SHOW EXTERNAL RESOURCE TYPES) p", "FROM (SHOW ALL EXTERNAL RESOURCES) r",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "duckdb", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && !(result.nodes.any { n => n.node_type == "table" })
+    }
+    let sql = "FROM (SHOW databases.events) d"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["databases.events"]
+    let result = analyze_at(AnalyzeRequest { dialect: "duckdb", sql }, 0)
+    assert result.nodes.any { n => n.qualified_name == .Some("databases.events") }
+}
+
+test "DESCRIBE resolves source tables and ignores detail, partition and column options" {
+    for (dialect, sql, name) in [
+        ("ansi", "DESCRIBE TABLE db.t", "db.t"),
+        ("clickhouse", "DESC TABLE logs", "logs"),
+        ("mysql", "DESCRIBE db.t amount", "db.t"),
+        ("mysql", "DESCRIBE ANALYZE SELECT * FROM db.t", "db.t"),
+        ("mysql", "DESCRIBE FORMAT=JSON INTO @result SELECT * FROM db.t", "db.t"),
+        ("mysql", "EXPLAIN FORMAT=TREE SELECT id FROM db.t", "db.t"),
+        ("mysql", "EXPLAIN FOR DATABASE db SELECT id FROM db.t", "db.t"),
+        ("mariadb", "EXPLAIN ANALYZE SELECT id FROM db.t", "db.t"),
+        ("snowflake", "DESC DYNAMIC TABLE db.t", "db.t"),
+        ("snowflake", "DESCRIBE EXTERNAL TABLE db.t TYPE=STAGE", "db.t"),
+        ("snowflake", "DESCRIBE db.t", "db.t"),
+        ("sparksql", "DESCRIBE history.tbl", "history.tbl"),
+        ("sparksql", "DESCRIBE history", "history"),
+        ("sparksql", "DESC DETAIL db.t", "db.t"),
+        ("sparksql", "DESCRIBE TABLE EXTENDED db.t PARTITION (state='AR')", "db.t"),
+        ("databricks", "DESC TABLE FORMATTED db.t amount AS JSON", "db.t"),
+        ("sparksql", "DESC QUERY TABLE db.t", "db.t"),
+        ("sparksql", "DESCRIBE FROM db.t SELECT amount", "db.t"),
+        ("sparksql", "DESCRIBE QUERY SELECT amount FROM db.t", "db.t"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone()]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.node_type == "table" && n.qualified_name is .Some(q) && lower(q) == name }
+    }
+    let view = "DESC MATERIALIZED VIEW db.v"
+    assert extract_tables(parse_sql_with_dialect(view, "snowflake")?) == ["db.v"]
+    let result = analyze_at(AnalyzeRequest { dialect: "snowflake", sql: view }, 0)
+    assert result.nodes.any { n => n.node_type == "view" && n.qualified_name == .Some("DB.V") }
+}
+
+test "DESCRIBE excludes non-relation objects and dynamic names" {
+    for (dialect, sql) in [
+        ("snowflake", "DESC MODEL my_model"),
+        ("snowflake", "DESCRIBE STAGE my_stage"),
+        ("snowflake", "DESC FUNCTION my_function(INT)"),
+        ("snowflake", "DESC RESULT LAST_QUERY_ID()"),
+        ("sparksql", "DESCRIBE DATABASE EXTENDED db"),
+        ("sparksql", "DESC FUNCTION EXTENDED explode"),
+        ("databricks", "DESCRIBE CATALOG my_catalog"),
+        ("databricks", "DESCRIBE TABLE IDENTIFIER(:table_name)"),
+        ("databricks", "DESCRIBE TABLE :table_name"),
+        ("mysql", "DESCRIBE FORMAT=JSON UPDATE example SET col=1"),
+        ("mysql", "DESCRIBE UPDATE example SET col=1"),
+        ("mysql", "DESCRIBE FOR CONNECTION 42"),
+        ("mysql", "EXPLAIN FOR CONNECTION 42"),
+        ("mysql", "EXPLAIN UPDATE example SET x=1"),
+        ("mariadb", "EXPLAIN INSERT INTO example (id) VALUES (1)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+}

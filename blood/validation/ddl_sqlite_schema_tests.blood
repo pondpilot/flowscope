@@ -1,0 +1,119 @@
+namespace flowscope
+
+test "SQLite requires a column definition or AS query and permits quoted keyword names" {
+    check_val_accept("CREATE TABLE IF NOT EXISTS main.'ON' ('ON', indexed, 'amount' REAL)", "sqlite")
+    check_val_accept("CREATE TEMP TABLE copy AS SELECT a FROM src", "sqlite")
+    check_val_accept("CREATE TEMP TABLE IF NOT EXISTS temp.copy (x INT)", "sqlite")
+    check_val_accept("CREATE TEMP VIEW temp.v AS SELECT 1", "sqlite")
+    check_val_accept("CREATE VIEW temp.names ('name', age) AS SELECT name, age FROM data", "sqlite")
+    check_val_accept("CREATE VIEW v AS VALUES (1), (2)", "sqlite")
+    check_val_accept("CREATE TABLE copy AS WITH s AS (SELECT 1 AS x) SELECT x FROM s", "sqlite")
+    check_val_accept("CREATE UNIQUE INDEX IF NOT EXISTS main.ix ON t(lower(a), b DESC) WHERE b IS NOT NULL", "sqlite")
+    check_val_error("CREATE TABLE t", "sqlite", "a table definition or AS, found: EOF")
+    check_val_error("CREATE TABLE t ()", "sqlite", "identifier, found: )")
+    check_val_error("CREATE TABLE t LIKE s", "sqlite", "a table definition or AS, found: LIKE")
+    check_val_error("CREATE TEMP TABLE main.t(x)", "sqlite", "an unqualified name or the temp database")
+    check_val_error("CREATE TEMP VIEW main.v AS SELECT 1", "sqlite", "an unqualified name or the temp database")
+    check_val_error("CREATE TABLE t AS (SELECT 1)", "sqlite", "SELECT, VALUES or WITH, found: (")
+    check_val_error("CREATE VIEW v AS TABLE t", "sqlite", "SELECT, VALUES or WITH, found: TABLE")
+    check_val_error("CREATE VIRTUAL TABLE IF USING fts5(x)", "sqlite", "NOT, found: USING")
+    check_val_error("CREATE TABLE ON.t1(a, b, c)", "sqlite", "identifier, found: ON")
+    check_val_error("CREATE TABLE 'ON'.ON(a, b, c)", "sqlite", "identifier, found: ON")
+    check_val_error("CREATE TABLE t10(a, ON, c)", "sqlite", "identifier, found: ON")
+    check_val_error("CREATE VIEW v(x DESC) AS SELECT 1", "sqlite", "Expected: ), found: DESC")
+    check_val_error("CREATE INDEX ix ON main.t(k)", "sqlite", "Expected: (, found: .")
+    check_val_error("CREATE INDEX ix ON t(a NULLS LAST)", "sqlite", "Expected: ), found: NULLS")
+    check_val_error("DROP TABLE main.t, old", "sqlite", "end of statement, found: ,")
+    check_val_error("DROP INDEX IF NOT EXISTS ix", "sqlite", "EXISTS, found: NOT")
+}
+
+test "SQLite STRICT restricts every declared type and still permits generated columns" {
+    check_val_accept("CREATE TABLE t (i \"INT\", x ANY, y TEXT GENERATED ALWAYS AS (i+1)) STRICT", "sqlite")
+    check_val_accept("CREATE TABLE t (i INTEGER PRIMARY KEY, x BLOB, y REAL AS (i/2.0)) WITHOUT ROWID, STRICT", "sqlite")
+    check_val_accept("CREATE TABLE t (i, x VARCHAR(3), y TEXT AS (i))", "sqlite")
+    check_val_error("CREATE TABLE t (i) STRICT", "sqlite", "ANY in a STRICT table, found: )")
+    check_val_error("CREATE TABLE t (i INT, x VARCHAR(3), y TEXT) STRICT", "sqlite", "ANY in a STRICT table, found: VARCHAR")
+    check_val_error("CREATE TABLE t (i INTEGER PRIMARY KEY, x TEXT(4)) WITHOUT ROWID, STRICT", "sqlite", "ANY in a STRICT table, found: TEXT")
+    check_val_error("CREATE TABLE t (i INT, x GENERATED ALWAYS AS (i)) STRICT", "sqlite", "ANY in a STRICT table, found: GENERATED")
+}
+
+test "SQLite declared types accept identifier sequences and at most two signed numbers" {
+    check_val_accept("CREATE TABLE t ('x' SHORT INTEGER, payload JSON BLOB, amount MONEY(+1,-2), d 'DOUBLE PRECISION')", "sqlite")
+    check_val_accept("CREATE TABLE t (i BIG INTEGER PRIMARY KEY, f FLOATING POINT(5,10) DEFAULT 4.36, c NATIONAL CHARACTER(15) COLLATE RTRIM, b BLOB[900])", "sqlite")
+    check_val_accept("CREATE TABLE t (a DEFAULT 0, b TEXT DEFAULT CURRENT_TIME, c DEFAULT(3600*12), d GENERATED ALWAYS AS ('text'))", "sqlite")
+    check_val_error("CREATE TABLE t (x VARCHAR(20,))", "sqlite", "a number in the declared type, found: )")
+    check_val_error("CREATE TABLE t (x VARCHAR(1,2,3))", "sqlite", "Expected: ), found: ,")
+    check_val_error("CREATE TABLE t (x NUMERIC(+x))", "sqlite", "a number in the declared type, found: x")
+    check_val_error("CREATE TABLE t (x INT DEFAULT 1 + 2)", "sqlite", "after column definition, found: +")
+    check_val_error("CREATE TABLE t (x INT DEFAULT now())", "sqlite", "after column definition, found: (")
+    check_val_error("CREATE TABLE t (x INT DEFAULT)", "sqlite", "a default literal or parenthesized expression")
+    check_val_error("CREATE TABLE t (x INT DEFAULT LEFT)", "sqlite", "a default literal or parenthesized expression")
+    check_val_error("CREATE TABLE t (x INT COLLATE LEFT)", "sqlite", "a collation name")
+    check_val_error("CREATE TABLE t (x INT NOT NULL junk)", "sqlite", "after column definition, found: junk")
+    check_val_error("CREATE TABLE t (x INT PRIMARY)", "sqlite", "KEY, found: )")
+    check_val_error("CREATE TABLE t (x INT, y MONEY(+1,-2))", "mysql", "data type name, found: MONEY")
+    check_val_error("CREATE TABLE t (x INT, y DECIMAL(+1,-2))", "mysql", "found: +")
+}
+
+test "SQLite columns precede all table constraints even when constraint separators are omitted" {
+    check_val_accept("CREATE TABLE t (a,b,c, CONSTRAINT one CONSTRAINT two CHECK(b>1) UNIQUE(c) CONSTRAINT tail)", "sqlite")
+    check_val_accept("CREATE TABLE t (a, b, FOREIGN KEY(a) REFERENCES p(b) ON UPDATE CASCADE FOREIGN KEY(b) REFERENCES p MATCH simple)", "sqlite")
+    check_val_accept("CREATE TABLE t (a INTEGER, PRIMARY KEY(a AUTOINCREMENT))", "sqlite")
+    check_val_accept("CREATE TABLE t (a INTEGER CONSTRAINT x CHECK (a>0) CONSTRAINT y, b NOT NULL NOT DEFERRABLE INITIALLY IMMEDIATE)", "sqlite")
+    check_val_accept("CREATE TABLE t ('id' REFERENCES 'parent'('key') DEFERRABLE INITIALLY DEFERRED)", "sqlite")
+    check_val_error("CREATE TABLE t (CONSTRAINT x CHECK(a>0), a)", "sqlite", "identifier, found: CONSTRAINT")
+    check_val_error("CREATE TABLE t (a, b, CONSTRAINT x CHECK(a>0), d)", "sqlite", "a table constraint after the last column, found: d")
+    check_val_error("CREATE TABLE t (a, UNIQUE(a),)", "sqlite", "a table constraint after the last column, found: )")
+    check_val_error("CREATE TABLE t (a, PRIMARY KEY(a) UNIQUE())", "sqlite", "identifier, found: )")
+    check_val_error("CREATE TABLE t (a, FOREIGN KEY(a))", "sqlite", "REFERENCES, found: )")
+    check_val_error("CREATE TABLE t (a REFERENCES db.t)", "sqlite", "after column definition, found: .")
+    check_val_error("CREATE TABLE t (a CHECK(a>0) ON CONFLICT IGNORE)", "sqlite", "after column definition, found: ON")
+    check_val_error("CREATE TABLE t (a CONSTRAINT)", "sqlite", "identifier, found: )")
+    check_val_error("CREATE TABLE t (a INT, UNIQUE(a) CHECK(a>0))", "postgres", "after column definition, found: CHECK")
+}
+
+test "SQLite ALTER TABLE permits one schema action and scopes conflict resolution to setting a constraint" {
+    check_val_accept("ALTER TABLE t ADD COLUMN c VARCHAR(10,20)", "sqlite")
+    check_val_accept("ALTER TABLE t ALTER COLUMN c SET NOT NULL ON CONFLICT FAIL", "sqlite")
+    check_val_accept("ALTER TABLE t ALTER c DROP NOT NULL", "sqlite")
+    check_val_accept("ALTER TABLE t ADD CONSTRAINT nn CHECK (c>0) ON CONFLICT ABORT", "sqlite")
+    check_val_accept("ALTER TABLE t DROP CONSTRAINT nn", "sqlite")
+    check_val_accept("ALTER TABLE t RENAME 'ON' TO other", "sqlite")
+    check_val_error("ALTER TABLE t ALTER c SET DEFAULT 1", "sqlite", "NOT, found: DEFAULT")
+    check_val_error("ALTER TABLE t ADD CONSTRAINT bad UNIQUE (c)", "sqlite", "CHECK, found: UNIQUE")
+    check_val_error("ALTER TABLE t ALTER c DROP NOT NULL ON CONFLICT FAIL", "sqlite", "end of statement, found: ON")
+    check_val_error("ALTER TABLE t ADD a INT, DROP b", "sqlite", "end of statement, found: ,")
+    check_val_error("ALTER TABLE t RENAME TO ON", "sqlite", "identifier, found: ON")
+}
+
+test "SQLite triggers accept one event, an optional row clause and a nonempty statement list" {
+    check_utility("CREATE TRIGGER IF NOT EXISTS tr AFTER UPDATE OF a, b ON t FOR EACH ROW WHEN new.a>0 BEGIN INSERT INTO audit VALUES (new.a); DELETE FROM stale; END", "sqlite")?
+    check_utility("CREATE TEMP TRIGGER IF NOT EXISTS tr INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a=old.a; END", "sqlite")?
+    check_utility("CREATE TRIGGER after INSERT ON 'ON' BEGIN SELECT 1; END", "sqlite")?
+    check_val_error("CREATE TRIGGER tr INSERT ON ON BEGIN SELECT 1; END", "sqlite", "identifier, found: ON")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t FOR EACH STATEMENT BEGIN SELECT 1; END", "sqlite", "ROW, found: STATEMENT")
+    check_val_error("CREATE TRIGGER tr INSERT OR DELETE ON t BEGIN SELECT 1; END", "sqlite", "ON, found: OR")
+    check_val_error("CREATE TRIGGER tr TRUNCATE ON t BEGIN SELECT 1; END", "sqlite", "INSERT, UPDATE or DELETE")
+    check_val_error("CREATE TRIGGER tr UPDATE OF ON t BEGIN SELECT 1; END", "sqlite", "identifier, found: ON")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t SELECT 1", "sqlite", "BEGIN, found: SELECT")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN END", "sqlite", "a query or data modification in the trigger")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN DROP TABLE t; END", "sqlite", "a query or data modification in the trigger")
+}
+
+test "SQLite trigger writes allow aliases and nested queries but exclude standalone mutation tails" {
+    check_utility("CREATE TRIGGER tr UPDATE ON t BEGIN UPDATE audit AS a SET x=new.x FROM src WHERE a.id=src.id; REPLACE INTO audit VALUES (new.x); END", "sqlite")?
+    check_utility("CREATE TRIGGER tr UPDATE ON t BEGIN INSERT INTO audit AS a(x) WITH c AS (SELECT 3) SELECT * FROM c; WITH c AS (SELECT new.x) SELECT * FROM c; END", "sqlite")?
+    check_utility("CREATE TRIGGER tr UPDATE ON t BEGIN DELETE FROM audit AS a WHERE a.id IN (SELECT id FROM src LIMIT 1); END", "sqlite")?
+    check_utility("CREATE TEMP TRIGGER tr INSERT ON t BEGIN INSERT INTO aux.t1 VALUES(new.x); DELETE FROM aux.t2; END", "sqlite")?
+    check_utility("CREATE TRIGGER temp.tr DELETE ON t BEGIN UPDATE main.t AS dst SET x=old.x; END", "sqlite")?
+    check_utility("CREATE TRIGGER tr DELETE ON temp.t BEGIN DELETE FROM aux.t; END", "sqlite")?
+    check_val_error("CREATE TEMP TRIGGER temp.tr INSERT ON t BEGIN SELECT 1; END", "sqlite", "an unqualified temporary trigger name")
+    check_val_error("CREATE TEMP TRIGGER tr DELETE ON t BEGIN DELETE FROM aux.t LIMIT 1; END", "sqlite", ";, found: LIMIT")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN INSERT INTO audit DEFAULT VALUES; END", "sqlite", "SELECT, VALUES or WITH, found: DEFAULT")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN INSERT INTO main.audit VALUES (1); END", "sqlite", "SELECT, VALUES or WITH, found: .")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN UPDATE audit NOT INDEXED SET x=1; END", "sqlite", "SET, found: NOT")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN UPDATE audit SET x=1 RETURNING x; END", "sqlite", ";, found: RETURNING")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN DELETE FROM audit INDEXED BY ix; END", "sqlite", ";, found: INDEXED")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN DELETE FROM audit LIMIT 1; END", "sqlite", ";, found: LIMIT")
+    check_val_error("CREATE TRIGGER tr UPDATE ON t BEGIN SELECT 1; WITH c AS (SELECT 1) DELETE FROM audit; END", "sqlite", "a query or data modification in the trigger")
+}

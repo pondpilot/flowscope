@@ -13,10 +13,12 @@ test "completion hints share operators, snippets, and aggregates even for an unk
     assert hints.clause.snippets.contains("OVER (PARTITION BY ...)")
 }
 
-test "completion keywords follow clause names and preserve order across dialects" {
+test "completion predicates include dialect operators and clause names preserve order" {
     let predicates = keyword_hints("mysql", "where").clause.keywords
-    assert predicates == keyword_hints("postgres", "on").clause.keywords
-    assert predicates == keyword_hints("bigquery", "having").clause.keywords
+    assert predicates.contains("REGEXP") && !predicates.contains("ILIKE")
+    assert keyword_hints("postgres", "on").clause.keywords.contains("ILIKE")
+    assert keyword_hints("bigquery", "having").clause.keywords == ["AND", "OR", "NOT", "IN", "EXISTS",
+        "LIKE", "IS", "NULL", "TRUE", "FALSE", "BETWEEN"]
     let group = keyword_hints("ansi", "groupBy").clause.keywords
     let order = keyword_hints("sqlite", "orderBy").clause.keywords
     assert group == ["HAVING", "ROLLUP", "CUBE", "GROUPING", "SETS"]
@@ -26,7 +28,7 @@ test "completion keywords follow clause names and preserve order across dialects
 }
 
 test "completion functions preserve signature order, category, and insertion style" {
-    let items = completion_functions("snowflake")
+    let items = completion_functions("generic")
     let by_name: Map<str, CompletionItem> = Map.new()
     let aggregates: u64 = 0
     let windows: u64 = 0
@@ -52,4 +54,72 @@ test "completion functions preserve signature order, category, and insertion sty
     assert by_name.get("MAX")?.detail == .Some("MAX(this, [expressions]) → T")
     assert by_name.get("ARRAY_AGG")?.detail == .Some("ARRAY_AGG(this)")
     assert by_name.get("JSONB_OBJECT_AGG")?.detail == .Some("JSONB_OBJECT_AGG(this, expression)")
+}
+
+test "completion signature offsets span complete UTF-8 lines" {
+    let start: u64 = 0
+    for (_, offset, size, name_size, _) in HINT_SIGNATURES {
+        assert offset.to_u64() == start
+        let end = start + size.to_u64()
+        assert end <= HINT_DETAILS.len() && name_size.to_u64() < size.to_u64()
+        assert HINT_DETAILS.byte(start + name_size.to_u64()) == '('
+        assert !HINT_DETAILS[start..end].contains("\n")
+        assert end == HINT_DETAILS.len() || HINT_DETAILS.byte(end) == '\n'
+        start = end + 1
+    }
+    assert start == HINT_DETAILS.len() + 1
+}
+
+test "completion catalogs cover each public dialect without duplicate labels or masks" {
+    let masks: Set<u64> = []
+    for dialect in SQL_DIALECTS {
+        let mask = hints_dialect_mask(dialect)
+        assert mask != 0 && masks.insert(mask)
+        let names: Set<str> = []
+        for item in completion_functions(dialect) {
+            assert names.insert(upper(item.label)) && item.detail.is_some()
+        }
+        assert names.contains("COUNT") && names.contains("SUM")
+        let hints = keyword_hints(dialect, "select")
+        let unsigned: Vec<str> = []
+        for aggregate in hints.global.aggregates {
+            if !names.contains(upper(aggregate)) { unsigned.push(aggregate.clone()) }
+        }
+        // These three have always been hint-only in the generic snapshot.
+        if dialect == "generic" { assert unsigned == ["STRING_AGG", "BOOL_AND", "BOOL_OR"] }
+        else { assert unsigned.is_empty() }
+    }
+}
+
+test "completion catalogs distinguish dialect extensions from their shared syntax" {
+    for (dialect, native, other) in [
+        ("ansi", "COALESCE", "IFNULL"),
+        ("athena", "APPROX_DISTINCT", "GROUP_CONCAT"),
+        ("db2", "VARCHAR_FORMAT", "SAFE_DIVIDE"),
+        ("doris", "MONTHS_ADD", "JSON_DETAILED"),
+        ("dremio", "REPEATSTR", "REPEATED_COUNT"),
+        ("drill", "REPEATED_COUNT", "REPEATSTR"),
+        ("druid", "TIME_FLOOR", "TIME_BUCKET"),
+        ("dune", "VARBINARY_TO_UINT256", "GROUP_CONCAT"),
+        ("exasol", "YEARS_BETWEEN", "DATEADD"),
+        ("fabric", "DATEDIFF_BIG", "IFNULL"),
+        ("flink", "CURRENT_WATERMARK", "GETDATE"),
+        ("greenplum", "PG_GET_TABLE_DISTRIBUTEDBY", "MZ_NOW"),
+        ("impala", "NDV", "TRY_DIVIDE"),
+        ("mariadb", "JSON_DETAILED", "GETDATE"),
+        ("materialize", "MZ_NOW", "PG_GET_TABLE_DISTRIBUTEDBY"),
+        ("presto", "APPROX_DISTINCT", "VARBINARY_TO_UINT256"),
+        ("risingwave", "JSONB_AGG", "EVERY"),
+        ("singlestore", "BSON_EXTRACT_STRING", "JSON_DETAILED"),
+        ("solr", "COUNT", "ROW_NUMBER"),
+        ("soql", "CALENDAR_MONTH", "ROW_NUMBER"),
+        ("sparksql", "TRY_DIVIDE", "SAFE_DIVIDE"),
+        ("starrocks", "BITMAP_HASH", "JSON_DETAILED"),
+        ("teradata", "HASHROW", "TRY_DIVIDE"),
+        ("trino", "REDUCE", "VARBINARY_TO_UINT256"),
+        ("vertica", "TIME_SLICE", "TIME_FLOOR"),
+    ] {
+        let names = completion_functions(dialect).map { item => item.label.clone() }
+        assert names.contains(native) && !names.contains(other)
+    }
 }

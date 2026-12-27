@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "ClickHouse column matchers distinguish strict columns from ordinary calls" {
+    for matcher in ["COLUMNS('^amount')", "columns(x, y)", "t.COLUMNS(x, y)",
+        "COLUMNS(t.id, obj.@name, v.:String)", "COLUMNS({c:Identifier})", "{db:Identifier}.t.COLUMNS(x)"] {
+        check_val_accept("SELECT $matcher EXCEPT STRICT x APPLY toString FROM t", "clickhouse")
+        check_val_accept("SELECT count($matcher APPLY length) FROM t", "clickhouse")
+    }
+    check_val_accept("SELECT COLUMNS(1), COLUMNS(x+1), COLUMNS('a','b') FROM t", "clickhouse")
+    for sql in ["COLUMNS(x+1) APPLY(sum)", "t.columns(x) APPLY sum", "COLUMNS('a','b') APPLY f"] {
+        let t = lex(sql, "clickhouse")
+        let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+        val_expr(mut p)?
+        assert val_key(p) == "APPLY"
+        check_val_error("SELECT $sql FROM t", "clickhouse", "end of statement, found:")
+    }
+    check_val_error("SELECT {db:Identifier}.t.COLUMNS(plus(id, toInt256(x))) FROM t", "clickhouse", "found: (")
+    check_val_error("SELECT COLUMNS(x) APPLY sum FROM t", "postgres", "found: sum")
+}
+
+test "ClickHouse wildcard and COLUMNS transformers can repeat in any order" {
+    for matcher in ["*", "t.*", "COLUMNS(x,y)", "t.COLUMNS('^x')"] {
+        check_val_accept("SELECT $matcher EXCEPT (a, b) REPLACE STRICT (1 AS x, 2 AS y) APPLY length FROM t", "clickhouse")
+        check_val_accept("SELECT $matcher REPLACE x+1 AS x EXCEPT '^y' APPLY f APPLY max FROM t", "clickhouse")
+        check_val_accept("SELECT $matcher EXCEPT {col:Identifier} EXCEPT STRICT ('^b') FROM t", "clickhouse")
+        check_val_accept("SELECT $matcher EXCEPT (x) FROM t EXCEPT SELECT 1", "clickhouse")
+    }
+    // Qualified calls retain the diagnostic at the opening parenthesis
+    // when a suffix fails to parse as an invocation.
+    check_val_error("SELECT t.COLUMNS('^x') REPLACE (x+1 x) FROM t", "clickhouse", "found: (")
+    for matcher in ["*", "t.*", "COLUMNS(x,y)"] {
+        check_val_error("SELECT $matcher REPLACE (x + 1 x) FROM t", "clickhouse", "AS, found: x")
+        check_val_error("SELECT $matcher REPLACE x AS 'name' FROM t", "clickhouse", "a replacement name")
+        check_val_error("SELECT $matcher EXCEPT (x,) FROM t", "clickhouse", "identifier, found: )")
+        check_val_error("SELECT $matcher EXCEPT (x.y) FROM t", "clickhouse", "), found: .")
+    }
+    check_val_accept("SELECT * EXCEPT (SELECT 1)", "clickhouse")
+    check_val_accept("SELECT * LIKE 'a%' APPLY toString, t.* ILIKE 'x%' EXCEPT a FROM t", "clickhouse")
+    check_val_accept("SELECT * NOT LIKE x AS ok FROM t", "clickhouse")
+    check_val_error("SELECT * LIKE x FROM t", "clickhouse", "a string literal, found: x")
+    check_val_error("SELECT * ILIKE {x:String} FROM t", "clickhouse", "a string literal")
+}
+
+test "ClickHouse APPLY takes a parameterized function or a single-argument lambda" {
+    for transform in ["quantile(0.9)", "(quantile(0.9,0.99), 'q_')", "toString", "(sum, 'total_')",
+        "x -> x * 2", "(x -> round(x, 2), 'p_')", "((x) -> x+1)", "lambda(tuple(x), upper(x))"] {
+        check_val_accept("SELECT * APPLY $transform APPLY sum FROM t", "clickhouse")
+    }
+    check_val_error("SELECT * APPLY (x+y) FROM t", "clickhouse", "), found: +")
+    check_val_error("SELECT * APPLY (1) FROM t", "clickhouse", "an expression, found: 1")
+    check_val_error("SELECT * APPLY ((x,y) -> x+y) FROM t", "clickhouse", "a single lambda parameter")
+    check_val_error("SELECT * APPLY (lambda(x,x+1)) FROM t", "clickhouse", "a lambda parameter tuple")
+    check_val_error("SELECT * APPLY (sum, name) FROM t", "clickhouse", "a string literal, found: name")
+    check_val_error("SELECT * APPLY (sum, 'x', 'y') FROM t", "clickhouse", "), found: ,")
+}
+
+test "ClickHouse SQLFluff alias and scalar view extensions require a complete lint query" {
+    for sql in ["SELECT VIEW(SELECT 1)", "SELECT [1, 2, 3][1], VIEW(SELECT x FROM t)",
+        "SELECT x FROM t ARRAY JOIN t.arr x"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+        let ranges: Vec<Span> = []
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in ["SELECT VIEW(SELECT x FROM)", "SELECT VIEW(SELECT 1", "SELECT x FROM t ARRAY JOIN t.arr x y",
+        "SELECT x FROM t ARRAY JOIN t.arr AS", "SELECT x FROM t ARRAY JOIN t.arr x WHERE"] {
+        let ranges: Vec<Span> = []
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)).is_err()
+    }
+}

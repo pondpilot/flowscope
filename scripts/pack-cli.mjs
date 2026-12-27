@@ -22,6 +22,7 @@ try {
   copyFileSync('cli/README.md', join(stage, 'README.md'));
   copyFileSync('LICENSE', join(stage, 'LICENSE'));
   copyFileSync('blood/NOTICE-Blood.txt', join(stage, 'NOTICE-Blood.txt'));
+  copyFileSync('blood/NOTICE-SQL.txt', join(stage, 'NOTICE-SQL.txt'));
   copyFileSync('blood/schema/UNICODE-LICENSE.txt', join(stage, 'UNICODE-LICENSE.txt'));
   copyFileSync('app/LICENSE', join(stage, 'LICENSE-app.txt'));
   execFileSync(tar, [
@@ -34,6 +35,7 @@ try {
     'LICENSE',
     'LICENSE-app.txt',
     'NOTICE-Blood.txt',
+    'NOTICE-SQL.txt',
     'UNICODE-LICENSE.txt',
   ]);
   execFileSync(tar, ['-xf', archive, '-C', unpacked]);

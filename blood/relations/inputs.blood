@@ -1,0 +1,214 @@
+namespace flowscope
+
+// A table-valued call may read tables or queries, and may also have
+// arguments such as MODEL and CONNECTION that are not relations. Both
+// visitors need the same inputs in argument order.
+@derive(Copy)
+priv struct RelInput {
+    priv start: u64
+    priv end: u64
+    priv query: bool = false
+    // A scalar table option can depend on a subquery, but does not
+    // contribute a relation to the function's exposed input layout.
+    priv modifier: bool = false
+}
+
+priv fn rel_input_count(inputs: Vec<RelInput>, dialect: str) -> u64 {
+    if dialect != "bigquery" { return inputs.len() }
+    let count: u64 = 0
+    for input in inputs { if !input.modifier { count += 1 } }
+    count
+}
+
+priv fn rel_values_factor(tokens: Vec<Token>, first: u64, end: u64, dialect: str) -> bool {
+    if !tokens[first].word("VALUES") || first + 1 >= end { return false }
+    if dialect_family(dialect) == "databricks" { return val_spark_values_source(tokens.view_of()[..end], first) }
+    (dialect == "exasol" && tokens[first + 1].word("BETWEEN")) ||
+        (tokens[first + 1].text == "(" && dialect is "generic" | "snowflake" | "clickhouse" | "exasol" | "duckdb")
+}
+
+// A TABLE argument can be either an object or a parenthesized subquery.
+// Require the whole argument to match, so identifiers named "table" in a
+// scalar expression never turn a suffix of that expression into a source.
+priv fn rel_table_input(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelInput> {
+    if start >= end { return .None }
+    let first = start
+    if first + 2 < end && tokens[first + 1].text == "=>" { first += 2 }
+    let table = tokens[first].word("TABLE")
+    if table { first += 1 }
+    if first >= end { return .None }
+    let last = end
+    // Flink's PARTITION BY and ORDER BY qualify one TABLE argument.
+    // The parser has already validated these keys and their expressions.
+    if table && dialect == "flink" {
+        last = if tokens[first].text == "(" { infer_step(tokens, first, end) }
+            else { rel_name_end(tokens, first, end, dialect) }
+        if last < end && !(tokens[last].upper is "PARTITION" | "ORDER") { return .None }
+    }
+    if tokens[first].text == "(" && matching_paren(tokens, first) == last - 1 {
+        first += 1
+        last -= 1
+        if rel_is_query(tokens, first, last, dialect) {
+            return .Some(RelInput { start: first, end: last, query: true })
+        }
+    }
+    if !table || first >= last || !tokens[first].ident() { return .None }
+    let p = ValParser { t: tokens.view_of()[..last], i: first, sql: "", dialect }
+    if (try val_table_name(mut p, true)).is_err() || p.i != last { return .None }
+    .Some(RelInput { start: first, end: last })
+}
+
+// Parentheses around a SQL Server table hint do not introduce a call.
+// Spark treats f (a,b) as a TVF even when a space precedes the arguments.
+priv fn rel_parenthesized_suffix(tokens: Vec<Token>, open: u64, close: u64, dialect: str) -> bool {
+    if open + 1 >= close || close >= tokens.len() || dialect_family(dialect) != "mssql" { return false }
+    let p = ValParser { t: tokens.view_of()[..close + 1], i: open, sql: "", dialect }
+    (val_mssql_table_hints(mut p) ?? false) && p.i == close + 1
+}
+
+// Generic SQL retains the legacy identity of an opaque named call.
+// For a named dialect, only its explicit relation arguments are sources.
+priv fn rel_call_inputs(tokens: Vec<Token>, start: u64, open: u64, close: u64,
+                        dialect: str) -> Option<Vec<RelInput>> {
+    let inputs: Vec<RelInput> = []
+    let simple = open == start + 1
+    let family = dialect_family(dialect)
+    let name = tokens[start].upper
+    if dialect == "bigquery" { return .Some(rel_bigquery_args(tokens, open, close)) }
+    // Only rel_values_factor recognizes a VALUES row source. PostgreSQL
+    // can also parse values(...) as an ordinary named relation.
+    if (simple && name == "VALUES" && dialect != "sparksql") || (dialect == "snowflake" && tokens[open - 1].word("IDENTIFIER")) ||
+        name != "::" && rel_parenthesized_suffix(tokens, open, close, dialect) {
+        return .None
+    }
+    if dialect == "clickhouse" {
+        let queries = rel_click_queries(tokens, open, close)
+        if !queries.is_empty() { return .Some(move queries) }
+    }
+    if dialect == "snowflake" && simple && name == "SEMANTIC_VIEW" && open + 1 < close {
+        // Metrics, facts and dimensions qualify fields of the semantic
+        // view. Their logical table names are not additional FROM inputs.
+        let first = open + 1
+        inputs.push(RelInput { start: first, end: rel_name_end(tokens, first, close, dialect) })
+    } else if family == "mssql" && simple && name == "CHANGETABLE" {
+        let p = ValParser { t: tokens.view_of()[..close + 1], i: open + 1, sql: "", dialect }
+        let values: Vec<RelInput> = []
+        let parsed = try val_mssql_change_table(mut p, { value =>
+            values.push(RelInput { start: value.start, end: value.end, modifier: true })
+        })
+        if parsed is .Ok(table) && p.i == close + 1 {
+            inputs.push(RelInput { start: table.start, end: table.end })
+            inputs.append_move(move values)
+        }
+        return .Some(move inputs)
+    } else if family == "mssql" && simple && rel_mssql_search(name) {
+        let p = ValParser { t: tokens.view_of()[..close + 1], i: open + 1, sql: "", dialect }
+        if (try val_mssql_fulltext_table(mut p)) is .Ok(table) && p.i == close + 1 {
+            inputs.push(RelInput { start: table.start, end: table.end })
+        }
+    } else if family == "databricks" {
+        // PARTITION BY and ORDER BY belong to the TABLE argument. Keep
+        // scalar subqueries in source order without scanning a TABLE input
+        // twice or mistaking a partition key for another table.
+        let p = ValParser { t: tokens.view_of()[..close + 1], i: open + 1, sql: "", dialect }
+        let scalars: Vec<RelInput> = []
+        let parsed = try val_spark_table_args(mut p, { source, query =>
+            inputs.push(RelInput { start: source.start, end: source.end, query })
+        }, { arg =>
+            for query in rel_expression_queries(tokens, arg.start, arg.end, dialect) {
+                scalars.push(RelInput { start: query.start, end: query.end, query: true })
+            }
+        })
+        if parsed.is_err() || p.i != close + 1 { return .Some([]) }
+        if !scalars.is_empty() {
+            inputs.append_move(move scalars)
+            inputs.sort_by_key { input => input.start }
+        }
+        return .Some(move inputs)
+    } else if family is "trino" | "snowflake" | "flink" {
+        let i = open + 1
+        while i < close {
+            let stop = projection_item_end(tokens, i, close, dialect)
+            if rel_table_input(tokens, i, stop, dialect) is .Some(input) { inputs.push(input) }
+            i = stop + 1
+        }
+    }
+    if dialect != "generic" || (simple && rel_value_function(name, family)) {
+        if inputs.is_empty() && dialect != "generic" && open + 2 < close {
+            let scan = expr_scan(tokens, open + 1, close, dialect, .Subqueries)
+            for query in scan.queries {
+                inputs.push(RelInput { start: query.start, end: query.end, query: true })
+            }
+        }
+        return .Some(move inputs)
+    }
+    .None
+}
+
+// ClickHouse query arguments also occur inside remote(..., view(...)).
+// Resume at the end of each query so a viewIfPermitted ELSE function is
+// visited next, while nested queries inside the first input stay local.
+priv fn rel_click_queries(tokens: Vec<Token>, open: u64, close: u64) -> Vec<RelInput> {
+    let inputs: Vec<RelInput> = []
+    let i = open
+    while i < close {
+        if tokens[i].text == "(" {
+            let p = ValParser { t: tokens.view_of()[..close + 1], i, sql: "", dialect: "clickhouse" }
+            if (val_click_query_arg(mut p) ?? .None) is .Some(query) {
+                inputs.push(RelInput { start: query.start, end: query.end, query: true })
+                i = query.end
+                continue
+            }
+            if i > open && tokens[i + 1].upper is "SELECT" | "WITH" | "FROM" {
+                let stop = matching_paren(tokens, i)
+                if stop < close && rel_is_query(tokens, i + 1, stop, "clickhouse") {
+                    inputs.push(RelInput { start: i + 1, end: stop, query: true })
+                    i = stop + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    move inputs
+}
+
+// TABLE(tvf(...)) wraps a call. Inspect its arguments without treating
+// the function, model or connection name as an object being read.
+priv fn rel_wrapped_inputs(tokens: Vec<Token>, first: u64, close: u64, dialect: str) -> Vec<RelInput> {
+    if dialect == "generic" || first >= close || !rel_name_part(tokens[first]) { return [] }
+    if dialect == "trino" {
+        // PARTITION, ORDER and COPARTITION can contain their own commas.
+        // Have the table-function grammar delimit each relation argument.
+        let p = ValParser { t: tokens.view_of()[..close], i: first, sql: "", dialect }
+        let inputs: Vec<RelInput> = []
+        let parsed = try val_trino_table_args(mut p, { span, query =>
+            inputs.push(RelInput { start: span.start, end: span.end, query })
+        })
+        if parsed.is_ok() && p.i == close && !inputs.is_empty() { return move inputs }
+    }
+    let open = rel_name_end(tokens, first, close, dialect)
+    if open >= close || tokens[open].text != "(" || matching_paren(tokens, open) != close - 1 { return [] }
+    rel_call_inputs(tokens, first, open, close - 1, dialect) ?? []
+}
+
+priv fn rel_inputs(mut ctx: Context, tokens: Vec<Token>, inputs: Vec<RelInput>,
+                   alias: Option<u64>, target: Option<str>) {
+    let count = rel_input_count(inputs, ctx.reg.dialect)
+    if count == 0 {
+        rel_generated_alias(mut ctx, tokens, alias, tokens.len())
+    }
+    // Only one direct input can unambiguously supply an alias's columns.
+    let source_alias: Option<u64> = if count == 1 { alias } else { .None }
+    if count > 1 { rel_subquery_alias(mut ctx, tokens, alias) }
+    for input in inputs {
+        if input.modifier {
+            query_clause_queries(mut ctx, tokens, QueryRange { start: input.start, end: input.end }, target)
+        } else if input.query {
+            let alias_columns = ctx.reg.dialect != "clickhouse"
+            rel_derived(mut ctx, tokens, input.start, input.end, source_alias, alias_columns)
+        } else {
+            rel_named_source(mut ctx, tokens, input.start, input.end, source_alias, target)
+        }
+    }
+}

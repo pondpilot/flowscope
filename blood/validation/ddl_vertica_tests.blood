@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "Vertica table layouts parse encodings, partition group expressions and schema privileges" {
+    let t = "CREATE TABLE orders (id INT ENCODING DELTAVAL ACCESSRANK 1, dt DATE, labels ARRAY[VARCHAR(12)], PRIMARY KEY (id) ENABLED, CONSTRAINT ck CHECK (id > 0) DISABLED) "
+    check_val_accept("${t}PARTITION BY dt::date GROUP BY CALENDAR_HIERARCHY_DAY(dt::DATE, 3, 2) REORGANIZE ORDER BY id, dt SEGMENTED BY hash(id) ALL NODES KSAFE 1", "vertica")
+    check_val_accept("${t}UNSEGMENTED ALL NODES INCLUDE SCHEMA PRIVILEGES DISK_QUOTA '20G'", "vertica")
+    check_val_accept("CREATE TEMP TABLE t (id IDENTITY, x INT UNIQUE DISABLED, y INT DEFAULT USING x+1 CHECK (y > 1) ENABLED) ON COMMIT PRESERVE ROWS NO PROJECTION", "vertica")
+    check_val_accept("CREATE TABLE t LIKE src EXCLUDING PROJECTIONS EXCLUDE PRIVILEGES DISK_QUOTA '3G'", "vertica")
+    check_val_accept("CREATE SCHEMA IF NOT EXISTS logistics DEFAULT INCLUDE SCHEMA PRIVILEGES AUTHORIZATION admin DISK_QUOTA '8G'", "vertica")
+    check_val_error("CREATE TABLE t (id INT ENCODING invalid)", "vertica", "column encoding")
+    check_val_error("${t}PARTITION BY GROUP BY id", "vertica", "partition expression")
+    check_val_error("${t}SEGMENTED BY hash(id) ALL", "vertica", "NODES, found: EOF")
+    check_val_error("${t}KSAFE 1 KSAFE 2", "vertica", "distinct layout option")
+    check_val_error("CREATE TABLE t LIKE src INCLUDING", "vertica", "PROJECTIONS, found: EOF")
+    check_val_error("CREATE TABLE t (id INT ENCODING RLE)", "postgres", "after column definition")
+}
+
+test "Vertica projection lists and query table definitions carry physical attributes" {
+    let q = "CREATE TEMPORARY TABLE dst ON COMMIT PRESERVE ROWS (id ENCODING RLE ACCESSRANK 2, n) AS AT LATEST SELECT id, n FROM src UNSEGMENTED ALL NODES"
+    let result = parse_sql_with_dialect(q, "vertica")?
+    assert result[0].kind == "CREATE_TABLE_AS"
+    check_utility("CREATE PROJECTION IF NOT EXISTS продажи.заказы (id ENCODING AUTO, dt ACCESSRANK 2) AS SELECT id, dt FROM src ORDER BY id SEGMENTED BY hash(id) ALL NODES KSAFE 1", "vertica")?
+    check_utility("CREATE PROJECTION p AS SELECT id FROM src UNSEGMENTED ALL NODES ON PARTITION RANGE BETWEEN '2023' AND '2025'", "vertica")?
+    check_val_accept("DROP PROJECTION IF EXISTS public.p, public.q CASCADE", "vertica")
+    check_val_error("CREATE PROJECTION p (id ENCODING RLE)", "vertica", "AS, found: EOF")
+    check_val_error("CREATE PROJECTION p AS SELECT n FROM src UNSEGMENTED ALL", "vertica", "NODES, found: EOF")
+    check_val_error("CREATE PROJECTION p AS SELECT n FROM src SEGMENTED BY hash(n) KSAFE 1", "vertica", "ALL, found: KSAFE")
+    check_val_error("CREATE PROJECTION p AS SELECT 1", "postgres", "object type after CREATE")
+}
+
+test "Vertica ALTER options preserve multi-object rename and ordinary column operations" {
+    check_val_accept("ALTER SCHEMA επιμελητεία OWNER TO διαχειριστής CASCADE", "vertica")
+    check_val_accept("ALTER SCHEMA s1, s2 RENAME TO tmp, s1", "vertica")
+    check_val_accept("ALTER VIEW src.orders, src.returns RENAME TO new_orders, new_returns", "vertica")
+    check_val_accept("ALTER VIEW v SET SCHEMA archive INCLUDE SCHEMA PRIVILEGES", "vertica")
+    check_val_accept("ALTER TABLE t ADD COLUMN IF NOT EXISTS dt DATE ENCODING AUTO PROJECTIONS (p1, app.p2) NOT NULL", "vertica")
+    check_val_accept("ALTER TABLE t ALTER COLUMN id ENCODING RLE PROJECTIONS (app.p2)", "vertica")
+    check_val_accept("ALTER TABLE t ALTER COLUMN id SET DATA TYPE BIGINT, ALTER COLUMN id SET DEFAULT USING n+1", "vertica")
+    check_val_accept("ALTER TABLE t ALTER CONSTRAINT pk DISABLED, SET MERGEOUT DEFAULT, SET IMMUTABLE ROWS, FORCE OUTER 2", "vertica")
+    check_val_accept("ALTER TABLE t PARTITION BY date_trunc('month', dt) REORGANIZE", "vertica")
+    check_val_error("ALTER TABLE t ADD COLUMN id INT PROJECTIONS ()", "vertica", "identifier, found: )")
+    check_val_error("ALTER TABLE t SET MERGEOUT ON", "vertica", "literal int")
+    check_val_error("ALTER TABLE t ALTER CONSTRAINT pk ENABLE", "vertica", "DISABLED, found: ENABLE")
+    check_val_error("ALTER SCHEMA s1 DEFAULT INCLUDE SCHEMA", "vertica", "PRIVILEGES, found: EOF")
+    check_val_error("ALTER VIEW u, v RENAME TO", "vertica", "identifier, found: EOF")
+}
+
+test "Vertica external tables use a COPY source and checked file attributes" {
+    let t = "CREATE EXTERNAL TABLE ext (id INT, dt DATE) AS COPY "
+    check_val_accept("${t}COLUMN OPTION (dt FORMAT 'YYYY-MM-DD') FROM 'events.txt' DELIMITER '|' SKIP 1 REJECTMAX 20 TRAILING NULLCOLS", "vertica")
+    check_val_accept("${t}FROM 'events.parquet' PARQUET ABORT ON ERROR", "vertica")
+    check_val_error("${t}FROM events", "vertica", "string literal")
+    check_val_error("${t}FROM 'events.txt' SKIP BYTES", "vertica", "literal int")
+    check_val_error("${t}COLUMN OPTION (id SKIP 2) FROM 'events'", "vertica", "Expected: ), found: SKIP")
+}

@@ -1,0 +1,22 @@
+namespace flowscope
+
+test "BigQuery LOAD DATA parses the destination, single partition and file options independently" {
+    check_utility("LOAD DATA INTO table.part FROM FILES(format='AVRO')", "bigquery")?
+    check_utility("LOAD DATA INTO my-project.ds.t(id, name) OVERWRITE PARTITIONS (id=-1) FROM FILES(format='CSV')", "bigquery")?
+    check_utility("LOAD DATA INTO TEMPORARY TABLE t(i INT64) PARTITIONS(_PARTITIONTIME=TIMESTAMP '2016-01-01') PARTITION BY _PARTITIONTIME CLUSTER BY i FROM FILES(format='AVRO', uris=['gs://bucket/path'])", "bigquery")?
+    check_utility("LOAD DATA INTO ds.t OVERWRITE PARTITIONS (d=DATE '2025-01-01') FROM FILES(format='PARQUET') WITH PARTITION COLUMNS (d DATE) WITH CONNECTION p.`us-east1`.c", "bigquery")?
+    check_utility("LOAD DATA OVERWRITE ds.t FROM FILES(format='AVRO') WITH PARTITION COLUMNS", "bigquery")?
+    check_val_error("LOAD DATA INTO t() FROM FILES(format='CSV')", "bigquery", "identifier, found: )")
+    check_val_error("LOAD DATA INTO t FROM FILES(format='CSV') WITH PARTITION COLUMNS (k)", "bigquery", "a data type name, found: )")
+    check_val_error("LOAD DATA INTO t CLUSTER BY a,b,c,d,e FROM FILES(format='CSV')", "bigquery", "FROM, found: ,")
+}
+
+test "BigQuery LOAD DATA partition overwrites require INTO and one literal assignment" {
+    check_val_error("LOAD DATA OVERWRITE t PARTITIONS (p=1) FROM FILES(format='CSV')", "bigquery", "FROM, found: PARTITIONS")
+    check_val_error("LOAD DATA INTO t OVERWRITE PARTITION BY d FROM FILES(format='CSV')", "bigquery", "PARTITIONS, found: PARTITION")
+    check_val_error("LOAD DATA INTO t PARTITIONS (p) FROM FILES(format='CSV')", "bigquery", "Expected: =, found: )")
+    check_val_error("LOAD DATA INTO t PARTITIONS ('p'=1) FROM FILES(format='CSV')", "bigquery", "identifier, found: 'p'")
+    check_val_error("LOAD DATA INTO t PARTITIONS (p=DATE) FROM FILES(format='CSV')", "bigquery", "string literal, found: )")
+    check_val_error("LOAD DATA INTO t PARTITIONS (p=CURRENT_DATE()) FROM FILES(format='CSV')", "bigquery", "string literal, found: CURRENT_DATE")
+    check_val_error("LOAD DATA INTO t PARTITIONS (p=1,q=2) FROM FILES(format='CSV')", "bigquery", "Expected: ), found: ,")
+}

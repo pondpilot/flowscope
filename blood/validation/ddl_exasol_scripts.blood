@@ -1,0 +1,56 @@
+namespace flowscope
+
+// Recognize the complete script prefix before consuming an identifier as a
+// language. Exasol installations can define additional UDF languages.
+priv fn val_exasol_script(mut p: ValParser) -> bool fails { ValError } {
+    let lua = val_matches(p, "SCRIPT") || (val_has_pair(p, "LUA", "SCRIPT"))
+    if lua {
+        let _ = val_take(mut p, "LUA")
+        val_need(mut p, "SCRIPT")?
+        val_name(mut p)?
+        if val_take(mut p, "(") && !val_take(mut p, ")") {
+            loop {
+                let _ = val_take(mut p, "ARRAY")
+                val_ident(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        if val_take(mut p, "RETURNS") && !val_take(mut p, "TABLE") { val_need(mut p, "ROWCOUNT")? }
+    } else {
+        if (val_next(p) is "SCALAR" | "SET" | "ADAPTER") && val_at(p.t, p.i + 2) == "SCRIPT" {
+            val_ident(mut p)?
+        } else if !(val_key(p) is "SCALAR" | "SET") || !val_next_is(p, "SCRIPT") { return false }
+        let adapter = val_matches(p, "ADAPTER")
+        p.i += 2
+        val_name(mut p)?
+        if !adapter {
+            val_exasol_script_params(mut p, true)?
+            if val_take(mut p, "RETURNS") { val_type(mut p)? }
+            else {
+                val_need(mut p, "EMITS")?
+                val_exasol_script_params(mut p, false)?
+            }
+        }
+    }
+    val_need(mut p, "AS")?
+    if !val_kind(p, "script") { fail val_expected(p, "script body") }
+    p.i += 1
+    true
+}
+
+priv fn val_exasol_script_params(mut p: ValParser, input: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if input && val_take(mut p, ")") { return }
+    if val_has_pair(p, "..", ".") && p.t[p.i].end == p.t[p.i + 1].start {
+        p.i += 2
+    } else {
+        loop {
+            val_ident(mut p)?
+            val_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if input && val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    val_need(mut p, ")")?
+}

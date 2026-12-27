@@ -1,0 +1,386 @@
+namespace flowscope
+
+test "Row pattern quantifiers stay with their variables during operator and line fixes" {
+    let rules = fix_config(["LINT_LT_001", "LINT_LT_003", "LINT_LT_004"])
+    let sql = "SELECT * FROM trades MATCH_RECOGNIZE (ORDER BY ts PATTERN (a+\n    b* c{1,3}) DEFINE a AS k>2, b AS k<10, c AS k=11);"
+    let expected = sql.replace("k>2", "k > 2").replace("k<10", "k < 10").replace("k=11", "k = 11")
+    for dialect in ["snowflake", "trino", "flink", "oracle"] {
+        let fixed = fix_sql(sql, dialect, rules, FixOptions {})
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, dialect, rules, FixOptions {}).changed
+    }
+    let ordinary = "SELECT pattern(x+y), x+\n    y FROM t"
+    assert fix_sql(ordinary, "snowflake", rules, FixOptions {}).sql == "SELECT pattern(x + y), x\n    + y FROM t"
+    let pattern = "row_before_decrease row_with_price_decrease+ row_with_price_increase+"
+    let long = "SELECT * FROM trades\nMATCH_RECOGNIZE (\n    ORDER BY ts\n    PATTERN ($pattern)\n    DEFINE row_with_price_decrease AS price < LAG(price),\n        row_with_price_increase AS price > LAG(price)\n);"
+    let wrap = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":65}}"#)?
+    for source in [long, long.replace("PATTERN (", "PATTERN (\n        ")] {
+        let fixed = fix_sql(source, "snowflake", wrap, FixOptions {})
+        assert fixed.sql.contains(pattern)
+        assert (try parse_sql_input(fixed.sql, "snowflake", true)).is_ok()
+        assert !fix_sql(fixed.sql, "snowflake", wrap, FixOptions {}).changed
+    }
+}
+
+test "Hive SET keeps the verbose flag whole while spacing ordinary operators" {
+    let config = fix_config(["LINT_LT_001"])
+    let issues = lt_test_rule("SET -v;", "hive", config, "LINT_LT_001")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        let result = fix_sql("SET -v; SELECT x-v FROM t;", "hive", config, options)
+        assert result.sql == "SET -v; SELECT x - v FROM t;"
+        assert !fix_sql(result.sql, "hive", config, options).changed
+    }
+}
+
+test "Oracle type and cursor attributes stay attached when wrapping and moving operators" {
+    let wrap = lint_test_selection("LINT_LT_005", r#"{"core":{"max_line_length":51}}"#)?
+    let declaration = "DECLARE\n    TYPE rows_t IS TABLE OF employees%ROWTYPE INDEX BY PLS_INTEGER;\nBEGIN\n    NULL;\nEND;\n/"
+    let issues = lt_test_rule(declaration, "oracle", wrap, "LINT_LT_005")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let rules = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for sql in ["DECLARE\n    r employees%\n        ROWTYPE;\nBEGIN\n    NULL;\nEND;\n/",
+        "BEGIN\n    IF c%\n        FOUND THEN NULL; END IF;\nEND;\n/"] {
+        assert lint_source(sql, "oracle", rules, .None).is_empty()
+        assert !fix_sql(sql, "oracle", rules, FixOptions {}).changed
+    }
+    let spaced = "DECLARE r employees % ROWTYPE; BEGIN NULL; END;"
+    assert fix_sql(spaced, "oracle", rules, FixOptions {}).sql == spaced.replace(" % ", "%")
+    let modulo = "SELECT total %\n    rowtype FROM t;"
+    assert fix_sql(modulo, "postgres", rules, FixOptions {}).sql == "SELECT total\n    % rowtype FROM t;"
+}
+
+test "LT01 reports the numeric parts of DB2 versions without splitting their identifiers" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for target in ["PACKAGE schema1.p", "SERVER OPTION opt FOR WRAPPER adapter",
+        "SERVER OPTION opt FOR SERVER svr SERVER TYPE DB2"] {
+        let sql = "COMMENT ON $target VERSION 12.34.567.89 IS 'info';"
+        let issues = lint_source(sql, "db2", config, .None)
+        assert issues.len() == 2
+        for issue in issues {
+            assert issue.message == "Expected single whitespace between numeric literal and numeric literal."
+            assert issue.autofix.is_none()
+        }
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert !fix_sql(sql, "db2", config, options).changed
+            let extra = "COMMENT ON $target  VERSION 12.34.567.89 IS 'info';"
+            assert fix_sql(extra, "db2", config, options).sql == sql
+        }
+        assert lint_source("COMMENT ON $target VERSION '12.34.567.89' IS 'info';", "db2", config, .None).is_empty()
+    }
+}
+
+test "LT01 and LT03 space LIKE and glob as complete comparisons" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for (dialect, op, name) in [
+        ("ansi", "~", "like operator"), ("postgres", "!~~*", "like operator"),
+        ("snowflake", "~*", "like operator"), ("duckdb", "~~~", "glob operator"),
+        ("sqlite", "~~", "like operator"),
+    ] {
+        let sql = "SELECT x${op}y FROM t"
+        let styled = "SELECT x $op y FROM t"
+        let issues = lint_source(sql, dialect, both, .None)
+        assert issues.len() == 2 && issues[0].code == "LINT_LT_001" && issues[1].code == "LINT_LT_001"
+        assert issues[0].span == .Some(Span { start: 8, end: 8 + op.len() })
+        assert issues[0].message == "Expected single whitespace between naked identifier and $name."
+        assert issues[1].message == "Expected single whitespace between $name and naked identifier."
+        assert fix_sql(sql, dialect, both, FixOptions {}).sql == styled
+        assert lint_source(styled, dialect, both, .None).is_empty()
+        let broken = "SELECT x $op\n    y FROM t"
+        let fixed = "SELECT x\n    $op y FROM t"
+        let breaks = lint_source(broken, dialect, both, .None)
+        assert breaks.len() == 1 && breaks[0].code == "LINT_LT_003"
+        assert breaks[0].message == "Found trailing $name. Expected only leading near line breaks."
+        assert breaks[0].span == .Some(Span { start: 9, end: 9 + op.len() })
+        assert fix_sql(broken, dialect, both, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, both, FixOptions { include_unsafe: true }).changed
+    }
+    for sql in ["SELECT ~x FROM t", "SELECT ~ ~x FROM t", "SELECT x ~ ~y FROM t"] {
+        assert lt_test_rule(sql, "sqlite", .Null, "LINT_LT_001").is_empty()
+    }
+    assert lt_test_rule("SELECT * ~ 'abc' FROM t", "duckdb", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("SELECT x OPERATOR (pg_catalog.~) y", "postgres", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 separates comparisons and arithmetic from signed operands" {
+    for (sql, fixed) in [
+        ("SELECT x <- y", "SELECT x < -y"),
+        ("SELECT x<-y", "SELECT x < -y"),
+        ("SELECT x<=-1, x>+2, y<>-z", "SELECT x <= -1, x > +2, y <> -z"),
+        ("SELECT x*-2, y/-3, x+-z", "SELECT x * -2, y / -3, x + -z"),
+        ("SELECT x<- -y, -1 * -2", "SELECT x < - -y, -1 * -2"),
+        ("SELECT x OPERATOR(pg_catalog.<) -y", "SELECT x OPERATOR (pg_catalog.<) -y")
+    ] {
+        lt_check_reflow(sql, fixed, "postgres", .Null, "LINT_LT_001")
+    }
+    let issues = lt_test_rule("SELECT x<=-1", "postgres", .Null, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between naked identifier and raw comparison operator '<'."
+    assert issues[1].message == "Expected single whitespace between raw comparison operator '=' and sign indicator '-'."
+    assert lt_test_rule("SELECT x - -2, +y, ~z, -(-x) FROM t", "postgres", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 and LT03 preserve a single operator token for distance and containment" {
+    for op in ["<->", "<#>", "<=>", "<<->", "<->>>", "<%", "&&", "#-", "?|", "@?", "@>", "!~*"] {
+        lt_check_reflow("SELECT a${op}b", "SELECT a $op b", "postgres", .Null, "LINT_LT_001")
+        lt_check_reflow("SELECT a $op\n    b", "SELECT a\n    $op b", "postgres", .Null, "LINT_LT_003")
+    }
+    lt_check_reflow("SELECT a OPERATOR(pg_catalog.<->) b", "SELECT a OPERATOR (pg_catalog.<->) b",
+        "postgres", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT [1,2]<->[3,4]", "SELECT [1, 2] <-> [3, 4]", "duckdb", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT x <->\n    y", "SELECT x\n    <-> y", "duckdb", .Null, "LINT_LT_003")
+    assert lt_test_rule("SELECT a OPERATOR (public.<->) b", "postgres", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("SELECT -2, a - -b, x + -1", "postgres", .Null, "LINT_LT_003").is_empty()
+}
+
+test "LT01 and LT03 distinguish Spark unsigned shifts from triple type closers" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    let strict = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"},
+        "comparison_operator":{"line_position":"trailing:strict"}
+    }}}}"#)?
+    let tight = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_before":"touch","spacing_after":"touch","spacing_within":"single"}
+    }}}}"#)?
+    let inline = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_after":"touch:inline"},
+        "comparison_operator":{"spacing_before":"touch:inline"}
+    }}}}"#)?
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "SELECT x>>>y FROM t"
+        let findings = lt_test_rule(sql, dialect, .Null, "LINT_LT_001")
+        assert findings.len() == 2
+        assert findings[0].span == .Some(Span { start: 8, end: 11 })
+        assert findings[0].message == "Expected single whitespace between naked identifier and binary operator '>>>'."
+        assert findings[1].message == "Expected single whitespace between binary operator '>>>' and naked identifier."
+        let spaced = "SELECT x >>> y FROM t"
+        assert lt_fixed(sql, findings) == spaced
+        assert lt_test_rule(spaced, dialect, .Null, "LINT_LT_001").is_empty()
+        lt_check_reflow(spaced, sql, dialect, tight, "LINT_LT_001")
+        lt_check_reflow("SELECT x>>>-1, y>>2, z<<3", "SELECT x >>> -1, y >> 2, z << 3",
+            dialect, .Null, "LINT_LT_001")
+        let trailing = "SELECT x >>> -- keep\n    y FROM t"
+        let lines = lt_test_rule(trailing, dialect, .Null, "LINT_LT_003")
+        assert lines.len() == 1 && lines[0].span == .Some(Span { start: 9, end: 12 })
+        assert lines[0].message == "Found trailing binary operator '>>>'. Expected only leading near line breaks."
+        assert lt_fixed(trailing, lines) == "SELECT x -- keep\n    >>> y FROM t"
+        let cast = "CAST(arr AS ARRAY<ARRAY<ARRAY<INT>>>)"
+        let mixed = "SELECT $cast, x >>> y FROM t"
+        assert lt_test_rule(mixed, dialect, .Null, "LINT_LT_001").is_empty()
+        lt_check_reflow(mixed, "SELECT $cast, x\n>>> y FROM t", dialect, strict, "LINT_LT_003")
+        let combined = fix_sql("SELECT $cast, t.mask>>>s.bits, y >>>\n    -1 FROM t", dialect, both, FixOptions {})
+        assert combined.sql == "SELECT $cast, t.mask >>> s.bits, y\n    >>> -1 FROM t"
+        assert lint_source(combined.sql, dialect, both, .None).is_empty()
+        assert !fix_sql(combined.sql, dialect, both, FixOptions {}).changed
+        assert lt_test_rule("SELECT x >> > y", dialect, .Null, "LINT_LT_001").is_empty()
+        for split in ["SELECT x >> > y", "SELECT x >>\n> y"] {
+            let invalid = lt_test_rule(split, dialect, inline, "LINT_LT_001")
+            assert !invalid.is_empty() && lt_fixed(split, invalid) == split
+            assert !fix_sql(split, dialect, inline, FixOptions {}).changed
+        }
+        let types = "CREATE TABLE t (a ARRAY<ARRAY<ARRAY<INT>>>, b INT)"
+        assert lt_test_rule(types, dialect, tight, "LINT_LT_001").is_empty()
+        assert lt_test_rule(types, dialect, strict, "LINT_LT_003").is_empty()
+    }
+}
+
+test "LT01 labels shift symbols separately while LT03 moves the complete operator" {
+    let policy = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_within":"single"}
+    }}}}"#)?
+    for (op, symbol) in [("<<", "<"), (">>", ">")] {
+        let raw = "SELECT a${op}b"
+        let findings = lt_test_rule(raw, "postgres", .Null, "LINT_LT_001")
+        assert findings.len() == 2 && findings[0].span == .Some(Span { start: 8, end: 9 })
+        assert findings[0].message == "Expected single whitespace between naked identifier and raw comparison operator '$symbol'."
+        let sql = "SELECT a $op b"
+        assert lt_fixed(raw, findings) == sql
+        let internal = lt_test_rule(sql, "postgres", policy, "LINT_LT_001")
+        assert internal.len() == 1 && internal[0].autofix.is_none()
+        assert internal[0].span == .Some(Span { start: 10, end: 11 })
+        let trailing = "SELECT a $op\n    b"
+        let lines = lt_test_rule(trailing, "postgres", .Null, "LINT_LT_003")
+        assert lines.len() == 1 && lines[0].span == .Some(Span { start: 9, end: 11 })
+        assert lines[0].message == "Found trailing binary operator. Expected only leading near line breaks."
+        assert lt_fixed(trailing, lines) == "SELECT a\n    $op b"
+    }
+}
+
+test "LT03 leaves the AND in a range bound in place while reflowing Boolean connectives" {
+    let code = "LINT_LT_003"
+    let strict = std.json.Value.parse(r#"{"enabledRules":["LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"}
+    }}}}"#)?
+    let sql = "SELECT x FROM t WHERE x BETWEEN 1 AND\n  2 AND\n  y = 3"
+    let fixed = "SELECT x FROM t WHERE x BETWEEN 1 AND\n  2\n  AND y = 3"
+    lt_check_reflow(sql, fixed, "ansi", .Null, code)
+    assert fix_sql(sql, "ansi", strict, FixOptions {}).sql == fixed
+    lt_check_reflow("SELECT x FROM t WHERE x BETWEEN (a AND\n b) AND\n c",
+        "SELECT x FROM t WHERE x BETWEEN (a\n AND b) AND\n c", "ansi", .Null, code)
+    lt_check_reflow("SELECT x FROM t WHERE x BETWEEN CASE WHEN a AND b THEN 1 ELSE 2 END AND\n 3",
+        "SELECT x FROM t WHERE x BETWEEN CASE WHEN a\nAND b THEN 1 ELSE 2 END AND\n 3", "postgres", strict, code)
+    for range in ["CURRENT ROW AND\n 2 FOLLOWING", "1 PRECEDING AND\n CURRENT ROW"] {
+        assert lt_test_rule("SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN $range) FROM t",
+            "ansi", strict, code).is_empty()
+    }
+    lt_check_reflow("CREATE OR REPLACE VIEW v AS SELECT x OR\n y FROM t",
+        "CREATE OR REPLACE VIEW v AS SELECT x\n OR y FROM t", "postgres", strict, code)
+}
+
+test "LT01 gives range delimiters keyword labels and skips them in binary operator overrides" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"spacing_before":"any","spacing_after":"any"}
+    }}}}"#)?
+    let sql = "SELECT 1 WHERE x BETWEEN 1  AND  2  AND  y NOT  LIKE 'a%'"
+    let issues = lt_test_rule(sql, "ansi", config, code)
+    assert issues.len() == 3
+    assert issues[0].message == "Expected only single space before 'AND' keyword. Found '  '."
+    assert issues[2].message == "Expected only single space before 'LIKE' keyword. Found '  '."
+    assert lt_fixed(sql, issues) == "SELECT 1 WHERE x BETWEEN 1 AND 2  AND  y NOT LIKE 'a%'"
+    let functions = lt_test_rule("SELECT TRIM( BOTH FROM x), EXTRACT( YEAR FROM ts), f( year) FROM t",
+        "postgres", .Null, code)
+    assert functions.len() == 3
+    assert functions[0].message == "Unexpected whitespace before 'BOTH' keyword."
+    assert functions[1].message == "Unexpected whitespace before date part."
+    assert functions[2].message == "Unexpected whitespace before naked identifier."
+}
+
+test "LT01 and LT03 distinguish qualified wildcards from multiplication before a sign" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for dialect in ["ansi", "duckdb", "sparksql", "databricks", "bigquery"] {
+        let issues = lt_test_rule("SELECT t.*+1 FROM t", dialect, .Null, "LINT_LT_001")
+        assert issues.len() == 2
+        assert issues[0].message == "Expected single whitespace between star '*' and binary operator '+'."
+        assert issues[1].message == "Expected single whitespace between binary operator '+' and numeric literal."
+        lt_check_reflow("SELECT t.*- -x FROM t", "SELECT t.* - -x FROM t", dialect, .Null, "LINT_LT_001")
+        lt_check_reflow("SELECT t.* +\n    1 FROM t", "SELECT t.*\n    + 1 FROM t", dialect, .Null, "LINT_LT_003")
+        lt_check_reflow("SELECT x*-1 FROM t", "SELECT x * -1 FROM t", dialect, .Null, "LINT_LT_001")
+    }
+    for dialect in ["mssql", "fabric"] {
+        let tsql = lt_test_rule("SELECT t.*+1 FROM t", dialect, .Null, "LINT_LT_001")
+        assert tsql.len() == 1
+        assert tsql[0].message == "Expected single whitespace between binary operator '*' and sign indicator '+'."
+        assert lt_fixed("SELECT t.*+1 FROM t", tsql) == "SELECT t.* +1 FROM t"
+    }
+    for dialect in ["duckdb", "databricks"] {
+        let input = "SELECT t.*+1 FROM t"
+        let fixed = "SELECT t.* + 1 FROM t"
+        assert lint_source(input, dialect, both, .None).len() == 2
+        for unsafe in [false, true] {
+            let opts = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, dialect, both, opts).sql == fixed
+            assert !fix_sql(fixed, dialect, both, opts).changed
+        }
+    }
+}
+
+test "LT01 comparison spans and LT03 division names follow the dialect" {
+    for (dialect, name, end) in [
+        ("duckdb", "comparison operator", 10u64), ("sqlite", "comparison operator", 10u64),
+        ("sparksql", "comparison operator", 10u64), ("databricks", "comparison operator", 10u64),
+        ("clickhouse", "raw comparison operator '=='", 10u64), ("hive", "raw comparison operator '='", 9u64),
+    ] {
+        let sql = "SELECT x==y FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, "LINT_LT_001")
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start: 8, end })
+        assert issues[0].message == "Expected single whitespace between naked identifier and $name."
+        assert issues[1].message == "Expected single whitespace between $name and naked identifier."
+        assert lt_fixed(sql, issues) == "SELECT x == y FROM t"
+    }
+    for (dialect, name) in [("duckdb", "binary operator"), ("ansi", "binary operator '/'")] {
+        let sql = "SELECT x /\n    2 FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, "LINT_LT_003")
+        assert issues.len() == 1
+        assert issues[0].message == "Found trailing $name. Expected only leading near line breaks."
+        assert lt_fixed(sql, issues) == "SELECT x\n    / 2 FROM t"
+    }
+}
+
+test "DuckDB layout keeps native operator runs intact even when lint splits them" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT  x !=-y FROM t", "SELECT x !=-y FROM t"),
+        ("SELECT  x *++++++++* y FROM t", "SELECT x *++++++++* y FROM t"),
+        ("SELECT  x !+ y FROM t", "SELECT x !+ y FROM t"),
+        ("SELECT  x !~~~y FROM t", "SELECT x !~~~y FROM t"),
+    ] {
+        let findings = lint_source(sql, "duckdb", config, .None)
+        assert findings.len() == 2
+        assert findings[0].autofix.is_some() && findings[1].autofix.is_none()
+        for unsafe in [false, true] {
+            let opts = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "duckdb", config, opts).sql == fixed
+            assert !fix_sql(fixed, "duckdb", config, opts).changed
+        }
+    }
+    // The first statement requires the native scanner. The second
+    // retains its split lint tokens and no edit inside the operator.
+    let batch = "SELECT  x!==y FROM t; SELECT  x !=-y FROM t"
+    let fixed = "SELECT x !== y FROM t; SELECT x !=-y FROM t"
+    for unsafe in [false, true] {
+        let opts = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(batch, "duckdb", config, opts).sql == fixed
+        assert !fix_sql(fixed, "duckdb", config, opts).changed
+    }
+    let strict = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "comparison_operator":{"line_position":"trailing:strict"}
+    }}}}"#)?
+    let line = lt_test_rule("SELECT x !=-y", "duckdb", strict, "LINT_LT_003")
+    assert line.len() == 1 && line[0].autofix.is_none()
+    lt_check_reflow("SELECT x <=-1", "SELECT x <= -1", "duckdb", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT x ~~~\n    y", "SELECT x\n    ~~~ y", "duckdb", .Null, "LINT_LT_003")
+}
+
+test "LT01 and LT03 keep PostgreSQL wildcard comparisons inside a native operator intact" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        let sql = "SELECT  t.*~'abc' FROM t"
+        let fixed = "SELECT t.*~ 'abc' FROM t"
+        let issues = lint_source(sql, dialect, cfg, .None)
+        assert issues.len() == 3 && issues[0].autofix.is_some() && issues[2].autofix.is_some()
+        assert issues[1].span == .Some(Span { start: 11, end: 12 }) && issues[1].autofix.is_none()
+        assert issues[1].message == "Expected single whitespace between star '*' and like operator."
+        let broken = "SELECT t.*~\n    x FROM t"
+        let lines = lint_source(broken, dialect, cfg, .None)
+        assert lines.len() == 2 && lines[0].autofix.is_none() && lines[1].autofix.is_none()
+        assert lines[1].code == "LINT_LT_003"
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, dialect, cfg, options).sql == fixed
+            assert !fix_sql(fixed, dialect, cfg, options).changed
+            assert !fix_sql(broken, dialect, cfg, options).changed
+            assert fix_sql("SELECT t.*+x FROM t", dialect, cfg, options).sql == "SELECT t.* + x FROM t"
+            assert fix_sql("SELECT t.* ~x FROM t", dialect, cfg, options).sql == "SELECT t.* ~ x FROM t"
+        }
+    }
+    for sql in [
+        "SELECT x OPERATOR (public.*~) y",
+        "CREATE OPERATOR public.*~ (PROCEDURE = matcher, LEFTARG = text, RIGHTARG = text)",
+    ] {
+        assert lint_source(sql, "postgres", cfg, .None).is_empty()
+    }
+}
+
+test "LT03 trailing moves consume the LT01 insertion after an adjacent operator" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"trailing"},"comparison_operator":{"line_position":"trailing"}
+    }}}}"#)?
+    for (dialect, sql, fixed) in [
+        ("ansi", "SELECT a\n    +b FROM t", "SELECT a +\n    b FROM t"),
+        ("ansi", "SELECT a -- keep\n    <>b FROM t", "SELECT a <> -- keep\n    b FROM t"),
+        ("postgres", "SELECT t.*\r\n\t~'x' FROM t", "SELECT t.* ~\r\n\t'x' FROM t"),
+        ("duckdb", "SELECT a /* keep */\n    //b FROM t", "SELECT a // /* keep */\n    b FROM t"),
+    ] {
+        let issues = lint_source(sql, dialect, cfg, .None)
+        assert issues.len() == 2
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, dialect, cfg, options).sql == fixed
+            assert !fix_sql(fixed, dialect, cfg, options).changed
+        }
+        assert lint_source(fixed, dialect, cfg, .None).is_empty()
+    }
+}

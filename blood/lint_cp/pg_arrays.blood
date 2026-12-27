@@ -1,0 +1,65 @@
+namespace flowscope
+
+// Commas inside a subscript expression or a nested array don't delimit
+// the enclosing array. Parenthesis depth alone cannot distinguish these.
+@derive(Copy)
+priv struct CpPgArray {
+    priv open: u64
+    priv item: u64
+    priv colon: u64 = 0
+    priv typed: bool = false
+    priv literal: bool = false
+}
+
+// A psql variable in CASE or after an operator must stay opaque, even
+// when the surrounding brackets contain a genuine slice elsewhere.
+priv fn cp_pg_slice(t: [Token], group: CpPgArray, end: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let colon = group.colon
+    let head = t[group.open - 1]
+    let parameter = colon + 1 < end && t[colon + 1].kind == "word" && t[colon].end == t[colon + 1].start
+    if colon == group.item {
+        if parameter { return }
+    } else {
+        // In an array constructor a datatype can introduce a parameter
+        // literal, e.g. ARRAY[int:v]. In an accessor lo:hi is a slice.
+        if head.word("ARRAY") && parameter && colon + 2 == end && t[group.item].ident() &&
+            cp_path_end(t, group.item) == colon {
+            let _ = cp_declared_type(t[..colon], group.item, dialect, mut words)
+            return
+        }
+        let p = ValParser { t: t[..colon], dialect, sql: "", i: group.item, lint_extensions: true }
+        if (try val_subexpr(mut p, val_slice_power(p))).is_err() || p.i != colon { return }
+    }
+    if dialect == "materialize" && head.word("ARRAY") { words.insert(head.start, .Identifier) }
+    cp_after_colon(t, colon + 1, dialect, mut words)
+}
+
+priv fn cp_pg_bracket(t: [Token], i: u64, dialect: str, projection: bool,
+    mut arrays: Vec<CpPgArray>, mut words: Map<u64, CpWord>) {
+    if t[i].text == "[" {
+        let nested = !arrays.is_empty() && t[arrays[arrays.len() - 1].open].depth == t[i].depth
+        arrays.push(CpPgArray { open: i, item: i + 1, typed: projection || nested })
+        return
+    }
+    if arrays.is_empty() { return }
+    let top = arrays.len() - 1
+    let open = arrays[top].open
+    if t[i].depth != t[open].depth { return }
+    if t[i].text == ":" { arrays[top].colon = i; return }
+    if open > 0 && arrays[top].colon > 0 { cp_pg_slice(t, arrays[top], i, dialect, mut words) }
+    if t[i].text == "," {
+        arrays[top].literal = true
+        arrays[top].item = i + 1
+        arrays[top].colon = 0
+        return
+    }
+    let .Ok(group) = try arrays.pop() else { return }
+    if open == 0 { return }
+    let head = t[open - 1]
+    // An ordinary single expression is a subscript. A LIST with several
+    // elements is a datatype followed by an array literal. A function's
+    // argument grammar accepts these as two independent expressions.
+    if dialect != "materialize" || !head.word("LIST") || !group.literal || !group.typed { return }
+    words.insert(head.start, .Type)
+    if !arrays.is_empty() && t[arrays[top - 1].open].depth == head.depth { arrays[top - 1].literal = true }
+}

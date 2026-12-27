@@ -1,21 +1,35 @@
 namespace flowscope
 
-@derive(Copy)
 priv struct LtLongOptions {
     priv limit: u64
     priv ignore_lines: bool
     priv ignore_clauses: bool
     priv comments_after: bool
+    priv fill: bool
+    priv indent_selected: bool = false
+    priv indent: IndentOptions
+    priv comma: LtPosition
+    priv operator: LtPosition
+    priv comparison: LtPosition
 }
 
 priv fn lt_long_options(doc: LintInput) -> LtLongOptions {
     let config = lint_options(doc, "LINT_LT_005")
-    let limit: u64 = if config.get_view("max_line_length") is .Some(value) { value.as_u64() ?? 0 } else { 80 }
+    let core = lint_options(doc, "core")
+    let limit: u64 = if config.get_view("max_line_length") is .Some(value) { value.as_u64() ?? 0 }
+        else if core.get_view("max_line_length") is .Some(value) { value.as_u64() ?? 0 } else { 80 }
+    let positions = lt_positions(doc)
+    let indentation = lint_options(doc, "indentation")
     LtLongOptions {
         limit
         ignore_lines: lt_field(config, "ignore_comment_lines").as_bool() ?? false
         ignore_clauses: lt_field(config, "ignore_comment_clauses").as_bool() ?? false
-        comments_after: lt_string(lint_options(doc, "indentation"), "trailing_comments") == "after"
+        comments_after: lt_string(indentation, "trailing_comments") == "after"
+        fill: lt_string(indentation, "list_wrapping") == "fill"
+        indent: indent_options(doc)
+        comma: positions.comma
+        operator: positions.binary
+        comparison: positions.comparison
     }
 }
 
@@ -24,18 +38,18 @@ priv fn lt_long_options(doc: LintInput) -> LtLongOptions {
 priv fn lt_projected_tokens(sql: str, rendered: str, dialect: str) -> Vec<Token> {
     let tokens: Vec<Token> = []
     let pos = LintLocation {}
-    let prev: u8 = 0
     let i: u64 = 0
-    while i < rendered.len() {
-        let (end, kind) = lint_read_token(rendered, i, dialect, prev)
-        prev = lex_previous(rendered.byte(i), kind)
+    for token in move lex_with_comments(rendered, dialect) {
+        // Gaps include the delimiters of MySQL executable comments.
+        lint_advance_location(sql, rendered[i..token.start], mut pos)
         let start = pos
-        lint_advance_location(sql, rendered[i..end], mut pos)
-        if kind != "space" && start.valid && pos.valid {
-            let text = rendered[i..end].clone()
-            tokens.push(Token { upper: upper(text), text, kind, start: start.offset, end: pos.offset })
+        lint_advance_location(sql, rendered[token.start..token.end], mut pos)
+        i = token.end
+        if start.valid && pos.valid {
+            token.start = start.offset
+            token.end = pos.offset
+            tokens.push(move token)
         }
-        i = end
     }
     move tokens
 }
@@ -48,7 +62,7 @@ priv fn lt_long_tokens(doc: LintInput, mut jinja: Vec<Span>) -> Vec<Token> {
         if doc.rendered_sql is .Some(rendered) && !rendered.is_empty() && rendered != sql {
             return lt_projected_tokens(sql, rendered, doc.dialect)
         }
-        return lex_primary(sql, doc.dialect)
+        return lex_with_comments(sql, doc.dialect)
     }
     let masked = std.bytes.of_str(sql)
     let cursor: u64 = 0
@@ -62,7 +76,7 @@ priv fn lt_long_tokens(doc: LintInput, mut jinja: Vec<Span>) -> Vec<Token> {
         }
         cursor = end
     }
-    lex_primary(std.text.from_utf8(masked) ?? sql.clone(), doc.dialect)
+    lex_with_comments(std.text.from_utf8(masked) ?? sql.clone(), doc.dialect)
 }
 
 priv fn lt_effective_line_end(sql: str, line: Span, tokens: [Token], jinja: [Span], opts: LtLongOptions) -> u64 {
@@ -108,28 +122,245 @@ priv fn lt_overflow(sql: str, start: u64, end: u64, limit: u64) -> Option<Span> 
     .None
 }
 
+// Template declarations and their bodies do not emit SQL at the place
+// where they are defined. Measure their call sites in source coordinates.
+priv fn lt_non_sql_blocks(sql: str, tags: [Span]) -> Vec<Span> {
+    let blocks: Vec<Span> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    for tag in tags {
+        let text = sql[tag.start..tag.end]
+        if text.len() < 4 || !text.starts_with("{%") || !text.ends_with("%}") { continue }
+        if depth == 0 { start = tag.start }
+        let previous = depth
+        let _ = indent_tag_kind(text, mut depth)
+        if previous != 0 && depth == 0 { blocks.push(Span { start, end: tag.end }) }
+    }
+    if depth > 0 { blocks.push(Span { start, end: sql.len() }) }
+    move blocks
+}
+
+// SQLFluff corrects the margin before wrapping, then applies mandatory
+// keyword breaks. Keep the original source as the diagnostic and edit
+// coordinate space, but avoid wrapping text already moved to another line.
+priv struct LtPendingLine {
+    span: Span
+    indent: str = ""
+    keyword: bool = false
+}
+
+priv fn lt_pending_lines(sql: str, issues: [Issue], disabled: Set<str>) -> Vec<LtPendingLine> {
+    let changes: Vec<LtPendingLine> = []
+    for issue in issues {
+        let keyword = issue.code == "LINT_LT_014"
+        if keyword && disabled.contains(issue.code) { continue }
+        if !keyword && issue.code != "LINT_LT_002" { continue }
+        let .Some(fix) = issue.autofix else { continue }
+        for edit in fix.edits {
+            let span = edit.span
+            // A leading margin may be part of a selected SQL fragment.
+            // Its continuation lines must keep that relative margin.
+            if span.start == 0 || lt_newline(sql[span.start..span.end]) { continue }
+            if keyword {
+                if lt_newline(edit.replacement) { changes.push(LtPendingLine { span, keyword: true }) }
+            } else {
+                let indent = if std.bytes.rfind_byte(edit.replacement, '\n') is .Some(at) {
+                    edit.replacement[at + 1..].clone()
+                } else { edit.replacement.clone() }
+                changes.push(LtPendingLine { span, indent })
+            }
+        }
+    }
+    changes.sort_by_key { change => change.span.start }
+    move changes
+}
+
+// Consecutive tokens generated wholly by one expression share its source
+// slice. A token extending into a literal on either side has a distinct
+// slice, as in a quoted value that expands to several quoted values.
+priv fn lt_output_slices(tokens: [Token], output: Span) -> u64 {
+    let first = tokens.partition_point { t => t.end <= output.start }
+    let end = tokens.partition_point { t => t.start < output.end }
+    if first >= end { return 1 }
+    let left = tokens[first].start < output.start
+    let right = tokens[end - 1].end > output.end
+    if left && right {
+        if first + 1 == end { return 1 }
+        return if tokens[first].end < tokens[end - 1].start { 3 } else { 2 }
+    }
+    if (left && tokens[first].end < output.end) || (right && tokens[end - 1].start > output.start) { 2 } else { 1 }
+}
+
+// Literal segments inside a one-line block can disappear or repeat.
+// Measure those source slices in rendered order, keeping all edit ranges
+// in the physical source. Multiline blocks retain independent line widths.
+priv fn lt_template_lengths(doc: LintInput, sql: str) -> Map<u64, u64> {
+    let lengths: Map<u64, u64> = []
+    if doc.dialect == "generic" || (doc.source_map.tags.is_empty() && !sql.contains("{#")) { return lengths }
+    let literals: Map<u64, (Span, u64)> = []
+    for part in doc.source_map.literals {
+        let key = part.source_start
+        let prev = literals.get(key) ?? (part.rendered, 0u64)
+        literals.insert(key, (prev.0, prev.1 + 1))
+    }
+    let comments: Vec<Token> = if doc.sql.contains("--") || doc.sql.contains("/*") ||
+        doc.sql.contains("#") || doc.sql.contains("//") { lex_with_comments(doc.sql, doc.dialect) } else { [] }
+    let tokens = if comments.is_empty() { doc.tokens.view_of() } else { comments.view_of() }
+    let tags = lt_template_spans(sql, 0, sql.len())
+    let outputs = doc.source_map.tags.view_of()
+    let first: u64 = 0
+    while first < tags.len() {
+        let start = lt_line_start(sql, tags[first].start, 0)
+        let end = sql.find_from("\n", start) ?? sql.len()
+        let last = first
+        while last < tags.len() && tags[last].start < end { last += 1 }
+        if tags[last - 1].end > end { first = last; continue }
+        let stop = if end > start && sql.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = sql[start..stop]
+        let width = line.trim_end_view().char_count()
+        // Padding in an inline comment belongs to its token, unlike
+        // ordinary trailing whitespace grouped with the next newline.
+        let tail = tags[last - 1].end
+        if !comments.is_empty() && stop > tail && lt_inline(sql.byte(stop - 1)) &&
+            literals.lookup(tail) is .Some(suffix) {
+            let at = suffix.0.start + (stop - tail) - 1
+            let token = tokens.partition_point { t => t.end <= at }
+            if token < tokens.len() && tokens[token].start <= at && tokens[token].kind == "comment" {
+                width = line.char_count()
+            }
+        }
+        let depth: u64 = 0
+        let non_sql: u64 = 0
+        for i in first..last {
+            let span = tags[i]
+            let text = sql[span.start..span.end]
+            if text.len() < 4 { continue }
+            let kind = indent_tag_kind(text, mut non_sql)
+            if kind == .Open { depth += 1 }
+            if kind == .Close && depth > 0 { depth -= 1 }
+            let index = outputs.partition_point { tag => tag.source.start < span.start }
+            let next_start = if text.byte(text.len() - 3) == '-' { tmpl_skip_space(sql, span.end) } else { span.end }
+            let following = literals.lookup(next_start)
+            if index < outputs.len() && outputs[index].source == span && outputs[index].copies > 0 {
+                let tag = outputs[index]
+                let copies: u64 = if depth > 0 { tag.copies } else { 1 }
+                let slices = lt_output_slices(tokens, tag.rendered)
+                width += (copies * slices - 1) * text.char_count()
+            } else if following is .Some(next) {
+                // A control inside a token has its own placeholder in
+                // addition to the source range of the containing token.
+                let token = tokens.partition_point { t => t.end <= next.0.start }
+                if token < tokens.len() && tokens[token].start < next.0.start { width += text.char_count() }
+            }
+            if depth > 0 && i + 1 < last {
+                let stop = tags[i + 1].start
+                width -= sql[span.end..stop].char_count()
+                if following is .Some(next) && next_start < stop {
+                    let finish = std.num.min(stop, next_start + (next.0.end - next.0.start))
+                    width += sql[next_start..finish].char_count() * next.1
+                }
+            }
+        }
+        if depth == 0 && non_sql == 0 { lengths.insert(start, width) }
+        first = last
+    }
+    move lengths
+}
+
+priv fn lt_line_anchor(doc: LintInput, start: u64, end: u64, point: Span, source: [Token],
+                       physical: u64, tags: [Span]) -> Span {
+    if doc.dialect == "generic" { return point }
+    let content = if start == 0 { start } else { lt_skip_inline(doc.sql, start) }
+    if content >= end { return point }
+    if physical < source.len() && source[physical].start < start && source[physical].kind == "comment" {
+        return Span { start: content, end: std.num.min(end, source[physical].end) }
+    }
+    let anchor = lt_first_segment(doc.sql, content, end, doc.dialect)
+    // A quoted value emitted by a tag can contain delimiters of its
+    // own. Never stop the source highlight midway through that tag.
+    if !tags.is_empty() {
+        let i = tags.partition_point { tag => tag.end <= anchor.end }
+        if i < tags.len() && tags[i].start < anchor.end { anchor.end = tags[i].end }
+    }
+    anchor
+}
+
+// LT05 re-lexes one physical line at a time. Keep the row-pattern
+// context on continuation lines so a quantifier cannot move by itself.
+priv fn lt_wrap_patterns(sql: str, t: [Token], dialect: str, mut paths: Vec<Span>) {
+    if !(dialect_family(dialect) is "trino" | "oracle" | "snowflake" | "flink" | "bigquery" | "databricks") { return }
+    let prior = paths.len()
+    let i: u64 = 0
+    while i < t.len() {
+        if !t[i].word("PATTERN") { i += 1; continue }
+        let close = lt_pattern_close(t, i, dialect)
+        if close == i { i += 1; continue }
+        i += 2
+        while i < close {
+            let first = i
+            i += 1
+            while i < close && t[i - 1].end <= t[i].start && t[i].start <= sql.len() &&
+                !lt_newline(sql[t[i - 1].end..t[i].start]) { i += 1 }
+            paths.push(Span { start: t[first].start, end: t[i - 1].end })
+        }
+        i = close + 1
+    }
+    if prior > 0 && paths.len() > prior { paths.sort_by_key { path => path.start } }
+}
+
 priv fn lt_long_lines(doc: LintInput, mut issues: Vec<Issue>) {
     let opts = lt_long_options(doc)
     let sql = doc.sql
-    if opts.limit == 0 || opts.limit >= sql.len() { return }
+    if opts.limit == 0 || (opts.limit >= sql.len() && doc.rendered_lengths.is_empty()) { return }
     let jinja: Vec<Span> = []
     let inspect_comments = opts.ignore_lines || opts.ignore_clauses
     let tokens: Vec<Token> = if inspect_comments { lt_long_tokens(doc, mut jinja) } else { [] }
     let fallback = if jinja.is_empty() {
         doc.tokenizer_fallback && doc.rendered_sql.is_none()
     } else { lex_failed(tokens, doc.dialect) }
+    // Source coordinates are independent of the rendered view used to
+    // measure comments. Never break a line that continues a multiline
+    // token or template, even if its contents look like ordinary SQL.
+    let raw: Vec<Token> = if sql.contains("/*") { lex_with_comments(sql, doc.dialect) } else { [] }
+    let source = if raw.is_empty() { doc.tokens.view_of() } else { raw.view_of() }
+    let tags = lt_template_spans(sql, 0, sql.len())
+    let tag: u64 = 0
+    let blocks = lt_non_sql_blocks(sql, tags)
+    let block: u64 = 0
+    let physical: u64 = 0
+    let paths = lt_compact_paths(doc.tokens, doc.dialect)
+    lt_wrap_patterns(sql, doc.tokens, doc.dialect, mut paths)
+    let path: u64 = 0
+    let head: u64 = 0
+    let newline = lt_line_ending(sql)
+    let budget: u64 = MAX_SOURCE_BYTES - std.num.min(MAX_SOURCE_BYTES, sql.len())
     let first = issues.len()
+    let disabled = lint_disabled(doc.config)
+    opts.indent_selected = doc.dialect != "generic" && !disabled.contains("LINT_LT_002")
+    let pending: Vec<LtPendingLine> = if opts.indent_selected { lt_pending_lines(sql, issues, disabled) } else { [] }
+    let change: u64 = 0
     let edits: Vec<IssuePatchEdit> = []
     let cursor: u64 = 0
     let token: u64 = 0
     let comment: u64 = 0
+    let statement: u64 = 0
     while cursor < sql.len() {
         let start = cursor
         let end = sql.find_from("\n", start) ?? sql.len()
         cursor = end + 1
         if end > start && sql.byte(end - 1) == '\r' { end -= 1 }
-        if end - start <= opts.limit && end - start <= 300 { continue }
+        let measured = doc.rendered_lengths.lookup(start)
+        if (measured ?? (end - start)) <= opts.limit { continue }
+        // Newlines in a quoted literal do not introduce a layout point.
+        // Its first line can be overlong, but later lines are its content.
+        // Block comments have physical lines and still use the ignore flags.
+        while physical < source.len() && source[physical].end <= start { physical += 1 }
+        if doc.dialect != "generic" && physical < source.len() && source[physical].start < start &&
+            (source[physical].kind is "string" | "quoted" | "copy_data" | "config_value") { continue }
         let line = sql[start..end]
+        while block < blocks.len() && blocks[block].end <= start { block += 1 }
+        let declaration = block < blocks.len() && blocks[block].start < end
+        if declaration && blocks[block].start <= lt_skip_inline(sql, start) && blocks[block].end >= end { continue }
         let effective = end
         if fallback {
             let text = line.trim_start_view()
@@ -144,15 +375,44 @@ priv fn lt_long_lines(doc: LintInput, mut issues: Vec<Issue>) {
             effective = lt_effective_line_end(sql, Span { start, end }, tokens.view_of()[token..limit],
                 jinja.view_of()[comment..], opts)
         }
-        if lt_overflow(sql, start, effective, opts.limit) is .Some(span) {
-            issues.push(lt_issue("LINT_LT_005", "SQL contains excessively long lines.", 0, .Some(span), []))
+        let overflow = lt_overflow(sql, start, effective, opts.limit)
+        if overflow.is_none() && (measured.is_none() || effective < end) { continue }
+        let point = overflow ?? Span { start, end: start }
+        let span = lt_line_anchor(doc, start, end, point, source, physical, tags)
+        let length = measured ?? line.char_count()
+        while statement + 1 < doc.spans.len() && doc.spans[statement + 1].start <= span.start { statement += 1 }
+        issues.push(lt_issue("LINT_LT_005", "Line is too long ($length > ${opts.limit}).", statement, .Some(span), []))
+        if declaration || overflow.is_none() { continue }
+        if physical < source.len() && source[physical].start < start { continue }
+        let cast = lt_wrap_cast(source, physical)
+        while physical < source.len() && source[physical].end <= end { physical += 1 }
+        if physical < source.len() && source[physical].start < end { continue }
+        while tag < tags.len() && tags[tag].end <= start { tag += 1 }
+        if tag < tags.len() && tags[tag].start < start { continue }
+        while tag < tags.len() && tags[tag].end <= end { tag += 1 }
+        if tag < tags.len() && tags[tag].start < end { continue }
+        // Paths can continue a FROM clause from a previous line.
+        // Preserve its statement context while re-lexing the line.
+        while path < paths.len() && paths[path].end <= start { path += 1 }
+        let path_start = path
+        while path < paths.len() && paths[path].start < end { path += 1 }
+        if doc.dialect == "snowflake" && statement < doc.spans.len() {
+            head = lint_seek(doc.tokens, doc.spans[statement].start, head)
         }
-        if lt_rewrite_line(line, opts) is .Some(replacement) && replacement != line {
-            edits.push(IssuePatchEdit { span: Span { start, end }, replacement })
+        let copy = doc.dialect == "snowflake" && head < doc.tokens.len() && doc.tokens[head].word("COPY")
+        while change < pending.len() && pending[change].span.start < start { change += 1 }
+        let earlier = change
+        while change < pending.len() && pending[change].span.start < end { change += 1 }
+        lt_wrap_line(sql, Span { start, end }, doc.dialect, opts, newline, paths.view_of()[path_start..path],
+            pending.view_of()[earlier..change], copy, cast, mut budget, mut edits)
+        // Keep each patch on its own line so suppressing one finding
+        // cannot hide another line or accidentally fix a suppressed one.
+        if doc.dialect != "generic" && !edits.is_empty() {
+            let last = issues.len() - 1
+            issues[last].autofix = .Some(IssueAutofix { applicability: "safe", edits: std.mem.take(mut edits) })
         }
     }
-    // LT05 reports every overflow at its first excess character, but attaches
-    // the document's complete set of safe rewrites to the first issue only.
+    // Generic SQL historically groups all edits under the first issue.
     if issues.len() > first && !edits.is_empty() {
         issues[first].autofix = .Some(IssueAutofix { applicability: "safe", edits: move edits })
     }

@@ -1,0 +1,361 @@
+namespace flowscope
+
+// Both visitors use the same half-open token ranges. In particular a TOP
+// expression, a target alias, and an OUTPUT projection can all precede the
+// source without naming a table of their own.
+priv struct DmlMutation {
+    priv target: Span
+    priv function: bool = false
+    priv source: Span = Span { start: 0, end: 0 }
+    priv values: Span = Span { start: 0, end: 0 }
+    priv output: Option<Span> = .None
+    priv result: Option<Span> = .None
+    priv selection: Span = Span { start: 0, end: 0 }
+    priv explicit: bool = false
+}
+
+priv struct DmlInsert {
+    priv targets: Vec<Span> = []
+    priv remote: bool = false
+    priv arguments: QueryRange = QueryRange {}
+    priv output: Option<Span> = .None
+    priv result: Option<Span> = .None
+    priv source: Span = Span { start: 0, end: 0 }
+    priv assignments: Vec<Span> = []
+    priv multiple: bool = false
+}
+
+priv fn dml_insert_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> DmlInsert fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    let ranges = DmlInsert {}
+    if dialect_family(dialect) == "mssql" {
+        // Both BULK INSERT and INSERT BULK have a physical destination.
+        // The following file, field declarations and options are not tables.
+        if start > 0 && (t[start - 1].word("BULK") && val_key(p) == "INSERT" ||
+            t[start - 1].word("INSERT") && val_key(p) == "BULK") {
+            p.i += 1
+            let name = p.i
+            val_mssql_object_name(mut p)?
+            ranges.targets.push(Span { start: name, end: p.i })
+            return ranges
+        }
+        val_top(mut p)?
+    }
+    val_insert_prefix(mut p)
+    if val_insert_directory_start(p) {
+        p.i += 1
+        if !(dialect_family(dialect) is "databricks" | "hive") { return ranges }
+        val_insert_directory_options(mut p)?
+    } else if val_multi_insert_start(p) {
+        ranges.multiple = true
+        val_insert_multiple(mut p, { name => ranges.targets.push(name) })?
+    } else if dialect_family(dialect) == "mssql" {
+        let first = p.i
+        let (target, remote, output, result) = val_mssql_insert_ranges(mut p)?
+        if target is .Some(object) { ranges.targets.push(object) }
+        else if !remote {
+            // The validator distinguishes TVF arguments from INSERT
+            // column lists. Exclude OUTPUT and any later target columns.
+            let name = ValParser { t: p.t, i: first, sql: "", dialect }
+            val_mssql_object_name(mut name, 4)?
+            ranges.arguments = QueryRange { start: name.i, end: infer_step(t, name.i, p.i) }
+        }
+        ranges.remote = remote
+        ranges.output = output
+        ranges.result = result
+    } else {
+        let first = p.i
+        val_insert_target(mut p)?
+        // Spark needs the following query to distinguish TABLE as a
+        // modifier from a destination named TABLE before VALUES.
+        let prefix = ValParser { t: t.view_of()[..end], i: first, sql: "", dialect }
+        if first + 1 < p.i && val_insert_table_prefix(prefix) { first += 1 }
+        let name = ValParser { t: t.view_of()[..p.i], i: first, sql: "", dialect }
+        let begin = name.i
+        if dialect == "clickhouse" {
+            val_click_insert_object(mut name)?
+            // Function destinations retain an immediately following
+            // column list in their public label. PARTITION BY and a
+            // parenthesized source query are outside that label.
+            if t[begin].word("FUNCTION") && val_key(name) == "(" { name.i = p.i }
+        } else if dialect == "oracle" && val_key(name) == "(" {
+            val_oracle_inline_target(mut name)?
+        } else if dialect == "sqlite" {
+            val_sqlite_name(mut name)?
+        } else if dialect == "bigquery" {
+            val_bigquery_path(mut name, .Table)?
+        } else if dialect is "mysql" | "mariadb" {
+            val_mysql_table_name(mut name)?
+        } else if dialect_family(dialect) == "databricks" {
+            val_spark_relation_name(mut name, true)?
+        } else {
+            val_table_name(mut name)?
+            if dialect == "oracle" { val_oracle_source_link(mut name)? }
+        }
+        ranges.targets.push(Span { start: begin, end: name.i })
+        if dialect == "clickhouse" {
+            // The optional RETURNING query operates on the inserted rows.
+            // Only the following SELECT supplies rows to the target.
+            let _ = val_click_insert_options(mut p)?
+            if val_key(p) is "SELECT" | "FROM" | "WITH" | "(" {
+                let query = p.i
+                val_query(mut p, .ReadOnly)?
+                ranges.source = Span { start: query, end: p.i }
+            }
+            return ranges
+        }
+        if dialect == "teradata" && val_teradata_row(p) { return ranges }
+    }
+    // Limit the source to the parsed query. An ON CONFLICT or RETURNING
+    // expression can itself contain a SELECT and is outside this traversal.
+    if dialect_family(dialect) == "mssql" && val_take(mut p, "VALUES") {
+        let first = p.i - 1
+        val_mssql_insert_rows(mut p)?
+        ranges.source = Span { start: first, end: p.i }
+    } else if dialect == "bigquery" && (val_key(p) is "VALUES" | "TABLE") {
+        let first = p.i
+        if val_take(mut p, "VALUES") { val_bigquery_values(mut p)? }
+        else { p.i += 1; let _ = val_bigquery_table_clause(mut p)? }
+        ranges.source = Span { start: first, end: p.i }
+    } else if dialect is "mysql" | "mariadb" {
+        let (source, duplicate) = val_mysql_insert_source(mut p, start > 0 && t[start - 1].word("REPLACE"))?
+        if t[source.start].word("SET") {
+            ranges.assignments.push(Span { start: source.start + 1, end: source.end })
+        } else { ranges.source = source }
+        if duplicate.start < duplicate.end { ranges.assignments.push(duplicate) }
+    } else if p.i < end && val_query_start(p) && !(dialect == "exasol" && val_next(p) == "BETWEEN") {
+        let first = p.i
+        if dialect_family(dialect) == "mssql" { val_query(mut p, .MssqlInsert)? }
+        else { val_query(mut p)? }
+        ranges.source = Span { start: first, end: p.i }
+    }
+    ranges
+}
+
+priv fn dml_mutation_source(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    if dialect_family(p.dialect) == "mssql" { val_mssql_mutation_source(mut p, false)? }
+    else { val_tables(mut p)? }
+    let end = p.i
+    val_mariadb_portion(mut p)?
+    Span { start, end }
+}
+
+priv fn dml_mutation_target(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    if p.dialect == "sqlite" { val_sqlite_target(mut p)? }
+    else if p.dialect == "redshift" { val_redshift_target(mut p)? }
+    else if p.dialect == "clickhouse" { let _ = val_click_mutation_target(mut p)? }
+    else if p.dialect == "bigquery" { val_bigquery_target(mut p)? }
+    else if p.dialect == "oracle" && val_key(p) == "(" {
+        // Only the write target is an inline view. Parenthesized FROM
+        // and USING operands can be ordinary grouped joins.
+        val_oracle_inline_target(mut p)?
+        val_alias(mut p, true)?
+    }
+    else if dialect_family(p.dialect) == "databricks" { val_spark_mutation_target(mut p)? }
+    else { return dml_mutation_source(mut p)? }
+    Span { start, end: p.i }
+}
+
+priv fn dml_mutation_tail(t: Vec<Token>, mut p: ValParser, mut ranges: DmlMutation) fails { ValError } {
+    if p.dialect == "clickhouse" {
+        if p.lint_extensions && val_take(mut p, "FROM") { ranges.source = dml_mutation_source(mut p)? }
+        ranges.selection = val_click_mutation_where(mut p)?
+        return
+    }
+    if dialect_family(p.dialect) == "mssql" && val_key(p) == "OUTPUT" {
+        let (output, result) = val_mssql_output_ranges(mut p)?
+        ranges.output = output
+        ranges.result = result
+    }
+    if val_take(mut p, "FROM") { ranges.source = dml_mutation_source(mut p)? }
+    if val_take(mut p, "WHERE") {
+        let start = p.i
+        let end = std.num.min(p.t.len(), dml_body_end(t, start, p.dialect))
+        if start < end { ranges.selection = Span { start, end } }
+    }
+}
+
+priv fn dml_mssql_mutation_head(mut p: ValParser, delete: bool) -> DmlMutation fails { ValError } {
+    let start = p.i
+    let (path, remote) = val_mssql_mutation_target(mut p, delete)?
+    let full = Span { start, end: p.i }
+    // A hint after a simple name leaves it eligible for alias resolution
+    // in FROM. Providers keep their full spelling for remote binding.
+    let target = if remote || p.lint_extensions { full } else { path ?? full }
+    DmlMutation { target, function: path.is_none() && !remote }
+}
+
+priv fn dml_update_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str,
+                          lint_extensions: bool = false) -> DmlMutation fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions }
+    let family = dialect_family(dialect)
+    if !(family is "databricks" | "clickhouse" | "bigquery") { val_conflict(mut p) }
+    if family == "mssql" { val_top(mut p)? }
+    if family is "mysql" | "generic" && !(dialect is "mysql" | "mariadb") {
+        let _ = val_take(mut p, "LOW_PRIORITY")
+        let _ = val_take(mut p, "IGNORE")
+    }
+    let ranges = if family == "mssql" { dml_mssql_mutation_head(mut p, false)? }
+        else if dialect is "mysql" | "mariadb" { DmlMutation { target: val_mysql_update_head(mut p)? } }
+        else { DmlMutation { target: dml_mutation_target(mut p)? } }
+    if val_take(mut p, "FROM") { ranges.source = dml_mutation_source(mut p)? }
+    val_need(mut p, "SET")?
+    let first = p.i
+    val_assignments(mut p)?
+    ranges.values = Span { start: first, end: p.i }
+    dml_mutation_tail(t, mut p, mut ranges)?
+    ranges
+}
+
+priv fn dml_delete_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str,
+                          lint_extensions: bool = false) -> DmlMutation fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions }
+    let family = dialect_family(dialect)
+    if family is "mssql" | "teradata" {
+        let direct = family == "mssql" && val_key(p) == "FROM"
+        if family == "mssql" { val_top(mut p)? }
+        let _ = val_take(mut p, "FROM")
+        let first = p.i
+        let ranges = if family == "teradata" {
+            val_name(mut p)?
+            // ALL ends the statement and is only an alias when quoted.
+            if !(val_key(p) is "ALL" | "FROM" | "WHERE") { val_alias(mut p, true)? }
+            DmlMutation { target: Span { start: first, end: p.i } }
+        } else { dml_mssql_mutation_head(mut p, true)? }
+        // AM05 visits the complete SQLFluff-only joined target.
+        if direct && val_mssql_delete_join(mut p)?.is_some() { ranges.target.end = p.i }
+        dml_mutation_tail(t, mut p, mut ranges)?
+        ranges.explicit = ranges.source.start < ranges.source.end
+        return ranges
+    }
+    if dialect is "mysql" | "mariadb" {
+        let (target, source) = val_mysql_delete_head(mut p)?
+        let ranges = DmlMutation { target, explicit: source.is_some() }
+        if source is .Some(span) { ranges.source = span }
+        dml_mutation_tail(t, mut p, mut ranges)?
+        return ranges
+    }
+    if family == "mysql" {
+        let _ = val_take(mut p, "LOW_PRIORITY")
+        let _ = val_take(mut p, "QUICK")
+        let _ = val_take(mut p, "IGNORE")
+    } else if dialect == "exasol" { let _ = val_take(mut p, "*") }
+    let from = val_take(mut p, "FROM")
+    let star = family == "mysql" && val_next(p) == "." && val_at(p.t, p.i + 2) == "*"
+    let first = p.i
+    let ranges = DmlMutation { target: Span { start: first, end: first } }
+    if !from && val_generic_delete_target(mut p) {
+        ranges.target.end = p.i
+        ranges.explicit = true
+        dml_mutation_tail(t, mut p, mut ranges)?
+        return ranges
+    }
+    if star || !from && !(dialect is "generic" | "bigquery" | "oracle" | "redshift") {
+        if family == "mysql" { val_mysql_delete_targets(mut p)? }
+        else {
+            val_name(mut p)?
+            while val_take(mut p, ",") { val_name(mut p)? }
+        }
+        ranges.target.end = p.i
+        ranges.explicit = true
+        val_need(mut p, if from { "USING" } else { "FROM" })?
+        ranges.source = dml_mutation_source(mut p)?
+    } else {
+        ranges.target = dml_mutation_target(mut p)?
+        if val_take(mut p, "USING") { ranges.source = dml_mutation_source(mut p)? }
+    }
+    dml_mutation_tail(t, mut p, mut ranges)?
+    ranges
+}
+
+priv fn dml_merge_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> DmlMutation fails { ValError } {
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    let family = dialect_family(dialect)
+    if family == "mssql" { val_top(mut p)? }
+    if family == "databricks" { let _ = val_triple(mut p, "WITH", "SCHEMA", "EVOLUTION") }
+    let _ = val_take(mut p, "INTO")
+    let first = p.i
+    let call = false
+    if family == "databricks" { val_spark_mutation_target(mut p)? }
+    else if family == "bigquery" { val_bigquery_target(mut p, true)? }
+    else if dialect == "redshift" { val_redshift_target(mut p)? }
+    else if family == "mssql" {
+        let (path, remote) = val_mssql_merge_target(mut p)?
+        call = path.is_none() && !remote
+    } else { let _ = val_factor(mut p)? }
+    let ranges = DmlMutation { target: Span { start: first, end: p.i }, function: call }
+    val_need(mut p, "USING")?
+    let source = p.i
+    val_merge_source(mut p)?
+    ranges.source = Span { start: source, end: p.i }
+    if family == "mssql" {
+        val_need(mut p, "ON")?
+        let condition = p.i
+        val_join_condition(mut p, true)?
+        ranges.selection = Span { start: condition, end: p.i }
+        val_merge_clauses(mut p)?
+        ranges.values = Span { start: ranges.source.end, end: p.i }
+        let (output, result) = val_mssql_output_ranges(mut p)?
+        ranges.output = output
+        ranges.result = result
+    }
+    ranges
+}
+
+// A joined DELETE or UPDATE can name an alias before the FROM that
+// introduces it. Do not report the alias as another physical table.
+priv fn dml_alias_target(t: Vec<Token>, ranges: DmlMutation, dialect: str) -> Option<Span> {
+    let target = ranges.target
+    let source = ranges.source
+    let generic = dialect == "generic" && ranges.explicit
+    let simple = target.end == target.start + 1
+    if source.start >= source.end || (!generic && (!simple || !(dialect_family(dialect) is "mssql" | "teradata"))) {
+        return .None
+    }
+    let key = unquote(t[target.start].text)
+    let candidate: Option<Span> = .None
+    let ambiguous = false
+    for item in rel_from_items(t, source.start, source.end, dialect) {
+        if item.join_pivot.is_some() { continue }
+        let p = ValParser { t: t.view_of()[..item.end], i: item.start, sql: "", dialect }
+        let .Ok(info) = try val_factor(mut p) else { continue }
+        let span = Span { start: item.start, end: item.end }
+        if simple && info.alias is .Some(alias) {
+            let at = if t[alias.start].word("AS") { alias.start + 1 } else { alias.start }
+            if at < alias.end && std.text.eq_ignore_ascii_case(key, unquote(t[at].text)) { return .Some(span) }
+            continue
+        }
+        // DELETE t FROM db.t uses the implicit name of a qualified
+        // relation. Prefer an explicit alias and never guess between
+        // two sources with the same final component.
+        if generic && rel_name_part(t[item.start]) {
+            let end = rel_name_end(t, item.start, item.end, dialect)
+            let matches = if simple { std.text.eq_ignore_ascii_case(key, unquote(t[end - 1].text)) }
+                else { std.text.eq_ignore_ascii_case(ddl_name(t, target.start, target.end, dialect),
+                    ddl_name(t, item.start, end, dialect)) }
+            if matches {
+                ambiguous = candidate.is_some()
+                candidate = .Some(span)
+            }
+        }
+    }
+    if ambiguous { .None } else { candidate }
+}
+
+// A simple, single-table Oracle inline view has an identifiable write
+// target. A join does not, so leave it to the ordinary derived visitor.
+priv fn dml_inline_source(t: Vec<Token>, first: u64, end: u64, dialect: str) -> Option<Span> {
+    if dialect != "oracle" || first + 1 >= end || t[first].text != "(" || !t[first + 1].word("SELECT") {
+        return .None
+    }
+    let close = matching_paren(t, first)
+    if close >= end { return .None }
+    let p = ValParser { t: t.view_of()[..close], i: first + 2, sql: "", dialect }
+    if (try val_select_head(mut p)).is_err() || !val_take(mut p, "FROM") { return .None }
+    let start = p.i
+    if !val_ident_at(p) || (try val_tables(mut p)).is_err() { return .None }
+    if rel_from_items(t, start, p.i, dialect).len() != 1 { return .None }
+    .Some(Span { start, end: p.i })
+}

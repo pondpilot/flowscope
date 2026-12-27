@@ -1,0 +1,11 @@
+namespace flowscope
+
+priv fn cp_snow_prefix_call(t: [Token], i: u64) -> bool {
+    if i == 0 || val_at(t, i + 1) != "(" { return false }
+    if !(t[i].upper is "IN" | "IS" | "OFFSET" | "LIMIT" | "END" | "NULLS" | "FETCH" | "GROUP" |
+        "LATERAL" | "PIVOT" | "UNPIVOT" | "QUALIFY" | "TABLE" | "JOIN") { return false }
+    let prev = t[i - 1]
+    prev.kind == "operator" || (prev.upper is "SELECT" | "DISTINCT" | "ALL" | "BY" | "WHERE" | "HAVING" |
+        "QUALIFY" | "ELSE" | "THEN" | "WHEN" | "ON" | "AND" | "OR" | "LIKE" | "ILIKE" | "," | "(" | "=" |
+        "+" | "-" | "*" | "/")
+}

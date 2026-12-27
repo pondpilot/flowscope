@@ -1,0 +1,92 @@
+namespace flowscope
+
+// Hint counts and repeatable seeds are unsigned integer literals. Keep
+// the full token range even when the value exceeds machine integer width.
+priv fn val_bigquery_integer_at(t: [Token], i: u64) -> bool {
+    if i >= t.len() || t[i].kind != "number" { return false }
+    let raw = t[i].upper
+    if raw.starts_with("0X") { return raw.len() > 2 && lex_digits(raw, 2, 16, false) == raw.len() }
+    val_number_suffix(raw, "")
+}
+
+// Statement classification and source visitors can skip an already
+// validated hint without reparsing expressions, including nested hints.
+priv fn val_bigquery_hint_end(t: [Token], start: u64) -> u64 {
+    if val_at(t, start) != "@" { return start }
+    let i = start
+    if val_bigquery_integer_at(t, i + 1) { i += 2 }
+    if val_at(t, i) != "@" || val_at(t, i + 1) != "{" { return i }
+    let depth: u64 = 1
+    for j in i + 2..t.len() {
+        if t[j].text == "{" { depth += 1 }
+        if t[j].text == "}" {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+    }
+    start
+}
+
+priv fn val_bigquery_hint(mut p: ValParser) -> bool fails { ValError } {
+    val_bigquery_visit_hint(mut p, { _ => () })?
+}
+
+// A named parameter such as @n can start the expression after SELECT.
+// Only an integer or a brace following @ introduces a hint.
+priv fn val_bigquery_visit_hint(mut p: ValParser, visit: Span -> ()) -> bool fails { ValError } {
+    if p.dialect != "bigquery" || !val_matches(p, "@") { return false }
+    let count = val_bigquery_integer_at(p.t, p.i + 1)
+    if count {
+        p.i += 2
+        if !val_key(p).starts_with("@") { val_bigquery_literal_tail(p, p.i - 1)? }
+    }
+    if !val_pair(mut p, "@", "{") { return count }
+    loop {
+        if val_key(p) is "HASH" | "PARTITION" | "PROTO" { p.i += 1 }
+        else { val_bigquery_identifier(mut p)? }
+        if val_take(mut p, ".") {
+            if val_kind(p, "number") {
+                if val_key(p).contains(".") || val_bigquery_number_part(mut p)? {
+                    fail val_expected(p, "one hint name after the dot")
+                }
+            } else { val_bigquery_identifier(mut p, true)? }
+        } else if val_kind(p, "number") && val_key(p).starts_with(".") {
+            let _ = val_bigquery_number_part(mut p)?
+        }
+        val_need(mut p, "=")?
+        let start = p.i
+        val_expr(mut p)?
+        visit(Span { start, end: p.i })
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, "}")?
+    true
+}
+
+// AT takes one or more named expressions before a range variable.
+// FOR SYSTEM_TIME AS OF is a separate clause after the alias.
+priv fn val_bigquery_at_version(mut p: ValParser, visit: Span -> ()) -> bool fails { ValError } {
+    if p.dialect != "bigquery" || !val_take(mut p, "AT") { return false }
+    val_need(mut p, "(")?
+    loop {
+        val_bigquery_identifier(mut p)?
+        val_need(mut p, "=>")?
+        let start = p.i
+        val_expr(mut p)?
+        visit(Span { start, end: p.i })
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    true
+}
+
+// Only a query clause can put an execution hint between these keywords.
+// DDL partition keys and sampling partitions still require a plain BY.
+priv fn val_hinted_by(mut p: ValParser, key: str) -> bool fails { ValError } {
+    if val_pair(mut p, key, "BY") { return true }
+    if p.dialect != "bigquery" || val_key(p) != key || !val_next_is(p, "@") { return false }
+    p.i += 1
+    let _ = val_bigquery_hint(mut p)?
+    val_need(mut p, "BY")?
+    true
+}

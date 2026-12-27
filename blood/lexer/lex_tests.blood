@@ -1,5 +1,26 @@
 namespace flowscope
 
+test "SQL Server and Fabric bind concatenation assignment without crossing trivia" {
+    for dialect in ["mssql", "fabric"] {
+        let t = lex("SELECT @v ||= 'é' || @w", dialect)
+        assert t.len() == 6 && t[2].text == "||=" && t[4].text == "||"
+        assert t[2].start == 10 && t[2].end == 13
+        assert lex("|| =", dialect).len() == 2
+        assert lex("||/* keep */=", dialect).len() == 2
+    }
+    assert lex("||=", "generic").len() == 2
+}
+
+test "MySQL unary negations stay separate before another operator" {
+    for dialect in ["mysql", "mariadb"] {
+        let t = lex("!!v != !~x", dialect)
+        assert t.len() == 7 && t[0].text == "!" && t[1].text == "!"
+        assert t[3].text == "!=" && t[4].text == "!" && t[5].text == "~"
+        check_val_accept("SELECT !!0, ! ! 0, !!!a, !~x, a != 1 FROM t", dialect)
+    }
+    assert lex("!!", "postgres").len() == 1
+}
+
 test "significant tokens retain raw source spelling and byte positions" {
     let sql = r#"select "a.b", Grüße_字, '🍎;''s' FROM tbl; -- comment"#
     let tokens = lex(sql, "generic")
@@ -64,14 +85,15 @@ test "line comments honor dialect-specific CR and whitespace rules" {
     assert lex("a-- b", "mysql").len() == 1
 }
 
-test "Redshift literal concatenation needs a newline token outside comments" {
+test "literal concatenation needs a newline token outside comments" {
     for gap in ["\n", " \r  ", "\r\n", "-- a\n\n", "\n/* a */", "/* a\n*/\n", "\n-- a\r\n"] {
         let sql = "SELECT 'foo'${gap}'bar'"
         let significant = lex(sql, "redshift")
         assert significant.len() == 3 && significant[2].newline_before
         let primary = lex_primary(sql, "redshift")
         assert primary[primary.len() - 1].newline_before
-        assert !lex(sql, "postgres")[2].newline_before
+        assert lex(sql, "postgres")[2].newline_before
+        assert !lex(sql, "generic")[2].newline_before
     }
     for gap in [" ", "\t", "\u{c}", "\u{b}", "-- a\n", "-- a\r\n", "/* a\n*/", "/* a */ --b\n  "] {
         let tokens = lex("SELECT 'foo'${gap}'bar'", "redshift")
@@ -80,15 +102,30 @@ test "Redshift literal concatenation needs a newline token outside comments" {
     let reset = lex("SELECT 'a'\n'b' 'c',\n'd' \n N'e'\n'f'", "redshift")
     assert reset[2].newline_before && !reset[3].newline_before && !reset[5].newline_before
     assert !reset[6].newline_before && !reset[7].newline_before
+    for literal in ["'a'", "E'a'", "B'01'", "X'ff'", "U&'a'"] {
+        let continued = lex("SELECT $literal -- comment\n'b'", "postgres")
+        assert continued.len() == 3 && continued[2].newline_before
+        assert !lex("SELECT $literal /* a\n*/ 'b'", "postgres")[2].newline_before
+    }
+}
+
+test "Redshift distinguishes attached PartiQL indices from bracketed identifiers" {
+    let tokens = lex("a[idx]::varchar, f()[i][j], [label], x [alias]", "redshift")
+    assert tokens[1].text == "[" && tokens[2].text == "idx" && tokens[3].text == "]"
+    assert tokens[10].text == "[" && tokens[13].text == "["
+    assert tokens[17].text == "[label]" && tokens[20].text == "[alias]"
+    assert lex("t.[field]", "redshift")[2].text == "[field]"
 }
 
 test "numeric literals distinguish suffixes and identifiers starting with digits" {
     let nums = lex("42L 123_456 0xAF_F0 3.5_000 1e-5 0X1abc", "postgres")
-    assert nums.len() == 7
+    assert nums.len() == 6
     assert nums[0].text == "42L" && nums[0].kind == "number"
     assert nums[1].text == "123_456" && nums[2].text == "0xAF_F0"
     assert nums[3].text == "3.5_000" && nums[4].text == "1e-5"
-    assert nums[5].text == "0" && nums[6].text == "X1abc"
+    assert nums[5].text == "0X1abc" && nums[5].kind == "number"
+    let generic = lex("0X1abc", "generic")
+    assert generic.len() == 2 && generic[0].text == "0" && generic[1].text == "X1abc"
     assert lex("123_456", "clickhouse").len() == 1
     assert lex("123_456", "generic").len() == 2
     let dialects = ["mysql", "hive"]
@@ -100,6 +137,49 @@ test "numeric literals distinguish suffixes and identifiers starting with digits
         assert qualified_end(names, 2) == 5 && names[4].text == "123abc"
         assert names[5].kind == "word" && names[5].text == "3.5_000"
     }
+}
+
+test "numeric prefixes, separators and exponents retain the complete source token" {
+    for sql in ["0x_FF", "0O_1_755", "0B_101", "1_23.4_5e+6_7"] {
+        let tokens = lex(sql, "postgres")
+        assert tokens.len() == 1 && tokens[0].text == sql && tokens[0].kind == "number"
+    }
+    for sql in ["0b1_00", "0xab34_cd.P1_0", "0XAB34_cd.AB34_CDP-1_0", ".1_000e-1_0"] {
+        let tokens = lex(sql, "clickhouse")
+        assert tokens.len() == 1 && tokens[0].text == sql && tokens[0].kind == "number"
+    }
+    for dialect in ["mssql", "fabric"] {
+        let sql = r"￡100 £-.1 $-+$+++2 0X1a 0x $action $PARTITION"
+        let tokens = lex(sql, dialect)
+        assert tokens.len() == 7 && tokens[5].text == r"$action" && tokens[6].text == r"$PARTITION"
+        for i in 0..5 {
+            assert tokens[i].kind == "number" && sql[tokens[i].start..tokens[i].end] == tokens[i].text
+        }
+    }
+}
+
+test "digit-leading names distinguish ClickHouse identifiers from DuckDB aliases" {
+    for sql in ["1__2", "1_", "1_b", "1e_5", "1e_5foo"] {
+        let name = lex(sql, "clickhouse")
+        assert name.len() == 1 && name[0].kind == "word" && name[0].text == sql
+        let alias = lex(sql, "duckdb")
+        assert alias.len() == 2 && alias[0].text == "1" && alias[1].kind == "word"
+    }
+    let fraction = lex("1._5", "duckdb")
+    assert fraction.len() == 2 && fraction[0].text == "1." && fraction[1].text == "_5"
+}
+
+test "SQLite variable suffixes keep punctuation inside one token" {
+    let sql = r"f($ns::key(α,β;--x), $::::value(), $name$, $$name, $::id$(suffix))"
+    let tokens = lex(sql, "sqlite")
+    assert tokens.len() == 12 && matching_paren(tokens, 1) == 11
+    for i in [2u64, 4, 6, 8, 10] {
+        assert tokens[i].kind == "string" && tokens[i].depth == 1
+        assert sql[tokens[i].start..tokens[i].end] == tokens[i].text
+    }
+    assert tokens[2].text == r"$ns::key(α,β;--x)"
+    assert tokens[10].text == r"$::id$(suffix)"
+    assert lex(r"$1::int", "postgres")[0].text == r"$1"
 }
 
 test "PostgreSQL operators and positional parameters use different boundaries" {
@@ -117,7 +197,7 @@ test "PostgreSQL operators and positional parameters use different boundaries" {
 test "PostgreSQL custom operators stay distinct from geometric and prefix operators" {
     let extensions = [
         "<%", "%>", "<<%", "%>>", "<<->", "<->>", "<<<->", "<->>>",
-        "<+>", "<#>", "&&&", "|=|", "-|-", "#>>-", "~>~", "@-!",
+        "<+>", "<#>", "&&&", "|=|", "-|-", "#>>-", "~>~", "@-!", "*=", "|@|", "===", "!==", "<|",
     ]
     for op in extensions {
         let tokens = lex("a $op b", "postgres")
@@ -132,9 +212,16 @@ test "PostgreSQL custom operators stay distinct from geometric and prefix operat
         let sql = "a &> b <| c"
         let tokens = lex_primary(sql, dialect)
         assert tokens.len() == 5
-        assert tokens[1].text == "&> " && tokens[1].upper == "&>" && tokens[1].end == 5
-        assert tokens[3].text == "<|" && tokens[3].upper == "<<|"
-        assert !lex_pg_custom_operator(tokens[1]) && !lex_pg_custom_operator(tokens[3])
+        assert tokens[1].upper == "&>" && !lex_pg_custom_operator(tokens[1])
+        if dialect == "redshift" {
+            assert tokens[1].text == "&> " && tokens[1].end == 5
+            assert tokens[3].text == "<|" && tokens[3].upper == "<<|"
+            assert !lex_pg_custom_operator(tokens[3])
+        } else {
+            assert tokens[1].text == "&>" && tokens[1].end == 4
+            assert tokens[3].text == "<|" && tokens[3].upper == "<|"
+            assert lex_pg_custom_operator(tokens[3])
+        }
     }
     let sqlite = lex("SELECT ?2 FROM table1 WHERE ?2 = 1", "sqlite")
     assert sqlite.len() == 8 && sqlite[1].text == "?2" && sqlite[5].text == "?2"
@@ -164,7 +251,9 @@ test "identifier support varies by dialect for brackets and Unicode" {
     assert hashes.len() == 6 && hashes[0].kind == "quoted" && hashes[1].kind == "quoted"
     assert hashes[2].text == "[" && hashes[5].text == "##" && hashes[5].kind == "operator"
     let unicode = lex("SELECT　🪼 FROM t", "duckdb")
-    assert unicode.len() == 4 && unicode[1].text == "🪼" && !unicode[1].ident()
+    assert unicode.len() == 4 && unicode[1].text == "🪼" && unicode[1].kind == "word"
+    assert unicode[1].start == 9 && unicode[1].end == 13
+    assert !lex("SELECT 🪼 FROM t", "ansi")[1].ident()
     assert lex("SELECT 🪼 FROM t", "postgres")[1].ident()
 }
 
@@ -214,16 +303,43 @@ test "document tokenization records expanded comments with original UTF-8 byte o
     assert expanded.len() == 3
 }
 
+test "MySQL and MariaDB execute version comments with dialect-specific guards" {
+    for (dialect, active, skipped) in [
+        ("mysql", "/*!80046 x */", "/*!80047 x */"),
+        ("mysql", "/*!50700 x */", "/*M!50100 x */"),
+        ("mariadb", "/*!50699 x */", "/*!50700 x */"),
+        ("mariadb", "/*M!80000 x */", "/*!80000 x */"),
+        ("mariadb", "/*M!110414 x */", "/*M!110415 x */"),
+        ("mariadb", "/*!100001 x */", "/*m!100001 x */"),
+    ] {
+        let sql = "SELECT '雪', $active $skipped"
+        let expanded: Vec<Span> = []
+        let tokens = lex_document(sql, dialect, mut expanded)
+        assert expanded.len() == 1 && sql[expanded[0].start..expanded[0].end] == active
+        assert tokens.len() == 4 && tokens[3].text == "x" && sql[tokens[3].start..tokens[3].end] == "x"
+        let trivia = lex_with_comments(sql, dialect)
+        assert trivia.len() == 5 && trivia[4].kind == "comment" && trivia[4].text == skipped
+        assert lex("/*!1234*/", dialect)[0].text == "1234"
+        assert lex("/*!99999 /* ignored */ */", dialect).is_empty()
+    }
+    assert lex("/*!123456*/", "mysql")[0].text == "6"
+    assert lex("/*!123456*/", "mariadb").is_empty()
+    assert lex("/*M!2*/", "mariadb")[0].text == "2"
+}
+
 test "parser input retains unfinished block comments at either document or hint EOF" {
     let expanded: Vec<Span> = []
     let sql = "/*! SELECT 1 /* comment */ FROM 0 */"
     let tokens = lex_document(sql, "mysql", mut expanded)
-    assert tokens.len() == 3 && tokens[2].kind == "comment" && tokens[2].unterminated("mysql")
-    assert tokens[2].text == "/* comment " && tokens[2].end == expanded[0].end - 2
+    assert tokens.len() == 4 && tokens[2].word("FROM") && tokens[3].text == "0"
+    assert expanded.len() == 1 && expanded[0].end == sql.len()
+    let nested = lex_document("/*! SELECT 1 /*!comment */ FROM 0 */", "mysql", mut expanded)
+    assert nested.len() == 3 && nested[2].kind == "comment" && nested[2].unterminated("mysql")
+    assert nested[2].text == "/*!comment " && nested[2].end == expanded[1].end - 2
     let open = "SELECT 1; /* complete */ /*! unfinished"
     let document = lex_document(open, "generic", mut expanded)
     assert document.len() == 4 && document[3].text == "/*! unfinished" && document[3].end == open.len()
-    assert expanded.len() == 1 && lex(open, "generic").len() == 3
+    assert expanded.len() == 2 && lex(open, "generic").len() == 3
 }
 
 test "the executable-comment tokenizer honors the inner EOF and preceding word" {
@@ -285,9 +401,49 @@ test "invalid operator and identifier diagnostics use tokenizer byte positions" 
     let tokens = lex("SELECT a |> b", "postgres")
     assert lex_invalid(tokens, "postgres") == .Some((11, "Expected a valid binary operator after '|>'"))
     let custom = lex("SELECT a @-! b, @-@+c, d &<|+e", "postgres")
-    assert custom[2].text == "@-!" && custom[5].text == "@-@" && custom[10].text == "&<|"
+    assert custom[2].text == "@-!" && custom[5].text == "@-@+" && custom[9].text == "&<|+"
     assert !lex_failed(custom, "postgres")
     assert lex_invalid(lex("SELECT ._x", "generic"), "generic") == .Some((7, "Unexpected character '_'"))
     let nested = lex("SELECT [ \"unfinished", "redshift")
     assert lex_invalid(nested, "redshift") == .Some((9, "Expected close delimiter '\"' before EOF."))
+}
+
+test "PostgreSQL operator boundaries preserve signs, Unicode operands and comments" {
+    let sql = "SELECT x=%s, y=%(val)s, z=%sfx, a%s=1"
+    let tokens = lex(sql, "postgres")
+    assert tokens[2].text == "=" && tokens[3].text == "%" && tokens[4].text == "s"
+    assert tokens[7].text == "=" && tokens[8].text == "%" && tokens[9].text == "("
+    assert tokens[15].text == "=%" && tokens[16].text == "sfx"
+    assert parse_sql_with_dialect(sql, "postgres")?.len() == 1
+    for op in ["<", "<=", ">=", "=", "<>", "*", "/", "->>"] {
+        let sql = "SELECT a$op-1 FROM t"
+        let tokens = lex(sql, "postgres")
+        assert tokens[2].text == op && tokens[3].text == "-" && tokens[4].text == "1"
+        assert parse_sql_with_dialect(sql, "postgres")?.len() == 1
+    }
+    let unicode = lex("a&>雪", "postgres")
+    assert unicode.len() == 3 && unicode[1].text == "&>" && unicode[2].text == "雪"
+    for sql in ["SELECT a*=b FROM t", "SELECT x < -y", "SELECT x <- y", "SELECT a OPERATOR(ext.|>) b",
+        "SELECT x *= ANY(ARRAY[1, 2])", "SELECT v OPERATOR(ext.|&) w", "SELECT a </*gap*/ b FROM t",
+        "SELECT a <>-- continuing\nb FROM t", "SELECT a&>b FROM t"] {
+        assert parse_sql_with_dialect(sql, "postgres")?.len() == 1
+    }
+    for sql in ["SELECT a *=", "SELECT x <-", "SELECT a </*", "SELECT a < -- unfinished", "SELECT a |=|"] {
+        assert (try parse_sql_with_dialect(sql, "postgres")).is_err()
+    }
+    let too_long = "SELECT a ################################################################ b"
+    assert lex_invalid(lex(too_long, "postgres"), "postgres") == .Some((9, "Operator too long"))
+}
+
+test "DuckDB tracks continued string chunks through line comments only" {
+    for first in ["'a'", "E'a'", "N'a'", "B'01'", "X'41'"] {
+        for gap in ["\n", " -- comment\r", " -- comment\r\n", "\n-- note\n"] {
+            let t = lex("$first$gap'01'", "duckdb")
+            assert t.len() == 2 && t[0].kind == "string" && t[1].newline_before
+        }
+        for gap in [" ", "\t", " /*a*/ \n", "\n /*a*/ ", " /*\n*/ "] {
+            let t = lex("$first$gap'01'", "duckdb")
+            assert t.len() == 2 && !t[1].newline_before
+        }
+    }
 }

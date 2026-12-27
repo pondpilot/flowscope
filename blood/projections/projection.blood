@@ -1,6 +1,10 @@
 namespace flowscope
 
 priv fn projection_relation_type(ctx: Context, relation: Relation, column: str) -> Option<str> {
+    if relation.exposed.is_some() {
+        let .Some(field) = rel_field(relation, rel_field_key(ctx.reg, column)) else { return .None }
+        return field.data_type.clone()
+    }
     let normalized = normalize_identifier(ctx.reg, column)
     // Type lookup uses the canonical name even for an aliased instance.
     // A derived table in the active scope can shadow a CTE's columns.
@@ -12,7 +16,7 @@ priv fn projection_relation_type(ctx: Context, relation: Relation, column: str) 
         if output.data_type.is_some() { return output.data_type.clone() }
         break
     }
-    if schema_lookup_column_type(ctx.reg, relation.canonical, column) is .Some(name) {
+    if relation.kind != "cte" && schema_lookup_column_type(ctx.reg, relation.canonical, column) is .Some(name) {
         return .Some(normalize_schema_type(name))
     }
     .None
@@ -30,11 +34,14 @@ priv fn projection_type(mut ctx: Context, sources: Vec<ColumnRef>, simple: bool,
         }
     }
     for source in sources {
-        if source.table.is_none() { continue }
+        if source.table.is_none() || source.pseudocolumn { continue }
         let .Some(relation) = resolve_column(ctx, source) else { continue }
         if inferred.is_none() && sources.len() == 1 {
             inferred = projection_relation_type(ctx, relation, source.column)
         }
+        // A positional alias either refers to a known schema or has no
+        // known physical name. Neither can contribute an implied column.
+        if relation.exposed.is_some() { continue }
         if simple {
             record_source_column(mut ctx, relation.canonical, source.column, inferred)
         } else {
@@ -46,25 +53,43 @@ priv fn projection_type(mut ctx: Context, sources: Vec<ColumnRef>, simple: bool,
 
 priv fn projection_column(mut ctx: Context, tokens: Vec<Token>, item: ProjectionItem, index: u64,
                           target: Option<str>, groups: Set<str>, mut aliases: Map<str, Vec<ColumnRef>>,
-                          lateral: bool) -> Option<OutputColumn> {
+                          lateral: bool, selected: Set<str>, destination: Option<str> = .None) -> Option<OutputColumn> {
     let start = item.start
     let end = item.end
     let used = projection_aliases(mut ctx, tokens, item, aliases, lateral)
-    let sources = column_refs_with_warning(mut ctx, tokens, start, end)
+    // CONNECT_BY_ROOT belongs to the select item. Visit its operand
+    // while keeping the complete expression on the output edge.
+    let value = if fmt_select_prefix(tokens, start, end, ctx.reg.dialect) { start + 1 } else { start }
+    let sources = column_refs_with_warning(mut ctx, tokens, value, end)
     if lateral && !aliases.is_empty() {
         sources = projection_expand_aliases(ctx.reg, move sources, aliases, used)
     }
-    let name = if item.alias is .Some(i) { projection_alias_name(tokens[i], ctx.reg.dialect) }
+    let metadata: Option<str> = if (ctx.reg.dialect is "snowflake" | "oracle" | "flink") && sources.len() == 1 &&
+        rel_generated_column(ctx, sources[0]) is .Some(field) { field.data_type.clone() } else { .None }
+    sources = column_expand_refs(ctx, move sources)
+    let name = if item.alias is .Some(i) { expr_identifier_name(tokens, i, ctx.reg.dialect) }
         else { derive_column_name(tokens, start, end, index, ctx.reg.dialect) }
+    if !selected.is_empty() && !selected.contains(normalize_identifier(ctx.reg, name)) {
+        // A discarded expression may still supply a later lateral alias.
+        if item.alias.is_some() && lateral { aliases.insert(normalize_identifier(ctx.reg, name), move sources) }
+        return .None
+    }
     let aggregation: Option<AggregationInfo> = if !groups.is_empty() &&
         groups.contains(projection_group_key(ctx.reg, tokens, start, end, false)) {
         .Some(AggregationInfo { is_grouping_key: true })
-    } else { detect_aggregation(tokens, start, end, ctx.reg.dialect) }
+    } else { detect_aggregation(tokens, value, end, ctx.reg.dialect) }
     let simple = projection_simple(tokens, start, end, ctx.reg.dialect)
     let expression: Option<str> = if simple { .None } else { .Some(format_sql(tokens, start, end, ctx.reg.dialect)) }
-    let inferred = infer_expr_type(tokens, start, end, ctx.reg.dialect)
-    let data_type = projection_type(mut ctx, sources, simple, move inferred)
-    let column = add_output(mut ctx, target, name, sources, expression, data_type, aggregation, false)
+    let generated = simple && metadata.is_some()
+    let inferred = if generated { metadata } else { infer_expr_type(tokens, value, end, ctx.reg.dialect) }
+    let data_type = projection_type(mut ctx, sources, simple && !generated, move inferred)
+    // A positional set changes the destination, not the operand-local
+    // alias available to later expressions in this same projection.
+    let output = if destination is .Some(label) { label } else { name }
+    let column = add_output(mut ctx, target, output, sources, expression, data_type, aggregation, false)
+    if !simple && start + 3 < end && column is .Some(output) {
+        projection_subqueries(mut ctx, tokens, value, end, output.node_id, expression)
+    }
     // Keep the alias visible even if add_output discarded an ambiguous
     // column. Once the edges exist the alias map can own the sources.
     if item.alias.is_some() {
@@ -73,10 +98,65 @@ priv fn projection_column(mut ctx: Context, tokens: Vec<Token>, item: Projection
     column
 }
 
+// Keep scalar and array subqueries out of the enclosing FROM scope.
+// Their projected fields feed this expression only, including a STRUCT
+// with multiple fields. A later unqualified column still has one owner.
+priv fn projection_subqueries(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                              output: str, expression: Option<str>) {
+    let nested = for i in start + 1..end {
+        if t[i - 1].text == "(" && ((t[i].upper is "SELECT" | "WITH" | "FROM" | "TABLE" | "SEL") ||
+            ctx.reg.dialect == "sparksql" && (t[i].word("VALUES") || val_spark_script_start(t.view_of()[..end], i))) {
+            break true
+        }
+    } else { false }
+    if !nested { return }
+    for query in rel_expression_queries(t, start, end, ctx.reg.dialect) {
+        // Generic SQL keeps its historical scalar subquery behavior.
+        // TABLE, grouped set operands and collection calls own a relation.
+        if ctx.reg.dialect == "generic" && !(t[query.start].upper is "TABLE" | "(") &&
+            (query.start < start + 2 || !(t[query.start - 2].upper is "ARRAY" | "ANY" | "ALL" | "SOME")) { continue }
+        let relation = rel_derived_query(mut ctx, t, query.start, query.end, .None)
+        if relation.columns.is_empty() {
+            column_flow(mut ctx, relation.id, output, expression, true)
+        }
+        for column in relation.columns { column_flow(mut ctx, column.node_id, output, expression, false) }
+    }
+}
+
 /// Use grouping keys already normalized by the query visitor. The index
 /// counts SELECT items, even after a wildcard expands or a column is dropped.
 pub fn analyze_projection_grouped(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                                  groups: Set<str>, target: Option<str>) -> Vec<OutputColumn> {
+                                  groups: Set<str>, target: Option<str>, selected: Set<str> = []) -> Vec<OutputColumn> {
+    projection_items(mut ctx, tokens, start, end, groups, target, selected, [])
+}
+
+priv fn projection_exclusions(reg: Registry, tokens: Vec<Token>, start: u64, end: u64) -> Set<str> {
+    let excluded: Set<str> = []
+    if start + 2 >= end || !tokens[start].word("EXCEPT") { return excluded }
+    for (a, b) in dml_list(tokens, start + 2, end - 1) {
+        // A nested field exclusion leaves its struct column visible.
+        if a < b && expr_identifier_end(tokens, a, b, reg.dialect, true) == b {
+            let name = expr_identifier_name(tokens, a, reg.dialect)
+            let _ = excluded.insert(normalize_identifier(reg, name))
+        }
+    }
+    excluded
+}
+
+// BigQuery's legacy expansion keeps physical fields for EXCEPT and REPLACE.
+// Generated value, offset and weight names belong only to the bare star.
+priv fn projection_generated_exclusions(ctx: Context, t: Vec<Token>, item: ProjectionItem, end: u64) -> Set<str> {
+    if ctx.reg.dialect != "bigquery" || item.end + 2 >= end || t[item.start].text != "*" ||
+        !t[item.end].word("EXCEPT") || t[item.end + 1].text != "(" || ctx.scopes.is_empty() ||
+        ctx.scopes[ctx.scopes.len() - 1].generated_fields.is_empty() { return [] }
+    let close = matching_paren(t, item.end + 1)
+    if close >= end { return [] }
+    projection_exclusions(ctx.reg, t, item.end, close + 1)
+}
+
+priv fn projection_items(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                         groups: Set<str>, target: Option<str>, selected: Set<str>,
+                         positions: Vec<str>) -> Vec<OutputColumn> {
     let columns: Vec<OutputColumn> = []
     if start >= end || end > tokens.len() { return columns }
     let aliases: Map<str, Vec<ColumnRef>> = Map.new()
@@ -87,11 +167,43 @@ pub fn analyze_projection_grouped(mut ctx: Context, tokens: Vec<Token>, start: u
         let next = projection_item_end(tokens, i, end, ctx.reg.dialect)
         if next > i {
             let item = projection_item(tokens, i, next, ctx.reg.dialect)
-            if item.wildcard {
-                let expanded = expand_wildcard(mut ctx, tokens, item.start, item.end, target)
+            if item.aliases is .Some(list) {
+                let fields = projection_spark_fields(mut ctx, tokens, item, list)
+                let expression = projection_spark_display(tokens, item, fields)
+                for field in move fields {
+                    let column = projection_spark_output(mut ctx, move field, target, expression,
+                        index, positions, selected, mut aliases)
+                    if column is .Some(output) { columns.push(move output) }
+                    index += 1
+                }
+                i = next + 1
+                continue
+            } else if item.wildcard {
+                let expanded = if projection_row_dot(tokens, item, ctx.reg.dialect) is .Some(dot) {
+                    projection_row(mut ctx, tokens, item, dot, groups, target, selected)
+                } else if ctx.reg.dialect == "duckdb" && (item.alias.is_some() || tokens[item.start].word("COLUMNS") ||
+                    item.end < next && tokens[item.end].text != ")") {
+                    projection_duck_expand(mut ctx, tokens, item, next, target, groups, selected)
+                } else if item.end + 2 < next && tokens[item.end].word("EXCEPT") &&
+                    dialect_family(ctx.reg.dialect) == "databricks" {
+                    let qualifier = wildcard_qualifier(tokens, item.start, item.end, ctx.reg.dialect)
+                    let excluded = projection_exclusions(ctx.reg, tokens, item.end, next)
+                    projection_filtered_star(mut ctx, tokens, qualifier, excluded, false, target)
+                } else if selected.is_empty() && tokens[item.start].text == "*" {
+                    let excluded = projection_generated_exclusions(ctx, tokens, item, next)
+                    wildcard_expand_scope(mut ctx, tokens, target, excluded)
+                } else if selected.is_empty() {
+                    expand_wildcard(mut ctx, tokens, item.start, item.end, target)
+                } else {
+                    let qualifier = wildcard_qualifier(tokens, item.start, item.end, ctx.reg.dialect)
+                    let excluded = projection_generated_exclusions(ctx, tokens, item, next)
+                    projection_filtered_fields(mut ctx, tokens, qualifier, selected, true, target, excluded, { _, _ => () })
+                }
                 columns.append_move(move expanded)
             } else {
-                let column = projection_column(mut ctx, tokens, item, index, target, groups, mut aliases, lateral)
+                let destination: Option<str> = if index < positions.len() { .Some(positions[index].clone()) } else { .None }
+                let column = projection_column(mut ctx, tokens, item, index, target, groups, mut aliases,
+                                               lateral, selected, destination)
                 if column is .Some(output) { columns.push(output) }
             }
             index += 1

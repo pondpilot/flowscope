@@ -5,9 +5,22 @@ priv const AM_MAX_DEPTH: u64 = 128
 
 // Each rule follows a different subset of the Rust query visitor. In
 // particular, AM02 skips derived tables, and AM07 only uses CTE definitions
-// to resolve widths. Expression subqueries have no bearing on output width.
+// to resolve widths. An anonymous wildcard follows the first nested query.
 @derive(Copy)
 priv struct AmScope {
+    outermost: bool = false
+    // BigQuery pipe stages have no SELECT of their own. An enclosing
+    // SELECT without WHERE still checks their joins for AM08.
+    unfiltered_select: bool = false
+    // In BigQuery a value table function can make an entire derived
+    // stream anonymous. Its wildcard then searches for a query source.
+    value_stream: bool = false
+    // A WITH owns the AM07 anchors in its subtree. A derived query or
+    // CTE starts a fresh wildcard walk even while that owner is active.
+    owned_sets: bool = false
+    with_body: Option<u64> = .None
+    cte_body: Option<u64> = .None
+    flatten_with: bool = false
     distinct: bool = true
     unions: bool = true
     sets: bool = true
@@ -15,18 +28,20 @@ priv struct AmScope {
     refs: bool = true
     strict: bool = true
     join_visits: u64 = 1
-    nested_joins: u64 = 0
+    // Bare query arguments and right-nested joins can increase the
+    // call depth without adding any parentheses to the token stream.
+    nesting: u64 = 0
 }
 
-priv fn am_pair(tokens: Vec<Token>, i: u64, end: u64, first: str, second: str) -> bool {
+priv fn am_pair(tokens: Vec<Token>, i: u64, end: u64, first: view str, second: view str) -> bool {
     i + 1 < end && tokens[i].word(first) && tokens[i + 1].word(second)
 }
 
-priv fn am_query_start(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+priv fn am_query_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
     let i = start
     while i < end && tokens[i].text == "(" { i += 1 }
-    i < end && (tokens[i].word("SELECT") || tokens[i].word("WITH") ||
-        tokens[i].word("VALUES") || tokens[i].word("FROM"))
+    i < end && (lint_select_keyword(tokens[i], dialect) || tokens[i].word("WITH") ||
+        lint_values_keyword(tokens, i, end, dialect) || tokens[i].word("FROM"))
 }
 
 // The lexer also uses the operator kind for wildcards and ? parameters.
@@ -58,25 +73,87 @@ priv fn am_operand_position(tokens: Vec<Token>, i: u64) -> bool {
     }
 }
 
-priv fn am_set_operator(tokens: Vec<Token>, i: u64, end: u64) -> bool {
-    if !tokens[i].word("UNION") && !tokens[i].word("INTERSECT") &&
-        !tokens[i].word("EXCEPT") && !tokens[i].word("MINUS") { return false }
-    if i == 0 || (am_operand_position(tokens, i) && tokens[i - 1].text != ",") { return false }
+// USING(...) can be the first expression in a clause. A bare JOIN
+// before it then has no constraint. Keep the alias interpretation
+// where the dialect cannot take a function call in that clause.
+priv fn am_tail_call(token: Token, dialect: str) -> bool {
+    let family = dialect_family(dialect)
+    match token.upper {
+        "LIMIT" => !(family is "mssql" | "snowflake" | "exasol"),
+        "OFFSET" => (family is "postgres" | "duckdb" | "redshift") || dialect == "trino",
+        "QUALIFY" => family is "bigquery" | "clickhouse" | "databricks" | "duckdb" |
+            "exasol" | "mssql" | "redshift" | "snowflake" | "teradata",
+        "PREWHERE" => dialect == "clickhouse",
+        _ => false,
+    }
+}
+
+// A clause word at a label boundary cannot introduce a count or a
+// predicate. It can also name a function in an expression position.
+// Share these boundaries with ST so both walks see the same joins.
+priv fn am_tail_name(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if dialect == "generic" || !(t[i].upper is "LIMIT" | "OFFSET" | "FETCH" | "RETURNING" |
+        "QUALIFY" | "WINDOW" | "PREWHERE") { return false }
+    let p = ValParser { t: t.view_of()[..end], sql: "", i, dialect, lint_extensions: true }
+    if val_next(p) == "USING" && val_at(p.t, i + 2) == "(" && !am_operand_position(t, i) {
+        return !am_tail_call(t[i], dialect)
+    }
+    if (val_next(p) is "." | "FROM" | "AS") || val_lint_label_end(p, true) { return true }
+    if i > 0 && (t[i - 1].upper is "NOT" | "BETWEEN") && dialect_family(dialect) == "mysql" {
+        // A reserved word can itself finish the preceding projection.
+        return false
+    }
+    if am_operand_position(t, i) && !(dialect == "duckdb" && i > 0 && t[i - 1].text == "%") { return true }
+    i >= 2 && (t[i - 1].upper is "ALL" | "DISTINCT") && t[i - 2].word("SELECT")
+}
+
+// DuckDB can supply a bare query as a clause operand. Its table list
+// and targets are independent of the query containing the clause.
+priv fn am_duck_from(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    dialect == "duckdb" && i > 0 && i + 1 < end && !(t[i - 1].upper is "." | ":" | "AS") &&
+        val_lint_duck_query(ValParser { t: t.view_of()[..end], sql: "", dialect, lint_extensions: true }, i + 1)
+}
+
+// In QUALIFY FROM t UNION SELECT ... the two operands of UNION
+// are the surrounding SELECTs. For LIMIT FROM t SELECT k, 2 the
+// numeric offset belongs to LIMIT rather than to the target list.
+priv fn am_duck_argument_end(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    if dialect != "duckdb" || at == 0 || !am_duck_from(t, at - 1, end, dialect) { return end }
+    if t[at - 1].upper is "QUALIFY" | "WHERE" | "HAVING" {
+        for i in at + 1..end {
+            if t[i].depth < t[at].depth || t[i].text == ";" { break }
+            if t[i].depth == t[at].depth && lint_set_rhs(t, i, end, dialect).is_some() { return i }
+        }
+        return end
+    }
+    if !t[at - 1].word("LIMIT") { return end }
+    let stop = val_lint_call_query_end(t.view_of(), at, end, dialect)
+    if stop + 2 <= end && t[stop].text == "," && t[stop + 1].kind == "number" &&
+        (stop + 2 == end || t[stop + 2].depth < t[at].depth || t[stop + 2].text == ";") { return stop }
+    end
+}
+
+priv fn am_set_rhs(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> Option<u64> {
+    if !lint_set_operator(tokens[i]) { return .None }
+    if dialect != "generic" { return lint_set_rhs(tokens, i, end, dialect) }
+    if i == 0 || (am_operand_position(tokens, i) && tokens[i - 1].text != ",") { return .None }
     // EXCEPT can also introduce a wildcard column exclusion list.
     let next = i + 1
     if next < end && (tokens[next].word("ALL") || tokens[next].word("DISTINCT")) { next += 1 }
     if am_pair(tokens, next, end, "BY", "NAME") { next += 2 }
-    next < end && (tokens[next].word("TABLE") || tokens[next].word("VALUE") || am_query_start(tokens, next, end))
+    if next < end && (tokens[next].word("TABLE") || tokens[next].word("VALUE") ||
+        am_query_start(tokens, next, end, dialect)) { return .Some(next) }
+    .None
 }
 
-priv fn am_create_source(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+priv fn am_create_source(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
     let target = false
     for i in start + 1..end {
         if tokens[i].depth != tokens[start].depth { continue }
         if tokens[i].word("TABLE") || tokens[i].word("VIEW") { target = true }
-        if tokens[i].word("AS") && target && am_query_start(tokens, i + 1, end) { return i + 1 }
+        if tokens[i].word("AS") && target && am_query_start(tokens, i + 1, end, dialect) { return i + 1 }
         // MySQL and Oracle accept a SELECT without an intervening AS.
-        if target && tokens[i].word("SELECT") { return i }
+        if target && lint_select_keyword(tokens[i], dialect) { return i }
         if !target && (tokens[i].upper is "MACRO" | "FUNCTION" | "PROCEDURE" | "TRIGGER") { return end }
     }
     end
@@ -84,20 +161,30 @@ priv fn am_create_source(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
 
 priv fn am_statement(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
     let ctes: Map<str, AmWidth> = Map.new()
+    if doc.dialect != "generic" {
+        am_named_statement(doc, start, end, ctes, mut checks)
+        return
+    }
     let source = start
-    if doc.tokens[start].word("CREATE") {
-        source = am_create_source(doc.tokens, start, end)
+    let limit = end
+    if lint_embedded_query(doc, start, end) is .Some(body) {
+        source = body.start
+        limit = body.end
+    } else if doc.tokens[start].word("CREATE") {
+        source = am_create_source(doc.tokens, start, end, doc.dialect)
     } else if doc.tokens[start].word("INSERT") || doc.tokens[start].word("REPLACE") {
         let shape = am_insert(doc, start, end, ctes, AmScope {}, mut checks)
         checks.unknown_width = shape.result_set && shape.width.strict.is_none()
+        checks.wildcard = shape.stars.unknown
         return
-    } else if !am_query_start(doc.tokens, start, end) {
+    } else if !am_query_start(doc.tokens, start, end, doc.dialect) {
         if am_dml(doc.tokens[start]) { am_visit_dml(doc, start, end, ctes, AmScope {}, mut checks) }
         return
     }
-    if source >= end { return }
-    let shape = am_query(doc, source, end, ctes, AmScope {}, mut checks)
+    if source >= limit { return }
+    let shape = am_query(doc, source, limit, ctes, AmScope {}, mut checks)
     checks.unknown_width = shape.result_set && shape.width.strict.is_none()
+    checks.wildcard = shape.stars.unknown
     if shape.select_one && doc.tokens[start].word("WITH") {
         checks.unknown_width = am_unknown_cte_chain(doc.sql[doc.tokens[start].start..doc.tokens[end - 1].end])
     }
@@ -123,7 +210,7 @@ priv fn am_insert(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
             returning = i
             break
         }
-        if source == end && (doc.tokens[i].word("TABLE") || am_query_start(doc.tokens, i, end)) { source = i }
+        if source == end && (doc.tokens[i].word("TABLE") || am_query_start(doc.tokens, i, end, doc.dialect)) { source = i }
     }
     let visit = AmScope { clauses: false, refs: false, ..scope }
     am_expr_queries(doc, start + 1, std.num.min(source, returning), ctes, visit, mut checks)
@@ -200,100 +287,434 @@ priv fn am_skip_expression(tokens: Vec<Token>, start: u64, open: u64, close: u64
     tuple && am_item_end(tokens, open + 1, close) < close
 }
 
+// AM06 ignores entire window and aggregate order subtrees. Some
+// dialects use an ordinary ORDER BY inside a function, which does set
+// the reference style. Always visit the arguments in source order.
+priv fn am_function_queries(doc: LintInput, open: u64, close: u64, query: bool,
+    ctes: Map<str, AmWidth>, scope: AmScope, mut checks: AmChecks) -> bool {
+    let t = doc.tokens
+    if open == 0 || open + 1 >= close || !scope.refs || doc.dialect == "generic" ||
+        t[open].depth >= AM_MAX_DEPTH { return false }
+    if t[open - 1].word("OVER") || (open >= 2 && am_pair(t, open - 2, open, "WITHIN", "GROUP")) {
+        am_expr_queries(doc, open + 1, close, ctes, AmScope { refs: false, ..scope }, mut checks)
+        return true
+    }
+    if !am_argument_list(doc, open) { return false }
+    let order = close
+    if query {
+        // f((SELECT ...) ORDER BY ...) has a scalar argument followed
+        // by an aggregate order. f(SELECT ... ORDER BY ...) does not.
+        if t[open + 1].text != "(" { return false }
+        order = matching_paren(t, open + 1) + 1
+        if !am_pair(t, order, close, "ORDER", "BY") { return false }
+    } else {
+        for j in open + 1..close {
+            if t[j].depth != t[open].depth + 1 { continue }
+            // A later bare query can own the ordering. The ordinary
+            // argument walk also sees aggregate keys after a split.
+            if (t[j].word("SELECT") || doc.dialect == "duckdb" && t[j].word("FROM")) &&
+                st_argument_query_end(t, j, close, doc.dialect) > j { return false }
+            if am_pair(t, j, close, "ORDER", "BY") {
+                order = j
+                break
+            }
+        }
+        if order == close { return false }
+    }
+    am_expr_queries(doc, open + 1, order, ctes, scope, mut checks)
+    am_order_clause(doc, order, close, ctes, AmScope { refs: am_function_order(doc), ..scope }, mut checks)
+    true
+}
+
 priv fn am_expr_queries(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
     scope: AmScope, mut checks: AmChecks) {
-    let expr_scope = AmScope { distinct: false, unions: false, sets: false, ..scope }
+    let _ = am_expr_source(doc, start, end, ctes, scope, false, mut checks)
+}
+
+// Without any named tables the first nested SELECT supplies the
+// wildcard, even if that SELECT occurs inside a projection or predicate.
+// Reuse the expression walk so its own checks only run once.
+priv fn am_expr_source(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, capture: bool, mut checks: AmChecks) -> Option<AmWidth> {
+    if scope.flatten_with { return .None }
+    let input: Option<AmWidth> = .None
+    let expr_scope = if doc.dialect == "generic" || !scope.clauses {
+        AmScope { distinct: false, unions: false, sets: false, ..scope }
+    } else { AmScope { outermost: false, ..scope } }
     let i = start
+    let split = end
     while i + 1 < end {
-        if doc.tokens[i].text == "[" {
+        if split < end && doc.tokens[i].depth < doc.tokens[split].depth { split = end }
+        let after = st_argument_query_end(doc.tokens, i, end, doc.dialect)
+        if after > i {
+            let child = am_query(doc, i, after, ctes, expr_scope, mut checks)
+            if capture && input.is_none() {
+                input = .Some(child.source_width ?? am_bind(child.width, i, child.stars, mut checks))
+            }
+            if after < end && doc.tokens[after].text == "," && am_function_order(doc) { split = after }
+            i = after
+        } else if split < end && expr_scope.refs && doc.tokens[i].depth == doc.tokens[split].depth &&
+            am_pair(doc.tokens, i, end, "ORDER", "BY") && i + 2 < end {
+            // SQLite and Trino use an ordinary ORDER BY for an
+            // aggregate after a completed bare query argument.
+            let stop = am_order_end(doc, i + 2, end)
+            am_order_clause(doc, i, stop, ctes, expr_scope, mut checks)
+            i = stop
+        } else if doc.dialect == "generic" && doc.tokens[i].text == "[" {
             let brackets: u64 = 1
             i += 1
             while i < end && brackets != 0 {
-                if doc.tokens[i].text == "[" { brackets += 1 }
+                if doc.dialect == "generic" && doc.tokens[i].text == "[" { brackets += 1 }
                 if doc.tokens[i].text == "]" { brackets -= 1 }
                 i += 1
             }
         } else if doc.tokens[i].text == "(" {
             let close = matching_paren(doc.tokens, i)
             if close >= end { break }
-            if lint_query_argument(doc, i) || am_skip_expression(doc.tokens, start, i, close, end) {
+            if doc.dialect == "generic" && (lint_query_argument(doc, i) ||
+                am_skip_expression(doc.tokens, start, i, close, end)) {
                 i = close + 1
                 continue
             }
-            if !am_is_subquery(doc.tokens, i + 1, close) {
+            // Bare queries need their own list boundaries, including
+            // when they are the second or later argument of a call.
+            if i + 1 < close && st_argument_call(doc.tokens.view_of(), i, doc.dialect) &&
+                ((doc.tokens[i + 1].upper is "SELECT" | "WITH") ||
+                    doc.dialect == "duckdb" && doc.tokens[i + 1].word("FROM")) {
                 i += 1
                 continue
             }
-            let _ = am_query(doc, i + 1, close, ctes, expr_scope, mut checks)
+            let query = am_is_subquery(doc.tokens, i + 1, close, doc.dialect)
+            if am_function_queries(doc, i, close, query, ctes, expr_scope, mut checks) {
+                i = close + 1
+                continue
+            }
+            if !query { i += 1; continue }
+            let array = doc.dialect == "bigquery" && i > 0 && doc.tokens[i - 1].word("ARRAY")
+            let visit = AmScope { refs: expr_scope.refs && !array, ..expr_scope }
+            let child = am_query(doc, i + 1, close, ctes, visit, mut checks)
+            if capture && input.is_none() {
+                input = .Some(child.source_width ?? am_bind(child.width, i, child.stars, mut checks))
+            }
             i = close + 1
         } else {
             i += 1
         }
     }
+    input
 }
 
 priv fn am_query(doc: LintInput, start: u64, end: u64, outer: Map<str, AmWidth>,
-    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    scope: AmScope, mut checks: AmChecks, set_member: bool = false) -> AmShape {
     if start >= end || doc.tokens[start].depth >= AM_MAX_DEPTH { return AmShape {} }
     if !doc.tokens[start].word("WITH") {
-        return am_body(doc, start, end, outer, scope, mut checks)
+        return am_body(doc, start, end, outer, scope, mut checks, set_member)
     }
 
-    let ctes = outer.clone()
-    let (body, declarations) = query_with_ranges(doc.tokens, start, end, doc.dialect)
-    for cte in declarations {
-        let name = upper(unquote(doc.tokens[cte.name].text))
-        let declared = am_list_len(doc.tokens, cte.columns.start, cte.columns.end)
-        // A recursive CTE shadows an outer binding even before it has a width.
-        ctes.insert(name.clone(), AmWidth {})
-        let inner = am_query(doc, cte.query.start, cte.query.end, ctes, AmScope { sets: false, ..scope }, mut checks)
-        ctes.insert(move name, if declared > 0 { am_known_width(declared) } else { inner.width })
+    let (body, declarations) = query_with_ranges(doc.tokens, start, end, doc.dialect, true)
+    let local = scope
+    if doc.dialect != "generic" {
+        local.owned_sets = true
+        local.with_body = .Some(body)
     }
-    am_body(doc, body, end, ctes, scope, mut checks)
+    if scope.flatten_with && set_member { return am_body(doc, body, end, outer, local, mut checks) }
+    let ctes = outer.clone()
+    let before = checks.cte_sets.len()
+    // A bare set expression collects every SELECT in its operands up to
+    // the next SELECT boundary. A WITH root skips the declarations.
+    let collect = set_member && scope.with_body.is_none()
+    let collected: Vec<AmShape> = []
+    let source_width: Option<AmWidth> = .None
+    let span = Span { start: doc.tokens[start].start, end: doc.tokens[end - 1].end }
+    if doc.dialect != "generic" {
+        // A WITH declares a complete namespace. Associate every name
+        // with its definition before visiting any of their projections.
+        for cte in declarations {
+            let name = st_key(doc.tokens[cte.name])
+            let width = am_binding(cte.name, start)
+            let parent = outer.lookup(name) ?? AmWidth {}
+            if parent.binding != std.u64.MAX { checks.shadowed.insert(cte.name, parent.binding) }
+            if set_member {
+                width.strict = parent.strict
+                width.strict_binding = parent.strict_binding
+            }
+            ctes.insert(move name, width)
+        }
+    }
+    for cte in declarations {
+        let generic = doc.dialect == "generic"
+        if generic { ctes.insert(st_key(doc.tokens[cte.name]), AmWidth {}) }
+        let inner = am_query(doc, cte.query.start, cte.query.end, ctes,
+            AmScope { outermost: false, with_body: .None, cte_body: .Some(cte.query.start),
+                sets: scope.sets && !generic, ..local }, mut checks)
+        if generic {
+            let declared = am_list_len(doc.tokens, cte.columns.start, cte.columns.end)
+            let width = if declared > 0 { am_known_width(declared) } else { inner.width }
+            ctes.insert(st_key(doc.tokens[cte.name]), width)
+        } else {
+            let width = am_bind(inner.width, cte.name, inner.stars, mut checks, start)
+            // A derived WITH exposes its first selectable as a source.
+            // A CTE reference uses the actual output SELECT instead.
+            if source_width.is_none() {
+                source_width = .Some(AmWidth { visible_before: start, ..(inner.source_width ?? width) })
+            }
+        }
+        if collect { collected.push(move inner) }
+    }
+    let result = am_body(doc, body, end, ctes, local, mut checks)
+    if source_width.is_some() { result.source_width = source_width }
+    // AM07 resolves all set expressions under the nearest WITH from
+    // that compound statement's output SELECTs. Nested WITH scopes drain
+    // their own pending anchors before returning to this one.
+    if result.members.mismatch && result.members.width.is_some() && result.members.first_cte >= start {
+        for i in before..checks.cte_sets.len() { checks.set_mismatches.push(checks.cte_sets[i]) }
+    }
+    checks.cte_sets.truncate(before)
+    // Finish local checks before forwarding the visible SELECTs to the
+    // outer set expression. Never use a private CTE binding there.
+    if set_member {
+        let body_width = am_members(result, checks)
+        let declarations_width = AmSetStats {}
+        let stars = AmStars {}
+        for inner in collected {
+            if !declarations_width.present && inner.result_set {
+                // This SELECT is also the first selectable when the
+                // enclosing set is itself used as a wildcard source.
+                result.width.first = inner.width.first
+                result.width.first_cte = inner.width.first_cte
+                stars.first = inner.stars.first.clone()
+                result.result_set = true
+            }
+            declarations_width = am_merge_stats(declarations_width, am_members(inner, checks), false, span, mut checks)
+            am_append_stars(mut stars, inner.stars)
+        }
+        result.members = am_merge_stats(declarations_width, body_width, false, span, mut checks)
+        if result.members.first_cte != std.u64.MAX {
+            // The nearest WITH checks its own sets with the local CTE
+            // widths. Only a wildcard that may refer to a shadowed name
+            // needs a second width calculation in the enclosing scope.
+            if scope.with_body.is_some() && !outer.is_empty() {
+                let flat = AmScope { with_body: .Some(body), flatten_with: true, clauses: false,
+                    refs: false, distinct: false, unions: false, join_visits: 0 }
+                let discarded = AmChecks { join_mode: "", reference_style: "",
+                    bindings: checks.bindings.clone(), shadowed: checks.shadowed.clone() }
+                let visible = am_body(doc, body, end, outer, flat, mut discarded)
+                result.members = am_members(visible, discarded)
+            } else { result.members.width = .None }
+        }
+        if collect {
+            if stars.unknown.is_some() { result.width.strict = .None }
+            else if stars.terminal { result.width.strict = .Some(0) }
+            if !declarations_width.present { stars.first = result.stars.first.clone() }
+            am_append_stars(mut stars, result.stars)
+            result.stars = move stars
+        }
+    }
+    move result
 }
 
 priv fn am_body(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
-    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    scope: AmScope, mut checks: AmChecks, set_member: bool = false, set_tail: bool = false) -> AmShape {
     if start >= end { return AmShape {} }
     if am_dml(doc.tokens[start]) {
+        if doc.dialect != "generic" {
+            let nested = am_command_queries(doc, start, end, ctes, scope, false, mut checks)
+            // DML can be the body of a CTE. RETURNING is not a SELECT
+            // projection, even when its expression list includes a star.
+            nested.width = am_known_width(0)
+            nested.result_set = false
+            return move nested
+        }
         am_visit_dml(doc, start, end, ctes, scope, mut checks)
         return AmShape { result_set: false }
     }
     let order = end
     let tail = end
-    let limited = false
+    let pipe = end
+    let anchor = end
+    let suffix_end = start
+    let from = doc.tokens[start].word("FROM")
+    let rows = end
+    let after_name = start
+    let duck_from = end
+    let generic = doc.dialect == "generic"
     let depth = doc.tokens[start].depth
     // parse_as_table consumes three tokens after TABLE when looking for
     // schema.name, even when the source has only an unqualified name.
-    let clauses = if doc.tokens[start].word("TABLE") { std.num.min(start + 4, end) } else { start + 1 }
+    let clauses = if generic && doc.tokens[start].word("TABLE") { std.num.min(start + 4, end) } else { start + 1 }
     for i in clauses..end {
-        if doc.tokens[i].depth != depth { continue }
+        if i < suffix_end || doc.tokens[i].depth != depth { continue }
+        if doc.tokens[i].word("FROM") { from = true }
+        if from && doc.tokens[i].word("VALUES") && (doc.tokens[i - 1].upper is "FROM" | "JOIN" | ",") {
+            rows = i
+            // The outer alias of a row list can itself be a keyword.
+            // A following ORDER or LIMIT still starts a new clause.
+            if am_values_standalone(doc.dialect) && al_factor(doc.tokens, i, end, doc.dialect) is .Some(source) &&
+                source.row_label && source.alias.is_some() { after_name = source.next }
+        }
+        suffix_end = am_source_suffix_end(doc, i, end, from)
+        if i < suffix_end {
+            // The final operand may itself be called QUALIFY. It
+            // cannot consume a following ORDER BY or LIMIT.
+            after_name = suffix_end
+            continue
+        }
+        if doc.dialect == "clickhouse" && doc.tokens[i].word("SAMPLE") && !am_operand_position(doc.tokens, i) {
+            // SAMPLE's optional OFFSET describes a sampling interval.
+            let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i }
+            if (try val_table_sample(mut p)).is_ok() { suffix_end = p.i }
+            continue
+        }
+        if doc.dialect == "clickhouse" && lint_set_rhs(doc.tokens, i, end, doc.dialect).is_some() {
+            // An unbracketed LIMIT or ORDER BY can precede the next arm.
+            // It belongs to the set expression, not a SELECT child.
+            if scope.clauses && order + 2 < tail { am_order_clause(doc, order, tail, ctes, scope, mut checks) }
+            order = end
+            tail = end
+            anchor = end
+            continue
+        }
         if doc.tokens[i].text == "|>" || (doc.tokens[i].text == "|" && i + 1 < end && doc.tokens[i + 1].text == ">") {
             tail = std.num.min(tail, i)
+            pipe = i
             break
         }
-        if am_operand_position(doc.tokens, i) { continue }
-        if am_pair(doc.tokens, i, end, "ORDER", "BY") {
+        if (doc.tokens[start].upper is "SELECT" | "FROM") && am_duck_from(doc.tokens, i, end, doc.dialect) {
+            if doc.tokens[i].upper is "QUALIFY" | "WHERE" | "HAVING" {
+                suffix_end = am_duck_argument_end(doc.tokens, i + 1, end, doc.dialect)
+                if suffix_end < end { continue }
+            }
+            tail = std.num.min(tail, i)
+            duck_from = i + 1
+            if doc.tokens[i].word("LIMIT") || anchor == end && doc.tokens[i].word("OFFSET") { anchor = i }
+            break
+        }
+        if am_tail_name(doc.tokens, i, end, doc.dialect) && i != after_name {
+            after_name = i + 1
+            continue
+        }
+        if i != after_name && am_operand_position(doc.tokens, i) && !(doc.dialect == "duckdb" && doc.tokens[i - 1].text == "%") &&
+            !((doc.tokens[i - 1].upper is "NOT" | "BETWEEN") &&
+                st_mysql_item_word(doc.tokens, start, i - 1, end, doc.dialect)) { continue }
+        if doc.tokens[i].word("RETURNING") && st_mysql_item_word(doc.tokens, start, i, end, doc.dialect) { continue }
+        // In SQLite OFFSET requires LIMIT. An alias and its column
+        // list can otherwise look like a parenthesized row count.
+        if doc.dialect == "sqlite" && doc.tokens[i].word("OFFSET") && anchor == end { continue }
+        // Snowflake permits paging keywords as aliases, including before
+        // an ASOF join's MATCH_CONDITION.
+        if doc.dialect == "snowflake" && (doc.tokens[i].upper is "LIMIT" | "OFFSET" | "FETCH") {
+            let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i, lint_extensions: true }
+            if !val_snow_reserved(p, true) &&
+                !(val_take(mut p, "OFFSET") && (try val_lint_offset_rows(mut p)).is_ok()) { continue }
+        }
+        if am_order_start(doc, i, end) < end {
             order = i
         } else if i + 1 < end && (doc.tokens[i].word("LIMIT") || doc.tokens[i].word("OFFSET")) {
             tail = std.num.min(tail, i)
-            if doc.tokens[i].word("OFFSET") || !doc.tokens[i + 1].word("ALL") { limited = true }
-        } else if doc.tokens[i].word("FETCH") || doc.tokens[i].word("RETURNING") ||
+            if generic {
+                if doc.tokens[i].word("OFFSET") || !doc.tokens[i + 1].word("ALL") { anchor = tail }
+            } else if dialect_family(doc.dialect) != "mssql" {
+                // LIMIT is the primary anchor even in OFFSET ... LIMIT.
+                if anchor == end || doc.tokens[anchor].word("OFFSET") { anchor = i }
+            }
+        } else if doc.tokens[i].word("FETCH") {
+            if doc.dialect == "snowflake" {
+                // OFFSET n FETCH ... is one LIMIT clause. OFFSET n ROWS
+                // instead stands alone, and only the abbreviated FETCH
+                // form is itself a LIMIT in that case.
+                let combined = anchor < i && doc.tokens[anchor].word("OFFSET") &&
+                    !(doc.tokens[i - 1].upper is "ROW" | "ROWS")
+                let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: i + 1,
+                    lint_extensions: true }
+                if !combined && (try val_lint_fetch(mut p)).is_err() { anchor = i }
+            }
+            tail = std.num.min(tail, i)
+            break
+        } else if lint_query_option(doc.tokens, i, end, doc.dialect) || doc.tokens[i].word("RETURNING") ||
             (doc.tokens[i].word("FOR") && !am_pair(doc.tokens, i, end, "FOR", "SYSTEM_TIME")) ||
             am_pair(doc.tokens, i, end, "ON", "CONFLICT") {
             tail = std.num.min(tail, i)
             break
         }
     }
-    let shape = am_set_body(doc, start, std.num.min(order, tail), ctes, scope, mut checks)
+    let body_end = std.num.min(order, tail)
+    let rows_tail: Option<Span> = .None
+    if rows < body_end && body_end < pipe && (doc.tokens[body_end].upper is "ORDER" | "LIMIT") &&
+        am_values_tail(doc.tokens, rows, body_end, doc.dialect) {
+        rows_tail = .Some(Span { start: rows, end: pipe })
+        anchor = end
+    }
+    let (shape, set_query) = am_set_body(doc, start, body_end, pipe, duck_from, ctes, scope,
+        set_member, rows_tail, mut checks)
     if scope.clauses {
         if order + 2 < tail {
-            am_order_clause(doc, order + 2, tail, scope.refs, mut checks)
-        } else if limited {
-            checks.unordered_limits += 1
+            am_order_clause(doc, order, tail, ctes, scope, mut checks)
+        } else if anchor < end && !set_tail && (generic || (!set_query && (lint_select_keyword(doc.tokens[start], doc.dialect) ||
+            doc.tokens[start].word("FROM")))) {
+            // AM09 belongs to a SELECT. A LIMIT on a complete UNION is
+            // outside its operands, whose own limits are checked separately.
+            if duck_from < end { checks.unordered_limits.push(st_span(doc.tokens, anchor, end)) }
+            else { checks.unordered_limits.push(am_limit_span(doc, anchor, pipe)) }
         }
     }
+    if duck_from < end && !set_query {
+        let child = am_duck_child(doc, duck_from, end, ctes, scope, set_tail, mut checks)
+        let _ = am_bind(child.width, duck_from, child.stars, mut checks)
+    }
+    if pipe < end && doc.dialect == "bigquery" {
+        am_pipe_queries(doc, pipe, end, ctes, scope, set_member || scope.with_body == .Some(start),
+            scope.cte_body == .Some(start), mut shape, mut checks)
+    }
     move shape
+}
+
+// Bare SELECTs are not bracketed. Bound their recursion independently
+// of the token depth used by the ordinary subquery walk.
+priv fn am_duck_child(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, set_tail: bool, mut checks: AmChecks) -> AmShape {
+    if scope.nesting >= AM_MAX_DEPTH { return AmShape {} }
+    let inner = AmScope { outermost: false, nesting: scope.nesting + 1, ..scope }
+    let stop = am_duck_argument_end(doc.tokens, start, end, doc.dialect)
+    am_body(doc, start, stop, ctes, inner, mut checks, false, set_tail)
+}
+
+// A count after the last unbracketed set operand belongs to the set.
+// Its SELECT is a sibling of the operands. A WHERE, HAVING or QUALIFY
+// query instead supplies a possible wildcard source of that operand.
+priv fn am_duck_set_count(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if t[start - 1].upper is "LIMIT" | "OFFSET" { return start }
+    for i in start + 1..end {
+        if t[i].depth == t[start].depth && (t[i].upper is "LIMIT" | "OFFSET") &&
+            am_duck_from(t, i, end, dialect) { return i + 1 }
+    }
+    end
+}
+
+// FETCH, locking clauses and ClickHouse settings are siblings of LIMIT
+// or OFFSET. Keep them outside AM09's diagnostic range.
+priv fn am_limit_span(doc: LintInput, anchor: u64, end: u64) -> Span {
+    let stop = end
+    if doc.dialect != "generic" {
+        let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: anchor + 1,
+            lint_extensions: true }
+        let limit = doc.tokens[anchor].word("LIMIT")
+        let parsed = if limit && doc.dialect == "clickhouse" {
+            // A per-group limit includes its BY expressions. A second
+            // limit on the final result is a separate clause.
+            (try val_click_limit(mut p, true)).is_ok()
+        } else if limit && doc.dialect == "sqlite" {
+            (try val_sqlite_limit(mut p)).is_ok()
+        } else if doc.dialect == "snowflake" && doc.tokens[anchor].word("OFFSET") &&
+            (try val_lint_offset_rows(mut p)).is_ok() {
+            true
+        } else if doc.dialect == "snowflake" {
+            p.i = anchor
+            (try val_snow_paging(mut p, false)).is_ok()
+        } else if limit { (try val_query_limit(mut p, false)).is_ok() }
+            else { (try val_offset(mut p)).is_ok() }
+        if parsed && p.i > anchor + 1 { stop = p.i }
+    }
+    Span { start: doc.tokens[anchor].start, end: doc.tokens[stop - 1].end }
 }
 
 // AM07 checks every set-operation node with fully resolved leaves. Reducing
@@ -304,69 +725,177 @@ priv struct AmSetStats {
     present: bool = false
     width: Option<u64> = .None
     mismatch: bool = false
+    first_cte: u64 = std.u64.MAX
 }
 
-priv fn am_merge_stats(left: AmSetStats, right: AmSetStats, mut checks: AmChecks) -> AmSetStats {
+priv fn am_members(shape: AmShape, checks: AmChecks) -> AmSetStats {
+    if shape.members.present { return shape.members }
+    let width = am_first_width(shape, checks)
+    AmSetStats { present: shape.result_set, width: width.first, first_cte: width.first_cte }
+}
+
+priv fn am_merge_stats(left: AmSetStats, right: AmSetStats, generic: bool, span: Span,
+                      mut checks: AmChecks) -> AmSetStats {
     if !left.present { return right }
-    if left.width.is_none() || right.width.is_none() { return AmSetStats { present: true } }
+    if !right.present { return left }
+    let first_cte = std.num.min(left.first_cte, right.first_cte)
+    if left.width.is_none() || right.width.is_none() { return AmSetStats { present: true, first_cte } }
     let mismatch = left.mismatch || right.mismatch || left.width != right.width
-    if mismatch { checks.set_mismatches += 1 }
-    AmSetStats { mismatch, ..left }
+    if generic && mismatch { checks.set_mismatches.push(span) }
+    AmSetStats { mismatch, first_cte, ..left }
 }
 
-priv fn am_set_body(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
-    scope: AmScope, mut checks: AmChecks) -> AmShape {
+priv fn am_set_body(doc: LintInput, start: u64, end: u64, query_end: u64, duck_from: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, set_member: bool, rows_tail: Option<Span>, mut checks: AmChecks) -> (AmShape, bool) {
     let result = AmShape {}
+    let set_query = false
+    let stop_at = if doc.dialect == "generic" { end } else { query_end }
+    let span = Span { start: doc.tokens[start].start, end: doc.tokens[stop_at - 1].end }
     let chain = AmSetStats {}
     let run = AmSetStats {}
+    let count = query_end
     let i = start
     while i < end {
         let stop = i + 1
+        // In FROM VALUES (1) minus SELECT ... the name belongs to
+        // VALUES. A real MINUS starts after the leading source list.
+        if doc.dialect == "duckdb" && doc.tokens[i].word("FROM") {
+            stop = st_leading_end(doc.tokens, i, end, doc.dialect, doc.sql) ?? stop
+        }
+        let rhs = end
+        let qualify = false
         while stop < end {
-            if doc.tokens[stop].depth == doc.tokens[start].depth && am_set_operator(doc.tokens, stop, end) { break }
+            if doc.tokens[stop].depth == doc.tokens[start].depth &&
+                (doc.tokens[stop].upper is "QUALIFY" | "WHERE" | "HAVING") &&
+                am_duck_from(doc.tokens, stop, end, doc.dialect) { qualify = true }
+            if doc.tokens[stop].depth == doc.tokens[start].depth &&
+                am_set_rhs(doc.tokens, stop, end, doc.dialect) is .Some(next) {
+                rhs = next
+                break
+            }
             stop += 1
         }
-        let shape = am_branch(doc, i, stop, ctes, scope, mut checks)
-        if scope.sets {
-            let leaf = AmSetStats { width: shape.width.first, present: true }
-            run = am_merge_stats(run, leaf, mut checks)
+        let expression: Option<u64> = if stop == end && duck_from < query_end &&
+            (!set_query || !(doc.tokens[duck_from - 1].upper is "LIMIT" | "OFFSET")) { .Some(duck_from) } else { .None }
+        // Isolate the argument on the left before computing the set's
+        // widths. It may itself supply the source of an outer wildcard.
+        let shape = if qualify && stop < end { am_body(doc, i, stop, ctes, scope, mut checks, true) }
+            else { am_branch(doc, i, stop, ctes, scope, set_member || set_query || stop < end,
+                expression, rows_tail, mut checks) }
+        if set_query && stop == end && duck_from < query_end {
+            count = am_duck_set_count(doc.tokens, duck_from, query_end, doc.dialect)
+            if count > duck_from {
+                // Register this child before resolving the wildcard
+                // width for the final operand.
+                let limit = if count < query_end { count - 1 } else { query_end }
+                let child = am_duck_child(doc, duck_from, limit, ctes, scope, true, mut checks)
+                let _ = am_bind(child.width, duck_from, child.stars, mut checks)
+            }
+        }
+        if scope.sets && (set_query || stop < end) && (doc.dialect == "generic" || shape.result_set) {
+            let leaf = if doc.dialect == "generic" { AmSetStats { width: shape.width.first, present: true } }
+                else { am_members(shape, checks) }
+            run = am_merge_stats(run, leaf, doc.dialect == "generic", span, mut checks)
             if stop == end || !doc.tokens[stop].word("INTERSECT") {
-                chain = am_merge_stats(chain, run, mut checks)
+                chain = am_merge_stats(chain, run, doc.dialect == "generic", span, mut checks)
                 run = AmSetStats {}
             }
         }
-        if i == start {
+        // SQLFluff's set-expression query exposes only SELECTs. Values
+        // and TABLE operands do not contribute the width of the first
+        // selectable and cannot make a resolved SELECT ambiguous.
+        if i == start || (doc.dialect != "generic" && !result.result_set && shape.result_set) {
             result = move shape
-        } else if scope.strict && shape.width.strict.is_none() {
-            result.width.strict = .None
+        } else if scope.strict && (doc.dialect == "generic" || shape.result_set) && !result.stars.terminal {
+            if shape.width.strict.is_none() { result.width.strict = .None }
+            am_append_stars(mut result.stars, shape.stars)
         }
         if stop == end { break }
+        set_query = true
         result.select_one = false
         i = stop + 1
         let quantified = i < end && (doc.tokens[i].word("ALL") || doc.tokens[i].word("DISTINCT"))
-        if scope.unions && doc.tokens[stop].word("UNION") { checks.unions.push(!quantified) }
-        if quantified { i += 1 }
-        if am_pair(doc.tokens, i, end, "BY", "NAME") { i += 2 }
+        if scope.unions && !quantified && doc.tokens[stop].word("UNION") {
+            checks.unions.push(stop)
+        }
+        i = rhs
     }
-    move result
+    if count < query_end {
+        let child = am_duck_child(doc, count, query_end, ctes, scope, false, mut checks)
+        if scope.sets { chain = am_merge_stats(chain, am_members(child, checks), false, span, mut checks) }
+        if scope.strict && !result.stars.terminal {
+            if child.width.strict.is_none() { result.width.strict = .None }
+            am_append_stars(mut result.stars, child.stars)
+        }
+    }
+    // SQLFluff checks the complete set expression once. A later unresolved
+    // wildcard makes the width of the whole chain unknown.
+    if doc.dialect != "generic" && set_query {
+        result.members = chain
+        result.source_width = .None
+        if !result.result_set { result.width = AmWidth { strict: .Some(0) } }
+        if scope.owned_sets { checks.cte_sets.push(span) }
+        else if chain.mismatch && chain.width.is_some() { checks.set_mismatches.push(span) }
+    }
+    (move result, set_query)
 }
 
 priv fn am_branch(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
-    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    scope: AmScope, set_member: bool, expression: Option<u64>, rows_tail: Option<Span>, mut checks: AmChecks) -> AmShape {
     if doc.tokens[start].text == "(" {
         let close = std.num.min(matching_paren(doc.tokens, start), end)
-        let shape = am_query(doc, start + 1, close, ctes, scope, mut checks)
+        let first = start + 1
+        let member = set_member && doc.dialect != "generic"
+        while member && first + 1 < close && doc.tokens[first].text == "(" &&
+            doc.tokens[first].depth < AM_MAX_DEPTH && matching_paren(doc.tokens, first) == close - 1 {
+            first += 1
+            close -= 1
+        }
+        let inner = scope
+        if scope.with_body == .Some(start) { inner.with_body = .Some(first) }
+        let shape = am_query(doc, first, close, ctes, inner, mut checks, member)
         shape.select_one = false
         return move shape
     }
     if doc.tokens[start].word("VALUES") || doc.tokens[start].word("VALUE") {
+        // A VALUES source has no SELECT targets. It has a known shape
+        // for AM04 but isn't itself an operand counted by AM07.
+        if doc.dialect != "generic" {
+            // In a set or WITH, the SELECTs nested inside row expressions
+            // are visible to the same walk that skips the row list.
+            let member = set_member || scope.with_body == .Some(start)
+            let nested = am_command_queries(doc, start + 1, end, ctes, scope, scope.outermost && !member, mut checks, member)
+            if member && nested.result_set { return move nested }
+            return AmShape { width: am_known_width(0), result_set: false }
+        }
         let i = start + 1
         if i < end && doc.tokens[i].word("ROW") { i += 1 }
         let close = matching_paren(doc.tokens, i)
         if close < end { return AmShape { width: am_known_width(am_list_len(doc.tokens, i + 1, close)) } }
     }
-    if doc.tokens[start].word("SELECT") || doc.tokens[start].word("FROM") {
-        return am_select(doc, start, end, ctes, scope, mut checks)
+    if doc.dialect != "generic" && doc.tokens[start].word("TABLE") && start + 1 < end {
+        let at = if doc.tokens[start + 1].word("ONLY") { start + 2 } else { start + 1 }
+        let width = if at < end && qualified_end(doc.tokens, at) == at + 1 {
+            ctes.lookup(upper(doc.tokens[at].text)) ?? AmWidth {}
+        } else { AmWidth {} }
+        return AmShape { result_set: false, source_width: .Some(width) }
+    }
+    // A BigQuery FROM clause has no SELECT of its own. Its child
+    // queries are independent roots unless a WITH or set owns them.
+    // A CTE lookup uses the first selectable in the definition.
+    if doc.dialect == "bigquery" && doc.tokens[start].word("FROM") {
+        let member = set_member || scope.with_body == .Some(start)
+        let cte = scope.cte_body == .Some(start)
+        if scope.outermost || member || cte {
+            am_command_joins(doc, Span { start: start + 1, end }, mut checks)
+            let shape = am_command_queries(doc, start + 1, end, ctes, scope, scope.outermost && !member,
+                mut checks, member, cte)
+            if !shape.result_set { shape.width = AmWidth {} }
+            return move shape
+        }
+    }
+    if lint_select_keyword(doc.tokens[start], doc.dialect) || doc.tokens[start].word("FROM") {
+        return am_select(doc, start, end, ctes, scope, expression, rows_tail, mut checks)
     }
     AmShape { result_set: false }
 }

@@ -1,0 +1,57 @@
+namespace flowscope
+
+priv fn val_mssql_optional_password(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ENCRYPTION") {
+        val_need(mut p, "BY")?
+        val_mssql_password_literal(mut p)?
+    }
+}
+
+// A certificate can include private key options only with a file
+// source. A key created from the same file has a separate clause.
+priv fn val_mssql_certificate_source(mut p: ValParser, certificate: bool) fails { ValError } {
+    if val_take(mut p, "ASSEMBLY") { val_mssql_source_ident(mut p)?; return }
+    let _ = val_take(mut p, "EXECUTABLE")
+    val_mssql_file_literal(mut p)?
+    if certificate && val_take(mut p, "WITH") { val_mssql_private_key(mut p)? }
+}
+
+priv fn val_mssql_certificate_activity(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ACTIVE")?
+    val_need(mut p, "FOR")?
+    val_need(mut p, "BEGIN_DIALOG")?
+    val_need(mut p, "=")?
+    val_mssql_ddl_switch(mut p)?
+}
+
+priv fn val_mssql_create_certificate(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FROM") { val_mssql_certificate_source(mut p, true)? }
+    else {
+        val_mssql_optional_password(mut p)?
+        val_need(mut p, "WITH")?
+        let seen = Set.new<str>()
+        loop {
+            if !(val_key(p) is "SUBJECT" | "START_DATE" | "EXPIRY_DATE") { fail val_expected(p, "a certificate option") }
+            let _ = val_mssql_setting(mut p, mut seen)?
+            val_mssql_text(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_matches(p, "ACTIVE") { val_mssql_certificate_activity(mut p)? }
+}
+
+priv fn val_mssql_alter_certificate(mut p: ValParser, certificate: bool) fails { ValError } {
+    if val_take(mut p, "REMOVE") {
+        if !val_pair(mut p, "PRIVATE", "KEY") {
+            val_need(mut p, "ATTESTED")?
+            val_need(mut p, "OPTION")?
+        }
+    } else if val_take(mut p, "ATTESTED") {
+        val_need(mut p, "BY")?
+        val_mssql_text(mut p)?
+    } else {
+        val_need(mut p, "WITH")?
+        if certificate && val_matches(p, "ACTIVE") { val_mssql_certificate_activity(mut p)? }
+        else { val_mssql_private_key(mut p, certificate)? }
+    }
+}

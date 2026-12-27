@@ -103,6 +103,8 @@ test "JJ01 reports comment tags, unpaired delimiters and unsupported interiors w
     assert jj_test_issues("SELECT '{#bad#}", "generic").is_empty()
     assert jj_test_issues("SELECT {#bad#}", "mssql").is_empty()
     assert jj_test_issues("SELECT {#bad#}", "ansi")[0].span == .Some(Span { start: 7, end: 9 })
+    assert jj_test_issues("SELECT {# bad#}", "ansi")[0].span == .Some(Span { start: 13, end: 15 })
+    assert jj_test_issues("SELECT {# okay #}", "ansi").is_empty()
 }
 
 test "JJ01 respects dialect-specific token boundaries before falling back to edits" {
@@ -116,12 +118,14 @@ test "JJ01 respects dialect-specific token boundaries before falling back to edi
 }
 
 test "JJ01 uses the full tag span when later tokens invalidate the document" {
-    for sql in ["SELECT '{{bad}}', ._x", "SELECT '{{bad}}', x |> y", "SELECT '{{bad}}', x <- y"] {
+    for sql in ["SELECT '{{bad}}', ._x", "SELECT '{{bad}}', x |> y", "SELECT '{{bad}}', x |& y"] {
         let issues = jj_test_issues(sql, "postgres")
         assert issues[0].span == .Some(Span { start: 8, end: 15 })
     }
-    let valid = jj_test_issues("SELECT '{{bad}}', t._x", "postgres")
-    assert valid[0].span == .Some(Span { start: 8, end: 10 })
+    for sql in ["SELECT '{{bad}}', t._x", "SELECT '{{bad}}', x <- y"] {
+        let valid = jj_test_issues(sql, "postgres")
+        assert valid[0].span == .Some(Span { start: 8, end: 10 })
+    }
 }
 
 test "JJ01 uses comment-relative token positions for MySQL executable comments" {
@@ -176,4 +180,57 @@ test "JJ01 skips projected endpoints beyond a line and resumes at the next line"
     assert spaces[0].span == .Some(Span { start: 7, end: 12 })
     let crlf = jj_projected("SELECT {{1}};\r\nSELECT 2;", "SELECT 1;\r\nSELECT 2;")
     assert crlf[0].span == .Some(Span { start: 10, end: 12 })
+}
+
+test "JJ01 fallback preserves unary signs inside SQL strings even during unsafe fixes" {
+    let config = fix_config(["LINT_JJ_001"])
+    let options = FixOptions { include_unsafe: true }
+    for (sql, expected) in [
+        ("SELECT '{{ -1 }}'", "SELECT '{{ -1 }}'"),
+        ("SELECT '{{ -1}}'", "SELECT '{{ -1 }}'"),
+        ("SELECT '{{ +foo}}'", "SELECT '{{ +foo }}'"),
+        ("SELECT '{{  -x-}}'", "SELECT '{{ -x -}}'"),
+        ("SELECT '{{- -1}}'", "SELECT '{{- -1 }}'"),
+    ] {
+        assert fix_sql(sql, "ansi", config, options).sql == expected
+        assert lint_source(expected, "ansi", config, .None).is_empty()
+    }
+}
+
+test "JJ01 in SQL strings preserves quoted delimiters, multiline padding and raw text" {
+    let config = fix_config(["LINT_JJ_001"])
+    let options = FixOptions { include_unsafe: true }
+    for (sql, expected) in [
+        (r#"SELECT '{{"}}"}}'"#, r#"SELECT '{{ "}}" }}'"#),
+        (r#"SELECT '{{"{{"}}'"#, r#"SELECT '{{ "{{" }}'"#),
+        ("SELECT '{%raw%}{{bad}}{%endraw%}'", "SELECT '{% raw %}{{bad}}{% endraw %}'"),
+        ("SELECT '{# {{bad}} #}'", "SELECT '{# {{bad}} #}'"),
+        ("SELECT '{{\n   1\n}}'", "SELECT '{{\n   1\n}}'"),
+        ("SELECT '{{1\n}}'", "SELECT '{{ 1\n}}'"),
+    ] {
+        assert !fix_sql(sql, "ansi", config, FixOptions {}).changed
+        assert fix_sql(sql, "ansi", config, options).sql == expected
+        assert lint_source(expected, "ansi", config, .None).is_empty()
+    }
+}
+
+test "automatic JJ01 preserves nested JSON and PostgreSQL arrays alongside real Jinja tags" {
+    let config = fix_config(["LINT_JJ_001"])
+    let opts = FixOptions { include_unsafe: true }
+    for (dialect, literal) in [
+        ("duckdb", r#"'{"a":{"b":"foo"}}'::json->'a'"#),
+        ("postgres", r#"'{"a":{"b":"foo"}}'::json->'a'"#),
+        ("mssql", r#"JSON_QUERY('{"data":{"items":[1,2,3]}}', '$.data.items')"#),
+        ("postgres", "'{{1,2}}'::int[]"),
+        ("postgres", "'{{1,2},{3,4}}'::int[]"),
+        ("postgres", "'[1:1][-2:-1][3:5]={{{1,2,3},{4,5,6}}}'::int[]"),
+    ] {
+        let prefix = "SELECT $literal"
+        assert lint_source(prefix, dialect, config, .None).is_empty()
+        assert !fix_sql(prefix, dialect, config, opts).changed
+        let sql = "$prefix, '{{tag}}'"
+        let found = lint_source(sql, dialect, config, .None)
+        assert found.len() == 1 && found[0].span is .Some(span) && span.start == sql.find("{{tag}}")?
+        assert fix_sql(sql, dialect, config, opts).sql == "$prefix, '{{ tag }}'"
+    }
 }

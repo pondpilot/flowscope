@@ -1,0 +1,133 @@
+namespace flowscope
+
+// Unity Catalog principals are bare names or backtick-quoted names.
+// String values belong to PROPERTIES and OPTIONS, not OWNER TO.
+priv fn val_databricks_principal(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !(val_kind(p, "quoted") && p.t[p.i].text.starts_with("`")) {
+        fail val_expected(p, "principal")
+    }
+    val_ident(mut p)?
+}
+
+priv fn val_databricks_members(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "USER") && !val_take(mut p, "GROUP") { fail val_expected(p, "USER or GROUP") }
+    val_ddl_name_list(mut p)?
+}
+
+priv fn val_databricks_connection(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        // Connection values can be expressions such as secret('scope', 'key').
+        // A bare identifier is a missing option value, not a function call.
+        if !val_take_value(mut p) {
+            if !val_ident_at(p) { fail val_expected(p, "literal or function call") }
+            val_name(mut p)?
+            val_arguments(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_databricks_recipient(mut p: ValParser, unset: bool) fails { ValError } {
+    val_need(mut p, "PROPERTIES")?
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if !unset {
+            let _ = val_take(mut p, "=")
+            val_ddl_quoted(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// A share can give a table, view or model a different name. History
+// and partition filters belong to tables, including the omitted TABLE form.
+priv fn val_databricks_share(mut p: ValParser) fails { ValError } {
+    let remove = val_take(mut p, "REMOVE")
+    if !remove && !val_take(mut p, "ADD") && !val_take(mut p, "ALTER") {
+        fail val_expected(p, "ADD, ALTER, REMOVE, OWNER or RENAME")
+    }
+    let schema = val_take(mut p, "SCHEMA")
+    let table = false
+    if !schema {
+        if val_take(mut p, "MATERIALIZED") { val_need(mut p, "VIEW")? }
+        else if !val_take(mut p, "VIEW") && !val_take(mut p, "MODEL") {
+            table = true
+            if !val_take(mut p, "TABLE") && remove { fail val_expected(p, "shared object type") }
+        }
+    }
+    val_name(mut p)?
+    if remove { return }
+    if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+    if table { val_spark_partition_spec(mut p)? }
+    if !schema && val_take(mut p, "AS") { val_name(mut p)? }
+    if table && (val_take(mut p, "WITH") || val_take(mut p, "WITHOUT")) { val_need(mut p, "HISTORY")? }
+}
+
+priv fn val_databricks_object(mut p: ValParser, verb: str) -> bool fails { ValError } {
+    if val_take(mut p, "GROUP") {
+        val_name(mut p)?
+        if verb == "CREATE" && val_take(mut p, "WITH") {
+            val_databricks_members(mut p)?
+            while (val_key(p) is "USER" | "GROUP") { val_databricks_members(mut p)? }
+        } else if verb == "ALTER" {
+            if !val_take(mut p, "ADD") && !val_take(mut p, "DROP") { fail val_expected(p, "ADD or DROP") }
+            val_databricks_members(mut p)?
+        }
+        return true
+    }
+    if verb != "ALTER" { return false }
+    let object = val_key(p).to_owned()
+    match object {
+        "CONNECTION" | "RECIPIENT" | "PROVIDER" | "SHARE" | "CREDENTIAL" => p.i += 1,
+        "EXTERNAL" if val_next_is(p, "LOCATION") => p.i += 2,
+        "STORAGE" | "SERVICE" if val_next_is(p, "CREDENTIAL") => p.i += 2,
+        _ => return false,
+    }
+    val_ident(mut p)?
+    if val_take(mut p, "RENAME") {
+        val_need(mut p, "TO")?
+        val_name(mut p)?
+    } else if val_pair(mut p, "SET", "OWNER") || val_take(mut p, "OWNER") {
+        val_need(mut p, "TO")?
+        val_databricks_principal(mut p)?
+    } else if object == "SHARE" { val_databricks_share(mut p)? }
+    else if object == "CONNECTION" && val_take(mut p, "OPTIONS") { val_databricks_connection(mut p)? }
+    else if object == "EXTERNAL" && val_take(mut p, "SET") {
+        if val_take(mut p, "URL") {
+            val_ddl_quoted(mut p)?
+            let _ = val_take(mut p, "FORCE")
+        } else {
+            val_need(mut p, "STORAGE")?
+            val_need(mut p, "CREDENTIAL")?
+            val_name(mut p)?
+        }
+    } else if object == "RECIPIENT" && (val_key(p) is "SET" | "UNSET") {
+        let unset = val_matches(p, "UNSET")
+        p.i += 1
+        val_databricks_recipient(mut p, unset)?
+    } else { fail val_expected(p, "object alteration") }
+    true
+}
+
+priv fn val_databricks_udf_property(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "HANDLER") { val_ddl_quoted(mut p)? }
+    else if val_pair(mut p, "PARAMETER", "STYLE") { val_need(mut p, "PANDAS")? }
+    else if val_take(mut p, "ENVIRONMENT") {
+        val_need(mut p, "(")?
+        loop {
+            if !val_take(mut p, "DEPENDENCIES") && !val_take(mut p, "ENVIRONMENT_VERSION") {
+                fail val_expected(p, "DEPENDENCIES or ENVIRONMENT_VERSION")
+            }
+            val_need(mut p, "=")?
+            val_ddl_quoted(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else { return false }
+    true
+}

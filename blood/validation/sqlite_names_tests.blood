@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "SQLite distinguishes explicit names from implicit aliases and join types" {
+    for sql in [
+        "SELECT x AS left, y AS indexed, z 'my label' FROM main.lateral AS natural",
+        "SELECT x offset FROM t qualify JOIN u ON qualify.id = u.id",
+        "SELECT 'a'.'x', main.a.y FROM 'a' INDEXED BY my_index",
+        "SELECT * FROM a semi JOIN b USING('id')",
+        "SELECT * FROM json_table(1) AS x JOIN json_each(x.value) AS f",
+        "SELECT * FROM (SELECT 1) AS full",
+        "SELECT * FROM a AS indexed NOT INDEXED",
+        "SELECT 1 end",
+        "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1 end; END",
+    ] { check_val_accept(sql, "sqlite") }
+    check_val_error("SELECT * FROM t AS ?", "sqlite", "an identifier after AS, found: ?")
+    for sql in [
+        "SELECT x AS FROM t", "SELECT x left FROM t", "SELECT x indexed FROM t",
+        "SELECT * FROM a AS where", "SELECT * FROM db.schema.tbl", "SELECT * FROM a AS u(x)",
+        "SELECT * FROM t JOIN u USING(select)", "SELECT * FROM t INDEXED BY db.i",
+        "SELECT * FROM json_each(x) INDEXED BY i", "SELECT * FROM a LEFT b",
+        "SELECT * FROM t TABLESAMPLE (10)", "SELECT * FROM TABLE(f(1))",
+    ] { assert (try parse_sql_with_dialect(sql, "sqlite")).is_err() }
+}
+
+test "SQLite qualifies fallback names without accepting reserved operands" {
+    for sql in [
+        "SELECT interval, trim, true(1), false(x), t.current_date, t.cast, t.raise FROM t",
+        "SELECT (VALUES (1), (2)), (VALUES(a, b)) IN (SELECT a, b FROM t)",
+        "SELECT cast(a AS UNSIGNED BIG INT), cast(b AS number(12, 2)), cast(c AS) FROM t",
+        "SELECT raise(ignore), raise(fail, 'missing ' || id)",
+        "SELECT x COLLATE nocase, y COLLATE 'left' FROM t",
+    ] { check_val_accept(sql, "sqlite") }
+    for sql in [
+        "SELECT current_date()", "SELECT cast(x)", "SELECT cast(x AS text(1,2,3))",
+        "SELECT raise(x)", "SELECT raise(fail)", "SELECT x COLLATE left", "SELECT x COLLATE t.x",
+        "SELECT t.null FROM t", "SELECT a.b.c.d FROM t", "SELECT t.f(x)", "SELECT db.t.* FROM db.t",
+        "SELECT NOT", "SELECT * FROM t WHERE ON", "UPDATE t SET x=DEFAULT",
+        "INSERT INTO t VALUES(DEFAULT)", "UPDATE t SET x=1 RETURNING AS",
+        "UPDATE t SET x=1 RETURNING DISTINCT a", "DELETE FROM t RETURNING a AS FROM",
+    ] { assert (try parse_sql_with_dialect(sql, "sqlite")).is_err() }
+    check_val_accept("SELECT db.t.* FROM db.t", "postgres")
+}
+
+test "SQLite namespaced parameters preserve their suffix and cannot become aliases" {
+    let sql = r"SELECT :arg(a;b), @x::part(k), $ns::row(id), #value, ?1 FROM t"
+    let t = lex(sql, "sqlite")
+    assert t[1].text == ":arg(a;b)" && t[3].text == "@x::part(k)"
+    lex_assert_split(sql, "sqlite", [sql.clone()])
+    check_val_accept(sql, "sqlite")
+    for bad in ["SELECT x :name", "SELECT x @name", "SELECT : x", "SELECT @", "SELECT :arg(a b)",
+        "SELECT #0", "SELECT #12name", "SELECT 1 IS #2"] {
+        assert (try parse_sql_with_dialect(bad, "sqlite")).is_err()
+    }
+}

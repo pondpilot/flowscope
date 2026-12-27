@@ -1,0 +1,91 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMssqlLogin { Password, Windows, External, Alter }
+
+// CREATE LOGIN fixes the source before its option list. Certificate
+// and key sources have only the optional associated credential.
+priv fn val_mssql_login(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter {
+        if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") { return }
+        if val_take(mut p, "ADD") || val_take(mut p, "DROP") {
+            val_need(mut p, "CREDENTIAL")?
+            val_mssql_source_ident(mut p)?
+            return
+        }
+        val_need(mut p, "WITH")?
+        val_mssql_login_options(mut p, .Alter)?
+    } else if val_take(mut p, "FROM") {
+        if val_take(mut p, "WINDOWS") {
+            if val_take(mut p, "WITH") { val_mssql_login_options(mut p, .Windows)? }
+        } else if val_pair(mut p, "EXTERNAL", "PROVIDER") {
+            if val_take(mut p, "WITH") { val_mssql_login_options(mut p, .External)? }
+        } else {
+            if !val_take(mut p, "CERTIFICATE") && !val_pair(mut p, "ASYMMETRIC", "KEY") {
+                fail val_expected(p, "principal source")
+            }
+            val_mssql_source_ident(mut p)?
+            if val_take(mut p, "WITH") {
+                val_need(mut p, "CREDENTIAL")?
+                val_need(mut p, "=")?
+                val_mssql_source_ident(mut p)?
+            }
+        }
+    } else {
+        if !val_take(mut p, "WITH") { fail val_expected(p, "WITH or FROM") }
+        val_need(mut p, "PASSWORD")?
+        val_need(mut p, "=")?
+        val_mssql_password_value(mut p, false, true)?
+        if val_take(mut p, ",") { val_mssql_login_options(mut p, .Password)? }
+        if p.lint_extensions { let _ = val_pair(mut p, "FROM", "WINDOWS") }
+    }
+}
+
+priv fn val_mssql_login_options(mut p: ValParser, source: ValMssqlLogin) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        if source == .Alter && val_pair(mut p, "NO", "CREDENTIAL") {
+            if !seen.insert("NO") { fail val_expected(p, "distinct login option") }
+        } else {
+            let key = val_mssql_setting(mut p, mut seen)?
+            match p.t[key].upper {
+                "PASSWORD" if source == .Alter => val_mssql_password_value(mut p, true, true)?,
+                "CHECK_POLICY" | "CHECK_EXPIRATION" if source is .Password | .Alter => val_mssql_ddl_switch(mut p)?,
+                "CREDENTIAL" if source is .Password | .Alter => val_mssql_source_ident(mut p)?,
+                "NAME" if source == .Alter => val_mssql_source_ident(mut p)?,
+                "SID" if source is .External | .Password => val_mssql_binary(mut p, true)?,
+                "TYPE" if source == .External => val_mssql_source_ident(mut p)?,
+                "OBJECT_ID" if source == .External => val_mssql_text(mut p)?,
+                "DEFAULT_LANGUAGE" => val_mssql_source_ident(mut p)?,
+                "DEFAULT_DATABASE" => {
+                    if p.lint_extensions && source == .Password && val_kind(p, "string") { val_mssql_text(mut p)? }
+                    else { val_mssql_source_ident(mut p)? }
+                },
+                _ => { p.i = key; fail val_expected(p, "login option") },
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if source == .External && seen.contains("SID") != seen.contains("TYPE") {
+        fail val_expected(p, "both SID and TYPE for an external login")
+    }
+}
+
+priv fn val_mssql_password_value(mut p: ValParser, alter: bool, login: bool) fails { ValError } {
+    if (login || alter) && val_kind(p, "number") { val_mssql_binary(mut p, true)? }
+    else { val_mssql_text(mut p)? }
+    if alter && val_take(mut p, "OLD_PASSWORD") {
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+    } else if login {
+        let hashed = false
+        let change = false
+        let unlock = false
+        loop {
+            if !hashed && val_take(mut p, "HASHED") { hashed = true }
+            else if !change && val_take(mut p, "MUST_CHANGE") { change = true }
+            else if alter && !unlock && val_take(mut p, "UNLOCK") { unlock = true }
+            else { break }
+        }
+    }
+}

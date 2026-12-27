@@ -1,0 +1,88 @@
+namespace flowscope
+
+priv fn cp_pg_literal_head(t: [Token], start: u64, words: Map<u64, CpWord>) -> bool {
+    if start == 0 { return false }
+    let prev = t[start - 1]
+    if prev.word("VALUE") { return words.lookup(prev.start) == .Some(CpWord.Keyword) }
+    if (prev.upper is "DOCUMENT" | "CONTENT") && start >= 3 && t[start - 2].text == "(" &&
+        (t[start - 3].upper is "XMLPARSE" | "XMLSERIALIZE") { return true }
+    prev.kind == "operator" || (prev.upper is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "AND" | "OR" |
+        "BY" | "THEN" | "ELSE" | "WHEN" | "DEFAULT" | "RETURNING" | "(" | "[" | "," | "=" | "+" | "-" | "*" | "/")
+}
+
+// A builtin can contain modifiers between its name and the quoted
+// value, such as TIMESTAMP(3) WITH TIME ZONE or VARCHAR(12)[].
+priv fn cp_pg_builtin_literal(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    if i == 0 || i + 1 >= t.len() || !cp_pg_literal_head(t, i, words) { return }
+    let xml = t[i - 1].upper is "CONTENT" | "DOCUMENT"
+    let temporal = xml && (t[i].upper is "DATE" | "TIME" | "TIMETZ" | "TIMESTAMP" | "TIMESTAMPTZ" | "INTERVAL")
+    if xml && t[i].word("VALUE") && (t[i + 1].kind is "string" | "number" ||
+        (t[i + 1].upper is "NULL" | "TRUE" | "FALSE" | "(")) {
+        words.insert(t[i].start, .Keyword)
+        return
+    }
+    if !temporal && (words.lookup(t[i].start) == .Some(CpWord.Keyword) ||
+        !val_builtin_type(t, i, "postgres")) { return }
+    let p = ValParser { t, i, dialect: "postgres", sql: "", lint_extensions: true }
+    if (try val_type(mut p)).is_err() || !val_kind(p, "string") ||
+        cp_string_prefix(t[p.i], "postgres") != .Ordinary { return }
+    // The XML content mode itself prefixes a date/time literal.
+    if temporal {
+        words.insert(t[i - 1].start, .Type)
+        if t[i].word("INTERVAL") && p.i + 1 < t.len() && val_interval_field(t[p.i + 1].upper, "postgres") {
+            words.insert(t[p.i + 1].start, .Identifier)
+        }
+    }
+    // Resolve a simple name(arguments) when visiting the string below.
+    if t[i + 1].text != "(" || t[p.i - 1].text != ")" {
+        let _ = cp_declared_type(t, i, "postgres", mut words)
+    }
+}
+
+// PostgreSQL permits a catalog type in front of a literal, including
+// a schema qualification and type modifiers. The qualifier is opaque.
+priv fn cp_pg_literal(t: [Token], value: u64, mut words: Map<u64, CpWord>) {
+    if value == 0 || cp_string_prefix(t[value], "postgres") != .Ordinary { return }
+    let end = value
+    if t[value - 1].text == ")" {
+        end -= 1
+        while end > 0 && t[end - 1].depth > t[value - 1].depth { end -= 1 }
+        if end == 0 || t[end - 1].text != "(" { return }
+        end -= 1
+    }
+    if end == 0 || !t[end - 1].ident() { return }
+    let start = end - 1
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    if !cp_pg_literal_head(t, start, words) || words.lookup(t[start].start) == .Some(CpWord.Keyword) { return }
+    let name = t[end - 1]
+    if !val_pg_literal_type(t, start, value) && !(end < value && val_builtin_type(t, start, "postgres")) { return }
+    if end < value {
+        if cp_pg_geometry_literal(t, end, value - 1) {
+            let _ = cp_declared_type(t, start, "postgres", mut words)
+            return
+        }
+        let sized = name.upper is "CHAR" | "CHARACTER" | "BPCHAR" | "VARCHAR" | "NUMERIC" |
+            "DECIMAL" | "DEC" | "BIT" | "FLOAT" | "TIME" | "TIMESTAMP" | "INTERVAL"
+        let custom = name.kind != "word" || (rf_bare(name.text) &&
+            (rf_keyword_mask(RF_FUNCTION_SYNTAX, name.upper) & (rf_dialect_bit("postgres") << 32)) == 0)
+        if (!sized && !custom) || !cp_literal_modifiers(t, end, value - 1, "postgres") {
+            cp_mark_words(t[start..end], if start + 1 == end { .Function } else { .Protected }, mut words)
+            return
+        }
+    } else if name.kind == "word" && !rf_bare(name.text) {
+        words.insert(name.start, .Identifier)
+        return
+    }
+    cp_mark_words(t[start..end - 1], .Protected, mut words)
+    if t[end - 1].kind == "word" { words.insert(t[end - 1].start, .Type) }
+}
+
+priv fn cp_pg_geometry_literal(t: [Token], open: u64, close: u64) -> bool {
+    let name = t[open - 1].upper
+    if name != "GEOGRAPHY" && !val_postgis_subtype(name, false) { return false }
+    // SQLFluff's coordinate list accepts bare numeric tokens. An
+    // operator can instead belong to a literal or a function argument.
+    if (t[open + 1..close].any { token => token.kind == "operator" || (token.text is "+" | "-") }) { return false }
+    let p = ValParser { t, i: open, dialect: "postgres", sql: "", lint_extensions: true }
+    (try val_type_modifiers(mut p)).is_ok() && p.i == close + 1
+}

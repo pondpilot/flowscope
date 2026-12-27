@@ -1,16 +1,182 @@
 namespace flowscope
 
-// CV10 scans raw text because both quote styles, BigQuery prefixes and
-// triple quotes are significant even when the dialect lexer treats a
-// double-quoted token as an identifier.
-priv fn cv_typed_literal(sql: str, at: u64) -> bool {
-    let end = at
-    while end > 0 && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
-    let start = end
-    while start > 0 && (std.text.is_ascii_alnum(sql.byte(start - 1)) || sql.byte(start - 1) == '_') {
-        start -= 1
+priv fn cv_double_literals(dialect: str) -> bool {
+    dialect is "bigquery" | "mysql" | "databricks" | "hive" | "sparksql"
+}
+
+// CV10 reads the original delimiters. BigQuery accepts both orders of the
+// raw byte prefix, and either letter can be upper or lower case.
+priv fn cv_quote_start(sql: str, start: u64, dialect: str) -> Option<u64> {
+    let i = start
+    let prefix = std.text.ascii_upper(sql.byte(i))
+    if prefix is 'R' | 'B' {
+        i += 1
+        if i >= sql.len() { return .None }
+        // Spark raw strings and MySQL bit literals have their own types.
+        // Converting MySQL b"alias" to b'alias' can create a bit literal.
+        if !(dialect is "generic" | "bigquery") { return .None }
+        let second = std.text.ascii_upper(sql.byte(i))
+        if dialect == "bigquery" && (second is 'B' | 'R') && second != prefix { i += 1 }
     }
-    upper(sql[start..end].clone()) is "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" | "INTERVAL"
+    if i == sql.len() { return .None }
+    if sql.byte(i) == '\'' || (sql.byte(i) == '"' && cv_double_literals(dialect)) { return .Some(i) }
+    .None
+}
+
+// Only the last token in a projection can be an implicit alias. A string
+// at the end of a COMMENT, LOCATION or JAR clause is still a value.
+priv fn cv_quote_alias(doc: LintInput, first: u64, at: u64) -> bool {
+    let ts = doc.tokens
+    if at <= first || ts[at].kind != "string" { return false }
+    let prev = ts[at - 1]
+    if prev.word("AS") { return at < first + 2 || !ts[at - 2].word("DEFINED") }
+    if prev.upper is "REGEXP" | "IREGEXP" | "NOTREGEXP" | "NOTIREGEXP" { return false }
+    if prev.kind == "string" { return !fmt_join_literals(prev, ts[at], doc.dialect) }
+    if doc.dialect == "mysql" && (prev.word("BINARY") || mysql_charset_introducer(prev, doc.dialect)) { return false }
+    if doc.dialect == "bigquery" && (prev.upper is "NUMERIC" | "BIGNUMERIC" | "DECIMAL" |
+        "BIGDECIMAL" | "JSON" | "DATE" | "TIME" | "DATETIME" | "TIMESTAMP") { return false }
+    if doc.dialect == "hive" && !fmt_type_name(prev.upper, doc.dialect).is_empty() { return false }
+    if dialect_family(doc.dialect) == "databricks" && (prev.upper is "BOOLEAN" | "TINYINT" | "LONG" |
+        "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" | "DATE" | "TIMESTAMP" |
+        "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" | "STRING" | "DECIMAL" | "DEC" | "NUMERIC" | "BINARY" |
+        "INTERVAL" | "VARIANT") { return false }
+    cv_ends_value(prev)
+}
+
+// Spark parses property keys, SHOW TBLPROPERTIES arguments and ROW FILTER
+// columns as names. A similarly named function in a query takes values.
+priv fn cv_spark_name_list(ts: Vec<Token>, stmt: CvStatement, open: u64, in_query: bool) -> bool {
+    if open >= stmt.start + 2 && am_pair(ts, open - 2, open, "WITH", "SERDEPROPERTIES") { return true }
+    if in_query || ts[open].depth != 0 { return false }
+    if am_pair(ts, stmt.start, open, "SHOW", "TBLPROPERTIES") { return true }
+    if !(ts[stmt.start].upper is "CREATE" | "ALTER" | "REPLACE" | "COPY" | "EXPLAIN" |
+        "INSERT" | "CACHE" | "WITH") { return false }
+    let key = open - 1
+    if ts[key].word("ON") && key > stmt.start {
+        let name = cv_name_start(ts, stmt, key - 1)
+        return name >= stmt.start + 2 && am_pair(ts, name - 2, name, "ROW", "FILTER")
+    }
+    if key >= stmt.start + 2 && am_pair(ts, key - 1, open, "IF", "EXISTS") { key -= 2 }
+    ts[key].upper is "TBLPROPERTIES" | "DBPROPERTIES" | "SERDEPROPERTIES" | "OPTIONS" | "TAGS" | "PROPERTIES"
+}
+
+// The argument of WITH(name AS value, result) and the UNPIVOT label
+// IN (... AS value) are values. A PIVOT alias and a UDF body are not.
+priv fn cv_bigquery_as(ts: Vec<Token>, stmt: CvStatement, opens: Vec<u64>) -> bool {
+    if ts[stmt.start].word("ASSERT") { return true }
+    if opens.is_empty() { return false }
+    let open = opens[opens.len() - 1]
+    if open <= stmt.start { return false }
+    if ts[open - 1].word("WITH") { return true }
+    if !ts[open - 1].word("IN") || opens.len() < 2 { return false }
+    let outer = opens[opens.len() - 2]
+    (outer > stmt.start && ts[outer - 1].word("UNPIVOT")) ||
+        (outer >= stmt.start + 3 && ts[outer - 3].word("UNPIVOT") && ts[outer - 1].word("NULLS"))
+}
+
+priv fn cv_quote_identifiers(doc: LintInput, stmt: CvStatement, selects: Vec<CvSelect>) -> Set<u64> {
+    let ts = doc.tokens
+    let names: Set<u64> = []
+    for query in selects {
+        let start = query.projection_start
+        while start < query.projection_end {
+            let end = projection_item_end(ts, start, query.projection_end, doc.dialect)
+            if end > start && cv_quote_alias(doc, start, end - 1) { let _ = names.insert(end - 1) }
+            start = end + 1
+        }
+    }
+    if dialect_family(doc.dialect) == "databricks" {
+        let in_query = ts[stmt.start].word("SELECT")
+        for i in stmt.start + 1..stmt.end {
+            if ts[i].depth == 0 && ts[i].word("SELECT") { in_query = true }
+            if ts[i].text != "(" || !cv_spark_name_list(ts, stmt, i, in_query) { continue }
+            for j in i + 1..stmt.end {
+                if ts[j].depth <= ts[i].depth { break }
+                if ts[j].kind == "string" && ts[j].depth == ts[i].depth + 1 &&
+                    (ts[j - 1].text is "(" | ",") { let _ = names.insert(j) }
+            }
+        }
+    } else if doc.dialect == "bigquery" {
+        let opens: Vec<u64> = []
+        for i in stmt.start..stmt.end {
+            if ts[i].text == "(" { opens.push(i) }
+            else if ts[i].text == ")" { let _ = opens.pop() ?? 0 }
+            else if ts[i].kind == "string" && i > stmt.start && ts[i - 1].word("AS") &&
+                !cv_bigquery_as(ts, stmt, opens) { let _ = names.insert(i) }
+            // LANGUAGE js library paths are raw code inputs.
+            if ts[i].text != "[" || opens.is_empty() || i < stmt.start + 2 ||
+                ts[i - 1].text != "=" || !ts[i - 2].word("LIBRARY") { continue }
+            let open = opens[opens.len() - 1]
+            if open == stmt.start || !ts[open - 1].word("OPTIONS") { continue }
+            for j in i + 1..stmt.end {
+                if ts[j].text == "]" { break }
+                if ts[j].kind == "string" { let _ = names.insert(j) }
+            }
+        }
+    }
+    move names
+}
+
+priv fn cv_mysql_account(ts: Vec<Token>, stmt: CvStatement, at: u64) -> bool {
+    // A single-quoted account component is a role_reference. Authentication
+    // strings in the same command are quoted literals and remain eligible.
+    if !ts[at].text.starts_with("'") { return false }
+    let head = ts[stmt.start]
+    let prev = ts[at - 1]
+    if head.upper is "GRANT" | "REVOKE" { return true }
+    if head.word("SHOW") {
+        return ts[stmt.start + 1].word("GRANTS") || am_pair(ts, stmt.start + 1, stmt.end, "CREATE", "USER")
+    }
+    if head.word("SET") {
+        return ts[stmt.start + 1].word("ROLE") || am_pair(ts, stmt.start + 1, stmt.end, "DEFAULT", "ROLE")
+    }
+    if !(head.upper is "CREATE" | "ALTER" | "DROP" | "RENAME") { return false }
+    if prev.text == "@" || (at >= stmt.start + 2 && prev.text == "=" && ts[at - 2].word("DEFINER")) { return true }
+    (ts[stmt.start + 1].upper is "USER" | "ROLE") && (prev.upper is "USER" | "ROLE" | "EXISTS" | "," | "TO")
+}
+
+// A table or CREATE DATABASE character set is an option value. A
+// column constraint, ALTER DATABASE or CONVERT TO expects an identifier.
+priv fn cv_mysql_charset(ts: Vec<Token>, stmt: CvStatement, at: u64) -> bool {
+    let key = at - 1
+    if ts[key].text == "=" && key > stmt.start { key -= 1 }
+    if key > stmt.start && am_pair(ts, key - 1, at, "CHARACTER", "SET") { key -= 1 }
+    else if !ts[key].word("CHARSET") { return false }
+    ts[key].depth > ts[stmt.start].depth ||
+        (key >= stmt.start + 2 && am_pair(ts, key - 2, key, "CONVERT", "TO")) ||
+        (ts[stmt.start].word("ALTER") && (ts[stmt.start + 1].upper is "DATABASE" | "SCHEMA"))
+}
+
+priv fn cv_literal_site(doc: LintInput, stmt: CvStatement, at: u64) -> bool {
+    if at <= stmt.start || at >= stmt.end { return true }
+    let ts = doc.tokens
+    let prev = ts[at - 1]
+    let head = ts[stmt.start]
+    let spark = dialect_family(doc.dialect) == "databricks"
+    if prev.upper is "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" {
+        return doc.dialect == "bigquery" && ts[at].text.starts_with("\"")
+    }
+    if prev.word("INTERVAL") { return doc.dialect is "bigquery" | "mysql" | "hive" }
+    if prev.word("AS") {
+        if doc.dialect == "bigquery" { return true }
+        if at >= stmt.start + 2 && ts[at - 2].word("DEFINED") { return true }
+        if doc.dialect == "mysql" { return ts[stmt.start + 1].word("USER") }
+        return (spark || doc.dialect == "hive") && (head.upper is "CREATE" | "EXPLAIN") && ts[at].depth == 0
+    }
+    if doc.dialect == "mysql" {
+        return !cv_mysql_charset(ts, stmt, at) && !cv_mysql_account(ts, stmt, at)
+    }
+    if spark {
+        if prev.upper is "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" | "COLLATION" | "CATALOG" { return false }
+        if at >= stmt.start + 2 && ((prev.text is "+" | "-") && ts[at - 2].word("INTERVAL") ||
+            prev.text == "[" && ts[at - 2].text == ":") { return false }
+        if at + 1 < stmt.end && val_interval_field(prev.upper, doc.dialect) &&
+            val_interval_field(ts[at + 1].upper, doc.dialect) { return false }
+        if head.upper is "GRANT" | "REVOKE" { return false }
+        if prev.word("REFRESH") && doc.dialect == "databricks" { return false }
+        if (prev.upper is "FROM" | "JOIN") && !(head.word("COPY") && prev.depth == 0) { return false }
+    }
+    true
 }
 
 priv fn cv_literal_end(sql: str, at: u64, width: u64) -> Option<u64> {
@@ -66,7 +232,7 @@ priv fn cv_change_escapes(body: str, remove: u8, add: u8) -> str {
 }
 
 priv fn cv_normalize_literal(prefix: str, value: str, width: u64, preferred: str) -> Option<str> {
-    let body = value[width..value.len() - width].clone()
+    let body = if value.len() < 2 * width { "" } else { value[width..value.len() - width].clone() }
     let target = preferred.byte(0)
     let quote = value.byte(0)
     if width == 3 {
@@ -74,75 +240,93 @@ priv fn cv_normalize_literal(prefix: str, value: str, width: u64, preferred: str
         if quote == target || body.ends_with(preferred) || body.contains(triple) { return .None }
         return .Some("$prefix$triple$body$triple")
     }
-    if quote == target {
-        let other: u8 = if target == '"' { '\'' } else { '"' }
-        let cleaned = cv_change_escapes(body, other, 0)
-        if cleaned == body { return .None }
-        return .Some("$prefix$preferred$cleaned$preferred")
-    }
-    if prefix == "R" || prefix == "r" {
-        if cv_unescaped(body, target) { return .None }
+    // Doubling the original delimiter is an SQL escape. A backslash-only
+    // rewrite would turn the doubled delimiter into two literal characters.
+    if cv_unescaped(body, quote) { return .None }
+    if lower(prefix).contains("r") {
+        if quote == target || cv_unescaped(body, target) { return .None }
         return .Some("$prefix$preferred$body$preferred")
     }
-    let cleaned = cv_change_escapes(body, target, 0)
-    let changed = cv_change_escapes(cleaned, quote, target)
-    if changed.len() > cleaned.len() {
+    // Drop redundant escapes first. Change a preferred delimiter only
+    // when the other style strictly reduces the remaining escape count.
+    let alternate = if quote == '"' { "'" } else { "\"" }
+    let cleaned = cv_change_escapes(body, alternate.byte(0), 0)
+    let changed = cv_change_escapes(cleaned, quote, alternate.byte(0))
+    if changed.len() > cleaned.len() || (changed.len() == cleaned.len() && quote == target) {
         if cleaned == body { return .None }
         let original = value[..1]
         return .Some("$prefix$original$cleaned$original")
     }
-    .Some("$prefix$preferred$changed$preferred")
+    .Some("$prefix$alternate$changed$alternate")
 }
 
-priv fn cv_quotes(doc: LintInput, stmt: CvStatement, options: std.json.Value, mut issues: Vec<Issue>) {
-    if !(doc.dialect is "bigquery" | "mysql" | "databricks" | "hive") &&
-        !cv_bool(options, "force_enable", false) { return }
-    let preferred = match cv_string(options, "preferred_quoted_literal_style") {
-        "double" | "double_quotes" => "\"",
-        "single" | "single_quotes" => "'",
-        _ => "",
-    }
+// National strings and Hive's unqualified backtick expressions count
+// towards consistency. Their delimiters cannot be changed by this rule.
+priv fn cv_single_style(doc: LintInput, stmt: CvStatement, at: u64) -> bool {
+    if at <= stmt.start || at >= stmt.end { return false }
+    let ts = doc.tokens
+    if !lint_is_literal(doc, ts[at].span()) { return false }
+    if doc.dialect == "mysql" { return ts[at].kind == "string" && ts[at].upper.starts_with("N'") }
+    if doc.dialect != "hive" || !ts[at].text.starts_with("`") { return false }
+    if (ts[at - 1].upper is "." | "AS" | "FROM" | "JOIN") ||
+        (at + 1 < stmt.end && (ts[at + 1].text is "." | "(")) { return false }
+    (am_operand_position(ts, at) || (ts[at - 1].upper is "ALL" | "DISTINCT")) &&
+        !cv_relation_position(ts, stmt, at)
+}
+
+priv fn cv_quotes(doc: LintInput, stmt: CvStatement, selects: Vec<CvSelect>, mut preferred: str, mut issues: Vec<Issue>) {
     let sql = doc.sql[stmt.span.start..stmt.span.end]
+    if !sql.contains("'") && !sql.contains("\"") && !(doc.dialect == "hive" && preferred.is_empty() &&
+        sql.contains("`")) { return }
+    let names = cv_quote_identifiers(doc, stmt, selects)
     let i: u64 = 0
+    let cursor = stmt.start
     while i < sql.len() {
-        let ch = sql.byte(i)
-        let next: u8 = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
         let template_end = cv_template_end(sql, i)
         if template_end != i {
             i = template_end
             continue
         }
-        if ch == '-' && next == '-' {
-            i = sql.find_from("\n", i + 2) ?? sql.len()
-            continue
-        }
-        if (ch == '/' && next == '*') || (ch == '$' && next == '$') {
-            let close = if ch == '/' { "*/" } else { r"$$" }
-            i = (sql.find_from(close, i + 2) ?? sql.len()) + 2
-            continue
-        }
-        let prefixed = (ch is 'r' | 'R' | 'b' | 'B') && (next == '\'' || next == '"') &&
-            (i == 0 || !(std.text.is_ascii_alnum(sql.byte(i - 1)) || sql.byte(i - 1) == '_'))
-        if !prefixed && ch != '\'' && ch != '"' {
-            i += 1
+        let .Some(at) = cv_quote_start(sql, i, doc.dialect) else {
+            // Skip comments, identifiers and tagged dollar strings intact.
+            let (end, kind) = lex_read(sql, i, doc.dialect, 0, false)
+            if preferred.is_empty() && (kind is "quoted" | "string") {
+                cursor = lint_seek(doc.tokens, stmt.span.start + i, cursor)
+                if cv_single_style(doc, stmt, cursor) { preferred = "'" }
+            }
+            i = end
             continue
         }
         let start = i
-        let at = if prefixed { i + 1 } else { i }
         let q = sql.byte(at)
-        let width: u64 = if at + 2 < sql.len() && sql.byte(at + 1) == q && sql.byte(at + 2) == q { 3 } else { 1 }
+        let triple = at + 2 < sql.len() && sql.byte(at + 1) == q && sql.byte(at + 2) == q
+        let width: u64 = if triple && doc.dialect == "bigquery" { 3 } else { 1 }
         let .Some(end) = cv_literal_end(sql, at, width) else { break }
         i = end
-        if !prefixed && cv_typed_literal(sql, at) { continue }
-        if preferred.is_empty() { preferred = sql[at..at + 1].clone() }
-        let message = if preferred == "'" { "Use single quotes for quoted literals." }
-            else { "Use double quotes for quoted literals." }
+        cursor = lint_seek(doc.tokens, stmt.span.start + start, cursor)
+        if names.contains(cursor) || !cv_literal_site(doc, stmt, cursor) { continue }
         let span = Span { start: stmt.span.start + start, end: stmt.span.start + end }
+        // A template may provide the body of a literal, but never let
+        // generated delimiters decide the style of the source file.
+        let mixed = !lint_is_literal(doc, span)
+        if mixed && (!lint_is_literal(doc, Span { start: span.start, end: stmt.span.start + at + width }) ||
+            !lint_is_literal(doc, Span { start: span.end - width, end: span.end })) { continue }
+        if preferred.is_empty() { preferred = sql[at..at + 1].clone() }
+        let style = if preferred == "'" { "single quotes" } else { "double quotes" }
         let value = sql[at..end]
-        if cv_normalize_literal(sql[start..at], value, width, preferred) is .Some(replacement) {
-            issues.push(cv_replace(stmt.index, "LINT_CV_010", message, span, replacement))
-        } else if q != preferred.byte(0) && (value.contains("{{") || value.contains("{%") || value.contains("{#")) {
-            issues.push(cv_issue(stmt.index, "LINT_CV_010", message, .Some(span), []))
+        let message = "Inconsistent use of preferred quote style '$style'."
+        if value.contains("{{") || value.contains("{%") || value.contains("{#") {
+            if q != preferred.byte(0) { issues.push(cv_issue(stmt.index, "LINT_CV_010", message, .Some(span), [])) }
+            continue
+        }
+        // SQLFluff normalizes three initial quotes as a triple literal.
+        // In a dialect using SQL doubling, that edit can change the value.
+        let delimiter: u64 = if triple { 3 } else { 1 }
+        if cv_normalize_literal(sql[start..at], value, delimiter, preferred) is .Some(replacement) {
+            let original = sql[start..end]
+            message.push(" Use $replacement instead of $original.")
+            let edits: Vec<IssuePatchEdit> = if mixed || delimiter != width { [] } else { [cv_edit(span, replacement)] }
+            issues.push(cv_issue(stmt.index, "LINT_CV_010", message, .Some(span), move edits))
         }
     }
 }

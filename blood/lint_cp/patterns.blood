@@ -1,0 +1,119 @@
+namespace flowscope
+
+// MATCH_RECOGNIZE has two nested languages. PATTERN contains row
+// variables (including words such as START) and PERMUTE groups, while
+// MEASURES and DEFINE contain ordinary SQL expressions.
+priv fn cp_match_recognize(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let open = at + 1
+    let stop = cp_group_end(t, open)
+    if stop <= open { return }
+    words.insert(t[at].start, .Keyword)
+    let pattern_end: u64 = 0
+    let measures = false
+    let after = false
+    for i in open + 1..stop {
+        if t[i].kind != "word" { continue }
+        let prev = t[i - 1].upper
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        let inner = t[i].depth > t[open].depth + 1
+        if i < pattern_end {
+            words.insert(t[i].start, if key == "PERMUTE" && next == "(" { .Keyword } else { .Identifier })
+            continue
+        }
+        if (prev == "." || next == ".") && next != "(" { words.insert(t[i].start, .Identifier); continue }
+        if !inner && key == "PATTERN" && next == "(" {
+            pattern_end = cp_group_end(t, i + 1)
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if !inner && key == "MEASURES" { measures = true }
+        if !inner && (key is "ONE" | "ALL" | "AFTER" | "DEFINE") { measures = false }
+        if !inner && key == "AFTER" { after = true }
+        if !inner && key == "DEFINE" { after = false }
+        if !inner && ((key is "MEASURES" | "FINAL" | "RUNNING" | "ONE" | "ALL" | "ROW" | "ROWS" |
+            "PER" | "MATCH" | "AFTER" | "SHOW" | "OMIT" | "EMPTY" | "MATCHES" | "UNMATCHED" |
+            "SUBSET" | "DEFINE" | "INITIAL" | "SEEK") || (after && (key is "SKIP" | "PAST" | "TO" | "NEXT" | "FIRST" | "LAST"))) {
+            words.insert(t[i].start, .Keyword)
+        } else if !inner && key == "WITHIN" && next == "INTERVAL" && pattern_end != 0 {
+            words.insert(t[i].start, .Keyword)
+        } else if !inner && prev == "AS" && measures {
+            words.insert(t[i].start, .TableAlias)
+        } else if !inner && prev == "AS" && next == "(" && !cp_syntax_word(t, i) && !words.contains(t[i].start) {
+            words.insert(t[i].start, .Function)
+        } else if !words.contains(t[i].start) && cp_default_word(t, i, dialect) == .Ordinary && !cp_syntax_word(t, i) {
+            words.insert(t[i].start, .Identifier)
+        }
+    }
+}
+
+priv fn cp_pivot_words(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>,
+    alias: CpWord = .TableAlias) {
+    let i = at + 1
+    if (val_at(t, i) is "INCLUDE" | "EXCLUDE") && val_at(t, i + 1) == "NULLS" { i += 2 }
+    if val_at(t, i) != "(" {
+        if at == 0 { words.insert(t[at].start, .Keyword) }
+        return
+    }
+    cp_mark_words(t[at..i], .Keyword, mut words)
+    let stop = cp_group_end(t, i)
+    let spark = dialect_family(dialect) == "databricks"
+    if t[at].word("PIVOT") && (spark || (dialect is "bigquery" | "snowflake")) {
+        cp_expression_aliases(t, i + 1, dialect, alias, mut words)
+    } else if t[at].word("UNPIVOT") && dialect == "bigquery" && val_at(t, i + 2) == "FOR" && t[i + 1].ident() {
+        words.insert(t[i + 1].start, .Identifier)
+    }
+    for k in i + 1..stop {
+        if t[k].kind != "word" { continue }
+        let key = t[k].upper
+        if (spark || dialect == "snowflake") && key == "IN" && t[k].depth == t[i].depth + 1 &&
+            val_at(t, k + 1) == "(" {
+            let first = val_at(t, k + 2)
+            if first is "SELECT" | "WITH" {
+                let end = cp_group_end(t, k + 1)
+                if end > k + 2 { cp_query_names(t[k + 2..end - 1], dialect, mut words) }
+            } else if first != "ANY" {
+                cp_expression_aliases(t, k + 2, dialect, alias, mut words)
+            }
+        }
+        // DuckDB permits several keys with separate IN lists after FOR.
+        if dialect == "duckdb" && t[k].depth == t[i].depth + 1 && (t[k - 1].upper is "FOR" | ")") &&
+            val_at(t, k + 1) == "IN" {
+            words.insert(t[k].start, .Identifier)
+        } else if dialect == "snowflake" && t[k - 1].word("FOR") && t[k].depth == t[i].depth + 1 {
+            let _ = cp_object_name(t, k, .Identifier, mut words)
+        } else if dialect == "snowflake" && key == "NULL" && k >= 2 && t[k - 1].word("ON") &&
+            t[k - 2].word("DEFAULT") {
+            words.insert(t[k].start, .Keyword)
+        } else if (key is "FOR" | "IN" | "AS" | "ANY" | "DEFAULT" | "ORDER" | "BY") && !t[k - 1].word("AS") {
+            words.insert(t[k].start, .Keyword)
+        } else if !words.contains(t[k].start) && cp_default_word(t, k, dialect) == .Ordinary &&
+            !cp_syntax_word(t, k) {
+            words.insert(t[k].start, if t[k - 1].word("AS") { alias } else { .Identifier })
+        }
+    }
+}
+
+// Some dialects accept several modifiers between the join's direction
+// and JOIN itself (e.g. GLOBAL LEFT ANY JOIN).
+priv fn cp_join_modifiers(t: [Token], at: u64, family: str, mut words: Map<u64, CpWord>) {
+    let i = at
+    while i > 0 && (t[i - 1].upper is "INNER" | "OUTER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" |
+        "NATURAL" | "GLOBAL" | "ANY" | "ASOF" | "ANTI" | "SEMI" | "PASTE" | "DIRECTED" | "POSITIONAL" |
+        "HASH" | "LOOP" | "MERGE" | "NULLAWARE" | "SEMIALL" | "ARRAY" | "ALL") {
+        if (i >= 2 && ((t[i - 2].upper is "." | "FROM" | "JOIN") ||
+            t[i - 2].word("AS") && words.lookup(t[i - 2].start) != .Some(CpWord.TableAlias))) ||
+            words.lookup(t[i - 1].start) == .Some(CpWord.TableAlias) { break }
+        // T-SQL and BigQuery have no NATURAL joins. ClickHouse parses a
+        // lone GLOBAL, SEMI or ANTI before JOIN as the left table's alias.
+        if ((family is "mssql" | "bigquery") && t[i - 1].word("NATURAL")) ||
+            (family == "databricks" && t[i - 1].word("MERGE")) ||
+            (family == "clickhouse" && i == at && (t[i - 1].word("GLOBAL") ||
+                ((t[i - 1].upper is "SEMI" | "ANTI") && i >= 2 && !(t[i - 2].upper is "LEFT" | "RIGHT")))) {
+            words.insert(t[i - 1].start, .TableAlias)
+            break
+        }
+        i -= 1
+    }
+    cp_mark_words(t[i..at + 1], .Keyword, mut words)
+}

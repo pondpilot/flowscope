@@ -1,0 +1,203 @@
+namespace flowscope
+
+// IDENTIFIER binds a string or variable in an object, column or function
+// name slot. Only the string form is a quoted identifier to SQLFluff.
+// Its delimiters are required by Snowflake even for an uppercase name.
+priv fn rf_snow_identifier(
+    t: Vec<Token>, open: u64, end: u64, aliased: bool, rules: RfOptions, mut out: RfFindings
+) {
+    if rules.dialect != "snowflake" || open == 0 || open + 2 >= end || !t[open - 1].word("IDENTIFIER") ||
+        t[open].text != "(" || t[open + 1].kind != "string" || t[open + 2].text != ")" { return }
+    rf_candidate(t[open + 1], .LiteralName, rules, mut out, aliased)
+}
+
+priv fn rf_snow_external_function(
+    t: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) {
+    let external = kind > 0 && t[kind - 1].word("EXTERNAL")
+    let depth = t[kind].depth
+    for i in kind + 1..end {
+        if t[i].depth != depth || i + 1 >= end { continue }
+        if external && t[i].word("AS") && t[i + 1].kind == "string" {
+            rf_candidate(t[i + 1], .LiteralName, rules, mut out)
+            break
+        }
+        if i + 2 >= end || t[i + 1].text != "=" { continue }
+        if t[i].word("HEADERS") && t[i + 2].text == "(" {
+            let close = rf_close(t, i + 2, end)
+            for h in i + 3..close {
+                if t[h].depth == depth + 1 && t[h].kind == "string" {
+                    rf_candidate(t[h], .LiteralName, rules, mut out)
+                }
+            }
+        } else if t[i].word("API_INTEGRATION") {
+            let _ = rf_relation_path(t, i + 2, end, rules, mut out)
+        } else if t[i].upper is "REQUEST_TRANSLATOR" | "RESPONSE_TRANSLATOR" {
+            rf_function_or_type_path(t, i + 2, end, false, rules, mut out)
+        }
+    }
+}
+
+// Handle the names in nonrelational Snowflake objects separately from
+// option values such as schedules, comments, credentials and task bodies.
+priv fn rf_snow_object(
+    t: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) -> bool {
+    if kind + 1 >= end { return false }
+    let first = match t[kind].upper {
+        "ROW" if kind + 2 < end && t[kind + 1].word("ACCESS") && t[kind + 2].word("POLICY") => kind + 3,
+        "MASKING" | "NETWORK" | "PASSWORD" | "SESSION" if t[kind + 1].word("POLICY") => kind + 2,
+        "RESOURCE" if t[kind + 1].word("MONITOR") => kind + 2,
+        "CORTEX" if am_pair(t, kind + 1, end, "SEARCH", "SERVICE") => kind + 3,
+        "WAREHOUSE" | "TASK" | "STREAM" | "STAGE" | "PIPE" | "ALERT" => kind + 1,
+        _ => return false,
+    }
+    let i = rf_relation_path(t, rf_exists_name(t, first, end), end, rules, mut out)
+    if t[kind].word("CORTEX") && i < end && t[i].word("ON") {
+        i = rf_relation_path(t, i + 1, end, rules, mut out, .Other)
+        if i < end && t[i].word("ATTRIBUTES") { i = rf_object_list(t, i + 1, end, rules, mut out) }
+    }
+    let depth = t[kind].depth
+    while i + 1 < end {
+        if t[i].depth == depth {
+            if t[kind].word("ALERT") && (t[i].upper is "IF" | "THEN" | "MODIFY") { break }
+            if t[i].word("TAG") && (t[i - 1].upper is "SET" | "UNSET") {
+                let item = i + 1
+                while item < end {
+                    let _ = rf_relation_path(t, item, end, rules, mut out)
+                    while item < end && t[item].text != "," { item += 1 }
+                    item += 1
+                }
+                break
+            }
+            if t[i].word("AS") {
+                if t[kind].word("PIPE") && t[i + 1].word("COPY") { rf_copy(t, i + 1, end, rules, mut out) }
+                break
+            }
+            if t[i].word("RENAME") && t[i + 1].word("TO") ||
+                (t[i].upper is "RESOURCE_MONITOR" | "WAREHOUSE") && t[i + 1].text == "=" {
+                let _ = rf_relation_path(t, i + 2, end, rules, mut out)
+            }
+            if t[i].word("NOTIFY_USERS") && t[i + 1].text == "=" {
+                let _ = rf_name_list(t, i + 2, end, rules, mut out)
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn rf_snow_utility(
+    t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) {
+    if start + 1 >= end { return }
+    match t[start].upper {
+        "SHOW" => {
+            for i in start + 1..end {
+                if t[i].depth == t[start].depth && t[i].word("IDENTIFIER") {
+                    rf_snow_identifier(t, i + 1, end, false, rules, mut out)
+                }
+            }
+        },
+        "EXECUTE" if start + 2 < end && t[start + 1].word("DBT") && t[start + 2].word("PROJECT") => {
+            let name = rf_exists_name(t, start + 3, end)
+            if name + 1 < end && t[name].word("FROM") && t[name + 1].word("WORKSPACE") { name += 2 }
+            let _ = rf_relation_path(t, name, end, rules, mut out)
+        },
+        "DEFINE" | "DESC" | "DESCRIBE" => {
+            if !rf_snow_object(t, start + 1, end, rules, mut out) &&
+                (t[start + 1].upper is "VIEW" | "TABLE" | "SCHEMA" | "DATABASE" | "USER" | "ROLE") {
+                let _ = rf_relation_path(t, start + 2, end, rules, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+// A DECLARE section can bind several names, separated by semicolons.
+// Its variable, cursor and exception names aren't identifier candidates.
+// Only expressions to the right of DEFAULT or := supply values.
+priv fn rf_snow_declarations(doc: LintInput, at: u64, end: u64, mut block: RfBlock) -> u64 {
+    let t = doc.tokens
+    let single = t[at].word("LET")
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at + 1, lint_extensions: true }
+    loop {
+        let name = p.i
+        if (try val_snowflake_declaration(mut p, single)).is_err() { return name }
+        for k in name + 1..p.i {
+            if t[k].depth != t[name].depth { continue }
+            if t[k].upper is "CURSOR" | "EXCEPTION" { break }
+            if t[k].upper is "DEFAULT" | ":=" {
+                rf_snow_value(t, k + 1, p.i, mut block)
+                break
+            }
+        }
+        if single || !val_take(mut p, ";") || !val_ident_at(p) { return p.i }
+    }
+}
+
+// Script queries already get a complete scope from lint_script_queries.
+// A scalar expression alongside a subquery can still contain names.
+priv fn rf_snow_value(t: Vec<Token>, start: u64, end: u64, mut block: RfBlock) {
+    if start >= end || t[start].word("ASYNC") ||
+        t[start].text == "(" && rf_query_at(t, start + 1, end, "snowflake") && rf_close(t, start, end) + 1 == end {
+        return
+    }
+    rf_add(mut block, start, end, .Expressions)
+}
+
+priv fn rf_snow_assignments(doc: LintInput, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let block = RfBlock {}
+    let i = first
+    while i + 1 < end {
+        let at = i
+        i += 1
+        if t[at].depth != t[first].depth || at > first &&
+            !(t[at - 1].upper is "BEGIN" | ";" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT" | "EXCEPTION") {
+            continue
+        }
+        if t[at].upper is "LET" | "DECLARE" {
+            i = rf_snow_declarations(doc, at, end, mut block)
+            continue
+        }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i, lint_extensions: true }
+        match t[at].upper {
+            "RETURN" | "RAISE" | "CALL" | "IF" | "ELSEIF" | "WHILE" | "UNTIL" => (),
+            "WHEN" => {
+                // An exception handler can name multiple exceptions.
+                while val_ident_at(p) {
+                    let after = rf_relation_path(t, p.i, end, rules, mut out)
+                    if after <= p.i { break }
+                    p.i = after
+                    if !val_take(mut p, "OR") { break }
+                }
+                i = p.i
+                continue
+            },
+            "FOR" if i + 1 < end && t[i + 1].word("IN") => {
+                p.i = i + 2
+                let _ = val_take(mut p, "REVERSE")
+                let lower = p.i
+                // A cursor name in place of a numeric range isn't a column.
+                if (try val_expr(mut p)).is_err() || !val_take(mut p, "TO") { continue }
+                rf_snow_value(t, lower, p.i - 1, mut block)
+            },
+            "SET" => {
+                if t[i].text == "(" {
+                    let close = rf_close(t, i, end)
+                    if close == end { break }
+                    p.i = close + 1
+                } else { p.i += 1 }
+                if !val_take(mut p, "=") { continue }
+            },
+            _ if t[at].ident() && t[i].text == ":=" => p.i += 1,
+            _ => continue,
+        }
+        let value = p.i
+        if (try val_expr(mut p)).is_err() || p.i <= value { continue }
+        rf_snow_value(t, value, p.i, mut block)
+        i = p.i
+    }
+    if !block.expressions.is_empty() { rf_visit_block(doc, rules, first, end, block, mut out) }
+}

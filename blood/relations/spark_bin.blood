@@ -1,0 +1,145 @@
+namespace flowscope
+
+// Only a static multipart name is legal in these slots. Resolve literal
+// IDENTIFIER components without treating a qualified routine as a name in
+// ordinary scalar expressions.
+priv fn rel_spark_column(t: Vec<Token>, span: Span) -> Option<ColumnRef> {
+    let .Some(name) = rel_spark_name(t, span.start, span.end, "sparksql") else { return .None }
+    let parts = split_qualified_identifiers(name)
+    let .Some(column) = parts.try_pop() else { return .None }
+    let table: Option<str> = if parts.is_empty() { .None } else { .Some(std.text.join(parts, ".")) }
+    .Some(ColumnRef { table, column: unquote(column) })
+}
+
+priv fn rel_spark_bin_labels(t: Vec<Token>, spec: ValSparkBin) -> Vec<str> {
+    let labels: Vec<str> = []
+    for (alias, default_name) in [(spec.start_alias, "bin_start"), (spec.end_alias, "bin_end"),
+        (spec.ratio_alias, "bin_distribute_ratio")] {
+        if alias is .Some(at) { labels.push(projection_spark_label(t, at)) }
+        else { labels.push(default_name.clone()) }
+    }
+    labels
+}
+
+priv fn rel_spark_bin_fields(t: Vec<Token>, spec: ValSparkBin) -> Vec<ColumnRef> {
+    let fields: Vec<ColumnRef> = []
+    for (start, end) in dml_list(t, spec.columns.start, spec.columns.end) {
+        if rel_spark_column(t, Span { start, end }) is .Some(field) { fields.push(move field) }
+    }
+    fields
+}
+
+// A distributed metric retains its old position and name but loses its
+// original qualifier. Only the two range boundaries, WIDTH and ALIGN TO
+// affect the distribution ratio. Measures never depend on one another.
+priv fn rel_spark_bin(mut ctx: Context, t: Vec<Token>, span: Span, mut ranges: Vec<Relation>) -> Relation {
+    let p = ValParser { t: t.view_of()[..span.end], i: span.start, sql: "", dialect: "sparksql" }
+    let .Ok(spec) = try val_spark_bin_by(mut p) else {
+        return rel_derived_owner(mut ctx, t, span.start, .None, "BIN BY")
+    }
+    let result = rel_derived_owner(mut ctx, t, span.start, spec.alias, "BIN BY")
+    let sink: Option<str> = .Some(result.id.clone())
+    let depth = ctx.scopes.len() - 1
+    let instances = column_instances(ctx.scopes[depth])
+    for i in instances {
+        let id = ctx.scopes[depth].relations[i].id.clone()
+        column_flow(mut ctx, id, result.id, .None, false)
+    }
+    let expressions: Vec<Option<Span>> = [.Some(spec.width), spec.origin]
+    if !ctx.column_lineage {
+        for part in expressions {
+            if part is .Some(expr) {
+                query_clause_queries(mut ctx, t, QueryRange { start: expr.start, end: expr.end }, sink)
+            }
+        }
+        return move result
+    }
+    let bounds: Vec<ColumnRef> = []
+    for part in [spec.lo, spec.hi] {
+        if rel_spark_column(t, part) is .Some(input) { bounds.push(move input) }
+    }
+    bounds = column_expand_refs(ctx, move bounds)
+    for part in expressions {
+        if part is .Some(expr) {
+            let inputs = rel_expansion_sources(mut ctx, t, expr.start, expr.end, false)
+            bounds.append_move(move inputs)
+        }
+    }
+    let fields = rel_spark_bin_fields(t, spec)
+    let labels = rel_spark_bin_labels(t, spec)
+    if fields.len() + 3 > 65536 / (bounds.len() + 2) {
+        rel_best_effort_issue(mut ctx, "BIN BY")
+        return move result
+    }
+    let generated: Set<str> = []
+    let weighted: Set<(str, str)> = []
+    for name in labels { let _ = generated.insert(normalize_identifier(ctx.reg, name)) }
+    for field in fields {
+        let key = normalize_identifier(ctx.reg, field.column)
+        let _ = generated.insert(key.clone())
+        if column_match(ctx, field, false) is .Bound(owner) &&
+            column_bound_relation(ctx, owner) is .Some(source) {
+            let _ = weighted.insert((source.id.clone(), key))
+        }
+    }
+    let seen: Set<(str, str)> = []
+    let unknown: Vec<u64> = []
+    let keys = projection_spark_using(mut ctx, sink, mut result.columns, [], false, { _, _ => () })
+    for i in instances {
+        let source = ctx.scopes[depth].relations[i].clone()
+        let columns = projection_table_fields(ctx, source)
+        let retained: Vec<RelField> = []
+        if columns.is_empty() { unknown.push(i) }
+        for column in columns {
+            let key = normalize_identifier(ctx.reg, column.name)
+            let input = rel_column_ref(source, column.name)
+            let ty = column.data_type.clone().map { move kind => normalize_schema_type(kind) }
+            let metric = weighted.contains((source.id.clone(), key.clone()))
+            let refs: Vec<ColumnRef> = [move input]
+            let operation: Option<str> = .None
+            if metric {
+                let _ = seen.insert((source.id.clone(), key.clone()))
+                operation = .Some("BIN BY")
+                refs.append_move(bounds.clone())
+            } else if spec.alias.is_none() {
+                if rel_field(source, key) is .Some(field) { retained.push(field.to_owned()) }
+                else { retained.push(RelField { name: key.clone(), source: .Some(column.name.clone()), data_type: ty.clone() }) }
+            }
+            if keys.contains(key) { continue }
+            if add_output(mut ctx, sink, key, refs, operation, ty, .None, false) is .Some(output) {
+                result.columns.push(move output)
+            }
+        }
+        if source.alias.is_some() || source.kind != "cte" || ctx.ctes.contains(source.canonical) {
+            if !columns.is_empty() || spec.alias.is_some() { source.exposed = .Some(move retained) }
+            ranges.push(move source)
+        }
+    }
+    // Without an input schema the explicit metrics are still known, but
+    // the remaining positions are not. Only propagate unlisted fields to
+    // a single possible source, never back through the generated ones.
+    for field in fields {
+        if column_match(ctx, field, false) is .Bound(owner) &&
+            seen.contains((column_instance_id(ctx, owner), normalize_identifier(ctx.reg, field.column))) { continue }
+        let refs = bounds.clone()
+        refs.push(field.clone())
+        if add_output(mut ctx, sink, field.column, refs, .Some("BIN BY"), .Some("FLOAT"), .None, false) is .Some(output) {
+            result.columns.push(move output)
+        }
+    }
+    for i in 0..labels.len() {
+        if labels[i].is_empty() { continue }
+        let ty: Option<str> = if i == 2 { .Some("FLOAT") } else { .Some("TIMESTAMP") }
+        if add_output(mut ctx, sink, labels[i], bounds, .Some("BIN BY"), ty, .None, false) is .Some(output) {
+            result.columns.push(move output)
+        }
+    }
+    if unknown.len() == 1 {
+        let source = ctx.scopes[depth].relations[unknown[0]]
+        let star = PendingWildcard {
+            source_id: source.id.clone(), source_name: source.canonical.clone(), target_id: result.id.clone(), generated
+        }
+        ctx.wildcards.push(move star)
+    }
+    move result
+}

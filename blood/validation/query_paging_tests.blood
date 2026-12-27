@@ -1,0 +1,231 @@
+namespace flowscope
+
+test "Exasol LIMIT requires counts and an ordering before either form of offset" {
+    for suffix in ["LIMIT 10", "LIMIT ?", "ORDER BY id LIMIT 2, 8", "ORDER BY id LIMIT 8 OFFSET 2",
+        "ORDER BY id LIMIT :take OFFSET :skip"] {
+        check_val_accept("SELECT id FROM t $suffix", "exasol")
+    }
+    for suffix in ["LIMIT 2, 8", "LIMIT 8 OFFSET 2", "LIMIT 1.5", "LIMIT 2e3"] {
+        check_query_lint_only("SELECT id FROM t $suffix", "exasol")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for suffix in ["LIMIT n", "LIMIT 10foo", "LIMIT 1K", "LIMIT 0x41", "LIMIT 1L", "LIMIT 1+1", "LIMIT ALL",
+        "LIMIT -1", "OFFSET 1", "FETCH FIRST 1 ROW ONLY", "ORDER BY id LIMIT 1, a", "ORDER BY id LIMIT n OFFSET 2",
+        "ORDER BY id LIMIT 1, 2 OFFSET 3", "LIMIT 1,", "ORDER BY id LIMIT 2 OFFSET"] {
+        let sql = "SELECT id FROM t $suffix"
+        assert (try parse_sql_with_dialect(sql, "exasol")).is_err()
+        assert fix_errors(lint_source(sql, "exasol", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT name FROM person ORDER BY name LIMIT length('SPARK')", "databricks")
+}
+
+test "SQLFluff paging expressions retain their required boundaries" {
+    let config = fix_config(["LINT_LT_001"])
+    let prefix = "SELECT a.id FROM src AS a"
+    for dialect in ["ansi", "athena", "databricks", "flink", "hive", "impala", "snowflake", "soql",
+        "sparksql", "teradata", "trino"] {
+        check_query_lint_only("$prefix OFFSET x ROWS FETCH NEXT y ROWS ONLY", dialect)
+        for suffix in ["OFFSET x ROWS FETCH NEXT y ONLY", "OFFSET x ROWS FETCH NEXT y ROWS ONLY WHERE k=1",
+            "OFFSET x ROWS FETCH NEXT y ROWS WITH", "FETCH FIRST n ROWS", "FETCH NEXT y ROWS ONLY LIMIT 2"] {
+            assert fix_errors(lint_source("$prefix $suffix", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mysql", "mariadb", "trino"] {
+        for count in ["(SELECT n FROM cap)", "(1+2)", "a.id+1", "1.25e2", "n+1, 7"] {
+            check_query_lint_only("$prefix LIMIT $count", dialect)
+        }
+        for suffix in ["LIMIT n+1,", "LIMIT offset 1", "LIMIT 1 +", "LIMIT 1, 2 OFFSET 3", "LIMIT 1 LIMIT 2"] {
+            assert fix_errors(lint_source("$prefix $suffix", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT ts FROM src LIMIT n+1", "trino")
+    check_query_lint_only("SELECT ts FROM src LIMIT (SELECT n FROM cap)", "trino")
+    check_query_lint_only("$prefix LIMIT ALL", "sqlite")
+    check_query_lint_only("$prefix LIMIT n, 2", "postgres")
+    check_query_lint_only("$prefix LIMIT n, 2", "bigquery")
+    check_query_lint_only("$prefix OFFSET x ROWS", "bigquery")
+    check_query_lint_only("$prefix OFFSET x ROWS FETCH NEXT ROWS ONLY", "clickhouse")
+}
+
+test "SQLFluff count expressions do not rescue separated decimal literals" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["trino", "mysql", "mariadb"] {
+        check_val_accept("SELECT 4_2.0 FROM src", dialect)
+        check_query_lint_only("SELECT * FROM src LIMIT 1.5", dialect)
+        let sql = "SELECT * FROM src LIMIT (4_2.0)"
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT * FROM src LIMIT 4_2", "trino")
+    for dialect in ["trino", "mysql"] {
+        let sql = "SELECT * FROM src LIMIT 4_2.0"
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    for suffix in ["OFFSET 4_2.0 ROWS", "FETCH FIRST 4_2.0 ROWS ONLY", "LIMIT n, 4_2.0"] {
+        assert fix_errors(lint_source("SELECT * FROM src $suffix", "trino", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB SQLFluff FROM arguments own their clauses and window scope" {
+    let config = fix_config(["LINT_LT_001"])
+    for key in ["LIMIT", "OFFSET", "QUALIFY"] {
+        for head in ["SELECT", "SELECT x,", "SELECT *", "SELECT x, y", "SELECT x FROM main_t"] {
+            for query in ["FROM t", "FROM t SELECT k", "FROM t JOIN q USING(k) SELECT t.k WHERE t.k>0",
+                "FROM t SELECT count(*) LIMIT 3", "FROM (SELECT k FROM t) y SELECT k",
+                "FROM t SELECT rank() OVER w WINDOW w AS (ORDER BY k)"] {
+                check_query_lint_only("$head $key $query", "duckdb")
+            }
+        }
+        let sql = "SELECT * $key FROM t SELECT k"
+        check_query_lint_only("SELECT * FROM ($sql) x", "duckdb")
+        check_query_lint_only("($sql) UNION ALL SELECT 1", "duckdb")
+        check_val_accept("SELECT t.$key FROM t", "duckdb")
+        check_val_accept("SELECT x AS $key FROM t", "duckdb")
+        for bad in ["", "t JOIN", "t JOIN ON t.x=2", "t JOIN USING(k)", "t JOIN b ON", "t JOIN b USING()",
+            "t WHERE", "t WHERE k=", "t ORDER BY", "t SELECT k FROM q", "t LIMIT FROM", "t SELECT",
+            "t UPDATE q SET x=1", "t INSERT INTO q SELECT k", "t LIMIT 1 LIMIT 2",
+            "t OFFSET 1 OFFSET 2", "t ORDER BY x ORDER BY y", "t SELECT x,y", "t SELECT k,"] {
+            assert fix_errors(lint_source("SELECT * $key FROM $bad", "duckdb", config, .None), "PARSE_ERROR")
+        }
+        for op in ["+", "*", "AND"] {
+            assert fix_errors(lint_source("SELECT x $op $key FROM t", "duckdb", config, .None), "PARSE_ERROR")
+        }
+        for dialect in ["postgres", "sqlite", "trino", "mysql", "mssql", "snowflake"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT x QUALIFY FROM t UNION ALL SELECT 1", "duckdb")
+    assert fix_errors(lint_source("SELECT x LIMIT FROM t UNION ALL SELECT 1", "duckdb", config, .None), "PARSE_ERROR")
+}
+
+test "DuckDB FROM arguments stop at expression and set boundaries" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT * LIMIT FROM t SELECT 1, 2", "SELECT * LIMIT FROM t SELECT coalesce(k, 2)",
+        "SELECT * FROM src a LIMIT FROM t ORDER BY k", "SELECT x LIMIT FROM t GROUP BY k",
+        "SELECT * FROM src LIMIT FROM (SELECT k FROM t ORDER BY k) q",
+        "SELECT * QUALIFY FROM t JOIN u USING(k,j)", "SELECT 1 UNION ALL SELECT x QUALIFY FROM t ORDER BY k, j"] {
+        check_query_lint_only(sql, "duckdb")
+    }
+    for sql in ["SELECT x OFFSET FROM u SELECT k, 2", "SELECT * QUALIFY FROM t SELECT 1,2",
+        "SELECT 1 UNION ALL SELECT * FROM x OFFSET FROM y SELECT k",
+        "SELECT * FROM src LIMIT FROM t ORDER BY k", "SELECT * FROM src LIMIT FROM t GROUP BY k",
+        "SELECT * FROM src LIMIT FROM (SELECT k FROM t) a ORDER BY k",
+        "SELECT 1 UNION ALL SELECT x QUALIFY FROM t OFFSET 2"] {
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB unaliased source terminators depend on the enclosing query" {
+    let input = "SELECT * FROM src LIMIT FROM (SELECT 1) AS t ORDER BY 1"
+    for sql in ["SELECT * FROM ($input) d", "($input) UNION ALL SELECT 1,2",
+        "SELECT * FROM x WHERE EXISTS ($input)", "SELECT * FROM x, ($input) d"] {
+        check_query_lint_only(sql, "duckdb")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for sql in [input, "SELECT x, ($input) FROM src", "WITH q AS ($input) SELECT * FROM q"] {
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB lint paging and QUALIFY own a read-only SELECT argument" {
+    let config = fix_config(["LINT_LT_001"])
+    for key in ["LIMIT", "OFFSET", "QUALIFY"] {
+        for source in ["SELECT *", "FROM t", "FROM t SELECT x"] {
+            for query in ["SELECT x", "SELECT * FROM q WHERE x > 0", "SELECT x LIMIT 2",
+                "SELECT * WINDOW w AS (ORDER BY x)", "SELECT x LIMIT FROM d SELECT y"] {
+                check_query_lint_only("$source $key $query", "duckdb")
+            }
+        }
+        for query in ["SELECT", "SELECT x FROM", "SELECT x WHERE", "SELECT x INTO dst FROM q",
+            "SELECT x FROM y JOIN ON x=y", "SELECT x FROM y JOIN USING(k)", "SELECT x FROM y JOIN z ON",
+            "UPDATE t SET x=1", "DELETE FROM t", "SELECT x OFFSET", "SELECT x LIMIT", "SELECT x,"] {
+            assert fix_errors(lint_source("FROM c $key $query", "duckdb", config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("FROM c LIMIT SELECT 1, 2", "duckdb")
+    check_query_lint_only("FROM c QUALIFY SELECT x UNION ALL SELECT 1", "duckdb")
+    check_query_lint_only("FROM c OFFSET SELECT x ORDER BY x", "duckdb")
+    for sql in ["FROM c LIMIT SELECT x ORDER BY x", "FROM c QUALIFY SELECT x, 2",
+        "FROM c LIMIT SELECT x UNION ALL SELECT 1", "FROM c LIMIT LIMIT 2", "FROM c QUALIFY LIMIT 2"] {
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB lint FROM resolves table names and call arguments before a trailing SELECT" {
+    for body in ["TABLE c SELECT c.*", "TABLE AS c WHERE id>0", "c, f(0, SELECT x FROM t)",
+        "c JOIN f(0, SELECT x FROM t) USING(k)", "c sort SELECT x LIMIT FROM d SELECT y",
+        "c distribute SELECT x LIMIT FROM d SELECT y", "values(1) t AS minus SELECT x"] {
+        check_query_lint_only("FROM $body", "duckdb")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for body in ["TABLE AS", "TABLE c q", "c, f(0, SELECT x FROM)", "f(0, SELECT)",
+        "f(0, DELETE FROM t)", "f(0, SELECT x FROM y JOIN ON x=y)"] {
+        assert fix_errors(lint_source("FROM $body", "duckdb", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("FROM c sort SELECT x", "duckdb")
+    check_val_accept("FROM f(0, (SELECT x FROM t))", "duckdb")
+}
+
+test "DuckDB filter queries preserve the enclosing set and prohibit writes" {
+    let config = fix_config(["LINT_LT_001"])
+    for key in ["WHERE", "HAVING"] {
+        for query in ["SELECT *", "SELECT x FROM q", "FROM d SELECT k", "SELECT 1 FROM q, r",
+            "SELECT x UNION ALL SELECT 2", "SELECT x LIMIT FROM d SELECT y"] {
+            check_query_lint_only("FROM c $key $query", "duckdb")
+        }
+        for bad in ["SELECT", "SELECT k FROM", "SELECT * FROM q JOIN ON 1=1",
+            "SELECT k INTO dst FROM t", "INSERT INTO t VALUES (1)"] {
+            assert fix_errors(lint_source("FROM c $key $bad", "duckdb", config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("FROM c JOIN d SELECT c.x", "duckdb")
+    check_query_lint_only("FROM TABLE (SELECT k FROM t) SELECT k", "duckdb")
+    for bad in ["FROM c JOIN SELECT *", "FROM c JOIN ON SELECT *", "FROM c JOIN USING(k) SELECT *",
+        "FROM TABLE (SELECT)", "FROM TABLE (SELECT k FROM)", "FROM TABLE (SELECT * INTO t FROM q)"] {
+        assert fix_errors(lint_source(bad, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB set filters leave the outer sort and limit in the same scope" {
+    let config = fix_config(["LINT_LT_001"])
+    for key in ["WHERE", "HAVING", "QUALIFY"] {
+        let sql = "SELECT 1 UNION ALL FROM c $key SELECT x"
+        check_query_lint_only("$sql ORDER BY x LIMIT 3", "duckdb")
+        for offset in ["3", "FROM y"] {
+            assert fix_errors(lint_source("$sql OFFSET $offset", "duckdb", config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "DuckDB lint TABLE uses complete table function arguments" {
+    for args in ["", "1", "1,2", "1, SELECT k FROM t"] {
+        check_query_lint_only("FROM TABLE($args)", "duckdb")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for call in ["TABLE(1,)", "TABLE(SELECT,5)", "TABLE(DELETE FROM t)", "f(FROM)", "f(SELECT)"] {
+        assert fix_errors(lint_source("FROM $call", "duckdb", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("FROM f(1,)", "duckdb")
+    check_val_accept("FROM schema_name.table(1,)", "duckdb")
+}
+
+test "DuckDB windowed lint calls are scoped to complete table functions" {
+    check_query_lint_only("SELECT f((FROM src, SUM(b.y) OVER (ORDER BY id)))", "duckdb")
+    check_query_lint_only("SELECT * FROM SUM(v) OVER (PARTITION BY k ORDER BY d) AS totals", "duckdb")
+    check_query_lint_only("FROM SUM(v) FILTER (WHERE v>0) OVER ()", "duckdb")
+    check_query_lint_only("FROM SUM(v) OVER w WINDOW w AS (ORDER BY id)", "duckdb")
+    check_query_lint_only("FROM f(SELECT x FROM t) OVER (w)", "duckdb")
+    check_query_lint_only("FROM f(SELECT x FROM t) OVER w", "duckdb")
+    check_query_lint_only("SELECT SUM(y) OVER (PARTITION BY f((FROM src, SUM(b.y) OVER (ORDER BY id)))) FROM a,b", "duckdb")
+    check_query_lint_only("FROM f(0, FROM src SELECT x)", "duckdb")
+    check_val_accept("FROM f(1) over", "duckdb")
+    check_val_accept("FROM f(1) over(k)", "duckdb")
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["FROM src OVER ()", "FROM SUM(v) OVER (ORDER BY)", "FROM SUM(v) OVER (PARTITION BY)",
+        "FROM SUM(v) OVER 1", "FROM SUM(v) FILTER (WHERE) OVER ()",
+        "CREATE VIEW v AS SELECT * FROM SUM(x) OVER ()",
+        "CREATE VIEW v AS SELECT * FROM f(1, SELECT * FROM a JOIN b)"] {
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}

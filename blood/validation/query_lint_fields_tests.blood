@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "SQLFluff field aliases follow complete scalar projections and preserve the surrounding list" {
+    for dialect in ["ansi", "athena", "bigquery", "clickhouse", "databricks", "db2", "doris", "duckdb",
+        "exasol", "flink", "greenplum", "hive", "impala", "mariadb", "materialize", "mssql", "mysql",
+        "oracle", "postgres", "redshift", "snowflake", "sparksql", "sqlite", "starrocks", "teradata",
+        "trino", "vertica"] {
+        check_query_lint_only("SELECT a.x AS lab(id,k), y FROM a", dialect)
+        check_query_lint_only("SELECT (a.x + 2) lab(id,k) FROM a", dialect)
+    }
+    check_query_lint_only("SELECT a.x AS [lab]([id],[k]) FROM a", "mssql")
+    check_query_lint_only("SELECT a.x AS `lab`(`id`,`k`) FROM a", "mysql")
+    check_query_lint_only("SELECT f(x) AS lab(k INT, v VARCHAR(8)) FROM t", "postgres")
+    check_query_lint_only("SELECT f(x) EMITS(k INT, v NUMERIC(8,2)) FROM t", "redshift")
+    check_query_lint_only("SELECT explode(x) (k,v) FROM t", "hive")
+    check_query_lint_only("SELECT x AS (k,v) FROM t", "impala")
+    check_val_accept("SELECT quantile(0.5)(x) FROM t", "clickhouse")
+    check_val_accept("SELECT f(x) + (x) FROM t", "duckdb")
+}
+
+test "Field lists do not absorb unfinished expressions or wildcard modifiers" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "postgres", "duckdb", "trino", "sqlite", "mysql"] {
+        for expr in ["a.x AS lab()", "a.x AS lab(k,)", "a.x lab(1)", "a.x lab(x+1)",
+            "a.x AS lab(x,,y)", "a.x AS lab(x) AS other", "a.x lab((x),y)", "a.x lab(x,*)"] {
+            assert fix_errors(lint_source("SELECT $expr FROM t a", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["SELECT c.id, c.* EXCEPT (a) APPLY (lower) FROM c LEFT JOIN u ON u.id=c.id",
+        "SELECT * REPLACE (1 AS x) EXCLUDE (y) FROM c", "SELECT * EXCLUDE (x) APPLY (lower) FROM c"] {
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB contextual CTE names after a comma survive unrelated lint extensions" {
+    for name in ["minus", "sort", "distribute"] {
+        let head = "WITH c AS (SELECT x,y FROM t), $name"
+        let tail = "FROM f(SELECT 1) AS q CROSS JOIN $name SELECT x"
+        check_query_lint_only("$head AS (SELECT 1) $tail", "duckdb")
+        check_query_lint_only("$head(k) AS (SELECT 1) $tail", "duckdb")
+        check_val_accept("$head AS (SELECT 1) SELECT * FROM $name", "duckdb")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for next in ["minus AS ()", "sort(k) AS (SELECT x FROM)", "sort AS", "from AS (SELECT 1)"] {
+        let sql = "WITH c AS (SELECT x FROM t), $next FROM f(SELECT 1)"
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff record projection fields require complete types" {
+    let config = fix_config(["LINT_LT_001"])
+    for d in ["postgres", "greenplum", "materialize", "redshift"] {
+        for expr in ["f(x) AS (id INT, k VARCHAR(8))", "f(x) (id INT)",
+            "a.* AS (id INT, k DECIMAL(8,2))", "a.x AS lab(id INT, k ns.custom_type)"] {
+            check_query_lint_only("SELECT $expr FROM a", d)
+        }
+        for expr in ["f(x) AS (id,k)", "f(x) (id INT,k)", "a.* AS (id INT,)", "a.x AS (id + 1)"] {
+            assert fix_errors(lint_source("SELECT $expr FROM a", d, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT x AS (id INT, k custom_type) FROM a", "postgres")
+    check_query_lint_only("SELECT x AS (id INT[], k ARRAY) FROM a", "postgres")
+    check_query_lint_only("SELECT x AS (id SUPER, k HLLSKETCH) FROM a", "redshift")
+    for body in ["id INT[]", "id BYTEA", "id DOUBLE", "id INT, k ns.typ[]"] {
+        assert fix_errors(lint_source("SELECT x AS ($body) FROM a", "redshift", config, .None), "PARSE_ERROR")
+    }
+    assert fix_errors(lint_source("SELECT x AS (id INT, k custom_type) FROM a", "redshift", config, .None), "PARSE_ERROR")
+    check_query_lint_only("SELECT CASE WHEN x=1 THEN y END AS lab(id) FROM a", "oracle")
+    assert fix_errors(lint_source("SELECT CASE WHEN x=1 THEN y END lab(id) FROM a", "oracle", config, .None), "PARSE_ERROR")
+}

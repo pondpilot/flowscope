@@ -3,74 +3,103 @@ namespace flowscope
 @derive(Copy)
 priv struct CvSelect {
     priv start: u64
+    priv projection_start: u64
     priv projection_end: u64
-    priv has_boundary: bool
     priv from_at: u64
     priv where_at: u64
     priv where_end: u64
     priv end: u64
 }
 
-priv fn cv_selects(ts: Vec<Token>, stmt: CvStatement) -> Vec<CvSelect> {
+// Use the same branch, tail and clause boundaries as lineage. OFFSET and
+// MINUS can be projected names, and EXCEPT can be a wildcard modifier.
+priv fn cv_select_end(ts: Vec<Token>, start: u64, stmt: CvStatement, dialect: str) -> u64 {
+    let limit = stmt.end
+    // In a command the query can end at a view option, upsert clause,
+    // distribution key or the next command in a T-SQL procedure.
+    if start > stmt.start && ts[start].depth == 0 {
+        let p = ValParser { t: ts.view_of()[..limit], sql: "", dialect, i: start + 1 }
+        if (try val_select(mut p, false)).is_ok() { return p.i }
+    }
+    let first = query_projection_start(ts, start + 1, limit, dialect)
+    let i = first
+    while i < limit {
+        if ts[i].depth < ts[start].depth || ts[i].upper == ";" { break }
+        if ts[i].depth == ts[start].depth && !(ts[i - 1].upper is "." | ":" | "AS") {
+            if query_tail(ts, first, i, limit, dialect) || (ts[i].word("RETURNING") &&
+                query_after_value(ts, i, first, dialect)) { break }
+            if dialect == "ansi" && ts[i].word("OVERLAPS") && ts[i - 1].text == ")" &&
+                i + 1 < limit && ts[i + 1].text == "(" { break }
+            let (_, next) = query_next_branch(ts, i, limit, dialect)
+            if next < limit { break }
+        }
+        i = query_step(ts, i, limit, dialect)
+    }
+    i
+}
+
+priv fn cv_selects(ts: Vec<Token>, stmt: CvStatement, dialect: str) -> Vec<CvSelect> {
     let result: Vec<CvSelect> = []
     for start in stmt.start..stmt.end {
-        if !ts[start].word("SELECT") || (start > stmt.start && ts[start - 1].text == ".") { continue }
-        let depth = ts[start].depth
-        let boundary = stmt.end
-        let from_at = stmt.end
-        let where_at = stmt.end
-        let where_end = stmt.end
-        let end = stmt.end
-        let brackets: u64 = 0
-        for i in start + 1..stmt.end {
-            if ts[i].depth > depth { continue }
-            if ts[i].depth == depth {
-                if cv_in_brackets(ts[i], mut brackets) || (ts[i - 1].upper is "." | ":" | "AS") { continue }
-                if ts[i].word("EXCEPT") && i + 1 < stmt.end && ts[i + 1].text == "(" &&
-                    cv_wildcard_option(ts, stmt, i) { continue }
-            }
-            if ts[i].depth < depth || (ts[i].upper is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" |
-                "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "RETURNING") {
-                end = i
-                break
-            }
-            if ts[i].word("FROM") && ts[i - 1].word("DISTINCT") && i >= start + 3 &&
-                (ts[i - 2].word("IS") || ts[i - 2].word("NOT")) { continue }
-            if !(ts[i].upper is "FROM" | "INTO" | "PREWHERE" | "WHERE" | "HAVING" | "QUALIFY" |
-                "GROUP" | "CLUSTER" | "DISTRIBUTE" | "SORT" | "WINDOW" | "CONNECT") { continue }
-            if boundary == stmt.end { boundary = i }
-            if where_at < i && where_end == stmt.end { where_end = i }
-            if ts[i].word("FROM") && from_at == stmt.end { from_at = i }
-            if ts[i].word("WHERE") && where_at == stmt.end { where_at = i }
+        if !lint_select_keyword(ts[start], dialect) ||
+            (start > stmt.start && (ts[start - 1].text is "." | ":")) { continue }
+        // CREATE RULE ... ON SELECT TO names an event, not a projection.
+        if start > stmt.start && ts[start - 1].word("ON") && start + 1 < stmt.end && ts[start + 1].word("TO") {
+            continue
         }
+        // PostgreSQL foreign options allow reserved words as keys.
+        if dialect == "postgres" && ts[start].depth > 0 && (ts[stmt.start].upper is "CREATE" | "ALTER") {
+            let open = cv_enclosing_paren(ts, stmt, start)
+            if open > stmt.start && ts[open - 1].word("OPTIONS") { continue }
+        }
+        let end = cv_select_end(ts, start, stmt, dialect)
+        let parts = query_select_parts(ts, start, end, dialect)
+        let from_at = if parts.source.start == 0 { end } else { parts.source.start - 1 }
+        let where_at = if parts.selection.start == 0 { end } else { parts.selection.start - 1 }
         result.push(CvSelect {
-            start, end, projection_end: std.num.min(boundary, end), has_boundary: boundary < end
-            from_at: std.num.min(from_at, end), where_at: std.num.min(where_at, end)
-            where_end: std.num.min(where_end, end)
+            start, end, projection_start: parts.projection.start, projection_end: parts.projection.end
+            from_at, where_at, where_end: if where_at == end { end } else { parts.selection.end }
         })
     }
     move result
 }
 
-// Rust looks up document lines and character columns inside the statement
-// slice. Check whether that location fits before a given limit. The edit
-// itself always uses the original token span.
-priv fn cv_location_fits(sql: str, start: u64, position: u64, limit: u64) -> bool {
-    if start == 0 { return true }
-    let source: u64 = 0
-    let local = start
-    while local < limit {
-        let lf = std.bytes.find_byte(sql, local, limit, '\n')
-        if lf == limit { break }
-        let original = std.bytes.find_byte(sql, source, position, '\n')
-        if original == position { break }
-        source = original + 1
-        local = lf + 1
+// Some dialects own additional syntax inside the SELECT clause. Its final
+// segment is the CV03 anchor, but a comma after it would be invalid.
+priv fn cv_select_suffix(doc: LintInput, query: CvSelect) -> Option<QueryRange> {
+    if !(doc.dialect is "redshift" | "exasol") { return .None }
+    let ts = doc.tokens
+    let p = ValParser { t: ts.view_of()[..query.end], sql: doc.sql, dialect: doc.dialect, i: query.start + 1 }
+    if (try val_select_head(mut p)).is_err() { return .None }
+    for i in query.projection_start..p.i {
+        if ts[i].depth != ts[query.start].depth || (ts[i - 1].upper is "." | "AS" | ",") { continue }
+        if doc.dialect == "redshift" {
+            if !ts[i].word("EXCLUDE") || i + 1 == p.i || ts[i + 1].text == "," { continue }
+        } else if !ts[i].word("INTO") && !val_invalid_key_start(
+            ValParser { t: p.t, sql: doc.sql, dialect: doc.dialect, i }) { continue }
+        return .Some(QueryRange { start: i, end: p.i })
     }
-    while source < position {
-        if local == limit || sql.byte(source) == '\n' || sql.byte(local) == '\n' { return false }
-        source += std.text.decode_char(sql, source).len
-        local += std.text.decode_char(sql, local).len
+    .None
+}
+
+// ClickHouse parses a lone SELECT(tuple) in an expression as a call.
+// Spark's INSERT ... FROM ... SELECT uses a separate list of expressions.
+priv fn cv_select_clause(doc: LintInput, stmt: CvStatement, query: CvSelect) -> bool {
+    let ts = doc.tokens
+    let at = query.start
+    if doc.dialect == "clickhouse" && at > stmt.start && ts[at - 1].text == "(" &&
+        (at < stmt.start + 2 || !ts[at - 2].word("AS")) && at + 1 < query.end &&
+        ts[at + 1].text == "(" && matching_paren(ts, at + 1) + 1 == query.end &&
+        query.end < stmt.end && ts[query.end].text == ")" { return false }
+    if dialect_family(doc.dialect) == "databricks" && ts[at].depth == 0 && at > stmt.start {
+        if ts[stmt.start].word("INSERT") {
+            if (try dml_insert_ranges(ts, stmt.start + 1, stmt.end, doc.dialect)) is .Ok(body) &&
+                body.source.start < at && ts[body.source.start].word("FROM") { return false }
+        } else if ts[stmt.start].upper is "DESC" | "DESCRIBE" {
+            let source = stmt.start + 1
+            if ts[source].word("QUERY") { source += 1 }
+            if source < at && ts[source].word("FROM") { return false }
+        }
     }
     true
 }
@@ -93,58 +122,48 @@ priv fn cv_top_level(ts: Vec<Token>, start: u64, end: u64, depth: u64, word: str
     end
 }
 
-// An unaliased call, subscript, window, cast or IS predicate can end
-// outside the expression span returned by the Rust visitor. CV01 and
-// CV03 do not infer an operator or comma across that intervening syntax.
-priv fn cv_partial_end(ts: Vec<Token>, start: u64, end: u64) -> bool {
-    if end <= start { return false }
-    if ts[end - 1].text is ")" | "]" { return true }
-    if end < start + 2 { return false }
-    if ts[end - 2].upper is "::" | "OVER" | "IS" { return true }
-    end >= start + 3 && ts[end - 2].word("NOT") && ts[end - 3].word("IS")
+// Highlight the complete final target when a comma is required, while
+// keeping the edit itself a zero-width insertion at its end.
+priv fn cv_last_target(ts: Vec<Token>, query: CvSelect, dialect: str) -> Span {
+    let start = query.projection_start
+    let end = query.projection_end
+    while start < end {
+        let comma = projection_item_end(ts, start, end, dialect)
+        if comma + 1 >= end { break }
+        start = comma + 1
+    }
+    Span { start: ts[std.num.min(start, end - 1)].start, end: ts[end - 1].end }
 }
 
-// CV03 combines the edits for every SELECT in a statement, with the first
-// violation as the issue location. A terminal SELECT has no insertion fix.
 priv fn cv_trailing_comma(doc: LintInput, stmt: CvStatement, selects: Vec<CvSelect>,
-    required: bool, mut issues: Vec<Issue>) {
+    policy: str, mut issues: Vec<Issue>) {
     let ts = doc.tokens
-    let edits: Vec<IssuePatchEdit> = []
-    let first: Option<Span> = .None
     for query in selects {
-        let end = query.projection_end
-        if end <= query.start + 1 { continue }
-        // The final token includes any closing delimiters and type suffix.
-        // A partial expression span could point into a function argument list.
+        if !cv_select_clause(doc, stmt, query) { continue }
+        let suffix = cv_select_suffix(doc, query)
+        let end = if suffix is .Some(range) { range.end } else { query.projection_end }
+        let empty = end <= query.projection_start
+        if empty && (doc.dialect != "postgres" || end != query.start + 1) { continue }
         let last = ts[end - 1]
         let item = if last.text == "," { end - 2 } else { end - 1 }
-        if item == query.start { continue }
-        if ts[item].kind == "string" && (cv_string_alias(doc, item) ||
-            (!required && ts[item - 1].kind == "string")) { continue }
-        if required && !query.has_boundary && last.text == "," {
-            if first.is_none() { first = .Some(cv_point(ts[item].end)) }
-            continue
-        }
+        if item == query.start && !empty { continue }
+        // Measure from SELECT through the last target, excluding any
+        // trailing comma, comment and whitespace before the next clause.
+        let required = policy == "require" || (policy == "require_multiline_forbid_single_line" &&
+            std.bytes.find_byte2(doc.sql, ts[query.start].start, ts[item].end, '\r', '\n') < ts[item].end)
         if last.depth != ts[query.start].depth || required == (last.text == ",") { continue }
-        if !required && !query.has_boundary { continue }
-        if !required && !doc.statement_local_positions {
-            if !cv_location_fits(doc.sql, stmt.span.start, ts[item].end, last.start) { continue }
-            if end + 1 < query.end && ts[end].word("FROM") &&
-                !cv_location_fits(doc.sql, stmt.span.start, ts[end + 1].start, stmt.span.end) { continue }
+        if required {
+            let target = if suffix is .Some(range) { st_span(ts, range.start, range.end) }
+                else if empty { last.span() } else { cv_last_target(ts, query, doc.dialect) }
+            let edits: Vec<IssuePatchEdit> = []
+            if !empty && suffix.is_none() && !(end < stmt.end && ts[end].word("OVERLAPS")) {
+                edits.push(cv_edit(cv_point(last.end), ","))
+            }
+            issues.push(cv_issue(stmt.index, "LINT_CV_003", "Trailing comma in select statement required",
+                .Some(target), move edits))
+        } else {
+            issues.push(cv_replace(stmt.index, "LINT_CV_003", "Trailing comma in select statement forbidden",
+                last.span(), ""))
         }
-        if !required && cv_partial_end(ts, query.start + 1, end - 1) {
-            // Dedicated CONVERT nodes can expose an argument separator.
-            // Only the comma after the entire call may be removed.
-            if ts[end - 2].text != ")" { continue }
-            let open = cv_open_paren(ts, query.start + 1, end - 2)
-            if open <= query.start + 1 || !ts[open - 1].word("CONVERT") { continue }
-        }
-        let span = if required { cv_point(last.end) } else { last.span() }
-        if first.is_none() { first = .Some(span) }
-        if query.has_boundary { edits.push(cv_edit(span, if required { "," } else { "" })) }
     }
-    if first.is_none() { return }
-    let message = if required { "Use trailing comma before FROM in SELECT clause." }
-        else { "Avoid trailing comma before FROM in SELECT clause." }
-    issues.push(cv_issue(stmt.index, "LINT_CV_003", message, first, move edits))
 }

@@ -1,0 +1,179 @@
+namespace flowscope
+
+// In db..items.id and ..items.id the schema can be absent. A column
+// still needs a table immediately before it. A routine can itself be
+// the last component after an omitted schema, as in db..get_id(x).
+priv fn val_mssql_omitted_part(mut p: ValParser) -> bool fails { ValError } {
+    while val_take(mut p, ".") {}
+    let name = p.i
+    val_mssql_source_ident(mut p)?
+    if val_key(p) is "." | "::" { return true }
+    if !val_matches(p, "(") { fail val_expected(p, "a qualified column or routine call") }
+    let _ = val_invocation(mut p, name)?
+    false
+}
+
+// A pseudo-column follows the same three-qualifier limit as a wildcard.
+// Ordinary column and property paths can be longer.
+priv fn val_mssql_field(p: ValParser) -> bool {
+    let key = val_key(p)
+    if val_kind(p, "quoted") && p.t[p.i].text.len() == 2 { return false }
+    let pseudo = (key is "IDENTITYCOL" | "ROWGUIDCOL") || val_mssql_pseudocolumn(key)
+    if !pseudo {
+        if val_kind(p, "string") && key.starts_with("$") { return key == r"$PARTITION" && val_next_is(p, ".") }
+        return !key.starts_with("@") && (!val_mssql_source_reserved(key) || key == "USER" && val_next_is(p, "("))
+    }
+    let i = p.i
+    for _ in 0..3 {
+        if i == 0 || p.t[i - 1].text != "." { return true }
+        i -= 1
+        if i > 0 && p.t[i - 1].ident() { i -= 1 }
+    }
+    i == 0 || p.t[i - 1].text != "."
+}
+
+// ODBC literals and functions have distinct productions in Transact-SQL.
+// Callers consume the opening brace, including query hints and rowsets.
+priv fn val_mssql_odbc_literal(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "D" | "T" | "TS" | "GUID") { fail val_expected(p, "ODBC literal") }
+    p.i += 1
+    val_mssql_literal_string(mut p, "ODBC literal string")?
+    val_need(mut p, "}")?
+}
+
+priv fn val_mssql_odbc_word(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") { fail val_expected(p, "an unquoted identifier") }
+    val_mssql_source_ident(mut p)?
+}
+
+priv fn val_mssql_odbc(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FN") { val_mssql_odbc_literal(mut p)?; return }
+    let name = p.i
+    match val_key(p) {
+        "DATABASE" | "USER" | "CURRENT_DATE" | "CONVERT" | "TRUNCATE" | "LEFT" | "RIGHT" | "INSERT" => p.i += 1,
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" => {
+            p.i += 1
+            if val_take(mut p, "}") { return }
+        },
+        _ => val_mssql_odbc_word(mut p)?,
+    }
+    val_need(mut p, "(")?
+    match p.t[name].upper {
+        "DATABASE" | "USER" | "CURRENT_DATE" => (),
+        "CONVERT" | "TRUNCATE" => {
+            val_mssql_scalar(mut p)?
+            val_need(mut p, ",")?
+            if p.t[name].word("CONVERT") { val_mssql_odbc_word(mut p)? }
+            else { val_mssql_scalar(mut p)? }
+        },
+        "EXTRACT" => {
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, "FROM")?
+            val_mssql_scalar(mut p)?
+        },
+        _ if !val_matches(p, ")") || (p.t[name].upper is "INSERT" | "LEFT" | "RIGHT") => {
+            val_mssql_scalar(mut p)?
+            while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+        },
+        _ => (),
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, "}")?
+}
+
+priv fn val_fabric_ai(name: view str) -> bool {
+    name is "AI_ANALYZE_SENTIMENT" | "AI_CLASSIFY" | "AI_EXTRACT" | "AI_FIX_GRAMMAR" |
+        "AI_GENERATE_RESPONSE" | "AI_SUMMARIZE" | "AI_TRANSLATE"
+}
+
+priv fn val_fabric_ai_call(mut p: ValParser, name: u64) fails { ValError } {
+    val_need(mut p, "(")?
+    val_mssql_scalar(mut p)?
+    if p.t[name].upper is "AI_CLASSIFY" | "AI_EXTRACT" | "AI_TRANSLATE" {
+        val_need(mut p, ",")?
+        val_mssql_scalar(mut p)?
+        if !p.t[name].word("AI_TRANSLATE") {
+            while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+        }
+    } else if p.t[name].word("AI_GENERATE_RESPONSE") && val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+    if val_key(p) is "DEFAULT" | "NULL" | "ERROR" {
+        if val_take(mut p, "DEFAULT") { val_mssql_literal_string(mut p, "a default string")? }
+        else { p.i += 1 }
+        val_need(mut p, "ON")?
+        val_need(mut p, "ERROR")?
+    }
+    val_need(mut p, ")")?
+}
+
+// Projection visitors also consume the assignment on the left of an
+// expression. A quoted string can name the output, e.g. N'label' = x.
+priv fn val_mssql_item_value(mut p: ValParser, projection: bool) fails { ValError } {
+    if projection && (val_next(p) is "=" | "==") && (val_ident_at(p) || val_kind(p, "string")) {
+        val_expr(mut p)?
+        return
+    }
+    // The compatibility grammar permits NOT as an ordinary routine
+    // with named or wildcard arguments. Parse malformed predicates far
+    // enough to preserve the diagnostic at the missing operand.
+    if val_has_pair(p, "NOT", "(") { val_expr(mut p)?; return }
+    if val_key(p) is "CONTAINS" | "FREETEXT" {
+        val_expr(mut p)?
+        fail val_error(p, "A predicate is not a scalar expression")
+    }
+    val_mssql_scalar(mut p)?
+    if projection && val_precedence(p) > 0 && val_precedence(p) <= 20 {
+        let _ = val_infix(mut p, 0)?
+        fail val_error(p, "A predicate is not a scalar expression")
+    }
+}
+
+priv fn val_mssql_user_routine(t: [Token], first: u64) -> bool {
+    first >= 2 && (t[first - 2].kind == "quoted" || first >= 3 && (t[first - 3].text is "." | "::"))
+}
+
+// Policy predicates always call a user function. Like quoted and
+// qualified calls, they accept defaults only without a quantifier.
+// A wildcard can stand alone as the entire argument list of a built-in.
+priv fn val_mssql_arguments(mut p: ValParser, user: bool = false) -> u64 fails { ValError } {
+    if val_take(mut p, ")") { return 0 }
+    let udf = user || val_mssql_user_routine(p.t, p.i)
+    if !udf && val_take(mut p, "*") { val_need(mut p, ")")?; return 1 }
+    let count: u64 = 0
+    let quantified = val_key(p) is "ALL" | "DISTINCT"
+    if quantified { p.i += 1 }
+    loop {
+        if !udf && p.dialect == "mssql" && !quantified {
+            if val_matches(p, "*") { fail val_expected(p, "a scalar argument") }
+            if val_ident_at(p) && val_next_is(p, "->") {
+                p.i += 2
+                val_mssql_scalar(mut p)?
+                if val_take(mut p, ":") { val_expr(mut p)? }
+            } else { val_function_arg(mut p)? }
+        } else if !udf || quantified || !val_take(mut p, "DEFAULT") {
+            val_mssql_scalar(mut p)?
+        }
+        count += 1
+        if quantified && !udf || !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    count
+}
+
+priv fn val_mssql_like(mut p: ValParser) fails { ValError } {
+    val_mssql_scalar(mut p)?
+    let escape = val_take(mut p, "{")
+    if escape || val_matches(p, "ESCAPE") {
+        val_need(mut p, "ESCAPE")?
+        val_mssql_scalar(mut p)?
+        if escape { val_need(mut p, "}")? }
+    }
+    if val_precedence(p) >= 17 { fail val_expected(p, "a boolean operator") }
+}
+
+priv fn val_mssql_comparison_rhs(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "ANY" | "SOME" | "ALL" {
+        p.i += 1
+        val_need(mut p, "(")?
+        val_derived(mut p)?
+    } else { val_mssql_scalar(mut p)? }
+}

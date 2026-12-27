@@ -1,0 +1,81 @@
+namespace flowscope
+
+test "T-SQL UPDATE and DELETE targets are distinct from their joined FROM sources" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "UPDATE t SET n=src.x FROM dbo.dst AS t JOIN src ON t.id=src.id",
+            "UPDATE @items SET v=1 WHERE CURRENT OF @cursor",
+            "UPDATE db..t WITH (ROWLOCK, NOWAIT) SET n=DEFAULT OPTION(RECOMPILE)",
+            "DELETE t OUTPUT deleted.id FROM dbo.dst AS t JOIN src ON src.id=t.id",
+            "DELETE FROM t WITH (FORCESEEK) WHERE CURRENT OF GLOBAL c",
+            "DELETE FROM t WHERE CURRENT OF GLOBAL OPTION(RECOMPILE)",
+            "UPDATE OPENQUERY(s,'cmd') output SET n=1",
+            "DELETE OPENROWSET(BULK 'f', SINGLE_CLOB) AS s(v) WHERE v=1",
+            "DELETE FROM OPENDATASOURCE('p','c').dbo.t d OUTPUT deleted.id",
+            "DELETE OPENQUERY(s,'cmd') OUTPUT OUTPUT deleted.*"
+        ] { check_val_accept(sql, dialect) }
+        for sql in ["DELETE t THROW", "DELETE FROM t (SELECT 1)", "DELETE OPENQUERY(s,'x') THROW 50000,@m,1",
+            "UPDATE t SET x=1 WHERE CURRENT OF GLOBAL SELECT 2"] {
+            assert parse_sql_with_dialect(sql, dialect)?.len() == 2
+        }
+        for sql in [
+            "UPDATE OR REPLACE t SET x=1", "UPDATE t JOIN u ON t.k=u.k SET t.x=1",
+            "UPDATE t FROM u SET x=1", "UPDATE (SELECT 1 AS x) AS t SET x=2",
+            "DELETE (a JOIN b ON a.k=b.k)", "DELETE FROM t AS t WHERE t.k=1", "DELETE FROM @t d",
+            "DELETE FROM t TABLESAMPLE(1)", "DELETE FROM dbo.t FOR SYSTEM_TIME AS OF @ts",
+            "DELETE FROM public.t", "UPDATE dbo.public.t SET x=1",
+            "UPDATE @t WITH (ROWLOCK) SET x=1", "UPDATE dbo.t WITH (INDEX(ix)) SET x=1",
+            "DELETE t WITH (FORCESEEK(ix (k)))", "UPDATE t SET v=1 WHERE CURRENT OF GLOBAL @c",
+            "DELETE FROM t WHERE CURRENT OF []", "UPDATE t SET v=1 WHERE CURRENT OF SELECT",
+            "DELETE FROM t ORDER BY x", "DELETE FROM t LIMIT 1", "UPDATE t SET x=1 LIMIT 1",
+            "UPDATE t SET x=1 RETURNING x", "DELETE t RETURNING *", "DELETE FROM t USING s",
+            "DELETE QUICK t WHERE a=1", "DELETE FROM OPENQUERY(s,'cmd') OUTPUT deleted.*"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL DML distinguishes a table column list from a function destination" {
+    for dialect in ["mssql", "fabric"] {
+        for args in ["", "1+2, col", "-3", "DEFAULT, (SELECT k FROM src)", "@id", "{d '2026-01-01'}"] {
+            let sql = "dbo.f($args)"
+            let t = lex(sql, dialect)
+            let p = ValParser { t: t.view_of(), sql, dialect }
+            let (name, provider) = val_mssql_mutation_target(mut p, false)?
+            assert name.is_none() && !provider && p.i == t.len()
+            check_val_accept("UPDATE $sql SET x=1", dialect)
+            check_val_accept("DELETE FROM $sql", dialect)
+            check_val_accept("INSERT $sql(k) VALUES(1)", dialect)
+        }
+        for sql in ["dbo.f(a)", "dbo.f([a])", "dbo.f(ROWLOCK)"] {
+            let t = lex(sql, dialect)
+            let p = ValParser { t: t.view_of(), sql, dialect }
+            let (name, provider, _, _) = val_mssql_insert_ranges(mut p)?
+            assert name == .Some(Span { start: 0, end: 3 }) && !provider && p.i == t.len()
+            assert (try parse_sql_with_dialect("DELETE FROM $sql", dialect)).is_err()
+        }
+        for sql in [
+            "UPDATE dbo.f(col) SET x=1", "UPDATE dbo.f(@x) AS x SET y=1",
+            "DELETE FROM dbo.f(-@x)", "INSERT dbo.f(-0x01) VALUES(1)",
+            "DELETE dbo.f(+1)", "UPDATE dbo.f((SELECT 1)) SET x=1", "DELETE dbo.f({fn NOW()})"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "SQLFluff retains T-SQL UPDATE aliases and the Synapse joined DELETE" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "UPDATE t AS x SET x.v=1", "UPDATE t x WITH (ROWLOCK) SET x.v=1",
+            "UPDATE t (ROWLOCK) SET n=1", "UPDATE t WITH (INDEX(ix)) SET v=1",
+            "DELETE FROM @t WITH (ROWLOCK)", "DELETE FROM t (INDEX=ix)",
+            "DELETE FROM t JOIN u ON t.id=u.id WHERE t.x=1", "DELETE FROM OPENQUERY(s,'cmd') OUTPUT deleted.id"
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+        for sql in ["DELETE FROM t JOIN u", "DELETE FROM t JOIN u ON", "DELETE t JOIN u ON t.k=u.k",
+            "UPDATE t AS SET n=1", "UPDATE t (bad) SET n=1", "UPDATE t JOIN s ON t.k=s.k SET n=1",
+            "UPDATE t FROM s SET n=1", "DELETE FROM t USING (SELECT id FROM s) u"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+}

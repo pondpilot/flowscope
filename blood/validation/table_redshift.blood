@@ -1,0 +1,172 @@
+namespace flowscope
+
+// Redshift SUPER projections and output column lists take identifiers.
+// In particular, a quoted string cannot stand in for a column name.
+priv fn val_redshift_field(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"") && p.t[p.i].text.len() > 2 ||
+        val_kind(p, "word") && !(val_key(p) is "SELECT" | "FROM" | "WHERE" | "AS" | "ON" | "JOIN" |
+            "USING" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "WITH" | "FOR" | "IN" |
+            "TRUE" | "FALSE" | "NULL" | "AND" | "OR" | "NOT" | "UNION" | "INTERSECT" | "EXCEPT") {
+        p.i += 1
+    } else { fail val_expected(p, "a Redshift identifier") }
+}
+
+priv fn val_redshift_path(mut p: ValParser) fails { ValError } {
+    val_redshift_field(mut p)?
+    while val_take(mut p, ".") { val_redshift_field(mut p)? }
+    if val_matches(p, "[") { val_json_path(mut p)? }
+}
+
+// UNNEST has one SUPER input and produces one value column. WITH OFFSET
+// adds a second column named offset_col when its label is omitted.
+priv fn val_redshift_unnest(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    val_need(mut p, "UNNEST")?
+    if p.lint_extensions {
+        // SQLFluff parses an ordinary table call and optional alias here.
+        val_table_arguments(mut p, false)?
+        let _ = val_pair(mut p, "WITH", "OFFSET")
+        let info = ValFactorInfo {}
+        val_factor_alias(mut p, mut info)?
+        return info
+    }
+    val_need(mut p, "(")?
+    val_redshift_path(mut p)?
+    val_need(mut p, ")")?
+    let offset = val_pair(mut p, "WITH", "OFFSET")
+    let start = p.i
+    let _ = val_take(mut p, "AS")
+    val_redshift_field(mut p)?
+    val_need(mut p, "(")?
+    val_redshift_field(mut p)?
+    if offset && val_take(mut p, ",") { val_redshift_field(mut p)? }
+    val_need(mut p, ")")?
+    ValFactorInfo { alias: .Some(Span { start, end: p.i }) }
+}
+
+// A PartiQL UNPIVOT introduces a source, unlike the relational UNPIVOT
+// suffix. SQLGlot also accepts an unlabeled object path.
+priv fn val_redshift_object(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    let info = ValFactorInfo { wrapped: true }
+    let grouped = val_take(mut p, "(")
+    val_redshift_path(mut p)?
+    if grouped { val_need(mut p, ")")? }
+    let start = p.i
+    let explicit = val_take(mut p, "AS")
+    // SQLFluff interprets a parenthesized object as a table call with
+    // a column alias list. That grammar has no separate AT label.
+    let labels = grouped && p.lint_extensions && val_next_is(p, "(")
+    if explicit || labels {
+        val_redshift_field(mut p)?
+        if labels {
+            val_need(mut p, "(")?
+            val_redshift_field(mut p)?
+            while val_take(mut p, ",") { val_redshift_field(mut p)? }
+            val_need(mut p, ")")?
+        }
+        info.alias = .Some(Span { start, end: p.i })
+        if !labels && val_take(mut p, "AT") { val_redshift_field(mut p)? }
+    }
+    info
+}
+
+// Check the parsed expression in its own scope. Cast type names and
+// date parts are not column references. Binding a scalar function and
+// checking its volatility or the resulting type require a catalog.
+priv fn val_redshift_constant(mut p: ValParser, start: u64, snapshot: bool) fails { ValError } {
+    let end = p.i
+    let i = start
+    while i < end {
+        let token = p.t[i]
+        let key = token.upper
+        // Dollar parameters are lexed as strings. A dollar-quoted
+        // literal also has a closing marker after the first dollar.
+        if snapshot && token.text.starts_with("$") && (token.text.len() == 1 || !token.text.ends_with("$")) { break }
+        if token.kind is "string" | "number" { i += 1; continue }
+        if key == "," && p.t[start].text == "(" && token.depth == p.t[start].depth + 1 { break }
+        if key is "AS" | "::" {
+            let cast = ValParser { t: p.t[..end], i: i + 1, sql: p.sql, dialect: p.dialect }
+            val_type(mut cast)?
+            i = cast.i
+            continue
+        }
+        if key is "SELECT" | "WITH" | "VALUES" | "OVER" | "WITHIN" | "FILTER" ||
+            snapshot && ((key is "CASE" | "COALESCE" | "NULLIF" | "NVL" | "NVL2" | "DECODE" |
+                "GETDATE" | "RANDOM" | "TIMEOFDAY" | "?" | ":" | "@") ||
+                key == "%" && val_percent_end(p.t, i) > i) { break }
+        if !val_identifier_expr(token, p.dialect) || (key is "SYSDATE" | "INTERVAL" | "AT" | "TIME" | "ZONE" |
+            "TO" | "IS" | "NOT" | "AND" | "OR" | "LIKE" | "ILIKE" | "BETWEEN" | "IN" | "FROM" |
+            "CASE" | "WHEN" | "THEN" | "ELSE" | "END") {
+            i += 1
+            continue
+        }
+        if i + 1 < end && p.t[i + 1].text == "(" {
+            if aggregate_function(key, p.dialect) || (key is "LISTAGG" | "PERCENTILE_CONT" | "PERCENTILE_DISC") { break }
+        } else if i + 1 < end && p.t[i + 1].kind == "string" && (key is "DATE" | "TIMESTAMP" | "TIMESTAMPTZ") {
+            i += 2
+            continue
+        } else if i >= start + 2 && p.t[i - 1].text == "(" && (p.t[i - 2].upper is "DATEADD" |
+            "DATEDIFF" | "DATE_PART" | "DATE_TRUNC" | "EXTRACT") {
+            let part = ValParser { t: p.t[..end], i, sql: p.sql, dialect: p.dialect }
+            val_date_field(mut part)?
+        } else if i == start || !(p.t[i - 1].kind is "string" | "number") && !p.t[i - 1].word("TO") ||
+            !val_interval_field(key, p.dialect) { break }
+        i += 1
+    }
+    if i == end { return }
+    p.i = i
+    fail val_expected(p, if snapshot { "a constant AS OF timestamp" } else { "a constant PIVOT value" })
+}
+
+// Iceberg time travel attaches to a table before its alias. The bare
+// form must include a date. Resolve timezone, retention and the actual
+// timestamp value on the server.
+priv fn val_redshift_time(mut p: ValParser) -> Span fails { ValError } {
+    val_need(mut p, "AS")?
+    val_need(mut p, "OF")?
+    val_need(mut p, "TIMESTAMP")?
+    let start = p.i
+    if val_take(mut p, "(") {
+        let value = p.i
+        val_expr(mut p)?
+        val_redshift_constant(mut p, value, true)?
+        val_need(mut p, ")")?
+        return Span { start: value, end: p.i - 1 }
+    }
+    if !val_plain_literal(p) || !p.t[p.i].text.starts_with("'") { fail val_expected(p, "a timestamp literal or (expression)") }
+    let raw = p.t[p.i].text
+    if raw.len() < 3 || !raw.ends_with("'") { fail val_expected(p, "a timestamp literal including a date") }
+    let date = raw[1..raw.len() - 1].trim()
+    if date.is_empty() || date.len() > 2 && (date.byte(1) == ':' || date.byte(2) == ':') {
+        fail val_expected(p, "a timestamp literal including a date")
+    }
+    p.i += 1
+    Span { start, end: p.i }
+}
+
+// The historical clause can only follow a read source. Write targets
+// still allow a schema-qualified name and an optional target alias.
+priv fn val_redshift_target(mut p: ValParser) fails { ValError } {
+    val_redshift_field(mut p)?
+    while val_take(mut p, ".") { val_redshift_field(mut p)? }
+    if val_redshift_time_start(p.t, p.i) { fail val_expected(p, "a write target without AS OF TIMESTAMP") }
+    let explicit = val_take(mut p, "AS")
+    val_alias_label(mut p, explicit, true)?
+}
+
+priv fn val_redshift_time_start(t: [Token], at: u64) -> bool {
+    val_at(t, at) == "AS" && val_at(t, at + 1) == "OF" && val_at(t, at + 2) == "TIMESTAMP"
+}
+
+// This token sequence can only be a table version in a completed query.
+// It is forbidden in view definitions, including nested CTEs and scalar
+// subqueries, and remains valid in a separate statement in the batch.
+priv fn val_redshift_view_query(mut p: ValParser) fails { ValError } {
+    let first = p.i
+    val_query(mut p, .ReadOnly)?
+    for i in first..p.i {
+        if i + 2 < p.i && val_redshift_time_start(p.t, i) {
+            p.i = i
+            fail val_expected(p, "a view query without AS OF TIMESTAMP")
+        }
+    }
+}

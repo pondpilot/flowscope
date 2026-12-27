@@ -12,18 +12,22 @@ priv fn val_partition_bound(mut p: ValParser) fails { ValError } {
         val_bound_values(mut p, true)?
     } else if val_take(mut p, "WITH") {
         val_need(mut p, "(")?
-        val_need(mut p, "MODULUS")?
-        val_uint(mut p)?
+        let postgres = p.dialect == "postgres"
+        let reversed = postgres && val_matches(p, "REMAINDER")
+        val_need(mut p, val_choice(reversed, "REMAINDER", "MODULUS"))?
+        if postgres { val_pg_unsigned_integer(mut p, "literal int")? }
+        else { val_uint(mut p)? }
         val_need(mut p, ",")?
-        val_need(mut p, "REMAINDER")?
-        val_uint(mut p)?
+        val_need(mut p, val_choice(reversed, "MODULUS", "REMAINDER"))?
+        if postgres { val_pg_unsigned_integer(mut p, "literal int")? }
+        else { val_uint(mut p)? }
         val_need(mut p, ")")?
     } else { fail val_expected(p, "IN, FROM, or WITH after FOR VALUES") }
 }
 
 priv fn val_bound_values(mut p: ValParser, range: bool) fails { ValError } {
     val_need(mut p, "(")?
-    if val_key(p) == ")" { fail val_expected(p, "at least one value") }
+    if val_matches(p, ")") { fail val_expected(p, "at least one value") }
     // Only range bounds have MINVALUE and MAXVALUE sentinels. IN can
     // use the same words as identifiers inside arbitrary expressions.
     loop {
@@ -44,12 +48,12 @@ priv fn val_on_commit(mut p: ValParser) fails { ValError } {
 
 // DuckDB's optional lists permit a trailing comma even with zero entries.
 priv fn val_sql_options_empty(p: ValParser) -> bool {
-    val_next(p) == ")" || (p.dialect == "duckdb" && val_next(p) == "," && val_at(p.t, p.i + 2) == ")")
+    val_next_is(p, ")") || (p.dialect == "duckdb" && val_next_is(p, ",") && val_at(p.t, p.i + 2) == ")")
 }
 
 priv fn val_take_empty_list(mut p: ValParser) -> bool {
-    if val_key(p) != "(" || !val_sql_options_empty(p) { return false }
-    p.i += if val_next(p) == ")" { 2 } else { 3 }
+    if !val_matches(p, "(") || !val_sql_options_empty(p) { return false }
+    p.i += if val_next_is(p, ")") { 2 } else { 3 }
     true
 }
 
@@ -57,20 +61,28 @@ priv fn val_take_empty_list(mut p: ValParser) -> bool {
 priv fn val_sql_options(mut p: ValParser, allow_empty: bool = true) fails { ValError } {
     if allow_empty && val_take_empty_list(mut p) { return }
     val_need(mut p, "(")?
-    let mssql = p.dialect == "generic" || p.dialect == "mssql"
     loop {
-        if mssql && val_take(mut p, "CLUSTERED") {
-            val_clustered_option(mut p)?
-        } else if mssql && val_take(mut p, "PARTITION") {
-            val_need(mut p, "(")?
-            val_ident(mut p)?
-            val_need(mut p, "RANGE")?
-            if !val_take(mut p, "LEFT") { let _ = val_take(mut p, "RIGHT") }
-            val_need(mut p, "FOR")?
-            val_need(mut p, "VALUES")?
-            val_ddl_exprs(mut p)?
+        if (p.dialect is "presto" | "generic") && val_pair(mut p, "PARTITIONED", "BY") {
+            val_need(mut p, "=")?
+            val_names(mut p)?
+        } else if p.dialect == "generic" && val_has_pair(p, "PARTITIONED_BY", "=") &&
+            val_at(p.t, p.i + 2) == "(" && p.i + 4 < p.t.len() && p.t[p.i + 4].ident() {
+            // A typed partition list declares columns. Expression lists and
+            // ARRAY literals follow the normal property value grammar.
+            p.i += 3
+            loop {
+                val_ident(mut p)?
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
             val_need(mut p, ")")?
-        } else if !mssql || !val_take(mut p, "HEAP") {
+        } else if p.dialect == "bigquery" {
+            val_bigquery_option(mut p)?
+        } else if p.dialect == "generic" && val_take(mut p, "CLUSTERED") {
+            val_clustered_option(mut p)?
+        } else if p.dialect == "generic" && val_take(mut p, "PARTITION") {
+            val_mssql_partition_option(mut p)?
+        } else if p.dialect != "generic" || !val_take(mut p, "HEAP") {
             val_ident(mut p)?
             val_need(mut p, "=")?
             val_expr(mut p)?
@@ -86,7 +98,7 @@ priv fn val_sql_options(mut p: ValParser, allow_empty: bool = true) fails { ValE
 priv fn val_clustered_option(mut p: ValParser) fails { ValError } {
     if val_pair(mut p, "COLUMNSTORE", "INDEX") {
         if val_take(mut p, "ORDER") {
-            if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
+            if !val_matches(p, "(") { fail val_expected(p, "a list of columns in parentheses") }
             val_names(mut p)?
         }
     } else if val_take(mut p, "INDEX") {
@@ -101,14 +113,41 @@ priv fn val_clustered_option(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_table_config(mut p: ValParser) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" | "singlestore" {
+        let _ = val_mysql_layout(mut p, false)?
+        return
+    }
+    if p.dialect == "oracle" && val_oracle_physical(mut p, false)? { return }
     if val_take(mut p, "INHERITS") {
         if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
-        val_table_name(mut p)?
+        val_ddl_name(mut p, true)?
         while val_take(mut p, ",") {
             if p.dialect == "duckdb" && val_list_end(p) { break }
-            val_table_name(mut p)?
+            val_ddl_name(mut p, true)?
         }
         val_need(mut p, ")")?
+    }
+    if p.dialect == "greenplum" { val_greenplum_layout(mut p)?; return }
+    if val_in_family(p, "postgres") {
+        if val_pair(mut p, "PARTITION", "BY") {
+            if !(val_key(p) is "RANGE" | "LIST" | "HASH") { fail val_expected(p, "RANGE, LIST or HASH") }
+            p.i += 1
+            if p.dialect == "postgres" { val_pg_partition_keys(mut p)? }
+            else { val_ddl_exprs(mut p)? }
+        }
+        if val_take(mut p, "USING") { val_ddl_ident(mut p)? }
+        if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+        else { let _ = val_pair(mut p, "WITHOUT", "OIDS") }
+        if val_pair(mut p, "ON", "COMMIT") { val_on_commit(mut p)? }
+        if p.dialect == "postgres" {
+            while val_take(mut p, "TABLESPACE") {
+                val_pg_colid(mut p)?
+                if !p.lint_extensions { break }
+            }
+            return
+        }
+        while val_plain_table_option(mut p)? {}
+        return
     }
     let options = false
     if val_take(mut p, "WITH") {
@@ -119,12 +158,11 @@ priv fn val_table_config(mut p: ValParser) fails { ValError } {
         options = options || !val_sql_options_empty(p)
         val_sql_options(mut p)?
     }
-    let bigquery = p.dialect == "generic" || p.dialect == "bigquery"
-    if (bigquery || p.dialect == "postgres") && val_pair(mut p, "PARTITION", "BY") {
-        val_expr(mut p)?
+    if p.dialect == "generic" {
+        if val_pair(mut p, "PARTITION", "BY") { val_expr(mut p)? }
+        if val_pair(mut p, "CLUSTER", "BY") { val_expr_list(mut p)? }
     }
-    if bigquery && val_pair(mut p, "CLUSTER", "BY") { val_expr_list(mut p)? }
-    if bigquery && val_take(mut p, "OPTIONS") {
+    if p.dialect == "generic" && val_take(mut p, "OPTIONS") {
         val_sql_options(mut p)?
     } else if !options && p.dialect != "hive" {
         while val_plain_table_option(mut p)? { let _ = val_take(mut p, ",") }
@@ -134,6 +172,7 @@ priv fn val_table_config(mut p: ValParser) fails { ValError } {
 priv fn val_plain_table_option(mut p: ValParser) -> bool fails { ValError } {
     if val_pair(mut p, "START", "TRANSACTION") { return true }
     if val_take(mut p, "COMMENT") {
+        if p.dialect == "exasol" { val_need(mut p, "IS")? }
         val_table_comment(mut p)?
         return true
     }
@@ -141,10 +180,11 @@ priv fn val_plain_table_option(mut p: ValParser) -> bool fails { ValError } {
         let _ = val_take(mut p, "=")
         if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "Token::Word") }
         p.i += 1
-        if val_key(p) == "(" && !val_take_empty_list(mut p) { val_names(mut p)? }
+        if val_matches(p, "(") && !val_take_empty_list(mut p) { val_names(mut p)? }
         return true
     }
     if val_take(mut p, "TABLESPACE") {
+        if p.dialect == "postgres" { val_pg_colid(mut p)?; return true }
         let _ = val_take(mut p, "=")
         if !val_ident_at(p) || (val_kind(p, "string") && !p.t[p.i].text.starts_with("'")) {
             fail val_expected(p, "Token::Word")
@@ -161,17 +201,22 @@ priv fn val_plain_table_option(mut p: ValParser) -> bool fails { ValError } {
         return true
     }
     if val_take(mut p, "UNION") {
-        let _ = val_take(mut p, "=")
-        if val_key(p) != "(" { fail val_expected(p, "Token::LParen") }
-        if !val_take_empty_list(mut p) { val_names(mut p)? }
+        val_mysql_equal(mut p)
+        if !val_matches(p, "(") { fail val_expected(p, "Token::LParen") }
+        if val_take_empty_list(mut p) { return true }
+        if p.dialect is "mysql" | "mariadb" {
+            p.i += 1
+            val_mysql_table_list(mut p)?
+            val_need(mut p, ")")?
+        } else { val_names(mut p)? }
         return true
     }
     let start = p.i
     let _ = val_take(mut p, "DEFAULT")
-    if !val_take(mut p, "CHARSET") && !val_take(mut p, "COLLATE") && !val_pair(mut p, "CHARACTER", "SET") {
+    if !val_mysql_charset(mut p) && !val_take(mut p, "COLLATE") {
         p.i = start
         match val_key(p) {
-            "DATA" | "INDEX" if val_next(p) == "DIRECTORY" => p.i += 2,
+            "DATA" | "INDEX" if val_next_is(p, "DIRECTORY") => p.i += 2,
             "KEY_BLOCK_SIZE" | "ROW_FORMAT" | "PACK_KEYS" | "STATS_AUTO_RECALC" |
             "STATS_PERSISTENT" | "STATS_SAMPLE_PAGES" | "DELAY_KEY_WRITE" | "COMPRESSION" |
             "ENCRYPTION" | "MAX_ROWS" | "MIN_ROWS" | "AUTOEXTEND_SIZE" | "AVG_ROW_LENGTH" |

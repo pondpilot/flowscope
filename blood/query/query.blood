@@ -4,8 +4,33 @@ namespace flowscope
 /// remain visible for alias diagnostics until their enclosing query returns.
 pub fn analyze_query(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
                      target: Option<str>) -> Vec<OutputColumn> {
+    query_result(mut ctx, tokens, start, end, target, false)
+}
+
+// Column lists and DuckDB's generated suffixes can distinguish equal names.
+// Keep the owner and its naming policy together across nested subqueries.
+priv struct QueryProjection {
+    priv owner: str
+    priv labelled: bool
+}
+
+// A derived table exposes one set of columns. Statement outputs and
+// recursive terms keep their per-branch projections in the result.
+priv fn query_result(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                     target: Option<str>, relation: bool, labelled: bool = false) -> Vec<OutputColumn> {
     let checkpoint = ctx.query_columns.len()
-    query_visit(mut ctx, tokens, start, end, target)
+    // A BigQuery set immediately before a pipe exposes just the first
+    // operand's labels. BY NAME still uses its own alignment rules.
+    let pipe = ctx.reg.dialect == "bigquery" && end < tokens.len() && tokens[end].text == "|>"
+    let align = relation && (rel_projection_positions(ctx.reg.dialect) || pipe)
+    let body = if align { query_unwrap(tokens, start, end) } else { QueryRange { start, end } }
+    let outer = std.mem.take(mut ctx.projection)
+    if align && (ctx.reg.dialect is "postgres" | "duckdb") && body.start < body.end && body.end <= tokens.len() &&
+        !(tokens[body.start].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY") && target is .Some(owner) {
+        ctx.projection = .Some(QueryProjection { owner: owner.clone(), labelled })
+    }
+    query_visit(mut ctx, tokens, body.start, body.end, target, [], align)
+    ctx.projection = move outer
     if checkpoint == 0 { return std.mem.take(mut ctx.query_columns) }
     let columns = ctx.query_columns.slice(checkpoint, ctx.query_columns.len())
     ctx.query_columns.truncate(checkpoint)
@@ -18,25 +43,96 @@ pub fn analyze_expression_subquery(mut ctx: Context, tokens: Vec<Token>, start: 
     query_visit(mut ctx, tokens, start, end, .None)
 }
 
+// Hints precede a BigQuery statement or intervene between GROUP/ORDER
+// and BY. A named parameter beginning with @ is still an expression.
+priv fn query_after_hint(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "bigquery" && start < end && tokens[start].text == "@" {
+        return val_bigquery_hint_end(tokens.view_of()[..end], start)
+    }
+    start
+}
+
+// The objects in a Teradata LOCKING prefix are independent of the
+// tables read or written by the following statement.
+priv fn query_body_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "bigquery" { return query_after_hint(tokens, start, end, dialect) }
+    if dialect != "teradata" || start >= end || !(tokens[start].upper is "LOCK" | "LOCKING") {
+        return start
+    }
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_teradata_locking(mut p)).is_ok() { p.i } else { end }
+}
+
 priv fn query_visit(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                    target: Option<str>) {
+                    target: Option<str>, selected: Set<str> = [], relation: bool = false,
+                    positions: Vec<str> = []) {
     if start >= end || end > tokens.len() { return }
+    let first = query_body_start(tokens, start, end, ctx.reg.dialect)
+    if first >= end { return }
     if ctx.query_depth > EXPR_MAX_DEPTH {
         expr_warn_depth(mut ctx)
         return
     }
     ctx.query_depth += 1
-    let body = if tokens[start].word("WITH") {
-        query_with(mut ctx, tokens, start, end)
-    } else { start }
-    if body < end {
+    if ctx.reg.dialect == "bigquery" && first > start {
+        query_clause_queries(mut ctx, tokens, QueryRange { start, end: first }, target)
+    }
+    let bindings: Vec<QueryCteBinding> = []
+    let (body, scalar_scope) = if tokens[first].word("WITH") {
+        query_with(mut ctx, tokens, first, end, mut bindings)
+    } else { (first, false) }
+    if body < end && dml_from_ranges(tokens, body, end, ctx.reg.dialect) is .Some(writes) {
+        dml_from_insert(mut ctx, tokens, writes)
+    } else if body < end && ctx.query_depth > 1 && target.is_some() &&
+        (dialect_family(ctx.reg.dialect) is "postgres" | "mssql" | "duckdb") &&
+        tokens[body].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE" {
+        let statement = tokens.slice(body, end)
+        dml_query(mut ctx, statement, target)
+    } else if body < end {
         match tokens[body].upper {
+            "COPY" if ctx.reg.dialect == "duckdb" && target.is_some() =>
+                dml_copy_cte(mut ctx, tokens, body, end, target),
+            "CREATE" if body > first && ctx.reg.dialect == "generic" && ctx.query_depth == 1 => {
+                let statement = tokens.slice(body, end)
+                analyze_ddl(mut ctx, statement, "CREATE_TABLE_AS")
+            },
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" if body > first &&
+                (ctx.reg.dialect == "duckdb" || dialect_family(ctx.reg.dialect) == "mssql") => {
+                let statement = tokens.slice(body, end)
+                let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+                dml_query(mut ctx, statement, sink)
+            },
+            "REPLACE" if body > first && ctx.reg.dialect == "sqlite" =>
+                dml_insert(mut ctx, tokens.slice(body, end), target),
+            "INSERT" if dialect_family(ctx.reg.dialect) is "databricks" | "clickhouse" ||
+                body > first && query_pg_grouped_insert(tokens, body, end, ctx.reg.dialect) =>
+                dml_insert(mut ctx, tokens.slice(body, end), target),
             "INSERT" => query_insert_source(mut ctx, tokens, body + 1, end, target),
+            "UPDATE" | "DELETE" | "MERGE" if body > first => {
+                let statement = tokens.slice(body, end)
+                analyze_dml(mut ctx, statement, tokens[body].upper)
+            },
             "UPDATE" | "DELETE" | "MERGE" => (),
-            _ => query_set(mut ctx, tokens, body, end, target),
+            _ => {
+                // A wrapped SQL Server operand inherits its outer destination.
+                if (ctx.query_depth == 1 || dialect_family(ctx.reg.dialect) != "mssql") &&
+                    query_into_target(tokens, body, end, ctx.reg.dialect) is .Some(name) {
+                    let destination = dml_write_target(mut ctx, tokens, name)
+                    query_set(mut ctx, tokens, body, end, destination, selected)
+                } else { query_set(mut ctx, tokens, body, end, target, selected, relation, positions) }
+            },
         }
     }
+    if scalar_scope { pop_scope(mut ctx) }
+    if !bindings.is_empty() { query_close_with(mut ctx, move bindings) }
     ctx.query_depth -= 1
+    if ctx.query_depth == 0 && ctx.scopes.is_empty() && !ctx.completed_ctes.is_empty() {
+        for cte in move std.mem.take(mut ctx.completed_ctes) {
+            if !ctx.table_node_ids.contains(cte.canonical) {
+                let _ = ctx.ctes.ensure(cte.canonical.clone(), move cte)
+            }
+        }
+    }
 }
 
 // In a WITH ... INSERT query the visitor treats the insertion table as a
@@ -54,18 +150,12 @@ priv fn query_insert_source(mut ctx: Context, tokens: Vec<Token>, start: u64, en
     }
     if i < end && tokens[i].word("OVERWRITE") { i += 1 }
     if i < end && tokens[i].word("INTO") { i += 1 }
-    if i < end && tokens[i].word("LOCAL") { i += 1 }
-    if i < end && tokens[i].word("DIRECTORY") { return }
+    if !(ctx.reg.dialect is "duckdb" | "sqlite") {
+        if i < end && tokens[i].word("LOCAL") { i += 1 }
+        if i < end && tokens[i].word("DIRECTORY") { return }
+    }
     if i < end && tokens[i].word("TABLE") { i += 1 }
     if i >= end || !rel_name_part(tokens[i]) { return }
-    if ctx.reg.dialect == "clickhouse" && tokens[i].word("FUNCTION") && i + 1 < end {
-        let open = rel_name_end(tokens, i + 1, end, ctx.reg.dialect)
-        let close = matching_paren(tokens, open)
-        if close >= end { return }
-        let raw = "FUNCTION ${format_sql(tokens, i + 1, close + 1, ctx.reg.dialect)}"
-        rel_source(mut ctx, tokens, raw, .None, target)
-        return
-    }
     let stop = rel_name_end(tokens, i, end, ctx.reg.dialect)
     let raw = rel_table_name(tokens, i, stop, ctx.reg.dialect)
     rel_source(mut ctx, tokens, raw, .None, target)

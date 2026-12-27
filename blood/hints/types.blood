@@ -1,0 +1,39 @@
+namespace flowscope
+
+/// Common cast targets in native spelling. This is deliberately narrower
+/// than the parser's type vocabulary, which also accepts user-defined types.
+priv fn hints_types(dialect: str) -> Vec<str> {
+    match dialect_family(dialect) {
+        "bigquery" => ["INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC", "STRING", "BYTES", "BOOL",
+            "DATE", "TIME", "DATETIME", "TIMESTAMP", "JSON", "GEOGRAPHY", "ARRAY", "STRUCT"],
+        "clickhouse" => ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+            "Float32", "Float64", "String", "FixedString", "Decimal", "Date", "Date32", "DateTime",
+            "DateTime64", "Array", "Tuple", "Map", "Nullable", "LowCardinality", "UUID", "Bool"],
+        "databricks" | "hive" => ["TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE",
+            "DECIMAL", "STRING", "BINARY", "BOOLEAN", "DATE", "TIMESTAMP", "ARRAY", "MAP", "STRUCT"],
+        "duckdb" => ["SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UINTEGER", "UBIGINT", "FLOAT",
+            "DOUBLE", "DECIMAL", "VARCHAR", "BLOB", "BOOLEAN", "DATE", "TIME", "TIMESTAMP",
+            "TIMESTAMPTZ", "INTERVAL", "JSON", "UUID", "MAP", "STRUCT"],
+        "mssql" => ["INT", "SMALLINT", "BIGINT", "BIT", "FLOAT", "REAL", "DECIMAL", "NUMERIC",
+            "MONEY", "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "VARBINARY", "DATE", "TIME",
+            "DATETIME", "DATETIME2", "DATETIMEOFFSET", "UNIQUEIDENTIFIER", "XML"],
+        "mysql" if dialect is "mysql" | "mariadb" => ["SIGNED", "UNSIGNED", "CHAR", "BINARY",
+            "DECIMAL", "FLOAT", "DOUBLE", "DATE", "DATETIME", "TIME", "JSON"],
+        "oracle" => ["NUMBER", "INTEGER", "BINARY_FLOAT", "BINARY_DOUBLE", "CHAR", "NCHAR", "VARCHAR2",
+            "NVARCHAR2", "RAW", "DATE", "TIMESTAMP", "INTERVAL"],
+        "postgres" => ["INTEGER", "SMALLINT", "BIGINT", "REAL", "DOUBLE PRECISION", "DECIMAL",
+            "NUMERIC", "VARCHAR", "TEXT", "BOOLEAN", "BYTEA", "DATE", "TIME", "TIMESTAMP",
+            "TIMESTAMPTZ", "INTERVAL", "JSON", "JSONB", "UUID"],
+        "redshift" => ["INTEGER", "SMALLINT", "BIGINT", "FLOAT", "DECIMAL", "VARCHAR", "BOOLEAN",
+            "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "SUPER", "VARBYTE"],
+        "snowflake" => ["NUMBER", "INTEGER", "FLOAT", "VARCHAR", "STRING", "BINARY", "BOOLEAN",
+            "DATE", "TIME", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ",
+            "OBJECT", "VARIANT", "ARRAY", "GEOGRAPHY", "GEOMETRY"],
+        "sqlite" => ["INTEGER", "REAL", "NUMERIC", "TEXT", "BLOB"],
+        "trino" => ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE", "DECIMAL",
+            "VARCHAR", "VARBINARY", "BOOLEAN", "DATE", "TIME", "TIMESTAMP", "JSON", "ARRAY", "MAP", "ROW"],
+        "soql" | "solr" => [],
+        _ => ["INTEGER", "BIGINT", "SMALLINT", "DECIMAL", "NUMERIC", "REAL", "DOUBLE PRECISION",
+            "CHAR", "VARCHAR", "BOOLEAN", "DATE", "TIME", "TIMESTAMP"],
+    }
+}

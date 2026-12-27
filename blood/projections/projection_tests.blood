@@ -38,6 +38,52 @@ priv fn projection_test_source(ctx: Context, output: OutputColumn, source: str) 
     ctx.edge_ids.contains(edge_id(id, output.node_id))
 }
 
+test "SQL Server window and quantified subqueries retain their own source tables" {
+    for dialect in ["mssql", "fabric"] {
+        for quantifier in ["ANY", "ALL", "SOME"] {
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, "SELECT id FROM t WHERE id = $quantifier (SELECT id FROM orders)")
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "orders"]
+            assert query_source_flow(ctx, "t", "id", "id")
+            assert !query_source_flow(ctx, "orders", "id", "id")
+            assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+        }
+        let ctx = query_test_context(dialect)
+        let sql = "SELECT ROW_NUMBER() OVER(PARTITION BY (SELECT col FROM other) ORDER BY a) AS r, col FROM t"
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "other"]
+        assert cols.len() == 2 && ctx.issues.is_empty() && ctx.scopes.is_empty()
+        assert ctx.edges.any { e => e.target == cols[0].node_id && e.edge_type == "derivation" }
+        assert query_source_flow(ctx, "t", "col", "col")
+        assert !query_source_flow(ctx, "other", "col", "col")
+    }
+}
+
+test "set expressions inside calls keep their own projected columns" {
+    let ctx = query_test_context("generic")
+    let sql = "SELECT f((SELECT id FROM a) UNION (SELECT id FROM b)) AS v, id FROM parent"
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 2 && cols[0].name == "v"
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["parent", "a", "b"]
+    assert query_source_flow(ctx, "parent", "id", "id")
+    assert !query_source_flow(ctx, "a", "id", "id") && !query_source_flow(ctx, "b", "id", "id")
+    assert ctx.edges.any { e => e.target == cols[0].node_id && e.edge_type == "derivation" }
+}
+
+test "ARRAY subqueries own their input without shadowing the outer relation" {
+    for dialect in ["generic", "postgres"] {
+        for item in ["ARRAY(TABLE child)", "ARRAY(SELECT id FROM child)", "coalesce(ARRAY(TABLE child), NULL)", "(TABLE child LIMIT 1)"] {
+            let ctx = query_test_context(dialect)
+            let cols = query_test_sql(mut ctx, "SELECT $item AS nested, id FROM parent")
+            assert cols.len() == 2 && cols[0].name == "nested"
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["parent", "child"]
+            assert query_source_flow(ctx, "parent", "id", "id")
+            assert !query_source_flow(ctx, "child", "id", "id")
+            assert ctx.edges.any { e => e.target == cols[0].node_id && e.edge_type == "derivation" }
+        }
+    }
+}
+
 test "SELECT grouping keys precede aggregate detection and never match output aliases" {
     let ctx = projection_test_context("postgres", [])
     let sql = r#"SELECT s.region AS "Sales Area", (s.region) AS nested_region, LOWER(s.name) grp,
@@ -452,8 +498,10 @@ test "array types with dimensions consume a quoted value while constructors take
         assert projection_test_node(custom, values[1])?.expression == .Some("x.arr[2][] 'given'")
     }
     let bq = projection_test_context("bigquery", [])
-    let comparison = projection_test_list(mut bq, "ARRAY<INT>[] 'label'")
-    assert comparison.len() == 1 && comparison[0].name == "label" && comparison[0].data_type == .Some("BOOLEAN")
+    let constructor = projection_test_list(mut bq, "ARRAY<INT>[] 'label'")
+    assert constructor.len() == 1 && constructor[0].name == "label" && constructor[0].data_type == .Some("ARRAY")
+    let comparison = projection_test_list(mut bq, "x < y AND y > z AS flag")
+    assert comparison.len() == 1 && comparison[0].name == "flag" && comparison[0].data_type == .Some("BOOLEAN")
     let pg = projection_test_context("postgres", [])
     let angles = projection_test_list(mut pg, "ARRAY<ARRAY<ARRAY<INT>>>[] 'label', ARRAY<ARRAY<ARRAY<INT>> >[] 'abc'")
     assert angles.len() == 2 && angles[0].name == "label" && angles[0].data_type == .Some("BOOLEAN")

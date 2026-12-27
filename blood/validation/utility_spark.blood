@@ -1,0 +1,271 @@
+namespace flowscope
+
+// Delta commands can address a table by its storage path.
+priv fn val_delta_target(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { val_ddl_quoted(mut p)? }
+    else { val_spark_identifier(mut p)? }
+}
+
+priv fn val_spark_command(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "CLEAR") { val_need(mut p, "CACHE")? }
+    else if val_take(mut p, "REMOVE") { val_need(mut p, "WIDGET")?; val_ident(mut p)? }
+    else if val_take(mut p, "CONVERT") {
+        val_need(mut p, "TO")?
+        val_need(mut p, "DELTA")?
+        val_spark_identifier(mut p)?
+        if val_take(mut p, "NO") { val_need(mut p, "STATISTICS")? }
+        val_partition_columns(mut p)?
+    } else {
+        val_need(mut p, "GENERATE")?
+        val_need(mut p, "SYMLINK_FORMAT_MANIFEST")?
+        val_need(mut p, "FOR")?
+        val_need(mut p, "TABLE")?
+        val_delta_target(mut p)?
+    }
+}
+
+// A literal IDENTIFIER('db.t') contributes two parts. Dots inside an
+// expression or a single backtick-quoted identifier have no such meaning.
+priv fn val_spark_name_arity(p: ValParser, start: u64) -> u64 {
+    let i = start
+    let parts: u64 = 0
+    while i < p.i {
+        let end = val_spark_literal_end(p.t, i)
+        if end < p.i {
+            parts += (val_spark_literal_parts(p.t, i + 1, end, p.dialect, true).len() + 1) / 2
+            i = end + 1
+        } else {
+            parts += 1
+            i += 1
+        }
+        if val_at(p.t, i) != "." { break }
+        i += 1
+    }
+    parts
+}
+
+priv fn val_spark_qualified(p: ValParser, start: u64) -> bool {
+    val_spark_name_arity(p, start) > 1
+}
+
+priv fn val_spark_identifier_list(mut p: ValParser) fails { ValError } {
+    if p.dialect == "databricks" { let _ = val_dml_columns(mut p)?; return }
+    val_need(mut p, "(")?
+    val_spark_static_identifier(mut p)?
+    while val_take(mut p, ",") { val_spark_static_identifier(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_spark_cache(mut p: ValParser) fails { ValError } {
+    // CACHE SELECT is a Delta disk-cache command with a projected column
+    // list, one source and an optional predicate.
+    if p.dialect == "databricks" && val_take(mut p, "SELECT") {
+        if !val_take(mut p, "*") { val_ddl_name_list(mut p)? }
+        val_need(mut p, "FROM")?
+        val_spark_identifier(mut p)?
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        return
+    }
+    let _ = val_take(mut p, "LAZY")
+    val_need(mut p, "TABLE")?
+    let target = p.i
+    val_spark_identifier(mut p)?
+    let qualified = p.dialect == "sparksql" && val_spark_qualified(p, target)
+    if val_take(mut p, "OPTIONS") { val_spark_properties(mut p, true)? }
+    if val_key(p) is ";" | "" { return }
+    if qualified { fail val_expected(p, "an unqualified CACHE TABLE name before a query") }
+    let _ = val_take(mut p, "AS")
+    val_query(mut p, .ReadOnly)?
+}
+
+priv fn val_spark_restore(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "databricks" { let _ = val_take(mut p, "TABLE") } else { val_need(mut p, "TABLE")? }
+    val_spark_identifier(mut p)?
+    if p.dialect == "databricks" { let _ = val_take(mut p, "TO") } else { val_need(mut p, "TO")? }
+    let version = val_take(mut p, "VERSION")
+    if !version { val_need(mut p, "TIMESTAMP")? }
+    val_need(mut p, "AS")?
+    val_need(mut p, "OF")?
+    if version { val_uint(mut p)? } else { val_expr(mut p)? }
+}
+
+// Resource locations are single lexical units, even when the SQL lexer
+// splits a URI into several adjacent tokens. Never take a statement boundary.
+priv fn val_resource_path(mut p: ValParser, refresh: bool = false) fails { ValError } {
+    if val_kind(p, "string") || val_kind(p, "quoted") { p.i += 1; return }
+    if !val_kind(p, "word") && !val_kind(p, "number") && !(val_key(p) is "/" | "." | "~") &&
+        !(refresh && (val_key(p) is "//" | "\\" | "@" | "#")) {
+        fail val_expected(p, "resource path")
+    }
+    let start = p.i
+    let name = refresh
+    while p.i < p.t.len() && (p.i == start || p.t[p.i - 1].end == p.t[p.i].start) {
+        if val_kind(p, "word") || val_kind(p, "number") { name = true }
+        else if !(val_key(p) is "." | "/" | "//" | ":" | "-" | "~" | "+" | "*" | "?" |
+            "=" | "&" | "%" | "@" | "$") && !(refresh && (val_key(p) is "\\" | "#")) { break }
+        p.i += 1
+    }
+    if !name { fail val_expected(p, "resource path") }
+}
+
+priv fn val_spark_resource(mut p: ValParser) fails { ValError } {
+    let list = val_matches(p, "LIST")
+    p.i += 1
+    if list && p.dialect == "databricks" && val_kind(p, "string") {
+        p.i += 1
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "(")?
+            val_need(mut p, "CREDENTIAL")?
+            val_name(mut p)?
+            val_need(mut p, ")")?
+        }
+        if val_take(mut p, "LIMIT") { val_uint(mut p)? }
+        return
+    }
+    if !(val_key(p) is "JAR" | "JARS" | "FILE" | "FILES" | "ARCHIVE" | "ARCHIVES") {
+        fail val_expected(p, "JAR, FILE or ARCHIVE")
+    }
+    p.i += 1
+    if list && (val_key(p) is ";" | "") { return }
+    val_resource_path(mut p)?
+    while val_kind(p, "string") || val_kind(p, "quoted") || (val_key(p) is "/" | "." | "~") ||
+        (val_kind(p, "word") && (val_next(p) is "." | ":" | "/")) {
+        val_resource_path(mut p)?
+    }
+}
+
+priv fn val_spark_identifier(mut p: ValParser) fails { ValError } {
+    if val_matches(p, ":") { val_value(mut p)? }
+    else { val_spark_object(mut p)? }
+}
+
+priv fn val_spark_tag(mut p: ValParser, unset: bool) fails { ValError } {
+    val_need(mut p, "ON")?
+    if !val_pair(mut p, "EXTERNAL", "METADATA") {
+        if !(val_key(p) is "CATALOG" | "COLUMN" | "DATABASE" | "FUNCTION" | "SCHEMA" | "TABLE" |
+            "VIEW" | "VOLUME" | "MODEL") { fail val_expected(p, "tag object") }
+        p.i += 1
+    }
+    val_spark_identifier(mut p)?
+    val_ident(mut p)?
+    if !unset && val_take(mut p, "=") { val_ident(mut p)? }
+}
+
+priv fn val_spark_set(mut p: ValParser) fails { ValError } {
+    if val_key(p) is ";" | "" { return }
+    if val_take(mut p, "-") { val_need(mut p, "V")?; return }
+    if val_in_family(p, "databricks") && (val_matches(p, "(") ||
+        (!val_next_is(p, "=") && (val_take(mut p, "VAR") || val_take(mut p, "VARIABLE")))) {
+        if val_matches(p, "(") {
+            val_names(mut p)?
+            val_need(mut p, "=")?
+            val_assignment_values(mut p, true)?
+            return
+        }
+        loop {
+            val_name(mut p)?
+            val_need(mut p, "=")?
+            if val_key(p) is "SELECT" | "WITH" | "VALUES" { val_query(mut p)?; return }
+            val_expr(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        return
+    }
+    if p.dialect == "databricks" {
+        if val_take(mut p, "TAG") { val_spark_tag(mut p, false)?; return }
+        if (val_key(p) is "RECIPIENT" | "CATALOG") && !val_next_is(p, "=") {
+            p.i += 1
+            val_spark_identifier(mut p)?
+            return
+        }
+    }
+    val_name(mut p)?
+    while val_take(mut p, "-") { val_name(mut p)? }
+    if val_take(mut p, "=") || val_take(mut p, "TO") {
+        if val_kind(p, "word") && val_next_is(p, ":") && (val_at(p.t, p.i + 2) is "/" | "//") {
+            val_resource_path(mut p)?
+        } else { val_assignment_values(mut p, false)? }
+    }
+}
+
+priv fn val_spark_optimize(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_spark_identifier(mut p)?
+    let _ = val_take(mut p, "FULL")
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "ZORDER") {
+        val_need(mut p, "BY")?
+        val_need(mut p, "(")?
+        val_ddl_name_list(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_spark_refresh(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "sparksql" {
+        if (val_key(p) is "FUNCTION" | "TABLE") && !(val_next(p) is "" | ";") {
+            p.i += 1
+            val_spark_relation_name(mut p)?
+        } else { val_resource_path(mut p, true)? }
+        return
+    }
+    if p.dialect == "impala" {
+        val_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
+        return
+    }
+    if p.dialect == "databricks" && val_take(mut p, "FOREIGN") {
+        if !(val_key(p) is "CATALOG" | "SCHEMA" | "TABLE") { fail val_expected(p, "CATALOG, SCHEMA or TABLE") }
+        p.i += 1
+        val_spark_identifier(mut p)?
+        let _ = val_triple(mut p, "RESOLVE", "DBFS", "LOCATION")
+        return
+    }
+    if val_take(mut p, "FUNCTION") { val_spark_identifier(mut p)?; return }
+    if val_kind(p, "string") { p.i += 1; return }
+    let streaming = p.dialect == "databricks" && val_pair(mut p, "STREAMING", "TABLE")
+    let view = !streaming && p.dialect == "databricks" && val_pair(mut p, "MATERIALIZED", "VIEW")
+    if !streaming && !view { let _ = val_take(mut p, "TABLE") }
+    val_spark_identifier(mut p)?
+    if p.dialect != "databricks" { return }
+    let _ = val_take(mut p, "FULL")
+    if streaming && val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if (streaming || view) && !val_take(mut p, "ASYNC") { let _ = val_take(mut p, "SYNC") }
+}
+
+priv fn val_olap_refresh(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "starrocks" && val_take(mut p, "CONNECTIONS") { let _ = val_take(mut p, "FORCE"); return }
+    if p.dialect == "starrocks" && val_take(mut p, "DICTIONARY") { val_name(mut p)?; return }
+    if !val_pair(mut p, "MATERIALIZED", "VIEW") {
+        let _ = val_take(mut p, "EXTERNAL")
+        val_need(mut p, "TABLE")?
+        val_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
+        return
+    }
+    val_name(mut p)?
+    if p.dialect == "doris" {
+        if val_take(mut p, "AUTO") || val_take(mut p, "COMPLETE") { return }
+        if val_take(mut p, "PARTITION") {
+            if val_matches(p, "(") { val_names(mut p)? } else { val_ident(mut p)? }
+        } else {
+            val_need(mut p, "PARTITIONS")?
+            val_names(mut p)?
+        }
+        return
+    }
+    if val_take(mut p, "PARTITION") {
+        val_need(mut p, "START")?
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "END")?
+        val_ddl_exprs(mut p)?
+    }
+    let _ = val_take(mut p, "FORCE")
+    if val_take(mut p, "WITH") {
+        if !val_take(mut p, "SYNC") { val_need(mut p, "ASYNC")? }
+        val_need(mut p, "MODE")?
+    }
+}

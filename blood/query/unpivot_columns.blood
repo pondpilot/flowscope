@@ -1,0 +1,76 @@
+namespace flowscope
+
+// A DuckDB UNPIVOT star selects value inputs. EXCLUDE names are the
+// fields passed through unchanged, in source order when that is known.
+// Dynamic selectors still publish NAME and VALUE, never a COLUMNS field.
+priv fn query_unpivot_columns(ctx: Context, t: Vec<Token>, first: u64, end: u64,
+                              mut retained: Vec<ColumnRef>) -> Option<Vec<ColumnRef>> {
+    let start = first
+    let stop = end
+    let inputs: Vec<ColumnRef> = []
+    let pattern = DuckStarOptions {}
+    if t[start].word("COLUMNS") && start + 1 < stop && t[start + 1].text == "(" {
+        let close = matching_paren(t, start + 1)
+        if close >= stop || close + 1 < stop && t[close + 1].text != "::" { return .None }
+        stop = close
+        start += 2
+        if start >= stop { return .None }
+        if t[start].text == "[" && t[stop - 1].text == "]" {
+            for (a, b) in dml_list(t, start + 1, stop - 1) {
+                if a + 1 != b || t[a].kind != "string" { return .None }
+                inputs.push(ColumnRef { column: projection_alias_name(t[a], "duckdb") })
+            }
+            return .Some(move inputs)
+        }
+        if start + 1 == stop && t[start].kind == "string" {
+            pattern.selector = projection_duck_columns(t, start, stop, false)
+            if pattern.selector is .Unknown { return .None }
+        }
+    }
+    let qualifier: Option<str> = .None
+    let keep: Vec<str> = []
+    if pattern.selector is .All {
+        let .Some(star) = projection_duck_star(t, start, stop) else { return .None }
+        let p = ValParser { t: t.view_of()[..stop], i: star.end, sql: "", dialect: "duckdb" }
+        qualifier = wildcard_qualifier(t, star.start, star.end, "duckdb")
+        if val_take(mut p, "EXCLUDE") || val_take(mut p, "EXCEPT") {
+            let grouped = val_take(mut p, "(")
+            loop {
+                if !val_ident_at(p) { return .None }
+                keep.push(projection_alias_name(t[p.i], "duckdb"))
+                p.i += 1
+                if !grouped || !val_take(mut p, ",") || val_key(p) == ")" { break }
+            }
+            if grouped && !val_take(mut p, ")") { return .None }
+        }
+        if p.i != stop { return .None }
+    }
+    if ctx.scopes.is_empty() { return .None }
+    let scope = ctx.scopes[ctx.scopes.len() - 1]
+    let instances = column_instances(scope)
+    let excluded: Set<str> = []
+    for name in keep { let _ = excluded.insert(normalize_identifier(ctx.reg, name)) }
+    for i in instances {
+        let relation = scope.relations[i]
+        if qualifier is .Some(q) && rel_range_instance(ctx, scope, q) != .Some(i) { continue }
+        let names = if relation.kind != "cte" && ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+            table.columns.map { column => column.name.clone() }
+        } else if !relation.columns.is_empty() {
+            relation.columns.map { column => column.name.clone() }
+        } else {
+            // With an unknown input schema only an explicit exclusion
+            // can establish a retained field. Do not guess its owner.
+            if instances.len() == 1 || qualifier.is_some() {
+                for name in keep { retained.push(rel_column_ref(relation, name)) }
+            }
+            return .None
+        }
+        for name in names {
+            if excluded.contains(normalize_identifier(ctx.reg, name)) { continue }
+            if !(pattern.selector is .All) && projection_duck_label(pattern, name).is_none() { continue }
+            inputs.push(rel_column_ref(relation, name))
+        }
+    }
+    if inputs.is_empty() { return .None }
+    .Some(move inputs)
+}

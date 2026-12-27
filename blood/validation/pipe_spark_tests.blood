@@ -1,0 +1,99 @@
+namespace flowscope
+
+test "Spark pipes operate on complete queries and single query primaries" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in [
+            "FROM t",
+            "FROM t |> SELECT x, y |> WHERE x > 0 |> EXTEND x + y AS total",
+            "TABLE t |> SELECT DISTINCT x |> ORDER BY x |> LIMIT 2 OFFSET 1",
+            "(TABLE t |> SELECT x) UNION ALL SELECT y FROM s",
+            "FROM t |> AS e |> LEFT SEMI JOIN u ON e.id=u.id |> SELECT e.*",
+            "TABLE t |> NATURAL JOIN u |> SELECT k",
+            "FROM t |> JOIN LATERAL (SELECT id FROM u WHERE u.k=t.k)",
+            "TABLE t |> UNION ALL TABLE u |> INTERSECT (SELECT * FROM v) |> MINUS TABLE gone",
+            "TABLE t |> UNION ALL (TABLE u |> SELECT k) |> WHERE k=1",
+            "FROM t |> SELECT sum(v) AS s GROUP BY id",
+        ] { check_val_accept(sql, dialect) }
+        check_val_error("TABLE t |> FROM u", dialect, "a Spark pipe operator")
+        check_val_error("TABLE t |> JOIN u JOIN v", dialect, "must have a single join")
+        check_val_error("TABLE t |> UNION ALL TABLE u, TABLE v", dialect, "end of statement, found: ,")
+        check_val_error("TABLE t |> UNION BY NAME TABLE u", dialect, "Expected: SELECT")
+        check_val_error("TABLE t |> INTERSECT", dialect, "Expected: SELECT")
+        check_val_error("TABLE t |> DISTINCT", dialect, "a Spark pipe operator")
+        check_val_error("TABLE t |> SELECT DISTINCT ON (x) x", dialect, "a Spark select list")
+        check_val_error("TABLE t |> CALL f()", dialect, "a Spark pipe operator")
+    }
+    check_val_error("FROM t", "hive", "SELECT or INSERT")
+    check_val_error("FROM t |> SELECT id", "postgres", "a valid binary operator")
+    check_val_error("FROM t |> MINUS TABLE x", "bigquery", "one of SELECT")
+}
+
+test "Spark pipe assignments and ordering stay within one stage" {
+    check_val_accept("VALUES (1), (2) t(x) |> SET x=x+1 |> EVAL y=x, identifier('z')=x+y |> DROP x", "sparksql")
+    check_val_accept("TABLE t |> AS src |> SET `a.b`=1, x=2 |> DROP src.y, src.z", "sparksql")
+    check_val_accept("TABLE t |> SORT BY k DISTRIBUTE BY k", "sparksql")
+    check_val_accept("TABLE t |> CLUSTER BY k |> OFFSET 1", "sparksql")
+    check_val_accept("TABLE t |> ORDER BY k DESC ORDER BY v", "sparksql")
+    check_val_error("TABLE t |> EXTEND DISTINCT x AS z", "sparksql", "an expression after EXTEND")
+    check_val_error("TABLE t |> SET y.k=1", "sparksql", "Expected: =, found: .")
+    check_val_error("TABLE t |> EVAL x=1 AS y", "sparksql", "end of statement, found: AS")
+    check_val_error("TABLE t |> AS 'x'", "sparksql", "a column name")
+    check_val_error("TABLE t |> DROP 'x'", "sparksql", "a column name")
+    check_val_error("TABLE t |> ORDER BY x LIMIT 1", "sparksql", "a separate pipe")
+    check_val_error("TABLE t |> ORDER BY x SORT BY y", "sparksql", "a separate pipe")
+    check_val_error("TABLE t |> SET x=", "sparksql", "an expression")
+    check_val_error("TABLE t |>", "sparksql", "a Spark pipe operator")
+}
+
+test "Spark aggregate pipes emit grouping keys and require an unambiguous ordinal" {
+    check_val_accept("TABLE t |> AGGREGATE SUM(v) AS total GROUP BY k+1 AS bucket |> ORDER BY bucket", "sparksql")
+    check_val_accept("TABLE t |> AGGREGATE GROUP BY x, y, 2", "sparksql")
+    check_val_accept("TABLE t |> AGGREGATE posexplode(collect_list(v)) AS (pos, item) GROUP BY id", "sparksql")
+    check_val_accept("TABLE t |> AGGREGATE sum(y) GROUP BY 1+1 AS k, 2L AS tag", "sparksql")
+    check_val_error("TABLE t |> AGGREGATE", "sparksql", "an expression")
+    check_val_error("TABLE t |> AGGREGATE GROUP BY", "sparksql", "an expression")
+    check_val_error("TABLE t |> AGGREGATE GROUP BY ()", "sparksql", "an expression")
+    check_val_error("TABLE t |> AGGREGATE GROUP BY ALL", "sparksql", "a Spark pipe grouping expression")
+    check_val_error("TABLE t |> AGGREGATE sum(v) GROUP BY ROLLUP(k)", "sparksql", "a Spark pipe grouping expression")
+    check_val_error("TABLE t |> AGGREGATE sum(v) GROUP BY (2) AS k", "sparksql", "ordinal without an alias")
+    check_val_error("TABLE t |> AGGREGATE sum(v) OVER () GROUP BY k", "sparksql", "a Spark pipe grouping expression")
+    check_val_error("TABLE t |> AGGREGATE grouping(k) GROUP BY k", "sparksql", "a Spark pipe grouping expression")
+}
+
+test "Spark pipe windows and pivots do not leak into adjacent stages" {
+    check_val_accept("TABLE t |> SELECT sum(v) OVER w AS total WINDOW w AS (PARTITION BY k) |> WHERE total>0", "sparksql")
+    check_val_accept("TABLE t |> SELECT count(*) OVER w1, avg(x) OVER w2 WINDOW w1 AS (ORDER BY x), w2 AS (ORDER BY y)", "sparksql")
+    check_val_accept("TABLE t |> SELECT (SELECT sum(x) OVER w FROM u WINDOW w AS ()) AS x WINDOW z AS ()", "sparksql")
+    check_val_accept("TABLE t |> PIVOT (sum(n) AS s FOR (y,k) IN ((2024,1) AS a, (2025,2) AS b))", "sparksql")
+    check_val_accept("TABLE t |> UNPIVOT INCLUDE NULLS ((v,n) FOR y IN ((v1,n1) AS q1,(v2,n2) q2))", "sparksql")
+    check_val_error("TABLE t |> WHERE x=1 WINDOW w AS ()", "sparksql", "end of statement, found: WINDOW")
+    check_val_error("TABLE t |> SELECT sum(v) OVER x WINDOW w AS ()", "sparksql", "a local window definition")
+    check_val_error("TABLE t |> SELECT x WINDOW w AS (), w AS ()", "sparksql", "Duplicate window name")
+    check_val_error("TABLE t |> PIVOT (sum(v) FOR k IN (1,2)) UNPIVOT (x FOR j IN (a,b))", "sparksql", "found: UNPIVOT")
+}
+
+test "Spark pipes and joined derived tables use typed sampling methods and seeds" {
+    check_val_accept("TABLE t |> JOIN (SELECT 1 AS k) TABLESAMPLE (2 ROWS) REPEATABLE (0) jt USING(k)", "sparksql")
+    check_val_accept("TABLE t |> TABLESAMPLE (BUCKET 1 OUT OF 2) REPEATABLE (3)", "sparksql")
+    check_val_accept("TABLE t |> TABLESAMPLE SYSTEM (5.5 PERCENT)", "sparksql")
+    check_val_accept("TABLE t |> TABLESAMPLE (1+2 ROWS)", "sparksql")
+    check_val_error("TABLE t |> TABLESAMPLE ()", "sparksql", "an expression")
+    check_val_error("TABLE t |> TABLESAMPLE (101 PERCENT)", "sparksql", "a percentage from 0 to 100")
+    check_val_error("TABLE t |> TABLESAMPLE (2)", "sparksql", "Expected: ROWS")
+    check_val_error("TABLE t |> TABLESAMPLE (BUCKET 2 OUT OF 1)", "sparksql", "a valid bucket fraction")
+    check_val_error("TABLE t |> TABLESAMPLE SYSTEM (10 ROWS)", "sparksql", "a percentage sample")
+    check_val_error("TABLE t |> TABLESAMPLE SYSTEM (5 PERCENT) REPEATABLE (2)", "sparksql", "found: REPEATABLE")
+}
+
+test "Spark single pipe lookahead distinguishes stage names and bitwise OR" {
+    for sql in ["a | SELECT x", "a | WHERE k", "a | EVAL y=1", "a | EVAL identifier('y')=1"] {
+        let tokens = lex(sql, "sparksql")
+        assert val_pipe_start(tokens, 1, "sparksql")
+        assert !val_pipe_start(tokens, 1, "generic")
+    }
+    for sql in ["a | x", "a | eval AS y", "a | eval", "a | 2", "a | `ORDER`"] {
+        assert !val_pipe_start(lex(sql, "sparksql"), 1, "sparksql")
+    }
+    check_val_accept("TABLE t | SELECT x, y", "sparksql")
+    check_val_accept("SELECT x | eval AS flags FROM t", "sparksql")
+}

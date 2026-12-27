@@ -1,0 +1,128 @@
+namespace flowscope
+
+priv fn cp_snow_table_argument(t: [Token], open: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let end = cp_group_end(t, open)
+    for i in open + 1..end {
+        if t[i].depth == t[open].depth + 1 && t[i].ident() && (t[i - 1].text is "(" | ",") {
+            words.insert(t[i].start, .Protected)
+            let _ = cp_declared_type(t, i + 1, "snowflake", mut words)
+        }
+    }
+    end
+}
+
+// WITH name AS PROCEDURE is a routine definition followed by CALL.
+// A regular CTE uses the query visitor instead.
+priv fn cp_snow_anonymous(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, sql: "", dialect: "snowflake", i: 1 }
+    if !val_snow_procedure(p) { return false }
+    cp_mark_words(t[..4], .Keyword, mut words)
+    words.insert(t[1].start, .Function)
+    let end = cp_signature(t, 4, "snowflake", mut words, true)
+    for i in end..t.len() {
+        if t[i].depth != 0 { continue }
+        if t[i].word("CALL") {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Function, mut words)
+            break
+        }
+        if t[i].upper is "EXECUTE" | "OWNER" | "CALLER" | "RESTRICTED" { words.insert(t[i].start, .Keyword) }
+    }
+    true
+}
+
+// DECLARE's RESULTSET keyword accepts only a parenthesized SELECT
+// clause. A larger query is an initializer expression on a typed
+// variable, where ASYNC(...) is a function. LET always tries a type first.
+priv fn cp_snow_resultset(t: [Token], start: u64, end: u64) -> bool {
+    let i = start
+    if i < end && (t[i].upper is "DEFAULT" | ":=") { i += 1 }
+    if i < end && t[i].word("ASYNC") { i += 1 }
+    if i >= end { return i == end }
+    if t[i].text != "(" || val_at(t, i + 1) != "SELECT" || cp_group_end(t, i) != end { return false }
+    // Parse through the projection only. FROM can be part of a predicate
+    // (IS DISTINCT FROM) or a field name. INTO belongs to the query tail.
+    let p = ValParser { t, i: i + 2, sql: "", dialect: "snowflake", lint_extensions: true }
+    if (try val_distinct(mut p)).is_err() { return false }
+    if val_select_top(p) && (try val_top(mut p)).is_err() { return false }
+    (try val_projection(mut p, true)).is_ok() && p.i + 1 == end
+}
+
+// A DECLARE section can have several local bindings. Parse each whole
+// declaration so a cursor query or initializer cannot look like another
+// declaration and so the following BEGIN is left to the script visitor.
+priv fn cp_snow_declarations(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[start].start, .Keyword)
+    let assignment = t[start].word("LET")
+    let p = ValParser { t, i: start + 1, sql: "", dialect: "snowflake", lint_extensions: true }
+    while val_ident_at(p) && !(val_key(p) is "BEGIN" | "END") {
+        let name = p.i
+        words.insert(t[name].start, .Protected)
+        let parsed = (try val_snowflake_declaration(mut p, assignment)).is_ok()
+        let kind = name + 1
+        if kind >= t.len() { return }
+        let keyword = t[kind].word("CURSOR") || (t[kind].word("EXCEPTION") && val_at(t, kind + 1) == "(") ||
+            (!assignment && t[kind].word("RESULTSET") && parsed && cp_snow_resultset(t, kind + 1, p.i))
+        let value = kind
+        if keyword {
+            words.insert(t[kind].start, .Keyword)
+            value += 1
+        } else if !(t[kind].upper is "DEFAULT" | ":=" | ";") {
+            value = cp_declared_type(t, kind, "snowflake", mut words)
+        }
+        if val_at(t, value) == "DEFAULT" { words.insert(t[value].start, .Keyword) }
+        if (val_at(t, value) is "DEFAULT" | ":=") && val_at(t, value + 1) == "ASYNC" {
+            words.insert(t[value + 1].start, if keyword { .Keyword } else { .Function })
+        }
+        if assignment || !parsed || !val_take(mut p, ";") || p.i >= t.len() ||
+            completion_keyword(unquote(t[p.i].text)) { break }
+    }
+}
+
+priv fn cp_snow_script_word(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    if key == "TABLE" && i > 0 && t[i - 1].word("RETURN") && next == "(" {
+        words.insert(t[i].start, .Function)
+    } else if (key is "SQLSTATE" | "SQLERRM" | "SQLCODE") && next != "(" {
+        words.insert(t[i].start, .Identifier)
+    } else if key == "OTHER" && i > 0 && (t[i - 1].upper is "WHEN" | "OR") && (next is "THEN" | "OR") {
+        words.insert(t[i].start, .Identifier)
+    } else if key == "IN" && i >= 2 && t[i - 2].word("FOR") && val_at(t, i + 2) == "DO" &&
+        t[i + 1].ident() {
+        words.insert(t[i + 1].start, .Protected)
+    } else if key == "FOR" && i > 0 && t[i - 1].word("CURSOR") && i + 1 < t.len() &&
+        t[i + 1].ident() && !(next is "SELECT" | "WITH") && (val_at(t, i + 2) is ";" | "") {
+        words.insert(t[i + 1].start, .Protected)
+    }
+}
+
+// File types are raw values. Compression methods are keyword segments,
+// including a quoted spelling, unlike paths and field delimiters.
+priv fn cp_snow_file_options(t: [Token], start: u64, end: u64, mut words: Map<u64, CpWord>) {
+    for i in start..end {
+        if i + 2 >= end || t[i + 1].text != "=" { continue }
+        if t[i].word("TYPE") && (t[i + 2].upper is "CSV" | "JSON" | "AVRO" | "PARQUET" | "ORC" | "XML") {
+            words.insert(t[i + 2].start, .Protected)
+        } else if (t[i].upper is "COMPRESSION" | "SOURCE_COMPRESSION") &&
+            (unquote(t[i + 2].upper) is "AUTO" | "AUTO_DETECT" | "GZIP" | "BZ2" | "BROTLI" | "ZSTD" |
+                "DEFLATE" | "RAW_DEFLATE" | "LZO" | "NONE" | "SNAPPY") {
+            words.insert(t[i + 2].start, .Keyword)
+        }
+    }
+}
+
+priv fn cp_snow_transfer_word(t: [Token], i: u64, copying: bool, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    if copying && key == "FROM" && next == "(" {
+        let end = cp_group_end(t, i + 1)
+        if end > i + 2 { cp_query_names(t[i + 2..end - 1], "snowflake", mut words) }
+    } else if copying && key == "INCLUDE_METADATA" && next == "=" && val_at(t, i + 2) == "(" {
+        cp_option_keys(t, i + 2, .Identifier, mut words)
+    } else if (key is "FILE_FORMAT" | "STAGE_FILE_FORMAT") && next == "=" && val_at(t, i + 2) == "(" {
+        cp_snow_file_options(t, i + 3, cp_group_end(t, i + 2), mut words)
+    } else if key == "SOURCE_COMPRESSION" && t[0].word("PUT") && next == "=" {
+        cp_snow_file_options(t, i, t.len(), mut words)
+    }
+}

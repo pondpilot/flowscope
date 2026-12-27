@@ -1,0 +1,266 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct IndentConditionScope {
+    clause: u64
+    end: u64
+    prior_on: Option<u64> = .None
+    alias: bool = false
+}
+
+// Keep the SQL clause and the template block at the same query
+// depth. In particular, an AND in a projection or a call cannot
+// move the query's brackets. A following WHERE can close an ON.
+priv fn indent_condition_scope(plan: IndentLayout, first: u64, close: u64) -> Option<IndentConditionScope> {
+    if plan.conditions.is_empty() || first >= close || !plan.t[first].word("SELECT") { return .None }
+    let clause = close
+    let relation = close
+    let on = close
+    let i = first + 1
+    while i <= close {
+        if clause < i && (i == close || (plan.t[i].upper is "ORDER" | "LIMIT" | "OFFSET") ||
+            (plan.t[i].word("WHERE") && plan.t[clause].word("ON"))) &&
+            plan.conditions.get_view(i) is .Some(block) && block.first > clause &&
+            (block.multiline || indent_broken(plan, first) || plan.points[first].row != plan.points[clause].row) &&
+            plan.t[first].depth == plan.t[block.first].depth {
+            let scope = IndentConditionScope { clause, end: i }
+            if relation < on && on < clause && plan.t[clause].word("WHERE") &&
+                plan.points[on].row == plan.points[clause].row && plan.opts.indented_using_on &&
+                plan.opts.indented_on_contents {
+                scope.prior_on = .Some(on)
+                scope.alias = indent_relation_alias(plan, relation, on) < on
+            }
+            return .Some(scope)
+        }
+        if i == close { break }
+        if plan.t[i].word("JOIN") { relation = i + 1 }
+        if plan.t[i].word("ON") { on = i }
+        if (plan.t[i].upper is "WHERE" | "PREWHERE" | "HAVING" | "QUALIFY" | "ON") && plan.t[i - 1].text != "." {
+            clause = i
+        }
+        i = indent_after(plan, i, close)
+    }
+    .None
+}
+
+// A break contributed by the predicate's control can hang from
+// the query's opening bracket. A break at the clause itself cannot.
+// This also recognizes a projection or operand split on a later pass.
+priv fn indent_predicate_break(plan: IndentLayout, scope: IndentConditionScope, at: u64,
+                               target: u64, close: u64) -> Option<IndentQueryBreak> {
+    let end = scope.end
+    let .Some(block) = plan.conditions.get_view(end) else { return .None }
+    if !block.multiline || (end < close && plan.points[end].row != plan.points[close].row) { return .None }
+    if at == target && block.limit < end && block.alternate_line && !block.final_break {
+        return .Some(.Hanging)
+    }
+    if at == target && at + 1 < scope.clause && !indent_broken(plan, scope.clause) &&
+        plan.t[at + 1].text == "(" && plan.points[at + 1].close > at + 1 && plan.points[at + 1].close < scope.clause &&
+        plan.points[plan.points[at + 1].close].row == plan.points[scope.clause].row {
+        return .Some(.Hanging)
+    }
+    if at >= end || (at < block.first && (plan.points[block.first - 1].row != plan.points[at].row ||
+        at != target && !(plan.t[at - 1].upper is "SELECT" | "FROM" | "BY" | "WHERE" | "HAVING" | "QUALIFY" | "ON") &&
+        !(plan.t[at - 1].text == ")" && plan.t[at].word("OVER")))) { return .None }
+    if plan.t[scope.clause].word("ON") {
+        if at <= scope.clause { return .None }
+        if block.final_break || (end < close && !(plan.opts.implicit is .Forbid)) { return .Some(.Open) }
+        return .Some(.Hanging)
+    }
+    if end < close && !plan.opts.template_blocks_indent && plan.opts.implicit is .Forbid &&
+        !block.trailing && !block.final_break && !block.leading {
+        // With no template margin, an explicit operand followed by
+        // another clause still releases the opening query at its close.
+        if indent_broken(plan, block.first) { return .Some(.Deferred) }
+        return .None
+    }
+    .Some(.Hanging)
+}
+
+// Resolve margins on the original SQL lines after the bracket visitor
+// has decided which query breaks appear in the first set of diagnostics.
+// The stable edits above already include the enclosing query's indent.
+priv fn indent_nested_condition(mut plan: IndentLayout, scope: IndentConditionScope, query: u64, close: u64) {
+    let added = plan.points[query].mode == .Split
+    let closing = plan.points[close].mode == .Split
+    if !added && !closing { return }
+    let end = scope.end
+    let .Some(block) = plan.conditions.lookup(end) else { return }
+    let .Some(layout) = block.layout else { return }
+    let first = block.first
+    if first <= query || plan.t[query].depth != plan.t[first].depth { return }
+    let level = plan.points[query].level
+    let leading = block.leading
+    let inline = block.inline
+    let trailing = block.trailing
+    let on = plan.t[scope.clause].word("ON")
+    if end < close && added && !block.leading && block.inline && block.trailing &&
+        plan.points[block.first].row == plan.points[block.limit - 1].row && !layout.split {
+        layout.closing = level
+    }
+    if end < close && closing && !added && !trailing && !inline && block.anchor.is_some() &&
+        plan.t[block.limit - 1].text == ")" && !plan.opts.template_blocks_indent {
+        plan.source.insert(close, IndentSource { level, trigger: close })
+    }
+    if end == close && closing && leading && trailing && !inline {
+        layout.source = .Some(IndentSource { level, trigger: close })
+        if !plan.opts.template_blocks_indent {
+            let initial = if on { level + 2 } else { level + 1 }
+            layout.origin = .Some(IndentSource { level: initial, trigger: close })
+        }
+    }
+    if on && !added && closing && !trailing {
+        if end == close && leading && scope.clause + 1 < first && plan.points[scope.clause + 1].mode == .Split {
+            block.bracket = .Some((block.bracket ?? 0) + 1)
+        } else if end < close && inline && !(plan.opts.implicit is .Forbid) && !indent_broken(plan, end) {
+            plan.source.insert(close, IndentSource { level, trigger: close })
+        }
+    }
+    if added {
+        let previous = plan.points[first - 1].row != plan.points[query].row
+        if previous && block.anchor is .Some(anchor) && plan.points[anchor].mode == .Split &&
+            plan.points[anchor].row != plan.points[query].row && plan.points[anchor].level > 0 {
+            plan.source.insert(anchor, IndentSource { level: plan.points[anchor].level - 1, trigger: anchor })
+        }
+        if previous && layout.split {
+            layout.origin = .Some(IndentSource { level: if on { level + 1 } else { level }, trigger: query })
+        }
+        if (previous || leading) && plan.points[first].mode == .Split {
+            let initial = plan.points[first].level
+            if on && !previous && !trailing && plan.points[scope.clause].mode == .Split && initial > 0 {
+                initial -= 1
+            }
+            plan.source.insert(first, IndentSource { level: initial, trigger: first })
+        }
+        let moved = trailing && plan.opts.implicit is .Forbid && (plan.t[first].upper is "AND" | "OR")
+        if !inline && layout.active && !layout.split && !moved {
+            for i in first + 1..block.limit {
+                if plan.points[i].mode == .Split && plan.t[i - 1].text == "(" {
+                    plan.source.insert(i, IndentSource { level: plan.points[i].level, trigger: i })
+                }
+            }
+        }
+        if on && !previous && !closing && !trailing {
+            let hidden = IndentSource { level, trigger: query, visible: false }
+            if layout.split { layout.origin = .Some(hidden) }
+            let body = scope.clause + 1
+            if body < first && plan.points[body].mode == .Split {
+                plan.source.insert(body, hidden)
+                if leading { layout.origin = .Some(IndentSource { level, trigger: query }) }
+            }
+            if (!inline && layout.split) || ((!inline || leading) && body < first && plan.points[body].mode == .Split) {
+                indent_source_margin(mut plan, first, end, body, false, true)
+            }
+        }
+        if !previous && !closing && block.distinct_close && block.final_break && !trailing &&
+            block.anchor is .Some(anchor) && plan.points[anchor].mode == .Split {
+            plan.source.insert(first, IndentSource { level, trigger: anchor, visible: false })
+            indent_source_margin(mut plan, first + 1, block.limit, anchor, false)
+        }
+        // With only the closing bracket on a separate line, the
+        // first pass opens the query before any breaks on that same
+        // line can contribute another level to the predicate.
+        if !previous && !trailing && !closing && ((!leading && inline) || block.anchor.is_some()) &&
+            (block.limit == end || !block.final_break) {
+            if block.anchor is .Some(anchor) && plan.points[anchor].mode == .Split {
+                plan.source.insert(anchor, IndentSource { level, trigger: query, visible: false })
+                layout.origin = .Some(IndentSource { level: layout.opening, trigger: query })
+            }
+            for i in first..block.limit {
+                let point = plan.points[i]
+                if point.mode == .Split && point.row == plan.points[query].row ||
+                    (inline && !leading && point.mode == .Split) {
+                    plan.source.insert(i, IndentSource { level, trigger: query, visible: false })
+                } else if point.mode == .Keep && indent_broken(plan, i) {
+                    let offset = if inline && !leading && block.anchor.is_none() && point.level > 0 { 1u64 } else { 0u64 }
+                    plan.source.insert(i, IndentSource { level: point.level - offset, trigger: first })
+                } else if point.mode == .Split && plan.t[i].text == ")" {
+                    plan.source.insert(i, IndentSource { level: point.level, trigger: i })
+                }
+            }
+        }
+    }
+    block.layout = .Some(move layout)
+    plan.conditions.insert(end, move block)
+}
+
+// When ON opens first it exposes the enclosing query's brackets
+// on a later pass. Attach those edits to the visible condition and
+// measure its diagnostics before the additional query margin.
+priv fn indent_deferred_join(mut plan: IndentLayout, query: u64, close: u64, scope: IndentConditionScope) -> bool {
+    let on = scope.prior_on ?? scope.clause
+    if !plan.t[on].word("ON") || plan.points[query].mode != .Split || plan.points[close].mode != .Split ||
+        plan.points[query].level == 0 || plan.points[query].row != plan.points[on].row { return false }
+    let .Some(block) = plan.conditions.lookup(scope.end) else { return false }
+    let .Some(layout) = block.layout else { return false }
+    let level = plan.points[query].level
+    if scope.prior_on.is_some() {
+        // The visible break belongs to ON, or to the closing
+        // bracket when a table alias keeps that opening active.
+        let trigger = if scope.alias { close } else { on }
+        if !scope.alias && plan.points[on].mode != .Split { return false }
+        let hidden = IndentSource { level, trigger, visible: false }
+        plan.source.insert(query, hidden)
+        if scope.alias {
+            if block.anchor is .Some(anchor) && plan.points[anchor].mode == .Split {
+                let initial = if anchor == on { level - 1 } else { level }
+                plan.source.insert(anchor, IndentSource { level: initial, trigger: anchor })
+            }
+            if block.final_break { layout.source = .Some(IndentSource { level, trigger: close }) }
+        } else {
+            plan.source.insert(close, hidden)
+            indent_source_margin(mut plan, on, close, on, false, true)
+            if layout.active && plan.points[block.first].mode == .Split {
+                plan.source.insert(block.first, IndentSource { level: layout.opening, trigger: on })
+            }
+            layout.source = .Some(IndentSource { level: level - 1, trigger: on })
+            block.bracket = .None
+        }
+        block.layout = .Some(move layout)
+        plan.conditions.insert(scope.end, move block)
+        return true
+    }
+    let following = scope.end < close && !(plan.opts.implicit is .Forbid)
+    if !block.final_break {
+        if !following { return false }
+        let hidden = IndentSource { level, trigger: close, visible: false }
+        plan.source.insert(query, hidden)
+        if plan.points[on].mode == .Split { plan.source.insert(on, hidden) }
+        for i in block.first..block.limit {
+            if plan.points[i].mode == .Split || indent_broken(plan, i) {
+                let origin = if layout.active && plan.points[i].mode == .Keep { level } else { level + 1 }
+                plan.source.insert(i, IndentSource { level: origin, trigger: close })
+            }
+        }
+        if indent_broken(plan, scope.end) {
+            plan.source.insert(scope.end, IndentSource { level: level - 1, trigger: close })
+        }
+        if block.inline && !lt_newline(plan.sql[block.close.end..plan.t[scope.end].start]) {
+            plan.source.insert(close, IndentSource { level: plan.points[close].level, trigger: close })
+        }
+        layout.origin = .Some(IndentSource { level, trigger: close })
+        block.layout = .Some(move layout)
+        plan.conditions.insert(scope.end, move block)
+        return true
+    }
+    if plan.points[on].mode != .Split { return false }
+    let hidden = IndentSource { level: 0, trigger: on, visible: false }
+    plan.source.insert(query, hidden)
+    if scope.end == close || plan.opts.implicit is .Forbid { plan.source.insert(close, hidden) }
+    indent_source_margin(mut plan, on, close, on, false, true)
+    if layout.active && plan.points[block.first].mode == .Split && !block.leading &&
+        (plan.opts.implicit is .Forbid) {
+        plan.source.insert(block.first, IndentSource { level: layout.opening, trigger: on })
+    }
+    let after = scope.end < close && lt_newline(plan.sql[block.close.end..plan.t[scope.end].start])
+    if layout.opening > 0 && layout.origin.is_none() {
+        let initial = if after && block.leading { layout.opening - 1 } else { std.num.max(level + 1, layout.opening - 1) }
+        layout.origin = .Some(IndentSource { level: initial, trigger: on })
+    }
+    let initial = if after && block.leading && layout.active { level } else { level - 1 }
+    layout.source = .Some(IndentSource { level: initial, trigger: on })
+    block.bracket = .None
+    block.layout = .Some(move layout)
+    plan.conditions.insert(scope.end, move block)
+    true
+}

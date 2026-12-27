@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "ClickHouse system variables take an optional qualifier and allow tuple access" {
+    check_val_accept("SELECT @@version, @@session.time_zone, @@ a . b, @@1a, @@a.b.1", "clickhouse")
+    for s in ["@@", "@@42", "@@`name`", "@@scope.", "@@scope.1", "@@scope.*"] {
+        check_val_error("SELECT $s", "clickhouse", "a variable name")
+    }
+    check_val_error("SELECT a @@ b", "clickhouse", "found: @@")
+    check_val_accept("SELECT a @@ b", "postgres")
+    assert fmt_test("@@session.time_zone+t.x", "clickhouse") == "@@session.time_zone + t.x"
+    assert expr_test_refs("@@session.time_zone + t.x", "clickhouse") == ["t.x"]
+}
+
+test "ClickHouse dollar identifiers coexist with closed heredocs" {
+    check_val_accept(r"SELECT $123, $a, $a$b, a$b, x$ FROM $data.t", "clickhouse")
+    check_val_accept(r"SELECT $$abc$$, $tag$abc$tag$, $12$text$12$, $a$tail", "clickhouse")
+    let tokens = lex(r"$a$tail, $tag$value$tag$, $123, a$b$c", "clickhouse")
+    assert tokens.len() == 7 && tokens[0].kind == "word" && tokens[2].kind == "string"
+    assert tokens[4].kind == "word" && tokens[6].kind == "word"
+    assert expr_test_refs(r"$abc.data + t.x$y", "clickhouse") == [r"$abc.data", r"t.x$y"]
+    assert lex(r"$123", "postgres")[0].kind == "string"
+    assert lex_failed(lex(r"$$missing", "clickhouse"), "clickhouse")
+}
+
+test "ClickHouse byte escapes require two bytes inside the same quoted token" {
+    for s in [r"'\x'", r"'\x4'", r"`\x4`", "\"\\x4\""] {
+        assert lex_invalid(lex("SELECT $s, x", "clickhouse"), "clickhouse") ==
+            .Some((8, "Expected two bytes after \\x"))
+    }
+    assert lex_invalid(lex(r"SELECT 'é\x4'", "clickhouse"), "clickhouse") ==
+        .Some((10, "Expected two bytes after \\x"))
+    check_val_accept(r"SELECT '\x41', '\\x4', '\xZZ', '\X', $tag$\x4$tag$", "clickhouse")
+    check_val_accept(r"SELECT '\x4'", "sqlite")
+}
+
+test "ClickHouse byte escapes preserve complete interior delimiters" {
+    check_val_accept(r"SELECT '\xé', '\x''a', '\x4\\x12', '\x41''b', ‘\x’", "clickhouse")
+    for s in [r"'\x4\'tail'", r"'\x4\\'", r"'\x4''abc'", "\"\\x4\\\"tail\""] {
+        assert lex_invalid(lex("SELECT $s", "clickhouse"), "clickhouse") ==
+            .Some((8, "Invalid quoted token after \\x"))
+    }
+    assert lex_invalid(lex("SELECT '{\"a\": \\'\\x4\\'}'::String", "clickhouse"), "clickhouse").is_some()
+}
+
+test "ClickHouse zero-width separators preserve the byte offsets in quoted text" {
+    for gap in ["\u{85}", "\u{a0}", "\u{180e}", "\u{200b}", "\u{200c}", "\u{200d}", "\u{2060}", "\u{feff}"] {
+        let sql = "SELECT$gap'a$gap' AS name"
+        let t = lex(sql, "clickhouse")
+        assert t.len() == 4 && t[1].start == 6 + gap.len()
+        assert sql[t[1].start..t[1].end] == "'a$gap'"
+        check_val_accept(sql, "clickhouse")
+    }
+    assert lex("SELECT\u{1680}1", "clickhouse")[1].kind == "symbol"
+    assert lex("SELECT\u{200e}1", "clickhouse")[1].kind == "symbol"
+}

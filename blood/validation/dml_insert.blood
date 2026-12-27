@@ -1,0 +1,387 @@
+namespace flowscope
+
+priv fn val_insert_prefix(mut p: ValParser) {
+    if val_in_family(p, "mssql") {
+        if !val_take(mut p, "INTO") { let _ = val_take(mut p, "OVER") }
+        return
+    }
+    if p.dialect is "mysql" | "mariadb" {
+        let replace = p.i > 0 && p.t[p.i - 1].word("REPLACE")
+        if (val_key(p) is "LOW_PRIORITY" | "DELAYED") || !replace && val_matches(p, "HIGH_PRIORITY") { p.i += 1 }
+        if !replace { let _ = val_take(mut p, "IGNORE") }
+        let _ = val_take(mut p, "INTO")
+        return
+    }
+    if p.dialect == "bigquery" {
+        if val_matches(p, "OR") && (val_next(p) is "IGNORE" | "REPLACE" | "UPDATE") { p.i += 2 }
+        else if (val_key(p) is "IGNORE" | "REPLACE" | "UPDATE") && !val_next_is(p, ".") { p.i += 1 }
+    }
+    if p.dialect is "clickhouse" | "bigquery" {
+        let _ = val_take(mut p, "INTO")
+        return
+    }
+    if p.dialect == "sqlite" {
+        if p.i == 0 || !p.t[p.i - 1].word("REPLACE") { val_conflict(mut p) }
+        let _ = val_take(mut p, "INTO")
+        return
+    }
+    if p.dialect == "duckdb" {
+        if val_matches(p, "OR") && (val_next(p) is "REPLACE" | "IGNORE") { p.i += 2 }
+        let _ = val_take(mut p, "INTO")
+        return
+    }
+    if val_in_family(p, "databricks") {
+        let _ = val_triple(mut p, "WITH", "SCHEMA", "EVOLUTION")
+        if val_take(mut p, "OVERWRITE") {
+            if val_next_is(p, "DIRECTORY") { let _ = val_take(mut p, "LOCAL") }
+        } else { let _ = val_take(mut p, "INTO") }
+        return
+    }
+    val_conflict(mut p)
+    if val_in_family(p, "mysql") || val_in_family(p, "generic") {
+        match val_key(p) {
+            "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" => p.i += 1,
+            _ => (),
+        }
+        let _ = val_take(mut p, "IGNORE")
+    }
+    let _ = val_take(mut p, "OVERWRITE")
+    let _ = val_take(mut p, "INTO")
+    let _ = val_take(mut p, "LOCAL")
+}
+
+// DIRECTORY, LOCAL and TABLE can name ordinary Spark targets. Keep these
+// decisions shared with statement classification and the write visitors.
+priv fn val_insert_directory_start(p: ValParser) -> bool {
+    if !val_matches(p, "DIRECTORY") || (p.dialect is "duckdb" | "sqlite" | "clickhouse" | "bigquery" | "mysql" | "mariadb") { return false }
+    if val_in_family(p, "mssql") { return false }
+    if !val_in_family(p, "databricks") { return true }
+    if p.i == 0 { return false }
+    p.t[p.i - 1].word("LOCAL") || p.t[p.i - 1].word("OVERWRITE") &&
+        (val_next_is(p, "USING") || p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string")
+}
+
+priv fn val_insert_table_prefix(p: ValParser) -> bool {
+    if !val_matches(p, "TABLE") || (p.dialect is "bigquery" | "mysql" | "mariadb") { return false }
+    if val_in_family(p, "mssql") { return false }
+    if val_in_family(p, "mysql") { return !(val_next(p) is "SELECT" | "VALUES" | "SET") }
+    if val_in_family(p, "databricks") { return val_spark_insert_table_prefix(p) }
+    true
+}
+
+// Start just after DIRECTORY and leave the cursor at the input query.
+// A provider name or an option may itself look like a query keyword.
+priv fn val_insert_directory_options(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" { val_spark_insert_directory(mut p)?; return }
+    let path = val_kind(p, "string")
+    if path { p.i += 1 }
+    let spark = val_in_family(p, "databricks")
+    if spark && val_take(mut p, "USING") {
+        if val_key(p) is "OPTIONS" | "SELECT" | "WITH" { fail val_expected(p, "data source") }
+        val_name(mut p)?
+        let has_path = false
+        if val_take(mut p, "OPTIONS") {
+            val_need(mut p, "(")?
+            loop {
+                let key = p.i < p.t.len() && !val_next_is(p, ".") &&
+                    std.text.eq_ignore_ascii_case(unquote(p.t[p.i].text), "path")
+                val_name(mut p)?
+                let _ = val_take(mut p, "=")
+                if key {
+                    if path || has_path { fail val_error(p, "Duplicate directory path") }
+                    if !val_kind(p, "string") { fail val_expected(p, "directory path") }
+                    has_path = true
+                }
+                val_expr(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        if !path && !has_path { fail val_expected(p, "directory path") }
+    } else {
+        if !path { fail val_expected(p, "literal string") }
+        if spark || (dialect_family(p.dialect) is "hive" | "generic") { val_hive_formats(mut p)? }
+        else if val_pair(mut p, "STORED", "AS") { val_file_format(mut p)? }
+    }
+}
+
+priv fn val_insert_columns(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "(") || val_next_is(p, "(") { return }
+    // A keyword can itself name the first target column. Its following
+    // separator distinguishes the list from a parenthesized source query.
+    if val_in_family(p, "postgres") && val_next_is(p, "VALUES") &&
+        val_at(p.t, p.i + 2) == "(" { return }
+    if ((val_next(p) is "SELECT" | "WITH") || (val_next_is(p, "TABLE") && val_query_statement("TABLE", p.dialect)) ||
+        (dialect_family(p.dialect) is "duckdb" | "databricks") && val_query_statement(val_next(p), p.dialect)) &&
+        !(val_at(p.t, p.i + 2) is "," | ")") { return }
+    if val_in_family(p, "mysql") && val_next_is(p, ")") { p.i += 2 }
+    else if p.dialect == "sparksql" { val_spark_identifier_list(mut p)? }
+    else if p.dialect == "databricks" || val_in_family(p, "postgres") {
+        let _ = val_dml_columns(mut p)?
+    } else { val_names(mut p)? }
+}
+
+// Teradata permits a row of literals or function calls without VALUES.
+// Plain identifiers introduce a column list and still need a source query.
+priv fn val_teradata_row(p: ValParser) -> bool {
+    if !val_matches(p, "(") || p.i + 1 >= p.t.len() || (val_next(p) is "SELECT" | "SEL" | "WITH") { return false }
+    let first = p.t[p.i + 1]
+    (first.kind is "string" | "number") || (first.upper is "NULL" | "CURRENT_DATE" | "CURRENT_TIME" |
+        "CURRENT_TIMESTAMP" | "+" | "-") || (first.ident() && val_at(p.t, p.i + 2) == "(")
+}
+
+// A partition extension and a database link occupy the same slot
+// before the target alias and column list.
+priv fn val_oracle_insert_target(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "(") { val_oracle_inline_target(mut p)? }
+    else {
+        let start = p.i
+        val_table_name(mut p)?
+        val_oracle_source_link(mut p)?
+        if val_key(p) is "PARTITION" | "SUBPARTITION" {
+            if val_oracle_linked(p.t, start, p.i) {
+                fail val_expected(p, "a local table for a partition extension")
+            }
+            p.i += 1
+            val_oracle_partition(mut p, { _ => () })?
+        }
+    }
+    if val_ident_at(p) && !(val_key(p) is "SELECT" | "WITH" | "VALUES" | "VALUE" | "DEFAULT" |
+        "SET" | "INTO" | "WHEN" | "ELSE" | "RETURNING" | "LOG" | "PARTITION" | "SUBPARTITION") {
+        val_ident(mut p)?
+    }
+    val_insert_columns(mut p)?
+}
+
+priv fn val_insert_target(mut p: ValParser) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_insert_target(mut p)?; return }
+    if p.dialect == "bigquery" {
+        val_bigquery_path(mut p, .Table)?
+        let _ = val_bigquery_hint(mut p)?
+        if !val_bigquery_at_version(mut p, { _ => () })? { val_bigquery_with_timestamp(mut p)? }
+        if val_matches(p, "(") && !(val_next(p) is "SELECT" | "WITH" | "FROM" | "TABLE" | "(") {
+            val_bigquery_key_columns(mut p)?
+        }
+        return
+    }
+    if p.dialect == "sqlite" {
+        val_sqlite_insert_target(mut p, .Standalone)?
+        return
+    }
+    if val_in_family(p, "databricks") {
+        let _ = val_spark_insert_target(mut p)?
+        return
+    }
+    if val_insert_table_prefix(p) { p.i += 1 }
+    if val_in_family(p, "mssql") { val_mssql_insert_target(mut p)?; return }
+    if p.dialect == "clickhouse" { val_click_insert_target(mut p)?; return }
+    if p.dialect == "oracle" { val_oracle_insert_target(mut p)?; return }
+    val_table_name(mut p)?
+    if (dialect_family(p.dialect) is "postgres" | "duckdb") && val_take(mut p, "AS") {
+        val_ident(mut p)?
+    }
+    if p.dialect == "duckdb" {
+        if val_take(mut p, "BY") && !val_take(mut p, "POSITION") { val_need(mut p, "NAME")? }
+        let columns = p.i
+        val_insert_columns(mut p)?
+        val_insert_override(mut p)?
+        if columns < p.i && val_matches(p, "DEFAULT") {
+            fail val_expected(p, "query or VALUES after column list or OVERRIDING")
+        }
+        return
+    }
+    let columns = p.i
+    if p.dialect == "teradata" && val_teradata_row(p) { return }
+    val_insert_columns(mut p)?
+    if p.dialect == "hive" && p.i > columns && val_matches(p, "(") { val_insert_columns(mut p)? }
+    if val_take(mut p, "PARTITION") {
+        val_need(mut p, "(")?
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+        if dialect_family(p.dialect) is "hive" | "mysql" | "flink" | "generic" {
+            val_insert_columns(mut p)?
+        }
+    }
+    if val_in_family(p, "hive") { val_if_not_exists(mut p) }
+    if p.dialect == "generic" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if p.dialect == "impala" && val_take(mut p, "[") {
+        if !val_take(mut p, "SHUFFLE") { val_need(mut p, "NOSHUFFLE")? }
+        val_need(mut p, "]")?
+    }
+    if (p.dialect is "doris" | "starrocks") && val_pair(mut p, "WITH", "LABEL") {
+        val_ident(mut p)?
+        val_insert_columns(mut p)?
+    }
+    if p.dialect == "generic" && val_pair(mut p, "REPLACE", "WHERE") { val_expr(mut p)? }
+    val_insert_override(mut p)?
+}
+
+priv fn val_insert_override(mut p: ValParser) fails { ValError } {
+    if (dialect_family(p.dialect) is "postgres" | "duckdb") && val_take(mut p, "OVERRIDING") {
+        if !val_take(mut p, "SYSTEM") { val_need(mut p, "USER")? }
+        val_need(mut p, "VALUE")?
+    }
+}
+
+priv fn val_insert(mut p: ValParser, with_clause: bool = false) fails { ValError } {
+    if val_in_family(p, "mssql") {
+        if !with_clause && val_take(mut p, "BULK") { val_mssql_insert_bulk(mut p)?; return }
+        val_top(mut p)?
+    }
+    let start = p.i
+    let duck_action = p.dialect == "duckdb" && val_matches(p, "OR")
+    val_insert_prefix(mut p)
+    val_require_conflict_action(mut p)?
+    if (p.dialect is "duckdb" | "clickhouse") && (p.i == start || !p.t[p.i - 1].word("INTO")) {
+        fail val_expected(p, "INTO")
+    }
+    let spark = val_in_family(p, "databricks")
+    if spark && (p.i == start || !(p.t[p.i - 1].upper is "INTO" | "OVERWRITE" | "LOCAL")) {
+        fail val_expected(p, "INTO or OVERWRITE")
+    }
+    // An Oracle SELECT that feeds an INSERT must return rows, even
+    // inside PL/SQL. The INSERT itself can still have RETURNING INTO.
+    let source = if spark || (dialect_family(p.dialect) is "postgres" | "redshift" | "oracle") {
+        ValQueryContext.ReadOnly
+    } else { ValQueryContext.Ordinary }
+    if val_insert_directory_start(p) {
+        if spark && p.t[start].word("WITH") { fail val_expected(p, "table target after WITH SCHEMA EVOLUTION") }
+        p.i += 1
+        val_insert_directory_options(mut p)?
+        val_query(mut p, source)?
+        return
+    }
+    if val_multi_insert_start(p) {
+        val_insert_multiple(mut p, { _ => () })?
+        val_query(mut p, source)?
+        return
+    }
+    if spark {
+        let replace_on = val_spark_insert_target(mut p)?
+        let grouped = val_matches(p, "(")
+        val_query(mut p, source)?
+        if grouped && !val_matches(p, "INSERT") {
+            if replace_on { val_spark_mutation_alias(mut p)? }
+            else { val_alias(mut p, true)? }
+        }
+        return
+    }
+    val_insert_target(mut p)?
+    if p.dialect is "mysql" | "mariadb" {
+        let replace = start > 0 && p.t[start - 1].word("REPLACE")
+        // SQLFluff makes the source optional for INSERT. A source
+        // that has started must still be complete, including in triggers.
+        if p.lint_extensions && !replace && (val_key(p) is "" | ";") { return }
+        let _ = val_mysql_insert_source(mut p, replace)?
+        return
+    }
+    if p.dialect == "bigquery" { val_bigquery_insert_source(mut p)?; return }
+    if val_in_family(p, "mssql") {
+        if val_take(mut p, "VALUES") { val_mssql_insert_rows(mut p)? }
+        else if val_key(p) is "EXEC" | "EXECUTE" { val_execute(mut p)? }
+        else if !val_pair(mut p, "DEFAULT", "VALUES") { val_query(mut p, .MssqlInsert)? }
+        val_mssql_query_options(mut p)?
+        return
+    }
+    if p.dialect == "teradata" && val_teradata_row(p) { val_ddl_exprs(mut p)?; return }
+    if p.dialect == "clickhouse" { val_click_insert_source(mut p, with_clause)?; return }
+    if p.dialect == "exasol" && val_has_pair(p, "VALUES", "BETWEEN") {
+        val_factor(mut p)?
+    } else if p.dialect == "oracle" && p.level > 1 && val_matches(p, "VALUES") && !val_next_is(p, "(") {
+        // PL/SQL can insert a record or one indexed element of a record
+        // collection. The SQL form still requires a parenthesized row.
+        p.i += 1
+        if !(val_kind(p, "word") || val_kind(p, "quoted")) || (val_key(p) is "DEFAULT" | "NULL" |
+            "SELECT" | "RETURN" | "RETURNING" | "END") { fail val_expected(p, "PL/SQL record") }
+        val_name(mut p)?
+        if val_take(mut p, "(") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        }
+    } else if (val_in_family(p, "mysql") || p.dialect == "oracle") && val_take(mut p, "SET") {
+        val_assignments(mut p)?
+    } else if p.dialect == "duckdb" && (val_key(p) is "DESC" | "DESCRIBE") {
+        val_explain(mut p)?
+    } else if !val_pair(mut p, "DEFAULT", "VALUES") { val_query(mut p, source)? }
+    if (val_in_family(p, "mysql") || val_in_family(p, "generic")) && val_take(mut p, "AS") {
+        val_name(mut p)?
+        if val_matches(p, "(") { val_names(mut p)? }
+    }
+    if val_take(mut p, "ON") {
+        if val_take(mut p, "CONFLICT") {
+            if duck_action { fail val_error(p, "Cannot combine INSERT OR REPLACE or IGNORE with ON CONFLICT") }
+            val_insert_conflict(mut p)?
+        } else {
+            if p.dialect == "duckdb" { fail val_expected(p, "CONFLICT") }
+            val_need(mut p, "DUPLICATE")?
+            val_need(mut p, "KEY")?
+            val_need(mut p, "UPDATE")?
+            val_assignments(mut p)?
+        }
+    }
+    val_dml_returning(mut p)?
+}
+
+priv fn val_insert_conflict(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" {
+        if val_matches(p, "(") { val_bigquery_key_columns(mut p)? }
+        else if val_triple(mut p, "ON", "UNIQUE", "CONSTRAINT") { val_bigquery_identifier(mut p)? }
+    } else if p.dialect != "sqlite" && val_pair(mut p, "ON", "CONSTRAINT") {
+        val_name(mut p)?
+    } else if val_take(mut p, "(") {
+        val_order_terms(mut p, p.dialect != "sqlite")?
+        val_need(mut p, ")")?
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    }
+    val_need(mut p, "DO")?
+    if val_take(mut p, "NOTHING") { return }
+    if p.dialect == "flink" && (val_take(mut p, "ERROR") || val_take(mut p, "DEDUPLICATE")) { return }
+    val_need(mut p, "UPDATE")?
+    val_need(mut p, "SET")?
+    val_assignments(mut p)?
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+}
+
+// Generic INSERT permits unquoted tables named FIRST or ALL. Recognize
+// the multi-target form only at the verb and with an actual branch.
+priv fn val_multi_insert_start(p: ValParser) -> bool {
+    if p.dialect is "oracle" | "snowflake" { return val_key(p) is "ALL" | "FIRST" | "WHEN" }
+    p.dialect == "generic" && p.i > 0 && p.t[p.i - 1].word("INSERT") &&
+        ((val_has_pair(p, "FIRST", "WHEN")) ||
+         (val_matches(p, "ALL") && (val_next(p) is "INTO" | "WHEN")))
+}
+
+// Multi-table INSERT owns several INTO clauses but one shared source.
+// Report the target token ranges in input order, leaving the source intact.
+priv fn val_insert_multiple(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    let first = val_take(mut p, "FIRST")
+    if !first { let _ = val_take(mut p, "ALL") }
+    if first || val_matches(p, "WHEN") {
+        loop {
+            val_need(mut p, "WHEN")?
+            val_expr(mut p)?
+            val_need(mut p, "THEN")?
+            val_insert_into_list(mut p, visit)?
+            if !val_matches(p, "WHEN") { break }
+        }
+        if val_take(mut p, "ELSE") { val_insert_into_list(mut p, visit)? }
+    } else { val_insert_into_list(mut p, visit)? }
+    if !(val_key(p) is "SELECT" | "WITH" | "(") { fail val_expected(p, "source query") }
+}
+
+priv fn val_insert_into_list(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    loop {
+        val_need(mut p, "INTO")?
+        if val_key(p) is "SELECT" | "WHEN" | "ELSE" | "INTO" { fail val_expected(p, "target table") }
+        let start = p.i
+        val_name(mut p)?
+        visit(Span { start, end: p.i })
+        val_insert_columns(mut p)?
+        if val_take(mut p, "VALUES") {
+            val_need(mut p, "(")?
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+        }
+        if !val_matches(p, "INTO") { break }
+    }
+}

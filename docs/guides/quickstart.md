@@ -82,5 +82,6 @@ const result = await analyzeSql({
 
 ## Supported Dialects
 
-- `generic`, `ansi`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `hive`
-- `mssql`, `mysql`, `oracle`, `postgres`, `redshift`, `snowflake`, `sqlite`
+Use the same [dialect](../dialect-coverage.md) for splitting, analysis and
+completion. For example, choose `mssql` for SQL Server batches and `sparksql`
+for Spark SQL. The package exports `VALID_DIALECTS` for building a selector.

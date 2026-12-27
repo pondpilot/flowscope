@@ -1,0 +1,89 @@
+namespace flowscope
+
+test "RF01, RF03 and identifier checks follow T-SQL paths with omitted components" {
+    for path in ["..[ITEMS]", "[DB]..[ITEMS]", "...[ITEMS]"] {
+        let sql = "SELECT val, ITEMS.id FROM $path"
+        let refs = rf_test(sql, "mssql", "{}")?
+        assert rf_test_count(refs, "LINT_RF_001") == 0
+        assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("val", "[ITEMS].val")
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("[", "").replace("]", "")
+        let other = "SELECT a.id, unknown.col FROM $path AS a"
+        assert rf_test_count(rf_test(other, "mssql", "{}")?, "LINT_RF_001") == 1
+    }
+    let omitted = "SELECT id FROM .[#tmp]"
+    assert rf_test_count(rf_test(omitted, "mssql", "{}")?, "LINT_RF_005") == 1
+    assert al_test("SELECT t.id FROM ..tbl t", "mssql", "LINT_AL_001").len() == 1
+}
+
+test "RF05 distinguishes temporary identifiers from regular names with special characters" {
+    let code = "LINT_RF_005"
+    for sql in [r"SELECT #a.id FROM #a", r"CREATE TABLE #$temp (id INT)", r"SELECT * FROM ##temp$abc"] {
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
+    }
+    let ordinary = r"CREATE TABLE table$name (col@name INT, col#tag INT)"
+    assert lint_test_findings(ordinary, "mssql", code)?.len() == 3
+    assert lint_test_findings("CREATE TABLE #tmp AS SELECT id FROM t", "redshift", code)?.len() == 1
+    assert lint_test_findings("CREATE TABLE #tmp (id INT)", "redshift", code)?.is_empty()
+    assert lint_test_findings("COPY #tmp FROM 's3://bucket/object'", "redshift", code)?.is_empty()
+}
+
+test "RF05 and RF06 distinguish BigQuery function tokens and dataset prefixes" {
+    let sql = "SELECT `project.dataset.fn`(x), `FN`(x), `a.b`.`c.d`(x) FROM t"
+    let refs = rf_test(sql, "bigquery", "{}")?
+    let special = refs.filter { issue => issue.code == "LINT_RF_005" }
+    let start = sql.find("`a.b`")?
+    assert special.len() == 1 && special[0].span == .Some(Span { start, end: start + 5 })
+    assert rf_test_count(refs, "LINT_RF_006") == 0
+    let decl = "CREATE FUNCTION `my-project.d.fn`(x INT64) RETURNS INT64 AS (x)"
+    assert lint_test_findings(decl, "bigquery", "LINT_RF_005")?.is_empty()
+}
+
+test "RF05 treats an Oracle database link as a separate identifier" {
+    let code = "LINT_RF_005"
+    for sql in ["SELECT * FROM sc.tbl@remote", "INSERT INTO tbl@remote VALUES (1)"] {
+        assert lint_test_findings(sql, "oracle", code)?.is_empty()
+    }
+    let sql = r"SELECT * FROM sc.tbl@db$link"
+    let at = sql.find("db")?
+    let special = lint_test_findings(sql, "oracle", code)?
+    assert special.len() == 1 && special[0].span == .Some(Span { start: at, end: sql.len() })
+    let quoted = r#"SELECT * FROM "tbl@remote""#
+    assert lint_test_findings(quoted, "oracle", code)?.len() == 1
+    let source = "SELECT t.id, val FROM tbl@remote t"
+    assert rf_test_fix(source, rf_test(source, "oracle", "{}")?, "LINT_RF_003") == source.replace("val", "t.val")
+    let bare = "SELECT remote.id, val FROM tbl@remote"
+    assert rf_test_fix(bare, rf_test(bare, "oracle", "{}")?, "LINT_RF_003") == bare
+}
+
+test "RF05 exempts function and cast paths inside aliased select elements, preserving RF06" {
+    for (dialect, sql) in [
+        ("postgres", r#"SELECT "bad name".my_func(t.c)"#),
+        ("postgres", r#"SELECT t.c::"bad type""#),
+        ("clickhouse", "SELECT (1, 'a')::`Tuple(c Int64, name String)`"),
+        ("clickhouse", "SELECT CAST(t.c AS Tuple(`a b` Int8, `name` String))"),
+        ("sparksql", "SELECT CAST(t.c AS STRUCT<`a b` INT, `name` STRING>)"),
+    ] {
+        let plain = "$sql FROM t"
+        let aliased = "$sql AS out_col FROM t"
+        assert lint_test_findings(plain, dialect, "LINT_RF_005")?.len() == 1
+        let refs = rf_test(aliased, dialect, "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 0
+        assert rf_test_fix(aliased, refs, "LINT_RF_006") == aliased.replace("`name`", "name")
+    }
+}
+
+test "RF06 visits named nested fields separately from anonymous members and type parameters" {
+    for (dialect, sql) in [
+        ("clickhouse", "CREATE TABLE t (a Array(Tuple(`id` Int64, `price` Decimal(9,2)))) ENGINE=Memory"),
+        ("clickhouse", "SELECT (1, 'a')::Tuple(`id` Int64, `name` String) AS payload"),
+        ("sparksql", "CREATE TABLE t (a ARRAY<STRUCT<`b`: INT, `c` STRING>>, d MAP<STRING, BOOLEAN>)"),
+        ("databricks", "SELECT CAST(t AS STRUCT<`ID`: INT, `FLAG`: BOOLEAN>) AS s FROM foo"),
+        ("flink", "CREATE TABLE t (a ARRAY<ROW<`ID` INT, `NAME` STRING>>)"),
+        ("snowflake", r#"CREATE TABLE t (a OBJECT("ID" INTEGER, "VAL" VARCHAR))"#),
+    ] {
+        let refs = rf_test(sql, dialect, "{}")?
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "").replace("\"", "")
+    }
+    let unnamed = "CREATE TABLE t (a Tuple(String, Decimal(9,2))) ENGINE=Memory"
+    assert rf_ddl_names(unnamed, "clickhouse")? == ["t", "a"]
+}

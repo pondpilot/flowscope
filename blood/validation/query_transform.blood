@@ -1,0 +1,119 @@
+namespace flowscope
+
+// The higher-order TRANSFORM(array, lambda) is a normal expression. Only
+// a row format, record writer or USING after the arguments starts a script.
+priv fn val_transform_start(p: ValParser) -> bool {
+    if !(p.dialect is "hive" | "sparksql" | "databricks") ||
+        !val_matches(p, "TRANSFORM") || !val_next_is(p, "(") { return false }
+    let args = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+    val_after_group(args) is "ROW" | "RECORDWRITER" | "USING"
+}
+
+// MAP and REDUCE are ordinary names and scalar functions too. Only an
+// outer USING with a script literal can introduce a script query here.
+priv fn val_spark_script_start(t: [Token], at: u64) -> bool {
+    if !(val_at(t, at) is "MAP" | "REDUCE") || (val_at(t, at + 1) is "" | "," | ";" | ")" | ".") { return false }
+    for i in at + 1..t.len() {
+        if t[i].depth < t[at].depth { break }
+        if t[i].depth > t[at].depth { continue }
+        if t[i].word("USING") { return i + 1 < t.len() && val_spark_string(t[i + 1]) }
+        if t[i].upper is ";" | "|>" | "FROM" | "JOIN" | "WHERE" | "GROUP" | "ORDER" | "SELECT" |
+            "INSERT" | "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" { break }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ValTransform {
+    priv inputs: Span
+    priv outputs: Span
+    priv end: u64
+}
+
+// TRANSFORM encloses its inputs in parentheses. MAP and REDUCE begin
+// their inputs immediately after the keyword. In either case return the
+// token ranges of the arguments and any declared output columns.
+priv fn val_query_transform(mut p: ValParser) -> ValTransform fails { ValError } {
+    let wrapped = val_take(mut p, "TRANSFORM")
+    if wrapped { val_need(mut p, "(")? }
+    else if p.dialect == "sparksql" && (val_key(p) is "MAP" | "REDUCE") { p.i += 1 }
+    else { fail val_expected(p, "a script transform") }
+    let start = p.i
+    loop {
+        let _ = val_argument_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    let inputs = Span { start, end: p.i }
+    if wrapped { val_need(mut p, ")")? }
+    val_transform_format(mut p)?
+    if p.dialect == "hive" && val_take(mut p, "RECORDWRITER") { val_query_string(mut p)? }
+    val_need(mut p, "USING")?
+    val_query_string(mut p)?
+    let outputs = Span { start: p.i, end: p.i }
+    if val_take(mut p, "AS") { outputs = val_transform_outputs(mut p, { _, _ => () })? }
+    val_transform_format(mut p)?
+    if p.dialect == "hive" && val_take(mut p, "RECORDREADER") { val_query_string(mut p)? }
+    ValTransform { inputs, outputs, end: p.i }
+}
+
+// The result is either a list of names or a complete typed schema.
+// Spark lets the outer parentheses be omitted in both cases.
+priv fn val_transform_outputs(mut p: ValParser, visit: (u64, Span) -> ()) -> Span fails { ValError } {
+    let spark = p.dialect == "sparksql"
+    let group = !spark || val_matches(p, "(")
+    if group { val_need(mut p, "(")? }
+    let start = p.i
+    let typed = false
+    loop {
+        let name = p.i
+        if spark { val_spark_static_identifier(mut p)? } else { val_ident(mut p)? }
+        if name == start {
+            typed = if group { !(val_key(p) is "," | ")") }
+                else { val_kind(p, "word") && !val_reserved(p, false) && !(val_key(p) is "ROW" | "RECORDREADER") }
+        }
+        let type_start = p.i
+        if typed { val_type(mut p)? }
+        visit(name, Span { start: type_start, end: p.i })
+        if spark && typed {
+            let _ = val_pair(mut p, "NOT", "NULL")
+            if val_take(mut p, "COMMENT") { val_query_string(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    let outputs = Span { start, end: p.i }
+    if group { val_need(mut p, ")")? }
+    outputs
+}
+
+priv fn val_transform_format(mut p: ValParser) fails { ValError } {
+    if !val_pair(mut p, "ROW", "FORMAT") { return }
+    if val_take(mut p, "SERDE") {
+        val_query_string(mut p)?
+        if val_pair(mut p, "WITH", "SERDEPROPERTIES") { val_sql_options(mut p, false)? }
+        return
+    }
+    val_need(mut p, "DELIMITED")?
+    if val_take(mut p, "FIELDS") {
+        val_transform_delimiter(mut p)?
+        if val_pair(mut p, "ESCAPED", "BY") { val_query_string(mut p)? }
+    }
+    if val_pair(mut p, "COLLECTION", "ITEMS") { val_transform_delimiter(mut p)? }
+    if val_pair(mut p, "MAP", "KEYS") { val_transform_delimiter(mut p)? }
+    if val_take(mut p, "LINES") {
+        val_transform_delimiter(mut p)?
+        if p.dialect == "sparksql" && val_spark_literal_text(p.t[p.i - 1]) != "\n" {
+            fail ValError { text: "Expected a newline as the script record delimiter", offset: .Some(p.t[p.i - 1].start) }
+        }
+    }
+    if val_take(mut p, "NULL") {
+        val_need(mut p, "DEFINED")?
+        val_need(mut p, "AS")?
+        val_query_string(mut p)?
+    }
+}
+
+priv fn val_transform_delimiter(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TERMINATED")?
+    val_need(mut p, "BY")?
+    val_query_string(mut p)?
+}

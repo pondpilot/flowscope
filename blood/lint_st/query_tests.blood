@@ -14,6 +14,86 @@ test "FROM-first scopes visit sources with and without an explicit SELECT" {
     }
 }
 
+test "DuckDB FROM-first queries retain trailing clause scopes and require SELECT for ST05" {
+    let from = "FROM a LEFT JOIN (SELECT x FROM t) b ON b.x=a.x"
+    let sql = "$from WHERE a.x=a.x"
+    let op = sql.rfind("=")?
+    let constants = lint_test_findings(sql, "duckdb", "LINT_ST_010")?
+    assert constants.len() == 1 && constants[0].span == .Some(Span { start: op, end: op + 1 })
+    let joins = lint_test_findings(sql, "duckdb", "LINT_ST_011")?
+    assert joins.len() == 1 && joins[0].span == .Some(Span { start: sql.find("(")?, end: sql.find(" ON")? })
+    for clause in ["WHERE b.x=1", "WHERE x=x", "ORDER BY a.x, b.x"] {
+        assert lint_test_findings("$from $clause", "duckdb", "LINT_ST_011")?.is_empty()
+    }
+    let config = fix_config(["LINT_ST_005"])
+    assert lint_test_findings(sql, "duckdb", "LINT_ST_005")?.is_empty()
+    assert !fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: true }).changed
+    let explicit = "$from SELECT a.x"
+    let fixed = fix_sql(explicit, "duckdb", config, FixOptions { include_unsafe: true })
+    assert fixed.sql == "WITH b AS (SELECT x FROM t)\nFROM a LEFT JOIN b ON b.x=a.x SELECT a.x"
+}
+
+test "ST06 ST09 and ST11 keep contextual function and alias names inside the projection" {
+    let order = fix_config(["LINT_ST_006"])
+    for (dialect, call, simple) in [
+        ("ansi", "offset(v) AS z", "1"),
+        ("redshift", "fetch(5)", "fetch, fetch.x"),
+        ("snowflake", "returning(5)", "returning, returning.x"),
+    ] {
+        let source = if dialect == "ansi" { "t" }
+            else if dialect == "redshift" { "t AS fetch" } else { "t AS returning" }
+        let sql = "SELECT $call, $simple FROM $source"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        let fixed = fix_sql(sql, dialect, order, FixOptions {})
+        assert fixed.sql == "SELECT $simple, $call FROM $source"
+        assert !fix_sql(fixed.sql, dialect, order, FixOptions {}).changed
+    }
+    let joins = fix_config(["LINT_ST_009"])
+    for (dialect, item) in [("ansi", "x offset"), ("mysql", "limit"), ("mariadb", "offset"), ("trino", "c returning")] {
+        let sql = "SELECT $item FROM t LEFT JOIN u ON u.k=t.k"
+        let fixed = fix_sql(sql, dialect, joins, FixOptions {})
+        assert fixed.sql == sql.replace("u.k=t.k", "t.k=u.k")
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        if dialect_family(dialect) == "mysql" { assert unused.len() == 1 }
+        else { assert unused.is_empty() }
+    }
+}
+
+test "ST09 and ST11 isolate a DuckDB FROM-first expression from the outer projection" {
+    let config = fix_config(["LINT_ST_009"])
+    for keyword in ["LIMIT", "OFFSET", "QUALIFY"] {
+        let sql = "SELECT u.k $keyword FROM t LEFT JOIN u ON u.k=t.k"
+        let unused = lint_test_findings(sql, "duckdb", "LINT_ST_011")?
+        let at = sql.find("u ON")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: at, end: at + 1 })
+        assert lint_test_findings("$sql WHERE u.k=1", "duckdb", "LINT_ST_011")?.is_empty()
+        let fixed = fix_sql(sql, "duckdb", config, FixOptions {})
+        assert fixed.sql == sql.replace("u.k=t.k", "t.k=u.k")
+        assert !fix_sql(fixed.sql, "duckdb", config, FixOptions {}).changed
+    }
+}
+
+test "Teradata SEL opens a query scope in statements, CTEs and derived relations" {
+    let opts = FixOptions { include_unsafe: true }
+    for (code, sql, expected) in [
+        ("LINT_ST_006", "SEL sum(a), b FROM t", "SEL b, sum(a) FROM t"),
+        ("LINT_ST_007", "SEL a.id FROM a JOIN b USING(id)", "SEL a.id FROM a JOIN b ON a.id = b.id"),
+        ("LINT_ST_008", "SEL DISTINCT(a) FROM t", "SEL DISTINCT a FROM t"),
+        ("LINT_ST_006", "WITH q AS (SEL sum(a), b FROM t) SEL * FROM q", "WITH q AS (SEL b, sum(a) FROM t) SEL * FROM q"),
+        ("LINT_ST_005", "SEL a.id FROM a JOIN (SEL id FROM b) x ON a.id=x.id",
+            "WITH x AS (SEL id FROM b)\nSEL a.id FROM a JOIN x ON a.id=x.id"),
+    ] {
+        let config = fix_config([code.clone()])
+        assert fix_sql(sql, "teradata", config, opts).sql == expected
+        assert !fix_sql(expected, "teradata", config, opts).changed
+    }
+    for dialect in ["ansi", "teradata"] {
+        let t = lex("SELECT a.sel, b FROM t a", dialect)
+        assert st_scopes(t, 0, t.len(), dialect).selects.len() == 1
+    }
+}
+
 test "ST06 checks the displayed first projection before reordering DuckDB arguments" {
     for sql in ["SELECT sum(1,), a FROM src", "SELECT count(x, /* trailing */), a FROM src"] {
         assert st_test_lint(sql, "duckdb", .Null).is_empty()
@@ -39,7 +119,62 @@ test "ST03 resolves nested and recursive CTE references inside their own WITH cl
     assert named[0].span == .Some(Span { start: 18, end: 26 })
 }
 
-test "ST03 keeps a recovered CTE diagnostic when its local span falls outside the statement" {
+test "ST03 separates the INSERT target from its TABLE source and respects dialect argument lists" {
+    let cte = "WITH q AS (SELECT x FROM src)"
+    for (dialect, body) in [
+        ("postgres", "INSERT INTO dst AS d (x) TABLE q"), ("postgres", "INSERT INTO dst (TABLE q)"),
+        ("duckdb", "INSERT INTO dst TABLE q ORDER BY 1"), ("mysql", "INSERT INTO dst(x) TABLE q"),
+        ("duckdb", "INSERT INTO dst BY NAME (TABLE q)"), ("duckdb", "INSERT INTO dst BY POSITION (TABLE q)"),
+        ("sparksql", "INSERT OVERWRITE TABLE dst PARTITION(day) TABLE q"),
+        ("databricks", "INSERT INTO TABLE q SELECT * FROM t"),
+        ("postgres", "SELECT 1 WHERE EXISTS (TABLE q)"), ("redshift", "SELECT 1 WHERE x=ANY(TABLE q)"),
+        ("ansi", "SELECT 1 WHERE x=ANY(SELECT y+1 FROM q)"),
+        ("ansi", "SELECT 1 WHERE (x,z) IN (SELECT y+1,z FROM q)"),
+        ("duckdb", "SELECT 1 WHERE (x,z)=ANY(SELECT y+1,z FROM q)"),
+    ] {
+        assert lint_test_findings("$cte $body", dialect, "LINT_ST_003")?.is_empty()
+    }
+    for (dialect, body) in [
+        ("postgres", "INSERT INTO dst TABLE db.q"), ("duckdb", "INSERT INTO dst TABLE src"),
+        ("sparksql", "INSERT INTO TABLE dst TABLE db.q"), ("postgres", "SELECT EXISTS(TABLE q)"),
+        ("postgres", "SELECT 1 WHERE x=ANY(TABLE q)"), ("ansi", "SELECT 1 WHERE x=ANY(SELECT y+1,z FROM q)"),
+    ] {
+        let issues = lint_test_findings("$cte $body", dialect, "LINT_ST_003")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 5, end: 6 })
+    }
+    for dialect in ["ansi", "clickhouse", "databricks", "duckdb"] {
+        let sql = "SELECT 1 FROM s WHERE (a,b) < ALL (SELECT 10-x AS k, x FROM t)"
+        assert lint_test_findings(sql, dialect, "LINT_ST_006")?.is_empty()
+    }
+}
+
+test "ST05 and ST11 distinguish local set operand clauses from the set's ORDER BY" {
+    let arm = "SELECT a.x FROM a LEFT JOIN b ON b.x=a.x"
+    let other = "SELECT k FROM z"
+    for sql in [
+        "(($arm ORDER BY b.x)) UNION ALL $other",
+        "$other UNION ALL ($arm ORDER BY b.x)",
+    ] { assert lint_test_findings(sql, "postgres", "LINT_ST_011")?.is_empty() }
+    for sql in ["$other UNION ALL $arm ORDER BY b.x", "$other UNION ALL ($arm) ORDER BY b.x"] {
+        assert lint_test_findings(sql, "postgres", "LINT_ST_011")?.len() == 1
+    }
+    let source = "(SELECT a FROM y) z"
+    let grouped = "((SELECT x.a FROM x LEFT JOIN $source ON x.id=z.id))"
+    let config = fix_config(["LINT_ST_005"])
+    for sql in ["$grouped UNION ALL $other", "$other UNION ALL $grouped"] {
+        let start = sql.find(source)?
+        let hits = lint_test_findings(sql, "postgres", "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        // Lifting z would shadow the relation in the other operand.
+        assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).changed
+        let independent = sql.replace("FROM z", "FROM u")
+        let fixed = fix_sql(independent, "postgres", config, FixOptions { include_unsafe: true })
+        let expected = independent.replace(source, "z")
+        assert fixed.sql == "WITH z AS (SELECT a FROM y)\n$expected"
+    }
+}
+
+test "ST03 anchors a recovered CTE in the original document" {
     let sql = "SELECT * FROM; WITH unused AS (SELECT 1) SELECT 2"
     let doc = LintInput {
         sql: sql.clone(), dialect: "generic", tokens: lex(sql, "generic"),
@@ -47,14 +182,17 @@ test "ST03 keeps a recovered CTE diagnostic when its local span falls outside th
     }
     let issues: Vec<Issue> = []
     lint_st(doc, mut issues)
-    assert issues.len() == 1 && issues[0].code == "LINT_ST_003" && issues[0].span.is_none()
+    let at = sql.find("unused")?
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_003"
+    assert issues[0].span == .Some(Span { start: at, end: at + 6 })
     assert issues[0].statement_index == .Some(0)
 }
 
 test "ST05 extracts direct join sources, excludes correlations and respects named options" {
     let ordinary = "SELECT a.id FROM a JOIN (SELECT id FROM b) AS sub ON a.id = sub.id"
     let issues = st_test_rule(ordinary, "LINT_ST_005")
-    assert issues.len() == 1 && issues[0].span.is_none()
+    let at = ordinary.find("(SELECT")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 1 })
     assert (issues[0].autofix ?? IssueAutofix { applicability: "" }).applicability == "unsafe"
     assert st_test_fixed(ordinary, issues[0]) ==
         "WITH sub AS (SELECT id FROM b)\nSELECT a.id FROM a JOIN sub ON a.id = sub.id"
@@ -104,11 +242,11 @@ test "ST06 partitions projection bands stably and leaves unsafe targets unpatche
     assert st_test_fixed(sql, issues[0]) == "SELECT t.*, a, b::int, cast(c AS int), sum(x) AS total, 2::int + 4 FROM t"
     let multiline = "SELECT\n    -- total\n    sum(a) AS total,\n    a\nFROM t"
     let order = st_test_rule(multiline, "LINT_ST_006")
-    assert st_test_fixed(multiline, order[0]) == "SELECT\n    -- total\n    a,\n    sum(a) AS total\nFROM t"
+    assert order.len() == 1 && order[0].autofix.is_none() && st_test_fixed(multiline, order[0]) == multiline
     for blocked in ["SELECT a + 1, a FROM t GROUP BY 1", "SELECT a + 1 /*keep*/, a FROM t"] {
         let flags = st_test_rule(blocked, "LINT_ST_006")
         assert flags.len() == 1 && flags[0].autofix.is_none()
-        assert flags[0].span == .Some(Span { start: 7, end: 12 })
+        assert flags[0].span == .Some(Span { start: 0, end: blocked.find(" FROM")? })
     }
     assert st_test_lint("SELECT a, x=x, y AS z FROM t", "mssql", .Null).is_empty()
     assert st_test_lint("SELECT t.v:city::STRING AS x, t.id FROM t", "snowflake", .Null).is_empty()
@@ -130,16 +268,55 @@ test "ST06 follows wildcard set dependencies while preserving order-sensitive st
     ] { assert st_test_rule(sql, "LINT_ST_006").is_empty() }
 }
 
-test "ST07 uses aliases, preserves column quotes and stops rewriting a merged USING chain" {
-    let sql = "SELECT x.id FROM foo x JOIN bar y USING(id, \"key\") JOIN baz z USING(id)"
+test "ST07 fixes the first join of each FROM expression and preserves quoted aliases and keys" {
+    let sql = "SELECT x.id FROM foo x JOIN bar y USING(id, \"key\") JOIN baz z USING(name)"
     let issues = st_test_rule(sql, "LINT_ST_007")
     assert issues.len() == 2 && issues[1].autofix.is_none()
-    assert st_test_fixed(sql, issues[0]) ==
-        "SELECT x.id FROM foo x JOIN bar y ON x.id = y.id AND x.\"key\" = y.\"key\" JOIN baz z USING(id)"
-    let comment = st_test_rule("SELECT * FROM a JOIN b USING (id /*keep*/)", "LINT_ST_007")
-    assert comment.len() == 1 && comment[0].autofix.is_none() && comment[0].span.is_none()
+    let expected = "SELECT x.id FROM foo x JOIN bar y ON x.id = y.id AND x.\"key\" = y.\"key\" JOIN baz z USING(name)"
+    assert st_test_fixed(sql, issues[0]) == expected
+    let config = fix_config(["LINT_ST_007"])
+    assert fix_sql(sql, "generic", config, FixOptions {}).sql == expected
+    let quoted = "SELECT a.*, \"b c\".* FROM first_table, foo a JOIN bar AS \"b c\" USING (\"item key\")"
+    let result = "SELECT a.*, \"b c\".* FROM first_table, foo a JOIN bar AS \"b c\" ON a.\"item key\" = \"b c\".\"item key\""
+    assert fix_sql(quoted, "postgres", config, FixOptions {}).sql == result
     let scalar = "SELECT z.id, (SELECT a.id FROM a JOIN b USING(id)) FROM z"
-    assert st_test_rule(scalar, "LINT_ST_007").is_empty()
+    assert fix_sql(scalar, "generic", config, FixOptions {}).sql ==
+        "SELECT z.id, (SELECT a.id FROM a JOIN b ON a.id = b.id) FROM z"
+}
+
+test "ST07 reports every USING without rewriting merged keys, ambiguous left sides or comments" {
+    let config = fix_config(["LINT_ST_007"])
+    for sql in [
+        "SELECT x.id FROM foo x JOIN bar y USING(id, \"key\") JOIN baz z USING(id)",
+        "SELECT x.id FROM foo x JOIN bar y USING(id) JOIN z USING(name) JOIN r USING(ID)",
+        "SELECT x.id FROM foo x JOIN bar y ON x.id=y.id JOIN baz z USING(id)",
+        "SELECT * FROM a JOIN b USING (id)",
+        "SELECT a.id FROM a JOIN b USING (id /*keep*/)",
+        "SELECT id FROM a JOIN b USING (id)",
+        "SELECT a.name FROM a JOIN b USING (id) WHERE id > 2",
+        "SELECT id.field FROM a JOIN id USING (id)",
+        "SELECT a.name FROM a JOIN b USING (id) JOIN c ON id=c.key",
+    ] {
+        let violations = st_test_rule(sql, "LINT_ST_007")
+        assert violations.len() + 1 == sql.split("USING").len()
+        for v in violations {
+            let span = v.span ?? Span { start: 0, end: 0 }
+            assert sql[span.start..span.end] == "USING" && v.autofix.is_none()
+        }
+        for unsafe in [false, true] {
+            assert fix_sql(sql, "generic", config, FixOptions { include_unsafe: unsafe }).sql == sql
+        }
+    }
+}
+
+test "ST07 separates wildcard exclusions, nested references and disabled dialects" {
+    let config = fix_config(["LINT_ST_007"])
+    let sql = "SELECT * EXCEPT (id), (SELECT * FROM c) AS details FROM a JOIN b USING(id)"
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql ==
+        "SELECT * EXCEPT (id), (SELECT * FROM c) AS details FROM a JOIN b ON a.id = b.id"
+    let partial = sql.replace("USING(id)", "USING(id, name)")
+    assert !fix_sql(partial, "bigquery", config, FixOptions { include_unsafe: true }).changed
+    assert st_test_lint("SELECT a.id FROM a JOIN b USING(id)", "clickhouse", config).is_empty()
 }
 
 test "ST09 groups directional swaps for earlier sources and preserves predicate spelling" {
@@ -153,18 +330,23 @@ test "ST09 groups directional swaps for earlier sources and preserves predicate 
     assert blocked.len() == 1 && blocked[0].autofix.is_none()
     let config = std.json.Value.parse(r#"{"ruleConfigs":{"ST09":{"preferred_first_table_in_join_clause":"later"}}}"#)?
     let reversed = st_test_lint("SELECT * FROM a JOIN b ON a.id = b.id", "generic", config)
-    assert reversed.len() == 1 && reversed[0].code == "LINT_ST_009" && reversed[0].autofix.is_none()
+    assert reversed.len() == 1 && reversed[0].code == "LINT_ST_009"
+    assert st_test_fixed("SELECT * FROM a JOIN b ON a.id = b.id", reversed[0]) == "SELECT * FROM a JOIN b ON b.id = a.id"
     let casts = "SELECT * FROM a JOIN b ON b.id::numeric(9,2) = a.id::numeric(9,2)"
     let typed = st_test_rule(casts, "LINT_ST_009")
     assert st_test_fixed(casts, typed[0]) == "SELECT * FROM a JOIN b ON a.id::numeric(9,2) = b.id::numeric(9,2)"
-    assert typed[0].span == .Some(Span { start: 26, end: 51 })
+    assert typed[0].span == .Some(Span { start: 26, end: 30 })
 }
 
 test "ST10 counts occurrences, omitting accepted generator idioms and non-equality literals" {
     let sql = "SELECT * FROM t WHERE (a = A OR b + 1 >= b + 1) AND 'a' != 'b' AND 1=1 AND 1=0 AND 1<2"
     let issues = st_test_rule(sql, "LINT_ST_010")
     assert issues.len() == 3
-    for issue in issues { assert issue.span.is_none() && issue.autofix.is_none() }
+    for i in 0..issues.len() {
+        let span = issues[i].span ?? Span { start: 0, end: 0 }
+        let expected: Vec<str> = ["=", ">=", "!="]
+        assert sql[span.start..span.end] == expected[i] && issues[i].autofix.is_none()
+    }
     assert st_test_rule("UPDATE t SET id = id WHERE x < x", "LINT_ST_010").len() == 1
     assert st_test_rule("DELETE FROM t WHERE x = x", "LINT_ST_010").len() == 1
     assert st_test_rule("SELECT * FROM t WHERE 1 + 1 = 2", "LINT_ST_010").is_empty()
@@ -175,8 +357,31 @@ test "ST10 respects CASE operands, comparison precedence and truth tests" {
     assert st_test_rule("SELECT * FROM t WHERE $expr = $expr", "LINT_ST_010").len() == 1
     assert st_test_rule("SELECT * FROM t WHERE a=a=a", "LINT_ST_010").len() == 1
     assert st_test_rule("SELECT * FROM t WHERE (a=a) IS TRUE", "LINT_ST_010").is_empty()
-    let parameters = st_test_lint("SELECT 1 WHERE ?2 = 1 AND :x = 2 AND @x = 3", "sqlite", .Null)
+    for sql in ["SELECT 1 WHERE ?2 = 1 AND :x = 2 AND @x = 3",
+        "SELECT 1 WHERE ?2 = ?3 AND :x = :y AND @x = @y"] {
+        assert lint_test_findings(sql, "sqlite", "LINT_ST_010")?.is_empty()
+    }
+    let sql = "SELECT 1 WHERE ?2 = ?2 AND :x = :x AND @x = @x"
+    let parameters = lint_test_findings(sql, "sqlite", "LINT_ST_010")?
     assert parameters.len() == 3
+    for i in 0..parameters.len() {
+        let start: u64 = 18 + i * 12
+        assert parameters[i].span == .Some(Span { start, end: start + 1 }) && parameters[i].autofix.is_none()
+    }
+}
+
+test "ST06 and ST10 distinguish SQLite bindings from literals even in one lexer token" {
+    for bind in ["?1", ":arg", "@arg", r"$arg"] {
+        let sql = "SELECT $bind = 42, $bind = $bind FROM t"
+        let issues = lint_test_findings(sql, "sqlite", "LINT_ST_010")?
+        let start = sql.find("= $bind")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert issues[0].autofix.is_none()
+        let order = lint_test_findings("SELECT $bind, col FROM t", "sqlite", "LINT_ST_006")?
+        assert order.len() == 1 && order[0].span == .Some(Span { start: 0, end: 12 + bind.len() })
+        assert lint_test_findings("SELECT sum(x), $bind FROM t", "sqlite", "LINT_ST_006")?.is_empty()
+    }
+    assert lint_test_findings(r"SELECT :a=:A, @a=@A, $a=$A, ?1=?2", "sqlite", "LINT_ST_010")?.is_empty()
 }
 
 test "ST06 and ST10 distinguish outer grouping from adjacent parenthesized operands" {
@@ -187,12 +392,17 @@ test "ST06 and ST10 distinguish outer grouping from adjacent parenthesized opera
     assert st_test_rule(predicate, "LINT_ST_010").len() == 1
 }
 
-test "Semantic ON subquery visits preserve repeated spanless findings" {
+test "Semantic ON subquery visits anchor each constant predicate once" {
     let sql = "SELECT 1 FROM a JOIN b ON EXISTS (SELECT 1 FROM x JOIN (SELECT 2) y USING(id) WHERE x.z=x.z)"
     let nested = st_test_rule(sql, "LINT_ST_005")
-    assert nested.len() == 2 && nested[0].autofix.is_some() && nested[1].autofix.is_none()
-    assert st_test_rule(sql, "LINT_ST_010").len() == 2
-    assert st_test_rule(sql, "LINT_ST_007").is_empty()
+    assert nested.is_empty()
+    let using_issue = st_test_rule(sql, "LINT_ST_007")
+    let key = sql.find("USING")?
+    assert using_issue.len() == 1 && using_issue[0].span == .Some(Span { start: key, end: key + 5 })
+    assert st_test_fixed(sql, using_issue[0]) == sql.replace("USING(id)", "ON x.id = y.id")
+    let predicates = st_test_rule(sql, "LINT_ST_010")
+    let at = sql.find("=x.z")?
+    assert predicates.len() == 1 && predicates[0].span == .Some(Span { start: at, end: at + 1 })
 }
 
 test "ST11 tracks outer joins through later conditions, nested references, and unqualified names" {

@@ -1,120 +1,331 @@
 namespace flowscope
 
+@derive(Copy, Eq)
+priv enum StDerivedAction { Lift, Keep, NameOnly, Conflict }
+
+// Keep the actual table factor with its diagnostic. A separate text scan of
+// FROM/JOIN can otherwise extract a correlated query using a later alias.
+@derive(Copy)
 priv struct StDerived {
-    priv aliases: Vec<str> = []
-    priv count: u64 = 0
+    priv start: u64
+    priv close: u64
+    priv end: u64
+    priv action: StDerivedAction
+    priv named: bool
 }
 
 priv struct StExtraction {
-    priv definition: str
+    priv alias: str
+    priv query: Span
     priv edit: IssuePatchEdit
 }
 
-priv fn st_source_names(t: Vec<Token>, query: StSelect, ctes: Vec<StCte>) -> Set<str> {
-    let names: Set<str> = []
-    for source in query.sources {
-        if !source.name.is_empty() { let _ = names.insert(upper(source.name)) }
-        if !source.table.is_empty() { let _ = names.insert(upper(source.table)) }
-        if source.derived {
-            for cte in ctes {
-                if cte.with_at == source.start + 1 { let _ = names.insert(st_key(t[cte.name])) }
-            }
-        }
-    }
-    move names
+// ST05 visits selectable table expressions. VALUES and TABLE on their
+// own can supply rows without introducing a SELECT or a set expression.
+priv fn st_selectable_source(sql: str, t: Vec<Token>, source: StSource, dialect: str) -> bool {
+    if !source.derived || source.close >= source.constraint { return false }
+    if dialect == "bigquery" && t[source.start + 1].word("FROM") { return false }
+    if !(t[source.start + 1].upper is "VALUE" | "VALUES" | "TABLE") { return true }
+    dialect != "generic" && lint_set_source(t, source.start, source.close, dialect, sql)
 }
 
-priv fn st_correlated(t: Vec<Token>, source: StSource, scopes: StScopes, outer: Set<str>) -> bool {
-    if outer.is_empty() { return false }
+// A relation can contain a SELECT inside a VALUES row, table argument
+// or join predicate. ST05 allocates a name even when the table has no
+// bracketed anchor and the nested SELECT produces no diagnostic.
+priv fn st_relation_query(t: Vec<Token>, source: StSource, scopes: StScopes, dialect: str) -> Option<u64> {
+    if dialect == "generic" || (source.nested && source.grouped_join) ||
+        source.close >= source.constraint || lint_value_table_function(t, source, dialect) { return .None }
+    if t[source.start].text != "(" &&
+        (t[source.close].text != ")" || (source.aliased && !source.values_alias)) { return .None }
     for query in scopes.selects {
-        if query.at <= source.start { continue }
         if query.at >= source.close { break }
-        let refs: Set<str> = []
-        for item in query.items {
-            if item.band != 0 { st_prefixes(t, item.expr_start, item.expr_end, "", mut refs) }
-        }
-        for relation in query.sources {
-            if relation.join && relation.constraint < relation.limit && t[relation.constraint].word("ON") {
-                st_prefixes(t, relation.constraint + 1, relation.limit, "", mut refs)
-            }
-        }
-        let tail_end = query.end
-        for i in query.tail..query.end {
-            if t[i].depth == t[query.at].depth && (t[i].upper is "ORDER" | "LIMIT" | "OFFSET" | "FETCH") {
-                tail_end = i
-                break
-            }
-        }
-        st_prefixes(t, query.tail, tail_end, "", mut refs)
-        if refs.is_empty() { continue }
-        let local = st_source_names(t, query, scopes.ctes)
-        for name in refs.items_view() {
-            if outer.contains(name) && !local.contains(name) { return true }
-        }
+        if dialect == "bigquery" && st_stream_clause(t, query) { continue }
+        if query.at > source.start { return .Some(query.scope) }
     }
-    false
+    .None
 }
 
-priv fn st_derived(t: Vec<Token>, scopes: StScopes, mode: str) -> StDerived {
-    let derived = StDerived {}
+// A bracketed FROM element takes its alias from its first table. A raw
+// bracketed head, as in ((t) JOIN ...), would make the entire relation
+// an overlapping CTE candidate. Its body isn't a query, so preserve all
+// the statement's diagnostics without attempting a partial rewrite.
+priv fn st_derived_group(t: Vec<Token>, query: StSelect, start: u64, close: u64, named: bool, dialect: str) -> StDerived {
+    let group = StDerived { start, close: start, end: start + 1, named, action: .Keep }
+    if dialect == "generic" || start + 1 >= close { return group }
+    let head = start + 1
+    if val_lateral_prefix(t.view_of()[..close], head, dialect) { head += 1 }
+    if !named {
+        for child in query.sources {
+            if child.start == head && child.aliased && !child.values_alias { group.named = true; break }
+        }
+    }
+    if head >= close || t[head].text != "(" || st_nested_from(dialect) { return group }
+    let inner = matching_paren(t, head)
+    if inner >= close || !st_bracketed_table(t, head, inner, dialect) { return group }
+    // Complete query wrappers and T-SQL's unaliased joined queries
+    // occupy the table-expression slot. Siblings can still be lifted.
+    let layers = st_outer_groups(t, head, inner + 1)
+    let first = head + layers
+    if first < inner && st_table_query(t, first, inner + 1 - layers, dialect) &&
+        (inner + 1 == close || st_mssql_join_expression(t, start, close, dialect)) { return group }
+    group.action = .Conflict
+    group
+}
+
+priv fn st_derived(sql: str, t: Vec<Token>, start: u64, scopes: StScopes, mode: str, dialect: str) -> Vec<StDerived> {
+    let derived: Vec<StDerived> = []
+    // Visit the root and its CTEs. A CTE also exposes its immediate
+    // derived queries. Other nested factors become visible after lifting
+    // their parent, once they are in the body of a CTE themselves.
+    let visible: Set<u64> = [start]
+    let ctes: Set<u64> = []
+    for cte in scopes.ctes {
+        if t[cte.with_at].depth == t[start].depth { let _ = ctes.insert(cte.open) }
+    }
+    // A T-SQL mutation may have independent SELECTs in TOP, OUTPUT
+    // and VALUES before its source query. Skip each entire SELECT to
+    // keep its own scalar and derived children in that SELECT's scope.
+    let next = t.len()
+    let scalar_target = false
+    if dialect_family(dialect) == "mssql" {
+        for (command, end) in scopes.dml {
+            if t[command].depth != t[start].depth { continue }
+            next = command
+            // A grouped INSERT source still supplies the result rows.
+            // Its parentheses do not make it a scalar expression.
+            if t[command].word("INSERT") &&
+                (try dml_insert_ranges(t, command + 1, end, dialect)) is .Ok(insert) {
+                let body = insert.source
+                while body.start < body.end && t[body.start].text == "(" && matching_paren(t, body.start) + 1 == body.end {
+                    let _ = visible.insert(body.start)
+                    body.start += 1
+                    body.end -= 1
+                }
+            }
+            break
+        }
+    }
     for query in scopes.selects {
-        let names: Set<str> = []
+        // A bare FROM or the start of a BigQuery pipe has no SELECT
+        // clause. Its joins do not themselves own extraction targets.
+        if (dialect is "duckdb" | "bigquery") && t[query.at].word("FROM") { continue }
+        let in_cte = ctes.contains(query.scope)
+        let scalar = query.at >= next && !visible.contains(query.scope)
+        if query.at >= next { next = query.end }
+        if !scalar && !in_cte && !visible.contains(query.scope) &&
+            !(dialect == "generic" && query.scope > start && t[query.scope - 1].word("AS") &&
+                t[start].word("CREATE")) { continue }
+        let streams = st_stream_targets(t, query, scopes, dialect)
+        let names = StSourceNames {}
         let previous: Option<u64> = .None
+        let groups: Set<u64> = []
         for source in query.sources {
-            if !source.derived { continue }
+            if st_wrapped_target(t, source, dialect) &&
+                !st_anonymous_group(t, source, query.tail, dialect) { let _ = groups.insert(source.start) }
+        }
+        for idx in 0..query.sources.len() + streams.joins.len() {
+            let direct = idx < query.sources.len()
+            let source = if direct { query.sources[idx] } else { streams.joins[idx - query.sources.len()] }
+            if groups.contains(source.start) || streams.values.contains(source.start) { continue }
+            // A bracketed table can itself contain a parenthesized query.
+            // Retain the complete factor for the diagnostic. Lifting the
+            // inner pair would leave a parenthesized CTE name in its place.
+            if dialect != "generic" && source.nested &&
+                source.close < source.constraint && t[source.start - 1].text == "(" &&
+                source.close + 1 < t.len() && t[source.close + 1].text == ")" { continue }
+            let selectable = st_selectable_source(sql, t, source, dialect)
+            let root = source.start
+            if !selectable {
+                if previous == .Some(source.start) { continue }
+                let .Some(inner) = st_relation_query(t, source, scopes, dialect) else { continue }
+                root = inner
+            } else if dialect != "generic" && dialect_family(dialect) != "mssql" &&
+                source.start + 3 < source.close && t[source.start + 1].word("SELECT") &&
+                t[source.start + 2].text == "(" && t[source.start + 3].word("SELECT") &&
+                matching_paren(t, source.start + 2) + 1 == source.close {
+                // A lone SELECT(...) can be a table function in the
+                // lint grammar. Its argument owns the correlation check.
+                root = source.start + 2
+            }
+            // ST05 only visits a derived table after a LATERAL prefix.
+            // Other grammars parse LATERAL(...) as a table function or
+            // a separate relation kind (Spark).
+            let lateral_call = source.start > 0 && t[source.start - 1].word("LATERAL") &&
+                !(dialect_family(dialect) is "generic" | "db2" | "duckdb" | "flink" | "postgres" |
+                    "oracle" | "redshift" | "snowflake")
+            if lateral_call && source.aliased { continue }
             let joined = source.join
             let factor = source.start
+            let wrapped = false
             if source.nested {
                 for parent in query.sources {
                     if !parent.nested && parent.start < source.start && source.close < parent.close {
-                        joined = parent.join
+                        // An ODBC escape encloses a complete join. Its
+                        // own position does not hide the inner JOINs.
+                        joined = parent.join || (source.join && t[parent.start].text == "{")
                         factor = parent.start
+                        // A redundant target can itself start with a
+                        // bracketed element. Anchor its own subquery to
+                        // that element, leaving sibling joins separate.
+                        if groups.contains(factor) && t[factor].text == "(" && !st_nested_from(dialect) {
+                            let head = st_join_element(t, factor, parent.close, dialect)
+                            if head < source.start && t[head].text == "(" && source.close < matching_paren(t, head) {
+                                factor = head
+                                wrapped = true
+                            }
+                        }
                         break
                     }
                 }
             }
-            if (joined && mode == "from") || (!joined && mode == "join") { continue }
-            if names.is_empty() { names = st_source_names(t, query, scopes.ctes) }
-            if st_correlated(t, source, scopes, names) { continue }
-            derived.aliases.push(source.name.clone())
-            // A nested join is one table factor even when it contains
-            // multiple extractable relations. ON queries have two visitors.
-            if previous != .Some(factor) {
-                derived.count += if query.context == .JoinCondition { 2 } else { 1 }
-                previous = .Some(factor)
+            // SQLFluff's FROM selection includes every FROM element,
+            // including the one in a JOIN. The generic rule is exclusive.
+            if (joined && mode == "from" && dialect == "generic") || (!joined && mode == "join") { continue }
+            if names.folded.is_empty() {
+                st_source_names(sql, t, query.sources, dialect, mut names)
+                st_source_names(sql, t, streams.joins, dialect, mut names)
             }
+            let correlation = st_correlation(sql, t, source, scopes, names, dialect, root)
+            if correlation == .Correlated { continue }
+            // An earlier TOP or OUTPUT expression can own a separate
+            // ST05 target. Do not move a later INSERT source past that
+            // unresolved scope as part of the same statement rewrite.
+            let bare = t[source.start].text != "(" || lateral_call
+            if scalar && !bare { scalar_target = true }
+            if !selectable && source.grouped_join {
+                // The group is a diagnostic anchor, not an extraction.
+                // It does not cover its independently joined children.
+                derived.push(st_derived_group(t, query, source.start, source.close, source.aliased, dialect))
+                continue
+            }
+            if source.nested && !groups.contains(factor) {
+                // The outer group visits its own first query separately.
+                // A further bracketed head inside redundant wrappers has
+                // no such visit. Its joined factors remain independent.
+                if (wrapped || dialect == "generic") && previous != .Some(factor) {
+                    derived.push(st_derived_group(t, query, factor, matching_paren(t, factor), false, dialect))
+                    previous = .Some(factor)
+                }
+                if !source.join || !joined || dialect == "generic" { continue }
+            }
+            factor = source.start
+            if bare {
+                derived.push(StDerived { start: factor, close: source.close, end: source.end, action: .NameOnly, named: false })
+                continue
+            }
+            // Moving a factor out of a local WITH can drop dependencies or
+            // change how a shadowed relation resolves. LATERAL and alias
+            // columns also need more than a plain table reference.
+            let local_with = in_cte && t[query.scope + 1].word("WITH")
+            let complete = source.end == source.constraint || (dialect == "snowflake" && st_match_condition(t, source).is_some())
+            // A mutation's scalar subquery can see target columns and
+            // pseudo-tables which would be out of scope before the DML.
+            // A stream can introduce names in earlier stages. Neither a
+            // nested JOIN nor the stream itself can be lifted on its own.
+            let editable = direct && root == source.start && !streams.inputs.contains(source.start) &&
+                !scalar_target && selectable && correlation == .Independent && complete &&
+                !(source.aliased && t[source.end - 1].kind == "string") &&
+                !(dialect == "databricks" && t[source.end - 1].word("AS")) &&
+                !local_with && !(t[factor - 1].upper is "LATERAL" | "ONLY" | "APPLY")
+            let at = if t[factor - 1].word("LATERAL") { factor - 1 } else { factor }
+            let action: StDerivedAction = if editable { .Lift } else { .Keep }
+            let item = StDerived { start: at, close: source.close, end: source.end, action, named: source.aliased }
+            if !selectable && dialect != "generic" {
+                let group = st_derived_group(t, query, factor, source.close, source.aliased, dialect)
+                item.named = group.named
+                item.action = group.action
+            }
+            derived.push(item)
+            if in_cte && editable && !t[factor + 1].word("WITH") { let _ = visible.insert(factor) }
         }
     }
+    derived.sort_by_key { item => item.start }
     move derived
 }
 
 priv fn st_subqueries(
     doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mode: str, mut issues: Vec<Issue>
 ) {
-    let derived = st_derived(doc.tokens, scopes, mode)
-    if derived.count == 0 { return }
-    let span = doc.spans[index]
-    let (sql, nested) = st_extract(doc.sql, span, doc.tokens, start, end, doc.dialect, scopes.ctes, mode, derived.aliases)
+    let t = doc.tokens
+    if !(scopes.selects.any { query => query.sources.any { source => t[source.start].text == "(" } }) { return }
+    let limit = end
+    if doc.dialect == "bigquery" {
+        for i in start + 1..end {
+            if t[i].depth == t[start].depth && t[i].text == "|>" { limit = i; break }
+        }
+    }
+    let after = if t[start].text == "(" { matching_paren(t, start) + 1 } else { limit }
+    let root = doc.dialect == "generic" || lint_select_keyword(t[start], doc.dialect) || t[start].word("WITH") ||
+        (t[start].word("FROM") && doc.dialect != "bigquery" && dml_from_ranges(t, start, end, doc.dialect).is_none()) ||
+        st_set_at(t, after, limit, doc.dialect)
+    if root && limit == end {
+        st_subquery_root(doc, start, end, scopes, index, mode, true, mut issues)
+        return
+    }
+    if root {
+        let head = st_scopes(t, start, limit, doc.dialect)
+        st_subquery_root(doc, start, limit, head, index, mode, true, mut issues)
+    }
+    // Mutations and blocks can own several independent queries. A SELECT
+    // inside another SELECT is never a fresh root. Advance over the whole
+    // query, including its set operands and CTEs, in one step.
+    let object = st_ddl_object(doc, start, end)
+    let ctas = object < end && t[start].word("CREATE") && t[object].word("TABLE")
+    let mssql = dialect_family(doc.dialect) == "mssql"
+    let i = if root { limit } else { start }
+    while i < end {
+        let at = i
+        i += 1
+        if mssql && t[at].word("INSERT") {
+            // T-SQL places WITH before INSERT, including in a block.
+            let p = st_command_cursor(doc, at, end)
+            if (try val_dml(mut p)).is_ok() && p.i > at {
+                let local = st_scopes(t, at, p.i, doc.dialect)
+                st_subquery_root(doc, at, p.i, local, index, mode, true, mut issues)
+                i = p.i
+                continue
+            }
+        }
+        let .Some(body) = lint_command_query(doc, start, at, end) else { continue }
+        let local = st_scopes(t, body.start, body.end, doc.dialect)
+        // A bracketed CTAS or a scalar T-SQL subquery cannot safely
+        // introduce a WITH in its current position.
+        let editable = t[at].depth == t[start].depth || (!ctas && !mssql)
+        st_subquery_root(doc, body.start, body.end, local, index, mode, editable, mut issues)
+        i = body.end
+    }
+}
+
+priv fn st_subquery_root(
+    doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mode: str, editable: bool,
+    mut issues: Vec<Issue>
+) {
+    let derived = st_derived(doc.sql, doc.tokens, start, scopes, mode, doc.dialect)
+    if !(derived.any { item => item.action != .NameOnly }) { return }
+    let span = st_span(doc.tokens, start, end)
+    let (rewritten, repeat, anchor) = if editable && lint_is_literal(doc, span) &&
+        !fix_has_templates(doc.sql[span.start..span.end]) {
+        st_extract(doc.sql, doc.tokens, start, end, doc.dialect, scopes, derived)
+    } else { ("", false, end) }
     // Extract outermost subqueries first. The new CTE bodies expose nested
-    // candidates on the next pass; the same eight-pass limit as Rust bounds it.
-    let rewritten = sql.clone()
-    let repeat = nested
+    // candidates on the next pass. Bound repeated parsing for deep inputs.
     for _ in 1..8 {
         if !repeat || rewritten.is_empty() { break }
         let tokens = lex(rewritten, doc.dialect)
         if tokens.is_empty() { break }
         let current = st_scopes(tokens, 0, tokens.len(), doc.dialect)
-        let candidates = st_derived(tokens, current, mode)
-        if candidates.count == 0 { break }
-        let range = Span { start: 0, end: rewritten.len() }
-        let (next, again) = st_extract(rewritten, range, tokens, 0, tokens.len(), doc.dialect, current.ctes, mode, candidates.aliases)
+        let candidates = st_derived(rewritten, tokens, 0, current, mode, doc.dialect)
+        if candidates.is_empty() { break }
+        let (next, again, _) = st_extract(rewritten, tokens, 0, tokens.len(), doc.dialect, current, candidates)
         if next.is_empty() || next == rewritten { break }
-        rewritten = next.clone()
+        rewritten = move next
         repeat = again
     }
-    for i in 0..derived.count {
-        let issue = st_issue(index, "LINT_ST_005", "Join/From clauses should not contain subqueries. Use CTEs instead.")
-        if i == 0 && !rewritten.is_empty() && rewritten != doc.sql[span.start..span.end] {
+    for candidate in derived {
+        if candidate.action == .NameOnly { continue }
+        let issue = st_issue(doc, index, "LINT_ST_005")
+        issue.span = .Some(doc.tokens[candidate.start].span())
+        if candidate.start == anchor && !rewritten.is_empty() && rewritten != doc.sql[span.start..span.end] {
             issue.autofix = .Some(IssueAutofix { applicability: "unsafe", edits: [st_edit(span, rewritten.clone())] })
         }
         issues.push(move issue)
@@ -122,134 +333,259 @@ priv fn st_subqueries(
 }
 
 priv fn st_with_position(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
-    if t[start].word("INSERT") && dialect == "mssql" { return start }
+    if t[start].word("INSERT") && dialect_family(dialect) == "mssql" { return start }
     if !(t[start].upper is "INSERT" | "CREATE") { return start }
     for i in start + 1..end {
         if t[i].depth != t[start].depth { continue }
         if t[start].word("CREATE") && t[i].word("AS") { return i + 1 }
-        if t[i].word("SELECT") || (t[start].word("INSERT") && t[i].word("WITH")) { return i }
+        if lint_select_keyword(t[i], dialect) || (t[start].word("INSERT") && t[i].word("WITH")) { return i }
     }
     end
 }
 
-priv fn st_alias_end(sql: str, t: Vec<Token>, close: u64, end: u64) -> u64 {
-    let next = close + 1
-    if next >= end || !t[next].ident() || st_gap_comment(sql, t[close].end, t[next].start) { return next }
-    if t[next].word("AS") && next + 1 < end && t[next + 1].ident() &&
-        !st_gap_comment(sql, t[next].end, t[next + 1].start) { return next + 2 }
-    if st_set_word(t[next]) || (t[next].upper is "ON" | "USING" | "WHERE" | "JOIN" | "INNER" | "LEFT" |
-        "RIGHT" | "FULL" | "OUTER" | "CROSS" | "NATURAL" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" |
-        "FROM" | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "SET" | "INTO" | "VALUES" | "WITH") { return next }
-    next + 1
+// A ClickHouse WITH may mix scalar aliases and selectable CTEs. Ask the
+// grammar for each item's boundary, retaining its complete original text.
+priv fn st_existing_ctes(
+    sql: str, t: Vec<Token>, position: u64, end: u64, dialect: str, mut claimed: Set<str>, mut existing: Vec<Span>
+) -> u64 {
+    if !t[position].word("WITH") { return position }
+    let p = ValParser { t: t.view_of()[..end], i: position + 1, sql, dialect }
+    if val_key(p) == "RECURSIVE" || val_inline_function(p) { return end }
+    while p.i < end {
+        let first = p.i
+        if st_gap_comment(sql, t[first - 1].end, t[first].start) { return end }
+        let .Ok(body) = try val_cte_item(mut p, false, true) else { return end }
+        if p.i <= first || p.i >= end || st_gap_comment(sql, t[p.i - 1].end, t[p.i].start) { return end }
+        if body.is_some() { let _ = claimed.insert(st_key(t[first])) }
+        else if query_scalar_alias(t, Span { start: first, end: p.i }) is .Some(name) {
+            let _ = claimed.insert(st_key(t[name]))
+        }
+        existing.push(st_span(t, first, p.i))
+        if !val_take(mut p, ",") || (dialect == "duckdb" && val_list_end(p)) { break }
+    }
+    p.i
+}
+
+// Number generated aliases in the order ST05 visits sources. The main
+// SELECT precedes its CTEs even though they occur earlier in the text.
+// Plan this separately from moving SQL, which must preserve source order.
+priv fn st_derived_names(
+    derived: Vec<StDerived>, body: u64, dialect: str, claimed: Set<str>, reserved: Set<str>
+) -> Map<u64, str> {
+    let names: Map<u64, str> = []
+    let first: u64 = 0
+    if dialect != "generic" {
+        while first < derived.len() && derived[first].start < body { first += 1 }
+    }
+    let counter: u64 = 0
+    for n in 0..derived.len() {
+        let item = derived[(first + n) % derived.len()]
+        if item.named || (dialect == "generic" && item.action != .Lift) { continue }
+        loop {
+            counter += 1
+            let alias = "prep_$counter"
+            if item.action == .Lift {
+                if reserved.contains(upper(alias)) { continue }
+                names.insert(item.start, move alias)
+            } else if claimed.contains(upper(alias)) { continue }
+            break
+        }
+    }
+    move names
+}
+
+// SQLite resolves IN table like IN (SELECT * FROM table). It can also
+// resolve a bare function name such as CURRENT_DATE as a table in FROM.
+// Neither form is a regular table reference in the lint grammar.
+priv fn st_sqlite_cte_inputs(t: Vec<Token>, start: u64, end: u64, scopes: StScopes, mut refs: Map<str, Vec<u64>>) {
+    for query in scopes.selects {
+        for source in query.sources {
+            let at = source.start
+            if source.table.is_empty() && source.close >= source.constraint && st_bare_function(t[at], "sqlite") &&
+                (at + 1 >= source.constraint || t[at + 1].text != ".") {
+                refs.push_entry(st_key(t[at]), at)
+            }
+        }
+    }
+    for i in start + 1..end {
+        if !t[i - 1].word("IN") || i + 1 < end && (t[i + 1].text is "." | "(") { continue }
+        if t[i].ident() || st_string_identifier(t[i], "sqlite") { refs.push_entry(st_key(t[i]), i) }
+    }
 }
 
 priv fn st_extract(
-    sql: str, span: Span, t: Vec<Token>, start: u64, end: u64, dialect: str,
-    ctes: Vec<StCte>, mode: str, aliases: Vec<str>
-) -> (str, bool) {
+    sql: str, t: Vec<Token>, start: u64, end: u64, dialect: str, scopes: StScopes, derived: Vec<StDerived>
+) -> (str, bool, u64) {
+    if (derived.any { item => item.action == .Conflict }) { return ("", false, end) }
     let position = st_with_position(t, start, end, dialect)
-    if position >= end { return ("", false) }
-    let uppercase = !(t[start].upper is "WITH" | "SELECT" | "INSERT" | "CREATE") ||
-        (t[start].text.byte(0) >= 'A' && t[start].text.byte(0) <= 'Z')
+    let grouped_set = dialect != "generic" && position == start && t[start].text == "(" &&
+        scopes.selects.any { query => query.scope == start && query.in_set }
+    if position >= end || !(grouped_set || lint_select_keyword(t[position], dialect) ||
+        (t[position].upper is "WITH" | "INSERT" | "FROM")) {
+        // In particular, WITH before a bracketed CTAS query is invalid.
+        return ("", false, end)
+    }
+    let existing: Vec<Span> = []
+    let claimed: Set<str> = []
+    if dialect == "clickhouse" {
+        // A runtime identifier could resolve to the very name introduced
+        // by the extraction. No static name check can exclude that capture.
+        for i in position..end {
+            if val_click_identifier_parameter(t.view_of()[..end], i) { return ("", false, end) }
+        }
+    }
+    let body = st_existing_ctes(sql, t, position, end, dialect, mut claimed, mut existing)
+    if body >= end { return ("", false, end) }
+    let style = if grouped_set { scopes.selects[0].at } else { position }
+    let uppercase = t[style].text != lower(t[style].text)
     let as_word = if uppercase { "AS" } else { "as" }
     let with_word = if uppercase { "WITH" } else { "with" }
-    let existing: Vec<StCte> = []
-    let claimed: Set<str> = []
-    for cte in ctes {
-        if cte.with_at == position {
-            let _ = claimed.insert(st_key(t[cte.name]))
-            // The text rewriter recognizes the plain "name AS (...)" form.
-            if cte.open != cte.name + 2 || st_comments(sql, t, cte.name, cte.open + 1) { break }
-            existing.push(cte)
-        }
-    }
+    let refs = st_table_refs(t, scopes, dialect, [], end)
+    if dialect == "sqlite" { st_sqlite_cte_inputs(t, start, end, scopes, mut refs) }
     let reserved = claimed.clone()
-    for alias in aliases {
-        if !alias.is_empty() { let _ = reserved.insert(upper(alias)) }
+    for name in refs.keys_view() { let _ = reserved.insert(name.clone()) }
+    for item in derived {
+        if item.named && item.end > item.close + 1 { let _ = reserved.insert(st_key(t[item.end - 1])) }
     }
+    let generated = st_derived_names(derived, body, dialect, claimed, reserved)
     let extractions: Vec<StExtraction> = []
-    let counter: u64 = 0
-    // Rust collects aliases semantically, then consumes them in a separate
-    // text scan of direct FROM/JOIN regions. They can differ in the presence
-    // of correlated or nested relations, hence the unsafe applicability.
-    let cursor = start
-    let used: u64 = 0
-    while cursor + 2 < end && used < aliases.len() {
-        let keyword = t[cursor]
-        let open = cursor + 1
-        cursor += 1
-        if !((mode != "join" && keyword.word("FROM")) || (mode != "from" && keyword.word("JOIN"))) ||
-            t[open].text != "(" || !(t[open + 1].upper is "WITH" | "SELECT") ||
-            st_gap_comment(sql, t[open - 1].end, t[open].start) ||
-            st_gap_comment(sql, t[open].end, t[open + 1].start) { continue }
-        let close = matching_paren(t, open)
-        if close >= end { continue }
-        cursor = close + 1
-        let alias = aliases[used].clone()
-        used += 1
-        if alias.is_empty() {
-            loop {
-                counter += 1
-                alias = "prep_$counter"
-                if reserved.insert(upper(alias)) { break }
+    let anchor = end
+    let covered = start
+    let child_start = end
+    let nested = false
+    let cursor = position
+    let declaration: u64 = 0
+    let binding_end: u64 = 0
+    for item in derived {
+        // An existing CTE exposes the immediate children of its derived
+        // tables on this pass. Keep their planned names, but only move a
+        // child together with a successfully lifted parent. Do not cross
+        // another bracketed source or move a positional argument twice.
+        let child = item.start < covered
+        if child {
+            if item.start < child_start || item.end >= covered { continue }
+            child_start = item.close + 1
+        } else {
+            covered = item.close + 1
+            child_start = end
+        }
+        if item.action != .Lift { continue }
+        // A lifted query keeps its place relative to earlier extractions.
+        // Do not cross an earlier positional binding left in its consumer.
+        if !child {
+            for j in cursor..item.start {
+                if st_ordered_binding(t[j], dialect) { binding_end = t[j].end }
+            }
+            cursor = item.start
+        }
+        while declaration < existing.len() && existing[declaration].end <= t[item.start].start { declaration += 1 }
+        let insert_at = if declaration < existing.len() { existing[declaration].start } else { t[body].start }
+        if child || binding_end > insert_at {
+            let bound = for j in item.start..=item.close {
+                if st_ordered_binding(t[j], dialect) { break true }
+            } else { false }
+            if bound { continue }
+        }
+        let alias = ""
+        if item.named {
+            alias = t[item.end - 1].text.clone()
+            let name = st_key(t[item.end - 1])
+            if refs.get_view(name) is .Some(positions) {
+                // SQLite resolves forward references even without WITH
+                // RECURSIVE. A new CTE can silently shadow a base table
+                // used by an earlier sibling, or introduce a cycle.
+                if dialect == "sqlite" { continue }
+                // T-SQL resolves a self-reference inside the CTE. A
+                // nonrecursive PostgreSQL CTE can still read that table.
+                let recursive = dialect_family(dialect) == "mssql"
+                let captures = for pos in positions.view_of() {
+                    if t[pos].start >= insert_at && (recursive || pos < item.start || pos > item.close) { break true }
+                } else { false }
+                if captures { continue }
+            }
+            if !claimed.insert(move name) { continue }
+        } else {
+            let .Some(name) = generated.remove(item.start) else { continue }
+            alias = move name
+        }
+        let query = st_span(t, item.start, item.close + 1)
+        // Only a lifted query can expose a new level of candidates. Skip
+        // the extra lex/parse pass when it has no nested query at all.
+        if !nested {
+            for i in item.start + 2..item.close {
+                if t[i - 1].text == "(" && st_query_word(t[i], dialect) {
+                    nested = true
+                    break
+                }
             }
         }
-        if !claimed.insert(upper(alias)) { continue }
-        cursor = st_alias_end(sql, t, close, end)
-        let body = sql[t[open].end..t[close].start]
-        let definition = "$alias $as_word ($body)"
-        let replacement = if t[open - 1].end == t[open].start { " $alias" } else { alias.clone() }
-        let edit = st_edit(st_span(t, open, cursor), move replacement)
-        extractions.push(StExtraction { definition, edit })
+        let adjacent = t[item.start - 1].end == t[item.start].start && t[item.start - 1].ident()
+        let replacement = if adjacent { " $alias" } else { alias.clone() }
+        // Retain an explicit alias when removing it would lose a comment.
+        let last = if st_comments(sql, t, item.close, item.end) { item.close + 1 } else { item.end }
+        if last < end && t[last - 1].end == t[last].start && t[last].ident() { replacement.push(" ") }
+        let edit = st_edit(st_span(t, item.start, last), move replacement)
+        if extractions.is_empty() { anchor = item.start }
+        if !child {
+            cursor = covered
+            if dialect != "generic" { child_start = item.start + 1 }
+        }
+        extractions.push(StExtraction { alias, query, edit })
     }
-    if extractions.is_empty() { return ("", false) }
-    let result = st_insert_definitions(sql, span, t, position, with_word, existing, extractions)
-    (move result, extractions.len() < aliases.len())
+    if extractions.is_empty() { return ("", false, end) }
+    let span = st_span(t, start, end)
+    let result = st_insert_definitions(sql, span, t[position].start, t[body].start, with_word, as_word,
+        existing, extractions, dialect)
+    (move result, nested, anchor)
 }
 
-// Preserve each existing CTE's text. A dependency extracted from its body is
-// inserted immediately before it; remaining definitions are appended last.
+// A CTE and its immediate dependencies have disjoint edit lists. Apply
+// each to its own source range and emit the children before the parent.
+priv fn st_cte_edits(sql: str, at: u64, end: u64, as_word: str,
+    extractions: Vec<StExtraction>, mut defs: Vec<str>) -> (Vec<IssuePatchEdit>, u64) {
+    let edits: Vec<IssuePatchEdit> = []
+    let i = at
+    while i < extractions.len() && extractions[i].edit.span.end <= end {
+        let parent = extractions[i]
+        i += 1
+        let children: Vec<IssuePatchEdit> = []
+        while i < extractions.len() && extractions[i].edit.span.end <= parent.query.end {
+            let child = extractions[i]
+            let body = sql[child.query.start..child.query.end]
+            let name = child.alias
+            defs.push("$name $as_word $body")
+            children.push(child.edit.clone())
+            i += 1
+        }
+        let body = st_apply(sql, parent.query, children.view_of())
+        let name = parent.alias
+        defs.push("$name $as_word $body")
+        edits.push(parent.edit.clone())
+    }
+    (move edits, i)
+}
+
+// Insert a dependency immediately before the CTE that consumes it. All
+// remaining definitions belong before the final SELECT or INSERT.
 priv fn st_insert_definitions(
-    sql: str, span: Span, t: Vec<Token>, position: u64, with_word: str,
-    existing: Vec<StCte>, extractions: Vec<StExtraction>
+    sql: str, span: Span, position: u64, body: u64, with_word: str, as_word: str, existing: Vec<Span>,
+    extractions: Vec<StExtraction>, dialect: str
 ) -> str {
     let defs: Vec<str> = []
     let offset: u64 = 0
-    let has_with = t[position].word("WITH")
-    let body_start = t[position].start
-    let rebuild = false
-    if !existing.is_empty() {
-        body_start = t[existing[existing.len() - 1].close].end
-        rebuild = extractions[0].edit.span.start < body_start
-    } else if has_with {
-        let name = position + 1
-        if name < t.len() && t[name].word("RECURSIVE") { name += 1 }
-        if name >= t.len() || t[name].start >= span.end { return "" }
-        body_start = t[name].start
+    for range in existing {
+        let (edits, next) = st_cte_edits(sql, offset, range.end, as_word, extractions, mut defs)
+        defs.push(st_apply(sql, range, edits.view_of()))
+        offset = next
     }
-    if rebuild {
-        for cte in existing {
-            let range = st_span(t, cte.name, cte.close + 1)
-            let edits: Vec<IssuePatchEdit> = []
-            while offset < extractions.len() && extractions[offset].edit.span.end <= range.end {
-                defs.push(extractions[offset].definition.clone())
-                edits.push(extractions[offset].edit.clone())
-                offset += 1
-            }
-            defs.push(st_apply(sql, range, edits))
-        }
-    }
-    let edits: Vec<IssuePatchEdit> = []
-    for i in offset..extractions.len() {
-        defs.push(extractions[i].definition.clone())
-        edits.push(extractions[i].edit.clone())
-    }
-    let append = has_with && !rebuild
-    let prefix_end = if append { body_start } else { t[position].start }
-    let result = sql[span.start..prefix_end].clone()
-    if append { result.push(",\n") } else { result.push("$with_word ") }
-    result.push(std.text.join(defs, ",\n"))
-    if !has_with { result.push("\n") }
-    result.push(st_apply(sql, Span { start: body_start, end: span.end }, edits))
+    let (edits, _) = st_cte_edits(sql, offset, span.end, as_word, extractions, mut defs)
+    let newline = if sql[span.start..span.end].contains("\r\n") { "\r\n" } else { "\n" }
+    let result = sql[span.start..position].clone()
+    result.push("$with_word ")
+    result.push(std.text.join(defs, ",$newline"))
+    if dialect == "generic" && !existing.is_empty() && !sql[existing[existing.len() - 1].end..body].contains("\n") {
+        result.push(" ")
+    } else { result.push(newline) }
+    result.push(st_apply(sql, Span { start: body, end: span.end }, edits.view_of()))
     move result
 }

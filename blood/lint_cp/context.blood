@@ -1,0 +1,631 @@
+namespace flowscope
+
+// A spelling alone cannot distinguish a date part, type or keyword from
+// an ordinary name. Key the exceptional roles by source offset so the raw
+// edit pass and the recovered identifier visitor agree about each use.
+@derive(Copy, Eq)
+priv enum CpWord {
+    Ordinary, Keyword, Type, Function, Literal, Identifier, ArgumentName, ColumnAlias, TableAlias,
+    ReadOnlyName, ReadOnlyKeyword, PrefixName, HintName, Protected,
+}
+
+@derive(Copy)
+priv struct CpCall {
+    priv open: u64
+    priv projection: bool = false
+    priv in_from: bool = false
+    priv values_query: bool = false
+    priv argument: u64 = 1
+    priv date_argument: u64 = 0
+    priv json_columns: bool = false
+    priv stage: bool = false
+}
+
+priv fn cp_date_argument(tokens: [Token], open: u64, dialect: str) -> u64 {
+    if dialect == "bigquery" { return bigquery_date_argument(tokens, open).1 }
+    if open == 0 || tokens[open - 1].kind != "word" { return 0 }
+    let name = tokens[open - 1].upper
+    if open >= 2 && tokens[open - 2].text == "." { return 0 }
+    if name == "EXTRACT" && (dialect == "generic" ||
+        dialect == "snowflake" && val_at(tokens, open + 2) == ",") { return 1 }
+    match dialect {
+        "snowflake" => match name {
+            "DATEADD" | "TIMEADD" | "TIMESTAMPADD" | "DATEDIFF" | "TIMEDIFF" | "TIMESTAMPDIFF" |
+            "DATE_TRUNC" | "DATE_PART" => 1,
+            "LAST_DAY" | "TRUNC" | "TRUNCATE" => 2,
+            _ => 0,
+        },
+        "mssql" => if name is "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATENAME" | "DATEPART" | "DATETRUNC" { 1 } else { 0 },
+        "ansi" | "generic" => if name == "DATEADD" { 1 } else { 0 },
+        _ => if (rf_keyword_mask(RF_DATE_PARTS, name) & (rf_dialect_bit(dialect) << 32)) != 0 { 1 } else { 0 },
+    }
+}
+
+// DatetimeUnitSegment uses each dialect's exact set. The formatter also
+// knows aliases used by unrelated dialects and is only a generic fallback.
+priv fn cp_date_unit(word: str, dialect: str) -> bool {
+    let bit = rf_dialect_bit(dialect)
+    if bit == 0 { return fmt_date_field(word) || word == "WEEKDAY" }
+    (rf_keyword_mask(RF_DATE_PARTS, word) & bit) != 0
+}
+
+priv fn cp_date_part(t: [Token], i: u64, call: CpCall, dialect: str, mut words: Map<u64, CpWord>) {
+    if i > 0 && val_at(t, i + 1) == "FROM" && (t[i - 1].upper is "(" | "PLACING") &&
+        cp_date_unit(t[i].upper, dialect) && cp_argument_call(t, call.open, dialect, words) {
+        words.insert(t[i].start, .Keyword)
+        return
+    }
+    // The common datetime-function grammar accepts a complete unit
+    // argument at any position. BigQuery and Snowflake use fixed slots.
+    let any_part = !(dialect is "bigquery" | "snowflake" | "generic")
+    if call.date_argument == 0 || (!any_part && call.argument != call.date_argument) ||
+        i == 0 || i + 1 >= t.len() || !(t[i - 1].text is "(" | ",") { return }
+    if dialect == "bigquery" && t[i].word("WEEK") && t[i + 1].text == "(" && i + 3 < t.len() &&
+        t[i + 2].kind == "word" && t[i + 3].text == ")" &&
+        bigquery_weekday(t[i + 2].upper) {
+        words.insert(t[i].start, .Keyword)
+        words.insert(t[i + 2].start, .Keyword)
+        return
+    }
+    if !(t[i + 1].upper is ")" | "," | "FROM") { return }
+    if cp_date_unit(t[i].upper, dialect) || (dialect == "bigquery" && t[call.open - 1].word("EXTRACT") &&
+        (t[i].upper is "DATE" | "DATETIME" | "TIME")) {
+        words.insert(t[i].start, .Keyword)
+    }
+}
+
+priv fn cp_dialect_keyword(t: [Token], i: u64, dialect: str) -> bool {
+    let next = if i + 1 < t.len() { t[i + 1].upper } else { "" }
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    if t[i].word("FILTER") && i > 0 && t[i - 1].text == ")" && next == "(" { return true }
+    if t[i].word("WITHIN") && next == "GROUP" { return true }
+    if prev == "FETCH" && (t[i].upper is "FIRST" | "NEXT") { return true }
+    if t[i].word("ORDINALITY") && prev == "WITH" && i >= 2 && t[i - 2].text == ")" &&
+        (dialect_family(dialect) == "postgres" || dialect == "duckdb") { return true }
+    if t[i].word("TIES") && prev == "WITH" && !(next is "AS" | "(") { return true }
+    if (t[i].upper is "IGNORE" | "RESPECT") && next == "NULLS" { return true }
+    if t[i].word("AT") && next == "TIME" && i + 2 < t.len() && t[i + 2].word("ZONE") { return true }
+    if t[i].word("TIME") && prev == "AT" && next == "ZONE" { return true }
+    if t[i].word("ZONE") && prev == "TIME" && i > 1 && t[i - 2].word("AT") { return true }
+    if (t[i].word("SIMILAR") && next == "TO") || (t[i].word("TO") && prev == "SIMILAR") { return true }
+    if t[i].word("ESCAPE") && i + 1 < t.len() && t[i + 1].kind == "string" { return true }
+    if dialect != "clickhouse" && (t[i].upper is "EXCLUDE" | "REPLACE" | "RENAME") &&
+        lint_wildcard_option(t, 0, i) { return true }
+    if (prev is "CREATE" | "ALTER" | "DROP" | "REPLACE") &&
+        (t[i].upper is "TYPE" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "SCHEMA") { return true }
+    if prev == "OR" && t[i].word("REPLACE") && i >= 2 && t[i - 2].word("CREATE") { return true }
+    if prev == "AS" && t[i].word("ENUM") && next == "(" { return true }
+    if t[i].word("BEGIN") && next != "." && !(prev is "AS" | "SELECT" | "FROM" | ",") {
+        // SQLite and Redshift allow BEGIN as an expression or alias.
+        // Leave command and trigger bodies to the statement grammar.
+        return i == 0 || prev == ";" || !(dialect is "sqlite" | "redshift")
+    }
+    match dialect {
+        "mssql" | "fabric" => cp_mssql_keyword(t[i].upper, prev, next),
+        "bigquery" => i >= 2 && t[i - 1].word("AS") && (t[i - 2].upper is "SELECT" | "DISTINCT" | "ALL") &&
+            (t[i].upper is "STRUCT" | "VALUE"),
+        "sparksql" | "databricks" => t[i].word("DIV") && i > 0 && i + 1 < t.len() &&
+            !(t[i - 1].upper is "SELECT" | "AS" | "FROM" | "," | "(") && !(next is "FROM" | "," | ")" | ";"),
+        "clickhouse" => t[i].word("FORMAT") && i + 1 < t.len() && t[i + 1].ident() &&
+            (i + 2 == t.len() || (t[i + 2].upper is ";" | "SETTINGS")),
+        "mysql" | "mariadb" => (t[i].word("DUPLICATE") && prev == "ON" && next == "KEY") ||
+            (t[i].word("KEY") && prev == "DUPLICATE" && next == "UPDATE"),
+        "oracle" => (t[i].word("MULTISET") && (next is "UNION" | "INTERSECT" | "EXCEPT")) ||
+            (t[i].word("BEGIN") && (prev is "AS" | "IS")) ||
+            (t[i].word("NULL") && (prev is "BEGIN" | "THEN" | "ELSE" | ";") && next == ";") ||
+            (t[i].word("DEFINE") && prev == "SET") || (prev == "DEFINE" && (t[i].upper is "ON" | "OFF")) ||
+            (t[i].word("SHOW") && next == "ERRORS") || (prev == "SHOW" && t[i].word("ERRORS")),
+        _ => false,
+    }
+}
+
+priv fn cp_column_keyword(t: [Token], i: u64) -> bool {
+    if t[i].word("NULL") {
+        // NULL in a constraint is syntax. DEFAULT NULL is a literal.
+        return i > 0 && !(t[i - 1].upper is "DEFAULT" | "IS" | "THEN" | "ELSE" | "=") &&
+            !(i > 1 && t[i - 1].word("NOT") && t[i - 2].word("IS"))
+    }
+    if i > 0 && (t[i - 1].text is "(" | ",") {
+        return t[i].upper is "PRIMARY" | "CONSTRAINT" | "FOREIGN" | "UNIQUE" | "CHECK"
+    }
+    fmt_column_option(t[i].upper) || (t[i].upper is "FOREIGN" | "AUTO_INCREMENT")
+}
+
+priv fn cp_context(t: Vec<Token>, dialect: str) -> Map<u64, CpWord> {
+    let words: Map<u64, CpWord> = []
+    let groups: Vec<CpCall> = []
+    let arrays: Vec<CpPgArray> = []
+    let postgres = dialect_family(dialect) == "postgres"
+    let ddl = false
+    let declaration = false
+    let stage = false
+    let objects: u64 = 0
+    let copy = false
+    let dml = false
+    let projection = false
+    let in_from = false
+    for i in 0..t.len() {
+        // DuckDB binds a name even when whitespace or a comment
+        // separates it from the dollar. It can spell a SQL keyword.
+        if dialect == "duckdb" && i > 0 && val_duck_named_marker(t, i - 1) {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        let stage_options = t[i].text == "(" && (stage || (dialect == "snowflake" && i > 0 &&
+            t[i - 1].kind == "string" && t[i - 1].text.starts_with("'@")))
+        if dialect == "snowflake" {
+            if t[i].text == "{" { objects += 1 }
+            if t[i].text == "}" && objects > 0 { objects -= 1 }
+            // A stage path is one contiguous, case-sensitive reference.
+            stage = t[i].text == "@" || (stage && t[i - 1].end == t[i].start && !(t[i].text is "(" | ")" | "," | ";"))
+            if stage {
+                if t[i].kind == "word" { words.insert(t[i].start, .Protected) }
+                continue
+            }
+        }
+        if t[i].upper == ";" {
+            objects = 0
+            ddl = false
+            declaration = false
+            copy = false
+            dml = false
+            projection = false
+            in_from = false
+            groups.clear()
+            arrays.clear()
+            continue
+        }
+        if postgres && (t[i].text is "[" | "]" | "," | ":") {
+            cp_pg_bracket(t, i, dialect, projection, mut arrays, mut words)
+        }
+        if t[i].text == "(" {
+            if i > 0 && (dialect is "mssql" | "fabric") && (!ddl || projection) {
+                cp_mssql_group_name(t, i - 1, groups, mut words)
+            }
+            let columns = i > 0 && t[i - 1].word("COLUMNS") && !groups.is_empty() &&
+                cp_json_table(t, groups[groups.len() - 1])
+            groups.push(CpCall { open: i, projection, in_from, date_argument: cp_date_argument(t, i, dialect), json_columns: columns,
+                stage: stage_options })
+            projection = false
+            continue
+        }
+        if t[i].text == ")" {
+            if !groups.is_empty() {
+                let group = groups[groups.len() - 1]
+                let open = group.open
+                projection = group.projection
+                in_from = group.in_from
+                cp_argument_modifier(t, group, i, dialect, mut words)
+                cp_literal_group(t, group, i, dialect, ddl, mut words)
+                if dialect == "databricks" { cp_spark_group_alias(t, group, i, mut words) }
+                if group.projection && i + 2 < t.len() && t[i + 1].kind == "word" && t[i + 2].text == "(" &&
+                    cp_argument_call(t, open, dialect, words) && !cp_syntax_word(t, i + 1) &&
+                    !(dialect == "sqlite" && t[i + 1].word("GLOB")) &&
+                    !cp_dialect_keyword(t, i + 1, dialect) {
+                    let alias = ValParser { t: t.view_of(), i: i + 2, dialect, sql: "", lint_extensions: true }
+                    if (try val_alias_columns(mut alias, true)).is_ok() && cp_alias_end(t, alias.i - 1, dialect) {
+                        words.insert(t[i + 1].start, .ColumnAlias)
+                        cp_mark_words(t[i + 2..alias.i], .Identifier, mut words)
+                    }
+                }
+                let prior = open > 1 && t[open - 1].word("PRIOR") && (!ddl || projection || in_from) &&
+                    cp_prior_site(t, open - 1, dialect, in_from)
+                let function = open > 1 && (prior || (t[open - 1].upper is "EXISTS" | "NOT" | "ALL")) &&
+                    cp_projection_function(t, group, i + 1, dialect)
+                if function && !(dialect == "sparksql" && words.lookup(t[open - 1].start) == .Some(CpWord.Keyword)) {
+                    words.insert(t[open - 1].start, .Function)
+                } else if prior { words.insert(t[open - 1].start, .Keyword) }
+                // VALUES can start an arithmetic expression or a subquery.
+                // A set operator or clause at this depth resolves the
+                // ambiguity, as does a predicate rather than a function.
+                if t[open + 1].word("VALUES") && (group.values_query ||
+                    (open > 0 && t[open - 1].word("EXISTS") && !function)) {
+                    words.insert(t[open + 1].start, .Keyword)
+                    if open > 0 && t[open - 1].word("EXISTS") && !function {
+                        words.insert(t[open - 1].start, .Keyword)
+                    }
+                }
+                if dialect_family(dialect) == "hive" || dialect == "athena" {
+                    cp_hive_interval(t, open, i + 1, dialect, mut words)
+                }
+                // JSON_OBJECT with key/value pairs and JSON_ARRAY with
+                // a NULL policy use special grammar in T-SQL. Calls with
+                // ordinary arguments retain their CP03 function spelling.
+                if (dialect is "mssql" | "fabric") && open > 0 {
+                    if t[open - 1].word("JSON_OBJECT") && i > open + 1 &&
+                        (open < 2 || t[open - 2].text != ".") {
+                        words.insert(t[open - 1].start, .Keyword)
+                    }
+                    if t[open - 1].word("JSON_ARRAY") && words.lookup(t[open - 1].start) == .Some(CpWord.Keyword) {
+                        for k in open + 1..i {
+                            if t[k].depth == t[open].depth + 1 && t[k].word("NULL") { words.insert(t[k].start, .Keyword) }
+                        }
+                    }
+                }
+                // Multiple CTEs can each declare a column list. Mark the
+                // names on closing the group, without rescanning the list.
+                if open >= 2 && t[open - 1].ident() && (t[open - 2].upper is "WITH" | "RECURSIVE" | ",") &&
+                    i + 2 < t.len() && t[i + 1].word("AS") && t[i + 2].text == "(" {
+                    words.insert(t[open - 1].start, .Identifier)
+                }
+                // A PL/SQL collection element can be an assignment target
+                // or a record. Resolve its name on closing the index group.
+                if dialect == "oracle" && open > 0 && t[open - 1].kind == "word" &&
+                    (val_at(t, i + 1) is "." | ":=") {
+                    words.insert(t[open - 1].start, .Identifier)
+                }
+                // In a chained call the parenthesized path is the routine
+                // name. Protect qualified bindings just as in lib.fn(x).
+                if dialect == "bigquery" && open >= 2 && t[open - 1].text == "." && val_at(t, i + 1) == "(" {
+                    let role = if open + 2 == i { CpWord.Function } else { CpWord.Protected }
+                    cp_mark_words(t[open + 1..i], role, mut words)
+                }
+                groups.truncate(groups.len() - 1)
+            }
+            continue
+        }
+        if t[i].text == "," && !groups.is_empty() {
+            let top = groups.len() - 1
+            groups[top].argument += 1
+            continue
+        }
+        if t[i].kind != "word" {
+            if t[i].kind == "number" { cp_number_name(t, i, dialect, projection, mut words) }
+            // T-SQL CAST and CONVERT accept a bracketed datatype,
+            // optionally qualified. Resolve the whole type here so
+            // MAX in its parameter list is never treated as a name.
+            if t[i].kind == "quoted" && dialect_family(dialect) == "mssql" &&
+                cp_type_site(t, i, dialect, declaration, groups) {
+                cp_type_words(t, i, dialect, mut words)
+                continue
+            }
+            if t[i].kind == "quoted" && (dialect == "sqlite" || dialect_family(dialect) == "mssql") &&
+                !words.contains(t[i].start) && cp_literal_operand(t, i, dialect, projection, ddl, mut words) {
+                continue
+            }
+            if t[i].kind == "quoted" && !groups.is_empty() && groups[groups.len() - 1].json_columns &&
+                (t[i - 1].text is "(" | ",") {
+                cp_json_context(t, i, groups[groups.len() - 1], dialect, mut words)
+            }
+            // The SOQL lexer keeps the count in a relative date token.
+            // Only unparameterized dates are bare functions.
+            if dialect == "soql" && t[i].kind == "string" {
+                let name = t[i].text.find(":") ?? t[i].text.len()
+                if lex_soql_relative(t[i].text, 0, name) == t[i].text.len() {
+                    words.insert(t[i].start, if name == t[i].text.len() { .Function } else { .Keyword })
+                }
+            }
+            continue
+        }
+        if declaration && !groups.is_empty() && (t[i].upper is "SELECT" | "WITH") &&
+            groups[0].open > 0 && t[groups[0].open - 1].word("AS") {
+            declaration = false
+        }
+        if i > 0 && t[i - 1].text == "." {
+            if words.contains(t[i].start) { continue }
+            // JSON keys and dialect-specific reserved field labels are
+            // distinct from ordinary unquoted identifier segments.
+            if (i > 1 && (dialect_family(dialect) == "mysql" || dialect == "snowflake") &&
+                (t[i - 2].text == "]" || words.lookup(t[i - 2].start) == .Some(CpWord.Protected))) ||
+                (dialect == "snowflake" && i > 1 && (t[i - 2].text == ")" ||
+                    t[i - 2].text.starts_with("'") || cp_snow_gap(t, i - 1))) ||
+                ((dialect_family(dialect) == "postgres" || (dialect is "duckdb" | "bigquery" | "snowflake")) &&
+                    cp_reserved_word(t[i].upper, dialect)) {
+                words.insert(t[i].start, .Protected)
+            }
+            continue
+        }
+        // A path field named FROM or AS is data and cannot begin a
+        // clause. The value side of an object entry is an expression.
+        let object_value = objects > 0 && i >= 3 && t[i - 1].text == ":" &&
+            t[i - 2].text.starts_with("'") && (t[i - 3].text is "{" | ",")
+        if dialect == "snowflake" && i > 0 && t[i - 1].text == ":" && !object_value && !cp_json_value(t, i, groups) {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if dialect != "generic" && projection && cp_projection_label(t.view_of(), i, dialect, mut words) { continue }
+        if in_from && !ddl && cp_relation_label(t, i, dialect, mut words) { continue }
+        if dialect_family(dialect) == "databricks" && !words.contains(t[i].start) &&
+            cp_spark_operand(t, i, dialect, projection, groups, mut words) { continue }
+        // ClickHouse allows even an operator as the final alias of a
+        // projection. With a right operand it still belongs to CP01.
+        if dialect == "clickhouse" && projection && (t[i].upper is "AND" | "OR" | "IN" | "LIKE") &&
+            cp_implicit_column(t.view_of(), i, dialect) && (val_at(t, i + 2) != "(" ||
+                (val_at(t, i + 1) == "FROM" && (val_at(t, i + 3) is "SELECT" | "WITH" | "VALUES"))) {
+            words.insert(t[i].start, .ColumnAlias)
+            continue
+        }
+        if t[i].word("SELECT") { projection = true; in_from = false }
+        else if t[i].upper is "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "QUALIFY" |
+            "LIMIT" | "UNION" | "EXCEPT" | "INTERSECT" { projection = false; in_from = t[i].word("FROM") }
+        if !groups.is_empty() && (t[i].upper is "UNION" | "EXCEPT" | "INTERSECT" | "ORDER" | "LIMIT" | "AS") {
+            let top = groups.len() - 1
+            let first = groups[top].open + 1
+            if t[first].word("VALUES") && i > first + 1 && !(dialect == "databricks" && t[i].word("AS") &&
+                words.lookup(t[first].start) == .Some(CpWord.Identifier)) { groups[top].values_query = true }
+        }
+        if groups.is_empty() {
+            if t[i].upper is "CREATE" | "ALTER" { ddl = true }
+            if ddl && (dialect is "generic" | "oracle" | "exasol") &&
+                (t[i].upper is "TABLE" | "FUNCTION" | "PROCEDURE") { declaration = true }
+            if t[i].upper is "SELECT" | "WITH" | "VALUES" { declaration = false }
+            if t[i].upper is "INSERT" | "DELETE" | "UPDATE" | "MERGE" { dml = true }
+            if dml && t[i].word("RETURNING") { words.insert(t[i].start, .Keyword) }
+        }
+        if words.contains(t[i].start) { continue }
+        if in_from && dialect == "exasol" && t[i].word("TABLE") && i > 0 &&
+            (t[i - 1].upper is "FROM" | "JOIN" | ",") && val_at(t, i + 1) == "(" {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if i > 0 && (t[i].upper is "LATERAL" | "VIEW") && val_at(t, i + 1) == "(" &&
+            !(dialect is "generic" | "soql") && (t[i - 1].kind == "operator" ||
+                (t[i - 1].upper is "SELECT" | "ALL" | "DISTINCT" | "FROM" | "JOIN" | "," | "(" |
+                    "WHERE" | "ON" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "BY")) {
+            let source = in_from && (t[i - 1].upper is "FROM" | "JOIN" | ",")
+            let keyword = source && t[i].word("LATERAL") && !al_rf_lateral_call(dialect)
+            words.insert(t[i].start, if keyword { .Keyword } else { .Function })
+            continue
+        }
+        if t[i].word("LATERAL") && !(dialect is "generic" | "soql") &&
+            (in_from || projection || (dialect is "mariadb" | "starrocks")) &&
+            cp_lateral_name(t, i, dialect, in_from, projection, mut words) { continue }
+        if in_from && dialect == "redshift" && t[i].word("LATERAL") && i > 0 &&
+            (t[i - 1].upper is "FROM" | "JOIN" | ",") && i + 1 < t.len() &&
+            (t[i + 1].text == "(" || t[i + 1].ident() && !cp_expression_boundary(t[i + 1].upper)) {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if t[i].word("PRIOR") && (!ddl || projection || in_from) && cp_prior_site(t, i, dialect, in_from) {
+            cp_prior_operand(t, i, dialect, projection, mut words)
+            if words.contains(t[i].start) { continue }
+        }
+        if projection && t[i].word("CONNECT_BY_ROOT") && cp_root_column(t, i, dialect, mut words) { continue }
+        if in_from && (t[i].upper is "TABLESAMPLE" | "SAMPLE") && i > 0 &&
+            (t[i - 1].ident() || t[i - 1].text == ")" || (t[i - 1].kind is "string" | "number")) &&
+            !cp_expression_boundary(t[i - 1].upper) &&
+            cp_sample(t.view_of(), i, dialect, mut words) { continue }
+        if t[i].word("MINUS") && i > 0 && !(dialect is "generic" | "soql") {
+            if cp_minus_operator(t.view_of(), i, dialect) {
+                words.insert(t[i].start, .Keyword)
+                projection = false
+                in_from = false
+                continue
+            }
+            if (projection || in_from) && !cp_expression_boundary(t[i - 1].upper) &&
+                (cp_alias_end(t.view_of(), i, dialect) ||
+                    dialect_family(dialect) == "mssql" && (val_at(t, i + 1) is "SELECT" | "(")) {
+                words.insert(t[i].start, if projection { .ColumnAlias } else { .TableAlias })
+                continue
+            }
+        }
+        if t[i].word("TOP") && i > 0 && !(dialect is "generic" | "soql") {
+            let p = ValParser { t: t.view_of(), i, sql: "", dialect, lint_extensions: true }
+            let head = projection && (t[i - 1].upper is "SELECT" | "DISTINCT" | "ALL") ||
+                dialect == "teradata" && t[i - 1].word("SEL")
+            if head && cp_top_modifier(mut p) {
+                words.insert(t[i].start, .Keyword)
+                if val_key(p) is "NULL" | "TRUE" | "FALSE" {
+                    words.insert(t[p.i].start, .Literal)
+                } else if val_key(p) == "PERCENT" {
+                    words.insert(t[p.i].start, .Identifier)
+                }
+            } else if dialect_family(dialect) != "mssql" && val_next(p) != "." {
+                let kind: CpWord = if val_next(p) == "(" { .Function }
+                    else if head && i + 1 < t.len() && t[i + 1].kind == "number" &&
+                        (dialect == "clickhouse" || cp_literal_datatype(t[i].upper, dialect, false)) { .Type }
+                    else { .Identifier }
+                words.insert(t[i].start, kind)
+            }
+            if words.contains(t[i].start) { continue }
+        }
+        if i > 0 && (t[i].upper is "SEMI" | "ANTI") && val_at(t, i + 1) == "JOIN" &&
+            !(t[i - 1].upper is "LEFT" | "RIGHT" | "FROM" | "JOIN" | ",") &&
+            !(dialect is "generic" | "duckdb" | "vertica" | "clickhouse" | "doris") &&
+            dialect_family(dialect) != "databricks" && !(dialect_family(dialect) == "hive" && t[i].word("SEMI")) {
+            words.insert(t[i].start, .TableAlias)
+            continue
+        }
+        if t[i].word("VALUES") && cp_values_operand(t, i, dialect) {
+            words.insert(t[i].start, .Identifier)
+            continue
+        }
+        if t[i].word("JSON") && i > 0 && (t[i - 1].word("IS") ||
+            (i >= 2 && t[i - 2].word("IS") && t[i - 1].word("NOT"))) {
+            cp_json_predicate(t, i, mut words)
+            continue
+        }
+        if dialect_family(dialect) == "postgres" && t[i].word("NORMALIZED") && i > 0 {
+            let first = if (t[i - 1].upper is "NFC" | "NFD" | "NFKC" | "NFKD") { i - 1 } else { i }
+            if first > 0 && (t[first - 1].upper is "IS" | "NOT") {
+                cp_mark_words(t[first..i + 1], .Keyword, mut words)
+                continue
+            }
+        }
+        if i > 0 && (t[i - 1].upper is "FROM" | "JOIN" | "INTO" | "TABLE" | "DETAIL" | "HISTORY" |
+            "UPDATE" | "DELTA" | "VACUUM" | "OPTIMIZE" | "REORG") &&
+            i + 2 < t.len() && t[i + 1].text == "." && rf_spark_file(t, i, i + 3, dialect) {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if t[i].word("TABLE") && i + 1 < t.len() && t[i + 1].text == "(" && i > 0 &&
+            (t[i - 1].upper is "FROM" | "JOIN" | "LATERAL" | ",") {
+            words.insert(t[i].start, .Function)
+            continue
+        }
+        if dialect == "snowflake" {
+            if !projection && i > 0 && t[i - 1].text == "*" && t[i].word("EXCLUDE") {
+                words.insert(t[i].start, if val_at(t, i + 1) == "(" { .Function } else { .Identifier })
+                continue
+            }
+            if t[i].word("COPY") && i + 1 < t.len() && t[i + 1].word("INTO") {
+                copy = true
+                words.insert(t[i].start, .Keyword)
+                let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+                continue
+            }
+            if copy && (groups.is_empty() || (groups.len() == 1 && groups[0].open > 0 && t[groups[0].open - 1].text == "=")) {
+                if i + 1 < t.len() && t[i + 1].text == "=" { words.insert(t[i].start, .Keyword) }
+                if i >= 2 && t[i - 1].text == "=" {
+                    if t[i - 2].word("COMPRESSION") { words.insert(t[i].start, .Keyword) }
+                    else if t[i - 2].upper is "TYPE" | "ON_ERROR" { words.insert(t[i].start, .Protected) }
+                }
+                if words.contains(t[i].start) { continue }
+            }
+        }
+        if dialect == "oracle" && i > 1 && t[i - 2].ident() && t[i - 1].text == "@" &&
+            t[i - 2].end == t[i - 1].start && t[i - 1].end == t[i].start {
+            // A quoted table name leaves the link separator as a separate token.
+            words.insert(t[i].start, .Identifier)
+            continue
+        }
+        // A single-at parameter can occupy the datatype slot of a
+        // T-SQL typed constant. Its spelling still belongs to the bind.
+        if (dialect is "mssql" | "fabric") && t[i].text.starts_with("@") && !t[i].text.starts_with("@@") &&
+            cp_mssql_literal_site(t, i, projection) && val_lint_typed_end(t, i, dialect) == i + 2 {
+            words.insert(t[i].start, .Type)
+            if t[i + 1].upper is "TRUE" | "FALSE" | "NULL" { words.insert(t[i + 1].start, .Literal) }
+            continue
+        }
+        if (((dialect is "mssql" | "fabric" | "bigquery" | "generic") || dialect_family(dialect) == "mysql") &&
+            t[i].text.starts_with("@")) ||
+            (i > 0 && t[i - 1].end == t[i].start && lint_parameter_prefix(t.view_of(), i - 1, dialect) &&
+                !object_value && !cp_json_value(t, i, groups)) {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if cp_prefixed_literal(t, i, dialect) {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if cp_type_site(t, i, dialect, declaration, groups) ||
+            (i + 1 < t.len() && t[i + 1].text == "<" && (t[i].upper is "STRUCT" | "ARRAY" | "MAP")) {
+            cp_type_words(t, i, dialect, mut words)
+            continue
+        }
+        if declaration && groups.len() == 1 && cp_column_keyword(t, i) {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if ddl && groups.is_empty() && dialect_family(dialect) == "mysql" && i >= 2 &&
+            t[i - 1].text == "=" && t[i - 2].word("ENGINE") {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if dialect == "bigquery" && cp_bigquery_expression(t, i, groups, mut words) { continue }
+        if dialect_family(dialect) == "mysql" && cp_mysql_operand(t, i, dialect, groups, mut words) { continue }
+        if (t[i].upper is "ILIKE" | "REGEXP" | "RLIKE") && !(dialect == "sqlite" && t[i].word("REGEXP")) &&
+            dialect_family(dialect) != "databricks" &&
+            !(dialect is "generic" | "soql") {
+            cp_pattern(t.view_of(), i, dialect, projection, in_from, mut words)
+            if words.contains(t[i].start) { continue }
+        }
+        if dialect == "duckdb" && t[i].word("MAP") && val_at(t, i + 1) == "{" {
+            // In a function argument the expression grammar accepts MAP
+            // as a name followed by an object. A projection uses a literal.
+            let open = if groups.is_empty() { 0 } else { groups[groups.len() - 1].open }
+            let argument = open > 0 && t[i - 1].kind != "word" && t[open - 1].kind == "word" &&
+                cp_function(t, open - 1, dialect)
+            words.insert(t[i].start, if argument { .Identifier } else { .Keyword })
+            continue
+        }
+        if i > 0 && val_at(t, i + 1) == "(" && cp_prefix_function(t, i, dialect) {
+            words.insert(t[i].start, .Function)
+            continue
+        }
+        if t[i].upper is "ALL" | "DISTINCT" {
+            cp_modifier_operand(t, i, dialect, projection, mut words)
+            if words.contains(t[i].start) { continue }
+        }
+        if !groups.is_empty() {
+            let call = groups[groups.len() - 1]
+            if dialect_family(dialect) == "databricks" && t[i].word("AS") {
+                cp_spark_argument_as(t, i, call, dialect, mut words)
+            } else if dialect == "databricks" {
+                cp_spark_argument_clause(t, i, call, mut words)
+            }
+            cp_date_part(t, i, call, dialect, mut words)
+            if t[i].word("SEPARATOR") && cp_argument_call(t, call.open, dialect, words) {
+                cp_separator_argument(t, i, call, dialect, mut words)
+            }
+            if t[i].upper is "FOR" | "PLACING" | "SIMILAR" | "ESCAPE" {
+                cp_string_argument(t.view_of(), i, call, dialect, mut words)
+                if words.contains(t[i].start) { continue }
+            }
+            if call.open > 0 && t[i].word("ON") && val_at(t, i + 1) == "OVERFLOW" &&
+                (dialect == "oracle" || dialect_family(dialect) == "trino" && t[call.open - 1].word("LISTAGG")) {
+                let p = ValParser { t, sql: "", dialect, i: i + 2 }
+                if (try val_overflow(mut p)).is_ok() { cp_mark_words(t[i..p.i], .Keyword, mut words) }
+            }
+            if call.open > 0 { cp_json_context(t, i, call, dialect, mut words) }
+            if dialect == "mariadb" && call.open > 0 && t[i].word("LIMIT") &&
+                (t[call.open - 1].upper is "GROUP_CONCAT" | "JSON_ARRAYAGG") {
+                words.insert(t[i].start, .Keyword)
+                if i + 1 < t.len() && t[i + 1].ident() { words.insert(t[i + 1].start, .Protected) }
+                if (val_at(t, i + 2) is "OFFSET" | ",") && i + 3 < t.len() && t[i + 3].ident() {
+                    words.insert(t[i + 3].start, .Protected)
+                }
+            }
+            if dialect == "vertica" && t[i].word("PARAMETERS") && t[i - 1].word("USING") {
+                words.insert(t[i].start, .Keyword)
+                let end = cp_group_end(t, call.open)
+                for k in i + 1..end {
+                    if t[k].kind == "word" && t[k].depth == t[i].depth && val_at(t, k + 1) == "=" {
+                        words.insert(t[k].start, .Protected)
+                    }
+                }
+            }
+            if call.open > 0 && t[call.open - 1].word("TRIM") && call.argument == 1 &&
+                (t[call.open + 1].upper is "BOTH" | "LEADING" | "TRAILING") {
+                cp_trim_argument(t, i, call.open + 1, dialect, mut words)
+            }
+            if dialect == "bigquery" && call.open > 0 && (t[call.open - 1].upper is "NORMALIZE" | "NORMALIZE_AND_CASEFOLD") &&
+                call.argument == 2 && (t[i].upper is "NFC" | "NFD" | "NFKC" | "NFKD") {
+                words.insert(t[i].start, .Keyword)
+            }
+            if (dialect is "mssql" | "fabric") && call.open > 0 { cp_mssql_call(t, i, call.open, mut words) }
+            if dialect == "flink" && call.open > 0 { cp_flink_argument(t, i, call.open, mut words) }
+            if dialect == "snowflake" && i + 1 < t.len() && t[i + 1].text == "=>" && (t[i - 1].text is "(" | ",") {
+                let option = call.stage && (t[i].upper is "FILE_FORMAT" | "PATTERN")
+                words.insert(t[i].start, if option { .Keyword } else { .Identifier })
+            }
+        }
+        if projection && (t[i].upper is "TRUE" | "FALSE" | "NULL") && !words.contains(t[i].start) {
+            cp_literal_alias(t, i, dialect, mut words)
+        }
+        if !words.contains(t[i].start) && cp_literal_operand(t, i, dialect, projection, ddl, mut words) { continue }
+        if i > 0 && (t[i].upper is "ROW" | "RANGE" | "ROWS" | "GROUPS") && !words.contains(t[i].start) {
+            cp_frame_operand(t, i, dialect, projection, groups, mut words)
+        }
+        if t[i].word("BY") { cp_clause_keys(t, i, dialect, mut words) }
+        if dialect == "vertica" && cp_vertica_temporal(t, i, projection, groups) {
+            words.insert(t[i].start, .Keyword)
+            continue
+        }
+        if t[i].word("INTERVAL") {
+            cp_interval_expression(t, i, dialect, projection, mut words)
+            if !projection && !groups.is_empty() && cp_argument_call(t, groups[groups.len() - 1].open, dialect, words) {
+                cp_interval_argument(t, i, dialect, mut words)
+            }
+        }
+        if (t[i].upper is "GROUPS" | "EXCLUDE" | "INTERVAL") &&
+            (dialect_family(dialect) == "postgres" || (dialect is "duckdb" | "redshift")) {
+            cp_pg_frame(t, i, mut words)
+        }
+        if t[i].word("UNKNOWN") && i > 0 && val_at(t, i + 1) != "(" {
+            let predicate = t[i - 1].word("IS") || (i >= 2 && t[i - 1].word("NOT") && t[i - 2].word("IS"))
+            if dialect == "exasol" || (predicate && (dialect_family(dialect) == "postgres" ||
+                (dialect is "duckdb" | "redshift"))) { words.insert(t[i].start, .Literal) }
+            else if predicate && dialect == "sqlite" { words.insert(t[i].start, .Identifier) }
+        }
+        if cp_dialect_keyword(t, i, dialect) {
+            words.insert(t[i].start, .Keyword)
+        } else if !words.contains(t[i].start) && cp_bare_function(t[i].upper, dialect) &&
+            (i == 0 || !(t[i - 1].upper is "AS" | "FROM" | "JOIN" | "TABLE" | "VIEW" | "INTO") ||
+                (dialect != "generic" && (t[i - 1].upper is "FROM" | "JOIN"))) &&
+            (i + 1 == t.len() || t[i + 1].text != ".") {
+            words.insert(t[i].start, .Function)
+        }
+    }
+    move words
+}

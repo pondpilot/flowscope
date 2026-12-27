@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "generic INSERT distinguishes branches from ordinary target names" {
+    for (sql, expected) in [
+        ("INSERT FIRST WHEN n > 1 THEN INTO a ELSE INTO b SELECT n FROM src", ["a", "b", "src"]),
+        ("INSERT ALL INTO a(n) VALUES (id) INTO b SELECT id FROM src", ["a", "b", "src"]),
+        ("INSERT ALL WHEN n = 1 THEN INTO a WHEN n = 2 THEN INTO b SELECT n FROM src", ["a", "b", "src"]),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "generic")?
+        assert extract_tables(parsed) == expected
+        let ctx = dml_test_context("generic", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains("a") && ctx.tracker.produced.contains("b")
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+    }
+    for name in ["first", "all", "when"] {
+        let parsed = parse_sql_with_dialect("INSERT INTO $name SELECT n FROM src", "generic")?
+        assert extract_tables(parsed) == [name.clone(), "src"]
+    }
+    for sql in [
+        "INSERT FIRST WHEN n THEN SELECT n FROM src",
+        "INSERT ALL INTO a VALUES (n) INTO b",
+        "INSERT INTO FIRST WHEN n THEN INTO a SELECT n FROM src",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "generic")).is_err()
+    }
+    assert (try parse_sql_with_dialect("INSERT FIRST WHEN n THEN INTO a SELECT n FROM src", "postgres")).is_err()
+}
+
+test "generic INSERT REPLACE WHERE separates the target predicate from the source" {
+    for sql in [
+        "INSERT INTO TABLE dst REPLACE WHERE id > 0 SELECT id FROM src",
+        "INSERT INTO dst (id) REPLACE WHERE id IN (1, 2) SELECT id FROM src",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "generic")?
+        assert extract_tables(parsed) == ["dst", "src"]
+        let ctx = dml_test_context("generic", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "dst")))
+    }
+    for sql in [
+        "INSERT INTO dst REPLACE WHERE id = 1",
+        "INSERT INTO dst REPLACE WHERE SELECT id FROM src",
+        "INSERT INTO dst REPLACE ON id SELECT id FROM src",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "generic")).is_err()
+    }
+    assert (try parse_sql_with_dialect("INSERT INTO dst REPLACE WHERE id > 0 SELECT id FROM src", "postgres")).is_err()
+}
+
+test "generic DELETE resolves the target in the joined source" {
+    let sql = "DELETE d FROM dst AS d INNER JOIN src AS s ON d.id = s.id WHERE s.done"
+    let parsed = parse_sql_with_dialect(sql, "generic")?
+    assert extract_tables(parsed) == ["dst", "src"]
+    let ctx = dml_test_context("generic", .None)
+    analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("dst") && !ctx.tracker.produced.contains("d")
+    assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "dst")))
+    let cte = "WITH pending AS (SELECT id FROM work) DELETE d FROM dst AS d JOIN pending p ON p.id=d.id"
+    assert extract_tables(parse_sql_with_dialect(cte, "generic")?) == ["dst", "pending"]
+    let graph = analyze_at(AnalyzeRequest { sql: cte, dialect: "generic" }, 0)
+    let pending = scoped_id("cte", 0, "pending")
+    assert graph.edges.any { e => e.source == node_id("table", "work") && e.target == pending }
+    assert graph.edges.any { e => e.source == pending && e.target == node_id("table", "dst") }
+    assert !graph.nodes.any { n => n.node_type == "table" && (n.label is "d" | "p" | "pending") }
+    assert extract_tables(parse_sql_with_dialect("DELETE db.dst WHERE id = 1", "generic")?) == ["db.dst"]
+    for bad in [
+        "DELETE d FROM", "DELETE d FROM WHERE id=1", "DELETE d FROM dst JOIN src ON",
+        "DELETE FROM FROM dst", "DELETE FROM WHERE", "DELETE WHERE FROM dst",
+    ] {
+        assert (try parse_sql_with_dialect(bad, "generic")).is_err()
+    }
+    assert (try parse_sql_with_dialect(sql, "sqlite")).is_err()
+}
+
+test "generic joined DELETE retains physical names and gives explicit aliases precedence" {
+    assert extract_tables(parse_sql("DELETE t FROM t")?) == ["t"]
+    for (sql, expected, target) in [
+        ("DELETE t FROM db.t INNER JOIN u ON t.id = u.id", ["db.t", "u"], "db.t"),
+        ("DELETE c.db.t FROM c.db.t AS t JOIN u ON t.id = u.id", ["c.db.t", "u"], "c.db.t"),
+        ("DELETE t FROM db.t JOIN u AS t ON db.t.id = t.id", ["db.t", "u"], "u"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "generic")?
+        assert extract_tables(parsed) == expected
+        let ctx = dml_test_context("generic", .None)
+        analyze_dml(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.contains(target)
+        assert ctx.nodes.len() == expected.len()
+    }
+}

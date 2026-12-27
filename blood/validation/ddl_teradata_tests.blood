@@ -1,0 +1,35 @@
+namespace flowscope
+
+test "Teradata table attributes and storage options bind to their column definitions" {
+    check_utility("CREATE VOLATILE MULTISET TABLE t, NO FALLBACK, CHECKSUM=DEFAULT, DATABLOCKSIZE=12 KBYTES (a INT COMPRESS (1,2), d DATE FORMAT 'YYYY-MM-DD') PRIMARY INDEX ix (a) ON COMMIT DELETE ROWS", "teradata")?
+    check_utility("CREATE GLOBAL TEMPORARY SET TABLE t, BLOCKCOMPRESSION=AUTOTEMP(x INT) (c CHAR(8) CHARACTER SET LATIN NOT CASESPECIFIC) NO PRIMARY INDEX", "teradata")?
+    check_val_error("CREATE TABLE t, CHECKSUM=NEVER (id INT)", "teradata", "DEFAULT, found: NEVER")
+    check_val_error("CREATE TABLE t, BLOCKCOMPRESSION=FAST (id INT)", "teradata", "block compression mode, found: FAST")
+    check_val_error("CREATE TABLE t, JOURNAL, (a INT)", "teradata", "Teradata table attribute, found: (")
+    check_val_error("CREATE TABLE t (a INT COMPRESS (1,))", "teradata", "an expression, found: )")
+    check_val_error("CREATE TABLE t (a INT FORMAT 1)", "teradata", "string literal, found: 1")
+    check_val_error("CREATE TABLE t (a INT) ON COMMIT DROP", "teradata", "DELETE ROWS or PRESERVE ROWS, found: DROP")
+}
+
+test "Teradata partition bounds and indexes validate operands and separators" {
+    check_utility("CREATE SET TABLE t (a INT, b INT) UNIQUE PRIMARY INDEX (a) PARTITION BY RANGE_N(b BETWEEN *, 1 AND 20 EACH 3, NO RANGE OR UNKNOWN) INDEX ix ALL (b)", "teradata")?
+    check_utility("CREATE TABLE t (a INT) PARTITION BY CASE_N(a < 0, a = 0, NO CASE, UNKNOWN)", "teradata")?
+    check_val_error("CREATE TABLE t (x INT) PARTITION BY RANGE_N(x BETWEEN 1 AND )", "teradata", "an expression, found: )")
+    check_val_error("CREATE TABLE t (x INT) PARTITION BY RANGE_N(x BETWEEN 1 AND 10, NO RANGE OR )", "teradata", "UNKNOWN, found: )")
+    check_val_error("CREATE TABLE t (x INT) PARTITION BY CASE_N(x < 0,)", "teradata", "an expression, found: )")
+    check_val_error("CREATE TABLE t (x INT) PRIMARY INDEX (x),", "teradata", "Teradata index or partition, found: EOF")
+    check_val_error("CREATE TABLE t (x INT) NO PRIMARY INDEX PRIMARY INDEX (x)", "teradata", "secondary index, found: INDEX")
+}
+
+test "Teradata table copies and query-backed tables have different classifications" {
+    let query = "CREATE MULTISET VOLATILE TABLE t AS (SELECT a FROM s) WITH NO DATA AND STATS PRIMARY INDEX (a) ON COMMIT PRESERVE ROWS"
+    check_utility(query, "teradata")?
+    assert val_statement_type(lex(query, "teradata"), "teradata") == "CREATE_TABLE_AS"
+    let copy = "CREATE TABLE t AS db.s WITH DATA AND NO STATISTICS"
+    check_utility(copy, "teradata")?
+    assert val_statement_type(lex(copy, "teradata"), "teradata") == "CREATE_TABLE"
+    check_utility("REPLACE VIEW v (a) AS LOCKING TABLE t FOR READ SELECT id FROM t", "teradata")?
+    check_val_error("CREATE TABLE t AS db.s WITH NO DATA AND NO", "teradata", "STATISTICS, found: EOF")
+    check_val_error("CREATE TABLE t AS db.s", "teradata", "WITH [NO] DATA, found: EOF")
+    check_val_error("CREATE VIEW v AS LOCKING ROW FOR SELECT id FROM t", "teradata", "lock mode, found: SELECT")
+}

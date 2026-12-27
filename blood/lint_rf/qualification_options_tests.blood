@@ -1,0 +1,99 @@
+namespace flowscope
+
+test "RF03 considers the first set operand and all available qualification targets" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let u = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let code = "LINT_RF_003"
+    for sql in [
+        "SELECT x FROM a UNION ALL SELECT y FROM b",
+        "SELECT x FROM a INTERSECT (SELECT y FROM b)",
+        "(SELECT x FROM a) EXCEPT (SELECT y FROM b)",
+        "WITH q AS (SELECT x FROM a UNION ALL SELECT y FROM b) SELECT * FROM q",
+        "SELECT x FROM a UNION SELECT 1 UNION SELECT z FROM c",
+    ] {
+        let issues = rf_test(sql, "ansi", q)?
+        assert rf_test_count(issues, code) == 1
+        let start = sql.find("x FROM")?
+        assert issues.any { issue => issue.code == code && issue.span == .Some(Span { start, end: start + 1 }) }
+        assert rf_test_fix(sql, issues, code) == sql
+    }
+    for sql in ["SELECT x FROM a UNION SELECT 1", "SELECT x FROM a UNION SELECT * FROM (SELECT 1)"] {
+        assert rf_test_fix(sql, rf_test(sql, "ansi", q)?, code) == sql.replace("x FROM", "a.x FROM")
+    }
+    let later = "SELECT 1 UNION SELECT x FROM t"
+    assert rf_test_count(rf_test(later, "ansi", q)?, code) == 0
+    let qualified = "SELECT a.x FROM a UNION ALL SELECT b.y FROM b"
+    assert rf_test_count(rf_test(qualified, "ansi", u)?, code) == 0
+    let unknown = qualified.replace("b.y", "other.y")
+    assert rf_test_count(rf_test(unknown, "ansi", q)?, "LINT_RF_001") == 1
+}
+
+test "RF03 needs an actual named source before it can request qualifications" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for (dialect, source) in [
+        ("postgres", "public.generate_series(1,2)"),
+        ("clickhouse", "numbers(10)"),
+        ("duckdb", "read_parquet('data.parquet')"),
+        ("sparksql", "JSON.`path/records.json`"),
+        ("databricks", r"${catalog}.${schema}.${table}"),
+        ("mssql", "OPENXML(@h,'/root/item')"),
+    ] {
+        let sql = "SELECT id FROM $source"
+        assert rf_test_count(rf_test(sql, dialect, q)?, code) == 0
+        let alias = "$sql AS x"
+        assert rf_test_fix(alias, rf_test(alias, dialect, q)?, code) == "SELECT x.id FROM $source AS x"
+    }
+    for dialect in ["sparksql", "databricks"] {
+        let bare = "SELECT id FROM VALUES (1), (2) AS x(id)"
+        assert rf_test_count(rf_test(bare, dialect, q)?, code) == 0
+        let grouped = "SELECT id FROM (VALUES (1), (2)) AS x(id)"
+        assert rf_test_fix(grouped, rf_test(grouped, dialect, q)?, code) == grouped.replace(" id ", " x.id ")
+    }
+}
+
+test "RF03 does not copy a temporary or reserved name into an expression" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for (dialect, source) in [("mssql", "#orders"), ("mssql", "##orders"), ("redshift", "my_schema.case")] {
+        let sql = "SELECT id FROM $source"
+        let issues = rf_test(sql, dialect, q)?
+        assert rf_test_count(issues, "LINT_RF_003") == 1
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+        let alias = "$sql AS x"
+        assert rf_test_fix(alias, rf_test(alias, dialect, q)?, "LINT_RF_003") == alias.replace(" id ", " x.id ")
+    }
+}
+
+test "RF03 visits query inputs outside the output stream and the physical table layout" {
+    let options = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for kind in ["TABLE", "PROJECTION"] {
+        let sql = "CREATE $kind dst AS SELECT id FROM src ORDER BY id SEGMENTED BY HASH(id) ALL NODES"
+        let refs = rf_test(sql, "vertica", options)?
+        assert rf_test_count(refs, code) == 1
+        assert rf_test_fix(sql, refs, code) == sql.replace("SELECT id", "SELECT src.id")
+        let qualified = "CREATE $kind dst AS SELECT * FROM src AS s ORDER BY s.id"
+        let unused = al_test(qualified, "vertica", "LINT_AL_005")
+        assert unused.len() == 1 && unused[0].autofix.is_none()
+    }
+    let normal = "SELECT * FROM src ORDER BY id"
+    assert rf_test_fix(normal, rf_test(normal, "vertica", options)?, code) == "SELECT * FROM src ORDER BY src.id"
+    let query = "SELECT * FROM t PREWHERE x = 1 WHERE y = 2"
+    assert rf_test_fix(query, rf_test(query, "clickhouse", options)?, code) == query.replace("WHERE y", "WHERE t.y")
+    let oracle = "SELECT id, LEVEL, ROWNUM FROM t WHERE ROWNUM < 2"
+    assert rf_test_fix(oracle, rf_test(oracle, "oracle", options)?, code) == oracle.replace("SELECT id", "SELECT t.id")
+    let input = "SELECT TRANSFORM(name, age) USING 'cat' AS (id INT, label STRING) FROM person"
+    let refs = rf_test(input, "sparksql", r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#)?
+    assert rf_test_count(refs, code) == 0 && rf_test_count(refs, "LINT_RF_006") == 7
+}
+
+test "BigQuery pipes keep joined inputs and output labels separate from nested queries" {
+    let options = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "FROM a |> JOIN (SELECT x FROM b) AS v ON a.x=v.x |> SELECT a.x, v.x"
+    let refs = rf_test(sql, "bigquery", options)?
+    assert rf_test_count(refs, "LINT_RF_001") == 1
+    assert rf_test_count(refs, "LINT_RF_003") == 1
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("SELECT x", "SELECT b.x")
+    let remove = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    assert rf_test_count(rf_test(sql, "bigquery", remove)?, "LINT_RF_003") == 0
+}

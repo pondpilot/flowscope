@@ -1,0 +1,119 @@
+namespace flowscope
+
+test "BigQuery TABLE query heads visit the source in standalone, scalar, grouped, and piped forms" {
+    for sql in [
+        "TABLE src", "(TABLE src)", "SELECT * FROM (TABLE src)", "SELECT * FROM (TABLE src) AS q",
+        "TABLE src |> SELECT a, b", "(TABLE src) |> SELECT a, b", "SELECT * FROM (TABLE src |> SELECT a, b) q",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a","b"]
+        assert ctx.tracker.consumed.map { read => read.canonical.clone() } == ["src"]
+        assert ctx.issues.is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: sql.clone(),
+            schema: .Some(rel_alias_schema()) }, 0)
+        assert !result.summary.has_errors && result.nodes.any { n => n.qualified_name == .Some("src") }
+    }
+    let names = "TABLE ds.src UNION ALL TABLE logs.t"
+    assert extract_tables(parse_sql_with_dialect(names, "bigquery")?) == ["ds.src","logs.t"]
+    let pipe = "TABLE ds.src |> JOIN logs.t AS t ON src.id = t.id |> SELECT t.amount"
+    assert extract_tables(parse_sql_with_dialect(pipe, "bigquery")?) == ["ds.src","logs.t"]
+    let path = "TABLE ds.src |> CROSS JOIN src.items AS item |> CROSS JOIN item.children AS child"
+    assert extract_tables(parse_sql_with_dialect(path, "bigquery")?) == ["ds.src"]
+    let correlated = query_test_context("bigquery")
+    let _ = query_test_sql(mut correlated, path)
+    assert correlated.tracker.consumed.map { c => c.canonical.clone() } == ["ds.src"]
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, pipe)
+    assert query_source_flow(ctx, "logs.t", "amount", "amount")
+    let cte = "WITH q AS (TABLE src) TABLE q"
+    assert extract_tables(parse_sql_with_dialect(cte, "bigquery")?) == ["q"]
+    let seeded = rel_alias_context("bigquery")
+    let cols = query_test_sql(mut seeded, cte)
+    assert cols.len() == 2 && seeded.tracker.consumed.map { read => read.canonical.clone() } == ["src"]
+}
+
+test "BigQuery TABLE in FROM can be a relation or function and a scalar query retains its own graph" {
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM TABLE src", "bigquery")?) == ["TABLE"]
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM TABLE(src)", "bigquery")?).is_empty()
+    for input in ["TABLE src", "FROM src", "FROM src |> SELECT a"] {
+        let sql = "SELECT ($input) AS scalar_value"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?).is_empty()
+        let ctx = rel_alias_context("bigquery")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && ctx.tracker.consumed.map { read => read.canonical.clone() } == ["src"]
+        assert ctx.nodes.any { n => n.node_type == "column" && n.label == "a" &&
+            ctx.edge_ids.contains(edge_id(n.id, cols[0].node_id)) }
+    }
+}
+
+test "BigQuery TABLE unwraps grouped queries and nested calls without publishing partition or order keys" {
+    for source in [
+        "(src PARTITION BY a ORDER BY b)", "((SELECT * FROM src))", "((TABLE src) ORDER BY a)",
+        "d.f(TABLE src)", "(d.f(TABLE src) PARTITION BY a ORDER BY b)",
+        "d.outer_fn(TABLE d.inner_fn(TABLE src))",
+    ] {
+        for sql in ["TABLE $source", "SELECT * FROM d.f(TABLE $source)", "TABLE $source |> SELECT *"] {
+            let parsed = parse_sql_with_dialect(sql, "bigquery")?
+            assert extract_tables(parsed) == ["src"]
+            let ctx = rel_alias_context("bigquery")
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+            assert fields.map { c => c.name.clone() } == ["a", "b"]
+            assert ctx.issues.is_empty()
+        }
+        let insert = "INSERT INTO dst TABLE $source"
+        assert extract_tables(parse_sql_with_dialect(insert, "bigquery")?) == ["dst","src"]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, insert, "INSERT")
+        assert ctx.tracker.produced.contains("dst") && ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+    }
+    for sql in ["TABLE f(1)", "SELECT * FROM f(TABLE g(1))", "SELECT * FROM f(table + 1, model)"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?).is_empty()
+        let ctx = query_test_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+}
+
+test "BigQuery CALL and TVF inputs preserve source order and omit resource declarations" {
+    let args = "MODEL d.m, TABLE my-project.ds.t, (SELECT max(x) FROM bounds), CONNECTION d.conn, TABLE d.g(TABLE u, TABLE v), input => TABLE (w PARTITION BY id ORDER BY x)"
+    for sql in ["CALL d.proc($args)", "SELECT * FROM d.f($args)", "TABLE d.f($args)"] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        let expected = ["my-project.ds.t", "bounds", "u", "v", "w"]
+        assert extract_tables(parsed) == expected
+        let ctx = query_test_context("bigquery")
+        if parsed[0].kind == "CALL" { dml_test_sql(mut ctx, sql, "CALL") }
+        else { let _ = query_test_sql(mut ctx, sql) }
+        assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.map { c => c.canonical.clone() } == expected
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: sql.clone() }, 0)
+        // The summary counts the scalar subquery's derived relation too.
+        assert !result.summary.has_errors && result.summary.table_count == 6
+        let physical = result.nodes.filter { n => n.node_type == "table" }
+        assert physical.map { n => n.qualified_name.clone() ?? "" } == expected
+        assert result.nodes.filter { n => n.node_type == "cte" }.len() == 1
+    }
+    for sql in ["CALL d.p(1)", "CALL d.p(MODEL d.model, CONNECTION d.conn)", "CALL d.p(TABLE no_rows(1))"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+}
+
+test "BigQuery pipe CALL distinguishes the current input from extra relation arguments" {
+    for call in ["ds.f(TABLE extra, INPUT TABLE) AS q", "IF(TABLE extra) AS q",
+        "f(x => TABLE (extra ORDER BY k)) AS q PARTITION BY k ORDER BY ts",
+        "f(TABLE ((SELECT * FROM extra))) AS q"] {
+        let sql = "FROM src |> CALL $call |> SELECT q.id"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src", "extra"]
+        let ctx = query_test_context("bigquery")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && cols[0].name == "id"
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src", "extra"]
+        assert ctx.tracker.produced.is_empty() && ctx.scopes.is_empty()
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("extra.id") || n.qualified_name == .Some("q.id") }
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+    }
+}

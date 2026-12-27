@@ -1,0 +1,203 @@
+namespace flowscope
+
+priv struct RfQuoteEdit {
+    priv span: Span
+    priv original: str
+    priv replacement: str
+    priv unquote: bool
+    priv table_alias: bool
+}
+
+// RF06 checks whether the dialect's lint grammar reads the name as
+// a number. Native token boundaries are checked separately before an
+// edit, since the two grammars can disagree about the same spelling.
+priv fn rf_number_like(name: str, dialect: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_digit(name.byte(0)) { return false }
+    let separators = dialect is "redshift" | "sqlite"
+    let digits = lex_digits(name, 0, 10, separators)
+    if digits == name.len() { return true }
+    let marker = name.byte(digits)
+    if digits == 1 && name.starts_with("0") && name.len() > 2 {
+        if dialect_family(dialect) == "mysql" && (marker is 'x' | 'b') {
+            return lex_digits(name, 2, if marker == 'x' { 16 } else { 2 }, false) == name.len()
+        }
+        if dialect == "sqlite" && (marker is 'x' | 'X') {
+            return lex_digits(name, 2, 16, true) == name.len()
+        }
+    }
+    let stop = if marker is 'e' | 'E' { lex_exponent(name, digits, dialect == "sqlite") } else { digits }
+    if stop == name.len() { return true }
+    if dialect_family(dialect) != "databricks" && dialect != "flink" { return false }
+    let suffix = name[stop..]
+    (suffix is "d" | "D" | "f" | "F" | "bd" | "BD") ||
+        stop == digits && (suffix is "l" | "L" | "s" | "S" | "y" | "Y")
+}
+
+priv fn rf_naked_name(name: str, dialect: str) -> bool {
+    if name.is_empty() || rf_number_like(name, dialect) { return false }
+    let family = dialect_family(dialect)
+    let first = name.byte(0)
+    if std.text.is_ascii_digit(first) &&
+        (family is "bigquery" | "clickhouse" | "duckdb" | "postgres" | "mssql" | "snowflake" | "vertica") {
+        return false
+    }
+    let letter = false
+    for (i, ch) in name.char_indices() {
+        if ch < 128 && std.text.is_ascii_alpha(ch.to_u8()) {
+            letter = true
+        } else if ch >= 128 {
+            if !(family is "duckdb" | "postgres" | "mssql" | "oracle" | "vertica") ||
+                !(std.text.is_alphabetic(ch) || (i > 0 && std.text.is_alphanumeric(ch))) { return false }
+            letter = true
+        } else if std.text.is_ascii_digit(ch.to_u8()) {
+            continue
+        } else if ch == '_' {
+            if (family is "bigquery" | "clickhouse" | "duckdb" | "mssql" | "postgres" | "redshift" | "snowflake" | "vertica") ||
+                dialect == "athena" { letter = true }
+        } else if ch == '$' && (family is "mysql" | "duckdb" | "postgres" | "mssql" | "oracle" |
+            "redshift" | "snowflake" | "vertica") {
+            if family == "mysql" { letter = true } else if i == 0 { return false }
+        } else if ch == '#' && (family == "db2" || (family == "redshift" && i == 0)) {
+            if family == "db2" { letter = true }
+        } else if i > 0 && ((ch == '#' && (family is "oracle" | "mssql")) || (ch == '@' && family == "mssql")) {
+            continue
+        } else { return false }
+    }
+    letter || (family == "mysql" && name == "_")
+}
+
+priv fn rf_unnecessary(name: str, word: str, kind: RfKind, reserved: bool, rules: RfOptions) -> bool {
+    if rules.dialect == "generic" { return rf_bare(name) && !rf_quote_keyword(name) }
+    if reserved || !rf_naked_name(name, rules.dialect) { return false }
+    let mask = rf_keyword_mask(RF_FUNCTION_SYNTAX, word)
+    if (mask & rules.dialect_bit) != 0 ||
+        (kind == .TypeOrFunction && (mask & (rules.dialect_bit << 32)) != 0) { return false }
+    !rules.case_sensitive || (rules.dialect is "duckdb" | "sparksql") ||
+        al_rf_identifier_key(name, false, rules.dialect) == name
+}
+
+priv fn rf_quote_candidate(
+    token: Token, name: str, word: str, kind: RfKind, quoted: bool,
+    reserved: bool, keyword: bool, rules: RfOptions, mut out: RfFindings
+) {
+    // A string-delimited receiver can also denote a literal. It cannot
+    // be unquoted safely, even if the rule applies only to its alias.
+    if kind == .LiteralName && al_rf_string_name(token, rules.dialect) {
+        let _ = out.literal_names.insert(al_rf_identifier_key(name, true, rules.dialect))
+    }
+    if !rf_applies(rules.quoting, kind, quoted, name) || kind == .Account { return }
+    let replacement = ""
+    let remove = false
+    if rules.prefer_keywords && keyword {
+        if rules.dialect == "sqlite" {
+            let mark = if rules.backticks { "`" } else { "\"" }
+            replacement = "$mark$name$mark"
+            if token.text == replacement { return }
+        } else if quoted { return }
+    } else if rules.prefer_quoted {
+        if quoted || (word is "QUOTED_IDENTIFIER" | "NAKED_IDENTIFIER") { return }
+    } else {
+        if !quoted || !rf_unnecessary(name, word, kind, reserved, rules) { return }
+        let literal = kind == .LiteralName
+        if !literal && token.kind == "string" && !(kind is .OptionKey | .Property) {
+            // Quotation marks used for a string-valued alias do not
+            // identify names elsewhere, e.g. a JSON key or path.
+            if !(kind is .ColumnAlias | .TableAlias) { return }
+            if token.text.starts_with("'") && (dialect_family(rules.dialect) is "postgres" | "redshift") { return }
+        }
+        // A string in an identifier slot can still require delimiters,
+        // e.g. Snowflake IDENTIFIER('T') or an HTTP header value.
+        // A simple Spark path still needs its delimiters to distinguish
+        // a file scan from a schema-qualified table.
+        if !literal && kind != .File { replacement = name.clone() }
+        remove = true
+    }
+    out.quoting.push(token.span())
+    if rules.dialect != "generic" {
+        let message = if remove { "Unnecessary quoted identifier ${token.text}." }
+            else if quoted { "Wrong quoted keyword identifier style ${token.text}." }
+            else if keyword && rules.prefer_keywords { "Missing quoted keyword identifier $name." }
+            else { "Missing quoted identifier $name." }
+        out.quote_messages.insert(token.start, move message)
+    }
+    if !replacement.is_empty() {
+        out.quote_edits.push(RfQuoteEdit {
+            span: token.span(), original: token.text.clone(), replacement, unquote: remove, table_alias: kind == .TableAlias,
+        })
+    }
+}
+
+priv fn rf_touches_word(ch: std.text.Char, dialect: str) -> bool {
+    std.text.is_alphanumeric(ch) || ch == '_' || ch == '$' ||
+        (ch == '#' && (dialect is "db2" | "mssql" | "oracle" | "redshift")) ||
+        (ch == '@' && dialect == "mssql")
+}
+
+// Changing a quoted name to a bare one can remove the only token
+// separator between an identifier and a keyword, e.g. SELECT"x"FROM t.
+priv fn al_rf_separate(doc: LintInput, span: Span, move replacement: str) -> str {
+    let left = span.start > 0 &&
+        rf_touches_word(std.text.decode_char(doc.sql, std.text.char_start_before(doc.sql, span.start)).c, doc.dialect)
+    let right = span.end < doc.sql.len() && rf_touches_word(std.text.decode_char(doc.sql, span.end).c, doc.dialect)
+    if replacement.is_empty() { return if left && right { " " } else { "" } }
+    if left && rf_touches_word(std.text.decode_char(replacement, 0).c, doc.dialect) { replacement = " $replacement" }
+    if right && rf_touches_word(std.text.decode_char(replacement,
+        std.text.char_start_before(replacement, replacement.len())).c, doc.dialect) { replacement.push(" ") }
+    move replacement
+}
+
+// The unquoted spelling of an implicit table alias can turn into
+// syntax, e.g. DuckDB ASOF JOIN or ClickHouse FINAL. Parsing the result
+// would succeed even though the meaning of the query had changed.
+priv fn rf_alias_needs_quotes(doc: LintInput, at: u64, end: u64, name: str) -> bool {
+    if at >= end || doc.dialect == "generic" { return false }
+    if at > 0 && doc.tokens[at - 1].word("AS") &&
+        lower(al_option(doc, "LINT_AL_001", "aliasing").as_str() ?? "") != "implicit" { return false }
+    let t: Vec<Token> = [doc.tokens[at].clone()]
+    t[0].kind = "word"
+    t[0].text = name.clone()
+    t[0].upper = upper(name)
+    // The table alias boundary uses the following one or two words.
+    for i in at + 1..std.num.min(at + 3, end) { t.push(doc.tokens[i].clone()) }
+    let p = ValParser { t: t.view_of(), i: 0, dialect: doc.dialect, sql: doc.sql }
+    if (try val_alias(mut p, true)).is_err() {
+        // A valid column list following the alias extends beyond this
+        // lookahead. Only the alias boundary matters here.
+        return p.i < 2 || t[1].text != "("
+    }
+    p.i == 0
+}
+
+// Only candidates reached through a syntactic identifier position can
+// produce edits. Comments, string contents and adjacent recovered
+// statements never become candidates through a whole-statement rescan.
+priv fn rf_quote_edits(
+    doc: LintInput, start: u64, end: u64, move planned: Vec<RfQuoteEdit>, literal_names: Set<str>
+) -> Vec<IssuePatchEdit> {
+    planned.sort_by { a, b => a.span.start.cmp(b.span.start) }
+    let edits: Vec<IssuePatchEdit> = []
+    let cursor: u64 = 0
+    let at = start
+    for entry in move planned {
+        let span = entry.span
+        if span.start < cursor || span.end > doc.sql.len() || !doc.sql.is_char_boundary(span.start) ||
+            !doc.sql.is_char_boundary(span.end) || doc.sql[span.start..span.end] != entry.original ||
+            !lint_is_literal(doc, span) { continue }
+        let replacement = entry.replacement
+        if entry.unquote && entry.table_alias {
+            at = lint_seek(doc.tokens, span.start, at)
+            if rf_alias_needs_quotes(doc, at, end, replacement) { continue }
+            // Unquoting only the declaration can strand a reference
+            // whose string delimiter preserved different case folding.
+            if !literal_names.is_empty() && at < end && al_rf_string_name(doc.tokens[at], doc.dialect) &&
+                literal_names.contains(al_prefix(doc.tokens[at], "dialect", doc.dialect)) { continue }
+        }
+        if entry.unquote {
+            if lex_split_number(replacement, doc.dialect) { continue }
+            replacement = al_rf_separate(doc, span, move replacement)
+        }
+        cursor = span.end
+        edits.push(IssuePatchEdit { span, replacement })
+    }
+    move edits
+}

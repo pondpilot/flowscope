@@ -1,0 +1,72 @@
+namespace flowscope
+
+priv fn lt_column_path_operator(op: str, dialect: str) -> bool {
+    (op is "->" | "->>") && (dialect is "sqlite" | "mysql" | "mariadb")
+}
+
+// The arrow introducing a policy body is distinct from a lambda arrow
+// in the expression. A masking policy's return type can have arguments.
+priv fn lt_snow_assigner(t: [Token], i: u64) -> bool {
+    if i < 2 || i >= t.len() || t[i].text != "->" || t[i].depth != 0 ||
+        !(t[0].upper is "CREATE" | "ALTER") { return false }
+    if t[i - 1].word("BODY") && t[i - 2].word("SET") { return true }
+    let end = if t[i - 1].text == ")" { lt_group_start(t, i - 1) } else { i }
+    end >= 2 && end <= i && t[end - 2].word("RETURNS")
+}
+
+// In DuckDB and Trino an arrow in a plain expression is a binary
+// operator. A parameter list in a delimited argument list (or DuckDB
+// COLUMNS) instead belongs to the lambda production.
+priv fn lt_lambda_arrow(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || t[i].text != "->" { return false }
+    if dialect == "clickhouse" { return true }
+    if t[i].depth == 0 { return false }
+    if dialect == "snowflake" { return true }
+    if !(dialect is "duckdb" | "trino") { return false }
+    let start = if t[i - 1].text == ")" { lt_group_start(t, i - 1) } else { i - 1 }
+    if start == 0 || start >= i || val_identifier_lambda_arrow(t, start) != i { return false }
+    if t[start - 1].text == "," { return true }
+    if start < 2 || t[start - 1].text != "(" || !t[start - 2].ident() { return false }
+    if dialect == "duckdb" && t[start - 2].word("COLUMNS") { return true }
+    for j in i + 1..t.len() {
+        if t[j].depth < t[i].depth { break }
+        if t[j].depth == t[i].depth && t[j].text == "," { return true }
+    }
+    false
+}
+
+priv fn lt_split_comparison(a: Token, b: Token, dialect: str) -> bool {
+    if dialect == "teradata" && b.text == "=" && (a.upper is "^" | "NOT") { return true }
+    (a.text is "<" | ">" | "!") && !val_split_comparison(a.text, b.text, dialect).is_empty()
+}
+
+priv fn lt_mysql_boolean(op: str, dialect: str) -> bool {
+    (op is "&&" | "||") && (dialect is "mysql" | "mariadb" | "doris")
+}
+
+// A word following a qualifier, AS or a clause head is a possible
+// identifier. An infix operator needs an operand on each side.
+priv fn lt_infix_word(t: [Token], i: u64) -> bool {
+    i > 0 && i + 1 < t.len() && !lt_operand_position(t, i) &&
+        !(t[i - 1].upper is "AS" | "." | ":" | "TABLE" | "VIEW" | "INTO") &&
+        !(t[i + 1].upper is "," | ")" | "." | "AS" | "JOIN" | "ON" | "THEN" | "ELSE" | "END") &&
+        !lt_target_boundary(t[i + 1])
+}
+
+priv fn lt_comparison_word(t: [Token], i: u64, dialect: str) -> bool {
+    dialect == "teradata" && (t[i].upper is "EQ" | "NE" | "GT" | "GE" | "LT" | "LE" | "OVERLAPS") &&
+        lt_infix_word(t, i)
+}
+
+priv fn lt_binary_word(t: [Token], i: u64, dialect: str) -> bool {
+    match t[i].upper {
+        "MOD" | "DIV" | "XOR" if dialect is "mysql" | "mariadb" | "doris" => lt_infix_word(t, i),
+        "MOD" if dialect == "oracle" => lt_infix_word(t, i),
+        "DIV" if dialect is "databricks" | "sparksql" => lt_infix_word(t, i),
+        _ => false,
+    }
+}
+
+priv fn lt_keyword_binary(word: str, dialect: str) -> bool {
+    (dialect is "mysql" | "mariadb" | "doris") && (word is "MOD" | "DIV")
+}

@@ -1,0 +1,61 @@
+namespace flowscope
+
+priv struct DmlQueue {
+    priv source: Span
+    priv fields: Option<Span>
+    priv into: Option<Span>
+    priv top: Option<Span>
+}
+
+// WAITFOR can also wait for a clock time. Only its parenthesized form
+// has a queue. Neither the timeout nor the conversation handle is a table.
+priv fn dml_mssql_queue_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<DmlQueue> {
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect, sql: "" }
+    if val_take(mut p, "WAITFOR") && !val_take(mut p, "(") { return .None }
+    let .Ok((source, fields, variable, top)) = try val_mssql_queue(mut p) else { return .None }
+    let into: Option<Span> = if variable is .Some(i) { .Some(Span { start: i, end: i + 1 }) } else { .None }
+    .Some(DmlQueue { source, fields, into, top })
+}
+
+// Service Broker defines the same ordered columns on every queue. The
+// fields are real inputs, including when RECEIVE expands a qualified star.
+priv fn dml_mssql_queue_fields() -> Vec<RelField> {
+    let fields: Vec<RelField> = []
+    for (name, kind) in [
+        ("status", "TINYINT"), ("priority", "TINYINT"), ("queuing_order", "BIGINT"),
+        ("conversation_group_id", "UNIQUEIDENTIFIER"), ("conversation_handle", "UNIQUEIDENTIFIER"),
+        ("message_sequence_number", "BIGINT"), ("service_name", "NVARCHAR(128)"), ("service_id", "INT"),
+        ("service_contract_name", "NVARCHAR(128)"), ("service_contract_id", "INT"),
+        ("message_type_name", "NVARCHAR(128)"), ("message_type_id", "INT"),
+        ("validation", "NCHAR(2)"), ("message_body", "VARBINARY(MAX)"),
+    ] {
+        fields.push(RelField { name: name.clone(), source: .Some(name.clone()), data_type: .Some(kind.clone()) })
+    }
+    move fields
+}
+
+priv fn dml_mssql_queue(mut ctx: Context, t: Vec<Token>) {
+    let .Some(queue) = dml_mssql_queue_ranges(t, 0, t.len(), ctx.reg.dialect) else { return }
+    let source = queue.source
+    let raw = rel_table_name(t, source.start, source.end, ctx.reg.dialect)
+    let occurrence: Option<RelOccurrence> = .Some(rel_path_occurrence(t, source.start, source.end))
+    let .Some(relation) = rel_regular(mut ctx, t, raw, .None, occurrence) else { return }
+    let .Some(fields) = queue.fields else {
+        // GET CONVERSATION GROUP locks the group and returns its handle.
+        rel_source_span(mut ctx, t, raw, relation.id, occurrence)
+        return
+    }
+    let sink: Option<str> = if queue.into is .Some(into) { dml_write_target(mut ctx, t, into) }
+        else { .Some(query_output_sink(mut ctx)) }
+    push_scope(mut ctx)
+    if ctx.column_lineage { relation.exposed = .Some(dml_mssql_queue_fields()) }
+    rel_bind_source(mut ctx, t, raw, move relation, sink, occurrence)
+    if queue.top is .Some(top) {
+        query_clause_queries(mut ctx, t, QueryRange { start: top.start, end: top.end }, sink)
+    }
+    if ctx.column_lineage {
+        let columns = analyze_projection_grouped(mut ctx, t, fields.start, fields.end, [], sink)
+        ctx.query_columns.append_move(move columns)
+    }
+    pop_scope(mut ctx)
+}

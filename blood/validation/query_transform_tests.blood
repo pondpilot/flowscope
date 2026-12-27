@@ -1,0 +1,74 @@
+namespace flowscope
+
+test "Spark script transforms are distinct from higher-order functions" {
+    check_val_accept("SELECT TRANSFORM(zip, name) USING 'cat' AS (a, b) FROM addresses", "sparksql")
+    check_val_accept("SELECT TRANSFORM(*) USING 'cat' AS (id BIGINT, name STRING) FROM src", "sparksql")
+    check_val_accept("SELECT TRANSFORM(k) USING 'cat' FROM src WHERE k > 1", "databricks")
+    check_val_accept("SELECT TRANSFORM(xs, x -> x + 1) AS ys, id FROM t", "sparksql")
+    check_val_accept("SELECT TRANSFORM(x) RECORDWRITER 'writer' USING 'cmd' AS (id INT) RECORDREADER 'reader' FROM src", "hive")
+    check_val_error("SELECT TRANSFORM() USING 'cat' FROM t", "sparksql", "Expected: an expression")
+    check_val_error("SELECT TRANSFORM(a) USING cmd FROM t", "sparksql", "Expected: a string literal")
+    check_val_error("SELECT TRANSFORM(a) USING 'cat' AS (a INT, b) FROM t", "sparksql", "Expected: a data type")
+    check_val_error("SELECT TRANSFORM(a) USING 'cat' FROM t", "postgres", "end of statement")
+}
+
+test "Spark row formats validate both sides of the script" {
+    check_val_accept("SELECT TRANSFORM(name) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' LINES TERMINATED BY '\n' NULL DEFINED AS 'NULL' USING 'cat' AS (name STRING) ROW FORMAT DELIMITED FIELDS TERMINATED BY '@' FROM person", "sparksql")
+    check_val_accept("SELECT TRANSFORM(k) ROW FORMAT SERDE 'serde' WITH SERDEPROPERTIES ('field.delim'=',') USING 'cmd' AS (id INT) ROW FORMAT SERDE 'out' FROM src", "sparksql")
+    check_val_error("SELECT TRANSFORM(k) ROW FORMAT DELIMITED FIELDS BY ',' USING 'cmd' FROM t", "sparksql", "Expected: TERMINATED")
+    check_val_error("SELECT TRANSFORM(k) ROW FORMAT SERDE 'serde' WITH SERDEPROPERTIES ('k') USING 'cmd' FROM t", "sparksql", "Expected: =")
+    check_val_error("SELECT TRANSFORM(k) USING 'cmd' ROW FORMAT DELIMITED NULL DEFINED AS id FROM t", "sparksql", "Expected: a string literal")
+}
+
+test "Spark FROM queries accept multiple SELECT, MAP and REDUCE bodies" {
+    for sql in [
+        "FROM src SELECT * SELECT *",
+        "DESCRIBE SELECT * FROM (FROM desc_temp2 SELECT * SELECT *)",
+        "FROM t SELECT ALL SELECT 1",
+        "FROM t SELECT a AS x ORDER BY x LIMIT 1 SELECT b AS y",
+        "FROM t SELECT x WHERE k SELECT y WHERE v",
+        "FROM t MAP t.*, t.x USING 'cat' AS (k,v)",
+        "FROM t MAP t.*, t.x USING 'cat' AS k,v REDUCE t.x USING 'cat' AS v",
+        "FROM t AS map SELECT map.id",
+        "SELECT TRANSFORM(t.* EXCEPT (a)) USING 'cat' AS (k,v) FROM src t",
+        "SELECT k FROM (MAP s.x USING 'cat' AS k FROM src s) q",
+        "SELECT (MAP a USING 'cat' FROM src)",
+        "SELECT x FROM t WHERE x IN (REDUCE y USING 'cmd' FROM u)",
+        "WITH q (REDUCE s.x USING 'cat' AS k FROM src s) SELECT k FROM q",
+        "SELECT map(1,2), array(map(1,2)) FROM t map JOIN u USING(k)",
+    ] { check_val_accept(sql, "sparksql") }
+    for sql in ["MAP s.x USING 'cat' AS x FROM src s", "REDUCE s.k, s.v USING 'cat' AS (k,v) FROM src AS s"] {
+        let t = lex(sql, "sparksql")
+        val_parse_once(sql, t, "sparksql")?
+        assert val_statement_type(t.view_of(), "sparksql") == "SELECT"
+        assert val_statement_type(t.view_of(), "generic") == "UNKNOWN"
+    }
+    for sql in ["FROM t SELECT x SELECT y FROM u", "FROM t MAP x USING 'cat' GROUP BY x",
+        "MAP x USING cmd FROM t", "REDUCE x USING 'cat' AS (x,)", "FROM t REDUCE USING 'cat'",
+        "SELECT DISTINCT TRANSFORM(x) USING 'cat' FROM t", "SELECT TRANSFORM(x) USING 'cat' QUALIFY ok",
+        "SELECT TRANSFORM(x) USING 'cat' AS x, y INT FROM t", "SELECT TRANSFORM(x) USING 'cat' AS x INT, y FROM t"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    for dialect in ["generic", "postgres", "databricks", "hive"] {
+        assert (try parse_sql_with_dialect("MAP x USING 'cat' FROM src", dialect)).is_err()
+        assert (try parse_sql_with_dialect("REDUCE x USING 'cat' FROM src", dialect)).is_err()
+    }
+}
+
+test "Spark script output declarations and row formats retain their token boundaries" {
+    check_val_accept("SELECT TRANSFORM(*) USING 'cat' AS k STRING, v ARRAY<INT> FROM t", "sparksql")
+    check_val_accept("FROM src MAP x USING 'cat' AS (x INT NOT NULL COMMENT 'result')", "sparksql")
+    check_val_accept("FROM src MAP x USING 'cat' AS x ROW FORMAT DELIMITED LINES TERMINATED BY '\\n'", "sparksql")
+    check_val_error("FROM src MAP x USING 'cat' ROW FORMAT DELIMITED LINES TERMINATED BY '|'", "sparksql", "a newline")
+    check_val_error("SELECT TRANSFORM(x) ROW FORMAT DELIMITED LINES TERMINATED BY 'X' USING 'cat'", "sparksql", "a newline")
+    let sql = "MAP a, b USING 'cat' AS (k STRING, v INT COMMENT 'data') WHERE k ORDER BY k LIMIT 1 SELECT b"
+    let tokens = lex(sql, "sparksql")
+    let p = ValParser { sql, dialect: "sparksql", t: tokens.view_of() }
+    let (result, tail) = val_spark_from_body(mut p)?
+    let .Some(script) = result else { assert false; return }
+    assert script.inputs == Span { start: 1, end: 4 }
+    assert tokens[script.outputs.start].word("K") && tokens[script.outputs.end].text == ")"
+    assert tokens[script.end].word("WHERE") && tokens[tail].word("ORDER") && tokens[p.i].word("SELECT")
+    let _ = val_spark_from_body(mut p)?
+    assert p.i == tokens.len()
+}

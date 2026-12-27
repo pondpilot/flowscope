@@ -1,0 +1,105 @@
+namespace flowscope
+
+// Table variables, user-defined table types and result-set declarations
+// reuse column-definition syntax. A comma between result sets or declared
+// variables starts a new schema, never a column in the previous one.
+priv fn rf_mssql_schema(doc: LintInput, open: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if open >= end || doc.tokens[open].text != "(" { return }
+    let close = rf_close(doc.tokens, open, end)
+    if close < end { rf_table_layout(doc, open, open, close + 1, rules, mut out) }
+}
+
+// Cursor options and a variable's type are syntax. Each initializer
+// owns an independent input expression, including any scalar SELECT.
+priv fn rf_mssql_variables(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let block = RfBlock {}
+    let i = start + 1
+    while i + 1 < end && t[i].text.starts_with("@") {
+        i += 1
+        if t[i].word("AS") { i += 1 }
+        if i >= end { break }
+        let stop = rf_next_keyword(t, i, end, t[start].depth, ",")
+        if t[i].word("TABLE") { rf_mssql_schema(doc, i + 1, stop, rules, mut out) }
+        else if !t[i].word("CURSOR") {
+            let eq = rf_next_keyword(t, i, stop, t[start].depth, "=")
+            rf_function_or_type_path(t, i, eq, true, rules, mut out)
+            rf_add(mut block, eq + 1, stop, .InputValue)
+        }
+        i = stop + 1
+    }
+    if !block.expressions.is_empty() { rf_visit_block(doc, rules, start, end, block, mut out) }
+}
+
+// ON DATABASE and ON ALL SERVER introduce named events instead of
+// a target table. EXECUTE AS can precede the event list. The actual
+// statements are collected separately by lint_script_queries().
+priv fn rf_mssql_trigger(t: Vec<Token>, at: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let p = ValParser { t: t.view_of()[..end], sql: "", dialect: rules.dialect, i: at }
+    let ddl = val_pair(mut p, "ALL", "SERVER") || val_take(mut p, "DATABASE")
+    if !ddl { p.i = rf_relation_path(t, at, end, rules, mut out) }
+    let options = p.i
+    if (try val_mssql_routine_options(mut p, if ddl { .DdlTrigger } else { .Trigger })).is_err() { return }
+    for i in options..p.i {
+        if t[i].kind == "string" { rf_candidate(t[i], .Other, rules, mut out) }
+    }
+    if ddl && (val_take(mut p, "FOR") || val_take(mut p, "AFTER")) {
+        let _ = rf_object_list(t, p.i, end, rules, mut out)
+    }
+}
+
+priv fn rf_mssql_exec(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let i = start + 1
+    if i + 1 < end && t[i].text.starts_with("@") && t[i + 1].text == "=" { i += 2 }
+    // Dynamic EXEC takes a string expression. It is never a procedure name.
+    if i < end && !t[i].word("AS") { i = rf_relation_path(t, i, end, rules, mut out) }
+    let result = rf_next_keyword(t, i, end, t[start].depth, "RESULT")
+    if result + 2 >= end || !t[result + 1].word("SETS") || t[result + 2].text != "(" { return }
+    let open = result + 2
+    for (first, stop) in ddl_items(t, open, rules.dialect) {
+        if first >= stop || stop > end { continue }
+        if t[first].text == "(" { rf_mssql_schema(doc, first, stop, rules, mut out) }
+        else if first + 2 < stop && t[first].word("AS") && (t[first + 1].upper is "TYPE" | "OBJECT") {
+            let _ = rf_relation_path(t, first + 2, stop, rules, mut out)
+        }
+    }
+}
+
+// File and filegroup names are identifier slots. FILENAME and the other
+// physical file settings are values, even if they resemble identifiers.
+priv fn rf_mssql_files(t: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    for i in first..end {
+        if i + 1 >= end { break }
+        if t[i].word("FILEGROUP") || t[i].word("FILE") && i > first && t[i - 1].word("REMOVE") {
+            let _ = rf_relation_path(t, i + 1, end, rules, mut out)
+        } else if (t[i].upper is "NAME" | "NEWNAME") && t[i + 1].text == "=" {
+            let _ = rf_relation_path(t, i + 2, end, rules, mut out)
+        }
+    }
+}
+
+priv fn rf_mssql_objects(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> bool {
+    let i = start + 1
+    if i >= end { return false }
+    if t[i].word("LOGIN") {
+        let _ = rf_relation_path(t, rf_exists_name(t, i + 1, end), end, rules, mut out)
+        return true
+    }
+    if i + 1 >= end { return false }
+    let model = t[i].word("EXTERNAL") && t[i + 1].word("MODEL")
+    let session = t[i].word("EVENT") && t[i + 1].word("SESSION")
+    if !model && !session { return false }
+    i = rf_relation_path(t, rf_exists_name(t, i + 2, end), end, rules, mut out)
+    while i + 1 < end {
+        let at = i
+        i += 1
+        if model && t[at].word("CREDENTIAL") && t[i].text == "=" {
+            i = rf_relation_path(t, i + 1, end, rules, mut out)
+        } else if model && t[at].word("AUTHORIZATION") || session &&
+            (t[at].upper is "EVENT" | "TARGET") && (t[at - 1].upper is "ADD" | "DROP") {
+            i = rf_relation_path(t, i, end, rules, mut out)
+        }
+    }
+    true
+}

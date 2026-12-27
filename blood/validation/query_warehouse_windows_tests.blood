@@ -1,0 +1,178 @@
+namespace flowscope
+
+test "Redshift distinguishes ordered aggregates, navigation and ranking functions" {
+    let ordered = "PARTITION BY region ORDER BY created DESC NULLS LAST"
+    let frame = "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW"
+    for call in ["AVG(cost)", "SUM(cost)", "COUNT(*)", "MIN(cost)", "STDDEV_POP(cost)", "VARIANCE(cost)",
+        "FIRST_VALUE(cost IGNORE NULLS)", "LAST_VALUE(cost)", "NTH_VALUE(cost,2) RESPECT NULLS"] {
+        check_val_accept("SELECT $call OVER (PARTITION BY region) FROM t", "redshift")
+        check_val_accept("SELECT $call OVER ($ordered $frame) FROM t", "redshift")
+        check_val_accept("SELECT $call OVER ($ordered ROWS UNBOUNDED FOLLOWING) FROM t", "redshift")
+        for spec in [ordered.clone(), "$ordered RANGE CURRENT ROW", "$ordered GROUPS CURRENT ROW", "PARTITION BY region $frame"] {
+            assert (try parse_sql_with_dialect("SELECT $call OVER ($spec) FROM t", "redshift")).is_err()
+        }
+    }
+    for call in ["ROW_NUMBER()", "RANK()", "DENSE_RANK()", "CUME_DIST()", "PERCENT_RANK()", "NTILE(4)"] {
+        check_val_accept("SELECT $call OVER () FROM t", "redshift")
+        check_val_accept("SELECT $call OVER ($ordered) FROM t", "redshift")
+        assert (try parse_sql_with_dialect("SELECT $call OVER ($ordered $frame) FROM t", "redshift")).is_err()
+    }
+    for call in ["LAG(v IGNORE NULLS)", "LEAD(v) RESPECT NULLS"] {
+        check_val_accept("SELECT $call OVER ($ordered) FROM t", "redshift")
+        for spec in ["", "PARTITION BY region", "$ordered $frame"] {
+            assert (try parse_sql_with_dialect("SELECT $call OVER ($spec) FROM t", "redshift")).is_err()
+        }
+    }
+    for spec in ["ORDER BY 'x' ROWS CURRENT ROW", "PARTITION BY 'x'", "$ordered ROWS 0 PRECEDING"] {
+        assert (try parse_sql_with_dialect("SELECT SUM(v) OVER ($spec) FROM t", "redshift")).is_err()
+    }
+    for call in ["COUNT(DISTINCT k)", "SUM(DISTINCT v)", "AVG(DISTINCT v)"] {
+        assert (try parse_sql_with_dialect("SELECT $call OVER (PARTITION BY k) FROM t", "redshift")).is_err()
+    }
+    check_val_accept("SELECT LISTAGG(DISTINCT k, ',') WITHIN GROUP (ORDER BY k) OVER (PARTITION BY region) FROM t", "redshift")
+}
+
+test "Snowflake restricts analytic ordering and preserves partition-only navigation" {
+    let ordered = "PARTITION BY k ORDER BY d"
+    let frame = "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"
+    for call in ["RANK()", "DENSE_RANK()", "FIRST_VALUE(v)", "LAST_VALUE(v)", "NTH_VALUE(v, 2)"] {
+        check_val_accept("SELECT $call OVER ($ordered $frame) FROM t", "snowflake")
+    }
+    for call in ["LEAD(v, 1) IGNORE NULLS", "ROW_NUMBER()", "FIRST_VALUE(v)", "NTH_VALUE(v,2) FROM FIRST"] {
+        check_val_accept("SELECT $call OVER (PARTITION BY k) FROM t", "snowflake")
+    }
+    for call in ["INTERPOLATE_BFILL(v)", "INTERPOLATE_FFILL(v)", "INTERPOLATE_LINEAR(v)", "CUME_DIST()", "NTILE(4)",
+        "CONDITIONAL_CHANGE_EVENT(v)", "CONDITIONAL_TRUE_EVENT(v > 3)"] {
+        check_val_accept("SELECT $call OVER ($ordered) FROM t", "snowflake")
+        for spec in ["", "PARTITION BY k", "$ordered $frame"] {
+            assert (try parse_sql_with_dialect("SELECT $call OVER ($spec) FROM t", "snowflake")).is_err()
+        }
+    }
+    check_val_accept("SELECT INTERPOLATE_LINEAR(v) OVER (ORDER BY COALESCE(dt, alt)) FROM t", "snowflake")
+    check_val_error("SELECT INTERPOLATE_LINEAR(v) OVER (ORDER BY dt, alt) FROM t", "snowflake", "one ordering key")
+    check_val_accept("SELECT ARRAY_AGG(v) OVER ($ordered $frame) FROM t", "snowflake")
+    check_val_accept("SELECT COUNT(DISTINCT k) OVER ($ordered) FROM t", "snowflake")
+    check_val_accept("SELECT COUNT(DISTINCT k,v) OVER (PARTITION BY g) FROM t", "snowflake")
+    for call in ["ARRAY_AGG(DISTINCT v)", "ARRAY_AGG(v) WITHIN GROUP (ORDER BY dt)", "COUNT(DISTINCT k,v)",
+        "SUM(DISTINCT v)", "AVG(DISTINCT v)", "STDDEV(DISTINCT v)"] {
+        check_val_accept("SELECT $call OVER (PARTITION BY k) FROM t", "snowflake")
+        assert (try parse_sql_with_dialect("SELECT $call OVER ($ordered) FROM t", "snowflake")).is_err()
+    }
+    check_val_accept("SELECT public.median(v) OVER ($ordered $frame) FROM t", "snowflake")
+    check_val_accept(r#"SELECT "MEDIAN"(v) OVER (ORDER BY dt) FROM t"#, "snowflake")
+    for spec in ["RANGE UNBOUNDED PRECEDING", "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"] {
+        check_val_accept("SELECT PERCENT_RANK() OVER ($ordered $spec) FROM t", "snowflake")
+    }
+    for spec in ["RANGE CURRENT ROW", "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        "ROWS UNBOUNDED PRECEDING", "RANGE 3 PRECEDING"] {
+        assert (try parse_sql_with_dialect("SELECT PERCENT_RANK() OVER ($ordered $spec) FROM t", "snowflake")).is_err()
+    }
+}
+
+test "Warehouse OVER consumes one inline specification with ordered frame limits" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["snowflake", "redshift"] {
+        for call in ["MEDIAN(v)", "LISTAGG(v, ',') WITHIN GROUP (ORDER BY k)", "PERCENTILE_CONT(.5) WITHIN GROUP (ORDER BY v)"] {
+            check_val_accept("SELECT $call OVER (PARTITION BY k) FROM t", dialect)
+            for spec in ["ORDER BY k", "PARTITION BY k ORDER BY k", "PARTITION BY k ROWS CURRENT ROW"] {
+                assert (try parse_sql_with_dialect("SELECT $call OVER ($spec) FROM t", dialect)).is_err()
+            }
+        }
+        for bound in ["BETWEEN 3 PRECEDING AND 1 PRECEDING", "BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            "BETWEEN 2 FOLLOWING AND 3 FOLLOWING", "BETWEEN 2 PRECEDING AND 2 PRECEDING", "CURRENT ROW"] {
+            check_val_accept("SELECT SUM(v) OVER (ORDER BY k ROWS $bound) FROM t", dialect)
+        }
+        for bound in ["1 FOLLOWING", "1.5 PRECEDING", "-2 PRECEDING", "x PRECEDING", "1+2 PRECEDING",
+            "BETWEEN 1 PRECEDING AND 2 PRECEDING", "BETWEEN 2 FOLLOWING AND 1 FOLLOWING",
+            "BETWEEN CURRENT ROW AND 1 PRECEDING", "BETWEEN 2 FOLLOWING AND CURRENT ROW",
+            "BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW", "BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING"] {
+            assert (try parse_sql_with_dialect("SELECT SUM(v) OVER (ORDER BY k ROWS $bound) FROM t", dialect)).is_err()
+        }
+        for sql in ["SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY dt)", "SELECT SUM(v) OVER (w) FROM t",
+            "SELECT SUM(v) OVER (ORDER BY dt GROUPS 3 PRECEDING) FROM t", "SELECT * FROM t WINDOW w AS ()"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+        let named = "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY dt)"
+        assert !fix_errors(lint_source(named, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Snowflake RANGE offsets use one sort key and compatible numeric or interval bounds" {
+    for bound in ["0 PRECEDING", "1.25 PRECEDING", "INTERVAL '1 millisecond' PRECEDING",
+        "INTERVAL '1 day, 2 hours' PRECEDING", "BETWEEN 0 FOLLOWING AND CURRENT ROW",
+        "BETWEEN INTERVAL '2 days' PRECEDING AND INTERVAL '4 hours' PRECEDING",
+        "BETWEEN INTERVAL '1 month' PRECEDING AND INTERVAL '2 months' FOLLOWING"] {
+        check_val_accept("SELECT SUM(v) OVER (ORDER BY COALESCE(ts,alt) RANGE $bound) FROM t", "snowflake")
+    }
+    for bound in ["UNBOUNDED FOLLOWING", "x PRECEDING", "-1 PRECEDING", "INTERVAL '-1 day' PRECEDING",
+        "INTERVAL '0 hours' PRECEDING", "INTERVAL '1 nonsense' PRECEDING", "BETWEEN 1.01 PRECEDING AND 1.1 PRECEDING",
+        "BETWEEN INTERVAL '2 hours' PRECEDING AND INTERVAL '1 day' PRECEDING",
+        "BETWEEN INTERVAL '3 MONTHS' FOLLOWING AND INTERVAL '1 month' FOLLOWING",
+        "BETWEEN 2 PRECEDING AND INTERVAL '1 day' FOLLOWING", "BETWEEN INTERVAL '1 day' PRECEDING AND 1 FOLLOWING"] {
+        assert (try parse_sql_with_dialect("SELECT SUM(v) OVER (ORDER BY dt RANGE $bound) FROM t", "snowflake")).is_err()
+    }
+    let frame = "RANGE BETWEEN 2 PRECEDING AND CURRENT ROW"
+    for call in ["COUNT(t.*)", "COUNT(k,v)", "COUNT(DISTINCT k)", "NTH_VALUE(v,2)", "RANK()"] {
+        assert (try parse_sql_with_dialect("SELECT $call OVER (ORDER BY dt $frame) FROM t", "snowflake")).is_err()
+    }
+    for call in ["COUNT(*)", "SUM(v)", "ARRAY_AGG(v)", "FIRST_VALUE(v)"] {
+        check_val_accept("SELECT $call OVER (ORDER BY dt $frame) FROM t", "snowflake")
+        for spec in ["", "PARTITION BY k", "ORDER BY dt, id"] {
+            assert (try parse_sql_with_dialect("SELECT $call OVER ($spec $frame) FROM t", "snowflake")).is_err()
+        }
+    }
+    check_val_accept(r"SELECT LAST_VALUE(v) OVER (ORDER BY k ROWS BETWEEN $n PRECEDING AND CURRENT ROW) FROM t", "snowflake")
+}
+
+test "Window offsets preserve large and fractional boundaries exactly" {
+    for dialect in ["snowflake", "redshift"] {
+        let head = "SELECT SUM(v) OVER (ORDER BY dt ROWS BETWEEN"
+        check_val_accept("$head 9007199254740993 PRECEDING AND 9007199254740992 PRECEDING) FROM t", dialect)
+        check_val_error("$head 9007199254740992 PRECEDING AND 9007199254740993 PRECEDING) FROM t", dialect, "Invalid window frame")
+    }
+    let head = "SELECT SUM(v) OVER (ORDER BY dt RANGE BETWEEN"
+    for pair in ["1.0 PRECEDING AND 01.00 PRECEDING", "1.02e+2 FOLLOWING AND 102 FOLLOWING",
+        "0.0011 PRECEDING AND .001 PRECEDING", "2.01 PRECEDING AND 2.001 PRECEDING"] {
+        check_val_accept("$head $pair) FROM t", "snowflake")
+    }
+    for pair in ["1.000000000000000001 FOLLOWING AND 1 FOLLOWING", "1e-350 PRECEDING AND 1e-349 PRECEDING",
+        "0001.10 PRECEDING AND 1.11 PRECEDING", "3e1 PRECEDING AND 0.031e3 PRECEDING"] {
+        check_val_error("$head $pair) FROM t", "snowflake", "Invalid window frame")
+    }
+}
+
+test "Warehouse percentiles require a single ordered key and a bounded literal probability" {
+    for dialect in ["snowflake", "redshift"] {
+        for name in ["PERCENTILE_CONT", "PERCENTILE_DISC"] {
+            let order = "WITHIN GROUP (ORDER BY COALESCE(v, 0) DESC NULLS LAST)"
+            for value in ["0", "-0", "+1", "0.0001", ".95", "1", "1.00", "1e-3"] {
+                check_val_accept("SELECT $name($value) $order OVER (PARTITION BY k) FROM t", dialect)
+            }
+            for value in ["", "DISTINCT v", "1, 2", "1.00000000000000001", "-0.01", "+1.0002", "2e3"] {
+                assert (try parse_sql_with_dialect("SELECT $name($value) $order FROM t", dialect)).is_err()
+            }
+            for suffix in ["", "OVER ()", "WITHIN GROUP (ORDER BY dt, k)", "$order OVER (ORDER BY dt)"] {
+                assert (try parse_sql_with_dialect("SELECT $name(0.5) $suffix FROM t", dialect)).is_err()
+            }
+        }
+        check_val_accept("SELECT LISTAGG(v) WITHIN GROUP (ORDER BY dt, k) FROM t", dialect)
+        assert (try parse_sql_with_dialect("SELECT SUM(v) WITHIN GROUP (ORDER BY dt) FROM t", dialect)).is_err()
+    }
+    check_val_accept("SELECT ARRAYAGG(v) WITHIN GROUP (ORDER BY k) OVER (PARTITION BY dt) FROM t", "snowflake")
+    check_val_accept("SELECT ARRAYAGG(v) OVER (ORDER BY dt RANGE 3 PRECEDING) FROM t", "snowflake")
+}
+
+test "Only Redshift lint recognizes the SQLFluff EXCLUDE suffix on a complete frame" {
+    let config = fix_config(["LINT_LT_001"])
+    let head = "SELECT SUM(v) OVER (ORDER BY k ROWS CURRENT ROW EXCLUDE"
+    for mode in ["NO OTHERS", "CURRENT ROW", "TIES", "GROUP"] {
+        let sql = "$head $mode) FROM t"
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+        assert !fix_errors(lint_source(sql, "redshift", config, .None), "PARSE_ERROR")
+        assert fix_errors(lint_source(sql, "snowflake", config, .None), "PARSE_ERROR")
+    }
+    for mode in ["CURRENT", "NO", "OTHERS", "GROUPS", "TIES EXCLUDE CURRENT ROW"] {
+        assert fix_errors(lint_source("$head $mode) FROM t", "redshift", config, .None), "PARSE_ERROR")
+    }
+}

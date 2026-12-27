@@ -1,0 +1,922 @@
+namespace flowscope
+
+test "CV01 infers one comparison style across defaults, constraints and index filters" {
+    let code = "LINT_CV_001"
+    let config = lint_test_selection(code)?
+    let header = "SELECT 'λ' WHERE 1 <> 2;\nCREATE TABLE t (id int CHECK (id "
+    let sql = "${header}!= 0));\nALTER TABLE t ADD CONSTRAINT c CHECK (id != 1);\nCREATE INDEX ux ON t (id) WHERE (id != 2);"
+    let issues = lint_test_findings(sql, "postgres", code)?
+    assert issues.len() == 3 && issues[0].statement_index == .Some(1)
+    assert issues[0].span == .Some(Span { start: header.len(), end: header.len() + 2 })
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == sql.replace("!=", "<>")
+    let options = r#"{"CV01":{"preferred_not_equal_style":"ansi"}}"#
+    for (dialect, body) in [
+        ("postgres", "CREATE TABLE t (a boolean DEFAULT (1 != 2))"),
+        ("mssql", "IF @x!=1 SELECT 1"),
+        ("bigquery", "BEGIN IF x != 1 THEN SET y = 0; END IF; END;"),
+    ] {
+        let matches = lint_test_findings(body, dialect, code, options)?
+        assert matches.len() == 1 && cv_fixed(body, matches) == body.replace("!=", "<>")
+    }
+    let opaque = r"CREATE FUNCTION f() RETURNS bool AS $$ SELECT 1 != 2 $$ LANGUAGE sql"
+    assert parse_sql_with_dialect(opaque, "postgres")?.len() == 1
+    assert lint_test_findings(opaque, "postgres", code, options)?.is_empty()
+}
+
+test "CV01 distinguishes operator declarations and qualified names from comparisons" {
+    let code = "LINT_CV_001"
+    let options = r#"{"CV01":{"preferred_not_equal_style":"c_style"}}"#
+    let prefix = "CREATE OPERATOR <> (FUNCTION = f, LEFTARG = bigint, RIGHTARG = bigint);\n"
+    let body = "SELECT x OPERATOR(pg_catalog.<>) y, x OPERATOR (<>) y FROM t WHERE x "
+    let sql = "$prefix$body<> 2"
+    let at = prefix.len() + body.len()
+    let issues = lint_test_findings(sql, "postgres", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 2 })
+    assert cv_fixed(sql, issues) == "$prefix$body!= 2"
+    for query in ["CREATE TABLE t (id int, EXCLUDE (id WITH <>))", "CREATE INDEX ux ON t ((id <> 1))"] {
+        let found = lint_test_findings(query, "postgres", code, options)?
+        assert found.len() == 1 && cv_fixed(query, found) == query.replace("<>", "!=")
+    }
+}
+
+test "CV01 keeps a factorial followed by equality out of comparison style inference" {
+    let code = "LINT_CV_001"
+    let options = r#"{"CV01":{"preferred_not_equal_style":"ansi"}}"#
+    let config = lint_test_selection(code, options)?
+    for prefix in ["SELECT 5! = 120", "SELECT 5 ! /* keep */ = 120", "SELECT (3 + 2)! = 120"] {
+        let sql = "$prefix AND 2 <> 3 AND 5! != 119"
+        assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+        let issues = lint_test_findings(sql, "duckdb", code)?
+        let start = sql.find("!=")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+        assert fix_sql(sql, "duckdb", config, FixOptions {}).sql == sql.replace("!=", "<>")
+    }
+    let separated = "SELECT x ! /* compare */ = y FROM t"
+    assert lint_test_findings(separated, "duckdb", code, options)?.is_empty()
+    assert lint_test_findings(separated, "mssql", code, options)?.len() == 1
+}
+
+test "CV02 visits procedural expressions and keeps qualified, declared and quoted calls" {
+    let code = "LINT_CV_002"
+    let config = lint_test_selection(code)?
+    let prefix = "DECLARE x NUMBER; BEGIN DBMS_OUTPUT.PUT_LINE("
+    let sql = "${prefix}NVL(x, 0)); END;\n/"
+    let issues = lint_test_findings(sql, "oracle", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 3 })
+    for (dialect, body, name) in [
+        ("oracle", sql, "NVL"),
+        ("oracle", "CREATE OR REPLACE PROCEDURE f AS BEGIN DBMS_OUTPUT.PUT_LINE(NVL(x,0)); END;\n/", "NVL"),
+        ("postgres", "CREATE TABLE t (x INTEGER CHECK (NVL(x,0) != 0))", "NVL"),
+        ("postgres", "PREPARE p AS SELECT NVL(x,0) FROM t", "NVL"),
+        ("mysql", "SET @x = IFNULL(y,0)", "IFNULL"),
+        ("bigquery", "DECLARE x INT64 DEFAULT IFNULL(y, 0);", "IFNULL"),
+    ] {
+        let fixed = fix_sql(body, dialect, config, FixOptions {})
+        assert fixed.sql == body.replace(name, "COALESCE")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    for body in [
+        "BEGIN DBMS_OUTPUT.PUT_LINE(pkg.NVL(y,0)); END;\n/",
+        "BEGIN EXECUTE IMMEDIATE 'SELECT NVL(id,0) FROM t'; END;\n/",
+        "CREATE FUNCTION NVL(x NUMBER) RETURN NUMBER IS BEGIN RETURN x; END;\n/",
+    ] {
+        assert parse_sql_with_dialect(body, "oracle")?.len() == 1
+        assert lint_test_findings(body, "oracle", code)?.is_empty()
+    }
+}
+
+test "CV02 separates declared names from expressions in macros, defaults and pipes" {
+    let code = "LINT_CV_002"
+    for (dialect, sql) in [
+        ("duckdb", "CREATE MACRO nvl(a,b) AS coalesce(a,b)"),
+        ("duckdb", "CREATE TYPE foo AS struct(n nvl(1))"),
+        ("postgres", "CREATE TABLE t (x nvl(1))"),
+        ("postgres", "CREATE UNIQUE INDEX idx ON ONLY nvl (id)"),
+        ("postgres", r"CREATE FUNCTION f(x nvl(1)) RETURNS nvl(1) AS $$ SELECT 0 $$ LANGUAGE SQL"),
+    ] {
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        assert lint_test_findings(sql, dialect, code)?.is_empty()
+    }
+    for (dialect, sql, name) in [
+        ("duckdb", "CREATE MACRO calculate(a) AS nvl(a,0)", "nvl"),
+        ("duckdb", "CREATE OR REPLACE MACRO calculate(a) AS TABLE SELECT nvl(a,0)", "nvl"),
+        ("postgres", "CREATE TABLE t (x int DEFAULT nvl(a,0))", "nvl"),
+        ("bigquery", "FROM t |> AGGREGATE IFNULL(x,0) AS n", "IFNULL"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, code)?
+        assert issues.len() == 1 && cv_fixed(sql, issues) == sql.replace(name, "COALESCE")
+    }
+    let trigger = "CREATE TRIGGER t BEFORE UPDATE ON v EXECUTE FUNCTION nvl()"
+    let issues = lint_test_findings(trigger, "postgres", code)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+}
+
+test "CV rules inspect COPY queries but leave psql input and opaque views intact" {
+    let config = std.json.Value.parse(r#"{"enabled":true,"enabledRules":["CV02","CV03","CV04","CV05","CV11"],
+        "ruleConfigs":{"CV03":{"select_clause_trailing_comma":"require"},"CV11":{"preferred_type_casting_style":"cast"}}}"#)?
+    let body = "SELECT id::int, NVL(x,0), COUNT(1) FROM t WHERE x=NULL"
+    let copy = "COPY ($body) TO STDOUT"
+    let view = "VIEW v AS $body"
+    for (dialect, sql, opaque) in [
+        ("postgres", copy, "\\$copy"),
+        ("materialize", "CREATE $view", "CREATE MATERIALIZED $view"),
+    ] {
+        assert parse_sql_with_dialect(opaque, dialect)?.len() == 1
+        assert !lint_source(opaque, dialect, config, .None).any { issue =>
+            issue.severity == "error" || issue.code.starts_with("LINT_")
+        }
+        let found = lint_source(sql, dialect, config, .None)
+        found.retain { issue => issue.severity == "error" || issue.code.starts_with("LINT_") }
+        assert found.len() == 5
+        for code in ["LINT_CV_002", "LINT_CV_003", "LINT_CV_004", "LINT_CV_005", "LINT_CV_011"] {
+            assert found.any { issue => issue.code == code }
+        }
+    }
+}
+
+test "CV03 uses complete targets for contextual names and projection modifiers" {
+    let code = "LINT_CV_003"
+    let options = r#"{"CV03":{"select_clause_trailing_comma":"require"}}"#
+    for (dialect, prefix, target, suffix) in [
+        ("bigquery", "SELECT i, ", "offset", " FROM UNNEST([1,2]) AS i WITH OFFSET"),
+        ("sqlite", "SELECT first, ", "offset", " FROM partition LIMIT 1 OFFSET 1"),
+        ("mssql", "SELECT Modify, Minus, ", "Name", " FROM t"),
+        ("snowflake", "SELECT a, ", "limit", " FROM t"),
+        ("postgres", "SELECT DISTINCT ON (x) ", "x", " FROM t"),
+        ("bigquery", "SELECT AS STRUCT ", "x", " FROM t"),
+        ("mysql", "SELECT HIGH_PRIORITY ", "x", " FROM t"),
+        ("mysql", "SELECT SQL_CACHE ", "*", " FROM t"),
+        ("oracle", "SELECT a, ", "b", " BULK COLLECT INTO x, y FROM t"),
+        ("postgres", "CREATE TABLE t AS SELECT ", "1", " WITH NO DATA"),
+        ("postgres", "INSERT INTO t SELECT ", "1", " ON CONFLICT DO NOTHING"),
+        ("greenplum", "CREATE TABLE t AS SELECT ", "x", " DISTRIBUTED BY (x)"),
+        ("teradata", "SEL DISTINCT ", "x", " FROM t"),
+        ("clickhouse", "SELECT ", "a", " FORMAT JSON"),
+        ("bigquery", "FROM t |> SELECT a, ", "b", " |> WHERE a > 1"),
+    ] {
+        let sql = "$prefix$target$suffix"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        assert lint_test_findings(sql, dialect, code)?.is_empty()
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let end = prefix.len() + target.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end })
+        let .Some(fix) = issues[0].autofix else { fail NotFound {} }
+        assert fix.edits.len() == 1 && fix.edits[0].span == cv_point(end)
+        assert cv_fixed(sql, issues) == "$prefix$target,$suffix"
+    }
+}
+
+test "CV03 ends procedural projections before semicolons and command boundaries" {
+    let code = "LINT_CV_003"
+    let config = lint_test_selection(code)?
+    let sql = "BEGIN SELECT a, FROM t; SELECT i, offset, FROM UNNEST([1,2]) AS i WITH OFFSET; END;"
+    let fixed = fix_sql(sql, "bigquery", config, FixOptions {})
+    assert fixed.sql == sql.replace(", FROM", " FROM") && fixed.fix_counts.total == 2
+    assert !fix_sql(fixed.sql, "bigquery", config, FixOptions {}).changed
+    let options = r#"{"CV03":{"select_clause_trailing_comma":"require"}}"#
+    for (source, expected) in [
+        ("CREATE PROC p AS BEGIN SELECT 1; SELECT 2 END", "CREATE PROC p AS BEGIN SELECT 1,; SELECT 2, END"),
+        ("IF @x=1 SELECT 1 ELSE SELECT 2", "IF @x=1 SELECT 1, ELSE SELECT 2,"),
+    ] {
+        let issues = lint_test_findings(source, "mssql", code, options)?
+        assert issues.len() == 2 && cv_fixed(source, issues) == expected
+    }
+}
+
+test "CV03 guards non-query SELECT keywords and anchors non-editable clause suffixes" {
+    let code = "LINT_CV_003"
+    let options = r#"{"CV03":{"select_clause_trailing_comma":"require"}}"#
+    for (dialect, source) in [
+        ("postgres", "ALTER FOREIGN DATA WRAPPER dummy OPTIONS (DROP select)"),
+        ("postgres", "ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT ON TABLES TO joe"),
+        ("sparksql", "DESCRIBE QUERY FROM person SELECT age"),
+        ("sparksql", "INSERT INTO t FROM u SELECT x, y"),
+    ] {
+        assert parse_sql_with_dialect(source, dialect)?.len() == 1
+        assert lint_test_findings(source, dialect, code, options)?.is_empty()
+    }
+    for (dialect, prefix, target) in [
+        ("redshift", "SELECT * ", "EXCLUDE (a, b)"),
+        ("exasol", "SELECT * ", "INTO TABLE x"),
+        ("exasol", "SELECT x ", "WITH INVALID UNIQUE (y)"),
+        ("postgres", "", "SELECT"),
+    ] {
+        let issues = lint_test_findings("$prefix$target FROM t", dialect, code, options)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + target.len() })
+    }
+    let click = "WITH (SELECT (1, 2)) AS x SELECT a FROM t"
+    let issues = lint_test_findings(click, "clickhouse", code, options)?
+    assert issues.len() == 1 && cv_fixed(click, issues) == click.replace("a FROM", "a, FROM")
+}
+
+test "CV04 anchors a complete windowed count and edits only the argument" {
+    let code = "LINT_CV_004"
+    let options = r#"{"CV04":{"prefer_count_1":true}}"#
+    let config = lint_test_selection(code, options)?
+    for (dialect, prefix, call, suffix) in [
+        ("postgres", "SELECT 'λ', ", "COUNT(*) FILTER (WHERE x>0) OVER (ORDER BY y)", " AS n FROM t"),
+        ("duckdb", "SELECT ", "COUNT(*) OVER w", " FROM t WINDOW w AS (PARTITION BY a)"),
+        ("duckdb", "SELECT ", "COUNT(*) FILTER (x>0)", " EXPORT_STATE FROM t"),
+        ("bigquery", "FROM t |> AGGREGATE ", "COUNT(*) OVER (PARTITION BY id)", ""),
+    ] {
+        let sql = "$prefix$call$suffix"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + call.len() })
+        let .Some(patch) = issues[0].autofix else { fail NotFound {} }
+        let arg = sql.find("*")?
+        assert patch.edits == [cv_edit(Span { start: arg, end: arg + 1 }, "1")]
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("*", "1") && !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "CV05 keeps SQL Server header defaults and assignments outside predicates" {
+    let code = "LINT_CV_005"
+    let config = lint_test_selection(code)?
+    let header = "CREATE OR ALTER PROC p (@id UNIQUEIDENTIFIER NULL = NULL, @bar nvarchar(10) NULL = NULL OUTPUT)"
+    let body = "DECLARE @x int = NULL; SELECT @x = NULL; SET @x=NULL; EXEC procName @x=NULL;"
+    let prefix = "$header AS BEGIN $body UPDATE t SET x=NULL WHERE y"
+    let sql = "$prefix=NULL; END"
+    assert parse_sql_with_dialect(sql, "mssql")?.len() == 1
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + 1 })
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "$prefix IS NULL; END"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    for source in [
+        "CREATE PROC p @nm sysname = NULL AS SELECT x FROM t WHERE x=NULL",
+        "ALTER PROC p @nm sysname = NULL AS SELECT x FROM t WHERE x=NULL",
+        "CREATE FUNCTION f(@id int=NULL) RETURNS TABLE AS RETURN (SELECT * FROM t WHERE x=NULL)",
+        "BEGIN SET @x=NULL; IF @x=NULL SELECT 1; END",
+    ] {
+        let found = lint_test_findings(source, "mssql", code)?
+        assert found.len() == 1
+        let .Some(span) = found[0].span else { fail NotFound {} }
+        assert source[span.start..span.end] == "=" && !source[span.end..].contains("=")
+    }
+    for source in [
+        "ALTER USER u WITH DEFAULT_SCHEMA = NULL",
+        "CREATE PROC p AS BEGIN ALTER USER u WITH DEFAULT_SCHEMA = NULL; SELECT 1; END",
+        "ALTER TABLE t SET (REMOTE_DATA_ARCHIVE = ON (FILTER_PREDICATE = NULL, MIGRATION_STATE = OUTBOUND))",
+    ] {
+        assert parse_sql_with_dialect(source, "mssql")?.len() == 1
+        assert lint_test_findings(source, "mssql", code)?.is_empty()
+    }
+}
+
+test "CV05 protects named options and assignment contexts when checking scripts" {
+    let code = "LINT_CV_005"
+    let config = lint_test_selection(code)?
+    let options = "CREATE TABLE t OPTIONS(description=NULL) AS SELECT 1 AS x"
+    assert lint_test_findings(options, "bigquery", code)?.is_empty()
+    for (dialect, source) in [
+        ("postgres", "CREATE TABLE t (x int CHECK (x = NULL))"),
+        ("oracle", "BEGIN UPDATE t SET y = NULL WHERE x = NULL; END;\n/"),
+        ("bigquery", "BEGIN UPDATE t SET y = NULL WHERE x = NULL; SELECT 1; END;"),
+    ] {
+        assert fix_sql(source, dialect, config, FixOptions {}).sql == source.replace("x = NULL", "x IS NULL")
+    }
+    for (dialect, source) in [
+        ("bigquery", "SET x = NULL;"),
+        ("mysql", "INSERT INTO t(x) VALUES (1) ON DUPLICATE KEY UPDATE x = NULL"),
+        ("postgres", "SELECT x = NULL + 1 FROM t"),
+    ] {
+        let found = lint_test_findings(source, dialect, code)?
+        assert found.len() == 1 && found[0].autofix.is_none()
+        assert !fix_sql(source, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "CV06 visits spaced empty statements and keeps every terminator" {
+    let code = "LINT_CV_006"
+    let config = lint_test_selection(code)?
+    let sql = "; ; ;SELECT 'λ';   ;\r\n;SELECT 2;"
+    let expected = ";;;SELECT 'λ';;;SELECT 2;"
+    let gaps = [" ", " ", "   ", "\r\n"]
+    for dialect in ["ansi", "mssql", "trino", "snowflake"] {
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == gaps.len()
+        for i in 0..issues.len() {
+            let .Some(span) = issues[i].span else { fail NotFound {} }
+            assert issues[i].code == code && sql[span.start..span.end] == gaps[i]
+        }
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == expected && fixed.fix_counts.total == gaps.len()
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "CV06 preserves SQL after comments between consecutive separators" {
+    let code = "LINT_CV_006"
+    let config = lint_test_selection(code)?
+    let head = "-- leading comment"
+    let leading = "$head\n;;SELECT 1;"
+    let issues = lint_source(leading, "ansi", config, .None)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: head.len() })
+    assert issues[0].autofix.is_none() && !fix_sql(leading, "ansi", config, FixOptions {}).changed
+    assert lint_source(leading, "mssql", config, .None).is_empty()
+    for (sql, expected) in [
+        ("SELECT 1; -- keep\n; SELECT 2;", "SELECT 1;;-- keep\n SELECT 2;"),
+        ("SELECT 1; /* keep */ ; SELECT 2;", "SELECT 1;;/* keep */ SELECT 2;"),
+        ("SELECT 1;\r\n-- keep\r\n;SELECT 2;", "SELECT 1;;-- keep\r\nSELECT 2;"),
+        ("/* keep */ ;SELECT 1;", "/* keep */;SELECT 1;"),
+    ] {
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "CV06 follows multiline policy for empty separators and respects SQL Server batch scopes" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"multiline_newline":true}}"#
+    let multiline = lint_test_selection(code, options)?
+    let sql = "SELECT 1;; ;\nSELECT\n 2; ;"
+    let expected = "SELECT 1;\n;\n;\nSELECT\n 2\n;\n;"
+    assert fix_sql(sql, "ansi", multiline, FixOptions {}).sql == expected
+    assert lint_source(expected, "ansi", multiline, .None).is_empty()
+    let config = lint_test_selection(code)?
+    for script in ["GO\n; SELECT 1", "BEGIN SELECT 1 ; ; END;", "CREATE PROC p AS BEGIN SELECT 1 ; ; END;"] {
+        assert parse_sql_with_dialect(script, "mssql")?.len() == 1
+        assert lint_test_findings(script, "mssql", code)?.is_empty()
+        assert !fix_sql(script, "mssql", config, FixOptions {}).changed
+    }
+    assert lint_source("; ;", "mssql", config, .None).len() == 1
+    assert fix_sql("; ;", "mssql", config, FixOptions {}).sql == ";;"
+}
+
+test "CV06 retains distinct statement and SQL Plus command anchors" {
+    let cases: Vec<(str, u64, u64)> = [
+        ("SELECT 1 ;", 8, 8),
+        ("SET ECHO ON\n ;", 11, 12),
+        ("SHOW ERRORS\r\n ;", 11, 13),
+    ]
+    for (sql, start, end) in cases {
+        let issues = lint_test_findings(sql, "oracle", "LINT_CV_006")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end })
+        assert cv_fixed(sql, issues) == "${sql[..start]};"
+    }
+}
+
+test "CV06 keeps diagnostic anchors independent from replacement spans" {
+    let config = lint_test_selection("LINT_CV_006")?
+    for (dialect, text, gap, anchor) in [
+        ("ansi", "SELECT 'λ'", "   ", ""),
+        ("postgres", "CREATE VIEW v AS SELECT 1", "\n", ""),
+        ("postgres", "CREATE VIEW v AS (SELECT 1)", "\n", "\n"),
+        ("postgres", "CREATE TABLE dst AS SELECT * FROM src WITH NO DATA", "\n", "\n"),
+        ("teradata", "DEL FROM t WHERE k = 1", " ", ""),
+        ("ansi", "CREATE TABLE t (k INT)", "  \r\n", "  "),
+        ("snowflake", "SET x = (SELECT 1)", "\r\n  ", "\r\n"),
+        ("mssql", "SELECT 1 OPTION (RECOMPILE)", " ", " "),
+        ("mysql", "SELECT 1; DELIMITER //", " ", " "),
+    ] {
+        let sql = "$text$gap;"
+        let issues = lint_test_findings(sql, dialect, "LINT_CV_006")?
+        let start = text.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + anchor.len() })
+        let .Some(patch) = issues[0].autofix else { fail NotFound {} }
+        assert patch.edits.len() == 1 && patch.edits[0].span.start == start && patch.edits[0].span.end == sql.len()
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "$text;"
+    }
+    let create = "CREATE TABLE t (\n k INT\n)"
+    let sql = "$create;"
+    let newline = r#"{"CV06":{"multiline_newline":true}}"#
+    let issues = lint_test_findings(sql, "mssql", "LINT_CV_006", newline)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: create.len(), end: sql.len() })
+    assert cv_fixed(sql, issues) == "$create\n;"
+}
+
+test "CV06 locates the first trailing segment or batch without moving the final insertion" {
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection("LINT_CV_006", options)?
+    let sql = "SELECT 'λ'"
+    let start = sql.len()
+    for (suffix, raw) in [("", ""), (" -- keep\n", " "), ("   \n", "   "), ("\r\n", "\r\n"),
+        ("/* tail */\n", "/* tail */")] {
+        let input = "$sql$suffix"
+        let issues = lint_source(input, "ansi", config, .None)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + raw.len() })
+        let .Some(patch) = issues[0].autofix else { fail NotFound {} }
+        assert patch.edits.len() == 1 && patch.edits[0].span == cv_point(start)
+        assert fix_sql(input, "ansi", config, FixOptions {}).sql == "$sql;$suffix"
+    }
+    let input = "SELECT 1 -- keep\nGO 2 -- repeat\n"
+    let issues = lint_test_findings(input, "mssql", "LINT_CV_006", options)?
+    let at = input.find("GO")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 4 })
+    assert fix_sql(input, "mssql", config, FixOptions {}).sql == "SELECT 1; -- keep\nGO 2 -- repeat\n"
+    for dialect in ["mssql", "oracle"] {
+        let issues = lint_test_findings("SELECT 1 -- keep\n", dialect, "LINT_CV_006", options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: 8 })
+    }
+}
+
+test "CV06 leaves embedded T-SQL statement terminators inside their bodies" {
+    let code = "LINT_CV_006"
+    let config = lint_test_selection(code)?
+    for sql in ["CREATE PROC p AS SELECT 1 ;", "ALTER PROC p AS BEGIN SELECT 1; END ;",
+        "IF @x=1 SELECT 1 ;", "WHILE @x=1 PRINT 1 ;"] {
+        assert parse_sql_with_dialect(sql, "mssql")?.len() == 1
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
+        assert !fix_sql(sql, "mssql", config, FixOptions {}).changed
+    }
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let sql = "IF @x=1 SELECT 1;"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: sql.len() })
+    // Appending another semicolon to a branch would add an empty statement.
+    assert issues[0].autofix.is_none()
+}
+
+test "CV06 locates a procedure's final conditional without adding another terminator" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for sql in [
+        "CREATE OR ALTER PROC p @x INT = NULL WITH EXECUTE AS OWNER AS\nIF @x=1 SELECT 1;",
+        "ALTER PROCEDURE p AS SELECT 1; IF @x=1 BEGIN SELECT 2; END ELSE BEGIN SELECT 3; END;",
+        "CREATE PROC p AS DECLARE @x INT; WHILE @x=1 BEGIN PRINT 1; END;",
+    ] {
+        assert parse_sql_with_dialect(sql, "mssql")?.len() == 1
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
+        let issues = lint_test_findings(sql, "mssql", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: sql.len() })
+        assert issues[0].autofix.is_none() && !fix_sql(sql, "mssql", config, FixOptions {}).changed
+        let batch = "$sql\nGO 2 -- repeat\n"
+        let found = lint_test_findings(batch, "mssql", code, options)?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: sql.len() + 1, end: sql.len() + 5 })
+        assert found[0].autofix.is_none()
+    }
+    for sql in [
+        "CREATE PROC p AS IF @x=1 SELECT 2; SELECT 1;",
+        "CREATE PROC p AS BEGIN IF @x=1 SELECT 2; END;",
+        "IF @x=1 SELECT 1;;",
+    ] {
+        assert parse_sql_with_dialect(sql, "mssql")?.len() == 1
+        assert lint_test_findings(sql, "mssql", code, options)?.is_empty()
+    }
+}
+
+test "CV06 distinguishes BigQuery script blocks from transactions and direct statements" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for block in ["BEGIN SELECT 1; END", "lbl: BEGIN SELECT 1; END lbl",
+        "IF TRUE THEN SELECT 1; ELSE SELECT 2; END IF", "WHILE TRUE DO SELECT 1; END WHILE",
+        "FOR x IN (SELECT 1) DO SELECT 1; END FOR", "LOOP SELECT 1; BREAK; END LOOP",
+        "REPEAT SELECT 1; UNTIL true END REPEAT"] {
+        let sql = "$block;\n"
+        assert parse_sql_with_dialect(sql, "bigquery")?.len() == 1
+        assert lint_test_findings(sql, "bigquery", code)?.is_empty()
+        let issues = lint_test_findings(sql, "bigquery", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: block.len() })
+        assert issues[0].autofix.is_none() && !fix_sql(sql, "bigquery", config, FixOptions {}).changed
+    }
+    let script = "BEGIN SELECT 'λ'; END;\n"
+    let last = "BEGIN SELECT 2; END"
+    let found = lint_test_findings("$script$last\n", "bigquery", code, options)?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: script.len(), end: script.len() + last.len() })
+    let fixed = fix_sql("$script$last\n", "bigquery", config, FixOptions {})
+    assert fixed.sql == "$script$last;\n" && !fix_sql(fixed.sql, "bigquery", config, FixOptions {}).changed
+    for sql in ["BEGIN;", "BEGIN TRANSACTION;", "CREATE PROCEDURE p() BEGIN SELECT 1; END;",
+        "SELECT 1; BEGIN SELECT 1; END;", "BEGIN SELECT 1; END; SELECT 1;"] {
+        assert !parse_sql_with_dialect(sql, "bigquery")?.is_empty()
+        assert lint_test_findings(sql, "bigquery", code, options)?.is_empty()
+    }
+}
+
+test "CV06 diagnoses the submitted PostgreSQL query without executing its buffer twice" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    let head = "SELECT 'λ'"
+    let cases: Vec<(str, u64, u64)> = [
+        ("\\g", 0, 2),
+        (" \\gx\n", 0, 1),
+        ("\\gexec", 6, 0),
+        ("\n\\gset foo_\n", 11, 1),
+        (" \\crosstabview a b\r\n", 18, 2),
+        (" \\g 'file.sql'\n", 0, 1),
+        ("\n\\echo hi\n", 0, 1),
+    ]
+    for (suffix, offset, length) in cases {
+        let sql = "$head$suffix"
+        let start = head.len() + offset
+        assert !parse_sql_with_dialect(sql, "postgres")?.is_empty()
+        let issues = lint_test_findings(sql, "postgres", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + length })
+        assert issues[0].autofix.is_none() && !fix_sql(sql, "postgres", config, FixOptions {}).changed
+    }
+    for sql in ["\\prompt 'Text' v\n", "SELECT 1;\n\\echo hello\n", "SELECT 1 \\gset v_\nSELECT 2;",
+        "\\copy (SELECT 1) TO STDOUT\n"] {
+        assert !parse_sql_with_dialect(sql, "postgres")?.is_empty()
+        assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+    }
+    let prefix = "SELECT 1 \\gset v_\n"
+    assert fix_sql("${prefix}SELECT 2", "postgres", config, FixOptions {}).sql == "${prefix}SELECT 2;"
+}
+
+test "CV06 keeps batch commands and foreign-language payloads outside SQL edits" {
+    let code = "LINT_CV_006"
+    let options = r#"{"CV06":{"require_final_semicolon":true}}"#
+    let config = lint_test_selection(code, options)?
+    for (dialect, prefix, trigger, tail) in [
+        ("oracle", "CREATE VIEW v AS SELECT 1 FROM dual\n", "/", " -- keep\n/\n@after.sql\n"),
+        ("exasol", "CREATE OR REPLACE LUA SCRIPT s AS\nreturn 1\n/", "\n", ""),
+        ("exasol", "SELECT 1\n/", "", ""),
+        ("mssql", "SELECT 1\n:r first.sql\n", ":r second.sql", "\n"),
+    ] {
+        let sql = "$prefix$trigger$tail"
+        assert !parse_sql_with_dialect(sql, dialect)?.is_empty()
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + trigger.len() })
+        assert issues[0].autofix.is_none() && !fix_sql(sql, dialect, config, FixOptions {}).changed
+    }
+    for (dialect, sql) in [
+        ("oracle", "SET ECHO ON\n/\n"),
+        ("oracle", "SELECT 1 FROM DUAL;\n/ -- keep\n"),
+        ("mssql", ":r script.sql\n:setvar a value\nGO\n"),
+        ("mssql", "SELECT 1;\n:r script.sql\n"),
+        ("databricks", "-- Databricks notebook source\n%python\nprint('hi')\n"),
+        ("databricks", "SELECT 1;\n-- COMMAND ----------\n-- MAGIC %sh\n-- MAGIC echo hello\n"),
+        ("databricks", "SELECT 1;\n-- COMMAND ----------\n%run ./Notebook\n"),
+        ("exasol", "CREATE OR REPLACE LUA SCRIPT s AS\nreturn 1\n"),
+    ] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_ok()
+        assert lint_test_findings(sql, dialect, code, options)?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    let end = "\n-- COMMAND ----------\n"
+    assert fix_sql("SELECT 1$end", "databricks", config, FixOptions {}).sql == "SELECT 1;$end"
+}
+
+test "CV07 reports the complete outer bracket group and preserves pipe and set operands" {
+    let code = "LINT_CV_007"
+    let config = lint_test_selection(code)?
+    let prefix = "SELECT 'λ'; "
+    let body = "(( SELECT 1 ))"
+    let text = "$prefix$body;"
+    let issues = lint_test_findings(text, "ansi", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + body.len() })
+    let .Some(patch) = issues[0].autofix else { fail NotFound {} }
+    assert patch.edits.len() == 4
+    for edit in patch.edits { assert edit.span.end - edit.span.start == 1 && edit.replacement.is_empty() }
+    assert fix_sql(text, "ansi", config, FixOptions {}).sql == "$prefix SELECT 1 ;"
+    for sql in [
+        "(SELECT a FROM foo) LEFT OUTER UNION ALL BY NAME (SELECT b FROM bar)",
+        "(SELECT a FROM foo) FULL UNION ALL BY NAME (SELECT b FROM bar)",
+        "(SELECT a FROM foo) |> SELECT a",
+        "(SELECT a FROM foo) AS input |> SELECT input.a",
+    ] {
+        assert parse_sql_with_dialect(sql, "bigquery")?.len() == 1
+        assert lint_test_findings(sql, "bigquery", code)?.is_empty()
+        assert !fix_sql(sql, "bigquery", config, FixOptions {}).changed
+    }
+}
+
+test "CV08 anchors dialect-specific right joins at the first operator keyword" {
+    let code = "LINT_CV_008"
+    let config = lint_test_selection(code)?
+    for (dialect, modifier, anchor) in [
+        ("clickhouse", "GLOBAL RIGHT ANY OUTER", "GLOBAL"),
+        ("clickhouse", "ANY RIGHT", "ANY"),
+        ("clickhouse", "RIGHT ANY", "RIGHT"),
+        ("duckdb", "ASOF RIGHT", "ASOF"),
+        ("snowflake", "RIGHT OUTER DIRECTED", "RIGHT"),
+        ("mssql", "RIGHT HASH", "RIGHT"),
+    ] {
+        let head = "SELECT * FROM a /* λ */ "
+        let op = if dialect == "duckdb" { ">=" } else { "=" }
+        let sql = "$head$modifier JOIN b ON a.k $op b.k"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + anchor.len() })
+        let plain = sql.replace(" /* λ */", "")
+        assert !fix_sql(plain, dialect, config, FixOptions { legacy: true }).changed
+    }
+    for left in ["a AS global", "a.any", "a AS any"] {
+        let head = "SELECT * FROM $left "
+        let issues = lint_test_findings("${head}RIGHT JOIN b ON a.k=b.k", "clickhouse", code)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: head.len() + 5 })
+    }
+    assert lint_test_findings("SELECT * FROM a.right JOIN b ON a.k=b.k", "mssql", code)?.is_empty()
+    let aliased = "SELECT * FROM a any RIGHT OUTER JOIN b ON any.k=b.k"
+    let issues = lint_test_findings(aliased, "clickhouse", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 20, end: 25 })
+    assert !fix_sql(aliased, "clickhouse", config, FixOptions { legacy: true }).changed
+}
+
+test "CV08 legacy rewrites move multipart names, aliases and modifiers as a unit" {
+    let config = lint_test_selection("LINT_CV_008")?
+    let options = FixOptions { legacy: true }
+    for (dialect, rel) in [
+        ("mssql", "master..syslogins AS b"),
+        ("mssql", "t AS b WITH (NOLOCK)"),
+        ("clickhouse", "t AS b FINAL"),
+        ("bigquery", "my-project.ds.tbl AS b"),
+        ("snowflake", "t AT(STATEMENT => 'p') AS b"),
+    ] {
+        let sql = "SELECT * FROM a RIGHT JOIN $rel ON a.k=b.k"
+        let fixed = fix_sql(sql, dialect, config, options)
+        assert fixed.sql == "SELECT * FROM $rel LEFT JOIN a ON a.k=b.k"
+        assert !fix_sql(fixed.sql, dialect, config, options).changed
+    }
+}
+
+test "CV12 recognizes explicit joins after hints, source modifiers and time travel" {
+    let code = "LINT_CV_012"
+    let config = lint_test_selection(code)?
+    for (dialect, rel) in [
+        ("mssql", "master..syslogins b"),
+        ("mssql", "t b WITH (FORCESEEK (idx (k)))"),
+        ("clickhouse", "t AS b FINAL"),
+        ("bigquery", "my-project.ds.tbl AS b"),
+        ("snowflake", "t BEFORE(STATEMENT => 'p') AS b"),
+    ] {
+        let base = "SELECT * FROM a JOIN $rel"
+        let explicit = "$base ON a.k=b.k WHERE a.v=b.v"
+        assert parse_sql_with_dialect(explicit, dialect)?.len() == 1
+        assert lint_test_findings(explicit, dialect, code)?.is_empty()
+        let sql = "$base WHERE a.k=b.k"
+        let issues = lint_test_findings(sql, dialect, code)?
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start: 16, end: base.len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "$base ON a.k=b.k"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    for join in ["ARRAY JOIN", "LEFT ARRAY JOIN"] {
+        let sql = "SELECT n FROM t $join arr AS n WHERE n > 0"
+        assert parse_sql_with_dialect(sql, "clickhouse")?.len() == 1
+        assert lint_test_findings(sql, "clickhouse", code)?.is_empty()
+    }
+    let asof = "SELECT * FROM a ASOF JOIN b MATCH_CONDITION(a.ts>=b.ts) ON a.k=b.k WHERE a.v=b.v"
+    assert lint_test_findings(asof, "snowflake", code)?.is_empty()
+}
+
+test "CV10 infers style from the first eligible literal in each dialect" {
+    let code = "LINT_CV_010"
+    let config = lint_test_selection(code)?
+    for (dialect, sql, before, after) in [
+        ("mysql", r#"SELECT N'α', "λ", 'v' AS "alias""#, "\"λ\"", "'λ'"),
+        ("mysql", r#"SELECT 'a', b"b", b"01", b'10', X'F0', "λ""#, "\"λ\"", "'λ'"),
+        ("bigquery", r#"SELECT DATE '2012-12-21', DATE "2020-01-02", 'λ'"#, "'λ'", "\"λ\""),
+        ("hive", r#"SELECT `x`, "a", 'b' FROM t"#, "\"a\"", "'a'"),
+        ("hive", r#"SELECT t.`x`, "a", 'b' FROM t"#, "'b'", "\"b\""),
+        ("hive", r#"SELECT INTERVAL '1' DAY, "a" FROM t"#, "\"a\"", "'a'"),
+    ] {
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_source(sql, dialect, config, .None)
+        let start = sql.find(before)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + before.len() })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace(before, after)
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "CV10 separates property keys, accounts and quoted column names from literal values" {
+    let options = r#"{"CV10":{"preferred_quoted_literal_style":"double_quotes"}}"#
+    let config = lint_test_selection("LINT_CV_010", options)?
+    for (dialect, sql, expected) in [
+        ("mysql", "ALTER TABLE t CONVERT TO CHARACTER SET 'utf8' COLLATE 'utf8_bin'",
+            "ALTER TABLE t CONVERT TO CHARACTER SET 'utf8' COLLATE \"utf8_bin\""),
+        ("mysql", "CREATE TABLE t (k char(5) CHARACTER SET 'utf8') CHARACTER SET 'utf8'",
+            "CREATE TABLE t (k char(5) CHARACTER SET 'utf8') CHARACTER SET \"utf8\""),
+        ("mysql", "SHOW CREATE USER 'u'@'h'; CREATE USER 's'@'%' IDENTIFIED BY 'pw'",
+            "SHOW CREATE USER 'u'@'h'; CREATE USER 's'@'%' IDENTIFIED BY \"pw\""),
+        ("databricks", "COPY INTO t FROM 's3://bucket' FILEFORMAT = CSV",
+            "COPY INTO t FROM \"s3://bucket\" FILEFORMAT = CSV"),
+        ("sparksql", "CREATE TABLE t USING csv OPTIONS ('header' = 'true') AS SELECT tags('k', 'v') FROM t",
+            "CREATE TABLE t USING csv OPTIONS ('header' = \"true\") AS SELECT tags(\"k\", \"v\") FROM t"),
+        ("sparksql", "CACHE TABLE c OPTIONS ('storageLevel' 'DISK_ONLY') SELECT k FROM src",
+            "CACHE TABLE c OPTIONS ('storageLevel' \"DISK_ONLY\") SELECT k FROM src"),
+        ("sparksql", "EXPLAIN ALTER DATABASE d SET DBPROPERTIES ('owner' = 'λ')",
+            "EXPLAIN ALTER DATABASE d SET DBPROPERTIES ('owner' = \"λ\")"),
+        ("sparksql", "SELECT r'raw', X'01', INTERVAL '1' DAY, 'λ'",
+            "SELECT r'raw', X'01', INTERVAL '1' DAY, \"λ\""),
+        ("sparksql", "SELECT TRANSFORM(a) USING 'cat' AS (a string) ROW FORMAT DELIMITED NULL DEFINED AS 'NULL' FROM t",
+            "SELECT TRANSFORM(a) USING \"cat\" AS (a string) ROW FORMAT DELIMITED NULL DEFINED AS \"NULL\" FROM t"),
+        ("bigquery", "SELECT WITH(x AS 'value', x), 'a' AS k", "SELECT WITH(x AS \"value\", x), \"a\" AS k"),
+        ("bigquery", "SELECT * FROM t UNPIVOT INCLUDE NULLS (v FOR k IN (a AS 'one', b AS 'two'))",
+            "SELECT * FROM t UNPIVOT INCLUDE NULLS (v FOR k IN (a AS \"one\", b AS \"two\"))"),
+        ("bigquery", "SELECT library = ['a'] FROM t", "SELECT library = [\"a\"] FROM t"),
+    ] {
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == expected
+        assert !lint_source(expected, dialect, config, .None).any { issue =>
+            issue.severity == "error" || issue.code.starts_with("LINT_")
+        }
+    }
+    for (dialect, sql) in [
+        ("sparksql", "ALTER VIEW v UNSET TBLPROPERTIES IF EXISTS ('key'); SHOW TBLPROPERTIES v ('key')"),
+        ("databricks", "ALTER TABLE t SET ROW FILTER db.tenant ON (tenant, 'shared')"),
+        ("databricks", "SELECT * FROM 'path'; REFRESH 'path'"),
+        ("databricks", "COPY INTO t FROM (SELECT a FROM 's3://bucket') FILEFORMAT = CSV"),
+        ("bigquery", "CREATE TEMP FUNCTION f() RETURNS STRING LANGUAGE js OPTIONS (library=['js']) AS 'hidden'"),
+    ] {
+        assert !parse_sql_with_dialect(sql, dialect)?.is_empty()
+        assert !lint_source(sql, dialect, config, .None).any { issue =>
+            issue.severity == "error" || issue.code.starts_with("LINT_")
+        }
+    }
+    let single = lint_test_selection("LINT_CV_010", options.replace("double_quotes", "single_quotes"))?
+    let database = "CREATE DATABASE d CHARACTER SET \"utf8\" COLLATE \"utf8_bin\""
+    let fixed = fix_sql(database, "mysql", single, FixOptions {})
+    assert fixed.sql == "CREATE DATABASE d CHARACTER SET 'utf8' COLLATE 'utf8_bin'"
+}
+
+test "CV09 separates Oracle links and matches Snowflake stage paths as a single segment" {
+    let code = "LINT_CV_009"
+    let words = r#"{"CV09":{"blocked_words":"foo,bar"}}"#
+    let regex = r#"{"CV09":{"blocked_regex":"foo|bar"}}"#
+    let head = "SELECT 'λ' FROM "
+    let oracle = "${head}foo@bar"
+    let matches = lint_test_findings(oracle, "oracle", code, words)?
+    assert matches.len() == 2
+    assert matches[0].span == .Some(Span { start: head.len(), end: head.len() + 3 })
+    assert matches[1].span == .Some(Span { start: head.len() + 4, end: oracle.len() })
+    assert matches[1].message == "Use of blocked word 'bar'."
+    assert lint_test_findings("SELECT * FROM \"foo@bar\"", "oracle", code, words)?.is_empty()
+    assert lint_test_findings("SELECT foo@bar(1) FROM dual", "oracle", code, regex)?.len() == 2
+    for path in ["@foo.bar", "@db.foo.bar/λ/file.csv", "@%foo/bar", "@~/foo"] {
+        let sql = "$head$path"
+        assert parse_sql_with_dialect(sql, "snowflake")?.len() == 1
+        assert lint_test_findings(sql, "snowflake", code, words)?.is_empty()
+        let issues = lint_test_findings(sql, "snowflake", code, regex)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: sql.len() })
+        assert issues[0].message == "Use of blocked regex '$path'."
+    }
+    let copy = "COPY INTO @foo.bar FROM foo.bar"
+    assert lint_test_findings(copy, "snowflake", code, words)?.len() == 2
+}
+
+test "CV10 leaves doubled delimiters intact outside BigQuery" {
+    let sql = r#"SELECT "a", '''λ''', ''''"#
+    let config = lint_test_selection("LINT_CV_010")?
+    for dialect in ["mysql", "sparksql"] {
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 2 && issues[0].autofix.is_none() && issues[1].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: 12, end: 20 })
+        assert issues[1].span == .Some(Span { start: 22, end: 26 })
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "CV11 counts ClickHouse type expressions without rewriting strings as names" {
+    let code = "LINT_CV_011"
+    let options = r#"{"CV11":{"preferred_type_casting_style":"shorthand"}}"#
+    let config = lint_test_selection(code, options)?
+    for call in ["CAST('JP', 'String')", "cast(x, 'Nullable(String)')", "CAST(1, 'UInt64') OVER ()"] {
+        let sql = "SELECT $call FROM t"
+        if call.ends_with("OVER ()") {
+            assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+            assert parse_sql_input(sql, "clickhouse", true)?.len() == 1
+        } else { assert parse_sql_with_dialect(sql, "clickhouse")?.len() == 1 }
+        let issues = lint_test_findings(sql, "clickhouse", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 7 + call.len() })
+        assert issues[0].autofix.is_none() && !fix_sql(sql, "clickhouse", config, FixOptions { include_unsafe: true }).changed
+    }
+    let sql = "SELECT cast(x, 'String'), y::String"
+    let issues = lint_test_findings(sql, "clickhouse", code)?
+    assert issues.len() == 1 && cv_fixed(sql, issues) == "SELECT cast(x, 'String'), cast(y as String)"
+}
+
+test "CV11 infers the enclosing cast before nested operands in SQLFluff dialects" {
+    let code = "LINT_CV_011"
+    for sql in ["SELECT CAST(a AS INT)::TEXT", "SELECT (CAST(a AS INT))::TEXT"] {
+        let issues = lint_test_findings(sql, "postgres", code)?
+        let start = sql.find("CAST")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + "CAST(a AS INT)".len() })
+        assert cv_fixed(sql, issues) == sql.replace("CAST(a AS INT)", "a::INT")
+    }
+}
+
+test "CV11 anchors shorthand suffixes without consuming them in the replacement" {
+    let options = r#"{"CV11":{"preferred_type_casting_style":"cast"}}"#
+    let config = lint_test_selection("LINT_CV_011", options)?
+    let head = "SELECT 'λ', "
+    for (dialect, value, suffix, replacement) in [
+        ("postgres", "ts::timestamp", " AT TIME ZONE 'UTC'", "cast(ts as timestamp)"),
+        ("postgres", "ts::timestamptz", " AT TIME ZONE z.tz", "cast(ts as timestamptz)"),
+        ("snowflake", "a::variant", "[0]", "cast(a as variant)"),
+        ("snowflake", "a::variant", ":key[0].value", "cast(a as variant)"),
+    ] {
+        let sql = "$head$value$suffix AS v FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_CV_011", options)?
+        let start = head.len()
+        let end = start + value.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: end + suffix.len() })
+        let .Some(patch) = issues[0].autofix else { fail NotFound {} }
+        assert patch.applicability == "unsafe" && patch.edits.len() == 1
+        assert patch.edits[0].span == Span { start, end } && patch.edits[0].replacement == replacement
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        let fixed = fix_sql(sql, dialect, config, FixOptions { include_unsafe: true })
+        assert fixed.sql == "$head$replacement$suffix AS v FROM t"
+    }
+}
+
+test "CV11 keeps nested object, array and path expressions intact across chained casts" {
+    let options = r#"{"CV11":{"preferred_type_casting_style":"cast"}}"#
+    let config = lint_test_selection("LINT_CV_011", options)?
+    let unsafe = FixOptions { include_unsafe: true }
+    for (dialect, input, expected) in [
+        ("snowflake", "{'foo': {'bar': 'λ'}}::OBJECT(foo OBJECT(bar VARCHAR))",
+            "cast({'foo': {'bar': 'λ'}} as OBJECT(foo OBJECT(bar VARCHAR)))"),
+        ("snowflake", "{'foo': [1,2]}:foo[0]::int", "cast({'foo': [1,2]}:foo[0] as int)"),
+        ("snowflake", r"$1:obj[0].a::VARCHAR", r"cast($1:obj[0].a as VARCHAR)"),
+        ("databricks", "c1:['price']::DECIMAL(5, 2)", "cast(c1:['price'] as DECIMAL(5, 2))"),
+        ("duckdb", "{'foo': 'bar'}::STRUCT(foo VARCHAR)", "cast({'foo': 'bar'} as STRUCT(foo VARCHAR))"),
+        ("snowflake", "a::variant:key[0].b::array[1]::int", "cast(cast(cast(a as variant):key[0].b as array)[1] as int)"),
+        ("snowflake", "x::variant[y::int]::text", "cast(cast(x as variant)[cast(y as int)] as text)"),
+        ("postgres", "arr[x::int]::text", "cast(arr[cast(x as int)] as text)"),
+        ("postgres", "a::timestamp AT TIME ZONE 'UTC'::text", "cast(a as timestamp) AT TIME ZONE cast('UTC' as text)"),
+    ] {
+        let sql = "SELECT $input AS v FROM t"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, "LINT_CV_011", options)?
+        assert !issues.is_empty() && issues[0].span == .Some(Span { start: 7, end: 7 + input.len() })
+        assert cv_fixed(sql, issues) == "SELECT $expected AS v FROM t"
+        let fixed = fix_sql(sql, dialect, config, unsafe)
+        assert fixed.sql == "SELECT $expected AS v FROM t"
+        assert !fix_sql(fixed.sql, dialect, config, unsafe).changed
+    }
+}
+
+test "CV11 keeps RETURN, SQL Server object classes and static methods out of cast edits" {
+    let code = "LINT_CV_011"
+    let options = r#"{"CV11":{"preferred_type_casting_style":"cast"}}"#
+    let fn_sql = "CREATE FUNCTION fn() RETURNS INT RETURN (rand() * 6)::INT + 1"
+    let found = lint_test_findings(fn_sql, "databricks", code, options)?
+    assert found.len() == 1 && cv_fixed(fn_sql, found) == fn_sql.replace("(rand() * 6)::INT", "cast((rand() * 6) as INT)")
+    for sql in [
+        "ALTER AUTHORIZATION ON SCHEMA::Sales TO dbo",
+        "ALTER SCHEMA Sales TRANSFER OBJECT::dbo.MyTable",
+        "ALTER SCHEMA dbo TRANSFER XML SCHEMA COLLECTION::Sales.ManuInstructionsSchemaCollection",
+        "CREATE PROC p AS BEGIN ALTER AUTHORIZATION ON SCHEMA::Sales TO dbo; SELECT 1; END",
+    ] {
+        assert parse_sql_with_dialect(sql, "mssql")?.len() == 1
+        assert lint_test_findings(sql, "mssql", code, options)?.is_empty()
+    }
+    let call = "geometry::STGeomFromText('POINT (1 2)',4326)"
+    let sql = "SELECT $call.STArea(), x::int FROM t"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 2 && issues[0].span == .Some(Span { start: 7, end: 7 + call.len() })
+    assert issues[0].autofix.is_none() && cv_fixed(sql, issues) == sql.replace("x::int", "cast(x as int)")
+}
+
+test "CV11 includes the complete Materialize LIST type when inferring document style" {
+    let head = "SELECT ids::uuid list FROM t; SELECT "
+    let value = "CAST(x AS int list)"
+    let sql = "$head$value FROM t"
+    let issues = lint_test_findings(sql, "materialize", "LINT_CV_011")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: head.len() + value.len() })
+    assert cv_fixed(sql, issues) == "${head}x::int list FROM t"
+    let cast = r#"{"CV11":{"preferred_type_casting_style":"cast"}}"#
+    let config = lint_test_selection("LINT_CV_011", cast)?
+    let list = "SELECT ARRAY[1,2,3]::int list FROM t"
+    let fixed = fix_sql(list, "materialize", config, FixOptions { include_unsafe: true })
+    assert fixed.sql == "SELECT cast(ARRAY[1,2,3] as int list) FROM t"
+}
+
+test "CV11 withholds CONVERT edits for types that cannot be arguments" {
+    let code = "LINT_CV_011"
+    let options = r#"{"CV11":{"preferred_type_casting_style":"convert"}}"#
+    for (dialect, expr) in [
+        ("materialize", "x::uuid list"),
+        ("materialize", "CAST(x AS int list)"),
+        ("materialize", "x::text::uuid list"),
+        ("snowflake", "x::OBJECT(foo VARCHAR)"),
+        ("duckdb", "CAST(x AS int[])[1]"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+}
+
+test "CV11 keeps non-native shorthand out of SQLite and Trino fixes" {
+    let code = "LINT_CV_011"
+    let options = r#"{"CV11":{"preferred_type_casting_style":"shorthand"}}"#
+    let config = lint_test_selection(code, options)?
+    let sql = "SELECT CAST(1 AS INTEGER)"
+    let issues = lint_test_findings(sql, "sqlite", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: sql.len() })
+    assert issues[0].autofix.is_none()
+    let nested = "SELECT CAST(CAST(x AS INTEGER) AS REAL) FROM t"
+    let casts = lint_test_findings(nested, "sqlite", code, options)?
+    assert casts.len() == 2 && casts[0].autofix.is_none() && casts[1].autofix.is_none()
+    // SQLFluff disables the entire rule in Trino, even with an explicit preference.
+    assert lint_test_findings(sql, "trino", code, options)?.is_empty()
+    assert fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).sql == "SELECT 1::INTEGER"
+    let inputs = [sql, nested]
+    for dialect in ["sqlite", "trino"] {
+        for input in inputs {
+            let result = fix_sql(input, dialect, config, FixOptions { include_unsafe: true })
+            assert result.sql == input && !result.changed
+        }
+    }
+}

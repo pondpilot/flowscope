@@ -1,0 +1,136 @@
+namespace flowscope
+
+// Db2's partition names and tablespaces are identifiers. Bounds can
+// contain nested expressions, so match only at the list's own depth.
+priv fn rf_db2_partitions(tokens: Vec<Token>, open: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> u64 {
+    if open >= end || tokens[open].text != "(" { return open }
+    let depth = tokens[open].depth + 1
+    let close = rf_close(tokens, open, end)
+    for i in open + 1..close {
+        if tokens[i].depth == depth && (tokens[i].upper is "PARTITION" | "IN") {
+            let _ = rf_relation_path(tokens, i + 1, close, rules, mut out)
+        }
+    }
+    std.num.min(close + 1, end)
+}
+
+priv fn rf_storage_clause(
+    doc: LintInput, at: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) -> u64 {
+    if at + 1 >= end { return at }
+    let tokens = doc.tokens
+    let key = tokens[at].upper
+    let next = tokens[at + 1]
+    let db2 = rules.dialect == "db2"
+    let gp = rules.dialect == "greenplum"
+    if db2 && key == "IN" { return rf_relation_path(tokens, at + 1, end, rules, mut out) }
+    if db2 && key == "SECURITY" && next.word("POLICY") {
+        return rf_relation_path(tokens, at + 2, end, rules, mut out)
+    }
+    if gp && key == "WITH" && next.text == "(" {
+        let close = rf_close(tokens, at + 1, end)
+        for i in at + 2..close {
+            if tokens[i].depth == next.depth + 1 && i + 2 < close && tokens[i].word("COMPRESSTYPE") &&
+                tokens[i + 1].text == "=" && tokens[i + 2].ident() {
+                rf_candidate(tokens[i + 2], .Other, rules, mut out)
+            }
+        }
+        return std.num.min(close + 1, end)
+    }
+    if (gp && key == "DISTRIBUTED" && next.word("BY")) || (db2 && key == "DISTRIBUTE" && (next.upper is "BY" | "ON")) {
+        let i = at + 2
+        if db2 && i < end && tokens[i].word("HASH") { i += 1 }
+        return rf_name_list(tokens, i, end, rules, mut out)
+    }
+    if (db2 || gp) && (key is "PARTITION" | "SUBPARTITION") && next.word("BY") &&
+        at + 3 < end && (tokens[at + 2].upper is "LIST" | "RANGE" | "HASH") {
+        let i = rf_name_list(tokens, at + 3, end, rules, mut out)
+        return if db2 { rf_db2_partitions(tokens, i, end, rules, mut out) } else { i }
+    }
+    if rules.dialect != "vertica" || !next.word("BY") { return at }
+    // Use the expression grammar for clause boundaries so multi-word
+    // types, expression lists and casts stay with the layout expression.
+    let p = ValParser { t: tokens.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: at + 2 }
+    let valid = match key {
+        "ORDER" => (try val_order_list(mut p)).is_ok(),
+        "PARTITION" | "SEGMENTED" => (try val_expr_list(mut p)).is_ok(),
+        "GROUP" => (try val_group_by(mut p)).is_ok(),
+        _ => false,
+    }
+    if !valid { return at }
+    rf_add(mut block, at + 2, p.i, .Expressions)
+    p.i
+}
+
+// Adjacent ALTER actions in Db2 have no comma delimiter. The validator
+// consumes one complete operation, including any defaults or constraints.
+priv fn rf_db2_action_end(doc: LintInput, start: u64, end: u64) -> u64 {
+    let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+    if (val_db2_action(mut p) ?? false) || (p.i == start && (try val_alter_op(mut p)).is_ok()) {
+        if p.i > start { return p.i }
+    }
+    rf_next_keyword(doc.tokens, start, end, doc.tokens[start].depth, ",")
+}
+
+priv fn rf_db2_action_names(
+    doc: LintInput, start: u64, stop: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) -> bool {
+    if start + 1 >= stop { return false }
+    let tokens = doc.tokens
+    let action = tokens[start].upper
+    if !(action is "ADD" | "DROP" | "ALTER" | "ATTACH" | "DETACH") { return false }
+    let at = start + 1
+    let name = at + 1
+    match tokens[at].upper {
+        "PARTITION" => {
+            if name < stop && !(tokens[name].upper is "STARTING" | "ENDING" | "FROM") {
+                let _ = rf_relation_path(tokens, name, stop, rules, mut out)
+            }
+            for i in name..stop {
+                if tokens[i].depth != tokens[at].depth || !(tokens[i].upper is "IN" | "INTO" | "FROM") { continue }
+                if i > name && tokens[i - 1].word("STARTING") { continue }
+                let _ = rf_relation_path(tokens, i + 1, stop, rules, mut out)
+            }
+        },
+        "PERIOD" => { let _ = rf_name_list(tokens, name + 1, stop, rules, mut out) },
+        "VERSIONING" => { let _ = rf_relation_path(tokens, name + 3, stop, rules, mut out) },
+        "SECURITY" | "DISTRIBUTE" => { let _ = rf_storage_clause(doc, at, stop, rules, mut block, mut out) },
+        "MATERIALIZED" => {
+            let open = name + 1
+            if open < stop && tokens[open].text == "(" {
+                out.pending.push(RfTask { start: open + 1, end: rf_close(tokens, open, stop), scope: RfScope {} })
+            }
+        },
+        "CHECK" | "UNIQUE" | "CONSTRAINT" if action != "ADD" => {
+            let _ = rf_relation_path(tokens, name, stop, rules, mut out)
+        },
+        "FOREIGN" if action != "ADD" => { let _ = rf_relation_path(tokens, name + 1, stop, rules, mut out) },
+        "RESTRICT" | "DISTRIBUTION" => (),
+        _ => return false,
+    }
+    true
+}
+
+priv fn rf_db2_index_names(
+    tokens: Vec<Token>, open: u64, close: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let first = open + 1
+    let depth = tokens[open].depth
+    for i in first..=close {
+        if i < close && (tokens[i].depth != depth + 1 || tokens[i].text != ",") { continue }
+        if i > first && !(i == first + 3 && tokens[first].word("BUSINESS_TIME") &&
+            tokens[first + 1].word("WITHOUT") && tokens[first + 2].word("OVERLAPS")) {
+            let stop = if i > first + 1 && tokens[i - 1].word("RANDOM") { i - 1 } else { i }
+            rf_add(mut block, first, stop, .Expressions)
+        }
+        first = i + 1
+    }
+    for i in close + 1..end {
+        if tokens[i].depth != depth { continue }
+        if tokens[i].word("IN") { let _ = rf_relation_path(tokens, i + 1, end, rules, mut out) }
+        if tokens[i].word("EXTEND") && i + 2 < end && tokens[i + 1].word("USING") {
+            let at = if tokens[i + 2].text == "(" { i + 3 } else { i + 2 }
+            let _ = rf_relation_path(tokens, at, end, rules, mut out)
+        }
+    }
+}

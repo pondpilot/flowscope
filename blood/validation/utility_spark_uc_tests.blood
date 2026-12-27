@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "Spark DESCRIBE resolves table names, detail, history and query forms" {
+    for dialect in ["databricks", "sparksql"] {
+        check_val_accept("DESCRIBE TABLE EXTENDED t", dialect)
+        check_val_accept("DESC TABLE FORMATTED db.events", dialect)
+        check_val_error("DESCRIBE TABLE EXTENDED", dialect, "identifier, found: EOF")
+    }
+    check_val_accept("DESCRIBE history", "sparksql")
+    check_val_accept("DESC detail.orders", "sparksql")
+    check_val_accept("DESCRIBE HISTORY delta.`/events` LIMIT 2", "sparksql")
+    check_utility("DESCRIBE DETAIL '/events'; DESCRIBE HISTORY '/events' LIMIT 2; VACUUM '/events' RETAIN 24 HOURS", "sparksql")?
+    check_val_error("DESCRIBE HISTORY '/events' LIMIT", "sparksql", "literal int, found: EOF")
+    check_val_accept("DESCRIBE DETAIL '/events/'", "databricks")
+    check_val_accept("DESCRIBE schema.events PARTITION (ds = '2025-01-01')", "sparksql")
+    check_val_accept("DESCRIBE TABLE EXTENDED events sales.events.id", "sparksql")
+    check_val_accept("DESC EXTENDED db.events AS JSON", "databricks")
+    check_val_accept("DESC QUERY VALUES (2, 'a'), (3, 'b') AS records(id, name)", "sparksql")
+    check_val_accept("DESCRIBE FROM db.events SELECT id", "sparksql")
+    check_val_accept("DESCRIBE QUERY WITH q AS (SELECT x FROM t) SELECT x FROM q", "databricks")
+    check_val_error("DESCRIBE HISTORY t LIMIT x", "sparksql", "literal int, found: x")
+    check_val_accept("DESCRIBE QUERY SELECT FROM", "sparksql")
+    check_val_error("DESCRIBE QUERY SELECT 1 +", "sparksql", "an expression, found: EOF")
+    check_val_error("DESC QUERY TABLE", "databricks", "identifier, found: EOF")
+    check_val_error("DESCRIBE TABLE t PARTITION (y = 1,)", "sparksql", "identifier, found: )")
+}
+
+test "Spark SHOW validates partitions, functions and optional pattern scopes" {
+    check_utility("SHOW TABLE EXTENDED FROM db LIKE 'dim*' PARTITION (ds = '2025-01-01', id = -1)", "sparksql")?
+    check_utility("SHOW SYSTEM FUNCTIONS db.trim", "sparksql")?
+    check_utility("SHOW USER FUNCTIONS IN db 'cost*'", "databricks")?
+    check_utility("SHOW SCHEMAS FROM IDENTIFIER(:catalog) LIKE 's*'", "databricks")?
+    check_utility("SHOW CREATE TABLE db.events AS SERDE", "sparksql")?
+    check_utility("SHOW TBLPROPERTIES db.events (created.by)", "sparksql")?
+    check_val_error("SHOW PARTITIONS t PARTITION (s = )", "databricks", "a value, found: )")
+    check_val_error("SHOW FUNCTIONS trim extra", "databricks", "end of statement, found: extra")
+    check_val_error("SHOW FUNCTIONS FROM db LIKE", "databricks", "string literal, found: EOF")
+    check_val_error("SHOW CREATE TABLE t AS STRING", "sparksql", "SERDE, found: STRING")
+}
+
+test "Unity Catalog inspection validates policy targets, grants and recipients" {
+    check_utility("DESCRIBE POLICY access ON METASTORE; DESC STORAGE CREDENTIAL cred; DESCRIBE PROCEDURE EXTENDED proc", "databricks")?
+    check_utility("SHOW ALL IN SHARE s; SHOW SHARES IN PROVIDER p LIKE 'q*'; SHOW GROUPS WITH USER `a@example.com`", "databricks")?
+    check_utility("SHOW GRANTS ON CATALOG; SHOW GRANT `user` ON EXTERNAL LOCATION loc; SHOW GRANTS TO RECIPIENT org", "databricks")?
+    check_utility("SHOW TABLES DROPPED IN cat.db LIMIT 5", "databricks")?
+    check_utility("SHOW EFFECTIVE POLICIES ON TABLE cat.db.t", "databricks")?
+    check_val_error("SHOW EFFECTIVE POLICIES ON VIEW v", "databricks", "METASTORE, found: VIEW")
+    check_val_error("SHOW GROUPS WITH GROUP", "databricks", "principal, found: EOF")
+    check_val_error("SHOW SHARES IN c", "databricks", "PROVIDER, found: c")
+    check_val_error("SHOW GRANTS ON EXTERNAL LOCATION", "databricks", "identifier, found: EOF")
+    check_val_error("SHOW TABLES DROPPED LIMIT -1", "databricks", "literal int, found: -")
+    check_val_error("DESC CATALOG EXTENDED", "databricks", "identifier, found: EOF")
+}
+
+test "Spark repairs and pipeline expectations reject incomplete or unrelated clauses" {
+    check_utility("MSCK REPAIR TABLE t SYNC PARTITIONS; REPAIR TABLE t DROP PARTITIONS", "sparksql")?
+    check_utility("MSCK REPAIR SCHEMA s PRIVILEGES; MSCK REPAIR ANY FILE PRIVILEGES; REPAIR TABLE t SYNC METADATA", "databricks")?
+    check_utility("CONSTRAINT recent EXPECT (dt > '2024-01-01') ON VIOLATION DROP ROW", "sparksql")?
+    check_utility("CONSTRAINT positive EXPECT (amount > 0) ON VIOLATION FAIL UPDATE", "databricks")?
+    check_val_error("CONSTRAINT c CHECK (x > 0)", "databricks", "an SQL statement")
+    check_val_error("CONSTRAINT c EXPECT (x) ON VIOLATION SKIP", "sparksql", "DROP ROW or FAIL UPDATE")
+    check_val_error("MSCK REPAIR TABLE t ADD", "sparksql", "PARTITIONS, found: EOF")
+    check_val_error("MSCK REPAIR ANY FILE", "databricks", "PRIVILEGES, found: EOF")
+    check_val_error("REPAIR TABLE t SYNC FILES", "databricks", "PARTITIONS, found: FILES")
+}
+
+test "Delta maintenance validates expressions, operation parameters and dry runs" {
+    check_utility("FSCK REPAIR TABLE logs VERIFY FILES MODIFIED BETWEEN now() - INTERVAL 1 DAY AND current_timestamp() DRY RUN", "databricks")?
+    check_utility("REORG logs WHERE ds > '2025-01-01' APPLY (PURGE)", "databricks")?
+    check_utility("REORG TABLE logs APPLY (UPGRADE UNIFORM (ICEBERG_COMPAT_VERSION = 2))", "databricks")?
+    check_utility("SYNC SCHEMA main.raw AS EXTERNAL FROM hive.raw SET OWNER `data team` DRY RUN", "databricks")?
+    check_utility("UNDROP MATERIALIZED VIEW WITH ID '00000000-0000-0000-0000-000000000000'", "databricks")?
+    check_val_error("FSCK REPAIR TABLE t VERIFY FILES MODIFIED BETWEEN now() AND", "databricks", "an expression, found: EOF")
+    check_val_error("FSCK REPAIR TABLE t VERIFY ALL FILES DRY", "databricks", "RUN, found: EOF")
+    check_val_error("REORG TABLE t APPLY (SET PARQUET (FORMAT_VERSION = 2))", "databricks", "string literal, found: 2")
+    check_val_error("REORG TABLE t APPLY (VACUUM)", "databricks", "UPGRADE UNIFORM or SET PARQUET")
+    check_val_error("SYNC SCHEMA s AS FOREIGN FROM db", "databricks", "EXTERNAL, found: FOREIGN")
+    check_val_error("UNDROP TABLE WITH ID 123", "databricks", "string literal, found: 123")
+    check_val_error("REORG TABLE t APPLY (PURGE)", "sparksql", "an SQL statement")
+}

@@ -1,0 +1,305 @@
+namespace flowscope
+
+test "AM05 and AM08 distinguish Databricks AS aliases from the following join" {
+    let sql = "SELECT t.id FROM t LEFT JOIN u AS join USING (id)"
+    let style = lint_test_findings(sql, "databricks", "LINT_AM_005")?
+    let join = sql.find("join")?
+    assert style.len() == 1 && style[0].span == .Some(Span { start: join, end: join + 4 })
+    assert style[0].autofix.is_none()
+    let cross = lint_test_findings(sql, "databricks", "LINT_AM_008")?
+    assert cross.len() == 2 && cross[0].span == .Some(Span { start: sql.find("LEFT")?, end: join - 1 })
+    assert cross[1].span == .Some(Span { start: join, end: sql.len() })
+    let quoted = sql.replace("AS join", "AS `join`")
+    for code in ["LINT_AM_005", "LINT_AM_008"] {
+        assert lint_test_findings(quoted, "databricks", code)?.is_empty()
+    }
+    let side = "SELECT t.id FROM t AS left JOIN u ON t.id=u.id"
+    assert lint_test_findings(side, "databricks", "LINT_AM_005")?.is_empty()
+    assert lint_test_findings(side.replace("left", "`left`"), "databricks", "LINT_AM_005")?.len() == 1
+}
+
+test "AM05 distinguishes ClickHouse strictness from an unqualified JOIN" {
+    for op in ["ANY JOIN", "ALL JOIN", "GLOBAL ANY JOIN", "ANY INNER JOIN", "LEFT ANY JOIN"] {
+        let sql = "SELECT t.id FROM t $op u ON t.id=u.id"
+        assert !statement_spans(sql, "clickhouse").is_empty()
+        assert am_test_issues(sql, "clickhouse", .Null).is_empty()
+    }
+    let plain = "SELECT t.id FROM t JOIN u ON t.id=u.id"
+    let issues = am_test_issues(plain, "clickhouse", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_005"
+    assert am_test_apply(plain, issues[0]) == plain.replace("JOIN", "INNER JOIN")
+    let missing = am_test_issues("SELECT t.id FROM t ANY JOIN u", "clickhouse", .Null)
+    assert missing.len() == 1 && missing[0].code == "LINT_AM_008"
+    assert missing[0].span == .Some(Span { start: 19, end: 29 }) && missing[0].autofix.is_none()
+}
+
+
+test "AM05 and AM08 use the dialect to distinguish NATURAL from a table alias" {
+    let sql = "SELECT t.id FROM t NATURAL JOIN u"
+    assert am_test_issues(sql, "ansi", .Null).is_empty()
+    for dialect in ["bigquery", "mssql", "db2"] {
+        let issues = am_test_issues(sql, dialect, .Null)
+        assert issues.len() == 2
+        assert issues[0].code == "LINT_AM_005" && issues[1].code == "LINT_AM_008"
+        assert am_test_apply(sql, issues[0]) == "SELECT t.id FROM t NATURAL INNER JOIN u"
+    }
+}
+
+test "AM03 excludes the combined BigQuery aggregate grouping modifier" {
+    let sql = "FROM sales |> AGGREGATE SUM(amount) AS total GROUP AND ORDER BY category, item DESC"
+    assert !statement_spans(sql, "bigquery").is_empty()
+    assert am_test_issues(sql, "bigquery", .Null).is_empty()
+    let normal = "SELECT id FROM t ORDER BY category, item DESC"
+    let issues = am_test_issues(normal, "bigquery", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_003"
+}
+
+
+test "AM03 inserts a direction before MySQL GROUP_CONCAT separators" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT GROUP_CONCAT(v ORDER BY w DESC, v SEPARATOR '|') FROM t"
+        let issues = am_test_issues(sql, dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_003"
+        assert am_test_apply(sql, issues[0]) == sql.replace("v SEPARATOR", "v ASC SEPARATOR")
+    }
+}
+
+test "AM05 handles mutation table lists and BigQuery pipe joins without implying a missing predicate" {
+    let config = fix_config(["LINT_AM_005", "LINT_AM_008"])
+    for (dialect, sql) in [
+        ("mysql", "UPDATE a JOIN b SET a.x=b.x"),
+        ("mariadb", "DELETE a FROM a JOIN b USING (id) WHERE b.x=1"),
+        ("mssql", "UPDATE a SET a.x=b.x FROM a JOIN b ON a.id=b.id"),
+        ("mssql", "UPDATE a SET k = k=k FROM a JOIN b ON b.k=a.k"),
+        ("fabric", "UPDATE a SET k = k=k OUTPUT inserted.k FROM a JOIN b ON b.k=a.k"),
+        ("mssql", "DELETE TOP 1 a FROM a JOIN b ON b.k=a.k"),
+        ("fabric", "DELETE TOP @n a FROM a JOIN b ON b.k=a.k"),
+        ("hive", "FROM a JOIN b ON a.id=b.id INSERT INTO TABLE dst SELECT a.id"),
+        ("bigquery", "FROM a |> JOIN b ON a.id=b.id"),
+    ] {
+        let start = sql.find("JOIN")?
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 4 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+        let fixed = sql.replace("JOIN", "INNER JOIN")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, config, FixOptions {}).changed
+        assert lint_test_findings(sql.replace("JOIN", "LEFT JOIN"), dialect, "LINT_AM_005")?.is_empty()
+    }
+    let unrestricted = "FROM a |> JOIN b"
+    assert lint_test_findings(unrestricted, "bigquery", "LINT_AM_008")?.is_empty()
+}
+
+test "AM05 recognizes qualified ClickHouse joins before planning a fix" {
+    let config = lint_test_selection("LINT_AM_005", r#"{"AM05":{"fully_qualify_join_types":"both"}}"#)?
+    for op in ["GLOBAL LEFT ANY OUTER JOIN", "LEFT ASOF OUTER JOIN", "RIGHT ALL OUTER JOIN", "LEFT SEMI JOIN"] {
+        let sql = "SELECT t.id FROM t $op u ON t.id=u.id"
+        assert lint_source(sql, "clickhouse", config, .None).is_empty()
+        assert !fix_sql(sql, "clickhouse", config, FixOptions { include_unsafe: true }).changed
+    }
+    let paste = "SELECT t.id FROM t GLOBAL PASTE JOIN u"
+    let missing = lint_test_findings(paste, "clickhouse", "LINT_AM_008")?
+    assert missing.len() == 1 && missing[0].span == .Some(Span { start: paste.find("GLOBAL")?, end: paste.len() })
+    assert missing[0].autofix.is_none()
+    let alias = "SELECT t.id FROM t GLOBAL JOIN u ON global.id=u.id"
+    assert fix_sql(alias, "clickhouse", config, FixOptions {}).sql == alias.replace("JOIN", "INNER JOIN")
+}
+
+test "AM05 and AM08 handle ClickHouse ONLY without generating an invalid INNER JOIN" {
+    let config = fix_config(["LINT_AM_005"])
+    let sql = "SELECT t.id FROM t ONLY JOIN u ON t.id=u.id"
+    check_utility(sql, "clickhouse")?
+    let at = sql.find("JOIN")?
+    let found = lint_test_findings(sql, "clickhouse", "LINT_AM_005")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 4 })
+    assert found[0].autofix.is_none()
+    assert !fix_sql(sql, "clickhouse", config, FixOptions { include_unsafe: true }).changed
+    for (op, clause) in [
+        ("ONLY", "JOIN u"), ("ONLY LEFT", "LEFT JOIN u"), ("LOCAL", "JOIN u"), ("LOCAL ANY", "ANY JOIN u"),
+    ] {
+        let missing = "SELECT t.id FROM t $op JOIN u"
+        let hits = lint_test_findings(missing, "clickhouse", "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: missing.find(clause)?, end: missing.len() })
+        assert hits[0].autofix.is_none()
+    }
+    let local = sql.replace("ONLY", "LOCAL")
+    let fixed = fix_sql(local, "clickhouse", config, FixOptions {})
+    assert fixed.sql == local.replace("JOIN", "INNER JOIN")
+    check_utility(fixed.sql, "clickhouse")?
+    assert !fix_sql(fixed.sql, "clickhouse", config, FixOptions {}).changed
+}
+
+test "AM08 binds deferred T-SQL predicates and keeps MySQL index hint joins diagnostic only" {
+    let nested = "SELECT 1 FROM a LEFT OUTER JOIN b LEFT OUTER JOIN c ON b.k=c.k ON a.id=b.id"
+    assert lint_test_findings(nested, "mssql", "LINT_AM_008")?.is_empty()
+    let missing = nested.replace(" ON a.id=b.id", "")
+    let outer = lint_test_findings(missing, "mssql", "LINT_AM_008")?
+    assert outer.len() == 1 && outer[0].span == .Some(Span { start: missing.find("LEFT")?, end: missing.len() })
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT t.id FROM t JOIN u IGNORE INDEX FOR JOIN(idx) ON t.id=u.id"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("JOIN")?, end: sql.len() })
+        assert hits[0].autofix.is_none()
+        let config = fix_config(["LINT_AM_005", "LINT_AM_008"])
+        let fixed = sql.replace("JOIN u", "INNER JOIN u")
+        assert fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).sql == fixed
+        for tail in [" USING (id)", " WHERE t.id=u.id"] {
+            assert lint_test_findings(sql.replace(" ON t.id=u.id", tail), dialect, "LINT_AM_008")?.is_empty()
+        }
+    }
+}
+
+test "AM08 distinguishes T-SQL USING aliases from direct join conditions" {
+    let sql = "SELECT 1 FROM a LEFT JOIN b USING (id)"
+    let config = fix_config(["LINT_AM_008"])
+    for query in [sql.clone(), "$sql JOIN c ON b.id=c.id"] {
+        let hits = lint_test_findings(query, "mssql", "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: query.find("LEFT")?, end: query.len() })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(query, "mssql", config, FixOptions { include_unsafe: true }).changed
+    }
+    assert lint_test_findings(sql, "postgres", "LINT_AM_008")?.is_empty()
+    assert lint_test_findings("$sql WHERE a.id=b.id", "mssql", "LINT_AM_008")?.is_empty()
+    assert lint_test_findings(sql.replace("b USING", "b AS x USING"), "mssql", "LINT_AM_008")?.is_empty()
+}
+
+test "AM05 checks grouped joins that start with VALUES and leaves set operands separate" {
+    let config = fix_config(["LINT_AM_005"])
+    for rows in ["VALUES (1, 2) AS v(x, y)", "VALUES 1, 2 AS v(x)"] {
+        let sql = "SELECT * FROM ($rows JOIN b ON v.x = b.x)"
+        let hits = lint_test_findings(sql, "sparksql", "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        assert lint_test_findings(sql, "sparksql", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(sql, "sparksql", "LINT_AM_008")?.is_empty()
+        assert fix_sql(sql, "sparksql", config, FixOptions {}).sql == sql.replace("JOIN", "INNER JOIN")
+        let bare = sql.replace(" ON v.x = b.x", "")
+        let cross = lint_test_findings(bare, "sparksql", "LINT_AM_008")?
+        assert cross.len() == 1 && cross[0].span == .Some(Span { start, end: bare.len() - 1 })
+    }
+    let set_query = "SELECT 1 FROM (VALUES 1, 2 UNION ALL SELECT * FROM b JOIN c ON b.x=c.x)"
+    assert fix_sql(set_query, "sparksql", config, FixOptions {}).sql == set_query.replace("JOIN", "INNER JOIN")
+}
+
+test "AM05 sees a JOIN following a complete inline row list through nested groups" {
+    let config = fix_config(["LINT_AM_005"])
+    for (dialect, rows) in [
+        ("ansi", "VALUE (1) z"), ("bigquery", "VALUES (1) AS z(k)"),
+        ("mysql", "VALUES (1), (2) AS z(k)"), ("mssql", "VALUES ROW(1)"),
+        ("sparksql", "VALUES 1,2 AS z(k)"), ("duckdb", "VALUES ((SELECT 1)) z"),
+        ("oracle", "VALUES 1, 2 AS z(k)"), ("sqlite", "VALUES (1), (2) AS z(k)"),
+    ] {
+        let sql = "SELECT * FROM (($rows JOIN (SELECT k FROM q) x ON x.k=z.k))"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("JOIN", "INNER JOIN")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "AM04 AM07 and AM08 treat Oracle scalar rows as one source" {
+    for keyword in ["VALUE", "VALUES"] {
+        let rows = "$keyword 1, 2 AS z(k)"
+        let set_query = "SELECT * FROM $rows UNION ALL SELECT 1"
+        assert lint_test_findings(set_query, "oracle", "LINT_AM_004")?.is_empty()
+        let hits = lint_test_findings(set_query, "oracle", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: set_query.len() })
+        let joined = "SELECT x.k FROM x JOIN $rows ON z.k=x.k"
+        assert lint_test_findings(joined, "oracle", "LINT_AM_008")?.is_empty()
+    }
+}
+
+test "AM08 recognizes a T-SQL USING alias after inline rows" {
+    for rows in ["VALUES (1)", "VALUES ROW(1)", "VALUE (1)"] {
+        let sql = "SELECT x.k FROM x JOIN $rows USING(k)"
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 18, end: sql.len() })
+        assert hits[0].autofix.is_none()
+        assert lint_test_findings(sql, "mssql", "LINT_ST_007")?.is_empty()
+        let joined = sql.replace("USING(k)", "z ON x.k=z.k")
+        assert lint_test_findings(joined, "mssql", "LINT_AM_008")?.is_empty()
+    }
+}
+
+test "AM05 and AM08 diagnose ambiguous join prefixes without changing join semantics" {
+    let config = fix_config(["LINT_AM_005", "LINT_AM_008"])
+    for (dialect, sql) in [
+        ("clickhouse", "SELECT x FROM t ARRAY JOIN arr ARRAY JOIN arr AS x"),
+        ("bigquery", "SELECT hit FROM t, UNNEST([1, 2]) AS hit WITH OFFSET SEMI JOIN foo"),
+        ("bigquery", "SELECT hit FROM t, UNNEST([1, 2]) AS hit WITH OFFSET ANTI JOIN foo"),
+        ("starrocks", "SELECT t.x FROM t SEMI JOIN u ON t.x=u.x"),
+        ("clickhouse", "SELECT t.x FROM t ANTI JOIN u ON t.x=u.x"),
+        ("hive", "SELECT t.x FROM t ANTI JOIN u ON t.x=u.x"),
+        ("mssql", "SELECT t.x FROM t HASH JOIN u ON t.x=u.x"),
+        ("mssql", "SELECT t.x FROM t LOOP JOIN u ON t.x=u.x"),
+        ("snowflake", "SELECT t.x FROM t DIRECTED JOIN u ON t.x=u.x"),
+    ] {
+        let join = sql.rfind("JOIN")?
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: join, end: join + 4 })
+        assert hits[0].autofix.is_none()
+        let cross = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        if sql.contains(" ON ") { assert cross.is_empty() }
+        else { assert cross.len() == 1 && cross[0].span == .Some(Span { start: join, end: sql.len() }) }
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, op) in [
+        ("duckdb", "ANTI"), ("sparksql", "SEMI"), ("hive", "SEMI"), ("vertica", "ANTI"),
+        ("clickhouse", "LEFT SEMI"), ("clickhouse", "ANTI LEFT"),
+        ("mssql", "LEFT HASH"), ("snowflake", "LEFT DIRECTED"),
+    ] {
+        let sql = "SELECT t.x FROM t $op JOIN u ON t.x=u.x"
+        assert !statement_spans(sql, dialect).is_empty()
+        assert lint_source(sql, dialect, config, .None).is_empty()
+    }
+    let explicit = "SELECT x FROM t ARRAY JOIN arr AS a ARRAY JOIN arr2 AS x"
+    assert lint_source(explicit, "clickhouse", config, .None).is_empty()
+}
+
+test "AM08 bounds join clauses at dialect modifiers and resolves deferred predicates" {
+    for (dialect, tail, anchor) in [
+        ("ansi", "GLOBAL LEFT JOIN u", "LEFT JOIN u"),
+        ("clickhouse", "GLOBAL LEFT JOIN u", "GLOBAL LEFT JOIN u"),
+        ("mssql", "HASH JOIN u", "JOIN u"),
+        ("snowflake", "DIRECTED JOIN u", "JOIN u"),
+        ("snowflake", "AS x DIRECTED JOIN u", "DIRECTED JOIN u"),
+        ("snowflake", "JOIN u UNPIVOT (v FOR k IN (a,b)) AS z", "JOIN u"),
+        ("mssql", "JOIN u OPTION (RECOMPILE)", "JOIN u"),
+        ("clickhouse", "JOIN u SETTINGS max_threads=2", "JOIN u"),
+        ("mysql", "JOIN u FORCE INDEX FOR GROUP BY (idx) ON t.id=u.id", "JOIN u FORCE INDEX FOR GROUP BY (idx) ON t.id=u.id"),
+    ] {
+        let sql = "SELECT t.id FROM t $tail"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        let start = sql.find(anchor)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + anchor.len() })
+        assert hits[0].autofix.is_none()
+    }
+    for child in ["CROSS JOIN b", "OUTER APPLY f(t.id) AS b"] {
+        let sql = "SELECT t.id FROM t JOIN u $child"
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("JOIN")?, end: sql.len() })
+        assert lint_source("$sql ON t.id=u.id", "mssql", fix_config(["LINT_AM_008"]), .None).is_empty()
+    }
+}
+
+
+test "AM08 anchors the actual join operator after a contextual alias" {
+    for (dialect, name) in [
+        ("postgres", "SEMI"), ("trino", "ANTI"), ("sparksql", "ASOF"), ("sqlite", "ASOF"),
+        ("snowflake", "SEMI"), ("ansi", "POSITIONAL"),
+    ] {
+        let sql = "SELECT a.id FROM a $name CROSS JOIN b"
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+    }
+    for (dialect, op, anchor) in [
+        ("ansi", "POSITIONAL FULL", "FULL"), ("clickhouse", "ANY LEFT OUTER", "LEFT OUTER"),
+        ("clickhouse", "ANY FULL", "FULL"), ("clickhouse", "ANY LEFT", "ANY LEFT"),
+    ] {
+        let sql = "SELECT a.id FROM a $op JOIN b"
+        let found = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: sql.find(anchor)?, end: sql.len() })
+    }
+}

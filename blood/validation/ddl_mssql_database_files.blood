@@ -1,0 +1,96 @@
+namespace flowscope
+
+priv fn val_mssql_db_size(mut p: ValParser, option: u64) fails { ValError } {
+    if p.t[option].word("MAXSIZE") && val_take(mut p, "UNLIMITED") { return }
+    val_mssql_integer(mut p)?
+    if (val_key(p) is "KB" | "MB" | "GB" | "TB") || (p.t[option].word("FILEGROWTH") && val_matches(p, "%")) {
+        p.i += 1
+    }
+}
+
+// Plain ON file specs need a physical path. In an explicit PRIMARY
+// or LOG group the server can supply the path for a logical file name.
+// MODIFY FILE must identify the logical file and may also rename it.
+priv fn val_mssql_db_file(mut p: ValParser, action: view str) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        if !val_kind(p, "word") { fail val_expected(p, "file specification") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct file option") }
+        p.i += 1
+        match p.t[key].upper {
+            "NAME" | "NEWNAME" if p.t[key].word("NAME") || action == "MODIFY" => {
+                val_need(mut p, "=")?
+                if val_kind(p, "string") { val_mssql_text(mut p)? } else { val_mssql_source_ident(mut p, "identifier")? }
+            },
+            "FILENAME" => {
+                val_need(mut p, "=")?
+                val_mssql_text(mut p)?
+            },
+            "SIZE" | "MAXSIZE" | "FILEGROWTH" => {
+                val_need(mut p, "=")?
+                val_mssql_db_size(mut p, key)?
+            },
+            "OFFLINE" if action == "MODIFY" => (),
+            _ => { p.i = key; fail val_expected(p, "file option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if action == "CREATE" && !seen.contains("FILENAME") { fail val_expected(p, "FILENAME") }
+    if action == "MODIFY" && !seen.contains("NAME") { fail val_expected(p, "NAME") }
+    if (action is "ADD" | "PRIMARY" | "LOG") && !seen.contains("NAME") && !seen.contains("FILENAME") {
+        fail val_expected(p, "NAME or FILENAME")
+    }
+    val_need(mut p, ")")?
+    // A sparse snapshot file may only specify its name and path.
+    !seen.contains("SIZE") && !seen.contains("MAXSIZE") && !seen.contains("FILEGROWTH")
+}
+
+priv fn val_mssql_db_filegroup(mut p: ValParser, create: bool) fails { ValError } {
+    val_mssql_source_ident(mut p, "identifier")?
+    if val_take(mut p, "CONTAINS") {
+        if !val_take(mut p, "MEMORY_OPTIMIZED_DATA") { val_need(mut p, "FILESTREAM")? }
+    }
+    if create { let _ = val_take(mut p, "DEFAULT") }
+}
+
+// Only a comma before another file is part of this list. CREATE
+// consumes the comma before each new FILEGROUP separately.
+priv fn val_mssql_db_files(mut p: ValParser, action: view str) -> bool fails { ValError } {
+    let snapshot = val_mssql_db_file(mut p, action)?
+    while val_next_is(p, "(") && val_take(mut p, ",") {
+        let sparse = val_mssql_db_file(mut p, action)?
+        snapshot = snapshot && sparse
+    }
+    snapshot
+}
+
+priv fn val_mssql_db_change_file(mut p: ValParser, action: u64) fails { ValError } {
+    if val_take(mut p, "FILEGROUP") {
+        if p.t[action].word("ADD") { val_mssql_db_filegroup(mut p, false)?; return }
+        val_mssql_source_ident(mut p, "identifier")?
+        if p.t[action].word("REMOVE") { return }
+        if val_take(mut p, "NAME") {
+            val_need(mut p, "=")?
+            val_mssql_source_ident(mut p, "identifier")?
+        } else if val_take(mut p, "DEFAULT") { return }
+        else if val_key(p) is "READONLY" | "READWRITE" | "READ_ONLY" | "READ_WRITE" |
+            "AUTOGROW_SINGLE_FILE" | "AUTOGROW_ALL_FILES" {
+            p.i += 1
+            val_mssql_db_termination(mut p)?
+        } else { fail val_expected(p, "filegroup option") }
+        return
+    }
+    if p.t[action].word("ADD") { let _ = val_take(mut p, "LOG") }
+    val_need(mut p, "FILE")?
+    if p.t[action].word("REMOVE") { val_mssql_source_ident(mut p, "identifier")? }
+    else if p.t[action].word("MODIFY") { let _ = val_mssql_db_file(mut p, "MODIFY")? }
+    else {
+        let _ = val_mssql_db_files(mut p, "ADD")?
+        if val_take(mut p, "TO") {
+            val_need(mut p, "FILEGROUP")?
+            val_mssql_source_ident(mut p, "identifier")?
+        }
+    }
+}

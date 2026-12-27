@@ -1,0 +1,68 @@
+namespace flowscope
+
+test "SQLFluff can lint implicit SQLite and ClickHouse mutation aliases" {
+    for dialect in ["sqlite", "clickhouse"] {
+        for sql in [
+            "DELETE FROM dst a WHERE a.k=1", "UPDATE dst a SET k=1 WHERE a.k=1",
+            "UPDATE dst a SET k=b.k FROM src AS b WHERE b.k=a.k",
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+        for sql in ["UPDATE dst a b SET k=1 WHERE k=2", "DELETE FROM dst AS", "UPDATE dst AS a SET k=",
+            "DELETE FROM dst a WHERE", "UPDATE dst SET k=1 FROM"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    for sql in ["UPDATE dst a INDEXED BY ix SET k=1", "DELETE FROM dst 'a' WHERE a.k=1"] {
+        assert (try parse_sql_with_dialect(sql, "sqlite")).is_err()
+        assert parse_sql_input(sql, "sqlite", true)?.len() == 1
+    }
+    for sql in ["INSERT INTO dst a VALUES (1)", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM dst a WHERE a.k=1; END"] {
+        assert (try parse_sql_input(sql, "sqlite", true)).is_err()
+    }
+}
+
+test "ClickHouse lint accepts ANSI UPDATE FROM and optional predicates" {
+    for sql in ["UPDATE dst SET k=1", "DELETE FROM dst", "DELETE FROM dst AS a WHERE a.k=1",
+        "UPDATE dst AS a SET a.k=b.k FROM src b WHERE a.id=b.id",
+        "UPDATE dst SET k=a.k FROM (SELECT k FROM src q) a WHERE a.k=dst.k",
+        "UPDATE dst SET k=a.k FROM (SELECT k FROM src q) AS a"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+        assert parse_sql_input(sql, "clickhouse", true)?.len() == 1
+    }
+    for sql in ["UPDATE dst SET k=1 FROM src WHERE", "DELETE FROM dst IN PARTITION 1",
+        "UPDATE dst AS a SET k=1 IN PARTITION 1", "DELETE FROM dst WHERE",
+        "DELETE FROM dst ON CLUSTER c", "UPDATE dst ON CLUSTER c SET k=1", "UPDATE dst AS SET SET k=1"] {
+        assert (try parse_sql_input(sql, "clickhouse", true)).is_err()
+    }
+}
+
+test "SQLFluff MERGE still requires INTO, a source, a predicate and appropriate match actions" {
+    for dialect in ["mysql", "mariadb", "clickhouse"] {
+        for sql in [
+            "MERGE INTO dst AS a USING src b ON a.k=b.k WHEN MATCHED THEN DELETE;",
+            "MERGE INTO dst t USING (SELECT k FROM src q) AS a ON t.k=a.k WHEN MATCHED THEN DELETE;",
+            "MERGE INTO dst t USING src s ON t.k=s.k WHEN NOT MATCHED THEN INSERT",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN MATCHED AND src.k>1 THEN UPDATE SET k=src.k WHEN NOT MATCHED THEN INSERT (k) VALUES (src.k)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let statements = parse_sql_input(sql, dialect, true)?
+            assert statements.len() == 1 && statements[0].kind == "MERGE"
+        }
+        for sql in [
+            "MERGE dst USING src ON dst.k=src.k WHEN MATCHED THEN DELETE",
+            "MERGE INTO (SELECT k FROM dst) t USING s ON t.k=s.k WHEN MATCHED THEN DELETE",
+            "MERGE INTO dst USING src ON dst.k=src.k",
+            "MERGE INTO dst USING src WHEN MATCHED THEN DELETE",
+            "MERGE INTO dst USING (src) ON dst.k=src.k WHEN MATCHED THEN DELETE",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN NOT MATCHED THEN INSERT VALUES ()",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN MATCHED THEN INSERT VALUES (1)",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN NOT MATCHED THEN DELETE",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN NOT MATCHED BY SOURCE THEN DELETE",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN MATCHED THEN UPDATE SET k=",
+            "MERGE INTO dst USING src ON dst.k=src.k WHEN MATCHED THEN DELETE OUTPUT k",
+        ] { assert (try parse_sql_input(sql, dialect, true)).is_err() }
+    }
+    assert (try parse_sql_input("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE", "sqlite", true)).is_err()
+}

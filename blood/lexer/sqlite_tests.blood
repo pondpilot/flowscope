@@ -1,0 +1,39 @@
+namespace flowscope
+
+test "SQLite blob literals use complete octets without whitespace or escapes" {
+    for literal in ["X''", "x'F1'", "X'0000FFa3'"] {
+        assert parse_sql_with_dialect("SELECT $literal", "sqlite")?.len() == 1
+    }
+    for literal in ["X'1'", "x'FG'", "X'A B'", "X'Ω'", "X'0_1'", "X'12345"] {
+        let sql = "SELECT $literal"
+        assert lex_failed(lex(sql, "sqlite"), "sqlite")
+        assert (try parse_sql_with_dialect(sql, "sqlite")).is_err()
+    }
+    let t = lex("SELECT x'FF''title'", "sqlite")
+    assert t.len() == 3 && t[1].text == "x'FF'" && t[2].text == "'title'"
+    assert lex_invalid(lex("SELECT X'0A B1'", "sqlite"), "sqlite") == .Some((11, "Invalid digit in binary literal"))
+    assert parse_sql_with_dialect("SELECT X'0A B1'", "trino")?.len() == 1
+}
+
+test "SQLite numeric literals cannot absorb aliases or leave partial exponents" {
+    for literal in ["0X7AF", "0xFC_B7", "1_000.7_8", "2E+2_3", "3.5", ".06"] {
+        let sql = "SELECT $literal n"
+        let t = lex(sql, "sqlite")
+        assert t.len() == 3 && t[1].kind == "number" && t[1].text == literal
+        assert parse_sql_with_dialect(sql, "sqlite")?.len() == 1
+    }
+    for bad in ["0x", "0X_D", "0xFG", "0X14x", "123abc", "1L", "1.0e", "123.4e5ghi", "2é", "3_"] {
+        assert (try parse_sql_with_dialect("SELECT $bad", "sqlite")).is_err()
+    }
+    assert parse_sql_with_dialect("SELECT 0 X7AF, 123 \"abc\"", "sqlite")?.len() == 1
+}
+
+test "SQLite names and complement operators preserve distinct source ranges" {
+    let sql = r"SELECT ~~🍎, ~~~t.a$b, $ns::item(key) FROM 🍏 AS t"
+    let t = lex(sql, "sqlite")
+    assert t[1].text == "~" && t[2].text == "~" && t[3].text == "🍎"
+    assert t[3].start == 9 && t[3].end == 13
+    assert t[10].text == r"a$b" && t[12].text == r"$ns::item(key)"
+    assert parse_sql_with_dialect(sql, "sqlite")?.len() == 1
+    assert !lex("x ~~ y", "postgres").any { token => token.text == "~" }
+}

@@ -1,0 +1,155 @@
+namespace flowscope
+
+// BACKUP and RESTORE share device lists and media options. The direction
+// determines which clauses can occur before and after the devices.
+priv fn val_mssql_backup(mut p: ValParser) fails { ValError } {
+    let backup = val_matches(p, "BACKUP")
+    p.i += 1
+    if (val_key(p) is "MASTER" | "SERVICE") || backup && val_matches(p, "CERTIFICATE") {
+        val_mssql_backup_key(mut p, backup)?
+        return
+    }
+    let media = !backup && (val_key(p) is "FILELISTONLY" | "HEADERONLY" | "LABELONLY" | "VERIFYONLY" | "REWINDONLY")
+    if media {
+        p.i += 1
+    } else {
+        let database = val_take(mut p, "DATABASE")
+        if !database { val_need(mut p, "LOG")? }
+        if val_key(p) is "TO" | "FROM" | "WITH" { fail val_expected(p, "database name") }
+        val_mssql_ident_or_variable(mut p)?
+        if (database || !backup) && (val_key(p) is "FILE" | "FILEGROUP" | "PAGE" | "READ_WRITE_FILEGROUPS") {
+            val_mssql_media_file(mut p)?
+            while val_take(mut p, ",") { val_mssql_media_file(mut p)? }
+        }
+    }
+    // RESTORE VERIFYONLY and other media inspections require a device.
+    // DATABASE and LOG also have operations without a transfer.
+    if media || (val_key(p) is "TO" | "FROM") {
+        val_need(mut p, val_choice(backup, "TO", "FROM"))?
+        val_mssql_devices(mut p)?
+        if backup {
+            while val_pair(mut p, "MIRROR", "TO") { val_mssql_devices(mut p)? }
+        }
+    }
+    if !val_take(mut p, "WITH") { return }
+    loop {
+        val_mssql_media_option(mut p, backup)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_media_file(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "READ_WRITE_FILEGROUPS") { return }
+    let page = val_take(mut p, "PAGE")
+    if !page && !val_take(mut p, "FILE") { val_need(mut p, "FILEGROUP")? }
+    val_need(mut p, "=")?
+    let grouped = !page && val_take(mut p, "(")
+    val_mssql_string_arg(mut p)?
+    if grouped {
+        while val_take(mut p, ",") { val_mssql_string_arg(mut p)? }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_devices(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_next_is(p, "=") && (val_key(p) is "DISK" | "TAPE" | "URL" | "VIRTUAL_DEVICE") {
+            p.i += 2
+            val_mssql_string_arg(mut p)?
+        } else {
+            if val_matches(p, "WITH") { fail val_expected(p, "backup device") }
+            val_mssql_ident_or_variable(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// Most media options share a signed integer, string or variable slot.
+// FILE, CREDENTIAL and the two marked-transaction clauses are narrower.
+priv fn val_mssql_media_value(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { val_mssql_literal_string(mut p, "string literal")? }
+    else { val_mssql_integer_arg(mut p, true)? }
+}
+
+priv fn val_mssql_media_option(mut p: ValParser, backup: bool) fails { ValError } {
+    let key = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "backup or restore option") }
+    p.i += 1
+    match p.t[key].upper {
+        "NORECOVERY" | "NO_LOG" | "CHECKSUM" | "NO_CHECKSUM" | "STOP_ON_ERROR" | "SNAPSHOT" | "RESTART" |
+        "CONTINUE_AFTER_ERROR" | "REWIND" | "NOREWIND" | "UNLOAD" | "NOUNLOAD" => (),
+        "COPY_ONLY" | "DIFFERENTIAL" | "INIT" | "NOINIT" | "SKIP" | "NOSKIP" | "FORMAT" |
+        "NOFORMAT" | "NO_COMPRESSION" | "TRUNCATE_ONLY" if backup => (),
+        // SQLFluff also lists this backup option under RESTORE.
+        "NO_TRUNCATE" if backup || p.lint_extensions => (),
+        "RECOVERY" | "REPLACE" | "LOADHISTORY" | "KEEP_TEMPORAL_RETENTION" | "PARTIAL" |
+        "KEEP_REPLICATION" | "KEEP_CDC" | "ENABLE_BROKER" |
+        "ERROR_BROKER_CONVERSATIONS" | "NEW_BROKER" | "RESTRICTED_USER" if !backup => (),
+        "CREDENTIAL" => {
+            val_need(mut p, "=")?
+            val_mssql_string_arg(mut p)?
+        },
+        "MEDIANAME" | "STANDBY" | "BLOCKSIZE" | "BUFFERCOUNT" | "MAXTRANSFERSIZE" => {
+            val_need(mut p, "=")?
+            val_mssql_media_value(mut p)?
+        },
+        "MEDIADESCRIPTION" | "NAME" | "DESCRIPTION" | "EXPIREDATE" | "RETAINDAYS" if backup => {
+            val_need(mut p, "=")?
+            val_mssql_media_value(mut p)?
+        },
+        "PASSWORD" | "MEDIAPASSWORD" | "STOPAT" if !backup => {
+            val_need(mut p, "=")?
+            val_mssql_media_value(mut p)?
+        },
+        "STATS" => { if val_take(mut p, "=") { val_mssql_media_value(mut p)? } },
+        "FILE" if !backup => { val_need(mut p, "=")?; val_mssql_integer_arg(mut p, true)? },
+        "FILESTREAM" if !backup => val_mssql_db_filestream(mut p, true)?,
+        "MOVE" if !backup => {
+            val_mssql_string_arg(mut p)?
+            val_need(mut p, "TO")?
+            val_mssql_string_arg(mut p)?
+        },
+        "STOPATMARK" | "STOPBEFOREMARK" if !backup => {
+            val_need(mut p, "=")?
+            val_mssql_string_arg(mut p)?
+            if val_take(mut p, "AFTER") { val_mssql_string_arg(mut p)? }
+        },
+        "COMPRESSION" if backup => {
+            if val_take(mut p, "(") {
+                val_need(mut p, "ALGORITHM")?
+                val_need(mut p, "=")?
+                if !(val_key(p) is "MS_XPRESS" | "QAT_DEFLATE" | "ZSTD") { fail val_expected(p, "compression algorithm") }
+                p.i += 1
+                if val_take(mut p, ",") {
+                    val_need(mut p, "LEVEL")?
+                    val_need(mut p, "=")?
+                    if !(val_key(p) is "LOW" | "MEDIUM" | "HIGH") { fail val_expected(p, "compression level") }
+                    p.i += 1
+                }
+                val_need(mut p, ")")?
+            }
+        },
+        "ENCRYPTION" if backup => {
+            val_need(mut p, "(")?
+            val_need(mut p, "ALGORITHM")?
+            val_need(mut p, "=")?
+            if !val_mssql_server_algorithm(val_key(p)) {
+                fail val_expected(p, "backup encryption algorithm")
+            }
+            p.i += 1
+            val_need(mut p, ",")?
+            val_need(mut p, "SERVER")?
+            if !val_take(mut p, "CERTIFICATE") {
+                val_need(mut p, "ASYMMETRIC")?
+                val_need(mut p, "KEY")?
+            }
+            val_need(mut p, "=")?
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, ")")?
+        },
+        _ => {
+            p.i = key
+            fail val_expected(p, "backup or restore option")
+        },
+    }
+}

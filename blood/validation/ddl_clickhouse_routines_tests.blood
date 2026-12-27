@@ -1,0 +1,66 @@
+namespace flowscope
+
+test "ClickHouse SQL function bodies use the expression grammar" {
+    check_utility("CREATE FUNCTION f AS (x.y) -> 1", "clickhouse")?
+    check_utility("CREATE OR REPLACE FUNCTION f AS lambda(tuple(x), x + 1)", "clickhouse")?
+    check_utility("CREATE FUNCTION f ON CLUSTER prod AS (x, y) -> (x AS a) + y", "clickhouse")?
+    check_utility("CREATE FUNCTION f AS x + 1", "clickhouse")?
+    check_val_error("CREATE FUNCTION db.f AS n -> n", "clickhouse", "ENGINE, found: .")
+    check_val_error("CREATE FUNCTION f AS", "clickhouse", "an expression, found: EOF")
+    check_val_error("CREATE FUNCTION f AS n ->", "clickhouse", "an expression, found: EOF")
+    check_val_error("CREATE FUNCTION f AS n -> m -> n+m", "clickhouse", "end of statement, found: ->")
+    check_val_error("CREATE FUNCTION f AS n -> 1 AS x", "clickhouse", "end of statement, found: AS")
+}
+
+test "ClickHouse driver functions allow either named or unnamed types and a quoted body" {
+    check_utility("CREATE FUNCTION f ARGUMENTS (a Int32, b String) RETURNS String ENGINE driver(param=1, name='x') AS 'body'", "clickhouse")?
+    check_utility("CREATE FUNCTION f ARGUMENTS (UInt32, String,) RETURNS Nullable(String) ENGINE=driver AS 'body'", "clickhouse")?
+    check_utility("CREATE FUNCTION f ENGINE driver() AS 'body'", "clickhouse")?
+    check_utility("ATTACH OR REPLACE FUNCTION f ENGINE driver AS 'body'", "clickhouse")?
+    check_val_error("ATTACH FUNCTION f AS x -> x", "clickhouse", "ENGINE, found: AS")
+    check_val_error("CREATE FUNCTION f ARGUMENTS (UInt32, b String) ENGINE driver AS 'body'", "clickhouse", "), found: String")
+    check_val_error("CREATE FUNCTION f RETURNS Int32 AS 'body'", "clickhouse", "ENGINE, found: AS")
+    check_val_error("CREATE FUNCTION f ENGINE driver(k=other) AS 'body'", "clickhouse", "a setting value")
+    check_val_error("CREATE FUNCTION f ENGINE driver(k=1,) AS 'body'", "clickhouse", "identifier, found: )")
+    check_val_error("CREATE FUNCTION f ENGINE driver AS x -> x", "clickhouse", "a string literal")
+}
+
+test "ClickHouse WebAssembly functions collect required clauses independently and exactly once" {
+    check_utility("CREATE FUNCTION f LANGUAGE WASM FROM 'module' RETURNS Int32 ARGUMENTS ()", "clickhouse")?
+    check_utility("CREATE OR REPLACE FUNCTION f LANGUAGE WASM ARGUMENTS (a Int32, b UInt64) ABI ROW_DIRECT FROM 'module' :: 'run' RETURNS UInt32 DETERMINISTIC SHA256_HASH 'hash' SETTINGS log_queries=0", "clickhouse")?
+    check_val_error("CREATE FUNCTION f LANGUAGE wasm ARGUMENTS () RETURNS Int32 FROM 'mod'", "clickhouse", "WASM, found: wasm")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM RETURNS Int32 FROM 'mod'", "clickhouse", "ARGUMENTS, found: EOF")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM ARGUMENTS () FROM 'mod'", "clickhouse", "RETURNS, found: EOF")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM ARGUMENTS () RETURNS Int32", "clickhouse", "FROM, found: EOF")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM ARGUMENTS () RETURNS Int32 FROM 'mod' ::", "clickhouse", "a string literal")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM ARGUMENTS () RETURNS Int32 FROM 'mod' ABI a ABI b", "clickhouse", "end of statement, found: ABI")
+    check_val_error("CREATE FUNCTION f LANGUAGE WASM ARGUMENTS () RETURNS Int32 FROM 'mod' SETTINGS x", "clickhouse", "=, found: EOF")
+}
+
+test "ClickHouse dictionary attributes distinguish literal defaults from computed expressions" {
+    check_utility("CREATE DICTIONARY d (id UInt64, parent UInt64 DEFAULT 0 HIERARCHICAL BIDIRECTIONAL, label String INJECTIVE DEFAULT '' EXPRESSION lower(name),) PRIMARY KEY id LAYOUT(FLAT())", "clickhouse")?
+    check_utility("CREATE DICTIONARY d (id UInt64, children Array(Array(UInt64)) DEFAULT [[1],[2]])", "clickhouse")?
+    check_utility("CREATE OR REPLACE DICTIONARY IF NOT EXISTS d (lo Int64, hi Int64) RANGE(MAX hi MIN lo)", "clickhouse")?
+    check_val_error("CREATE DICTIONARY d ()", "clickhouse", "identifier, found: )")
+    check_val_error("CREATE DICTIONARY d (id UInt64 DEFAULT 0 DEFAULT 1)", "clickhouse", "), found: DEFAULT")
+    check_val_error("CREATE DICTIONARY d (id UInt64 DEFAULT upper('x'))", "clickhouse", "a setting value")
+    check_val_error("CREATE DICTIONARY d (id Array(UInt64) DEFAULT [1, x])", "clickhouse", "a setting value")
+    check_val_error("CREATE DICTIONARY d (id UInt64 IS_OBJECT_ID IS_OBJECT_ID)", "clickhouse", "), found: IS_OBJECT_ID")
+    check_val_error("CREATE DICTIONARY d (id UInt64) PRIMARY KEY 'id'", "clickhouse", "identifier, found: 'id'")
+    check_val_error("CREATE DICTIONARY d (id UInt64) RANGE(MIN start MIN stop)", "clickhouse", "MAX, found: MIN")
+}
+
+test "ClickHouse dictionary providers nest key value lists without consuming adjacent clauses" {
+    check_utility("CREATE DICTIONARY d (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'example' HEADERS(HEADER(NAME concat('X-', 'test') VALUE 'abc')))) LAYOUT(FLAT) LIFETIME(MAX 900 MIN 60)", "clickhouse")?
+    check_utility("CREATE DICTIONARY d (id UInt64) SOURCE(MYSQL(TABLE 't' REPLICA(PRIORITY 1 HOST 'a') REPLICA(PRIORITY 2 HOST 'b'))) SETTINGS(k=1) SQL SECURITY NONE COMMENT 'doc'", "clickhouse")?
+    check_utility("CREATE DICTIONARY d (id UInt64) SOURCE(CLICKHOUSE(TABLE t DB currentDatabase() STRUCTURE(a String b Decimal(18, 8)))) LAYOUT(HASHED())", "clickhouse")?
+    check_utility("ATTACH DICTIONARY d COMMENT 'doc' SETTINGS x=1", "clickhouse")?
+    check_val_error("ATTACH DICTIONARY d (id UInt64)", "clickhouse", "end of statement, found: (")
+    check_val_error("CREATE DICTIONARY d (id UInt64) SOURCE(FILE)", "clickhouse", "(, found: )")
+    check_val_error("CREATE DICTIONARY d (id UInt64) SOURCE(HTTP(URL))", "clickhouse", "a setting value")
+    check_val_error("CREATE DICTIONARY d (id UInt64) SOURCE(HTTP(URL 'abc', DB 'x'))", "clickhouse", "identifier, found: ,")
+    check_val_error("CREATE DICTIONARY d (id UInt64) SOURCE(CLICKHOUSE(PORT 1+2))", "clickhouse", "identifier, found: +")
+    check_val_error("CREATE DICTIONARY d (id UInt64) LIFETIME(MIN 4)", "clickhouse", "MAX, found: )")
+    check_val_error("CREATE DICTIONARY d (id UInt64) LAYOUT(FLAT) LAYOUT(HASHED())", "clickhouse", "end of statement, found: LAYOUT")
+    check_val_error("CREATE DICTIONARY d (id UInt64) SETTINGS(k)", "clickhouse", "=, found: )")
+}

@@ -1,0 +1,176 @@
+namespace flowscope
+
+test "LT01 applies bracketed boundaries to calls, casts and both CTE groups" {
+    let code = "LINT_LT_001"
+    let before = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "bracketed":{"spacing_before":"touch"}
+    }}}}"#)?
+    let after = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "bracketed":{"spacing_after":"any"}
+    }}}}"#)?
+    let sql = "WITH c  (x,y)  AS  ( SELECT x,y FROM t ) SELECT * FROM c"
+    lt_check_reflow(sql, "WITH c(x, y) AS(SELECT x, y FROM t) SELECT * FROM c", "ansi", before, code)
+    lt_check_reflow(sql, "WITH c (x, y)  AS (SELECT x, y FROM t) SELECT * FROM c", "ansi", after, code)
+    lt_check_reflow("SELECT f ( x, y )  AS  n, CAST( 1 AS INT )  AS  x FROM t",
+        "SELECT f(x, y)  AS n, CAST(1 AS INT)  AS x FROM t", "ansi", after, code)
+    let inner = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "bracketed":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow("SELECT CAST(x AS ARRAY < INT64 > ), CAST(x AS STRUCT < a INT64 > ), a>>2 FROM t",
+        "SELECT CAST(x AS ARRAY < INT64 > ), CAST(x AS STRUCT < a INT64 > ), a >> 2 FROM t", "bigquery", inner, code)
+}
+
+test "LT01 reads the rest of a CTE header across comments and respects its configured boundaries" {
+    let code = "LINT_LT_001"
+    let sql = "WITH x /* note */ AS\n(SELECT 1), y -- preserve\n    AS\n        (SELECT 2) SELECT * FROM x"
+    let fixed = "WITH x /* note */ AS (SELECT 1), y -- preserve\n    AS (SELECT 2) SELECT * FROM x"
+    lt_check_reflow(sql, fixed, "ansi", .Null, code)
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "common_table_expression":{"spacing_within":"touch:inline"}
+    }}}}"#)?
+    lt_check_reflow("WITH RECURSIVE q\n    (a,b)\nAS (SELECT 1,2) SELECT * FROM q",
+        "WITH RECURSIVE q(a, b)AS(SELECT 1, 2) SELECT * FROM q", "postgres", config, code)
+    let materialized = "WITH c AS\n NOT\n MATERIALIZED\n (SELECT 1) SELECT * FROM c"
+    assert fix_sql(materialized, "postgres", config, FixOptions {}).sql ==
+        "WITH c AS NOT MATERIALIZED(SELECT 1) SELECT * FROM c"
+}
+
+test "LT01 any inherits through a CTE body but stops at its closing parenthesis" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "common_table_expression":{"spacing_within":"any"}
+    }}}}"#)?
+    let cte = "WITH c AS (WITH q AS (SELECT x+y FROM  t) SELECT * FROM  q), b AS\n ( SELECT  * FROM c )"
+    let sql = "$cte SELECT  f( a,b ) FROM   b"
+    let fixed = "$cte SELECT f(a, b) FROM b"
+    lt_check_reflow(sql, fixed, "ansi", config, "LINT_LT_001")
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    let inline = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "common_table_expression":{"spacing_within":"any:inline"}
+    }}}}"#)?
+    let words = "WITH q\nAS\n(SELECT 1) SELECT  * FROM q"
+    let issues = lt_test_rule(words, "ansi", inline, "LINT_LT_001")
+    assert issues.len() == 3 && issues[0].autofix.is_none()
+    let result = fix_sql(words, "ansi", inline, FixOptions {})
+    assert result.sql == "WITH q\nAS(SELECT 1) SELECT * FROM q"
+    assert !fix_sql(result.sql, "ansi", inline, FixOptions {}).changed
+}
+
+test "LT01 distinguishes the select list from each target and its nested expressions" {
+    let code = "LINT_LT_001"
+    let targets = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "select_clause_element":{"spacing_within":"any"}
+    }}}}"#)?
+    let list = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "select_clause":{"spacing_within":"any"}
+    }}}}"#)?
+    let sql = "SELECT  a +  b,c +d, f( x,  y,z ), (SELECT x,y FROM  t) FROM  tbl  AS  t WHERE x=1"
+    lt_check_reflow(sql, "SELECT a +  b, c +d, f( x,  y,z ), (SELECT x,y FROM  t) FROM tbl AS t WHERE x = 1",
+        "ansi", targets, code)
+    lt_check_reflow(sql, "SELECT  a +  b,c +d, f( x,  y,z ), (SELECT x,y FROM  t) FROM tbl AS t WHERE x = 1",
+        "ansi", list, code)
+    let alias = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "alias_expression":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow("SELECT CAST(x  AS  INT)  AS  n FROM  t AS  q",
+        "SELECT CAST(x AS INT) AS  n FROM t AS  q", "postgres", alias, code)
+}
+
+test "LT01 applies bracket and expression spacing to direct children only" {
+    let code = "LINT_LT_001"
+    let brackets = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "bracketed":{"spacing_within":"touch"}
+    }}}}"#)?
+    let sql = "SELECT a +  b,c +d, f( x,  y,z ), (e - f) FROM  tbl WHERE x=1"
+    lt_check_reflow(sql, "SELECT a + b, c + d, f(x,y,z), (e - f) FROM tbl WHERE x = 1", "ansi", brackets, code)
+    let expression = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "expression":{"spacing_within":"touch"}
+    }}}}"#)?
+    lt_check_reflow(sql, "SELECT a+b, c+d, f(x, y, z), (e-f) FROM tbl WHERE x=1", "ansi", expression, code)
+    let result = fix_sql("SELECT x - -5, 1 + f( x, y ), CAST( a * b AS INT ) FROM t", "ansi", expression, FixOptions {})
+    assert result.sql == "SELECT x- -5, 1+f(x, y), CAST(a*b AS INT) FROM t"
+    assert !fix_sql(result.sql, "ansi", expression, FixOptions {}).changed
+}
+
+test "LT01 separates set modifiers from the two operands and excludes non-set keywords" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "set_operator":{"spacing_before":"any","spacing_within":"single:inline","spacing_after":"single"}
+    }}}}"#)?
+    let sql = "SELECT 1   UNION\n  ALL  SELECT 2   INTERSECT  SELECT 3"
+    let fixed = "SELECT 1   UNION ALL SELECT 2   INTERSECT SELECT 3"
+    lt_check_reflow(sql, fixed, "ansi", config, "LINT_LT_001")
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    lt_check_reflow("SELECT *    EXCEPT (a) FROM t", "SELECT * EXCEPT (a) FROM t", "bigquery", config, "LINT_LT_001")
+    lt_check_reflow("SELECT a MULTISET   UNION ALL b FROM t", "SELECT a MULTISET UNION ALL b FROM t",
+        "oracle", config, "LINT_LT_001")
+}
+
+test "LT01 inline EOF spacing defers to LT12 and never removes a break containing a comment" {
+    let solo = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "end_of_file":{"spacing_before":"touch:inline"}
+    }}}}"#)?
+    let together = std.json.Value.parse(r#"{"enabledRules":["LT01","LT12"],"ruleConfigs":{"layout":{"type":{
+        "end_of_file":{"spacing_before":"touch:inline"}
+    }}}}"#)?
+    for sql in ["SELECT 1\n", "SELECT 1;\r\n"] {
+        assert fix_sql(sql, "ansi", solo, FixOptions {}).sql == sql.trim_view()
+        assert !fix_sql(sql, "ansi", together, FixOptions {}).changed
+        let issues = lt_test_rule(sql, "ansi", together, "LINT_LT_001")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    let comment = "SELECT 1 -- keep\n"
+    assert lt_test_rule(comment, "ansi", solo, "LINT_LT_001").is_empty()
+}
+
+test "LT01 inherited spacing covers nested operators and distinguishes a standalone function from its use as an operand" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "expression":{"spacing_within":"any"},"comparison_operator":{"spacing_within":"single"}
+    }}}}"#)?
+    let sql = "SELECT f( a,b ), g( x,y ) +  z, ( x>=1 ) FROM   t WHERE  a>=b AND g( x,y )=1"
+    let fixed = "SELECT f(a, b), g( x,y ) +  z, ( x>=1 ) FROM t WHERE a>=b AND g( x,y )=1"
+    lt_check_reflow(sql, fixed, "mssql", config, code)
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == fixed
+    let target = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "select_clause":{"spacing_within":"any"},"comparison_operator":{"spacing_within":"single"}
+    }}}}"#)?
+    let comparison = "SELECT  a>=b,  x FROM  t  WHERE  a>=b"
+    assert fix_sql(comparison, "mssql", target, FixOptions {}).sql == "SELECT  a>=b,  x FROM t WHERE a > = b"
+}
+
+test "LT01 limits clause spacing to query clauses and preserves the required side of a set operator" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "select_clause":{"spacing_within":"any"},"from_clause":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow("GRANT SELECT,  UPDATE ON  t TO  role_name",
+        "GRANT SELECT, UPDATE ON t TO role_name", "postgres", config, "LINT_LT_001")
+    lt_check_reflow("CREATE VIEW  v AS SELECT  f( a, b ) FROM  t WHERE  a=b",
+        "CREATE VIEW v AS SELECT  f( a, b ) FROM  t WHERE a = b", "postgres", config, "LINT_LT_001")
+    let from_clause = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"from_clause":{"spacing_within":"any"}}}}}"#)?
+    lt_check_reflow("SELECT EXTRACT(YEAR  FROM  ts) FROM  t",
+        "SELECT EXTRACT(YEAR FROM ts) FROM  t", "postgres", from_clause, "LINT_LT_001")
+    let leading = std.json.Value.parse(r#"{"enabledRules":["LT01","LT11"],"ruleConfigs":{"layout":{"type":{
+        "set_operator":{"line_position":"leading:strict","spacing_before":"single:inline","spacing_after":"single:inline"}
+    }}}}"#)?
+    let result = fix_sql("SELECT 1\nUNION  ALL\nSELECT 2", "ansi", leading, FixOptions {})
+    assert result.sql == "SELECT 1\nUNION ALL SELECT 2"
+    assert !fix_sql(result.sql, "ansi", leading, FixOptions {}).changed
+    for issue in lt_test_rule(result.sql, "ansi", leading, "LINT_LT_001") { assert issue.autofix.is_none() }
+}
+
+test "DuckDB spacing recognizes lint-only MINUS only before a set operand" {
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "set_operator":{"spacing_before":"any","spacing_after":"any"}
+    }}}}"#)?
+    let set = "SELECT a FROM t  MINUS  SELECT b FROM s"
+    assert lint_source(set, "duckdb", only, .None).is_empty()
+    assert !fix_sql(set, "duckdb", only, FixOptions {}).changed
+    let column = "SELECT t.minus  FROM t"
+    assert fix_sql(column, "duckdb", only, FixOptions {}).sql == "SELECT t.minus FROM t"
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT11"]}"#)?
+    let reports = lint_source(set, "duckdb", both, .None)
+    assert reports.any { v => v.message == "Expected only single space before 'MINUS' keyword. Found '  '." }
+    let fixed = "SELECT a FROM t\nMINUS\nSELECT b FROM s"
+    assert fix_sql(set, "duckdb", both, FixOptions {}).sql == fixed
+    assert lint_source(fixed, "duckdb", both, .None).is_empty()
+    assert !fix_sql(fixed, "duckdb", both, FixOptions {}).changed
+}

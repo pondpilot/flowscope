@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "AL02 identifies aliases that require AS in the engine grammar" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL02":{"aliasing":"implicit"}}}"#)?
+    for (dialect, sql, count) in [
+        ("clickhouse", "SELECT x, y FROM tab LEFT ARRAY JOIN CAST(tags AS Array(Int32)) AS x, [1, 2] AS y", 2u64),
+        ("hive", "SELECT x, posexplode(arr) AS (pos, val) FROM tab", 1u64),
+        ("vertica", "SELECT mapkeys(m) OVER () AS (a, b), a FROM tab", 1u64),
+        ("databricks", "SELECT explode(arr) AS (k, v) FROM tab", 1u64),
+    ] {
+        let issues = al_test_config(sql, dialect, conf)
+        assert rf_test_count(issues, "LINT_AL_002") == count
+        assert rf_test_count(issues, "LINT_AL_003") == 0
+        for issue in issues {
+            if issue.code != "LINT_AL_002" { continue }
+            let .Some(span) = issue.span else { assert false }
+            assert sql[span.start..span.end] == "AS" && issue.autofix.is_none()
+        }
+        assert al_test(sql, dialect, "LINT_AL_002").is_empty()
+    }
+    let sql = "SELECT x, posexplode(arr) AS (pos, val) FROM tab"
+    let refs = rf_test(sql, "hive", r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#)?
+    assert rf_test_count(refs, "LINT_RF_006") == 5
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT tab.x, posexplode(tab.arr) AS (pos, val) FROM tab"
+}
+
+test "Spark alias styles preserve clause keywords and distinguish LATERAL functions" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"},"AL02":{"aliasing":"implicit"}}}"#)?
+    for (dialect, sql, code) in [
+        ("databricks", "SELECT x AS keys FROM t", "LINT_AL_002"),
+        ("databricks", "SELECT x FROM t AS keys", "LINT_AL_001"),
+        ("sparksql", "SELECT x AS pivot FROM t", "LINT_AL_002"),
+        ("sparksql", "SELECT x AS window FROM t", "LINT_AL_002"),
+        ("sparksql", "SELECT * FROM t AS (x,y)", "LINT_AL_001"),
+    ] {
+        let issues = al_test_config(sql, dialect, conf)
+        assert rf_test_count(issues, code) == 1 && rf_test_fix(sql, issues, code) == sql
+    }
+    for dialect in ["sparksql", "databricks"] {
+        let lateral = "SELECT a.id, b.col FROM range(10) AS a, LATERAL explode(array(1, 2)) AS b"
+        let issues = al_test_config(lateral, dialect, conf)
+        assert rf_test_count(issues, "LINT_AL_001") == 1
+        assert rf_test_fix(lateral, issues, "LINT_AL_001") == lateral.replace(" AS a,", " a,")
+        let derived = "SELECT a.id, b.col FROM range(10) AS a, LATERAL (SELECT a.id AS col) AS b"
+        assert rf_test_count(al_test_config(derived, dialect, conf), "LINT_AL_001") == 2
+    }
+}
+
+test "SQLFluff table alias rules use direct children in bracketed joins" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"},"AL06":{"min_alias_length":2},"AL07":{"force_enable":true}}}"#)?
+    let sql = "SELECT p.id FROM orders AS o JOIN (products AS p JOIN items AS i ON p.k=i.k) ON o.k=p.k"
+    for (dialect, count) in [("ansi", 2u64), ("mssql", 2u64), ("snowflake", 3u64)] {
+        let issues = al_test_config(sql, dialect, conf)
+        for code in ["LINT_AL_001", "LINT_AL_006", "LINT_AL_007"] { assert rf_test_count(issues, code) == count }
+    }
+}
+
+test "AL07 retains a referenced stage name and delimited multi-part bindings" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for (dialect, sql) in [
+        ("snowflake", r"SELECT s.$1 FROM @incoming AS s"),
+        ("sqlite", "SELECT [i].[id] FROM [inventory] AS [i]"),
+        ("ansi", r#"SELECT i.id FROM "schema_name".inventory AS i"#),
+    ] {
+        let issues = al_test_config(sql, dialect, conf)
+        assert rf_test_count(issues, "LINT_AL_007") == 1
+        assert rf_test_count(issues, "LINT_AL_005") == 0
+        assert rf_test_fix(sql, issues, "LINT_AL_007") == sql
+    }
+    let unused = "SELECT * FROM @incoming AS s"
+    assert rf_test_fix(unused, al_test_config(unused, "snowflake", conf), "LINT_AL_007") == "SELECT * FROM @incoming"
+    let stage = r"SELECT s.$1 FROM @incoming (FILE_FORMAT => fmt) AS s"
+    assert rf_test_count(al_test_config(stage, "snowflake", conf), "LINT_AL_007") == 0
+}
+
+test "AL05 and AL07 cannot remove outer aliases used in nested array sources" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for dialect in ["bigquery", "redshift"] {
+        let sql = "SELECT 1 FROM orders AS o WHERE EXISTS (SELECT 1 FROM o.items)"
+        let issues = al_test_config(sql, dialect, conf)
+        assert rf_test_count(issues, "LINT_AL_007") == 1
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+}
+
+test "AL08 uses the same case-insensitive key when the policy is explicit" {
+    let conf = std.json.Value.parse(r#"{"ruleConfigs":{"AL08":{"alias_case_check":"case_insensitive"}}}"#)?
+    let sql = r#"SELECT 1 AS foo, 2 AS "foo", 3 AS """foo""""#
+    let issues = al_test_config(sql, "ansi", conf)
+    assert rf_test_count(issues, "LINT_AL_008") == 2
+    assert issues == al_test_config(sql, "ansi", .Null)
+}
+
+test "SQLFluff accepts an implicit ARRAY JOIN alias but only adding AS is native ClickHouse syntax" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL02":{"aliasing":"implicit"}}}"#)?
+    let sql = "SELECT x, y FROM tab AS t ARRAY JOIN t.arr x, [1,2] AS y"
+    let insert = al_test(sql, "clickhouse", "LINT_AL_002")
+    assert insert.len() == 1
+    assert al_test_fix(sql, insert[0]) == sql.replace("arr x", "arr AS x")
+    let remove = al_test_config(sql, "clickhouse", config)
+    assert rf_test_count(remove, "LINT_AL_002") == 1
+    for issue in remove {
+        if issue.code == "LINT_AL_002" { assert issue.autofix.is_none() }
+    }
+    let plain = "SELECT arr FROM tab AS t ARRAY JOIN t.arr WHERE t.id = 1"
+    assert al_test(plain, "clickhouse", "LINT_AL_002").is_empty()
+}
+
+test "AL06 and AL07 follow T-SQL object method receivers and preserve required result aliases" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL06":{"min_alias_length":2},"AL07":{"force_enable":true}}}"#)?
+    let xml = "SELECT T.c.query('.') FROM @x.nodes('/Root/row') T(c)"
+    let issues = al_test_config(xml, "mssql", config)
+    assert rf_test_count(issues, "LINT_AL_006") == 1
+    assert rf_test_count(issues, "LINT_AL_007") == 1
+    for issue in issues {
+        if issue.code == "LINT_AL_007" { assert issue.autofix.is_none() }
+    }
+    let udf = al_test_config(xml.replace("nodes", "other_function"), "mssql", config)
+    assert rf_test_count(udf, "LINT_AL_006") == 0
+    assert rf_test_count(udf, "LINT_AL_007") == 0
+    let receiver = "SELECT a.xml_data.query('/x'), a.id FROM dbo.data AS a"
+    let method = al_test_config(receiver, "mssql", config)
+    assert rf_test_count(method, "LINT_AL_007") == 1
+    assert method.any { issue => issue.code == "LINT_AL_007" &&
+        al_test_fix(receiver, issue) == "SELECT dbo.data.xml_data.query('/x'), dbo.data.id FROM dbo.data" }
+    let apply = "SELECT O.x FROM tbl O CROSS APPLY O.doc.nodes('/a') AS x(c)"
+    let refs = al_test_config(apply, "mssql", config)
+    assert rf_test_count(refs, "LINT_AL_007") == 2
+    assert refs.any { issue => issue.code == "LINT_AL_007" &&
+        al_test_fix(apply, issue) == "SELECT tbl.x FROM tbl CROSS APPLY tbl.doc.nodes('/a') AS x(c)" }
+    assert refs.any { issue => issue.code == "LINT_AL_007" && issue.autofix.is_none() }
+}

@@ -1,34 +1,98 @@
 namespace flowscope
 
+@derive(Copy)
+priv struct LtPosition {
+    leading: bool
+    alone: bool = false
+    attached: bool = false
+    strict: bool = false
+    join: LtSpace = .Single
+}
+
 priv struct LtPositions {
-    priv operators_leading: bool
-    priv commas_leading: bool
-    priv cte_commas_leading: bool
-    priv set_position: str
+    styles: Map<str, LtStyle>
+    binary: LtPosition
+    comparison: LtPosition
+    assignment: LtPosition
+    pipe: LtPosition
+    pipe_set_break: bool
+    comma: LtPosition
+    cte_commas_leading: bool
+    set_operator: LtPosition
+    legacy_set: str
+}
+
+priv fn lt_position(text: str, fallback: LtPosition) -> LtPosition {
+    if text.is_empty() { return fallback }
+    let parts = text.split(":")
+    if !(parts[0] is "leading" | "trailing" | "alone") { return fallback }
+    LtPosition {
+        leading: parts[0] == "leading", alone: parts[0] == "alone",
+        strict: parts.contains("strict"), attached: parts.contains("attached"),
+    }
+}
+
+priv fn lt_type_position(layout: std.json.Value, name: str, fallback: LtPosition) -> LtPosition {
+    let style = lt_field(layout, name)
+    let position = lt_position(lt_string(style, "line_position"), fallback)
+    let side = if position.leading { "spacing_after" } else { "spacing_before" }
+    let default: LtSpace = if !position.leading && name == "comma" { .Tight } else { .Single }
+    position.join = lt_spacing_mode(lt_string(style, side)) ?? default
+    if name == "comparison_operator" && layout.get_view("raw_comparison_operator") is .Some(raw) {
+        position.join = lt_spacing_mode(lt_string(raw, side)) ?? position.join
+    }
+    position
 }
 
 priv fn lt_positions(doc: LintInput) -> LtPositions {
     let operators = lint_options(doc, "LINT_LT_003")
     let commas = lint_options(doc, "LINT_LT_004")
-    let operators_leading = if lt_field(operators, "line_position").as_str() is .Some(pos) {
-        lower(pos) != "trailing"
-    } else {
-        lt_string(operators, "operator_new_lines") != "before"
-    }
-    let commas_leading = if lt_field(commas, "line_position").as_str() is .Some(pos) {
-        lower(pos) == "leading"
-    } else {
-        lt_string(commas, "comma_style") == "leading"
-    }
+    let layout = lt_layout_types(doc)
+    let op = lt_position(lt_string(operators, "line_position"),
+        LtPosition { leading: lt_string(operators, "operator_new_lines") != "before" })
+    let comma = lt_position(lt_string(commas, "line_position"),
+        LtPosition { leading: lt_string(commas, "comma_style") == "leading" })
+    // A per-type override only affects its own operator family. The CLI
+    // also projects one operator setting onto the legacy LT03 section.
+    let typed = layout.get_view("binary_operator").is_some() || layout.get_view("comparison_operator").is_some()
+    let base = if typed { LtPosition { leading: true } } else { op }
+    let set = lt_type_position(layout, "set_operator", LtPosition { leading: false, alone: true, strict: true })
+    let legacy_set = lt_string(lint_options(doc, "LINT_LT_011"), "line_position")
     LtPositions {
-        operators_leading, commas_leading,
-        cte_commas_leading: lt_string(lt_section(doc, "layout.commas"), "line_position") == "leading",
-        set_position: lt_string(lint_options(doc, "LINT_LT_011"), "line_position")
+        styles: lt_space_styles(layout)
+        binary: lt_type_position(layout, "binary_operator", base)
+        comparison: lt_type_position(layout, "comparison_operator", base)
+        assignment: lt_type_position(layout, "assignment_operator", base)
+        pipe: lt_type_position(layout, "pipe_operator", LtPosition { leading: true, strict: true, attached: true })
+        pipe_set_break: doc.dialect == "bigquery" && set.strict && (set.alone || set.leading) &&
+            legacy_set.is_empty() && lt_string(lt_field(layout, "pipe_operator"), "line_position").is_empty() &&
+            !lint_disabled(doc.config).contains("LINT_LT_011")
+        comma: lt_type_position(layout, "comma", comma)
+        cte_commas_leading: lt_type_position(layout, "comma", lt_position(
+            lt_string(lt_section(doc, "layout.commas"), "line_position"), LtPosition { leading: false })).leading
+        set_operator: set
+        legacy_set
     }
 }
 
 priv fn lt_comment(gap: str) -> bool {
     gap.contains("--") || gap.contains("/*")
+}
+
+priv fn lt_separator_line_comment(gap: str, dialect: str) -> bool {
+    if !(gap.contains("--") || gap.contains("#") || gap.contains("//")) { return false }
+    let i: u64 = 0
+    while i < gap.len() {
+        let (end, kind) = lex_read(gap, i, dialect, 0, false)
+        if kind == "comment" && !gap[i..].starts_with("/*") { return true }
+        if end <= i { break }
+        i = end
+    }
+    false
+}
+
+priv fn lt_separator_comment(gap: str, dialect: str) -> bool {
+    gap.contains("/*") || lt_separator_line_comment(gap, dialect)
 }
 
 // Anchor next to a protected comment by replacing the preceding character.
@@ -40,57 +104,446 @@ priv fn lt_append_after(sql: str, at: u64, comment: bool, suffix: str) -> IssueP
 
 priv fn lt_layout_operator(t: Token) -> bool {
     match t.upper {
-        "+" | "-" | "*" | "/" | "%" | "||" | "|" | "^" | "<<" | ">>" |
+        "+" | "-" | "*" | "/" | "%" | "||" | "|" | "&" | "^" | "<<" | ">>" |
         "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" | "==" |
-        "->" | "->>" | "#>" | "@>" | "<@" | "AND" | "OR" => true,
+        "->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "AND" | "OR" => true,
         _ => false,
     }
 }
 
-priv fn lt_operators(doc: LintInput, tokens: [Token], index: u64, leading: bool, mut issues: Vec<Issue>) {
-    let sql = doc.sql
-    let stage_end: u64 = 0
-    for i in 1..tokens.len() {
-        if doc.dialect == "snowflake" && tokens[i - 1].text == "@" {
-            stage_end = lt_compact_path_end(tokens, i - 1, doc.dialect)
+// The AND separating two range bounds is a keyword. A Boolean AND
+// inside either bound still has its own spacing and line position.
+// Stop at the previous connective at this level, skipping CASE arms
+// and nested subqueries in the lower bound.
+priv fn lt_boolean_operator(t: [Token], i: u64) -> bool {
+    if i == 0 || (t[i - 1].text is "." | ":") { return false }
+    if t[i].word("OR") {
+        let next = val_at(t, i + 1)
+        if t[i - 1].word("CREATE") && (next is "REPLACE" | "ALTER") { return false }
+        if (t[i - 1].upper is "INSERT" | "UPDATE") &&
+            (next is "ABORT" | "FAIL" | "IGNORE" | "REPLACE" | "ROLLBACK") { return false }
+        return !t[0].word("CREATE") || !(next is "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE")
+    }
+    let at = i
+    let cases: u64 = 0
+    while at > 0 {
+        at -= 1
+        let token = t[at]
+        if token.depth < t[i].depth { break }
+        if token.depth > t[i].depth || (at > 0 && (t[at - 1].text is "." | ":")) { continue }
+        if token.word("END") { cases += 1; continue }
+        if cases > 0 {
+            if token.word("CASE") { cases -= 1 }
+            continue
         }
-        let op = tokens[i]
-        if i + 1 >= tokens.len() || !lt_layout_operator(op) { continue }
-        let prev = tokens[i - 1].end
-        let next = tokens[i + 1].start
-        let before = sql[prev..op.start]
-        let after = sql[op.end..next]
-        // Token line numbers advance only at LF. A bare CR in an inline
-        // gap still makes it unsafe to rewrite the operator placement.
-        if before.contains("\n") == leading || after.contains("\n") != leading { continue }
-        let comments = lt_comment(before) || lt_comment(after)
-        let edits: Vec<IssuePatchEdit> = []
-        let inline = if leading { before } else { after }
-        // A slash ending a stage path belongs to the path on this line.
-        if i >= stage_end && (comments || (!lt_newline(inline) && lt_whitespace(before) && lt_whitespace(after))) {
-            if leading {
-                if !comments && op.text == "*" && tokens[i + 1].word("INTERVAL") {
-                    edits.push(lt_edit(op.end, next, " "))
-                } else {
-                    edits.push(lt_edit(lt_before_inline(sql, op.start, prev), op.end, ""))
-                    edits.push(lt_edit(next, next, "${op.text} "))
-                }
-            } else {
-                edits.push(lt_append_after(sql, prev, lt_comment(before), " ${op.text}"))
-                edits.push(lt_edit(op.start, lt_skip_inline(sql, op.end), ""))
-            }
+        if token.word("BETWEEN") { return false }
+        if token.upper is "AND" | "OR" | "WHEN" | "THEN" | "ELSE" | "SELECT" | "WHERE" | "," | ";" { break }
+    }
+    true
+}
+
+// A projection wildcard and a signed literal are operands, even when
+// immediately followed by a line break. Only move infix operators.
+priv fn lt_infix_operator(tokens: [Token], i: u64, dialect: str = "") -> bool {
+    if tokens[i].text == "%" && dialect == "oracle" && oracle_attribute_name(val_at(tokens, i + 1)) {
+        return false
+    }
+    let prev = tokens[i - 1]
+    if tokens[i].upper is "AND" | "OR" { return lt_boolean_operator(tokens, i) }
+    if tokens[i].text == "*" {
+        if prev.upper is "." | "(" | "," | "SELECT" | "DISTINCT" | "ALL" | "RETURNING" |
+            "EXCEPT" | "SET" | "INSERT" | "OUTPUT" { return false }
+        if prev.word("STRUCT") && i >= 2 && tokens[i - 2].word("AS") { return false }
+        if i + 1 < tokens.len() && (tokens[i + 1].upper is ")" | "," | "FROM" | "WHERE" | "WHEN" | "EXCLUDE") {
+            return false
         }
-        issues.push(lt_issue("LINT_LT_003", "Operator line placement appears inconsistent.",
-            index, .Some(op.span()), move edits))
+        return true
+    }
+    if tokens[i].text == "-" || tokens[i].text == "+" {
+        return !lt_prefix_sign(tokens, i, dialect)
+    }
+    true
+}
+
+priv fn lt_strict_break(sql: str, span: Span, prev: u64, next: u64, leading: bool, newline: str) -> IssuePatchEdit {
+    let anchor = if leading { span.start } else { span.end }
+    let indent = lt_indent(sql, anchor, 0)
+    // A block comment can start a physical line without contributing
+    // code. In that case its following whitespace is the first indent.
+    if indent.is_empty() && lt_line_start(sql, anchor, 0) > prev &&
+        !lt_newline(sql[span.start..anchor]) && sql[prev..span.start].contains("*/") {
+        indent = sql[lt_before_inline(sql, span.start, prev)..span.start].clone()
+    }
+    let start = if leading { lt_before_inline(sql, span.start, prev) } else { span.end }
+    let end = if leading { span.start } else { std.num.min(next, lt_skip_inline(sql, span.end)) }
+    lt_edit(start, end, "$newline$indent")
+}
+
+// A rendered macro may begin or end with a newline even though its call
+// is inline. Only literal source breaks determine operator placement.
+priv fn lt_source_break(doc: LintInput, start: u64, end: u64) -> bool {
+    if !lt_newline(doc.sql[start..end]) { return false }
+    if !doc.is_templated { return true }
+    for part in lint_literal_parts(doc, Span { start, end }) {
+        if lt_newline(doc.sql[part.start..part.end]) { return true }
+    }
+    false
+}
+
+priv fn lt_required_break(position: str) -> str {
+    match position {
+        "leading" => "start a new line",
+        "trailing" => "be at the end of a line",
+        _ => "have a line break both before and after",
     }
 }
 
-priv fn lt_comma_move(sql: str, floor: u64, prev: u64, comma: Token, next: u64, leading: bool, mut edits: Vec<IssuePatchEdit>) {
+priv fn lt_separator_message(raw: str, position: LtPosition, inline: bool, alone: bool, dialect: str = "",
+                             set_operator: bool = false, comparison: bool = false) -> str {
+    let name = match raw {
+        _ if set_operator => "set operator",
+        _ if comparison => "comparison operator",
+        "," => "comma ','",
+        ":=" => "assignment operator ':='",
+        "|>" => "pipe operator '|>'",
+        "||" | "|" | "&" | "//" | "<<" | ">>" => "binary operator",
+        "/" if dialect == "duckdb" => "binary operator",
+        "&&" if lt_mysql_boolean(raw, dialect) => "binary operator",
+        _ if raw.len() == 3 && lt_keyword_binary(upper(raw), dialect) => "'$raw' keyword",
+        "^@" => "comparison operator '^@'",
+        "~~~" if dialect == "duckdb" => "glob operator",
+        _ if lt_like_symbol(raw) => "like operator",
+        _ if lt_comparison(raw, dialect) => "comparison operator",
+        _ if std.text.is_ascii_alpha(raw.byte(0)) => "binary operator",
+        _ => "binary operator '$raw'",
+    }
+    let want = if position.alone { "alone" } else if position.leading { "leading" } else { "trailing" }
+    if inline || position.alone {
+        let title = if name.starts_with("'") { lower(name) } else { "${upper(name[..1].clone())}${name[1..]}" }
+        if position.alone { return "${title}s should always ${lt_required_break(want)}." }
+        return "$title should always ${lt_required_break(want)}."
+    }
+    if alone {
+        let side = if position.leading { "following" } else { "preceding" }
+        return "Found standalone $name. Expected $want and attached to the $side token."
+    }
+    let found = if position.leading { "trailing" } else { "leading" }
+    "Found $found $name. Expected only $want near line breaks."
+}
+
+// A separator or clause keyword can join a different token after being
+// moved. Resolve the spacing policy of that neighbour at its new edge.
+priv fn lt_reflow_role(t: [Token], at: u64, dialect: str) -> view str {
+    let token = t[at]
+    match token.kind {
+        "word" if lt_style_keyword(t, at, dialect, LtNameContext {}) => "keyword",
+        "word" if val_at(t, at + 1) == "(" => "function_name",
+        "word" => "naked_identifier",
+        "quoted" => "quoted_identifier",
+        "string" => "quoted_literal",
+        _ => lt_style_name(t, at, dialect, false),
+    }
+}
+
+// Both sides of a gap contribute a spacing constraint. A comparison
+// symbol also has its own policy inside a multi-character shift.
+priv fn lt_separator_mode(t: [Token], i: u64, dialect: str, position: LtPosition,
+                          styles: Map<str, LtStyle>) -> LtSpace {
+    let mode = position.join
+    if styles.is_empty() { return mode }
+    let before = position.leading
+    let op = if before { i - 1 } else { i }
+    if (t[op].text is "<<" | ">>") && styles.lookup("raw_comparison_operator") is .Some(raw) {
+        mode = if before { raw.after ?? mode } else { raw.before ?? mode }
+    }
+    let at = if before { i } else { i - 1 }
+    let role = lt_reflow_role(t, at, dialect)
+    let .Some(side) = styles.lookup(role) else { return mode }
+    lt_combine_space(mode, if before { side.before ?? .Single } else { side.after ?? .Single })
+}
+
+// Moving a separator gives the side it joins the same spacing as LT01.
+// With "any", removing a single newline retains its indentation. A move
+// across comments or blank lines creates a new gap without indentation.
+// Always keep enough space to avoid forming a word, operator or comment.
+priv fn lt_separator_join(sql: str, t: [Token], i: u64, dialect: str, mode: LtSpace) -> str {
+    if mode is .Single | .Inline { return " " }
+    let a = t[i - 1]
+    let b = t[i]
+    if mode is .Skip | .KeepInline {
+        let gap = sql[a.end..b.start]
+        if lt_whitespace(gap) && (try gap.find("\n")).ok() is .Some(at) && !lt_newline(gap[at + 1..]) {
+            let prefix = lt_skip_inline(sql, a.end)
+            if prefix > a.end { return sql[a.end..prefix].clone() }
+            if at + 1 < gap.len() { return gap[at + 1..].clone() }
+        }
+    }
+    if lt_join_words(a, b) || !lt_touch_safe(a, b, dialect) { " " } else { "" }
+}
+
+// For one whitespace-only line break the operator trades places with
+// the newline and its indentation. Preserve paragraphs and comments.
+priv fn lt_moved_gap_start(sql: str, start: u64, end: u64) -> u64 {
+    let at = lt_skip_inline(sql, start)
+    if at == start || at >= end { return start }
+    let stop = if sql[at..end].starts_with("\r\n") { at + 2 } else { at + 1 }
+    if (sql.byte(at) is '\r' | '\n') && lt_skip_inline(sql, stop) == end { at } else { start }
+}
+
+// A standalone separator takes the indentation of the line it joins.
+// Preserve blank lines on the opposite side. If the join would swallow a
+// comment or a paragraph break, move the separator to the code instead.
+priv fn lt_attach_separator(sql: str, op: Span, prev: u64, next: u64, leading: bool, dialect: str,
+                            newline: str, join: str, mut edits: Vec<IssuePatchEdit>) {
+    let text = sql[op.start..op.end]
+    let left = prev + lt_nonspace_end(sql[prev..op.start])
+    let right = op.end + lt_nonspace_start(sql[op.end..next])
+    let (start, end) = if leading { (op.end, next) } else { (prev, op.start) }
+    let line = lt_line_start(sql, end, start)
+    if line > start && lt_whitespace(sql[start..end]) && !sql[start..line - 1].contains("\n") {
+        let (from, to) = if leading { (left, op.start) } else { (op.end, right) }
+        let indent = sql[line..end].clone()
+        let at = lt_line_start(sql, to, from)
+        if at == from {
+            edits.push(lt_edit(from, to, "$newline$indent"))
+        } else if sql[at..to] != indent {
+            edits.push(lt_edit(at, to, indent))
+        }
+        edits.push(lt_edit(start, end, join))
+    } else if leading {
+        // Keep consecutive line comments on separate physical lines.
+        if right < next && !lt_newline(sql[op.end..right]) && lt_separator_line_comment(sql[prev..op.start], dialect) {
+            edits.push(lt_edit(op.start, right, ""))
+        } else {
+            edits.push(lt_edit(left, op.end, ""))
+        }
+        edits.push(lt_edit(next, next, "$text$join"))
+    } else {
+        edits.push(lt_append_after(sql, prev, left != prev, "$join$text"))
+        edits.push(lt_edit(op.start, right, ""))
+    }
+}
+
+priv fn lt_operator_issue(doc: LintInput, code: str, index: u64, t: [Token], first: u64, end: u64, position: LtPosition,
+                          styles: Map<str, LtStyle>, protected: bool, interval: bool, newline: str,
+                          mut issues: Vec<Issue>, comparison: bool = false) {
+    let sql = doc.sql
+    let op = Span { start: t[first].start, end: t[end - 1].end }
+    let prev = t[first - 1].end
+    let next = t[end].start
+    let before = sql[prev..op.start]
+    let after = sql[op.end..next]
+    let left = lt_source_break(doc, prev, op.start)
+    let right = lt_source_break(doc, op.end, next)
+    if doc.is_templated && ((!left && lt_newline(before)) || (!right && lt_newline(after))) { return }
+    let leading = position.leading
+    let inline = !left && !right
+    let alone = left && right
+    if inline && !position.strict { return }
+    if alone && (!position.attached || position.alone) { return }
+    if left != right && left == leading && !position.alone { return }
+    let edits: Vec<IssuePatchEdit> = []
+    let comment_before = lt_separator_comment(before, doc.dialect)
+    let comment_after = lt_separator_comment(after, doc.dialect)
+    let comments = comment_before || comment_after
+    let text = sql[op.start..op.end]
+    let reorder = !position.alone && !inline && (if leading { comment_after } else { comment_before }) &&
+        lt_separator_comment(text, doc.dialect)
+    // Move only across SQL whitespace or comment trivia. An operator
+    // inside a path, template, or executable comment has no safe anchor.
+    if !protected && !reorder && !lt_template(before) && !lt_template(after) &&
+        (comments || (lt_whitespace(before) && lt_whitespace(after))) {
+        let at = if leading { end } else { first }
+        let mode = lt_separator_mode(t, at, doc.dialect, position, styles)
+        let join = lt_separator_join(sql, t, at, doc.dialect, mode)
+        if position.alone || inline {
+            let adjacent = left && lt_newline(before[lt_nonspace_end(before)..])
+            if (!left && leading) || (position.alone && !adjacent) {
+                edits.push(lt_strict_break(sql, op, prev, next, true, newline))
+            }
+            if !right && (position.alone || !leading) {
+                edits.push(lt_strict_break(sql, op, prev, next, false, newline))
+            }
+        } else if alone {
+            lt_attach_separator(sql, op, prev, next, leading, doc.dialect, newline, join, mut edits)
+        } else if leading && !lt_newline(before) {
+            if !comments && !position.attached && text == "-" && t[end].text == "-" &&
+                !(mode is .Single | .Inline) && !lt_blank_separator(after) {
+                // Keep a single break separating two minus signs.
+                // For a paragraph, move the operator with a safe space.
+                let start = lt_moved_gap_start(sql, op.end, next)
+                edits.push(lt_edit(prev, op.start, sql[start..next].clone()))
+                if start > op.end { edits.push(lt_edit(op.end, start, "")) }
+            } else if !comments && interval {
+                edits.push(lt_edit(op.end, next, join))
+            } else {
+                let stop = lt_moved_gap_start(sql, op.end, next)
+                edits.push(lt_edit(lt_before_inline(sql, op.start, prev), stop, ""))
+                edits.push(lt_edit(next, next, "$text$join"))
+            }
+        } else if !leading && !lt_newline(after) {
+            let stop = lt_moved_gap_start(sql, prev, op.start)
+            if op.end == next {
+                // Trade the two gaps so the new line occupies the exact
+                // insertion point where LT01 would otherwise add a space.
+                edits.push(lt_edit(prev, op.start, join))
+                edits.push(lt_edit(op.end, next, sql[stop..op.start].clone()))
+            } else {
+                if stop > prev { edits.push(lt_edit(prev, stop, "$join$text")) }
+                else { edits.push(lt_append_after(sql, prev, comment_before, "$join$text")) }
+                edits.push(lt_edit(op.start, lt_skip_inline(sql, op.end), ""))
+            }
+        }
+    }
+    let message = lt_separator_message(text, position, inline, alone, doc.dialect, code == "LINT_LT_011", comparison)
+    issues.push(lt_issue(code, message, index, .Some(op), move edits))
+}
+
+// Symbols used to declare an operator, a policy body or a percentage
+// are not movable expressions. An infix modulo still has a right operand.
+priv fn lt_non_expression_operator(tokens: [Token], i: u64, dialect: str) -> bool {
+    let op = tokens[i]
+    let prev = tokens[i - 1]
+    let next = tokens[i + 1]
+    if lt_column_path_operator(op.text, dialect) || lt_lambda_arrow(tokens, i, dialect) { return true }
+    if op.text == "&" && (lt_operand_position(tokens, i) || (prev.upper is "AS" | "." | ":")) { return true }
+    if op.text == "~" && lt_prefix_sign(tokens, i, dialect) { return true }
+    if dialect == "snowflake" && lt_snow_assigner(tokens, i) { return true }
+    if op.text == "%" && prev.kind == "number" {
+        if dialect == "mssql" && i >= 3 && tokens[i - 3].word("FILEGROWTH") { return true }
+        if dialect == "duckdb" && (next.upper is "UNION" | "INTERSECT" | "EXCEPT" | ")" | "ORDER" | "LIMIT") {
+            return true
+        }
+    }
+    if dialect != "postgres" || op.kind != "operator" { return false }
+    lex_named_operator(tokens, i) || (prev.text == "=" && i >= 2 &&
+        (tokens[i - 2].upper is "COMMUTATOR" | "NEGATOR")) ||
+        (prev.word("WITH") && (next.upper is ")" | "," | "WHERE"))
+}
+
+// The lint lexer may split one native operator into several tokens.
+// Report a missing space at the split, but leave the spelling intact.
+// The rest of the expression can still receive independent fixes.
+priv fn lt_native_operator_gap(sql: str, a: Token, b: Token, dialect: str, mut end: u64) -> bool {
+    if dialect == "duckdb" { return lex_duck_operator_gap(sql, a, b, mut end) }
+    a.text == "*" && a.end == b.start && b.kind == "operator" &&
+        dialect_family(dialect) == "postgres" && lex_symbol_end(sql, a.start) > b.start
+}
+
+// Row patterns have their own operators and comma-delimited bounds.
+// Keep ordinary calls named pattern() and SQL in DEFINE or MEASURES
+// available to the expression layout rules.
+priv fn lt_pattern_close(t: [Token], at: u64, dialect: str) -> u64 {
+    if at < 2 || at + 1 >= t.len() || t[at].depth == 0 || !t[at].word("PATTERN") ||
+        t[at + 1].text != "(" || t[at - 1].text == "." ||
+        !(dialect_family(dialect) is "trino" | "oracle" | "snowflake" | "flink" | "bigquery" | "databricks") {
+        return at
+    }
+    if t[at - 1].text != "(" && lt_operand_position(t, at) { return at }
+    let open = at
+    while open > 0 && t[open].depth >= t[at].depth { open -= 1 }
+    if open == 0 || t[open].text != "(" { return at }
+    let window = dialect == "trino" && (t[open - 1].word("OVER") ||
+        t[open - 1].word("AS") && open >= 3 && (t[open - 3].upper is "WINDOW" | ","))
+    if !window && !t[open - 1].word("MATCH_RECOGNIZE") { return at }
+    let close = lt_close(t, at + 1)
+    if close < t.len() { close } else { at }
+}
+
+priv fn lt_operators(doc: LintInput, tokens: [Token], index: u64, positions: LtPositions, newline: str, mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    if lt_resource_start(tokens, doc.dialect) < tokens.len() { return }
+    let paths = if doc.dialect is "snowflake" | "bigquery" { lt_compact_paths(tokens, doc.dialect) } else { [] }
+    let path: u64 = 0
+    let symbol_end: u64 = 0
+    let types = LtAngleRange {}
+    let tags = if tokens.is_empty() { [] } else {
+        lt_template_spans(sql, tokens[0].start, tokens[tokens.len() - 1].end)
+    }
+    let tag: u64 = 0
+    let i: u64 = 1
+    while i + 1 < tokens.len() {
+        let first = i
+        let op = tokens[i]
+        i += 1
+        if op.word("PATTERN") {
+            let close = lt_pattern_close(tokens, first, doc.dialect)
+            if close > first { i = close + 1; continue }
+        }
+        while path < paths.len() && paths[path].end <= op.start { path += 1 }
+        if path < paths.len() && paths[path].start <= op.start && op.end <= paths[path].end { continue }
+        if lt_angle_step(sql, tokens, first, doc.dialect, mut types) ||
+            lt_non_expression_operator(tokens, first, doc.dialect) { continue }
+        // The two raw symbols can be separated by whitespace or a
+        // comment. Move their entire source range and label it once.
+        let split = lt_split_comparison(op, tokens[i], doc.dialect)
+        let named = lt_comparison_word(tokens, first, doc.dialect)
+        let position = match op.text {
+            ":=" => positions.assignment,
+            "|>" if doc.dialect == "bigquery" => positions.pipe,
+            _ if split || lt_split_like(tokens, first, doc.dialect) => {
+                i += 1
+                if i >= tokens.len() { continue }
+                positions.comparison
+            },
+            ">>" if val_spark_unsigned_shift(tokens, first, doc.dialect) => {
+                i += 1
+                if i >= tokens.len() { continue }
+                positions.binary
+            },
+            _ if named || lt_comparison(op.text, doc.dialect) || lt_like_symbol(op.text) => positions.comparison,
+            _ if lt_binary_word(tokens, first, doc.dialect) => positions.binary,
+            _ if op.word("MULTISET") && doc.dialect == "oracle" &&
+                (tokens[i].upper is "UNION" | "INTERSECT" | "EXCEPT") => {
+                i += 1
+                if i < tokens.len() && (tokens[i].upper is "ALL" | "DISTINCT") { i += 1 }
+                if i >= tokens.len() || lt_newline(sql[op.end..tokens[i - 1].end]) { continue }
+                positions.binary
+            },
+            _ if (lt_layout_operator(op) || lt_dialect_infix(tokens, first, doc.dialect)) &&
+                lt_infix_operator(tokens, first, doc.dialect) => positions.binary,
+            _ => continue,
+        }
+        while tag < tags.len() && tags[tag].end <= tokens[first - 1].start { tag += 1 }
+        let crosses_tag = tag < tags.len() && tags[tag].start < tokens[i].end
+        let generated = doc.is_templated && !lint_is_literal(doc,
+            Span { start: tokens[first - 1].start, end: tokens[i].end })
+        let protected = crosses_tag || generated ||
+            lt_native_operator_gap(sql, tokens[first - 1], op, doc.dialect, mut symbol_end) ||
+            lt_native_operator_gap(sql, tokens[i - 1], tokens[i], doc.dialect, mut symbol_end)
+        // Keep the standalone pipe finding, but do not remove a break
+        // that LT11 must insert again before a pipe's set operation.
+        if op.text == "|>" && positions.pipe_set_break && lt_set_end(tokens, i, doc.dialect) > i &&
+            lt_source_break(doc, tokens[first - 1].end, op.start) && lt_source_break(doc, op.end, tokens[i].start) {
+            protected = true
+        }
+        // Teradata's caret is a binary segment nested inside the
+        // comparison. A strict break after it would split the spelling.
+        if split && op.text == "^" && positions.binary.strict {
+            let count = issues.len()
+            lt_operator_issue(doc, "LINT_LT_003", index, tokens, first, first + 1,
+                positions.binary, positions.styles, protected || !positions.binary.leading, false, newline, mut issues)
+            if count < issues.len() {
+                if positions.binary.leading { continue }
+                protected = true
+            }
+        }
+        lt_operator_issue(doc, "LINT_LT_003", index, tokens, first, i, position,
+            positions.styles, protected, op.text == "*" && tokens[i].word("INTERVAL"), newline, mut issues, split || named)
+    }
+}
+
+priv fn lt_comma_move(sql: str, dialect: str, floor: u64, prev: u64, comma: Token, next: u64, leading: bool,
+                      join: str, mut edits: Vec<IssuePatchEdit>) {
     let before = sql[prev..comma.start]
     let after = sql[comma.end..next]
     let context = sql[lt_line_start(sql, prev, floor)..comma.start]
+    // A separator next to a control tag may belong to a different
+    // iteration. Moving it through the tag can add or lose a comma.
+    if context.contains("{%") || context.contains("%}") || sql[next..].starts_with("{%") { return }
     let template = lt_template(context) || context.contains("}}") || context.contains("%}") || context.contains("#}")
-    let comments = lt_comment(before) || lt_comment(after)
+    let comment_before = lt_separator_comment(before, dialect)
+    let comments = comment_before || lt_separator_comment(after, dialect)
     let fallback = (!leading && template) ||
         (!comments && (!lt_whitespace(before) || !lt_whitespace(after)))
     if fallback {
@@ -110,16 +563,23 @@ priv fn lt_comma_move(sql: str, floor: u64, prev: u64, comma: Token, next: u64, 
         }
         return
     }
-    let indent = lt_indent(sql, next, floor)
     if !comments {
-        let text = if leading { "\n$indent, " } else { ",\n$indent" }
+        let text = if leading {
+            let gap = sql[lt_moved_gap_start(sql, comma.end, next)..next]
+            "$gap,$join"
+        } else {
+            let gap = sql[lt_moved_gap_start(sql, prev, comma.start)..comma.start]
+            "$join,$gap"
+        }
         edits.push(lt_edit(prev, next, text))
     } else if leading {
         edits.push(lt_edit(lt_before_inline(sql, comma.start, prev), comma.end, ""))
-        edits.push(lt_edit(lt_line_start(sql, next, floor), next, "$indent, "))
+        // The next line can start with a comment. Anchor at the next
+        // expression without replacing anything between it and the comma.
+        edits.push(lt_edit(next, next, ",$join"))
     } else {
-        edits.push(lt_append_after(sql, prev, lt_comment(before), ","))
-        edits.push(lt_edit(lt_line_start(sql, comma.start, floor), lt_skip_inline(sql, comma.end), indent))
+        edits.push(lt_append_after(sql, prev, comment_before, "$join,"))
+        edits.push(lt_edit(comma.start, lt_skip_inline(sql, comma.end), ""))
     }
 }
 
@@ -134,20 +594,36 @@ priv fn lt_comma_space(gap: str) -> bool {
     false
 }
 
-priv fn lt_commas(doc: LintInput, st: LtStatement, tokens: [Token], leading: bool, mut issues: Vec<Issue>) {
-    if !doc.tokenizer_fallback && st.index == 0 && st.start == 0 && st.end < doc.sql.len() &&
+priv fn lt_commas(doc: LintInput, st: LtStatement, tokens: [Token], positions: LtPositions, newline: str,
+                  mut issues: Vec<Issue>) {
+    let grouped = doc.dialect == "generic"
+    if doc.spans.len() == 1 && !doc.tokenizer_fallback &&
+        st.index == 0 && st.start == 0 && st.end < doc.sql.len() &&
         !lt_whitespace(doc.sql[st.end..]) {
-        if lt_comma_list(doc.sql, doc.tokens, st, leading, mut issues) { return }
+        if lt_comma_list(doc, doc.tokens, st, positions, newline, grouped, mut issues) { return }
     }
-    let _ = lt_comma_list(doc.sql, tokens, st, leading, mut issues)
+    let _ = lt_comma_list(doc, tokens, st, positions, newline, grouped, mut issues)
 }
 
-priv fn lt_comma_list(sql: str, tokens: [Token], st: LtStatement, leading: bool, mut issues: Vec<Issue>) -> bool {
+priv fn lt_comma_list(doc: LintInput, tokens: [Token], st: LtStatement, positions: LtPositions, newline: str,
+                      grouped: bool, mut issues: Vec<Issue>) -> bool {
+    let sql = doc.sql
+    let position = positions.comma
+    let leading = position.leading
     let edits: Vec<IssuePatchEdit> = []
     let first: Option<Span> = .None
+    let tags = if tokens.is_empty() { [] } else {
+        lt_template_spans(sql, tokens[0].start, tokens[tokens.len() - 1].end)
+    }
+    let tag: u64 = 0
+    let pattern: u64 = 0
     for i in 1..tokens.len() {
         let comma = tokens[i]
+        if i <= pattern { continue }
+        if comma.word("PATTERN") { pattern = lt_pattern_close(tokens, i, doc.dialect); continue }
         if i + 1 >= tokens.len() || comma.text != "," { continue }
+        while tag < tags.len() && tags[tag].end <= comma.start { tag += 1 }
+        if tag < tags.len() && tags[tag].start < comma.end { continue }
         if i >= 4 && tokens[i - 4].text == "::" && tokens[i - 3].ident() && tokens[i - 2].text == "(" &&
             tokens[i - 1].kind == "number" && tokens[i + 1].kind == "number" { continue }
         let prev = tokens[i - 1].end
@@ -156,19 +632,38 @@ priv fn lt_comma_list(sql: str, tokens: [Token], st: LtStatement, leading: bool,
         let after = sql[comma.end..next]
         let break_before = lt_newline(before)
         let break_after = lt_newline(after)
-        if break_before != leading && break_after == leading {
-            lt_comma_move(sql, st.start, prev, comma, next, leading, mut edits)
-        } else {
+        if !grouped && (position.alone || (position.attached && break_before && break_after)) {
+            let generated = doc.is_templated && !lint_is_literal(doc, Span { start: prev, end: next })
+            let count = issues.len()
+            lt_operator_issue(doc, "LINT_LT_004", st.index, tokens, i, i + 1, position,
+                positions.styles, generated, false, newline, mut issues)
+            if issues.len() > count { first = .Some(comma.span()) }
+            continue
+        }
+        if position.strict && !break_before && !break_after {
+            edits.push(lt_strict_break(sql, comma.span(), prev, next, leading, newline))
+        } else if break_before != leading && break_after == leading {
+            let at = if leading { i + 1 } else { i }
+            let mode = lt_separator_mode(tokens, at, doc.dialect, position, positions.styles)
+            let join = lt_separator_join(sql, tokens, at, doc.dialect, mode)
+            lt_comma_move(sql, doc.dialect, st.start, prev, comma, next, leading, join, mut edits)
+        } else if grouped {
             let pre_space = !break_before && lt_comma_space(before)
             let missing = !break_after && !(leading && break_before) && !lt_comma_space(after)
             if !pre_space && !missing { continue }
             if pre_space && lt_whitespace(before) { edits.push(lt_edit(prev, comma.start, "")) }
             if missing && lt_whitespace(after) { edits.push(lt_edit(comma.end, next, " ")) }
-        }
+        } else { continue }
         if first.is_none() { first = .Some(comma.span()) }
+        if !grouped {
+            let message = lt_separator_message(",", position, !break_before && !break_after, false)
+            issues.push(lt_issue("LINT_LT_004", message, st.index, .Some(comma.span()), std.mem.take(mut edits)))
+        }
     }
     if first.is_none() { return false }
-    issues.push(lt_issue("LINT_LT_004", "Comma spacing appears inconsistent.", st.index, first, move edits))
+    if grouped {
+        issues.push(lt_issue("LINT_LT_004", "Comma spacing appears inconsistent.", st.index, first, move edits))
+    }
     true
 }
 
@@ -185,7 +680,8 @@ priv fn lt_template_operators(sql: str, st: LtStatement, mut issues: Vec<Issue>)
         let line = sql[start..end].trim_view()
         if line.is_empty() { continue }
         if pending is .Some(span) && (line.starts_with("{{") || line.starts_with("{%") || line.starts_with("{#")) {
-            issues.push(lt_issue("LINT_LT_003", "Operator line placement appears inconsistent.", st.index, .Some(span), []))
+            let message = lt_separator_message(sql[span.start..span.end], LtPosition { leading: true }, false, false)
+            issues.push(lt_issue("LINT_LT_003", message, st.index, .Some(span), []))
         }
         pending = .None
         for op in ["AND", "OR", "||", ">=", "<=", "!=", "<>", "=", "+", "-", "*", "/", "<", ">"] {

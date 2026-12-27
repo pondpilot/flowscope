@@ -1,0 +1,173 @@
+namespace flowscope
+
+// ClickHouse preserves case on identifiers, functions and types. Table
+// keys and engine arguments contain expressions where unreserved words
+// like date, timestamp or id must not be turned into command keywords.
+priv fn cp_clickhouse_expression(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect: "clickhouse", sql: "" }
+    if (try val_expr(mut p)).is_err() { return }
+    if p.i == start + 1 && t[start].kind == "word" && !words.contains(t[start].start) &&
+        !(t[start].upper is "ALL" | "TRUE" | "FALSE" | "NULL") {
+        words.insert(t[start].start, .Identifier)
+    }
+    cp_expression_names(t, start, p.i, "clickhouse", mut words)
+    for i in start..p.i {
+        if t[i].kind == "word" && !words.contains(t[i].start) && val_at(t, i + 1) == "(" &&
+            cp_function(t, i, "clickhouse") && !cp_syntax_word(t, i) { words.insert(t[i].start, .Function) }
+    }
+}
+
+// A role can have a privilege's spelling. Only the list ending at TO
+// or FROM is a list of roles. Each group of access rights ends at ON.
+priv fn cp_clickhouse_access(mut p: ValParser, revoke: bool, mut words: Map<u64, CpWord>) -> bool {
+    let start = p.i
+    if (try val_click_principals(mut p, false, true)).is_ok() && val_key(p) == (if revoke { "FROM" } else { "TO" }) {
+        cp_mark_words(p.t[start..p.i], .Identifier, mut words)
+        return true
+    }
+    p.i = start
+    if (try val_click_rights(mut p)).is_err() { p.i = start; return false }
+    let privilege = true
+    for i in start..p.i {
+        let token = p.t[i]
+        if token.depth == p.t[start].depth && token.text == "," { privilege = true }
+        if token.kind != "word" { continue }
+        let keyword = privilege && token.depth == p.t[start].depth
+        words.insert(token.start, if keyword { .Keyword } else { .Identifier })
+        if keyword && token.word("ON") { privilege = false }
+    }
+    true
+}
+
+// FROM, TO and STEP introduce expressions in WITH FILL. The optional
+// INTERPOLATE clause belongs to the whole ORDER BY list.
+priv fn cp_clickhouse_order(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect: "clickhouse", sql: "" }
+    if (try val_order_terms(mut p, false, true)).is_ok() && val_key(p) == "INTERPOLATE" {
+        words.insert(t[p.i].start, .Keyword)
+    }
+}
+
+priv fn cp_clickhouse_fill(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect: "clickhouse", sql: "" }
+    while val_key(p) is "FROM" | "TO" | "STEP" | "STALENESS" {
+        words.insert(t[p.i].start, .Keyword)
+        p.i += 1
+        if (try val_fill_expr(mut p)).is_err() { return }
+    }
+}
+
+priv fn cp_clickhouse_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let ddl = head is "CREATE" | "REPLACE" | "ALTER"
+    let database = head == "CREATE" && val_at(t, 1) == "DATABASE"
+    let skip: u64 = 0
+    if head == "TRUNCATE" || head == "REPLACE" {
+        let p = ValParser { t, i: 1, dialect: "clickhouse", sql: "" }
+        let _ = val_take(mut p, "TEMPORARY")
+        if head == "TRUNCATE" && (val_key(p) == "TABLES" || (val_key(p) == "ALL" && val_next(p) == "TABLES")) {
+            let _ = val_take(mut p, "ALL")
+            let _ = val_pair(mut p, "TABLES", "FROM")
+        } else { let _ = val_take(mut p, "TABLE") || val_take(mut p, "DATABASE") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        cp_mark_words(t[..p.i], .Keyword, mut words)
+        let _ = cp_object_name(t, p.i, .Identifier, mut words)
+    }
+    if head == "SELECT" { cp_projection_names(t, 1, "clickhouse", mut words) }
+    for i in 1..t.len() {
+        if i < skip || t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if key == "SETTINGS" && next != "(" {
+            let p = ValParser { t, i: i + 1, sql: "", dialect: "clickhouse", lint_extensions: true }
+            if (try val_click_setting_list(mut p)).is_ok() {
+                // Names and values (including true and false) both use
+                // the case-sensitive settings grammar.
+                words.insert(t[i].start, .Keyword)
+                cp_mark_words(t[i + 1..p.i], .Protected, mut words)
+                skip = p.i
+                continue
+            }
+        }
+        if cp_click_query_word(t, i, mut words) { continue }
+        if key == "BY" && prev == "ORDER" { cp_clickhouse_order(t, i + 1, mut words) }
+        if key == "FILL" && prev == "WITH" { cp_clickhouse_fill(t, i + 1, mut words) }
+        if key == "CAST" && next == "(" {
+            words.insert(t[i].start, .Function)
+        } else if ddl && key == "DEFINER" && next == "=" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 2, .Protected, mut words)
+        } else if ddl && key == "COMMENT" && i + 1 < t.len() && t[i + 1].kind == "string" {
+            words.insert(t[i].start, .Keyword)
+        } else if head == "ALTER" && key == "ALIAS" && prev == "ADD" {
+            let p = ValParser { t, dialect: "clickhouse", sql: "", i: i + 1 }
+            val_if_not_exists(mut p)
+            cp_mark_words(t[i..p.i], .Keyword, mut words)
+            let _ = cp_object_name(t, p.i, .Identifier, mut words)
+        } else if key == "TUPLE" && next == "(" && (prev is "BY" | "PARTITION") {
+            let empty_key = ddl && prev == "BY" && val_at(t, i + 2) == ")"
+            words.insert(t[i].start, if empty_key { .Keyword } else { .Function })
+        } else if key == "CLUSTER" && prev == "ON" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if head == "SYSTEM" && (prev is "/" | "TABLE" | "DATABASE") {
+            let _ = cp_object_name(t, i, .Protected, mut words)
+        } else if database && key == "OVERRIDE" && prev == "TABLE" && t[i].depth == 0 {
+            cp_mark_words(t[i - 1..i + 1], .Keyword, mut words)
+            let open = cp_object_name(t, i + 1, .Identifier, mut words)
+            if val_at(t, open) == "(" {
+                let first = val_at(t, open + 1)
+                if first == "COLUMNS" { cp_columns(t, open + 2, "clickhouse", false, mut words) }
+                else if !(first is "ORDER" | "PARTITION" | "PRIMARY" | "SAMPLE" | "TTL") {
+                    cp_columns(t, open, "clickhouse", false, mut words)
+                }
+            }
+        } else if ddl && key == "ENGINE" && t[i].depth == 0 && prev != "=" && (next == "=" ||
+            (i + 1 < t.len() && t[i + 1].ident())) {
+            let start = if next == "=" { i + 2 } else { i + 1 }
+            let p = ValParser { t, i: start, dialect: "clickhouse", sql: "" }
+            if (try val_clickhouse_call(mut p)).is_ok() {
+                words.insert(t[i].start, .Keyword)
+                skip = p.i
+                // SQLFluff classifies these database engines as keywords.
+                // ClickHouse resolves them by case, e.g. Atomic vs ATOMIC.
+                if database && (val_at(t, start) is "ATOMIC" | "MYSQL" | "MATERIALIZEDMYSQL" | "LAZY" |
+                    "POSTGRESQL" | "MATERIALIZEDPOSTGRESQL" | "REPLICATED" | "SQLITE") {
+                    words.insert(t[start].start, .ReadOnlyKeyword)
+                    if val_at(t, start + 1) == "(" {
+                        cp_expression_names(t, start + 2, p.i - 1, "clickhouse", mut words)
+                    }
+                } else { cp_mark_words(t[start..p.i], .Protected, mut words) }
+            }
+        } else if ddl && key == "SOURCE" && next == "(" && t[i].depth == 0 && val_at(t, i + 3) == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Protected, mut words)
+            if t[i + 2].word("NULL") { words.insert(t[i + 2].start, .Keyword) }
+        } else if ddl && key == "TO" && t[i].depth == 0 && i + 1 < t.len() &&
+            t[i + 1].ident() && !(next is "DISK" | "VOLUME") && t[0].word("CREATE") {
+            let after = cp_object_name(t, i + 1, .Identifier, mut words)
+            if val_at(t, after) == "(" { cp_columns(t, after, "clickhouse", true, mut words) }
+        } else if (key == "BY" && (prev is "ORDER" | "PARTITION" | "SAMPLE" | "GROUP")) ||
+            (ddl && key == "KEY" && prev == "PRIMARY") ||
+            (ddl && (key is "ALIAS" | "EXPRESSION" | "TTL" | "MATERIALIZED") && next != "VIEW" && prev != "REMOVE") ||
+            (head == "ALTER" && (key is "WHERE" | "UPDATE")) {
+            words.insert(t[i].start, .Keyword)
+            cp_clickhouse_expression(t, i + 1, mut words)
+        } else if head == "ALTER" && key == "ALL" && prev == "PARTITION" {
+            words.insert(t[i].start, .Protected)
+        } else if key == "QUALIFY" && val_at(t, i + 2) == "=" && t[i + 1].ident() {
+            words.insert(t[i + 1].start, .Identifier)
+        } else if key == "FORMAT" && words.lookup(t[i].start) == .Some(CpWord.Keyword) && i + 1 < t.len() {
+            words.insert(t[i + 1].start, .Protected)
+        } else if (key == "GLOBAL" && (next == "IN" || (next == "NOT" && val_at(t, i + 2) == "IN"))) ||
+            (key == "OUTFILE" && prev == "INTO") || (key == "TOTALS" && prev == "WITH") ||
+            (key == "SETTINGS" && (next == "(" || val_at(t, i + 2) == "=")) ||
+            (key == "SAMPLE" && i + 1 < t.len() && t[i + 1].kind == "number") ||
+            (key == "FILL" && prev == "WITH") ||
+            ((key is "FINAL" | "PREWHERE") && !(prev is "SELECT" | "AS" | "FROM" | "JOIN" | "BY" | "," | "(") &&
+                !(next is "=" | "," | ".") && (key == "PREWHERE" || next != "(")) {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace flowscope
+
+test "Hive directory formats end before their own SELECT and keep SerDe bindings opaque" {
+    let destination = "insert overwrite directory 'two' row format delimited fields terminated by ',' stored as textfile"
+    let sql = "from src insert overwrite local directory 'one' select k $destination select v"
+    let issues = cp_object_issues(sql, "hive")?
+    let upper = "INSERT OVERWRITE DIRECTORY 'two' ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' STORED AS TEXTFILE"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "FROM src INSERT OVERWRITE LOCAL DIRECTORY 'one' SELECT k $upper SELECT v"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "from SRC insert overwrite local directory 'one' select K $destination select V"
+    assert cp_test_alias_scope(sql, "hive", "aliases")? == sql
+    let serde = "insert overwrite directory 'dir' row format serde 'my.Serde' with serdeproperties ('key'='value') select name from src"
+    assert cp_test_fixed(serde, cp_object_issues(serde, "hive")?, "LINT_CP_001") ==
+        "INSERT OVERWRITE DIRECTORY 'dir' ROW FORMAT SERDE 'my.Serde' WITH SERDEPROPERTIES ('key'='value') SELECT name FROM src"
+}
+
+test "Hive partition keys, bucket columns and sort names are references" {
+    for dialect in ["hive", "impala"] {
+        let sql = "truncate table t partition(age=10, name='test', address='abc')"
+        assert cp_test_upper(sql, dialect)? == "truncate table T partition(AGE=10, NAME='test', ADDRESS='abc')"
+        assert cp_test_alias_scope(sql, dialect, "aliases")? == sql
+    }
+    let sql = "create external table x (id int, name string) clustered by (id) sorted by (name, id desc) into 4 buckets stored as textfile"
+    assert cp_test_upper(sql, "hive")? ==
+        "create external table X (ID int, NAME string) clustered by (ID) sorted by (NAME, ID desc) into 4 buckets stored as textfile"
+    let format = "row format delimited fields terminated by ',' null defined as 'N' stored as textfile"
+    let athena = "create external table x (id int, name string) clustered by (id, name) into 4 buckets $format"
+    let issues = cp_object_issues(athena, "athena")?
+    let upper = "ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' NULL DEFINED AS 'N' STORED AS TEXTFILE"
+    assert cp_test_fixed(athena, issues, "LINT_CP_001") ==
+        "CREATE EXTERNAL TABLE x (id int, name string) CLUSTERED BY (id, name) INTO 4 BUCKETS $upper"
+    assert cp_test_fixed(athena, issues, "LINT_CP_004") == athena
+}
+
+test "Hive runtime names are diagnostic only and variable substitutions remain opaque" {
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}}"#
+    for sql in [
+        "set mapreduce.map.java.opts=-Xmx13107m",
+        "set hive.execution.engine=Tez",
+        "set app.class = com.vendor.Main",
+    ] {
+        let issues = cp_test_identifiers(cp_test_doc(sql, "hive", config)?)
+        assert !issues.is_empty()
+        for issue in issues { assert issue.autofix.is_none() }
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    }
+    let query = r"select * from ${hivevar:schema}.${hivevar:tbl} where year between ${datafilter} and col1 in ${list}"
+    assert cp_test_upper(query, "hive")? == query.replace("year", "YEAR").replace("col1", "COL1")
+}
+
+test "Hive snapshot keywords leave the relation alias and projected names intact" {
+    let sql = "select s.system_version from src for system_version as of 7 as s"
+    let issues = cp_object_issues(sql, "hive")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT s.system_version FROM src FOR SYSTEM_VERSION AS OF 7 AS s"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select S.SYSTEM_VERSION from SRC for system_version as of 7 as S"
+    assert cp_test_alias_scope(sql, "hive", "aliases")? == sql.replace("as s", "as S")
+}
+
+test "Hive samples, interval units and aggregate aliases use the enclosing grammar" {
+    let sql = "select 2 seconds, '1-2' year to month from events tablesample(100M) s"
+    let issues = cp_object_issues(sql, "hive")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT 2 SECONDS, '1-2' YEAR TO MONTH FROM events TABLESAMPLE(100M) s"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("events", "EVENTS").replace(") s", ") S")
+    let aliases = "select sum(price) year, count(*) days, 2 months from sales"
+    assert cp_test_fixed(aliases, cp_test_upper_aliases(aliases, "hive")?, "LINT_CP_002") ==
+        "select sum(price) YEAR, count(*) DAYS, 2 months from sales"
+    let bucket = "select * from events tablesample(bucket 1 out of 8 on rand()) s"
+    assert cp_test_fixed(bucket, cp_object_issues(bucket, "hive")?, "LINT_CP_001") ==
+        "SELECT * FROM events TABLESAMPLE(BUCKET 1 OUT OF 8 ON rand()) s"
+}
+
+test "Hive INSERT column lists, row casts and sort expressions preserve name roles" {
+    let sql = "insert into table sales (id, name) select a,b from src where url iregexp 'Case' distribute by a sort by name desc"
+    let issues = cp_object_issues(sql, "hive")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "insert into table SALES (ID, NAME) select A,B from SRC where URL iregexp 'Case' distribute by A sort by NAME desc"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "INSERT INTO TABLE sales (id, name) SELECT a,b FROM src WHERE url IREGEXP 'Case' DISTRIBUTE BY a SORT BY name DESC"
+    let row = "select cast(row(a,b) as row(name bigint, amount decimal(10,2))) from t"
+    let typed = cp_object_issues(row, "hive")?
+    assert cp_test_fixed(row, typed, "LINT_CP_001") ==
+        "SELECT cast(ROW(a,b) AS ROW(name bigint, amount decimal(10,2))) FROM t"
+    assert cp_test_fixed(row, typed, "LINT_CP_005") == row.replace("bigint", "BIGINT").replace("decimal", "DECIMAL")
+}
+
+test "Impala distinguishes shuffle hints from subscripts and VALUES aliases from types" {
+    let sql = "insert into table t [shuffle] select vals[shuffle] from s"
+    assert cp_test_upper(sql, "impala")? == "insert into table T [shuffle] select VALS[SHUFFLE] from S"
+    let values = "insert into table people [shuffle] values ('Nom' as name, cast(7 as int) as age)"
+    assert cp_test_fixed(values, cp_test_upper_aliases(values, "impala")?, "LINT_CP_002") ==
+        "insert into table people [shuffle] values ('Nom' as NAME, cast(7 as int) as AGE)"
+}

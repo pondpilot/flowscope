@@ -1,0 +1,122 @@
+namespace flowscope
+
+// T-SQL's collation clause requires a non-delimited identifier.
+priv fn val_mssql_collation(mut p: ValParser) fails { ValError } {
+    if !p.lint_extensions && !val_kind(p, "word") { fail val_expected(p, "a collation name") }
+    val_mssql_source_ident(mut p)?
+}
+
+// An integer or decimal may exceed INT. Money and binary literals have
+// separate token rules, and only some numeric slots permit exponents.
+priv fn val_mssql_numeric(mut p: ValParser, real: bool = false, what: view str = "literal int") fails { ValError } {
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || (!real && val_key(p).contains("E")) ||
+        val_key(p).ends_with("L") || lex_currency(std.text.decode_char(p.t[p.i].text, 0).c) {
+        fail val_expected(p, what)
+    }
+    p.i += 1
+}
+
+priv fn val_mssql_bounded_integer(mut p: ValParser, minimum: u64, maximum: u64) -> u64 fails { ValError } {
+    let start = p.i
+    val_mssql_integer(mut p)?
+    let n = std.num.parse_u64(p.t[start].text) ?? (maximum + 1)
+    if n < minimum || n > maximum {
+        p.i = start
+        fail val_expected(p, "an integer in range")
+    }
+    n
+}
+
+// Delimiting a built-in name or qualifying it with sys does not turn it
+// into a user type. Escaped delimiters cannot occur in any built-in name.
+priv fn val_mssql_type_word(t: [Token], i: u64) -> view str {
+    if t[i].kind == "quoted" && t[i].upper.len() >= 2 {
+        return t[i].upper[1..t[i].upper.len() - 1]
+    }
+    t[i].upper
+}
+
+// TIMESTAMP can stand alone as both the column name and its type.
+// A following type name instead makes TIMESTAMP an ordinary field.
+priv fn val_mssql_implicit_timestamp(p: ValParser) -> bool {
+    p.i > 0 && val_mssql_type_word(p.t, p.i - 1) == "TIMESTAMP" &&
+        (val_key(p) is "" | ";" | ")" | "," | "NULL" | "NOT" | "PRIMARY" | "UNIQUE" | "DEFAULT" |
+            "IDENTITY" | "ROWGUIDCOL" | "CONSTRAINT" | "REFERENCES" | "FOREIGN" | "CHECK" | "INDEX")
+}
+
+priv fn val_mssql_xml_collection(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    if !val_next_is(p, ".") && !val_take(mut p, "CONTENT") { let _ = val_take(mut p, "DOCUMENT") }
+    // A typed XML collection is local to this database.
+    for part in 0..2 {
+        if part == 1 && !val_take(mut p, ".") { break }
+        if !(val_kind(p, "word") || val_kind(p, "quoted")) {
+            fail val_expected(p, "an XML schema collection name")
+        }
+        val_mssql_source_ident(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlTypeParams { None, Char, Varchar, Binary, Single, Numeric, Vector }
+
+// ScriptDom's scalarDataType recognizes [schema.]type, then checks
+// parameter arity only for system types. An alias in another schema can
+// share its spelling with a built-in and take its own numeric modifiers.
+priv fn val_mssql_scalar_type(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_read_expected(mut p, "a data type name") }
+    if val_take(mut p, "DOUBLE") {
+        val_need(mut p, "PRECISION")?
+        val_mssql_type_parameters(mut p, .Single)?
+        return
+    }
+    // SQLFluff also recognizes these keywords as scalar type names.
+    // Native CURSOR parameters and TABLE returns have separate grammars.
+    if p.lint_extensions && (val_take(mut p, "CURSOR") || val_take(mut p, "TABLE")) { return }
+    let national = val_take(mut p, "NATIONAL")
+    if national && val_matches(p, "VARYING") { fail val_expected(p, "CHARACTER") }
+    val_mssql_source_ident(mut p)?
+    let system = true
+    if val_take(mut p, ".") {
+        system = val_mssql_type_word(p.t, p.i - 2) == "SYS"
+        val_mssql_source_ident(mut p)?
+    }
+    let key = val_choice(system, val_mssql_type_word(p.t, p.i - 1), "")
+    if national && !(key is "CHAR" | "CHARACTER" | "TEXT") { fail val_expected(p, "national character type") }
+    if key == "XML" { val_mssql_xml_collection(mut p)?; return }
+    let varying = val_matches(p, "VARYING") && (key is "CHAR" | "CHARACTER" | "NCHAR" | "NCHARACTER" | "BINARY")
+    let params: ValMssqlTypeParams = match key {
+        "INT" | "INTEGER" | "BIGINT" | "TINYINT" | "SMALLINT" | "BIT" | "MONEY" | "SMALLMONEY" |
+        "REAL" | "DATETIME" | "SMALLDATETIME" | "DATE" | "TEXT" | "NTEXT" | "IMAGE" | "CURSOR" |
+        "SQL_VARIANT" | "TABLE" | "ROWVERSION" | "TIMESTAMP" | "UNIQUEIDENTIFIER" | "JSON" => .None,
+        "BINARY" => if varying { .Single } else { .Binary },
+        "CHAR" | "CHARACTER" | "NCHAR" | "NCHARACTER" => if varying { .Varchar } else { .Char },
+        "VARCHAR" | "NVARCHAR" => .Varchar,
+        "VARBINARY" | "FLOAT" | "TIME" | "DATETIME2" | "DATETIMEOFFSET" => .Single,
+        "VECTOR" => .Vector,
+        // DEC, DECIMAL, NUMERIC and user-defined types all take up to two integers.
+        _ => .Numeric,
+    }
+    if varying { p.i += 1 }
+    val_mssql_type_parameters(mut p, params)?
+}
+
+priv fn val_mssql_type_parameters(mut p: ValParser, params: ValMssqlTypeParams) fails { ValError } {
+    if !val_matches(p, "(") { return }
+    if params == .None { fail val_expected(p, "a type without parameters") }
+    p.i += 1
+    if !p.lint_extensions && (params == .Char || params == .Binary) && val_matches(p, "MAX") {
+        fail val_expected(p, "literal int")
+    }
+    if !val_take(mut p, "MAX") {
+        val_mssql_integer(mut p)?
+        if params == .Char || params == .Varchar {
+            // Keep the SQL-standard length units accepted by CAST.
+            if !val_take(mut p, "CHARACTERS") { let _ = val_take(mut p, "OCTETS") }
+        } else if params == .Vector {
+            if p.dialect == "mssql" && val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+        } else if params == .Numeric && val_take(mut p, ",") { val_mssql_integer(mut p)? }
+    }
+    val_need(mut p, ")")?
+}

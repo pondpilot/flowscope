@@ -1,0 +1,168 @@
+namespace flowscope
+
+test "DuckDB schemas distinguish properties from bare RESET targets" {
+    for (sql, kind) in [
+        ("CREATE SCHEMA s WITH (location, 'format', x.y='csv', read_only=true,)", "CREATE_SCHEMA"),
+        ("CREATE OR REPLACE TEMPORARY SCHEMA s.child WITH (location=getvariable('dir'))", "CREATE_SCHEMA"),
+        ("CREATE SCHEMA catalog.select WITH (storage.key=42, default=FALSE)", "CREATE_SCHEMA"),
+        ("ALTER SCHEMA IF EXISTS s.child SET (location='data', compression=ZSTD)", "ALTER_SCHEMA"),
+        ("ALTER SCHEMA other_db.s.child RESET ('foo', bar, x.y, missing=NULL)", "ALTER_SCHEMA"),
+        ("ALTER DATABASE IF EXISTS test_db SET ALIAS TO renamed_db", "UNKNOWN"),
+        ("ALTER DATABASE \"source.db\" SET ALIAS TO \"old-name\"", "UNKNOWN"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE SCHEMA s WITH (k=1,K=2)",
+        "CREATE SCHEMA s WITH (foo.bar, 'FOO.BAR')",
+        "CREATE SCHEMA s WITH ()",
+        "CREATE SCHEMA s WITH (foo 1)",
+        "CREATE SCHEMA s WITH (foo=)",
+        "CREATE SCHEMA s WITH (foo, ,bar)",
+        "CREATE OR REPLACE SCHEMA IF NOT EXISTS s",
+        "CREATE SCHEMA s WITH (a.=42)",
+        "CREATE SCHEMA 'db'.s",
+        "ALTER SCHEMA s RESET (foo='abc')",
+        "ALTER SCHEMA s RESET ()",
+        "ALTER SCHEMA IF EXISTS s SET (x=1,x=2)",
+        "ALTER SCHEMA s SET (x=NULL, x)",
+        "ALTER DATABASE a.b SET ALIAS TO c",
+        "ALTER DATABASE db SET ALIAS TO x.y",
+        "ALTER DATABASE db SET ALIAS x",
+        "CREATE DATABASE db",
+        "DROP DATABASE db",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB sequences accept integer options and explicit ownership" {
+    for (sql, kind) in [
+        ("CREATE OR REPLACE SEQUENCE main.seq INCREMENT BY -2 START (-4) CYCLE", "CREATE_SEQUENCE"),
+        ("CREATE TEMP SEQUENCE s MINVALUE 0 MAXVALUE 1_000 START WITH 0 NO CYCLE", "CREATE_SEQUENCE"),
+        ("CREATE SEQUENCE s INCREMENT (-2) NO MAXVALUE NO MINVALUE", "CREATE_SEQUENCE"),
+        ("CREATE SEQUENCE s START ((5))", "CREATE_SEQUENCE"),
+        ("ALTER SEQUENCE IF EXISTS db.main.seq OWNED BY main.t", "UNKNOWN"),
+        ("ALTER SEQUENCE seq OWNED BY NONE", "UNKNOWN"),
+        ("ALTER SEQUENCE seq INCREMENT BY 2 OWNED BY tbl", "UNKNOWN"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE SEQUENCE s START 10L",
+        "CREATE SEQUENCE s INCREMENT 0",
+        "CREATE SEQUENCE s INCREMENT -0",
+        "CREATE SEQUENCE s INCREMENT 1.5",
+        "CREATE SEQUENCE s INCREMENT 1e3",
+        "CREATE SEQUENCE s START +1",
+        "CREATE SEQUENCE s INCREMENT '1'",
+        "CREATE SEQUENCE s CYCLE NO CYCLE",
+        "CREATE SEQUENCE s START 1 START 2",
+        "CREATE SEQUENCE s MAXVALUE 9223372036854775808",
+        "CREATE SEQUENCE s OWNED BY t",
+        "CREATE SEQUENCE s CACHE 1",
+        "CREATE SEQUENCE s INCREMENT BY",
+        "CREATE OR REPLACE SEQUENCE IF NOT EXISTS s",
+        "ALTER SEQUENCE seq OWNED",
+        "ALTER SEQUENCE seq OWNED BY",
+        "ALTER SEQUENCE s OWNED BY a OWNED BY b",
+        "ALTER SEQUENCE main.select OWNED BY t",
+        "ALTER SEQUENCE s RESTART WITH 1",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB concurrent index creation preserves index labels and validation" {
+    for (sql, kind) in [
+        ("CREATE INDEX CONCURRENTLY i ON t(a)", "CREATE_INDEX"),
+        ("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS j ON main.t(b DESC NULLS LAST, lower(a),)", "CREATE_INDEX"),
+        ("CREATE INDEX idx ON tbl USING hnsw (v) WITH (metric='cosine', ef_construction=32)", "CREATE_INDEX"),
+        ("CREATE OR REPLACE INDEX idx ON t(a+b) WITH (deferrable, where, x=-1, enabled=TRUE,)", "CREATE_INDEX"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE INDEX IF NOT EXISTS CONCURRENTLY idx ON t(x)",
+        "CREATE INDEX db.idx ON t(k)",
+        "CREATE TEMP INDEX i ON t(x)",
+        "CREATE INDEX i ON t()",
+        "CREATE INDEX i ON t(a) WITH ()",
+        "CREATE INDEX i ON t(a) WITH (metric=getvariable('k'))",
+        "CREATE INDEX i ON t(a) WITH (flag, flag=1)",
+        "CREATE INDEX i ON t(a) USING art",
+        "CREATE INDEX i ON t(a text_ops)",
+        "CREATE INDEX i ON t USING a.b (id)",
+        "CREATE OR REPLACE INDEX IF NOT EXISTS idx ON t(a)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB recursive views require a header and scalar macros can slice values" {
+    for (sql, kind) in [
+        ("CREATE RECURSIVE VIEW nums(n) AS VALUES (1) UNION ALL SELECT n+1 FROM nums WHERE n < 5", "CREATE_VIEW"),
+        ("CREATE SECURE RECURSIVE VIEW v(n) AS SELECT i FROM src UNION ALL SELECT n+1 FROM v WHERE n<3", "CREATE_VIEW"),
+        ("CREATE OR REPLACE TEMP SECURE RECURSIVE VIEW v(i) WITH (defer_binding=NONE) AS SELECT 1", "CREATE_VIEW"),
+        ("ALTER VIEW IF EXISTS db.main.v RENAME TO 'new name'", "ALTER_VIEW"),
+        ("CREATE MACRO rotate(values) AS values[2:] || [values[1]]", "UNKNOWN"),
+        ("CREATE TYPE moods AS ENUM ('ok','fine') ARRAY[2]", "CREATE_TYPE"),
+        ("CREATE TYPE moods AS ENUM ('ok','fine') ARRAY", "CREATE_TYPE"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE RECURSIVE VIEW v AS SELECT 1",
+        "CREATE RECURSIVE SECURE VIEW v(n) AS SELECT 1",
+        "CREATE RECURSIVE VIEW v() AS SELECT 1",
+        "CREATE VIEW v('a') AS SELECT 1",
+        "CREATE RECURSIVE VIEW v(n INT) AS SELECT 1",
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1",
+        "ALTER VIEW IF EXISTS v RENAME TO db.new",
+        "ALTER VIEW v RENAME",
+        "CREATE MACRO m(values) AS VALUES (1)",
+        "CREATE TYPE mood AS ENUM ('ok') ARRAY[x]",
+        "DROP TEMP SECRET s FROM local_file",
+        "CREATE PERSISTENT TABLE t(i INT)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB resolves sequence bounds after the increment direction is known" {
+    for options in [
+        "START 1", "START -1 INCREMENT BY -2", "START ((0)) MINVALUE 0",
+        "NO MAXVALUE START -1 NO MINVALUE INCREMENT -1",
+        "MAXVALUE (-2) INCREMENT (-3) START -2", "MINVALUE 1_000 START 1_000 MAXVALUE 1001",
+        "MINVALUE -9223372036854775808 START -9223372036854775808",
+        "START 9223372036854775807 INCREMENT 1", "START (-(-1))",
+        "START 99 INCREMENT -1 MAXVALUE 99", "MINVALUE 10 MAXVALUE 11 INCREMENT -1",
+    ] { check_val_accept("CREATE SEQUENCE seq $options", "duckdb") }
+    for (options, message) in [
+        ("START 0", "START must be between"),
+        ("INCREMENT 1 START -1 CYCLE", "START must be between"),
+        ("INCREMENT -1 START 1 CYCLE", "START must be between"),
+        ("MAXVALUE 5 START WITH 6", "START must be between"),
+        ("MINVALUE 5 START WITH 4", "START must be between"),
+        ("MINVALUE 7 MAXVALUE 5", "MINVALUE must be less"),
+        ("MAXVALUE 1", "MINVALUE must be less"),
+        ("MINVALUE -1 INCREMENT -1", "MINVALUE must be less"),
+    ] {
+        let sql = "CREATE SEQUENCE seq $options"
+        check_val_error(sql, "duckdb", message)
+        assert parse_sql_input(sql, "duckdb", true)?.len() == 1
+    }
+    for options in ["START NULL", "START -9223372036854775809", "START -(-9223372036854775808)"] {
+        assert (try parse_sql_with_dialect("CREATE SEQUENCE s $options", "duckdb")).is_err()
+    }
+    // ALTER parses the other options but changes only ownership.
+    for options in ["START 0", "INCREMENT 0", "MINVALUE 7 MAXVALUE 5", "START ((NULL))",
+        "START -9223372036854775809", "INCREMENT 1_000", "MAXVALUE 9223372036854775808"] {
+        let sql = "ALTER SEQUENCE seq $options OWNED BY tab"
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == "UNKNOWN" && rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for options in ["START -NULL", "START -(-NULL)", "START 1.0", "MINVALUE 1e2", "MAXVALUE (1+2)"] {
+        assert (try parse_sql_with_dialect("ALTER SEQUENCE seq $options OWNED BY tab", "duckdb")).is_err()
+    }
+}

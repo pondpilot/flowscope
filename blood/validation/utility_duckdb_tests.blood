@@ -1,0 +1,137 @@
+namespace flowscope
+
+test "DuckDB attachments validate computed paths, flags, storage parameters and duplicates" {
+    check_utility("ATTACH IF NOT EXISTS DATABASE 'disk.db' AS aux", "duckdb")?
+    check_utility("ATTACH OR REPLACE IF NOT EXISTS 'db' AS d", "duckdb")?
+    check_utility("ATTACH 'file' (TYPE getvariable('type'), ROW_GROUP_SIZE 1_024, HIDDEN)", "duckdb")?
+    check_utility("ATTACH (CASE WHEN 1=1 THEN ':memory:' END) AS db (BLOCK_SIZE (1024 * 256), COMPRESS, DEFAULT_TABLE 'f')", "duckdb")?
+    check_utility("ATTACH 'f.db' (READONLY 1, IO_MODE 'MMAP', MMAP_RESERVE_SIZE '1GB')", "duckdb")?
+    check_val_error("ATTACH 'f.db' (TYPE mysql, type duckdb)", "duckdb", "distinct ATTACH option, found: type")
+    check_val_error("ATTACH 'f.db' (TYPE NULL)", "duckdb", "ATTACH option value, found: NULL")
+    check_val_error("ATTACH 'f.db' (IO_MODE 'invalid')", "duckdb", "I/O mode")
+    check_val_error("ATTACH 'f.db' (BAD_OPTION 1)", "duckdb", "ATTACH option, found: BAD_OPTION")
+    check_val_error("ATTACH 'f.db' (ROW_GROUP_SIZE 2048)", "sqlite", "AS, found: (")
+}
+
+test "DuckDB distinguishes resource creation, registration, borrowing and provisioning" {
+    check_utility("CREATE EXTERNAL RESOURCE aws.s3tables.bucket (REGION => 'eu-west-1')", "duckdb")?
+    check_utility("REGISTER EXTERNAL RESOURCE 'tcp@local' FROM MAP {'id': 'x'}", "duckdb")?
+    check_utility("CREATE EXTERNAL RESOURCE aws.s3tables.bucket AS x (REGION 'eu-west-1', SPOT)", "duckdb")?
+    check_utility("REGISTER EXTERNAL RESOURCE 'tcp@local' AS x FROM MAP {'id': 'x'}", "duckdb")?
+    check_utility("ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 'db@local' (ZONE 'EU', TEMP) AS x (READ_ONLY)", "duckdb")?
+    check_utility("ATTACH TO EXTERNAL RESOURCE x AS y; CONNECT TO EXTERNAL RESOURCE x (TOKEN 'v')", "duckdb")?
+    check_utility("CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 'db@local' (ZONE 'EU')", "duckdb")?
+    check_utility("CONNECT 'quack:localhost' (TOKEN 'v'); DISCONNECT; DESTROY EXTERNAL RESOURCE x", "duckdb")?
+    check_utility("CONNECT 'dest' (\"connection name\" 'abc', CACHE, SLOTS 1+2); DISCONNECT", "duckdb")?
+    check_utility("CONNECT 'dest' (a NULL::INT, b (NULL, 1), c => NULL)", "duckdb")?
+    check_utility("CONNECT TO EXTERNAL RESOURCE x (TOKEN session_name); ATTACH TO EXTERNAL RESOURCE x AS y (REGION 1)", "duckdb")?
+    check_utility("SHOW ALL EXTERNAL RESOURCES WITH TYPE aws.s3tables.bucket; SHOW EXTERNAL RESOURCE TYPES", "duckdb")?
+    check_val_error("SHOW ALL EXTERNAL RESOURCE TYPES", "duckdb", "RESOURCES, found: RESOURCE")
+    check_val_error("SHOW EXTERNAL RESOURCES WITH TYPE x.", "duckdb", "provider name, found: EOF")
+    check_val_error("ATTACH TO EXTERNAL RESOURCE x", "duckdb", "AS, found: EOF")
+    check_val_error("ATTACH TO NEW EXTERNAL RESOURCE a AS x", "duckdb", "TEMPORARY, found: EXTERNAL")
+    check_val_error("CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE a (ZONE 'eu') (READ_ONLY)", "duckdb", "end of statement, found: (")
+    check_val_error("REGISTER EXTERNAL RESOURCE a AS x", "duckdb", "FROM, found: EOF")
+    check_val_error("CREATE EXTERNAL RESOURCE a AS", "duckdb", "identifier, found: EOF")
+    check_val_error("CONNECT 'dest' (foo 1, FOO 2)", "duckdb", "distinct provider option, found: FOO")
+    check_val_error("CONNECT 'dest' (foo NULL)", "duckdb", "provider option value, found: NULL")
+    check_val_error("CONNECT 'dest' (foo ((NULL)))", "duckdb", "provider option value, found: NULL")
+    check_val_error("CONNECT 'dest' (foo =>)", "duckdb", "expression, found: )")
+    check_val_error("CREATE EXTERNAL RESOURCE 'type' AS x (ZONE NULL)", "duckdb", "provider option value, found: NULL")
+    check_val_error("CREATE EXTERNAL RESOURCE 'type' AS x (ZONE 1,ZONE 2)", "duckdb", "distinct provider option, found: ZONE")
+    check_val_error("DESTROY EXTERNAL RESOURCE x", "postgres", "an SQL statement, found: DESTROY")
+}
+
+test "DuckDB extension repositories and update commands stay separate from table updates" {
+    check_utility("FORCE INSTALL AND LOAD spatial FROM my-tools.example.org VERSION 'v1'", "duckdb")?
+    check_utility("LOAD spatial FROM community AS geo; UPDATE EXTENSIONS", "duckdb")?
+    let statements = parse_sql_with_dialect("UPDATE EXTENSIONS (httpfs, spatial); UPDATE extensions SET n=1", "duckdb")?
+    assert statements.len() == 2 && statements[0].kind == "UNKNOWN" && statements[1].kind == "UPDATE"
+    check_val_error("UPDATE EXTENSIONS ()", "duckdb", "identifier, found: )")
+    check_val_error("LOAD spatial AS", "duckdb", "identifier, found: EOF")
+    check_val_error("INSTALL spatial FROM foo.", "duckdb", "provider name, found: EOF")
+    check_val_error("INSTALL spatial FROM bad-host", "duckdb", "dotted provider name")
+    check_val_error("LOAD spatial AS geo", "postgres", "end of statement, found: AS")
+}
+
+test "DuckDB provider names join numeric labels only across adjacent tokens" {
+    for name in ["127.0.0.1", "a-1.b", "1a.b2", "1.2foo", "select.from", "é.org", "a.1e-2"] {
+        check_utility("INSTALL pkg FROM $name VERSION 'v1'; LOAD pkg FROM $name AS ext", "duckdb")?
+        check_utility("SHOW ALL EXTERNAL RESOURCES WITH TYPE $name", "duckdb")?
+    }
+    for name in [".1", "123", "1.2e+3", "a..1", "a.-x", "t-.host", "a.b-", "a.b$", "x .y", "x./* gap */y"] {
+        assert (try parse_sql_with_dialect("INSTALL pkg FROM $name", "duckdb")).is_err()
+    }
+}
+
+test "DuckDB commands distinguish string paths from catalog and extension identifiers" {
+    check_utility("INSTALL E'pkg' FROM X'repo' VERSION N'v'\n'1'; LOAD B'path' AS \"select\"", "duckdb")?
+    check_utility(r"INSTALL $pkg$spatial$pkg$ FROM $$repo$$ VERSION $v$1$v$; LOAD $$path$$ AS feature", "duckdb")?
+    check_utility(r"CONNECT $uri$quack:localhost$uri$ (TOKEN $secret)", "duckdb")?
+    check_utility("UPDATE EXTENSIONS (\"from\", spatial,); CHECKPOINT \"full\"; DETACH DATABASE \"full\"", "duckdb")?
+    check_utility("CONNECT X'host' (CACHE); DISCONNECT; INSTALL pkg FROM anti.example", "duckdb")?
+    for sql in [
+        "INSTALL FROM", "FORCE INSTALL AND LOAD NULL", "INSTALL x VERSION SELECT", "INSTALL x FROM ANTI",
+        "LOAD TABLE", "LOAD pkg AS FULL", "UPDATE EXTENSIONS ('name')", "UPDATE EXTENSIONS (x, SELECT)",
+        "CONNECT CROSS", "DETACH 'db'", "CHECKPOINT 'db'", "FORCE CHECKPOINT JOIN",
+        "CREATE EXTERNAL RESOURCE ANTI AS x", "ATTACH TO EXTERNAL RESOURCE x AS FULL",
+        r"INSTALL $1", r"INSTALL pkg FROM $", r"INSTALL pkg VERSION $version", r"LOAD $path",
+        r"CONNECT $uri", r"CREATE EXTERNAL RESOURCE $provider AS x", r"SHOW EXTERNAL RESOURCES WITH TYPE $1"
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB EXPLAIN distinguishes options and parenthesized queries" {
+    check_utility("EXPLAIN (FORMAT JSON, ANALYSE) SELECT 42; EXPLAIN ANALYZE (FORMAT graphviz) SELECT * FROM t", "duckdb")?
+    check_utility("EXPLAIN (FORMAT default) SELECT 1", "duckdb")?
+    check_utility("EXPLAIN (SELECT 1) INTERSECT (SELECT 2); EXPLAIN (SQL) (SELECT 1) UNION SELECT 2", "duckdb")?
+    check_utility("EXPLAIN (FORMAT 'json') COPY t TO 'p'; EXPLAIN (FORMAT compact) SHOW TABLES", "duckdb")?
+    check_val_error("EXPLAIN (SQL, FORMAT json) SELECT 42", "duckdb", "compatible EXPLAIN option, found: FORMAT")
+    check_val_error("EXPLAIN ANALYZE (SQL) SELECT 42", "duckdb", "compatible EXPLAIN option, found: SQL")
+    check_val_error("EXPLAIN (FORMAT JSON, FORMAT TEXT) SELECT 42", "duckdb", "compatible EXPLAIN option, found: FORMAT")
+    check_val_error("EXPLAIN (FORMAT) SELECT 42", "duckdb", "identifier, found: )")
+    check_val_error("EXPLAIN (FORMAT 42) SELECT 42", "duckdb", "identifier, found: 42")
+    check_val_error("EXPLAIN (FORMAT json)", "duckdb", "statement after EXPLAIN, found: EOF")
+    check_val_error("EXPLAIN (SQL true) SELECT 42", "duckdb", "), found: true")
+    check_val_error("EXPLAIN ATTACH 'test.db'", "duckdb", "statement after EXPLAIN, found: ATTACH")
+}
+
+test "DuckDB scoped settings, schema shortcuts and variable names" {
+    check_utility("SET SCHEMA 'main'; SET SESSION SCHEMA 'other'; SET SCHEMA TO 'main'; RESET SESSION SCHEMA", "duckdb")?
+    check_utility("SET TIME ZONE UTC; SET GLOBAL TIME ZONE INTERVAL '2' HOUR; RESET GLOBAL TIME ZONE", "duckdb")?
+    check_utility("SET TIME ZONE INTERVAL (2) '3'; SET TIMEZONE TO 'UTC'; SET TIME ZONE DEFAULT", "duckdb")?
+    check_utility("SET VARIABLE x=(SELECT count(*) FROM t),; RESET VARIABLE x; SET variable=1; RESET variable", "duckdb")?
+    check_val_error("SET SCHEMA unquoted", "duckdb", "string literal, found: unquoted")
+    check_val_error("SET TIME ZONE = 'UTC'", "duckdb", "identifier, found: =")
+    check_val_error("SET TIME ZONE INTERVAL '01:30' HOUR TO MINUTE", "duckdb", "interval literals accept a single unit")
+    check_val_error("SET VARIABLE 'x'=1", "duckdb", "identifier, found: 'x'")
+    check_val_error("SET x=1,y=2", "duckdb", "end of statement, found: ,")
+    check_val_error("RESET SESSION", "duckdb", "identifier, found: EOF")
+    check_val_error("RESET foo.bar", "duckdb", "end of statement, found: .")
+    check_val_error("RESET ALL", "duckdb", "identifier, found: ALL")
+    check_utility("RESET ALL; SET x=1,2", "postgres")?
+}
+
+test "DuckDB catalog paths, comments and maintenance commands" {
+    check_utility("USE 'db'; USE db.s; USE \"a.b\".\"select\"; COMMENT ON COLUMN db.s.t.x IS 'value'", "duckdb")?
+    check_utility("COMMENT ON MACRO m IS 'm'; COMMENT ON MACRO TABLE m IS NULL; COMMENT ON FUNCTION f IS 'f'", "duckdb")?
+    check_utility("VACUUM ANALYSE t(a,b); VACUUM (ANALYZE) db.t(a); ANALYSE db.t(a); TRUNCATE TABLE t AS alias RESTRICT", "duckdb")?
+    check_val_error("USE 'db'.s", "duckdb", "end of statement, found: .")
+    check_val_error("USE db.'s'", "duckdb", "identifier, found: 's'")
+    check_val_error("COMMENT ON COLUMN x IS 'desc'", "duckdb", "., found: IS")
+    check_val_error("COMMENT ON FUNCTION f(int) IS 'desc'", "duckdb", "IS, found: (")
+    check_val_error("VACUUM (ANALYZE, UNKNOWN) t", "duckdb", "VACUUM option, found: UNKNOWN")
+    check_val_error("VACUUM t ()", "duckdb", "identifier, found: )")
+    check_val_error("TRUNCATE t, u", "duckdb", "end of statement, found: ,")
+    check_val_error("TRUNCATE t AS", "duckdb", "identifier, found: EOF")
+}
+
+test "DuckDB transaction aliases admit a single READ mode" {
+    let stmts = parse_sql_with_dialect("START READ ONLY; ABORT WORK; START TRANSACTION READ WRITE; END", "duckdb")?
+    assert stmts.len() == 4
+    for stmt in stmts { assert stmt.kind == "TRANSACTION" }
+    check_val_error("START READ", "duckdb", "WRITE, found: EOF")
+    check_val_error("START TRANSACTION READ ONLY READ WRITE", "duckdb", "end of statement, found: READ")
+    check_val_error("ROLLBACK TO SAVEPOINT s", "duckdb", "end of statement, found: TO")
+    check_val_error("ABORT WORK AND CHAIN", "duckdb", "end of statement, found: AND")
+    check_utility("SAVEPOINT s; ROLLBACK TO SAVEPOINT s; ABORT WORK AND CHAIN", "postgres")?
+}

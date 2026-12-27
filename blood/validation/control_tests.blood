@@ -41,10 +41,13 @@ test "SET distinguishes session settings, scoped assignments and value lists" {
 
 test "SET diagnoses incomplete names, scopes, value lists and transaction modes" {
     check_val_error("SET AUTHORIZATION DEFAULT", "postgres", "SET AUTHORIZATION requires a scope")
-    check_val_error("SET PERSIST connections = 5", "mysql", "Expected: equals sign or TO, found: connections")
+    check_val_accept("SET PERSIST connections = 5", "mysql")
+    check_val_error("SET PERSIST connections = 5", "postgres", "Expected: equals sign or TO, found: connections")
+    check_val_error("SET PERSIST connections", "mysql", "Expected: equals sign or TO, found: connections")
     check_val_error("SET NAMES DEFAULT COLLATE x", "mysql", "end of statement, found: COLLATE")
     check_val_error("SET (x,y)=(1,2)", "postgres", "Expected: identifier, found: (")
-    check_val_error("SET (x,y)=1,2", "bigquery", "Expected: (, found: 1")
+    check_val_accept("SET (x,y)=row_struct", "bigquery")
+    check_val_error("SET (x,y)=1,2", "bigquery", "end of statement, found: ,")
     check_val_error("SET x = 1,", "generic", "Expected: variable value, found: EOF")
     check_val_error("SET TRANSACTION SNAPSHOT foo", "postgres", "Expected: a concrete value, found: foo")
     check_val_error("SET TRANSACTION READ ONLY,", "generic", "Expected: transaction mode, found: EOF")
@@ -65,11 +68,13 @@ priv fn check_val_control(sql: str, dialect: str) {
 }
 
 test "conditional blocks consume their own END and reject misplaced branches" {
-    check_val_control("IF x THEN BEGIN RETURN x; END ELSEIF y THEN RETURN y; ELSE RETURN 1; END IF", "bigquery")
+    check_val_control("IF x THEN BEGIN RETURN; END; ELSEIF y THEN RETURN; ELSE RETURN; END IF", "bigquery")
+    check_val_error("IF x THEN BEGIN RETURN x; END ELSEIF y THEN RETURN y; ELSE RETURN 1; END IF", "bigquery", ";, found: x")
     check_val_control("CASE WHEN x THEN BEGIN RETURN 1; END WHEN y THEN RETURN 2; ELSE RETURN 3; END CASE", "generic")
     check_val_error("IF x THEN SELECT 1; WHEN y THEN SELECT 2; END IF", "generic", "an SQL statement, found: WHEN")
     check_val_error("CASE WHEN x THEN SELECT 1; ELSEIF y THEN SELECT 2; END", "generic", "an SQL statement, found: ELSEIF")
-    check_val_error("IF x THEN ELSE RETURN 1; ELSE RETURN 2; END IF", "bigquery", "an SQL statement, found: ELSE")
+    check_val_error("IF x THEN ELSE RETURN 1; ELSE RETURN 2; END IF", "bigquery", ";, found: 1")
+    check_val_error("IF x THEN ELSE RETURN; ELSE RETURN; END IF", "bigquery", "an SQL statement, found: ELSE")
 }
 
 test "declarations retain internal semicolons and stop at a new statement" {
@@ -82,8 +87,9 @@ test "declarations retain internal semicolons and stop at a new statement" {
     assert tokens[ranges[1].start].word("BEGIN")
     assert tokens[ranges[2].start].word("SELECT")
     check_val_control("DECLARE [@x] INT = 1, \"@y\" AS INT", "mssql")
-    check_val_error("DECLARE x INT; y EXCEPTION (-1, 'bad'); BEGIN x := 2; END", "snowflake",
-        "an SQL statement, found: x")
+    check_utility("DECLARE x INT; y EXCEPTION (-1, 'bad'); BEGIN x := 2; END", "snowflake")?
+    check_val_error("DECLARE x INT; y EXCEPTION (-1, 'bad'); BEGIN x := ; END", "snowflake",
+        "an expression, found: ;")
 }
 
 test "USE and EXECUTE respect dialect-specific terminals and trailing commas" {

@@ -1,0 +1,99 @@
+namespace flowscope
+
+priv fn st_nested_case(
+    doc: LintInput, outer: StCase, cases: Map<u64, StCase>, index: u64, mut issues: Vec<Issue>
+) {
+    if outer.whens == 0 || outer.other + 1 >= outer.end { return }
+    let .Some(inner) = cases.get_view(outer.other + 1) else { return }
+    if inner.end + 1 != outer.end { return }
+    let span = st_span(doc.tokens, inner.start, inner.end + 1)
+    let template = fix_has_templates(doc.sql[doc.tokens[outer.start].start..span.end])
+    let body = std.num.min(inner.first_when, inner.other)
+    if !template && (body >= inner.end ||
+        !st_same_expr(doc, outer.start + 1, outer.first_when, inner.start + 1, body, true)) { return }
+    let issue = st_issue(doc, index, "LINT_ST_004")
+    issue.span = .Some(span)
+    if !template && st_case_fold_safe(doc, outer.start + 1, outer.first_when, inner.start + 1) &&
+        st_case_repeatable(doc.tokens, inner.start + 1, body, doc.dialect) {
+        let edits = st_flatten_edits(doc, outer, inner, body)
+        st_fix(mut issue, span, "unsafe", move edits)
+    }
+    issues.push(move issue)
+}
+
+// Reindent comments around a removed keyword, preserving the spacing
+// between consecutive comments and those trailing a branch on its line.
+priv fn st_case_notes(mut text: str, gap: str, dialect: str, separator: str, own_line: bool) -> bool {
+    if gap.trim_view().is_empty() { return false }
+    let line = false
+    let cursor: u64 = 0
+    for token in lex_with_comments(gap, dialect) {
+        if token.kind != "comment" { continue }
+        let before = gap[cursor..token.start]
+        if (cursor == 0 && own_line) || before.contains("\n") { text.push(separator) }
+        else { text.push(before) }
+        text.push(token.text)
+        cursor = token.end
+        line = !token.text.starts_with("/*")
+    }
+    line
+}
+
+priv fn st_flatten_edits(doc: LintInput, outer: StCase, inner: StCase, body: u64) -> Vec<IssuePatchEdit> {
+    let start = doc.tokens[outer.other - 1].end
+    let end = doc.tokens[inner.end].end
+    let original = doc.sql[doc.tokens[outer.start].start..doc.tokens[outer.end].end]
+    let newline = if original.contains("\r\n") { "\r\n" } else { "\n" }
+    let options = indent_options(doc)
+    let unit = indent_text(options, std.num.min(options.unit, 128))
+    let at = doc.tokens[outer.last_when].start
+    let indent = st_indent(doc.sql, 0, at)
+    let separator = if doc.dialect == "generic" && !original.contains("\n") {
+        // The generic CLI keeps single-line expressions inline.
+        " "
+    } else if indent.len() > 1 && st_line_start(doc.sql, 0, at) + indent.len() == at {
+        "$newline$indent"
+    } else {
+        "$newline$unit$unit"
+    }
+    // Keep comments after the outer WHEN exactly where they were. The
+    // removed ELSE and CASE can each have their own following comments.
+    let text = doc.sql[start..doc.tokens[outer.other].start].trim_end_view().to_owned()
+    let _ = st_case_notes(mut text, doc.sql[doc.tokens[outer.other].end..doc.tokens[inner.start].start],
+        doc.dialect, separator, true)
+    let _ = st_case_notes(mut text, doc.sql[doc.tokens[inner.start].end..doc.tokens[body].start],
+        doc.dialect, separator, true)
+
+    // Preserve the exact bytes inside each branch, including nested cases,
+    // multiline literals, and comments between a condition and its result.
+    let part = body
+    let depth: u64 = 0
+    let line_comment = false
+    for i in body + 1..=inner.end {
+        if i < inner.end {
+            if doc.tokens[i - 1].text == "." { continue }
+            if doc.tokens[i].word("CASE") { depth += 1 }
+            else if depth > 0 && doc.tokens[i].word("END") { depth -= 1 }
+            if depth > 0 || !(doc.tokens[i].upper is "WHEN" | "ELSE") { continue }
+        }
+        text.push(separator)
+        let last = doc.tokens[i - 1].end
+        text.push(doc.sql[doc.tokens[part].start..last])
+        line_comment = st_case_notes(mut text, doc.sql[last..doc.tokens[i].start], doc.dialect, separator, false)
+        part = i
+    }
+    // After the nested END, only move a trailing comment on its own line.
+    // Otherwise leave the original separator before the outer END intact.
+    let limit = doc.tokens[outer.end].start
+    let cursor = end
+    while cursor < limit && (doc.sql.byte(cursor) is ' ' | '\t') { cursor += 1 }
+    if cursor < limit && !std.text.is_ascii_space(doc.sql.byte(cursor)) {
+        end = cursor
+        text.push("$newline$unit")
+    } else if line_comment && !doc.sql[end..limit].contains("\n") {
+        // The removed inner END may have been the only line break after
+        // the final branch's comment. Keep the outer END executable.
+        text.push(newline)
+    }
+    [st_edit(Span { start, end }, move text)]
+}

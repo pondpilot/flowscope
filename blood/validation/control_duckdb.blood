@@ -1,0 +1,79 @@
+namespace flowscope
+
+// PREPARE accepts a query or a single data modification. TRUNCATE
+// lowers to DELETE, while database transfers and extension updates
+// remain administrative commands despite their COPY and UPDATE heads.
+priv fn val_duck_prepare(mut p: ValParser) fails { ValError } {
+    let head = val_key(p)
+    if (!val_query_statement(head, p.dialect) && !(head is "DESC" | "DESCRIBE" | "SHOW" | "SUMMARIZE" |
+        "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY")) ||
+        (head == "COPY" && val_next_is(p, "FROM")) ||
+        val_duck_update_extensions(p.t, p.i, p.dialect) {
+        fail val_expected(p, "preparable statement")
+    }
+    let start = p.i
+    if head == "WITH" { val_query(mut p, .Prepared)? }
+    else { val_statement(mut p)? }
+
+    // Check only the consumed statement. A dollar-quoted SQL literal
+    // is a single string token, never a parameter or a source of them.
+    let end = p.i
+    let named = false
+    let positional = false
+    p.i = start
+    while p.i < end {
+        if val_duck_parameter(p) {
+            let marker = p.t[p.i].text
+            if !val_duck_parameter_valid(p) {
+                fail val_expected(p, "a parameter name or a positive parameter number")
+            }
+            // Trivia can separate the marker and its index. A quoted
+            // numeric name still belongs to the named parameter mode.
+            if marker == "?" || marker.len() > 1 && std.text.is_ascii_digit(marker.byte(1)) ||
+                marker == "$" && p.i + 1 < end && p.t[p.i + 1].kind == "number" {
+                positional = true
+            } else { named = true }
+            if named && positional { fail val_error(p, "Cannot mix named and positional parameters") }
+        }
+        p.i += 1
+    }
+}
+
+// A bare column or subquery cannot supply a scalar EXECUTE argument.
+// Leave qualified function calls and casts of scalar literals intact.
+priv fn val_duck_execute_value(mut p: ValParser) fails { ValError } {
+    let value = p.i
+    if val_matches(p, "DEFAULT") || val_matches(p, "(") && (val_next(p) is "SELECT" | "WITH" | "FROM" |
+        "VALUES" | "TABLE") { fail val_expected(p, "a scalar EXECUTE argument") }
+    val_expr(mut p)?
+    if !p.t[value].ident() || (p.t[value].upper is "TRUE" | "FALSE" | "NULL") { return }
+    let i = value + 1
+    while i + 1 < p.i && p.t[i].text == "." && p.t[i + 1].ident() { i += 2 }
+    if i == p.i || (val_at(p.t, i) is "=" | "::" | ":=") {
+        p.i = value
+        fail val_expected(p, "a scalar EXECUTE argument")
+    }
+}
+
+// Named assignments share one mode throughout the argument list.
+priv fn val_duck_execute(mut p: ValParser) fails { ValError } {
+    val_prepared_name(mut p)?
+    if !val_take(mut p, "(") || val_take(mut p, ")") { return }
+    if val_has_pair(p, ",", ")") && (val_at(p.t, p.i + 2) is "USING" | "INTO") {
+        p.i += 2
+        return
+    }
+    let first = p.i
+    let named = false
+    loop {
+        let label = p.i < p.t.len() && p.t[p.i].ident() && !val_duck_reserved(p) &&
+            (val_next(p) is ":=" | "=>")
+        if !label && val_next_is(p, ":=") { fail val_expected(p, "argument name") }
+        if p.i != first && label != named { fail val_error(p, "Cannot mix named and positional arguments") }
+        named = label
+        if label { p.i += 2 }
+        val_duck_execute_value(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}

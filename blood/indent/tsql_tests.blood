@@ -1,0 +1,95 @@
+namespace flowscope
+
+test "LT02 reflows an earlier statement when semicolons separate trailing inline GO batches" {
+    let config = fix_config(["LINT_LT_002"])
+    let before = "SELECT 1;\r\n-- λ\r\n"
+    let after = "SELECT go FROM [go] AS go; GO; GO;"
+    let sql = "$before $after"
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    let issues = lint_test_findings(sql, "mssql", "LINT_LT_002")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: before.len(), end: before.len() + 1 })
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "$before$after"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "LT02 matches nested T-SQL ON clauses with their enclosing JOINs" {
+    let sql = "SELECT * FROM a\nJOIN b\nJOIN c\nJOIN d\nON c.id=d.id\nON b.id=c.id\nON a.id=b.id;"
+    let fixed = "SELECT * FROM a\nJOIN\n    b\n        JOIN\n            c\n                JOIN d\n                    ON c.id=d.id\n            ON b.id=c.id\n    ON a.id=b.id;"
+    let issues = indent_run(sql, "mssql", .Null)
+    assert issues.len() == 7 && issues[0].message == "Expected line break and indent of 4 spaces before 'b'."
+    assert issues[2].message == "Expected line break and indent of 8 spaces before 'c'."
+    assert issues[5].message == "Expected indent of 16 spaces." && issues[6].message == "Expected indent of 8 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "mssql", .Null).is_empty()
+    let inline = "SELECT * FROM a\nJOIN b\nJOIN c\nON b.id=c.id ON a.id=b.id;"
+    let target = "SELECT * FROM a\nJOIN\n    b\n        JOIN c\n            ON b.id=c.id\n    ON a.id=b.id;"
+    let changes = indent_run(inline, "mssql", .Null)
+    assert changes.len() == 3 && changes[2].message == "Expected line break and no indent before 'ON'."
+    assert lt_fixed(inline, changes) == target && indent_run(target, "mssql", .Null).is_empty()
+}
+
+test "LT02 releases nested T-SQL targets before their sibling joins and following clauses" {
+    let sql = "SELECT * FROM a\nJOIN b\nJOIN c\nON b.k=c.k\nJOIN d\nON b.k=d.k\nON a.k=b.k\nWHERE a.k>0"
+    let fixed = "SELECT * FROM a\nJOIN\n    b\n        JOIN c\n            ON b.k=c.k\n        JOIN d\n            ON b.k=d.k\n    ON a.k=b.k\nWHERE a.k>0"
+    let issues = indent_run(sql, "mssql", .Null)
+    assert issues.len() == 6 && issues[4].message == "Expected indent of 16 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "mssql", .Null).is_empty()
+    assert indent_run("SELECT * FROM a\nJOIN b\n    JOIN c\n        ON b.k=c.k;", "mssql", .Null).is_empty()
+}
+
+test "LT02 separates T-SQL parameter types and EXECUTE AS from the routine body" {
+    let header = "CREATE OR ALTER PROC dbo.p"
+    let sql = "$header @a AS int,\n@b AS int\nWITH EXECUTE AS OWNER\nAS\nINSERT INTO t\n(a,b)\nSELECT\n@a,@b;"
+    let fixed = "$header\n    @a AS int,\n    @b AS int\n    WITH EXECUTE AS OWNER\nAS\nINSERT INTO t\n    (a,b)\nSELECT\n    @a,@b;"
+    indent_check_reflow(sql, fixed, "mssql")
+    assert indent_run("$header(\n    @x int\n)\nWITH ENCRYPTION\nAS\nSELECT @x;", "mssql", .Null).is_empty()
+    assert indent_run("CREATE FUNCTION dbo.f() RETURNS TABLE AS\nRETURN\n(\n    SELECT 1 AS id\n);",
+        "mssql", .Null).is_empty()
+}
+
+test "LT02 keeps atomic block options outside the T-SQL action scope" {
+    let head = "CREATE PROC dbo.p (@id int)\nWITH NATIVE_COMPILATION, SCHEMABINDING, EXECUTE AS OWNER"
+    let split = "CREATE PROC dbo.p\n    (@id int)\n    WITH NATIVE_COMPILATION, SCHEMABINDING, EXECUTE AS OWNER"
+    let body = "AS\nBEGIN ATOMIC WITH (\n    TRANSACTION ISOLATION LEVEL = SNAPSHOT,\n    LANGUAGE = 'us_english'\n)\n    SELECT @id;\nEND;"
+    indent_check_reflow("$head\n$body", "$split\n$body", "mssql")
+    indent_check_reflow("BEGIN;\nSELECT 1;\nEND;", "BEGIN\n    ;\n    SELECT 1;\nEND;", "mssql")
+    assert indent_run("BEGIN; SELECT 1; END;", "mssql", .Null).is_empty()
+}
+
+test "LT02 measures wrapped T-SQL predicates before releasing the action at ELSE" {
+    let sql = "IF EXISTS (SELECT 1\nFROM src)\nBEGIN\nPRINT 1;\nEND\nELSE\nPRINT 2;"
+    let fixed = "IF\n    EXISTS (\n        SELECT 1\n        FROM src\n    )\n    BEGIN\n        PRINT 1;\n    END\nELSE\n    PRINT 2;"
+    let issues = indent_run(sql, "mssql", .Null)
+    assert issues.len() == 6 && issues[0].message == "Expected line break and indent of 4 spaces before 'EXISTS'."
+    assert issues[1].message == "Expected indent of 4 spaces."
+    assert issues[2].message == "Expected indent of 8 spaces." && issues[3].message == "Expected indent of 12 spaces."
+    assert issues[5].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "mssql", .Null).is_empty()
+    assert indent_run("IF EXISTS (\n    SELECT 1\n    FROM src) BEGIN\n    PRINT 1;\nEND;", "mssql", .Null).is_empty()
+    indent_check_reflow("CREATE TRIGGER t ON src AFTER UPDATE AS\nIF UPDATE(id)\nRETURN;",
+        "CREATE TRIGGER t ON src AFTER UPDATE AS\nIF UPDATE(id)\n    RETURN;", "mssql")
+}
+
+test "LT02 distinguishes T-SQL statements and service broker commands from block boundaries" {
+    let sql = "UPDATE t SET x=1\nWHERE id = 3\nIF @@ROWCOUNT = 0\nPRINT 0;"
+    indent_check_reflow(sql, "UPDATE t SET x=1\nWHERE id = 3\nIF @@ROWCOUNT = 0\n    PRINT 0;", "mssql")
+    assert indent_run("BEGIN\n    END CONVERSATION @handle WITH CLEANUP;\n    SELECT 1;\nEND;",
+        "mssql", .Null).is_empty()
+    assert indent_run("WHILE @a=1\nAND @b=2\n    BEGIN\n        SET @a=0;\n    END;", "mssql", .Null).is_empty()
+}
+
+test "LT02 indents the argument list of EXEC and the SELECT assigned to a cursor" {
+    indent_check_reflow("EXECUTE\n@rc = dbo.p @a = 1,\n@b = 2\nWITH RECOMPILE;",
+        "EXECUTE\n@rc = dbo.p\n    @a = 1,\n    @b = 2\nWITH RECOMPILE;", "mssql")
+    indent_check_reflow("SET @rows = CURSOR FOR\nSELECT\nid\nFROM t;",
+        "SET\n    @rows = CURSOR FOR\n    SELECT\n        id\n    FROM t;", "mssql")
+    let issues = indent_run("EXEC('private data' +\n@p);", "mssql", .Null)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces."
+}
+
+test "LT02 event session options have independent assignment and predicate scopes" {
+    let prefix = "CREATE EVENT SESSION [evt] ON SERVER\nADD EVENT sqlserver.rpc_completed ("
+    assert indent_run("$prefix\n    ACTION (sqlserver.sql_text)\n    WHERE duration > 0\n);", "mssql", .Null).is_empty()
+    indent_check_reflow("$prefix\nSET collect_statement = (1)\nACTION (sqlserver.sql_text)\nWHERE duration > 10\nAND severity >= 12\n);",
+        "$prefix\n    SET collect_statement = (1)\n    ACTION (sqlserver.sql_text)\n    WHERE\n        duration > 10\n        AND severity >= 12\n);", "mssql")
+}

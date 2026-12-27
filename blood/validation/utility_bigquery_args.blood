@@ -1,0 +1,119 @@
+namespace flowscope
+
+priv fn val_bigquery_table_clause(mut p: ValParser) -> (Span, bool) fails { ValError } {
+    val_bigquery_table_input(mut p, false, { _ => () })?
+}
+
+// After TABLE, a group can add PARTITION BY and ORDER BY to a name,
+// a table function or a parenthesized query. Report the inner input only,
+// excluding hints, versions, aliases, grouping and both key lists.
+priv fn val_bigquery_table_input(mut p: ValParser, argument: bool, modifier: Span -> ()) -> (Span, bool) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    let query = grouped && val_take(mut p, "(")
+    let start = p.i
+    let call = false
+    if query { val_query(mut p, .ReadOnly)? }
+    else {
+        if val_has_pair(p, "IF", "(") { p.i += 1 }
+        // Keep ML.PREDICT and other TVFs compatible with dashed project IDs.
+        else { val_bigquery_path(mut p, if argument { .Table } else { .Identifier })? }
+        call = val_matches(p, "(")
+        if call { val_bigquery_arguments(mut p)? }
+    }
+    let input = Span { start, end: p.i }
+    if query { val_need(mut p, ")")? }
+    else if call {
+        let _ = val_bigquery_visit_hint(mut p, modifier)?
+        val_bigquery_source_suffix(mut p, false)?
+    } else { let _ = val_bigquery_at_version(mut p, modifier)? }
+    if grouped {
+        if val_hinted_by(mut p, "PARTITION")? { val_expr_list(mut p)? }
+        if val_hinted_by(mut p, "ORDER")? { val_order_list(mut p)? }
+        val_need(mut p, ")")?
+    }
+    (input, query)
+}
+
+priv fn val_bigquery_arguments(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_bigquery_table_args(mut p, { _, _ => () }, { _ => () })?
+}
+
+priv fn val_bigquery_lambda_prefix(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "(") {
+        if !val_bigquery_identifier_at(p) || !(val_next_is(p, "->") || val_next(p).starts_with(".")) { return }
+        let start = p.i
+        if (try val_bigquery_path(mut p)).is_err() || !val_take(mut p, "->") { p.i = start }
+        return
+    }
+    if val_after_group(p) != "->" { return }
+    if !val_pair(mut p, "(", ")") {
+        let start = p.i
+        while val_take(mut p, "(") {}
+        let groups = p.i - start
+        val_bigquery_path(mut p)?
+        while val_take(mut p, ",") { val_bigquery_path(mut p)? }
+        for _ in 0..groups { val_need(mut p, ")")? }
+    }
+    val_need(mut p, "->")?
+}
+
+// TABLE, MODEL and the other object keywords can also name columns.
+// Commit to an object argument only when its own operand follows.
+priv fn val_bigquery_object_arg(mut p: ValParser, named: bool) -> bool {
+    match val_key(p) {
+        "TABLE" | "MODEL" | "FUNCTION" => (),
+        "GRAPH" | "CONNECTION" if !named => (),
+        "SEQUENCE" if named => (),
+        _ => return false,
+    }
+    let first = p.i
+    p.i += 1
+    if val_bigquery_identifier_at(p) ||
+        p.t[first].word("TABLE") && (val_matches(p, "(") || val_has_pair(p, "IF", "(")) ||
+        p.t[first].word("CONNECTION") && (val_key(p) is "DEFAULT" | "(") { return true }
+    p.i = first
+    false
+}
+
+priv fn val_bigquery_table_args(mut p: ValParser, visit: (Span, bool) -> (), scalar: Span -> ()) fails { ValError } {
+    val_bigquery_visit_table_args(mut p, visit, scalar, { _ => () })?
+}
+
+// CALL and table functions share the same argument grammar. The visitor
+// receives table inputs and scalar expressions in source order. A table
+// hint or version expression can read tables without projecting columns.
+priv fn val_bigquery_visit_table_args(mut p: ValParser, visit: (Span, bool) -> (), scalar: Span -> (),
+    modifier: Span -> ()) fails { ValError } {
+    if val_take(mut p, ")") { return }
+    // A TABLE argument can itself invoke another table function.
+    val_enter(mut p)?
+    loop {
+        let named = val_next_is(p, "=>")
+        if named {
+            if !val_take(mut p, "PROTO") { val_bigquery_identifier(mut p)? }
+            p.i += 1
+        }
+        let start = p.i
+        if val_bigquery_object_arg(mut p, named) {
+            if p.t[start].word("TABLE") {
+                let (input, query) = val_bigquery_table_input(mut p, true, modifier)?
+                visit(input, query)
+            } else if p.t[start].word("CONNECTION") { val_bigquery_connection(mut p)? }
+            else { val_bigquery_path(mut p)? }
+        } else if !named && val_has_pair(p, "DESCRIPTOR", "(") {
+            p.i += 1
+            val_bigquery_key_columns(mut p)?
+        } else if val_pair(mut p, "COLUMNS", "(") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        } else if !val_pair(mut p, "INPUT", "TABLE") {
+            val_bigquery_lambda_prefix(mut p)?
+            val_expr(mut p)?
+            scalar(Span { start, end: p.i })
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    p.level -= 1
+}

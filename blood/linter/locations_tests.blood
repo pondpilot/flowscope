@@ -23,3 +23,41 @@ test "lint projected tokens retain individual whitespace and comment terminators
     assert lint_read_token(sql, 8, "generic", 0).0 == 10
     assert lint_read_token(sql, 10, "generic", 0).0 == 17
 }
+
+test "lint projected line comments stop before UTF-8 characters and EOF on bare CR" {
+    for dialect in ["duckdb", "oracle", "mssql", "trino", "postgres", "greenplum"] {
+        let comment = "-- text\r"
+        let tail = "${comment}π"
+        assert lint_read_token(comment, 0, dialect, 0).0 == comment.len()
+        assert lint_read_token(tail, 0, dialect, 0).0 == comment.len()
+    }
+    let opaque = "-- text\rπ\nx"
+    assert lint_read_token(opaque, 0, "clickhouse", 0).0 == opaque.len() - 1
+}
+
+test "lint projection resumes after CR even when a CRLF pair spans tokens" {
+    for ending in ["\r", "\r\n", "\n"] {
+        let sql = "é${ending}πq$ending🍵"
+        let pos = LintLocation {}
+        lint_advance_location(sql, "long", mut pos)
+        assert !pos.valid && pos.offset == 2
+        lint_advance_location(sql, "\r", mut pos)
+        assert pos.valid && pos.offset == 2 + ending.len()
+        lint_advance_location(sql, "\nα", mut pos)
+        assert pos.valid && pos.offset == 4 + ending.len()
+        lint_advance_location(sql, "\rβ", mut pos)
+        assert pos.valid && pos.offset == sql.len()
+    }
+}
+
+test "lint projected escaped identifiers retain their full token extent" {
+    for (dialect, name) in [
+        ("bigquery", "`a\\` = NULL --`"),
+        ("clickhouse", "`a\\` -- noqa`"),
+        ("clickhouse", "\"π\\\" -- noqa\""),
+    ] {
+        let sql = "$name -- real"
+        let (end, kind) = lint_read_token(sql, 0, dialect, 0)
+        assert end == name.len() && kind == "quoted"
+    }
+}

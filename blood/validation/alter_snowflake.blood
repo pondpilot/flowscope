@@ -1,0 +1,304 @@
+namespace flowscope
+
+// A comma can introduce another column of the current operation or a new
+// table operation. Keep the latter with the enclosing ALTER list.
+priv fn val_snow_column_comma(mut p: ValParser) -> bool {
+    if val_next(p) is "ADD" | "ALTER" | "MODIFY" | "DROP" | "RENAME" | "SET" | "UNSET" |
+        "SWAP" | "CLUSTER" | "RECLUSTER" | "SUSPEND" | "RESUME" { return false }
+    val_take(mut p, ",")
+}
+
+priv fn val_snow_tag_changes(mut p: ValParser, setting: bool, routine: bool = false, user: bool = false) fails { ValError } {
+    loop {
+        val_name(mut p)?
+        if setting {
+            if user { val_snow_option(mut p)? }
+            else {
+                val_need(mut p, "=")?
+                val_ddl_quoted(mut p)?
+            }
+        }
+        if !val_matches(p, ",") || val_next_is(p, "COLUMN") ||
+            (routine && (val_snow_routine_option(val_next(p)) || val_snow_external_key(val_next(p)))) { break }
+        p.i += 1
+    }
+}
+
+priv fn val_snow_column_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "COMMENT") {
+        val_comment_value(mut p)?
+        return true
+    }
+    if val_pair(mut p, "UNSET", "COMMENT") { return true }
+    if !(val_key(p) is "SET" | "UNSET") || !(val_next(p) is "MASKING" | "PROJECTION" | "TAG") { return false }
+    let setting = val_matches(p, "SET")
+    p.i += 1
+    if val_take(mut p, "TAG") { val_snow_tag_changes(mut p, setting)? }
+    else {
+        let masking = val_matches(p, "MASKING")
+        p.i += 1
+        val_need(mut p, "POLICY")?
+        if setting {
+            val_name(mut p)?
+            if masking && val_take(mut p, "USING") { val_ddl_exprs(mut p)? }
+            let _ = val_take(mut p, "FORCE")
+        }
+    }
+    true
+}
+
+priv fn val_snow_constraint_action(mut p: ValParser, drop: bool) fails { ValError } {
+    if val_take(mut p, "CONSTRAINT") {
+        if drop { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_ident(mut p)?
+    } else if val_pair(mut p, "PRIMARY", "KEY") {
+        if val_matches(p, "(") { val_names(mut p)? }
+    } else {
+        if !val_pair(mut p, "FOREIGN", "KEY") { val_need(mut p, "UNIQUE")? }
+        val_names(mut p)?
+    }
+    if drop {
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    } else { val_constraint_flags(mut p)? }
+}
+
+priv fn val_snow_search(mut p: ValParser, adding: bool) fails { ValError } {
+    val_need(mut p, "OPTIMIZATION")?
+    if !val_take(mut p, "ON") { return }
+    loop {
+        if val_key(p) is "EQUALITY" | "SUBSTRING" | "GEO" | "FULL_TEXT" {
+            let full = val_matches(p, "FULL_TEXT")
+            p.i += 1
+            val_need(mut p, "(")?
+            if !val_take(mut p, "*") {
+                val_name(mut p)?
+                while val_take(mut p, ",") {
+                    if full && val_pair(mut p, "ANALYZER", "=>") {
+                        val_comment_value(mut p)?
+                        break
+                    }
+                    val_name(mut p)?
+                }
+            }
+            val_need(mut p, ")")?
+        } else if adding { fail val_expected(p, "search optimization method") }
+        else if val_kind(p, "number") { val_uint(mut p)? }
+        else { val_name(mut p)? }
+        if !val_snow_column_comma(mut p) { break }
+    }
+}
+
+priv fn val_snow_routine_option(key: str) -> bool {
+    key is "COMMENT" | "EXTERNAL_ACCESS_INTEGRATIONS" | "LOG_LEVEL" | "TRACE_LEVEL" |
+        "METRIC_LEVEL" | "AUTO_EVENT_LOGGING" | "SECURE" | "SECRETS"
+}
+
+priv fn val_snow_alter_property(key: str, kind: str) -> bool {
+    match kind {
+        "DATABASE" | "SCHEMA" => val_snow_database_property(key),
+        "PROCEDURE" => val_snow_routine_option(key),
+        "FUNCTION" => val_snow_routine_option(key) || val_snow_external_key(key),
+        "VIEW" => key is "SECURE" | "COMMENT" | "CHANGE_TRACKING" | "DATA_METRIC_SCHEDULE",
+        "DYNAMIC" => val_snow_table_property(key) || (key is "EXECUTE" | "IMMUTABLE" | "FROZEN"),
+        "ICEBERG" => val_snow_table_property(key, true) ||
+            (key is "LOG_EVENT_LEVEL" | "MATCH_BY_COLUMN_NAME" | "TIME_TRAVEL_TIMESTAMP_SOURCE"),
+        _ => val_snow_table_property(key),
+    }
+}
+
+priv fn val_snow_alter_properties(mut p: ValParser, kind: str) fails { ValError } {
+    let setting = val_take(mut p, "SET")
+    if !setting { val_need(mut p, "UNSET")? }
+    loop {
+        if val_take(mut p, "TAG") {
+            // SQLFluff also parses a list of tag assignments after UNSET
+            // on external tables. Native Snowflake expects just the names.
+            let start = p.i
+            val_snow_tag_changes(mut p, setting, kind is "PROCEDURE" | "FUNCTION")?
+            if p.lint_extensions && !setting && kind == "EXTERNAL" && val_matches(p, "=") {
+                p.i = start
+                val_snow_tag_changes(mut p, true)?
+            }
+        } else if val_take(mut p, "CONTACT") {
+            if setting {
+                let parens = val_take(mut p, "(")
+                val_snow_contact(mut p)?
+                if parens { val_need(mut p, ")")? }
+            } else if val_key(p) is "STEWARD" | "SUPPORT" | "ACCESS_APPROVAL" { p.i += 1 }
+            else { fail val_expected(p, "contact purpose") }
+        } else if !setting && val_pair(mut p, "DCM", "PROJECT") { return }
+        else if (kind is "VIEW" | "TABLE" | "DYNAMIC") && (val_key(p) is "AGGREGATION" | "JOIN") {
+            if setting {
+                val_snow_governance(mut p)?
+                let _ = val_take(mut p, "FORCE")
+            } else {
+                p.i += 1
+                val_need(mut p, "POLICY")?
+            }
+        } else {
+            if !val_snow_alter_property(val_key(p), kind) { fail val_expected(p, "Snowflake object property") }
+            let key = p.i
+            p.i += 1
+            match p.t[key].upper {
+                "SECURE" => (),
+                "TABLE_PROPERTIES" if !setting => val_snow_strings(mut p)?,
+                "EVENT_TABLE" if p.lint_extensions && !setting && kind == "DATABASE" && val_matches(p, "=") =>
+                    val_snow_property(mut p, key)?,
+                "EXECUTE" => val_snow_execute_as(mut p, !setting)?,
+                "IMMUTABLE" | "FROZEN" => {
+                    if setting || p.t[key].word("FROZEN") { val_need(mut p, "WHERE")? }
+                    if setting { val_check_expr(mut p)? }
+                },
+                "EXTERNAL_ACCESS_INTEGRATIONS" if setting => {
+                    val_need(mut p, "=")?
+                    val_names(mut p)?
+                },
+                "SECRETS" if setting => {
+                    val_need(mut p, "=")?
+                    val_snow_string_map(mut p, true)?
+                },
+                _ if setting && kind == "FUNCTION" && val_snow_external_key(p.t[key].upper) => {
+                    let option = p.t[key].upper.clone()
+                    val_snow_external_property(mut p, option)?
+                },
+                "AUTO_EVENT_LOGGING" if setting => {
+                    val_need(mut p, "=")?
+                    val_ident(mut p)?
+                },
+                _ if setting => val_snow_property(mut p, key)?,
+                _ => (),
+            }
+        }
+        if !val_snow_column_comma(mut p) && (!setting || !val_snow_alter_property(val_key(p), kind)) { break }
+    }
+}
+
+priv fn val_snow_table_action(mut p: ValParser, kind: str = "TABLE") -> bool fails { ValError } {
+    if (val_key(p) is "SET" | "UNSET") && !val_next_is(p, "(") {
+        val_snow_alter_properties(mut p, kind)?
+    } else if (val_key(p) is "ADD" | "DROP" | "MODIFY") && val_next_is(p, "DATA") {
+        let action = p.i
+        p.i += 1
+        val_snow_metric_action(mut p, p.t[action].upper)?
+    } else if (val_key(p) is "ADD" | "DROP" | "SUSPEND" | "RESUME") && val_next_is(p, "SEARCH") {
+        let adding = val_matches(p, "ADD")
+        p.i += 2
+        val_snow_search(mut p, adding)?
+    } else if val_matches(p, "ADD") && (val_next(p) is "ROW" | "STORAGE") {
+        p.i += 1
+        val_snow_governance(mut p)?
+    } else if val_triple(mut p, "DROP", "ALL", "ROW") {
+        val_need(mut p, "ACCESS")?
+        val_need(mut p, "POLICIES")?
+    } else if val_triple(mut p, "DROP", "ROW", "ACCESS") {
+        val_need(mut p, "POLICY")?
+        val_name(mut p)?
+    } else if val_triple(mut p, "DROP", "STORAGE", "LIFECYCLE") {
+        val_need(mut p, "POLICY")?
+    } else if (val_key(p) is "MODIFY" | "ALTER" | "DROP") &&
+        (val_next(p) is "CONSTRAINT" | "UNIQUE" | "PRIMARY" | "FOREIGN") {
+        let drop = val_matches(p, "DROP")
+        p.i += 1
+        val_snow_constraint_action(mut p, drop)?
+    } else if val_take(mut p, "MODIFY") || val_take(mut p, "ALTER") {
+        let parens = val_take(mut p, "(")
+        loop {
+            val_alter_column(mut p)?
+            if !val_snow_column_comma(mut p) { break }
+        }
+        if parens { val_need(mut p, ")")? }
+    } else if val_take(mut p, "CLUSTER") { val_snow_cluster(mut p)? }
+    else if val_take(mut p, "RECLUSTER") {
+        if val_take(mut p, "MAX_SIZE") {
+            val_need(mut p, "=")?
+            val_uint(mut p)?
+        }
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    } else { return false }
+    true
+}
+
+priv fn val_snow_alter_relation(mut p: ValParser, kind: str, materialized: bool) fails { ValError } {
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_name(mut p)?
+    if kind == "DYNAMIC" && (val_key(p) is "," | "REFRESH") {
+        while val_take(mut p, ",") { val_name(mut p)? }
+        val_need(mut p, "REFRESH")?
+        let _ = val_pair(mut p, "COPY", "SESSION")
+        return
+    }
+    if kind == "EXTERNAL" {
+        if val_take(mut p, "REFRESH") {
+            if val_kind(p, "string") { val_comment_value(mut p)? }
+            return
+        }
+        if val_pair(mut p, "ADD", "FILES") || val_pair(mut p, "REMOVE", "FILES") {
+            val_snow_strings(mut p)?
+            return
+        }
+        if val_pair(mut p, "ADD", "PARTITION") || val_pair(mut p, "DROP", "PARTITION") {
+            if p.t[p.i - 2].word("ADD") { val_sql_options(mut p, false)? }
+            val_need(mut p, "LOCATION")?
+            val_comment_value(mut p)?
+            return
+        }
+    }
+    loop {
+        if val_pair(mut p, "RENAME", "TO") || (kind != "VIEW" && val_pair(mut p, "SWAP", "WITH")) {
+            val_name(mut p)?
+        } else if (materialized || kind == "DYNAMIC") && !val_next_is(p, "SEARCH") &&
+            (val_take(mut p, "SUSPEND") || val_take(mut p, "RESUME")) {
+            let _ = val_take(mut p, "RECLUSTER")
+        } else if val_triple(mut p, "DROP", "CLUSTERING", "KEY") {
+            return
+        } else if !val_snow_table_action(mut p, kind)? {
+            fail val_expected(p, "Snowflake relation action")
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_snow_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_snow_object(mut p, true)? { return true }
+    if val_take(mut p, "ACCOUNT") { val_snow_account(mut p)? }
+    else if val_take(mut p, "SEQUENCE") { val_snow_sequence(mut p, true)? }
+    else if val_pair(mut p, "DYNAMIC", "TABLE") { val_snow_alter_relation(mut p, "DYNAMIC", false)? }
+    else if val_pair(mut p, "EXTERNAL", "TABLE") { val_snow_alter_relation(mut p, "EXTERNAL", false)? }
+    else if val_take(mut p, "VIEW") { val_snow_alter_relation(mut p, "VIEW", false)? }
+    else if val_pair(mut p, "MATERIALIZED", "VIEW") { val_snow_alter_relation(mut p, "VIEW", true)? }
+    else if (val_key(p) is "DATABASE" | "SCHEMA") && !val_next_is(p, "ROLE") {
+        let schema = val_matches(p, "SCHEMA")
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        if val_pair(mut p, "RENAME", "TO") || val_pair(mut p, "SWAP", "WITH") { val_name(mut p)? }
+        else if schema && (val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE")) {
+            val_need(mut p, "MANAGED")?
+            val_need(mut p, "ACCESS")?
+        } else { val_snow_alter_properties(mut p, "DATABASE")? }
+    } else if val_take(mut p, "STAGE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        if val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+        else if val_take(mut p, "REFRESH") {
+            if val_take(mut p, "SUBPATH") {
+                val_need(mut p, "=")?
+                val_comment_value(mut p)?
+            }
+        } else if val_take(mut p, "SET") {
+            let start = p.i
+            val_snow_stage_options(mut p)?
+            if start == p.i { fail val_expected(p, "stage option") }
+        } else { fail val_expected(p, "RENAME TO, REFRESH or SET") }
+    } else if val_key(p) is "FUNCTION" | "PROCEDURE" {
+        let procedure = val_matches(p, "PROCEDURE")
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        val_function_params(mut p, false)?
+        if val_pair(mut p, "RENAME", "TO") { val_name(mut p)? }
+        else if procedure && val_pair(mut p, "EXECUTE", "AS") { val_snow_caller(mut p)? }
+        else { val_snow_alter_properties(mut p, if procedure { "PROCEDURE" } else { "FUNCTION" })? }
+    } else { return false }
+    true
+}

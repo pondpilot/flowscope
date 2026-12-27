@@ -1,0 +1,166 @@
+namespace flowscope
+
+test "LT01 treats a SQLite table JSON path as one reference and keeps scalar operators separate" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    let code = "LINT_LT_001"
+    let sql = "SELECT value FROM '[11,22,33]' -> 3 WHERE '{\"k\":1}' ->> '$.k' = 'v'"
+    let fixed = "SELECT value FROM '[11,22,33]'->3 WHERE '{\"k\":1}' ->> '$.k' = 'v'"
+    let issues = lt_test_rule(sql, "sqlite", config, code)
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 30, end: 31 })
+    assert issues[0].message == "Unexpected whitespace before column path operator '->'."
+    assert issues[1].message == "Unexpected whitespace before numeric literal."
+    assert lt_fixed(sql, issues) == fixed
+    assert fix_sql(sql, "sqlite", config, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "sqlite", config, FixOptions {}).changed
+    for (input, expected) in [
+        ("SELECT * FROM main.docs  ->  'k' AS d", "SELECT * FROM main.docs->'k' AS d"),
+        ("SELECT * FROM src, doc -> 3", "SELECT * FROM src, doc->3"),
+        ("SELECT * FROM src JOIN doc -> 2 AS d ON doc -> 'x' = d.x",
+            "SELECT * FROM src JOIN doc->2 AS d ON doc -> 'x' = d.x"),
+        ("SELECT * FROM (SELECT value FROM doc ->\n    5) AS q", "SELECT * FROM (SELECT value FROM doc->5) AS q"),
+        ("SELECT x FROM d -> /* key */ 2", "SELECT x FROM d-> /* key */ 2"),
+        ("SELECT data->1, json_col->>'k' FROM t", "SELECT data -> 1, json_col ->> 'k' FROM t"),
+    ] {
+        lt_check_reflow(input, expected, "sqlite", config, code)
+    }
+    for query in ["SELECT a, x -> 2 FROM src GROUP BY a, x -> 2 ORDER BY x -> 2",
+        "SELECT 1 WHERE x IS DISTINCT FROM y -> 2", "SELECT * FROM json_each(payload -> 1) AS row"] {
+        assert lt_test_rule(query, "sqlite", config, code).is_empty()
+    }
+}
+
+test "LT03 moves arithmetic operators around JSON paths and lambda bodies without moving their arrows" {
+    let strict = std.json.Value.parse(r#"{"enabledRules":["LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"}
+    }}}}"#)?
+    for dialect in ["sqlite", "mysql", "mariadb"] {
+        assert lt_test_rule("SELECT doc ->\n    'key', doc ->> '$.k' FROM t", dialect, strict, "LINT_LT_003").is_empty()
+    }
+    let input = "SELECT transform(a, x ->\n  x + 1) FROM t"
+    for dialect in ["trino", "duckdb", "snowflake"] {
+        lt_check_reflow(input, "SELECT transform(a, x ->\n  x\n  + 1) FROM t", dialect, strict, "LINT_LT_003")
+    }
+    for dialect in ["postgres", "duckdb", "sparksql"] {
+        lt_check_reflow("SELECT doc ->\n  'key' FROM t", "SELECT doc\n  -> 'key' FROM t", dialect, .Null, "LINT_LT_003")
+    }
+}
+
+test "LT03 treats a split comparison as one movable range and LT01 preserves its internal break" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for dialect in ["mssql", "fabric", "oracle"] {
+        for op in ["! =", "< =", "> =", "<\n=", "! /* keep */ =", "! -- keep\n  ="] {
+            let input = "SELECT x FROM t WHERE x $op\n    1"
+            let fixed = "SELECT x FROM t WHERE x\n    $op 1"
+            let issues = lt_test_rule(input, dialect, both, "LINT_LT_003")
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start: 24, end: 24 + op.len() })
+            assert issues[0].message == "Found trailing comparison operator. Expected only leading near line breaks."
+            assert lt_fixed(input, issues) == fixed
+            assert lt_test_rule(fixed, dialect, both, "LINT_LT_003").is_empty()
+        }
+        let separated = "SELECT x FROM t WHERE x <\n    = 1"
+        assert lt_test_rule(separated, dialect, both, "LINT_LT_001").is_empty()
+        let combined = fix_sql("SELECT x FROM t WHERE x < =\n    1", dialect, both, FixOptions {})
+        assert combined.sql == "SELECT x FROM t WHERE x\n    <= 1"
+        assert !fix_sql(combined.sql, dialect, both, FixOptions {}).changed
+    }
+    let factorial = "SELECT 5! =\n  120"
+    lt_check_reflow(factorial, "SELECT 5!\n  = 120", "duckdb", .Null, "LINT_LT_003")
+}
+
+test "LT03 uses the comparison policy for pattern operators and leaves prefix tildes alone" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"},"comparison_operator":{"line_position":"trailing:strict"}
+    }}}}"#)?
+    for dialect in ["ansi", "postgres", "duckdb", "sparksql"] {
+        let input = "SELECT x & y, z | 1, x ~ 'a', a !~ 'b', ~x, ~ y FROM t"
+        let fixed = "SELECT x\n& y, z\n| 1, x ~\n'a', a !~\n'b', ~x, ~ y FROM t"
+        let issues = lt_test_rule(input, dialect, config, "LINT_LT_003")
+        assert issues.len() == 4
+        assert issues[0].message == "Binary operator should always start a new line."
+        assert issues[1].message == issues[0].message
+        assert issues[2].message == "Like operator should always be at the end of a line."
+        assert issues[3].message == issues[2].message
+        assert lt_fixed(input, issues) == fixed
+        assert lt_test_rule(fixed, dialect, config, "LINT_LT_003").is_empty()
+    }
+    assert lt_test_rule("SELECT &label, &&flag FROM dual", "oracle", config, "LINT_LT_003").is_empty()
+}
+
+test "LT01 distinguishes lambda parameters, JSON arrows and standalone expression arrows" {
+    let code = "LINT_LT_001"
+    let input = "SELECT transform(xs, x->x + 1) FROM t"
+    let fixed = "SELECT transform(xs, x -> x + 1) FROM t"
+    for dialect in ["duckdb", "trino", "snowflake"] {
+        let issues = lt_test_rule(input, dialect, .Null, code)
+        assert issues.len() == 2
+        assert issues[0].message == "Expected single whitespace between parameter and lambda arrow '->'."
+        assert issues[1].message == "Expected single whitespace between lambda arrow '->' and naked identifier."
+        assert lt_fixed(input, issues) == fixed
+    }
+    let click = lt_test_rule("SELECT arrayMap(x->x + 1, a)", "clickhouse", .Null, code)
+    assert click.len() == 2
+    assert click[0].message == "Expected single whitespace between naked identifier and lambda '->'."
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "lambda_arrow":{"spacing_before":"touch","spacing_after":"touch"}
+    }}}}"#)?
+    let query = "SELECT f(x -> x + 1, a), f(a, x -> x + 1), x -> 'key', (x -> 'key') FROM t"
+    let target = "SELECT f(x->x + 1, a), f(a, x->x + 1), x -> 'key', (x -> 'key') FROM t"
+    for dialect in ["duckdb", "trino"] {
+        lt_check_reflow(query, target, dialect, config, code)
+        lt_check_reflow("SELECT (x ->\n  'key') FROM t", "SELECT (x\n  -> 'key') FROM t",
+            dialect, .Null, "LINT_LT_003")
+    }
+    assert lt_test_rule(query, "athena", config, code).is_empty()
+    assert lt_test_rule(query, "postgres", config, code).is_empty()
+}
+
+test "LT03 keeps Teradata negation, comparisons and signs together" {
+    let code = "LINT_LT_003"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"]}"#)?
+    for op in ["^=", "NOT=", "eq", "GT", "ge", "lt", "LE", "NE", "OVERLAPS"] {
+        let input = "SELECT * FROM src WHERE x $op\n    -1"
+        let expected = "SELECT * FROM src WHERE x\n    $op -1"
+        let issues = lt_test_rule(input, "teradata", config, code)
+        assert issues.len() == 1
+        assert issues[0].message == "Found trailing comparison operator. Expected only leading near line breaks."
+        assert issues[0].span == .Some(Span { start: 26, end: 26 + op.len() })
+        assert lt_fixed(input, issues) == expected
+        assert fix_sql(input, "teradata", config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, "teradata", config, FixOptions {}).changed
+    }
+    let strict = std.json.Value.parse(r#"{"enabledRules":["LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"trailing:strict"},"comparison_operator":{"line_position":"trailing:strict"}
+    }}}}"#)?
+    let sql = "SELECT * FROM t WHERE a ^=\n  b"
+    let caret = lt_test_rule(sql, "teradata", strict, code)
+    assert caret.len() == 1 && caret[0].autofix.is_none()
+    assert caret[0].message == "Binary operator '^' should always be at the end of a line."
+    assert !fix_sql(sql, "teradata", strict, FixOptions {}).changed
+    for q in ["SELECT t.eq, t.LT, t.le FROM t", "SELECT x AS ge, x AS ne FROM src", "SELECT * FROM db.gt WHERE ge =\n  1"] {
+        assert lt_test_rule(q, "teradata", strict, code).is_empty()
+    }
+}
+
+test "LT03 and LT01 apply word operator policies only between operands" {
+    let code = "LINT_LT_003"
+    let strict = std.json.Value.parse(r#"{"enabledRules":["LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"}
+    }}}}"#)?
+    for (dialect, op) in [("mysql", "DIV"), ("mariadb", "XOR"), ("oracle", "MOD"), ("sparksql", "DIV"),
+        ("databricks", "div"), ("doris", "MOD")] {
+        lt_check_reflow("SELECT a $op -1 FROM t", "SELECT a\n$op -1 FROM t", dialect, strict, code)
+        lt_check_reflow("SELECT a $op - 1 FROM t", "SELECT a $op -1 FROM t", dialect, .Null, "LINT_LT_001")
+        assert lt_test_rule("SELECT t.$op, t.x AS $op FROM db.$op AS t", dialect, strict, code).is_empty()
+    }
+    let mysql = lt_test_rule("SELECT a DIV b, x MOD y, a XOR b FROM t", "mysql", strict, code)
+    assert mysql.len() == 3
+    assert mysql[0].message == "'div' keyword should always start a new line."
+    assert mysql[1].message == "'mod' keyword should always start a new line."
+    assert mysql[2].message == "Binary operator should always start a new line."
+    let spacing = lt_test_rule("SELECT x&&y, a||b FROM t", "mysql", .Null, "LINT_LT_001")
+    assert spacing.len() == 4
+    assert spacing[0].span == .Some(Span { start: 8, end: 10 })
+    assert spacing[0].message == "Expected single whitespace between naked identifier and binary operator."
+    assert lt_fixed("SELECT x&&y, a||b FROM t", spacing) == "SELECT x && y, a || b FROM t"
+}

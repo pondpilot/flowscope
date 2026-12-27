@@ -1,0 +1,35 @@
+namespace flowscope
+
+test "SQLite only reads a single-quoted qualifier when it introduces a path" {
+    let sql = "SELECT 's'.x, 's'.'y', 's'.z + 1 AS n, 's' AS literal FROM 'src' AS 's'"
+    assert extract_tables(parse_sql_with_dialect(sql, "sqlite")?) == ["'src'"]
+    let ctx = query_test_context("sqlite")
+    let outputs = query_test_sql(mut ctx, sql)
+    assert outputs.map { c => c.name.clone() } == ["x", "y", "n", "literal"]
+    assert ctx.issues.is_empty()
+    assert query_source_flow(ctx, "src", "x", "x")
+    assert query_source_flow(ctx, "src", "y", "y")
+    assert query_source_flow(ctx, "src", "z", "n")
+    assert !query_source_flow(ctx, "src", "s", "literal")
+    assert projection_test_node(ctx, outputs[0])?.expression.is_none()
+    assert projection_test_node(ctx, outputs[1])?.expression.is_none()
+    for dialect in ["sqlite", "generic", "postgres"] {
+        let literal = lex("'s'", dialect)
+        assert column_refs(literal, 0, literal.len(), dialect).is_empty()
+        assert derive_column_name(literal, 0, literal.len(), 4, dialect) == "col_4"
+        let path = lex("'s'.x", dialect)
+        assert column_refs(path, 0, path.len(), dialect).is_empty() == (dialect != "sqlite")
+    }
+}
+
+test "SQLite qualified keyword fields keep their source and derived names" {
+    let sql = "SELECT 's'.current_date, s.false, CURRENT_DATE AS today, FALSE AS flag FROM src AS s"
+    let _ = parse_sql_with_dialect(sql, "sqlite")?
+    let ctx = query_test_context("sqlite")
+    let outputs = query_test_sql(mut ctx, sql)
+    assert outputs.map { c => c.name.clone() } == ["current_date", "false", "today", "flag"]
+    assert query_source_flow(ctx, "src", "current_date", "current_date")
+    assert query_source_flow(ctx, "src", "false", "false")
+    assert !query_source_flow(ctx, "src", "current_date", "today")
+    assert !query_source_flow(ctx, "src", "false", "flag")
+}

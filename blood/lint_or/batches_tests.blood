@@ -1,0 +1,120 @@
+namespace flowscope
+
+test "OR01 removes only empty batches and keeps intervening comments and CRLF" {
+    let code = "LINT_OR_001"
+    let head = "SELECT 'λ' FROM DUAL;\r\n/\r\n-- first\r\n/*\r\n/\r\n*/\r\n"
+    let tail = "SELECT 2 FROM DUAL;\r\n/\r\n"
+    let sql = "$head/\r\n/\r\n$tail"
+    let issues = lint_test_findings(sql, "oracle", code)?
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + 1 })
+    assert issues[1].span == .Some(Span { start: head.len() + 3, end: head.len() + 4 })
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            st_edit(Span { start: head.len(), end: head.len() + 1 }, ""),
+            st_edit(Span { start: head.len() + 1, end: head.len() + 3 }, ""),
+        ],
+    })
+    let config = lint_test_selection(code)?
+    let fixed = fix_sql(sql, "oracle", config, FixOptions {})
+    assert fixed.sql == "$head$tail" && fixed.fix_counts.total == 2
+    assert !fix_sql(fixed.sql, "oracle", config, FixOptions {}).changed
+    assert lint_test_findings(sql, "generic", code)?.is_empty()
+    assert lint_test_findings("/\n", "oracle", code)?.len() == 1
+    let blank = fix_sql("/\n/\n", "oracle", config, FixOptions {})
+    assert blank.sql.is_empty() && blank.fix_counts.total == 2
+    let commented = "SELECT 1 FROM DUAL;\n/ -- run\n/ -- empty\nSELECT 2 FROM DUAL;\n/"
+    let clean = "SELECT 1 FROM DUAL;\n/ -- run\n -- empty\nSELECT 2 FROM DUAL;\n/"
+    assert fix_sql(commented, "oracle", config, FixOptions {}).sql == clean
+    assert !fix_sql(clean, "oracle", config, FixOptions {}).changed
+    for query in ["SELECT 8 / 4 / 2 FROM DUAL;", "SELECT '/\n/\n' FROM DUAL;\n/", "SELECT 1 FROM DUAL;\n/\n"] {
+        assert lint_test_findings(query, "oracle", code)?.is_empty()
+    }
+}
+
+test "OR01 and TQ03 leave trailing block comments outside empty batch edits" {
+    for (dialect, separator, code) in [("oracle", "/", "LINT_OR_001"), ("mssql", "GO", "LINT_TQ_003")] {
+        let config = lint_test_selection(code)?
+        let first = if dialect == "oracle" { "SELECT 1 FROM DUAL;" } else { "SELECT 1;" }
+        let head = "$first\r\n$separator\r\n"
+        for suffix in ["/* note */\r\n", " /* λ */\r\n", " /* keep\r\nGO\r\n/\r\nthis */\r\n"] {
+            let sql = "$head$separator$suffix"
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1
+            let issues = lint_source(sql, dialect, config, .None)
+            let span = Span { start: head.len(), end: head.len() + separator.len() }
+            assert issues.len() == 1 && issues[0].code == code && issues[0].span == .Some(span)
+            assert issues[0].autofix == .Some(IssueAutofix {
+                applicability: "safe", edits: [st_edit(span, "")],
+            })
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == "$head$suffix" && fixed.fix_counts.total == 1
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        }
+    }
+}
+
+test "OR01 preserves slash lines following a SQL*Plus script until the next SQL statement" {
+    let code = "LINT_OR_001"
+    let config = lint_test_selection(code)?
+    for command in ["@script.sql", "@@dir/setup.sql arg", "START setup.sql", "start dir/setup.sql arg"] {
+        let script = "$command\n/ -- keep\n/ /* next */\n"
+        assert lint_test_findings(script, "oracle", code)?.is_empty()
+        assert !fix_sql(script, "oracle", config, FixOptions {}).changed
+        let head = "${script}SELECT 1 FROM DUAL;\n/\n"
+        let sql = "$head/\n"
+        let issues = lint_test_findings(sql, "oracle", code)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: head.len() + 1 })
+        let fixed = fix_sql(sql, "oracle", config, FixOptions {})
+        assert fixed.sql == head && fixed.fix_counts.total == 1
+    }
+}
+
+test "OR01 skips SQL*Plus prompt and remark lines while counting SET and SHOW as commands" {
+    let code = "LINT_OR_001"
+    let config = lint_test_selection(code)?
+    for command in ["PROMPT loading λ", "REM a note", "REMARK another note", "ACC username CHAR", "ACCEPT x PROMPT 'Choose'"] {
+        let head = "$command\r\n"
+        let sql = "$head/\r\n"
+        let issues = lint_test_findings(sql, "oracle", code)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: head.len(), end: head.len() + 1 })
+        let fixed = fix_sql(sql, "oracle", config, FixOptions {})
+        assert fixed.sql == head && fixed.fix_counts.total == 1
+        let kept = "SELECT 1 FROM DUAL;\n$sql"
+        assert lint_test_findings(kept, "oracle", code)?.is_empty()
+        let script = "SET ECHO OFF\n/ -- run\n$command\n"
+        let tail = "$script/\n"
+        let found = lint_test_findings(tail, "oracle", code)?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: script.len(), end: script.len() + 1 })
+        assert fix_sql(tail, "oracle", config, FixOptions {}).sql == script
+    }
+    for command in ["SET ECHO ON", "SHOW ERRORS", "WHENEVER OSERROR EXIT"] {
+        let kept = "$command\n/\n"
+        assert lint_test_findings(kept, "oracle", code)?.is_empty()
+        assert fix_sql("$kept/\n", "oracle", config, FixOptions {}).sql == kept
+        let sql = "$command\n/ -- keep\n/ /* next */\n"
+        assert fix_sql(sql, "oracle", config, FixOptions {}).sql == "$command\n/ -- keep\n /* next */\n"
+        let script = "SET ECHO OFF\n/ -- run\n$command\n/\n"
+        assert parse_sql_with_dialect(script, "oracle")?.len() == 2
+        assert lint_test_findings(script, "oracle", code)?.is_empty()
+        assert !fix_sql(script, "oracle", config, FixOptions {}).changed
+    }
+}
+
+test "OR01 and TQ03 preserve batches after a line comment ending at a bare carriage return" {
+    for (dialect, separator, code) in [("mssql", "GO", "LINT_TQ_003"), ("oracle", "/", "LINT_OR_001")] {
+        let config = lint_test_selection(code)?
+        let statement = if dialect == "oracle" { "SELECT 1 FROM DUAL;" } else { "SELECT 1;" }
+        for prefix in ["-- comment", "$statement\n$separator -- comment", "$statement\n$separator\n-- comment"] {
+            let head = "$prefix\r$statement\n$separator\n"
+            let sql = "$head$separator\n"
+            let issues = lint_test_findings(sql, dialect, code)?
+            assert issues.len() == 1
+            assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + separator.len() })
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == head && fixed.fix_counts.total == 1
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        }
+    }
+}

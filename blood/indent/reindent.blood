@@ -1,0 +1,664 @@
+namespace flowscope
+
+// A point owns only the whitespace before one significant token. Planning
+// before emitting edits lets inner expressions and outer clauses agree on
+// the same break, including when both are corrected in one fix pass.
+@derive(Copy, Eq)
+priv enum IndentBreak { Keep, Split, Join, Skip }
+
+// The first visible item inside parentheses can be a control tag.
+// Record its physical break before planning the enclosed SQL.
+@derive(Copy, Eq)
+priv enum IndentFrame { None, Block, Hanging }
+
+@derive(Copy)
+priv struct IndentControl {
+    range: Span
+    level: u64
+    mode: IndentBreak = .Keep
+    source: Option<IndentSource> = .None
+}
+
+@derive(Copy)
+priv struct IndentPoint {
+    row: u64
+    level: u64 = 0
+    close: u64 = 0
+    mode: IndentBreak = .Keep
+    frame: IndentFrame = .None
+    predicate: bool = false
+}
+
+// A line can inherit a different margin after another break is inserted
+// or removed. Report its source margin, but apply the stable correction.
+@derive(Copy)
+priv struct IndentSource {
+    level: u64
+    trigger: u64
+    visible: bool = true
+}
+
+priv struct IndentLayout {
+    sql: view str
+    dialect: view str
+    t: [Token]
+    comments: [LintTemplateComment]
+    opts: IndentOptions
+    points: Vec<IndentPoint> = []
+    controls: Vec<IndentControl> = []
+    targets: Map<u64, IndentTemplateTarget> = []
+    conditions: Map<u64, IndentTemplateCondition> = []
+    control_anchors: Map<u64, u64> = []
+    alternates: Vec<IndentAlternate> = []
+    source: Map<u64, IndentSource> = []
+    newline: str
+    valid: bool = true
+}
+
+// Only accept angle brackets in a parsed type. In particular, a pair
+// of comparisons on adjacent lines must not open a field list.
+priv fn indent_type_brackets(mut plan: IndentLayout) {
+    let stack: Vec<u64> = []
+    let limit: u64 = 0
+    for i in 1..plan.t.len() {
+        if i >= limit { stack.clear() }
+        let token = plan.t[i]
+        if token.text == "<" && (val_angle_type(plan.t[i - 1].upper) || plan.t[i - 1].word("TABLE")) &&
+            lt_angle(plan.sql, plan.t, i, plan.dialect, mut limit) {
+            stack.push(i)
+        } else if (token.text is ">" | ">>") && !stack.is_empty() {
+            let count: u64 = if token.text == ">>" { 2 } else { 1 }
+            let depth = token.depth
+            for _ in 0..count {
+                if stack.is_empty() || depth != plan.t[stack[stack.len() - 1]].depth { break }
+                if stack.try_pop() is .Some(open) { plan.points[open].close = i }
+            }
+        }
+    }
+}
+
+priv fn indent_prepare(mut plan: IndentLayout) -> bool {
+    let brackets: Vec<u64> = []
+    let cases: Vec<u64> = []
+    let row: u64 = 0
+    let start: u64 = 0
+    let angles = false
+    for i in 0..plan.t.len() {
+        let at = plan.t[i].start
+        if (i > 0 && at < plan.t[i - 1].end) || at > plan.t[i].end || plan.t[i].end > plan.sql.len() { return false }
+        if std.bytes.rfind_byte(plan.sql[start..at], '\n') is .Some(at) { row = start + at + 1 }
+        start = at
+        plan.points.push(IndentPoint { row })
+        if i >= 2 && plan.t[i - 1].word("UESCAPE") &&
+            indent_token_end(plan.sql, plan.t, i - 2, plan.dialect) == plan.t[i].end {
+            plan.points[i - 1].mode = .Skip
+            plan.points[i].mode = .Skip
+        }
+        let t = plan.t[i]
+        if t.text is "(" | "[" | "{" {
+            brackets.push(i)
+        } else if t.text is ")" | "]" | "}" {
+            let .Some(open) = brackets.try_pop() else { return false }
+            let expected = match t.text { ")" => "(", "]" => "[", _ => "{" }
+            if plan.t[open].text != expected { return false }
+            plan.points[open].close = i
+        } else if t.text == "<" {
+            angles = true
+        } else if t.word("CASE") && !(i > 0 && plan.t[i - 1].word("END")) {
+            cases.push(i)
+        } else if t.word("END") {
+            if cases.try_pop() is .Some(open) { plan.points[open].close = i }
+        } else if t.upper == ";" {
+            cases.clear()
+        }
+    }
+    if angles && (plan.dialect is "bigquery" | "sparksql" | "databricks" | "hive" | "athena" | "flink" | "trino") {
+        indent_type_brackets(mut plan)
+    }
+    brackets.is_empty()
+}
+
+priv fn indent_after(plan: IndentLayout, i: u64, end: u64) -> u64 {
+    let close = plan.points[i].close
+    if close > i && close < end { close + 1 } else { i + 1 }
+}
+
+priv fn indent_broken(plan: IndentLayout, i: u64) -> bool {
+    i > 0 && plan.points[i].mode != .Skip && plan.points[i].row >= plan.t[i - 1].end
+}
+
+// Ignore line breaks inside a child scope, e.g. a window clause does not
+// turn a surrounding function call into a multiline argument list.
+priv fn indent_multiline(plan: IndentLayout, first: u64, end: u64) -> bool {
+    let i = first
+    while i < end {
+        if indent_broken(plan, i) {
+            let start = plan.t[i - 1].end
+            let stop = plan.t[i].start
+            if !indent_marker(plan.sql[start..stop]) || indent_commented_gap(plan, start, stop) { return true }
+        }
+        i = indent_after(plan, i, end)
+    }
+    false
+}
+
+priv fn indent_next_word(plan: IndentLayout, start: u64, end: u64, words: [str]) -> u64 {
+    let i = start
+    while i < end {
+        for word in words { if plan.t[i].word(word) { return i } }
+        i = indent_after(plan, i, end)
+    }
+    end
+}
+
+priv fn indent_line_break(mut plan: IndentLayout, at: u64, mode: IndentBreak) {
+    if at == 0 || at >= plan.t.len() || plan.points[at].mode == .Skip { return }
+    let gap = plan.sql[plan.t[at - 1].end..plan.t[at].start]
+    // A hint between a keyword and the operand stays on the keyword
+    // line. The split edits only the whitespace after the hint.
+    if !lt_whitespace(gap) && !(mode == .Split && gap.trim_end_view().ends_with("*/") &&
+        !indent_marker(gap)) { return }
+    if mode == .Split && !lt_newline(gap) { plan.points[at].mode = .Split }
+    if mode == .Join && (try gap.find("\n")).ok() is .Some(at_lf) && !lt_newline(gap[at_lf + 1..]) {
+        plan.points[at].mode = .Join
+    }
+}
+
+priv fn indent_levels(mut plan: IndentLayout, first: u64, end: u64, level: u64) {
+    for i in first..end { plan.points[i].level = level }
+}
+
+// Removing an explicit break takes a level away from its descendants.
+// Splitting an outer expression can introduce a level instead.
+priv fn indent_source_margin(mut plan: IndentLayout, first: u64, end: u64, trigger: u64, deeper: bool,
+                            include_breaks: bool = false) {
+    for i in first..end {
+        if !(include_breaks && plan.points[i].mode == .Split) &&
+            (plan.points[i].mode != .Keep || !indent_broken(plan, i)) { continue }
+        let level = plan.points[i].level
+        if plan.source.lookup(i) is .Some(old) {
+            if !old.visible { continue }
+            level = old.level
+        }
+        if deeper { level += 1 } else if level > 0 { level -= 1 }
+        plan.source.insert(i, IndentSource { level, trigger })
+    }
+}
+
+// A positive indent on a later source line cannot count an earlier
+// unbroken parent yet. Breaks on the same line are measured together.
+priv fn indent_child_breaks(mut plan: IndentLayout, first: u64, end: u64) {
+    if plan.points[first].mode != .Split { return }
+    let projection = if plan.t[first].word("SELECT") { indent_clause(plan, first, end, .Other, true).body } else { end }
+    for i in first + 1..end {
+        if plan.points[i].mode != .Split || plan.points[i].row == plan.points[first].row ||
+            plan.points[i].level <= plan.points[i - 1].level { continue }
+        let nested_then = plan.t[i].word("THEN") && (plan.t[first].upper is "WHEN" | "THEN" | "CASE")
+        if i != projection && !nested_then &&
+            !(plan.t[i - 1].upper is "(" | "CASE" | "WHERE" | "HAVING" | "QUALIFY" | "SELECT" | "WHEN" | "BY") {
+            continue
+        }
+        let level = plan.points[i].level
+        if plan.source.lookup(i) is .Some(old) {
+            if !old.visible { continue }
+            level = old.level
+        }
+        if level > 0 { plan.source.insert(i, IndentSource { level: level - 1, trigger: i }) }
+    }
+}
+
+// The first pass closes the implicit levels on the same line as the
+// closing bracket or keyword. Only the source diagnostic uses this level.
+priv fn indent_closing_source(mut plan: IndentLayout, close: u64, hidden: u64) {
+    if hidden == 0 || close >= plan.points.len() || plan.points[close].mode != .Split { return }
+    let base = plan.points[close].level
+    plan.source.insert(close, IndentSource { level: base - std.num.min(base, hidden), trigger: close })
+}
+
+priv fn indent_offset(plan: IndentLayout, i: u64) -> u64 {
+    let t = plan.t[i]
+    let opts = plan.opts
+    if i + 1 == plan.t.len() || indent_broken(plan, i + 1) { return 0 }
+    if (t.text == "," && opts.align_commas) ||
+        (opts.align_binary && (lt_binary(t.text) || (t.upper is "*" | "OR" | "AND"))) ||
+        (opts.align_comparison && lt_compare(t.text)) {
+        let text = plan.sql[t.start..plan.t[i + 1].start]
+        if lt_whitespace(plan.sql[t.end..plan.t[i + 1].start]) { return text.char_count() }
+    }
+    0
+}
+
+priv struct IndentChanges {
+    budget: u64
+    source_budget: u64
+    edits: Vec<IssuePatchEdit> = []
+    patches: Map<u64, Vec<IssuePatchEdit>> = []
+    dependent: Vec<LtDependent> = []
+}
+
+priv fn indent_gap_edit(plan: IndentLayout, span: Span, level: u64, offset: u64, mode: IndentBreak,
+                        mut budget: u64) -> Option<IssuePatchEdit> {
+    if span.start > span.end || mode == .Skip { return .None }
+    let raw = plan.sql[span.start..span.end]
+    if !lt_whitespace(raw) { return .None }
+    if mode == .Join { return .Some(lt_edit(span.start, span.end, " ")) }
+    let width = level * plan.opts.unit
+    let size = width - std.num.min(offset, width)
+    if size > budget { return .None }
+    let indent = indent_text(plan.opts, size)
+    if mode == .Keep && raw == indent { return .None }
+    budget -= size
+    .Some(IssuePatchEdit { span, replacement: if mode == .Split { "${plan.newline}$indent" } else { move indent } })
+}
+
+// Both SQL and standalone comments can already have the desired source
+// margin, yet need to move with a new break. A visible source violation
+// can also resolve as a side effect without any edit of its own.
+priv fn indent_add_edit(plan: IndentLayout, mut changes: IndentChanges, span: Span, level: u64, offset: u64,
+                        mode: IndentBreak, original: Option<IndentSource> = .None, keep: bool = false) {
+    let stable: Option<IssuePatchEdit> = if keep { .None } else {
+        indent_gap_edit(plan, span, level, offset, mode, mut changes.budget)
+    }
+    let .Some(source) = original else {
+        if stable is .Some(edit) { changes.edits.push(move edit) }
+        return
+    }
+    if source.visible &&
+        indent_gap_edit(plan, span, source.level, offset, mode, mut changes.source_budget) is .Some(diagnostic) {
+        let patch: Vec<IssuePatchEdit> = []
+        if stable is .Some(edit) { patch.push(move edit) }
+        changes.patches.insert(span.end, move patch)
+        changes.edits.push(move diagnostic)
+    } else if stable is .Some(edit) {
+        let trigger = indent_source_trigger(plan, source.trigger)
+        // If the new line starts at a control, the first SQL token
+        // owns no gap of its own. Use the control's source location.
+        let at = plan.control_anchors.lookup(trigger) ?? plan.t[trigger].start
+        changes.dependent.push(LtDependent { trigger: at, edit: move edit })
+    }
+}
+
+// SQLFluff anchors diagnostics to the first source segment in the gap.
+// A missing margin points to the following token. Removing a break points
+// to the zero-width implicit indent, except in FROM where it follows the
+// first whitespace segment. Fixes always own just the original whitespace.
+priv fn indent_report_ranges(plan: IndentLayout, tags: [IndentTag], comments: Map<u64, u64>,
+                             first: u64, mut issues: Vec<Issue>) {
+    let token: u64 = 0
+    for i in first..issues.len() {
+        let .Some(span) = issues[i].span else { continue }
+        if !tags.is_empty() && indent_template_anchor(plan.sql, tags, span) is .Some(anchor) {
+            issues[i].span = .Some(anchor)
+            if anchor.start < span.start && issues[i].autofix is .Some(fix) && fix.edits[0].replacement.is_empty() {
+                issues[i].message = "Expected no indent."
+            }
+            continue
+        }
+        if span.start != span.end && !lt_newline(plan.sql[span.start..span.end]) { continue }
+        while token < plan.t.len() && plan.t[token].start < span.end { token += 1 }
+        if span.start == span.end {
+            let end = if token < plan.t.len() && plan.t[token].start == span.start {
+                indent_token_end(plan.sql, plan.t, token, plan.dialect)
+            } else { comments.lookup(span.start) ?? span.end }
+            if !tags.is_empty() && token < plan.t.len() && plan.t[token].kind == "word" &&
+                plan.sql[span.start..end].contains("{{") {
+                end = indent_template_word_end(plan, tags, span.start, end)
+            }
+            issues[i].span = .Some(Span { start: span.start, end })
+        } else if token < plan.t.len() && plan.points[token].mode == .Join {
+            let end = span.start
+            if token > 0 && (plan.t[token - 1].upper is "FROM" | ",") {
+                end = lt_skip_inline(plan.sql, span.start)
+                if end == span.start { end += if plan.sql.byte(end) == '\r' { 2 } else { 1 } }
+            }
+            issues[i].span = .Some(Span { start: span.start, end })
+        }
+    }
+}
+
+// A closing break can itself be deferred by a following clause. Attach
+// every dependent margin to the visible break that exposes the chain.
+priv fn indent_source_trigger(plan: IndentLayout, first: u64) -> u64 {
+    let trigger = first
+    for _ in 0..64 {
+        let .Some(source) = plan.source.lookup(trigger) else { break }
+        if source.visible || source.trigger == trigger { break }
+        trigger = source.trigger
+    }
+    trigger
+}
+
+priv fn indent_emit(doc: LintInput, plan: IndentLayout, tags: [IndentTag], batches: [(u64, u64)],
+                    mut issues: Vec<Issue>) {
+    let budget = MAX_SOURCE_BYTES - std.num.min(MAX_SOURCE_BYTES, doc.sql.len())
+    let changes = IndentChanges { budget, source_budget: budget }
+    let prior = issues.len()
+    for control in plan.controls {
+        indent_add_edit(plan, mut changes, control.range, control.level, 0, control.mode, control.source)
+    }
+    for i in 0..plan.t.len() {
+        let point = plan.points[i]
+        let at = plan.t[i].start
+        if point.mode == .Skip || (point.mode == .Keep && i > 0 && !indent_broken(plan, i)) { continue }
+        let start = if point.mode == .Keep || i == 0 { point.row } else { plan.t[i - 1].end }
+        if point.mode == .Split { start += lt_nonspace_end(plan.sql[start..at]) }
+        let span = Span { start, end: at }
+        let offset = indent_offset(plan, i)
+        let source = plan.source.lookup(i)
+        let level = point.level
+        // An ignored outer break cannot supply the final margin.
+        // Keep a visible child correction on its own source line.
+        if point.mode == .Keep && point.predicate && source is .Some(before) && before.visible &&
+            before.trigger != i && before.trigger < plan.t.len() {
+            let trigger = plan.control_anchors.lookup(before.trigger) ?? plan.t[before.trigger].start
+            if lint_noqa_suppressed(doc.template_regions.primary, trigger, "LINT_LT_002") ||
+                lint_region_suppressed(doc.template_regions, trigger, "LINT_LT_002") { level = before.level }
+        }
+        indent_add_edit(plan, mut changes, span, level, offset, point.mode, source)
+    }
+    let comments: Map<u64, u64> = []
+    if !plan.opts.ignore_comment_lines {
+        let ranges: Vec<Span> = []
+        if doc.template_regions.track {
+            for entry in doc.template_regions.comments {
+                if !entry.protected { ranges.push(entry.range) }
+            }
+        } else if !indent_marker(doc.sql) && lt_comment_markers(doc.sql) {
+            for token in lint_source_tokens(doc.sql, doc.dialect) {
+                if token.kind == "comment" && !token.text.starts_with("/*+") &&
+                    !lex_mysql_marker(token.text, 0, plan.dialect) { ranges.push(token.span()) }
+            }
+        }
+        if !ranges.is_empty() { indent_comment_edits(plan, ranges, mut changes, mut comments) }
+    }
+    let index: u64 = 0
+    let token: u64 = 0
+    if !doc.template_regions.masks.is_empty() {
+        changes.edits.retain { edit => !lint_region_suppressed(doc.template_regions, edit.span.start, "LINT_LT_002") }
+    }
+    let patches = indent_collapse(move changes.edits)
+    let dependent = move changes.dependent
+    // SQLFluff reports removal of an initial document margin once.
+    // Its later zero-margin lines still move with it. Keep nonzero
+    // indentation and forced breaks as separate diagnostics.
+    let initial = if tags.is_empty() && !patches.is_empty() && patches[0].span.start == 0 &&
+        patches[0].replacement.is_empty() { patches[0].span.end } else { 0 }
+    for edit in move patches {
+        let span = edit.span
+        if initial > 0 && span.start > 0 && edit.replacement.is_empty() {
+            if changes.patches.remove(span.end) is .Some(final) {
+                for item in move final { dependent.push(LtDependent { trigger: initial, edit: move item }) }
+            } else { dependent.push(LtDependent { trigger: initial, edit: move edit }) }
+            continue
+        }
+        while index + 1 < doc.spans.len() {
+            let start = if batches.is_empty() { doc.spans[index + 1].start } else { plan.t[batches[index + 1].0].start }
+            if start > span.end { break }
+            index += 1
+        }
+        while token < plan.t.len() && plan.t[token].start < span.end { token += 1 }
+        let message = indent_message(doc.sql, edit, plan.t, token, doc.dialect)
+        let patch = if changes.patches.remove(span.end) is .Some(final) { move final } else {
+            let single: Vec<IssuePatchEdit> = [move edit]
+            move single
+        }
+        issues.push(indent_issue(index, .Some(span), move patch, message))
+    }
+    // Comments are scanned after SQL. When both move with an earlier
+    // break, attach their edits in source order.
+    if dependent.len() > 1 {
+        dependent.sort_by { a, b => a.edit.span.start.cmp(b.edit.span.start) }
+    }
+    // Attachment uses the end of the original gap as the trigger key.
+    lt_attach_dependents(doc, prior, move dependent, mut issues, doc.template_regions.track)
+    indent_report_ranges(plan, tags, comments, prior, mut issues)
+}
+
+priv fn indent_comment_edits(plan: IndentLayout, ranges: [Span], mut changes: IndentChanges,
+                             mut comments: Map<u64, u64>) {
+    let sql = plan.sql
+    // SQLFluff compares comment margins by character count. Measure
+    // every space and tab as one character of the configured indent.
+    let step: u64 = if plan.opts.tabs { plan.opts.tab_size } else { 1 }
+    let next: u64 = 0
+    let previous: Option<u64> = .None
+    let prior: Option<IndentSource> = .None
+    let control: u64 = 0
+    let when_on_line = false
+    for token in ranges {
+        while next < plan.t.len() && plan.t[next].start < token.start {
+            if next == 0 || indent_broken(plan, next) {
+                when_on_line = false
+                prior = plan.source.lookup(next)
+                if prior is .Some(source) && !source.visible { prior = .None }
+                let level = plan.points[next].level
+                // A statement moving off its control line also moves
+                // comments that used to align to the outer margin.
+                if !plan.controls.is_empty() && plan.points[next].mode == .Split && prior.is_none() && level > 0 {
+                    prior = .Some(IndentSource { level: level - 1, trigger: next })
+                }
+                previous = .Some(level * plan.opts.unit)
+            } else if plan.points[next].mode == .Split {
+                if prior is .None && previous is .Some(width) {
+                    prior = .Some(IndentSource { level: width / plan.opts.unit, trigger: next })
+                }
+                previous = .Some(plan.points[next].level * plan.opts.unit)
+            }
+            if plan.t[next].word("WHEN") { when_on_line = true }
+            next += 1
+        }
+        while control < plan.controls.len() && plan.controls[control].range.end < token.start {
+            if next == 0 || plan.t[next - 1].end <= plan.controls[control].range.end {
+                previous = .Some(plan.controls[control].level * plan.opts.unit)
+                prior = .None
+            }
+            control += 1
+        }
+        let start = lt_line_start(sql, token.start, 0)
+        let standalone = lt_whitespace(sql[start..token.start])
+        if !standalone && !lt_newline(sql[token.start..token.end]) { continue }
+        // A comment before an opening or closing tag aligns with the
+        // control. The first SQL operand can be a whole block deeper.
+        let marker = control < plan.controls.len() &&
+            (next == plan.t.len() || plan.controls[control].range.end < plan.t[next].start)
+        let level: u64 = if marker { plan.controls[control].level }
+            else if next < plan.t.len() { plan.points[next].level } else { 0 }
+        let actual = (token.start - start) * step
+        // The source pass can align a comment to the previous line
+        // before a hanging operand returns to the outer margin.
+        let original: Option<IndentSource> = if marker { .None } else { plan.source.lookup(next) }
+        if original is .Some(source) && !source.visible { original = .None }
+        let following = original
+        if original is .Some(source) && source.level > level &&
+            previous == .Some(source.level * plan.opts.unit) { level = source.level }
+        // WHEN and THEN can move on separate passes. A comment already
+        // following the first indent moves with the operand. Other
+        // margins can stop at the intermediate keyword indentation.
+        let result = next > 0 && (plan.t[next - 1].upper is "THEN" | "ELSE") &&
+            following is .Some(source) && source.level < level
+        let staggered = result && following is .Some(source) && (source.level + 1 < level ||
+            (!when_on_line && source.level == plan.points[next - 1].level))
+        let keyword = if staggered { plan.points[next - 1].level } else { level }
+        let deferred = staggered && following is .Some(source) && source.level + 2 < level
+        if standalone && staggered && prior is .Some(source) && following is .Some(after) {
+            let aligned = source.level * plan.opts.unit == actual && source.level + 1 >= after.level
+            if deferred == aligned { level = keyword }
+        }
+        // A comment can stay aligned to either adjacent line. The
+        // preceding physical line can have a different margin before
+        // reflow, especially when a new break appears on that line.
+        if standalone {
+            let keep = previous == .Some(actual)
+            if prior is .Some(before) {
+                // A newly split clause can happen to match an unindented
+                // comment. Its original line still requires the comment
+                // to move with the following operand in this pass.
+                if before.level * plan.opts.unit == actual {
+                    original = .Some(IndentSource { level: before.level, trigger: before.trigger, visible: false })
+                } else if level * plan.opts.unit > actual { keep = false }
+            } else if keep { original = .None }
+            indent_add_edit(plan, mut changes, Span { start, end: token.start }, level, 0, .Keep, original, keep)
+            if start == token.start {
+                comments.insert(start, std.bytes.find_byte2(sql, start, token.end, '\r', '\n'))
+            }
+            if !keep { previous = .Some(level * plan.opts.unit) }
+            if !(original is .Some(source) && !source.visible) { prior = original }
+        }
+        // Extra spacing in block comment text survives reflow. A line
+        // moved right on the first pass keeps that wider margin even
+        // if the opening comment moves back with its containing clause.
+        let inner = if following is .Some(source) { std.num.max(level, source.level) } else { level }
+        let line = token.start
+        while line < token.end {
+            line = std.bytes.find_byte(sql, line, token.end, '\n') + 1
+            if line >= token.end { break }
+            let at = lt_skip_inline(sql, line)
+            if at >= token.end || sql.byte(at) == '\n' || sql.byte(at) == '\r' { continue }
+            let width = (at - line) * step
+            let above: Option<u64> = if prior is .Some(source) { .Some(source.level * plan.opts.unit) } else { previous }
+            if result && following is .Some(source) {
+                let target = if !standalone && (above == .Some(width)) == deferred { keyword } else { inner }
+                let visible = above != .Some(width) && width < source.level * plan.opts.unit
+                let origin = IndentSource { level: source.level, trigger: source.trigger, visible }
+                if width <= target * plan.opts.unit {
+                    indent_add_edit(plan, mut changes, Span { start: line, end: at }, target, 0, .Keep, .Some(origin))
+                    if line == at { comments.insert(at, std.bytes.find_byte2(sql, at, token.end, '\r', '\n')) }
+                    previous = .Some(target * plan.opts.unit)
+                } else { previous = .Some(width) }
+            } else if width <= inner * plan.opts.unit && above == .Some(width) && previous != .Some(width) &&
+                prior is .Some(source) && !plan.controls.is_empty() {
+                let dependent = IndentSource { level: source.level, trigger: source.trigger, visible: false }
+                indent_add_edit(plan, mut changes, Span { start: line, end: at }, inner, 0, .Keep, .Some(dependent))
+                previous = .Some(inner * plan.opts.unit)
+            } else if width <= inner * plan.opts.unit && above != .Some(width) {
+                indent_add_edit(plan, mut changes, Span { start: line, end: at }, inner, 0, .Keep)
+                if line == at { comments.insert(at, std.bytes.find_byte2(sql, at, token.end, '\r', '\n')) }
+                previous = .Some(inner * plan.opts.unit)
+            } else { previous = .Some(width) }
+            prior = .None
+        }
+    }
+}
+
+// PostgreSQL has a specialized visitor for hanging expressions and
+// named arguments. Its line-local state cannot represent a second query
+// scope or a list of relations within the same statement.
+priv fn indent_pg_scope(plan: IndentLayout) -> bool {
+    if !plan.t[0].word("SELECT") { return true }
+    let relations = false
+    let predicate = false
+    let vertical = plan.t.len() > 1 && indent_broken(plan, 1)
+    let call = false
+    for i in 1..plan.t.len() {
+        let t = plan.t[i]
+        // The line visitor cannot distinguish a standalone comment
+        // from a continuation or a break inside a block comment.
+        if indent_broken(plan, i) && !lt_whitespace(plan.sql[plan.t[i - 1].end..t.start]) { return true }
+        if t.depth == 0 && lt_target_boundary(t) { predicate = t.upper is "WHERE" | "HAVING" }
+        if t.depth == 0 && (t.upper is "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING") &&
+            indent_broken(plan, i) && plan.points[i].row < t.start { return true }
+        // The line visitor recognizes a leading AND or OR. A break
+        // after an operator or before IN needs the full operand range.
+        if predicate && t.depth == 0 && indent_broken(plan, i) &&
+            !(t.upper is "WHERE" | "HAVING" | "AND" | "OR") &&
+            !(plan.t[i - 1].upper is "WHERE" | "HAVING") { return true }
+        // Newline-separated PostgreSQL strings form one expression.
+        // Its continuation can open the projection before either token.
+        if t.kind == "string" && plan.t[i - 1].kind == "string" && indent_broken(plan, i) { return true }
+        if (t.kind is "string" | "quoted") && lt_newline(t.text) { return true }
+        if i > 1 && t.depth == 0 && indent_broken(plan, i) && indent_implicit_alias(plan, i, relations) {
+            return true
+        }
+        match t.upper {
+            "LATERAL" | "WITH" | "\\" => return true,
+            // The modifier is part of the SELECT header. Only its
+            // following target can open the projection's indent.
+            "DISTINCT" | "ALL" if plan.t[i - 1].word("SELECT") => return true,
+            // A bracketed predicate can pass an indent between
+            // siblings on a line. Its closing bracket releases it.
+            "(" | "[" | "{" if (t.text != "(" || predicate) && plan.points[i].close > i &&
+                plan.points[i].row != plan.points[plan.points[i].close].row => return true,
+            // A wrapped call can pass its argument margin to an
+            // alias or close it before FROM, even in a set operand.
+            "(" if t.depth == 0 && plan.t[i - 1].ident() &&
+                !(plan.t[i - 1].upper is "SELECT" | "OVER" | "FROM" | "IN") && plan.points[i].close > i &&
+                plan.points[i].row != plan.points[plan.points[i].close].row => {
+                if relations { return true }
+                call = true
+            },
+            "CASE" if t.depth > 0 && (plan.t[i - 1].upper is ":" | "VALUE") => return true,
+            "UESCAPE" if plan.points[i].mode == .Skip => return true,
+            "JOIN" => return true,
+            "OVER" if i + 1 < plan.t.len() && (plan.t[i - 1].upper is ")" | "NULLS") => {
+                let after = indent_after(plan, i + 1, plan.t.len())
+                if indent_broken(plan, i) || (after < plan.t.len() && indent_broken(plan, after)) ||
+                    (after > i + 2 && indent_broken(plan, i + 2)) || indent_window_tail(plan, i, after) { return true }
+            },
+            "SELECT" | "VALUES" if plan.t[i - 1].text == "(" || (t.depth == 0 && !indent_broken(plan, i)) => return true,
+            "FROM" if t.depth == 0 => relations = true,
+            "," if t.depth == 0 && relations => return true,
+            "," if t.depth == 0 && i + 1 < plan.t.len() && plan.points[i + 1].row == plan.t[i + 1].start =>
+                vertical = true,
+            "WHERE" | "HAVING" | "GROUP" | "ORDER" if t.depth == 0 && !indent_broken(plan, i) => return true,
+            "WHERE" | "GROUP" | "ORDER" | "LIMIT" | ";" if t.depth == 0 => relations = false,
+            // A hanging assignment has a separate margin in the
+            // specialized visitor. Inline arrows stay in their lists.
+            "=>" if indent_broken(plan, i) => { vertical = false; call = false },
+            "UNION" | "EXCEPT" | "INTERSECT" | "PARTITION" | "=>" => vertical = false,
+            "AS" if t.depth == 0 && (indent_broken(plan, i) ||
+                (i + 1 < plan.t.len() && indent_broken(plan, i + 1))) => return true,
+            _ => (),
+        }
+    }
+    vertical || call
+}
+
+priv fn indent_reflow(doc: LintInput, options: IndentOptions, mut issues: Vec<Issue>) -> bool {
+    if doc.dialect == "generic" || (!doc.template_regions.track && lex_has_executable(doc.sql, doc.dialect)) {
+        return false
+    }
+    if indent_marker(doc.sql) { return indent_template_reflow(doc, options, mut issues) }
+    if doc.tokenizer_fallback || doc.tokens.is_empty() { return false }
+    // A tag-free source can still run through Jinja. Its only change
+    // is the optional final newline, so ordinary source spans and
+    // comment suppression are authoritative.
+    if doc.is_templated && !(doc.rendered_sql is .Some(sql) &&
+        doc.sql.starts_with(sql) && doc.sql[sql.len()..].trim_view().is_empty()) { return false }
+    if !doc.sql.contains("\n") && !lt_inline(doc.sql.byte(0)) { return true }
+    // MySQL client batches with a custom terminator can contain several
+    // statements sharing one source range. Only use document reflow when
+    // they resolve to distinct ordered token ranges. Repeated sources
+    // still need the statement visitor and its separate local reports.
+    let batches: Vec<(u64, u64)> = []
+    for i in 1..doc.spans.len() {
+        if doc.spans[i].start >= doc.spans[i - 1].end { continue }
+        if !(doc.dialect is "mysql" | "mariadb") || !(doc.tokens.any { t => t.kind == "batch" }) { return false }
+        batches = lint_query_ranges(doc)
+        let last: u64 = 0
+        for pair in batches {
+            if pair.0 >= pair.1 || pair.0 < last { return false }
+            last = pair.1
+        }
+        break
+    }
+    if doc.dialect == "mssql" && !doc.statement_local_positions && !doc.spans.is_empty() {
+        let end = doc.spans[doc.spans.len() - 1].end
+        // Inline GO after a semicolon stays a word in the source stream.
+        // It can only be a separator here, outside all parsed statements.
+        // Any SQL in the tail still requires statement-level recovery.
+        for i in 0..doc.tokens.len() {
+            let token = doc.tokens[i]
+            if token.start < end || token.upper == ";" || lt_batch_delimiter(doc.sql, token, doc.dialect) { continue }
+            if token.word("GO") && token.depth == 0 && i > 0 && doc.tokens[i - 1].upper is ";" | "GO" { continue }
+            return false
+        }
+    }
+    let plan = IndentLayout { sql: doc.sql, dialect: doc.dialect, t: doc.tokens.view_of(),
+        opts: options, comments: doc.template_regions.comments.view_of(), newline: lt_line_ending(doc.sql) }
+    if !indent_prepare(mut plan) { return false }
+    if doc.dialect == "postgres" && options.implicit is .Forbid && !indent_pg_scope(plan) { return false }
+    indent_script(mut plan)
+    if !plan.valid { return false }
+    indent_emit(doc, plan, [], batches, mut issues)
+    true
+}

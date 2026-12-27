@@ -1,0 +1,57 @@
+namespace flowscope
+
+// An inline flow belongs to a streaming table. CREATE FLOW uses the
+// same CDC or append clauses but supplies its own target with INTO.
+priv fn indent_flow(mut plan: IndentLayout, first: u64, end: u64, base: u64, inline: bool) {
+    if first >= end { return }
+    let cdc = plan.t[first].upper is "AUTO" | "APPLY"
+    let query = if cdc { end } else { indent_next_word(plan, first, end, ["SELECT", "WITH", "VALUES"]) }
+    // A query may hang beside BY NAME. Its projection has an
+    // independent margin, even when the first column is on a new line.
+    let stop = std.num.min(end, query + 1)
+    let level = if inline { indent_operand(mut plan, first, stop, base, false, false) } else { base }
+    let from = if cdc { indent_next_word(plan, first, end, ["FROM"]) } else { query }
+    let into = if inline { from } else { indent_next_word(plan, first, from, ["INTO"]) }
+    if into < from {
+        let target = into + 1
+        if target + 1 < from && plan.t[target].word("ONCE") && !plan.t[target + 1].word("BY") { target += 1 }
+        let last = if cdc { from } else { indent_next_word(plan, target, from, ["BY"]) }
+        indent_levels(mut plan, first, target, level)
+        indent_options_body(mut plan, target, last, level)
+        indent_expr(mut plan, last, from, level, 0)
+    } else { indent_expr(mut plan, first, from, level, 0) }
+    if !cdc {
+        indent_query(mut plan, query, end, level, 0)
+        return
+    }
+    let keys = indent_next_word(plan, from, end, ["KEYS"])
+    indent_query(mut plan, from, keys, level, 0)
+    if keys == end { return }
+    plan.points[keys].level = level
+    let after = if keys + 1 < end { indent_after(plan, keys + 1, end) } else { end }
+    indent_options_body(mut plan, keys + 1, after, level)
+    // APPLY AS DELETE and APPLY AS TRUNCATE introduce CDC conditions.
+    let tail = indent_next_word(plan, after, end, ["APPLY", "SEQUENCE"])
+    indent_query(mut plan, after, tail, level, 0)
+    indent_expr(mut plan, tail, end, level, 0)
+}
+
+// On Databricks only the FOREIGN KEY alternative of a named table
+// constraint groups its definition under the constraint name.
+priv fn indent_foreign_keys(mut plan: IndentLayout, open: u64, end: u64) {
+    if open >= end || plan.t[open].text != "(" { return }
+    let close = plan.points[open].close
+    let first = open + 1
+    while first < close {
+        let last = first
+        while last < close && plan.t[last].text != "," { last = indent_after(plan, last, close) }
+        if plan.t[first].word("CONSTRAINT") {
+            let key = indent_next_word(plan, first + 1, last, ["FOREIGN", "PRIMARY", "CHECK"])
+            if key + 1 < last && plan.t[key].word("FOREIGN") && plan.t[key + 1].word("KEY") {
+                let level = plan.points[first].level
+                indent_options_body(mut plan, key, last, level)
+            }
+        }
+        first = last + 1
+    }
+}

@@ -2,6 +2,43 @@ namespace flowscope
 
 priv fn val_fetch_cursor(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if val_in_family(p, "mssql") {
+        val_mssql_fetch(mut p)?
+        return
+    }
+    if p.dialect == "oracle" {
+        val_name(mut p)?
+        val_oracle_into(mut p)?
+        if val_take(mut p, "LIMIT") { val_expr(mut p)? }
+        return
+    }
+    if dialect_family(p.dialect) is "mysql" | "snowflake" {
+        if p.dialect == "mariadb" && val_pair(mut p, "GROUP", "NEXT") { val_need(mut p, "ROW")?; return }
+        if p.dialect is "mysql" | "mariadb" {
+            if val_matches(p, "NEXT") && (p.dialect == "mysql" || val_next_is(p, "FROM")) {
+                p.i += 1
+                val_need(mut p, "FROM")?
+            } else { let _ = val_take(mut p, "FROM") }
+            val_mysql_label(mut p)?
+            val_need(mut p, "INTO")?
+            loop {
+                // SQLFluff also permits session variables as FETCH targets.
+                if p.lint_extensions && val_key(p).starts_with("@") { val_mysql_user_variable(mut p)? }
+                else { val_mysql_label(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+            return
+        }
+        if p.dialect != "snowflake" {
+            let _ = val_take(mut p, "NEXT")
+            let _ = val_take(mut p, "FROM")
+        }
+        val_ident(mut p)?
+        val_need(mut p, "INTO")?
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        return
+    }
     match val_key(p) {
         "NEXT" | "PRIOR" | "FIRST" | "LAST" | "ALL" => p.i += 1,
         "FORWARD" | "BACKWARD" => {
@@ -22,12 +59,27 @@ priv fn val_fetch_cursor(mut p: ValParser) fails { ValError } {
 
 priv fn val_pragma(mut p: ValParser) fails { ValError } {
     p.i += 1
-    val_name(mut p)?
-    let parens = val_take(mut p, "(")
-    if parens || val_take(mut p, "=") {
-        val_utility_value(mut p, true)?
-        if parens { val_need(mut p, ")")? }
+    if p.dialect == "sqlite" { val_sqlite_name(mut p)? }
+    else { val_name(mut p)? }
+    if p.dialect == "duckdb" && val_matches(p, "(") {
+        val_arguments(mut p)?
+        return
     }
+    let parens = val_take(mut p, "(")
+    if !parens && !val_take(mut p, "=") && !(p.dialect == "sqlite" && val_take(mut p, "==")) { return }
+    if p.dialect is "sqlite" | "generic" | "duckdb" {
+        if val_take(mut p, "+") || val_take(mut p, "-") {
+            if !val_kind(p, "number") { fail val_expected(p, "number") }
+            p.i += 1
+        } else if p.dialect == "sqlite" && val_kind(p, "word") {
+            // These three reserved words are explicit nmnum alternatives.
+            if val_key(p) is "ON" | "DELETE" | "DEFAULT" { p.i += 1 }
+            else { val_sqlite_ident(mut p)? }
+        } else if val_kind(p, "word") || val_kind(p, "quoted") || val_kind(p, "number") {
+            p.i += 1
+        } else { val_utility_value(mut p, true)? }
+    } else { val_utility_value(mut p, true)? }
+    if parens { val_need(mut p, ")")? }
 }
 
 // FETCH counts and sequence options accept numbers and parameters. PRAGMA
@@ -39,7 +91,10 @@ priv fn val_utility_value(mut p: ValParser, strings: bool) fails { ValError } {
         (val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"")))
     let dollar = val_kind(p, "string") && val_key(p).starts_with("$") &&
         (p.dialect == "sqlite" || lex_dollar(p.t[p.i].text, 0, true).end == 0)
-    let parameter = val_question_param(p) || val_key(p) == ":" || val_key(p) == "@" || dollar
+    // SQLite lexes the complete name and optional Tcl suffix as one token.
+    let named = p.dialect == "sqlite" && val_kind(p, "string") &&
+        (val_key(p).starts_with(":") || val_key(p).starts_with("@") || val_key(p).starts_with("#"))
+    let parameter = val_question_param(p) || val_matches(p, ":") || val_matches(p, "@") || dollar || named
     val_value(mut p)?
     if number || plain || parameter { return }
     p.i -= 1
@@ -49,16 +104,31 @@ priv fn val_utility_value(mut p: ValParser, strings: bool) fails { ValError } {
 // A bare RETURN or RAISE still probes for an expression, sharing the
 // recursion budget. An ordinary failure leaves the delimiter untouched.
 priv fn val_return_or_raise(mut p: ValParser) fails { ValError } {
-    let raise = val_key(p) == "RAISE"
+    let raise = val_matches(p, "RAISE")
     p.i += 1
+    // A parenthesized SELECT is RETURN's scalar result, even where it
+    // could otherwise start the next statement in the batch.
+    let tsql = val_in_family(p, "mssql")
+    if tsql {
+        if (val_key(p) is "END" | "ELSE" | ";" | "") || val_mssql_statement_start(p, .Return) { return }
+    }
     if raise && val_pair(mut p, "USING", "MESSAGE") {
         val_need(mut p, "=")?
-        val_expr(mut p)?
+        val_script_expr(mut p)?
+        return
+    }
+    if p.dialect == "bigquery" { return }
+    // PL/pgSQL message levels introduce a separate format string. In
+    // SQL statement context the level cannot start a typed literal.
+    if raise && val_in_family(p, "postgres") &&
+        (val_key(p) is "DEBUG" | "LOG" | "INFO" | "NOTICE" | "WARNING" | "EXCEPTION") {
+        p.i += 1
         return
     }
     let start = p.i
     let level = p.level
-    if (try val_expr(mut p)) is .Err(e) {
+    let parsed = if tsql && !raise { try val_mssql_command_value(mut p) } else { try val_expr(mut p) }
+    if parsed is .Err(e) {
         if e.text == "recursion limit exceeded" { fail e }
         p.i = start
         p.level = level
@@ -68,12 +138,22 @@ priv fn val_return_or_raise(mut p: ValParser) fails { ValError } {
 priv fn val_raiserror(mut p: ValParser) fails { ValError } {
     p.i += 1
     val_need(mut p, "(")?
-    val_expr(mut p)?
-    val_need(mut p, ",")?
-    val_expr(mut p)?
-    val_need(mut p, ",")?
-    val_expr(mut p)?
-    if val_take(mut p, ",") { val_expr_list(mut p)? }
+    if val_in_family(p, "mssql") && !p.lint_extensions {
+        if val_kind(p, "string") { val_mssql_literal_string(mut p, "a message string")? }
+        else { val_mssql_integer_arg(mut p, true)? }
+        val_need(mut p, ",")?
+        val_mssql_integer_arg(mut p, true)?
+        val_need(mut p, ",")?
+        val_mssql_integer_arg(mut p, true)?
+        while val_take(mut p, ",") { val_mssql_constant(mut p)? }
+    } else {
+        val_expr(mut p)?
+        val_need(mut p, ",")?
+        val_expr(mut p)?
+        val_need(mut p, ",")?
+        val_expr(mut p)?
+        if val_take(mut p, ",") { val_expr_list(mut p)? }
+    }
     val_need(mut p, ")")?
     if val_take(mut p, "WITH") {
         loop {

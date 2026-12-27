@@ -1,0 +1,87 @@
+namespace flowscope
+
+test "Spark ANALYZE resolves a table or namespace before validating statistics options" {
+    for dialect in ["databricks", "sparksql"] {
+        check_utility("ANALYZE TABLE catalog.db.t COMPUTE STATISTICS NOSCAN", dialect)?
+        check_utility("ANALYZE TABLE IDENTIFIER(:target) COMPUTE STATISTICS FOR ALL COLUMNS", dialect)?
+        check_utility("ANALYZE TABLE IDENTIFIER('db.' || :tab) PARTITION (k=1) COMPUTE STATISTICS", dialect)?
+        check_utility("ANALYZE TABLES FROM IDENTIFIER(:ns) COMPUTE STATISTICS NOSCAN", dialect)?
+        check_val_error("ANALYZE TABLE IDENTIFIER() COMPUTE STATISTICS", dialect, "an expression, found: )")
+        check_val_error("ANALYZE TABLES IN IDENTIFIER('s','t') COMPUTE STATISTICS", dialect, "), found: ,")
+        check_val_error("ANALYZE TABLE IDENTIFIER(:t) COMPUTE", dialect, "STATISTICS, found: EOF")
+    }
+    check_utility("ANALYZE TABLE t PARTITION (ds=DATE '2025-01-01', region) COMPUTE STATISTICS FOR COLUMNS IDENTIFIER('x'), y", "sparksql")?
+    check_val_error("ANALYZE t", "sparksql", "TABLE, found: t")
+    check_val_error("ANALYZE TABLE db.t", "sparksql", "COMPUTE, found: EOF")
+    check_val_error("ANALYZE TABLE t COMPUTE STATISTICS FOR COLUMNS", "sparksql", "identifier, found: EOF")
+    check_val_error("ANALYZE TABLE t COMPUTE STATISTICS FOR COLUMNS IDENTIFIER(:x)", "sparksql", "a literal identifier")
+    check_val_error("ANALYZE TABLE t COMPUTE STATISTICS FOR ALL COLUMNS NOSCAN", "sparksql", "end of statement, found: NOSCAN")
+    check_val_error("ANALYZE TABLE t PARTITION (x=1, IDENTIFIER('X')=2) COMPUTE STATISTICS", "sparksql", "Duplicate partition key")
+}
+
+test "Spark DESCRIBE and SHOW validate JSON scope and partition values" {
+    for sql in [
+        "DESC NAMESPACE EXTENDED sales.prod", "DESCRIBE PROCEDURE IDENTIFIER(:p)",
+        "DESC FUNCTION EXTENDED +", "DESC FUNCTION '='", "DESC FUNCTION =", "DESC FUNCTION >>>",
+        "DESC QUERY", "DESC QUERY TABLE", "DESCRIBE TABLE",
+        "DESC FORMATTED IDENTIFIER(:tab) AS JSON", "DESC t IDENTIFIER('c').field",
+        "DESC TABLE EXTENDED t PARTITION (d=TIMESTAMP '2024-01-01 00:00:00') AS JSON",
+        "SHOW TABLES IN ns LIKE 's*' AS JSON", "SHOW TABLE EXTENDED FROM ns LIKE '*' AS JSON",
+        "SHOW PARTITIONS sales PARTITION (year=2024, region='US') AS JSON",
+        "SHOW CURRENT NAMESPACE", "SHOW CURRENT SCHEMA", "SHOW CURRENT DATABASE",
+        "SHOW NAMESPACES FROM catalog LIKE 't*'", "SHOW PROCEDURES IN ns",
+        "SHOW SYSTEM FUNCTIONS IN ns LIKE 'fun*'", "SHOW FUNCTIONS LIKE ns.fun",
+        "SHOW CATALOGS LIKE 'd*'", "SHOW COLLATIONS 'UTF8_*'",
+    ] { check_utility(sql, "sparksql")? }
+    check_val_error("DESC t AS JSON", "sparksql", "end of statement, found: AS")
+    check_val_error("DESC EXTENDED t c AS JSON", "sparksql", "end of statement, found: AS")
+    check_val_error("DESC t PARTITION (ds=1) c", "sparksql", "end of partition description")
+    check_val_error("DESC t PARTITION (ds=1, k)", "sparksql", "=, found: )")
+    check_val_error("DESC t PARTITION (ds=:day)", "sparksql", "partition literal")
+    check_val_error("DESC t IDENTIFIER('p.q')", "sparksql", "a single identifier")
+    check_val_error("DESC FUNCTION >> >", "sparksql", "end of statement, found: >")
+    check_val_error("DESCRIBE FROM src INSERT INTO dst SELECT *", "sparksql", "a SELECT query, found: INSERT")
+    check_val_error("SHOW PARTITIONS t PARTITION (k=1,`K`=2)", "sparksql", "Duplicate partition key")
+    check_val_error("SHOW TABLE EXTENDED LIKE 'a' PARTITION(k=1) AS JSON", "sparksql", "end of statement, found: AS")
+    check_val_error("SHOW CURRENT CATALOG", "sparksql", "namespace type")
+    check_val_error("SHOW SYSTEM FUNCTIONS IN db LIKE db.f", "sparksql", "string literal")
+    check_val_error("SHOW TBLPROPERTIES t (k, v)", "sparksql", "), found: ,")
+}
+
+test "Spark EXPLAIN delegates to full statements and keeps syntax errors" {
+    for dialect in ["sparksql", "databricks"] {
+        check_utility("EXPLAIN COST SELECT 1; EXPLAIN EXTENDED INSERT INTO t VALUES(1)", dialect)?
+        check_utility("EXPLAIN FORMATTED DESC TABLE t; EXPLAIN CODEGEN SELECT x FROM t", dialect)?
+        check_utility("EXPLAIN EXPLAIN SELECT 1", dialect)?
+        check_val_error("EXPLAIN t", dialect, "an SQL statement, found: t")
+        check_val_error("EXPLAIN COST", dialect, "an SQL statement, found: EOF")
+        check_val_error("EXPLAIN EXTENDED SELECT 1 +", dialect, "an expression, found: EOF")
+    }
+    check_val_error("EXPLAIN ANALYZE SELECT 1", "sparksql", "TABLE, found: SELECT")
+    check_val_error("EXPLAIN LOGICAL SELECT 1", "sparksql", "an SQL statement, found: LOGICAL")
+}
+
+test "Spark COMMENT validates single qualified columns and table column lists" {
+    check_utility("COMMENT ON NAMESPACE IDENTIFIER(:ns) IS 'metadata'; COMMENT ON TABLE IDENTIFIER(:t) IS NULL", "sparksql")?
+    check_utility("COMMENT ON COLUMN IDENTIFIER('t.c') IS 'description'; COMMENT ON COLUMN t.IDENTIFIER('c') IS NULL", "sparksql")?
+    check_utility("COMMENT ON TABLE IDENTIFIER(:t) COLUMN (id IS 'identifier', payload.x IS NULL)", "sparksql")?
+    check_val_error("COMMENT ON COLUMN x IS NULL", "sparksql", "a qualified column")
+    check_val_error("COMMENT ON COLUMN `t.x` IS 'x'", "sparksql", "a qualified column")
+    check_val_error("COMMENT ON TABLE t COLUMN ()", "sparksql", "identifier, found: )")
+    check_val_error("COMMENT ON TABLE t COLUMN (x IS 'a', y)", "sparksql", "IS, found: )")
+    check_val_error("COMMENT ON VIEW t IS NULL", "sparksql", "comment object_type")
+}
+
+test "Spark refresh paths stop at separators and identifier targets stay bound" {
+    check_utility("REFRESH /; REFRESH /a///b; REFRESH a\\b; REFRESH path-with-dashes; REFRESH TABLE; REFRESH FUNCTION", "sparksql")?
+    check_utility("REFRESH TABLE IDENTIFIER(:t); REFRESH FUNCTION IDENTIFIER('fn'); REFRESH 's3://bucket/dir name/'", "sparksql")?
+    check_utility("CACHE TABLE db.t; CACHE TABLE `db.t` AS SELECT 1; UNCACHE TABLE IF EXISTS IDENTIFIER(:t)", "sparksql")?
+    check_utility("TRUNCATE TABLE IDENTIFIER(:t) PARTITION (x=1); TRUNCATE TABLE t PARTITION (x=1, y)", "sparksql")?
+    check_val_error("REFRESH x y", "sparksql", "end of statement, found: y")
+    check_val_error("REFRESH", "sparksql", "resource path, found: EOF")
+    check_val_error("TRUNCATE t", "sparksql", "TABLE, found: t")
+    check_val_error("CACHE TABLE db.t AS SELECT 1", "sparksql", "unqualified CACHE TABLE")
+    check_val_error("CACHE TABLE IDENTIFIER('db.t') SELECT 1", "sparksql", "unqualified CACHE TABLE")
+    check_val_error("CACHE TABLE t AS FROM src INSERT INTO dst SELECT *", "sparksql", "a SELECT query, found: INSERT")
+    check_val_error("UNCACHE TABLE IDENTIFIER()", "sparksql", "an expression, found: )")
+}

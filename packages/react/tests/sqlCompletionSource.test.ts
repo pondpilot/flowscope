@@ -91,6 +91,31 @@ describe('createSqlCompletionSource', () => {
     expect(result!.to).toBe(11);
   });
 
+  it('replaces a whole token without filtering on text after the caret', async () => {
+    completionItemsMock.mockResolvedValue(
+      engineResult({
+        token: { value: 'DATE_FOO', kind: 'identifier', span: { start: 7, end: 15 } },
+      })
+    );
+    const source = createSqlCompletionSource();
+    const result = await source(contextAt('SELECT DATE_FOO', 13));
+    expect(result).toMatchObject({ from: 7, to: 15, filter: false });
+    expect(result?.validFor).toBeUndefined();
+  });
+
+  it('reuses results while extending a prefix and refreshes after deleting part of it', async () => {
+    completionItemsMock.mockResolvedValue(engineResult());
+    const source = createSqlCompletionSource();
+    const context = contextAt('SELECT us', 9);
+    const result = await source(context);
+    const valid = result?.validFor;
+    if (typeof valid !== 'function') throw new Error('Expected a completion validity predicate');
+    expect(valid('user', 7, 11, context.state)).toBe(true);
+    expect(valid('usér', 7, 11, context.state)).toBe(true);
+    expect(valid('u', 7, 8, context.state)).toBe(false);
+    expect(valid('users.', 7, 13, context.state)).toBe(false);
+  });
+
   it('returns null when the engine reports shouldShow=false', async () => {
     completionItemsMock.mockResolvedValue(engineResult({ shouldShow: false }));
     const source = createSqlCompletionSource();

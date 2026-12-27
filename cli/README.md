@@ -134,7 +134,22 @@ flowscope --lint --fix --show-fixes queries/*.sql
 
 # Exclude specific lint rules
 flowscope --lint --exclude-rules LINT_AM_001,LINT_ST_001 queries/*.sql
+
+# Run the core group and layout rules, except line length
+flowscope --lint -d trino --rules 'core,layout.*' --exclude-rules LT05 queries/*.sql
+
+# Prefer explicit aliases on tables
+flowscope --lint -d postgres --rules AL01 --rule-configs '{"AL01":{"aliasing":"explicit"}}' query.sql
+
+# Treat template markers inside string literals as ordinary text
+flowscope --lint --template raw query.sql
 ```
+
+`--rules` and `--exclude-rules` accept comma-separated codes, SQLFluff
+names, groups, legacy aliases and glob patterns. Quote globs in the shell.
+Exclusions take precedence. The selection applies to both diagnostics and
+edits. A selected rule still needs to apply to the dialect and meet its
+[configuration requirements](../docs/linter-architecture.md).
 
 `--fix` applies safe edits by default and writes changed files in place.
 Safe mode protects comments and template regions, resolves conflicts,
@@ -143,7 +158,9 @@ lower-confidence edits. The compatibility flag `--legacy-ast-fixes` enables
 additional structural rewrites over validated SQL ranges. Rewriting a derived
 table as a CTE requires `--unsafe-fixes`. Review the diff before committing.
 `--show-fixes` reports blocked candidates. `--rule-configs` accepts a JSON
-object of per-rule options.
+object of per-rule options and shared sections such as `core`, `indentation`,
+`layout` and `templater`. Use `--template jinja` or `--template dbt` with
+`--template-var name=value` to pass template variables.
 
 Use `--fix-only` with `--lint --fix` to skip reporting and print fixed stdin
 to stdout (or `-o`). This makes it easy to preview a change.

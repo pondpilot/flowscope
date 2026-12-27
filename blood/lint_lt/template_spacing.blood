@@ -1,0 +1,620 @@
+namespace flowscope
+
+// The source token before a branch's first name is the closing
+// delimiter of the control tag. Recover the role from the validated
+// SQL so that a call and a table alias can use different bracket gaps.
+priv fn lt_branch_brackets(sql: str, t: [Token], dialect: str, mapping: TemplateSourceMap,
+                          active: Set<u64>, mut roles: Map<u64, Option<LtBracketRole>>) {
+    if !(t.any { token => token.text == "(" }) { return }
+    let context = LtNameContext {}
+    let groups: Vec<LtNameContext> = []
+    for i in 1..t.len() {
+        lt_name_context(t, i - 1, dialect, mut context, mut groups)
+        let name = t[i - 1]
+        if t[i].text != "(" || !lt_bracket_name(name, dialect) { continue }
+        let span = Span { start: name.start, end: t[i].end }
+        let .Some(literal) = lint_literal_at(mapping, span) else { continue }
+        if literal.repeated || active.contains(literal.source_start) ||
+            (i > 1 && t[i - 2].start >= literal.rendered.start) ||
+            !lt_whitespace(sql[literal.rendered.start..name.start]) { continue }
+        let source = lint_source_span(literal, span)
+        let role = lt_bracket_role(t, i - 1, dialect, context)
+        // Different prefixes can make the same name a table alias
+        // or a function. Keep the rendered findings without a raw edit.
+        if roles.lookup(source.start) is .Some(previous) && previous != .Some(role) {
+            roles.insert(source.start, .None)
+        } else { roles.insert(source.start, .Some(role)) }
+    }
+}
+
+// A missing space can sit at either end of a literal. Nonempty
+// replacements must stay entirely within a visited source range.
+priv fn lt_visible_gap(regions: LintTemplateRegions, span: Span, padding: bool = false) -> bool {
+    // An otherwise literal gap can lie inside a quote or comment
+    // whose delimiter is printed by a tag on another valid path.
+    let q = regions.quoted.view_of().partition_point { part => part.end <= span.start }
+    if q < regions.quoted.len() && regions.quoted[q].start < span.end { return false }
+    let c = regions.comments.view_of().partition_point { part => part.range.end <= span.start }
+    // Block comment padding can carry an advisory with no edit.
+    if !padding && c < regions.comments.len() && regions.comments[c].range.start < span.end { return false }
+    let ranges = regions.visible.view_of()
+    let at = ranges.partition_point { part => part.end <= span.start }
+    let inside = at < ranges.len() && ranges[at].start <= span.start && ranges[at].end >= span.end
+    let edge = span.start == span.end && at > 0 && ranges[at - 1].end == span.start
+    (inside || edge) && !lint_region_suppressed(regions, span.start, "LINT_LT_001")
+}
+
+// A hash inside a Jinja comment must not hide the rest of the SQL
+// line. Locate whole tags first so quoted delimiters inside a print
+// remain opaque. Raw blocks can contain literal SQL with the same
+// delimiters, so retain ordinary lexical checks for those documents.
+priv fn lt_template_comments(sql: str) -> Vec<Span> {
+    if !sql.contains("{#") { return [] }
+    let comments: Vec<Span> = []
+    for span in lt_template_spans(sql, 0, sql.len()) {
+        let text = sql[span.start..span.end]
+        if text.starts_with("{%") {
+            let first: u64 = if tmpl_control(text, 2) { 3 } else { 2 }
+            if tmpl_basic_tag(text, first, "raw").is_some() { return [] }
+        }
+        if !text.starts_with("{#") { continue }
+        if text.len() < 4 || !text.ends_with("#}") { return [] }
+        comments.push(span)
+    }
+    move comments
+}
+
+// Only the source scanner needs the mask. Preserve all byte positions
+// and line endings, including multibyte comments in a quoted literal.
+priv fn lt_comment_input(doc: LintInput, comments: [Span]) -> LintInput {
+    let bytes = std.bytes.of_str(doc.sql)
+    for span in comments {
+        bytes[span.start] = '/'
+        bytes[span.start + 1] = '*'
+        for i in span.start + 2..span.end - 2 {
+            if !(bytes[i] is '\r' | '\n') { bytes[i] = '.' }
+        }
+        bytes[span.end - 2] = '*'
+        bytes[span.end - 1] = '/'
+    }
+    let source = doc.clone()
+    source.sql = std.text.from_utf8(bytes) ?? doc.sql.clone()
+    let executable: Vec<Span> = []
+    let tokens = lint_source_stream(source.sql, doc.dialect) { span => executable.push(span) }
+    source.tokenizer_fallback = lex_failed(tokens, doc.dialect)
+    tokens.retain { t => t.kind != "comment" }
+    for t in mut tokens {
+        if (t.kind is "string" | "quoted") && doc.sql[t.start..t.end] != source.sql[t.start..t.end] {
+            t.text = doc.sql[t.start..t.end].clone()
+            t.upper = upper(t.text)
+        }
+    }
+    source.tokens = move tokens
+    source.executable = move executable
+    move source
+}
+
+priv struct LtTemplateEdge {
+    gap: LtGap
+    message: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct LtBracketGap {
+    start: u64 = 0
+    padding: u64 = 0
+    pinned: bool = false
+}
+
+// A comment or structural control is its own reflow segment. The
+// initial unbroken run of newlines beside it stays in the source.
+// A print or assignment with no output only pins the first break.
+priv fn lt_marker_run(raw: str, start: u64, end: u64) -> bool {
+    let at = start
+    for span in lt_template_spans(raw, start, end) {
+        if span.start != at || raw.matches_at(at, "{{") { return false }
+        if raw.matches_at(at, "{%") {
+            let body = tmpl_skip_space(raw, at + (if tmpl_control(raw, at + 2) { 3 } else { 2 }))
+            if raw.matches_at(body, "set") || raw.matches_at(body, "endset") { return false }
+        }
+        at = span.end
+    }
+    at == end
+}
+
+// If a tag consumes the beginning of a name, the source lexer may see
+// its suffix as an alias or a keyword. Only the rendered token tells us
+// whether this is a call. Replace the source scanner's complete guess,
+// including a possible missing-space insertion at an already tight gap.
+priv fn lt_template_brackets(raw: str, sql: str, tokens: [Token], dialect: str, map: TemplateSourceMap,
+                             mask: bool, mut spans: Vec<Span>) -> Map<u64, LtBracketGap> {
+    let opens: Map<u64, LtBracketGap> = []
+    for i in 1..tokens.len() {
+        let open = tokens[i]
+        let name = tokens[i - 1]
+        if open.text != "(" || !lt_bracket_name(name, dialect) { continue }
+        let .Some(literal) = lint_literal_at(map, open.span()) else { continue }
+        let at = literal.rendered.start
+        if at == 0 || (at < name.start && !lt_whitespace(sql[at..name.start])) ||
+            !lt_whitespace(sql[name.end..open.start]) { continue }
+        let start = std.num.max(name.end, at)
+        let source = lint_source_span(literal, Span { start, end: open.start })
+        let gap = LtBracketGap {}
+        if at >= name.end && literal.source_start <= raw.len() &&
+            lint_source_byte(map, at - 1, raw.len()) is .Some(prev) && prev.end < literal.source_start {
+            // Reflow starts again after an erased tag. Ignore earlier
+            // fragments and keep the first surviving horizontal run.
+            let padding = at
+            while padding < open.start && (sql.byte(padding) is '\r' | '\n') { padding += 1 }
+            let pinned = lt_marker_run(raw, prev.end, literal.source_start)
+            // A print carrying the end of a whitespace token can
+            // consume the source padding before the bracket itself.
+            let join = Span { start: name.end, end: open.start }
+            if name.end == open.start || !(lt_after_trimmed_print(map, raw, join) || lt_trimmed_padding(map, raw, join)) {
+                gap = LtBracketGap { start: at, padding, pinned }
+            }
+            if mask {
+                // A left trim also removes the whitespace before the
+                // hidden tag, including its apparent trailing spaces.
+                let trim = tmpl_skip_space(raw[..literal.source_start], prev.end)
+                if trim > prev.end && (raw.matches_at(trim, "{%-") ||
+                    raw.matches_at(trim, "{{-") || raw.matches_at(trim, "{#-")) {
+                    spans.push(Span { start: prev.end, end: trim })
+                }
+            }
+            // Right trim can erase source whitespace without leaving
+            // any bytes between the rendered name and bracket.
+            while source.start > prev.end && std.text.is_ascii_space(raw.byte(source.start - 1)) {
+                source.start -= 1
+            }
+        }
+        if mask { spans.push(source) }
+        opens.insert(i, gap)
+    }
+    spans.sort_by_key { span => span.end }
+    move opens
+}
+
+// A comment or empty tag immediately following the name remains a
+// segment in the source, even when no whitespace survives rendering.
+priv fn lt_erased_after_name(map: TemplateSourceMap, end: u64) -> bool {
+    end > 0 && lint_contiguous_source(map, Span { start: end - 1, end: end + 1 }).is_none()
+}
+
+@derive(Copy, Eq)
+priv enum LtCallGap { Visible, Report, Ignore }
+
+priv fn lt_call_gap(lookup: Option<LtBracketGap>, gap: LtGap) -> LtCallGap {
+    let .Some(info) = lookup else { return .Visible }
+    if info.start == 0 { return .Visible }
+    if gap.span.start < info.start {
+        return if gap.kind is .Trailing { .Visible } else { .Ignore }
+    }
+    if gap.kind is .InlineBreak {
+        if info.pinned && gap.span.start < info.padding { return .Report }
+    } else if gap.span.start <= info.padding { return .Ignore }
+    .Visible
+}
+
+// Check the literal gap and its diagnostic anchor together. A tag
+// emitting no bytes can separate the gap from either neighbour, or
+// split one rendered identifier into two unrelated source segments.
+priv fn lt_crosses_empty_tag(map: TemplateSourceMap, span: Span, tokens: [Token], right: u64, size: u64) -> bool {
+    let start = if span.start > 0 { span.start - 1 } else { 0 }
+    let end = if right < tokens.len() && tokens[right].start == span.end { tokens[right].end }
+        else { std.num.min(size, span.end + 1) }
+    start < end && lint_contiguous_source(map, Span { start, end }).is_none()
+}
+
+// Printed line breaks can change the scope of a comment. In a loop,
+// padding beside one print can also precede a different token each time.
+priv fn lt_rendered_spacing(sql: str, map: TemplateSourceMap) -> bool {
+    if !map.loop_jumps.is_empty() {
+        for literal in map.literals {
+            let at = literal.rendered.start
+            if !literal.repeated || at == 0 || at >= sql.len() || !lt_inline(sql.byte(at - 1)) ||
+                !lt_inline(sql.byte(at)) { continue }
+            let end = lt_skip_inline(sql[..literal.rendered.end], at)
+            if end < sql.len() && (sql.byte(end) is '\n' | '\r') { return true }
+        }
+    }
+    for output in map.outputs {
+        let span = output.rendered
+        if span.start >= span.end || span.end > sql.len() { continue }
+        if std.bytes.find_byte(sql, span.start, span.end, '\n') < span.end { return true }
+        if span.start == 0 || map.loop_jumps.is_empty() || !lt_inline(sql.byte(span.start - 1)) { continue }
+        if !lt_inline(sql.byte(span.start)) && sql.byte(span.start - 1) == ' ' &&
+            (span.start == 1 || !lt_inline(sql.byte(span.start - 2))) { continue }
+        let before = Span { start: span.start - 1, end: span.start }
+        if lint_literal_at(map, before) is .Some(literal) && literal.repeated { return true }
+    }
+    false
+}
+
+// A right-trim marker consumes literal newlines, even the newline
+// stripped at EOF by Jinja. Reflow sees the print as the final segment.
+priv fn lt_spacing_end(map: TemplateSourceMap, raw: str) -> u64 {
+    if !map.track || map.parameters || map.tags.is_empty() || !raw.ends_with("\n") { return raw.len() }
+    let tag = map.tags[map.tags.len() - 1]
+    let end = tag.source.end
+    if tag.copies == 1 && end >= 3 && end < raw.len() && raw.matches_at(end - 3, "-}}") &&
+        tmpl_skip_space(raw, end) == raw.len() { return end }
+    raw.len()
+}
+
+// A whitespace token can contain multiple prints separated only by
+// padding consumed by trim markers. Recover its diagnostic extent while
+// keeping the stricter contiguous source requirement for all edits.
+priv fn lt_padding_source(map: TemplateSourceMap, raw: str, span: Span, require_trim: bool = false) -> Option<Span> {
+    let .Some((source, at)) = lint_source_run(map, span) else { return .None }
+    if require_trim && at == span.end { return .None }
+    while at < span.end {
+        let .Some((next, end)) = lint_source_run(map, Span { start: at, end: span.end }) else { return .None }
+        if next.start <= source.end || next.start > raw.len() ||
+            !((source.end >= 3 && raw.matches_at(source.end - 3, "-}}")) || raw.matches_at(next.start, "{{-")) ||
+            tmpl_skip_space(raw[..next.start], source.end) != next.start { return .None }
+        at = end
+        source.end = next.end
+    }
+    .Some(source)
+}
+
+// A trim marker can remove the gap between a print and the next
+// literal. Retain a diagnostic at the join but never patch across it.
+priv fn lt_after_trimmed_print(map: TemplateSourceMap, raw: str, span: Span) -> bool {
+    if span.end == 0 { return false }
+    let .Some(next) = lint_literal_at(map, Span { start: span.end, end: span.end + 1 }) else { return false }
+    if span.start < span.end {
+        let .Some(left) = lint_literal_at(map, Span { start: span.start, end: span.start + 1 }) else { return false }
+        if left.rendered.end >= span.end { return false }
+        let .Some(first) = lint_output_at(map, left.rendered.end) else { return false }
+        let prefix = Span { start: span.start, end: left.rendered.end }
+        if lint_source_span(left, prefix).end != map.tags[first.tag].source.start { return false }
+        return lt_padding_source(map, raw, Span { start: span.start, end: span.end + 1 }, true).is_some()
+    }
+    let .Some(output) = lint_output_at(map, span.end - 1) else { return false }
+    let tag = map.tags[output.tag]
+    !next.repeated && tag.copies == 1 && output.rendered.end == span.end && next.rendered.start == span.end &&
+        tag.source.end >= 3 && tag.source.end < raw.len() && raw.matches_at(tag.source.end - 3, "-}}") &&
+        next.source_start > tag.source.end && tmpl_skip_space(raw, tag.source.end) == next.source_start
+}
+
+// A gap can start in a print after left trim consumed every source
+// space. No control may hide inside the run of printed whitespace.
+priv fn lt_trimmed_padding(map: TemplateSourceMap, raw: str, span: Span) -> bool {
+    if span.start >= span.end { return false }
+    let .Some(output) = lint_output_at(map, span.start) else { return false }
+    if output.rendered.start != span.start || output.rendered.end > span.end ||
+        lint_literal_at(map, Span { start: span.end, end: span.end + 1 }).is_none() { return false }
+    if span.start == 0 {
+        let tag = map.tags[output.tag].source
+        if tag.start > 0 && raw.matches_at(tag.start, "{{-") && tmpl_skip_space(raw, 0) == tag.start &&
+            lint_contiguous_source(map, Span { start: 0, end: span.end + 1 }).is_some() { return true }
+    }
+    let start = if span.start > 0 { span.start - 1 } else { 0 }
+    lt_padding_source(map, raw, Span { start, end: span.end + 1 }, true).is_some()
+}
+
+// Look up the literal portion of a single horizontal token split by
+// a print. The text must be adjacent in both source and rendered SQL.
+priv fn lt_printed_prefix(sql: str, map: TemplateSourceMap, output: TmplOutput) -> Option<Span> {
+    let tag = map.tags[output.tag]
+    let at = output.rendered.start
+    if at == 0 || at >= output.rendered.end || output.rendered.end > sql.len() ||
+        !lt_inline(sql.byte(at - 1)) || !lt_inline(sql.byte(at)) { return .None }
+    let .Some(literal) = lint_literal_at(map, Span { start: at - 1, end: at }) else { return .None }
+    if literal.source_start + (at - literal.rendered.start) != tag.source.start { return .None }
+    .Some(Span { start: lt_before_inline(sql, at, literal.rendered.start), end: at })
+}
+
+// A print can extend the preceding literal space to the end of a
+// line. Report the literal part even when generated areas are ignored.
+// The merged whitespace token cannot be edited in either source alone.
+priv fn lt_printed_line_ends(doc: LintInput, sql: str, tokens: [Token], mut edges: Vec<LtTemplateEdge>) {
+    let map = doc.source_map
+    let stop: u64 = 0
+    for output in map.outputs {
+        if output.rendered.start < stop { continue }
+        let .Some(prefix) = lt_printed_prefix(sql, map, output) else { continue }
+        let at = prefix.end
+        stop = lt_skip_inline(sql, at)
+        if stop < output.rendered.end || (stop < sql.len() && !(sql.byte(stop) is '\n' | '\r')) { continue }
+        let .Some(source) = lt_padding_source(map, doc.sql, Span { start: prefix.start, end: stop }) else { continue }
+        if source.end > doc.sql.len() { continue }
+        let after = lt_skip_inline(doc.sql, source.end)
+        if after < doc.sql.len() && !(doc.sql.byte(after) is '\n' | '\r') { continue }
+        let i = tokens.partition_point { token => token.end <= at }
+        if i < tokens.len() && tokens[i].start < at &&
+            !(tokens[i].kind == "comment" && lt_block_padding(tokens[i].text)) { continue }
+        let last = stop == sql.len() && (after == doc.sql.len() ||
+            (source.end >= 3 && doc.sql.matches_at(source.end - 3, "-}}")))
+        let span = Span { start: source.start, end: map.tags[output.tag].source.start }
+        let gap = LtGap { span, kind: if last { .EndPadding } else { .Trailing } }
+        edges.push(LtTemplateEdge { gap, message: .Some(lt_gap_description(doc.sql, [], doc.dialect, gap, 0)) })
+    }
+}
+
+// A newline inside a print is not a physical line ending. A comment
+// or empty tag between a print and a literal newline also separates
+// the printed spaces from the end of the source line.
+priv fn lt_printed_break(map: TemplateSourceMap, at: u64) -> bool {
+    lint_output_at(map, at).is_some() || (at > 0 &&
+        lint_contiguous_source(map, Span { start: at - 1, end: at + 1 }).is_none())
+}
+
+// A token ending inside one print starts after the literal prefix
+// already consumed by the lexer. A longer run covers the whole print
+// and may extend through additional adjacent prints and literal bytes.
+priv fn lt_printed_segment(map: TemplateSourceMap, raw: str, output: TmplOutput, prefix: Span, stop: u64) -> Option<Span> {
+    let span = map.tags[output.tag].source
+    if stop <= output.rendered.end {
+        for _ in prefix.start..prefix.end {
+            if span.start >= span.end { break }
+            span.start += std.text.decode_char(raw, span.start).len
+        }
+        return .Some(span)
+    }
+    lt_padding_source(map, raw, Span { start: prefix.end, end: stop })
+}
+
+// Adjacent literal and printed spaces become two reflow segments.
+// Around comments and at indentation there is no ordinary token pair
+// to report the second one. Keep the split diagnostic without an edit.
+priv fn lt_printed_duplicates(doc: LintInput, raw: str) -> Vec<Issue> {
+    let sql = doc.sql
+    let map = doc.source_map
+    let tokens: Vec<Token> = []
+    let issues: Vec<Issue> = []
+    let stop: u64 = 0
+    for output in map.outputs {
+        if output.rendered.start < stop { continue }
+        let .Some(prefix) = lt_printed_prefix(sql, map, output) else { continue }
+        let tag = map.tags[output.tag]
+        let at = prefix.end
+        stop = lt_skip_inline(sql, at)
+        if stop == sql.len() || tag.source.end > raw.len() { continue }
+        let hidden = lint_output_at(map, stop - 1) is .Some(last) && last.rendered.end == stop &&
+            lint_literal_at(map, Span { start: stop, end: stop + 1 }) is .Some(next) &&
+            tmpl_skip_space(raw, map.tags[last.tag].source.end) < next.source_start
+        let newline = sql.byte(stop) is '\r' | '\n'
+        if !hidden && newline { continue }
+        if tokens.is_empty() { tokens = lint_source_tokens(sql, doc.dialect) }
+        let i = tokens.view_of().partition_point { token => token.end <= at }
+        let indent = prefix.start > 0 && (sql.byte(prefix.start - 1) is '\n' | '\r')
+        // The interior of a multiline block comment is opaque except
+        // for the horizontal runs at its physical line boundaries.
+        if i < tokens.len() && tokens[i].start < at && !((indent || newline) &&
+            tokens[i].kind == "comment" && lt_block_padding(tokens[i].text)) { continue }
+        if !indent && !hidden && !(i > 0 && tokens[i - 1].kind == "comment") &&
+            !(i < tokens.len() && tokens[i].kind == "comment") { continue }
+        let .Some(span) = lt_printed_segment(map, raw, output, prefix, stop) else { continue }
+        let right = doc.spans.view_of().partition_point { part => part.start <= at }
+        let index = if right > 0 { right - 1 } else { 0 }
+        issues.push(lt_issue("LINT_LT_001", "Removing duplicate whitespace.", index, .Some(span), []))
+    }
+    move issues
+}
+
+// A mixed identifier beginning in a print is still anchored on that
+// print. Projecting the literal suffix alone would expose a generated
+// diagnostic even when ignore_templated_areas is enabled.
+priv fn lt_spacing_projection(doc: LintInput, raw: str, ignore: bool, mut issue: Issue) -> bool {
+    let .Some(span) = issue.span else { return true }
+    if span.start >= span.end || span.end > doc.sql.len() { return true }
+    let output = lint_output_at(doc.source_map, span.start)
+    if ignore && output.is_some() { return false }
+    if lt_skip_inline(doc.sql, span.start) != span.end { return true }
+    if span.end < doc.sql.len() && (doc.sql.byte(span.end) is '\r' | '\n') &&
+        lt_printed_break(doc.source_map, span.end) { return false }
+    // At a render boundary an else or an end tag can follow this
+    // literal on the very same source line. A final run of comments
+    // and assignments is erased, so padding just before it is at EOF.
+    if (span.end == doc.sql.len() || (doc.sql.byte(span.end) is '\r' | '\n')) &&
+        lint_literal_at(doc.source_map, span) is .Some(literal) {
+        let end = lint_source_span(literal, span).end
+        if end < raw.len() && !(raw.byte(end) is '\r' | '\n') {
+            if span.end != doc.sql.len() || !raw.ends_with("}") { return false }
+            let at = end
+            for tag in lt_template_spans(raw, end, raw.len()) {
+                if tag.start != at || !lt_erased_suffix(raw, tag) { return false }
+                at = tag.end
+            }
+            if at != raw.len() { return false }
+        }
+    }
+    if span.end == doc.sql.len() && raw.ends_with("\n") { issue.message = "Unnecessary trailing whitespace." }
+    true
+}
+
+// The same whitespace token can span both sides of an empty control
+// block. Do not delete one half in isolation.
+priv fn lt_split_padding(raw: str, tags: [TmplTag], i: u64) -> bool {
+    let j = i
+    while j > 0 && tags[j - 1].copies == 0 && tags[j - 1].source.end == tags[j].source.start { j -= 1 }
+    let at = tags[j].source.start
+    at > 0 && lt_inline(raw.byte(at - 1))
+}
+
+// The lexer can attach a run of spaces to a placeholder or generated
+// token. Preserve the physical gap after an erased tag when reflow
+// cannot delete it independently of that tag and the next line break.
+priv fn lt_template_padding(doc: LintInput, raw: str, ignore: bool, mut literals: Vec<(Span, u64)>, mut issue: Issue) -> bool {
+    let .Some(span) = issue.span else { return true }
+    if span.start >= span.end || span.end > raw.len() || lt_skip_inline(raw, span.start) != span.end { return true }
+    let newline = span.end < raw.len()
+    let inline = newline && !(raw.byte(span.end) is '\r' | '\n')
+    if inline && !(span.start >= 3 && raw.matches_at(span.start - 3, "-}}")) { return true }
+    // Trim operators consume source padding, including entire blank
+    // lines. Only a literal in this render can carry trailing whitespace.
+    // Loop iterations are in rendered order, so index their source spans.
+    if literals.is_empty() {
+        for part in doc.source_map.literals {
+            literals.push((lint_source_span(part, part.rendered), part.rendered.start))
+        }
+        literals.sort_by_key { part => part.0.start }
+    }
+    let j = literals.view_of().partition_point { part => part.0.start <= span.start }
+    if j == 0 || span.end > literals[j - 1].0.end { return false }
+    if inline || span.start < 2 || raw.byte(span.start - 1) != '}' { return true }
+    // An intervening assignment or comment can separate a print from
+    // its literal suffix in the file but not in the whitespace token.
+    let (source, at) = literals[j - 1]
+    if ignore && source.start == span.start && at > 0 && at <= doc.sql.len() &&
+        lt_inline(doc.sql.byte(at - 1)) && lint_output_at(doc.source_map, at - 1).is_some() { return false }
+    let tags = doc.source_map.tags.view_of()
+    let i = tags.partition_point { tag => tag.source.end < span.start }
+    let removable = !newline
+    if i < tags.len() && tags[i].source.end == span.start {
+        let tag = tags[i]
+        if tag.copies > 0 && tag.rendered.start < tag.rendered.end && tag.rendered.end <= doc.sql.len() {
+            if !lt_inline(doc.sql.byte(tag.rendered.end - 1)) { return true }
+            if ignore { return false }
+            removable = false
+        } else if raw.matches_at(tag.source.start, "{{") || lt_erased_suffix(raw, tag.source) {
+            removable = false
+        } else if removable && lt_split_padding(raw, tags, i) { removable = false }
+    } else {
+        // Comments and else/elif are omitted from the printable tags.
+        // Require a new literal at this offset to rule out ordinary
+        // SQL text containing the same suffix, including raw blocks.
+        if !(raw.byte(span.start - 2) is '#' | '%') { return true }
+        if literals[j - 1].0.start != span.start { return true }
+    }
+    if newline { issue.message = "Unnecessary trailing whitespace." }
+    if !removable { issue.autofix = .None }
+    true
+}
+
+// A print can open a comment or a quoted literal. Likewise, a left
+// trim can pull an entire source line inside a line comment. Mask
+// continuations from the raw spacing scan. Only literal padding inside
+// a multiline comment remains visible and it is never editable.
+priv fn lt_template_opaque(doc: LintInput, tokens: [Token], mut mask: Vec<Span>, mut edges: Vec<LtTemplateEdge>) {
+    for token in tokens {
+        if !(token.kind is "comment" | "quoted" | "string") { continue }
+        let i = lint_literal_index(doc.source_map, token.start)
+        let padding = token.kind == "comment" && lt_block_padding(token.text)
+        while i < doc.source_map.literals.len() {
+            let part = doc.source_map.literals[i]
+            i += 1
+            if part.rendered.start >= token.end { break }
+            if part.rendered.start <= token.start { continue }
+            let span = Span { start: part.rendered.start, end: std.num.min(part.rendered.end, token.end) }
+            let source = lint_source_span(part, span)
+            mask.push(source)
+            if !padding || source.end > doc.sql.len() { continue }
+            let line = source.start
+            while line < source.end {
+                let lf = std.bytes.find_byte(doc.sql, line, source.end, '\n')
+                if lf == source.end { break }
+                let stop = if lf > line && doc.sql.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+                let start = lt_before_inline(doc.sql, stop, line)
+                if start < stop {
+                    let gap = LtGap { span: Span { start, end: stop }, kind: .Trailing }
+                    edges.push(LtTemplateEdge { gap, message: .Some("Unnecessary trailing whitespace.") })
+                }
+                line = lf + 1
+            }
+        }
+    }
+}
+
+// SQL syntax on either side of a printed value is visible only after
+// rendering. Measure the gap there, then project only literal whitespace
+// touching that same tag in the source. Control tags, removed whitespace
+// and generated punctuation never become part of an edit.
+priv fn lt_template_edges(doc: LintInput, config: LtSpacing, mut brackets: Vec<Span>) -> Vec<LtTemplateEdge> {
+    if !config.mapped || !config.ignore_templates ||
+        (doc.source_map.tags.is_empty() && doc.source_map.literals.len() < 2) { return [] }
+    let .Some(sql) = doc.rendered_sql else { return [] }
+    let tokens = lint_source_tokens(sql, doc.dialect)
+    if lex_failed(tokens, doc.dialect) { return [] }
+    let edges: Vec<LtTemplateEdge> = []
+    lt_printed_line_ends(doc, sql, tokens, mut edges)
+    // A print or erased marker can split a horizontal token before
+    // a terminator. Never let the source scan edit its suffix alone.
+    for literal in doc.source_map.literals {
+        let at = literal.rendered.start
+        if at == 0 || at >= sql.len() || !lt_inline(sql.byte(at - 1)) || !lt_inline(sql.byte(at)) { continue }
+        let end = lt_skip_inline(sql[..literal.rendered.end], at)
+        if lint_output_at(doc.source_map, at - 1).is_none() {
+            // Preserve the source warning for physical trailing padding.
+            if end >= sql.len() || (sql.byte(end) is '\r' | '\n') { continue }
+            let last = Span { start: at - 1, end: at }
+            let .Some(prior) = lint_literal_at(doc.source_map, last) else { continue }
+            if lint_source_span(prior, last).end >= literal.source_start { continue }
+        }
+        brackets.push(lint_source_span(literal, Span { start: at, end }))
+    }
+    lt_template_opaque(doc, tokens, mut brackets, mut edges)
+    tokens.retain { token => token.kind != "comment" }
+    let gaps: Vec<LtGap> = []
+    lt_space_pairs(sql, tokens, doc.dialect, [], config, mut gaps)
+    let map = doc.source_map
+    let opens = lt_template_brackets(doc.sql, sql, tokens, doc.dialect, map, true, mut brackets)
+    let tags = map.tags.view_of()
+    for gap in move gaps {
+        let span = gap.span
+        let i = lint_literal_index(map, span.start)
+        // An insertion immediately before a print belongs to the
+        // previous literal. A nonempty gap may finish inside a print.
+        let at = if span.start == span.end && i > 0 &&
+            map.literals[i - 1].rendered.end == span.start { i - 1 } else { i }
+        if at >= map.literals.len() { continue }
+        let literal = map.literals[at]
+        let bounds = literal.rendered
+        if bounds.start > span.start { continue }
+        let right = tokens.view_of().partition_point { t => t.start < span.end }
+        let split = right < tokens.len() && tokens[right].start == span.end && tokens[right].end > bounds.end
+        let open = opens.lookup(right)
+        let bracket = open.is_some()
+        if bounds.start < span.start && bounds.end > span.end && !split && !bracket { continue }
+        let prefix = Span { start: span.start, end: std.num.min(span.end, bounds.end) }
+        let source = lint_source_span(literal, prefix)
+        if source.end > doc.sql.len() || doc.sql[source.start..source.end] != sql[prefix.start..prefix.end] { continue }
+        let action = lt_call_gap(open, gap)
+        if action == .Ignore { continue }
+        let crosses = lt_crosses_empty_tag(map, span, tokens, right, sql.len())
+        let trimmed = crosses && (gap.kind is .Normal | .Duplicate) && lt_after_trimmed_print(map, doc.sql, span)
+        if crosses && !trimmed && !(bracket && gap.kind is .InlineBreak) {
+            edges.push(LtTemplateEdge { gap: LtGap { span: source } })
+            continue
+        }
+        if (crosses && !trimmed) || action == .Report { gap.replacement = .None }
+        let j = tags.partition_point { tag => tag.source.start < source.end }
+        let before = j < tags.len() && tags[j].source.start == source.end &&
+            tags[j].rendered.start == prefix.end && tags[j].copies > 0
+        let after = j > 0 && tags[j - 1].source.end == source.start &&
+            tags[j - 1].rendered.end == prefix.start && tags[j - 1].copies > 0
+        if !before && !after && !split && !bracket && !trimmed { continue }
+        // A control tag or comment separates the literal from what
+        // follows. Rendering it away does not expose a source gap.
+        if !before && j < tags.len() && tags[j].source.start == source.end { continue }
+        let mixed = prefix.end < span.end
+        if mixed && (!before || (tags[j].rendered.end < span.end &&
+            (prefix.start == prefix.end || lt_skip_inline(sql, span.start) < span.end)) ||
+            (gap.replacement is .Some(text) && text == sql[prefix.start..prefix.end])) { continue }
+        // Never assume that other iterations emit the same SQL or
+        // independently replace a prefix of mixed whitespace.
+        gap.span = prefix
+        let generated = split && source.start == source.end
+        let message: Option<str> = if generated { .None }
+            else { .Some(lt_gap_description(sql, tokens, doc.dialect, gap, right)) }
+        let multi_print = generated && before && tags[j].rendered.end < tokens[right].end &&
+            (i == map.literals.len() || map.literals[i].rendered.start >= tokens[right].end)
+        if mixed || trimmed || literal.repeated || multi_print || (generated && before && (tags[j].copies != 1 ||
+            tmpl_control(doc.sql, tags[j].source.start + 2) || tmpl_control(doc.sql, tags[j].source.end - 3))) {
+            gap.replacement = .None
+        }
+        gap.span = source
+        edges.push(LtTemplateEdge { gap, message })
+    }
+    // A configured inline gap takes precedence over ordinary trailing
+    // padding immediately before a newline that LT01 also removes.
+    edges.sort_by { a, b =>
+        let left: u64 = if a.gap.kind is .Trailing { 1 } else { 0 }
+        let right: u64 = if b.gap.kind is .Trailing { 1 } else { 0 }
+        a.gap.span.start.cmp(b.gap.span.start).then(left.cmp(right))
+    }
+    move edges
+}

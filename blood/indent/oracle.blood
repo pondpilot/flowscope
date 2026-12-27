@@ -1,0 +1,64 @@
+namespace flowscope
+
+// The closing parameter bracket and IS can hand off their indentation
+// directly to the query. A newly split parameter still counts on the
+// first pass, before the closing line of the argument list is revisited.
+priv fn indent_oracle_cursor(mut plan: IndentLayout, first: u64, action: u64, end: u64, level: u64) {
+    let open = indent_after_name(plan, first + 1, action)
+    let trigger: Option<u64> = .None
+    let nested = level + 1
+    let hanging = false
+    if open < action && plan.t[open].text == "(" {
+        let close = plan.points[open].close
+        if close < action && plan.points[close].mode == .Split &&
+            plan.points[close].row == plan.points[action - 1].row &&
+            plan.points[close].row != plan.points[end - 1].row {
+            plan.points[close].mode = .Keep
+            hanging = true
+            if !indent_broken(plan, action) { nested = level }
+            if plan.points[open + 1].mode == .Split { trigger = .Some(open + 1) }
+        }
+    }
+    if !hanging && indent_multiline(plan, action + 1, end) { indent_line_break(mut plan, action, .Split) }
+    indent_query(mut plan, action, end, nested, 0)
+    if trigger is .Some(at) { indent_source_margin(mut plan, action, end, at, true) }
+}
+
+// INTO, USING and RETURNING all belong to one dynamic SQL command.
+// BULK COLLECT INTO additionally indents its target collection list.
+priv fn indent_oracle_execute(mut plan: IndentLayout, first: u64, end: u64, level: u64) {
+    let body = first + 2
+    indent_levels(mut plan, first, body, level)
+    let nested = indent_operand(mut plan, body, end, level, false, false)
+    let bulk = indent_next_word(plan, body, end, ["BULK"])
+    if bulk + 3 < end && plan.t[bulk + 1].word("COLLECT") && plan.t[bulk + 2].word("INTO") {
+        let using = indent_next_word(plan, bulk + 3, end, ["USING"])
+        indent_expr(mut plan, body, bulk + 3, nested, 0)
+        let targets = indent_operand(mut plan, bulk + 3, using, nested, true, false)
+        indent_expr(mut plan, bulk + 3, using, targets, 0)
+        indent_expr(mut plan, using, end, nested, 0)
+    } else { indent_expr(mut plan, body, end, nested, 0) }
+}
+
+// Unlike a scalar CASE, a procedural branch may contain several complete
+// statements. Only the matching WHEN, ELSE or END confirms its extent.
+priv fn indent_oracle_branch(mut plan: IndentLayout, branch: u64, then: u64, next: u64, head: u64) {
+    if branch > 0 && plan.t[branch - 1].word("CASE") && plan.points[branch].row != plan.points[next].row &&
+        plan.opts.implicit is .Forbid { indent_line_break(mut plan, branch, .Split) }
+    if plan.t[next].word("END") || then + 1 >= next || !plan.opts.indented_then ||
+        indent_broken(plan, then) || plan.points[then].row == plan.points[next - 1].row { return }
+    indent_line_break(mut plan, then, .Split)
+    if plan.points[then].mode != .Split { return }
+    plan.points[then].level = head + 1
+    if plan.opts.indented_then_contents { indent_line_break(mut plan, then + 1, .Split) }
+    indent_line_break(mut plan, next, .Split)
+    let deferred = plan.points[next].mode == .Split
+    let trigger = if deferred { next } else { then }
+    plan.source.insert(then, IndentSource { level: head, trigger, visible: !deferred })
+    if deferred { plan.source.insert(next, IndentSource { level: head - 1, trigger: next }) }
+    for i in then + 1..next { plan.points[i].level += 1 }
+    if deferred { indent_source_margin(mut plan, then + 1, next, next, false) }
+    if branch + 1 < then && plan.points[branch + 1].mode == .Split {
+        indent_source_margin(mut plan, then + 1, next, branch + 1, true)
+    }
+}

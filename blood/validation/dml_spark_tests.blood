@@ -1,0 +1,112 @@
+namespace flowscope
+
+test "Spark mutations use a named target, an optional alias and literal write options" {
+    for sql in [
+        "UPDATE s.t AS dst WITH (`write.split-size`=10) SET dst.v=src.v WHERE id=2",
+        "UPDATE IDENTIFIER(:tbl) SET IDENTIFIER('a.b')=1, c=2 WHERE id=1",
+        "UPDATE t AS IDENTIFIER(:alias) SET x==1", "UPDATE t SET where=1, `set`=2",
+        "DELETE FROM s.t AS dst WITH ('k' 'v') WHERE dst.id IN (SELECT id FROM src)",
+        "DELETE FROM s.t q WITH (k=1)", "DELETE FROM t AS WHERE",
+    ] { check_utility(sql, "sparksql")? }
+    for sql in [
+        "UPDATE t SET x=1 FROM s", "UPDATE t SET (a,b)=(1,2)", "UPDATE t JOIN s ON t.x=s.x SET t.x=1",
+        "UPDATE t AS d(a) SET x=1", "UPDATE t WITH (x=1) AS dst SET x=2", "UPDATE t SET IDENTIFIER(:c)=2",
+        "UPDATE t SET x=1 RETURNING *", "UPDATE t SET x=1 WHERE y LIMIT 1", "UPDATE t AS USING SET x=1",
+        "DELETE t FROM t WHERE x=1", "DELETE FROM t USING s WHERE t.id=s.id", "DELETE FROM t AS d(a)",
+        "DELETE FROM t WHERE id=1 LIMIT 1", "DELETE FROM t WITH (x=1) AS d WHERE id=2",
+        "DELETE FROM t WHERE id=1 RETURNING *", "DELETE FROM t WITH (x=1, x=2)",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+}
+
+test "Spark MERGE places source options before the alias and enforces action shapes" {
+    let head = "MERGE INTO t USING s ON true"
+    check_utility("MERGE INTO s.t AS dst WITH (`write.split-size`=10) USING s.src WITH (`split-size`=5) AS src ON dst.id=src.id WHEN MATCHED THEN UPDATE SET dst.v=src.v", "sparksql")?
+    check_utility("WITH q AS (SELECT * FROM src) MERGE INTO t USING (SELECT id FROM q) s ON t.id=s.id WHEN MATCHED THEN DELETE", "sparksql")?
+    check_utility("$head WHEN MATCHED AND c THEN UPDATE SET * WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY TARGET THEN INSERT (t.x,y) VALUES (s.x,coalesce(s.y,0)) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET active=false", "sparksql")?
+    check_utility("$head WHEN NOT MATCHED THEN INSERT (IDENTIFIER('a.b')) VALUES (s.x)", "sparksql")?
+    check_val_error("$head WHEN NOT MATCHED THEN INSERT (x,y) VALUES (1)", "sparksql", "expects 2 values, found 1")
+    check_val_error("$head WHEN NOT MATCHED THEN INSERT * WHEN MATCHED THEN DELETE", "sparksql", "Out-of-order MERGE clause")
+    check_val_error("$head WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED THEN INSERT *", "sparksql", "Out-of-order MERGE clause")
+    for target in [
+        "t WITH (k=1) AS d USING s", "t AS d USING s AS u WITH (k=2)", "t USING s JOIN q ON s.id=q.id",
+        "t AS d(x) USING s", "t USING s x(a)", "t USING (SELECT 1) q(x)", "t USING (SELECT 1) WITH (k=1)",
+    ] {
+        assert (try check_utility("MERGE INTO $target ON true WHEN MATCHED THEN DELETE", "sparksql")).is_err()
+    }
+    for action in [
+        "MATCHED THEN UPDATE SET a=1 WHERE c", "NOT MATCHED BY SOURCE THEN UPDATE SET *",
+        "NOT MATCHED THEN INSERT VALUES (1)", "NOT MATCHED THEN INSERT (x) VALUES (1),(2)",
+        "NOT MATCHED THEN INSERT (x) VALUES (1) RETURNING *", "MATCHED THEN UPDATE SET (x,y)=(1,2)",
+    ] { assert (try check_utility("$head WHEN $action", "sparksql")).is_err() }
+    check_val_error("MERGE t USING s ON true WHEN MATCHED THEN DELETE", "sparksql", "INTO, found: t")
+}
+
+test "Spark MERGE lint supports Delta wildcard exclusions and complete nonfinal branches" {
+    let head = "MERGE INTO t USING s ON t.id=s.id"
+    let ranges: Vec<Span> = []
+    for action in [
+        "MATCHED THEN UPDATE SET * EXCEPT (id)", "NOT MATCHED THEN INSERT * EXCEPT (x,y)",
+        "MATCHED THEN UPDATE SET x=1 WHEN MATCHED THEN DELETE",
+        "NOT MATCHED THEN INSERT * WHEN NOT MATCHED BY TARGET AND c THEN INSERT *",
+        "NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED BY SOURCE AND c THEN DELETE",
+    ] {
+        let sql = "$head WHEN $action"
+        let t = lex(sql, "sparksql")
+        assert (try val_parse_document(sql, t.view_of(), "sparksql")).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, t.view_of(), "sparksql", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: t.len() }]
+    }
+    check_utility("$head WHEN MATCHED THEN UPDATE SET * EXCEPT (id) WHEN NOT MATCHED THEN INSERT * EXCEPT (x,y)", "databricks")?
+    for suffix in ["UPDATE SET * EXCEPT ()", "UPDATE SET * EXCEPT (id,)", "DELETE WHEN MATCHED THEN"] {
+        let sql = "$head WHEN MATCHED THEN $suffix"
+        let t = lex(sql, "sparksql")
+        assert (try val_parse_ranges_with_dialect(sql, t.view_of(), "sparksql", mut ranges, true)).is_err()
+    }
+}
+
+test "Spark distinguishes a directory export from tables named DIRECTORY, TABLE and LOCAL" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in [
+            "INSERT INTO directory (x) SELECT 1",
+            "INSERT OVERWRITE directory SELECT 1",
+            "INSERT OVERWRITE local SELECT 1",
+            "INSERT INTO table (x) VALUES (1)",
+            "INSERT INTO table.events SELECT 1",
+            "INSERT INTO TABLE table WITH q AS (SELECT 1) SELECT * FROM q",
+            "INSERT OVERWRITE TABLE directory SELECT x FROM src",
+            "INSERT INTO table BY NAME SELECT x FROM src",
+        ] {
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1 && rows[0].kind == "INSERT"
+        }
+        for sql in [
+            "INSERT OVERWRITE DIRECTORY 'dest' USING csv SELECT * FROM src",
+            "INSERT OVERWRITE LOCAL DIRECTORY 'dest' STORED AS PARQUET SELECT * FROM src",
+            "INSERT OVERWRITE DIRECTORY USING json OPTIONS ('PaTH' 'dest', mergeSchema true) SELECT * FROM src",
+            "INSERT OVERWRITE DIRECTORY USING csv OPTIONS (`path` = 'dest') SELECT 1",
+        ] {
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1 && rows[0].kind == "UNKNOWN"
+        }
+        check_val_error("INSERT OVERWRITE DIRECTORY 'dest' USING csv OPTIONS ('path' 'elsewhere') SELECT 1", dialect, "Duplicate directory path")
+        check_val_error("INSERT OVERWRITE DIRECTORY USING csv OPTIONS (path 'a', PATH 'b') SELECT 1", dialect, "Duplicate directory path")
+        check_val_error("INSERT INTO DIRECTORY 'dest' SELECT 1", dialect, "query body, found: 'dest'")
+        check_val_error("INSERT WITH SCHEMA EVOLUTION OVERWRITE DIRECTORY 'dest' SELECT 1", dialect, "table target after WITH SCHEMA EVOLUTION")
+    }
+}
+
+test "Spark INSERT requires a write mode and a query, including parenthesized sources" {
+    for dialect in ["sparksql", "databricks"] {
+        check_utility("INSERT INTO IDENTIFIER(:target) (VALUES (1)); INSERT INTO t (FROM src SELECT x)", dialect)?
+        check_utility("INSERT INTO t (x) (SELECT x FROM src) AS s", dialect)?
+        check_utility("INSERT INTO t REPLACE WHERE k=1 (SELECT * FROM src) s", dialect)?
+        check_val_error("INSERT IDENTIFIER('t') (x) SELECT 1", dialect, "INTO or OVERWRITE, found: IDENTIFIER")
+        check_val_error("INSERT WITH SCHEMA EVOLUTION t (x) SELECT 1", dialect, "INTO or OVERWRITE, found: t")
+        check_val_error("INSERT OVERWRITE INTO t SELECT 1", dialect, "query body, found: t")
+        check_val_error("INSERT INTO t DEFAULT VALUES", dialect, "query body, found: DEFAULT")
+        check_val_error("INSERT INTO t UPDATE u SET y=2", dialect, "a SELECT query, found: UPDATE")
+        check_val_error("INSERT INTO t WITH q AS (SELECT 1) INSERT INTO u SELECT * FROM q", dialect, "a SELECT query, found: INSERT")
+        check_val_error("INSERT OVERWRITE DIRECTORY 'out' FROM src INSERT INTO dst SELECT *", dialect, "a SELECT query, found: INSERT")
+        check_val_error("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", dialect, "end of statement, found: ON")
+    }
+}

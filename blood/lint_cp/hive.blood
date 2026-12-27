@@ -1,0 +1,120 @@
+namespace flowscope
+
+// A Hive setting has an opaque key and an expression on the right.
+// Bare values participate in CP02 but can name Java classes or switches
+// whose spelling must survive a fix.
+priv fn cp_hive_setting(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    let i: u64 = 1
+    while i < t.len() && t[i].text != "=" { i += 1 }
+    cp_mark_words(t[1..i], .Protected, mut words)
+    if i == t.len() { return }
+    cp_ddl_expression(t, i + 1, t.len(), dialect, mut words)
+    for j in i + 1..t.len() {
+        if t[j].kind != "word" { continue }
+        if t[j].text.starts_with(r"${") { words.insert(t[j].start, .Protected) }
+        else if words.lookup(t[j].start) == .Some(CpWord.Identifier) { words.insert(t[j].start, .ReadOnlyName) }
+    }
+}
+
+// Impala allows aliases on each expression in each VALUES row.
+// AS inside a CAST has a greater depth and belongs to the type.
+priv fn cp_impala_values(t: [Token], first: u64, mut words: Map<u64, CpWord>) {
+    let open = first
+    while val_at(t, open) == "(" {
+        let end = cp_group_end(t, open)
+        if end <= open { return }
+        for i in open + 1..end {
+            if t[i].depth == t[open].depth + 1 && t[i - 1].word("AS") && t[i].kind == "word" {
+                words.insert(t[i].start, .ColumnAlias)
+            }
+        }
+        if val_at(t, end) != "," { return }
+        open = end + 1
+    }
+}
+
+priv fn cp_hive_insert(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let i = at + 2
+    if val_at(t, i) == "LOCAL" { i += 1 }
+    if val_at(t, i) == "DIRECTORY" {
+        cp_mark_words(t[at..i + 1], .Keyword, mut words)
+        // A multi-insert can specify a different format for every
+        // destination. Stop before the SELECT belonging to this branch.
+        let p = ValParser { t, sql: "", dialect, i: i + 1, lint_extensions: true }
+        if (try val_insert_directory_options(mut p)).is_ok() {
+            cp_mark_words(t[i + 1..p.i], .Keyword, mut words)
+        }
+        return
+    }
+    if val_at(t, i) == "TABLE" { i += 1 }
+    cp_mark_words(t[at..i], .Keyword, mut words)
+    i = cp_object_name(t, i, .Identifier, mut words)
+    if val_at(t, i) == "(" {
+        let columns = ValParser { t, i, dialect, sql: "", lint_extensions: true }
+        if (try val_insert_columns(mut columns)).is_err() || columns.i == i { return }
+        let _ = cp_name_list(t, i + 1, mut words)
+        i = columns.i
+    }
+    if val_at(t, i) == "PARTITION" && val_at(t, i + 1) == "(" { i = cp_group_end(t, i + 1) }
+    if dialect == "impala" && val_at(t, i) == "[" && (val_at(t, i + 1) is "SHUFFLE" | "NOSHUFFLE") &&
+        val_at(t, i + 2) == "]" { words.insert(t[i + 1].start, .Keyword) }
+}
+
+// The INTERVAL prefix is optional before a literal or grouped expression.
+// A function call or typed literal can instead take a time unit as an alias.
+priv fn cp_hive_interval(t: [Token], start: u64, field: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if field >= t.len() || t[field].kind != "word" { return }
+    let bit = rf_dialect_bit(dialect)
+    if (rf_keyword_mask(RF_DATE_PARTS, t[field].upper) & bit) == 0 { return }
+    if start >= 2 && t[start].text == "(" && t[start - 2].text == "." { return }
+    if start > 0 && ((t[start].text == "(" && t[start - 1].ident() &&
+        !cp_expression_boundary(t[start - 1].upper) && !(t[start - 1].upper is "INTERVAL" | "NOT" | "ALL" | "DISTINCT")) ||
+        (t[start].kind == "string" && val_literal_type(t[start - 1].upper))) { return }
+    words.insert(t[field].start, .Keyword)
+    if val_at(t, field + 1) == "TO" && field + 2 < t.len() &&
+        (rf_keyword_mask(RF_DATE_PARTS, t[field + 2].upper) & bit) != 0 {
+        cp_mark_words(t[field + 1..field + 3], .Keyword, mut words)
+    }
+}
+
+priv fn cp_hive_statement(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    if dialect == "impala" && t[0].word("VALUES") { cp_impala_values(t, 1, mut words) }
+    if t[0].word("INSERT") && (val_at(t, 1) is "INTO" | "OVERWRITE") { cp_hive_insert(t, 0, dialect, mut words) }
+    for i in 1..t.len() {
+        if t[i].kind != "word" { continue }
+        if t[i].text.starts_with(r"${") { words.insert(t[i].start, .Protected); continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if prev == "." { continue }
+        if key == "INSERT" && (next is "INTO" | "OVERWRITE") {
+            cp_hive_insert(t, i, dialect, mut words)
+        } else if t[0].word("TRUNCATE") && key == "PARTITION" && next == "(" && t[i].depth == 0 {
+            words.insert(t[i].start, .Keyword)
+            cp_columns(t, i + 1, dialect, true, mut words)
+        } else if key == "NULL" && next == "DEFINED" && val_at(t, i + 2) == "AS" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if (key is "DISTRIBUTE" | "CLUSTER" | "SORT") && next == "BY" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if key == "IREGEXP" && i + 1 < t.len() && !cp_expression_boundary(prev) &&
+            !cp_expression_boundary(next) && !(next is "(" | ")" | "." | "=") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "TABLESAMPLE" && next == "(" && i + 2 < t.len() {
+            let sample = t[i + 2]
+            if sample.word("BUCKET") { words.insert(sample.start, .Keyword) }
+            else if sample.kind == "word" && val_at(t, i + 3) == ")" &&
+                std.text.is_ascii_digit(sample.text.byte(0)) { words.insert(sample.start, .Protected) }
+        } else if key == "ROW" && next == "(" && prev == "(" && i >= 2 && t[i - 2].word("CAST") {
+            let after = cp_group_end(t, i + 1)
+            if val_at(t, after) == "AS" && val_at(t, after + 1) == "ROW" {
+                words.insert(t[i].start, .Keyword)
+                words.insert(t[after + 1].start, .Keyword)
+            }
+        } else if t[i - 1].kind is "number" | "string" {
+            cp_hive_interval(t, i - 1, i, dialect, mut words)
+        } else if dialect == "impala" && key == "VALUES" && next == "(" {
+            cp_impala_values(t, i + 1, mut words)
+        }
+    }
+}

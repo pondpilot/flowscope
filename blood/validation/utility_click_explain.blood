@@ -1,0 +1,63 @@
+namespace flowscope
+
+// A ClickHouse EXPLAIN can also be a table expression. Both callers
+// consume the same header before selecting the permitted statement body.
+@derive(Copy, Eq)
+priv enum ValClickExplain { Query, Tree, Ast, Current, Override }
+
+priv fn val_click_explain_head(mut p: ValParser) -> ValClickExplain fails { ValError } {
+    val_need(mut p, "EXPLAIN")?
+    let kind: ValClickExplain = .Query
+    if val_take(mut p, "AST") { kind = .Ast }
+    else if val_pair(mut p, "QUERY", "TREE") { kind = .Tree }
+    else if val_pair(mut p, "CURRENT", "TRANSACTION") { kind = .Current }
+    else if val_pair(mut p, "TABLE", "OVERRIDE") { kind = .Override }
+    else if val_key(p) is "SYNTAX" | "PLAN" | "PIPELINE" | "ESTIMATE" | "ANALYZE" | "WHATIF" { p.i += 1 }
+    if (val_kind(p, "word") || val_kind(p, "quoted")) && (val_next(p) is "=" | ".") {
+        val_click_setting_list(mut p)?
+    }
+    kind
+}
+
+priv fn val_click_explain_override(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a table function") }
+    p.i += 1
+    val_table_arguments(mut p, true)?
+    val_clickhouse_keys(mut p, true)?
+}
+
+priv fn val_click_plan_table(p: ValParser) -> bool {
+    if !(val_key(p) is "CREATE" | "ATTACH" | "REPLACE") { return false }
+    let i = p.i + 1
+    if val_at(p.t, i) == "OR" && val_at(p.t, i + 1) == "REPLACE" { i += 2 }
+    if val_at(p.t, i) == "TEMPORARY" { i += 1 }
+    val_at(p.t, i) == "TABLE"
+}
+
+priv fn val_click_explain(mut p: ValParser, select_only: bool = false) fails { ValError } {
+    let kind = val_click_explain_head(mut p)?
+    if kind == .Override {
+        val_click_explain_override(mut p)?
+    } else if kind != .Current {
+        if !select_only && kind == .Ast && val_matches(p, "(") && !val_click_group_in_set(p) {
+            // AST accepts a complete statement inside the parentheses.
+            // Its own output options precede the outer EXPLAIN options.
+            p.i += 1
+            let query = val_query_statement(val_key(p), p.dialect)
+            val_statement(mut p)?
+            if query { val_click_output(mut p)? }
+            val_need(mut p, ")")?
+        } else if val_key(p) is "SELECT" | "WITH" | "FROM" | "(" {
+            if select_only || kind == .Tree { val_query(mut p, .ReadOnly)? }
+            else {
+                let outer = p.t[p.i].depth == 0
+                val_query(mut p, .Statement)?
+                if outer && kind != .Ast { return }
+            }
+        } else if !select_only && (kind == .Ast || kind == .Query &&
+            ((val_key(p) is "INSERT" | "SYSTEM") || val_click_plan_table(p))) {
+            val_statement(mut p)?
+        } else { fail val_expected(p, "a query for EXPLAIN") }
+    }
+    if !select_only { val_click_output(mut p)? }
+}

@@ -1,0 +1,79 @@
+namespace flowscope
+
+// JOIN TO ONE starts with one named table. Its right inputs are also
+// named tables, rather than the derived or grouped factors of JOIN.
+// The catalog resolves the names and determines join uniqueness.
+priv fn val_oracle_join_name(mut p: ValParser) fails { ValError } {
+    if val_reserved(p, true) || val_kind(p, "string") || (val_key(p) is "AS" | "TO") {
+        fail val_expected(p, "a named table in JOIN TO ONE")
+    }
+    let name = p.i
+    val_name(mut p)?
+    if p.i > name + 3 && !val_oracle_linked(p.t, name, name + 3) {
+        fail val_expected(p, "an optionally schema-qualified table")
+    }
+    val_oracle_source_link(mut p)?
+}
+
+// The ordinary factor grammar already consumed the left flashback
+// values. Check its name and suffix without re-entering subqueries.
+priv fn val_oracle_join_left(p: ValParser, start: u64, info: ValFactorInfo) fails { ValError } {
+    let end = p.i
+    if info.alias is .Some(alias) {
+        if p.t[alias.start].word("AS") || alias.end != alias.start + 1 {
+            fail val_expected(p, "a simple table alias before JOIN TO ONE")
+        }
+        end = alias.start
+    }
+    let source = ValParser { t: p.t[..end], sql: p.sql, dialect: p.dialect, i: start }
+    val_oracle_join_name(mut source)?
+    if source.i < end && !(val_key(source) == "AS" && val_next(source) == "OF") &&
+        !(val_key(source) == "VERSIONS" && (val_next(source) is "BETWEEN" | "PERIOD")) {
+        fail val_expected(source, "a named table before JOIN TO ONE")
+    }
+}
+
+priv fn val_oracle_join_table(mut p: ValParser) fails { ValError } {
+    val_oracle_join_name(mut p)?
+    val_oracle_flashback(mut p, { _ => () })?
+    if !val_matches(p, "AS") { val_alias_label(mut p, false, true)? }
+}
+
+priv fn val_oracle_join_on(mut p: ValParser) fails { ValError } {
+    let context = p.expression_context
+    p.expression_context = .NoSubquery
+    defer { p.expression_context = context }
+    if val_key(p) is "LEFT" | "OUTER" | "INNER" | "JOIN" | "ON" { fail val_expected(p, "a join condition") }
+    val_search_condition(mut p)?
+}
+
+// Each explicit join specification replaces the separating comma.
+// Keep the specification, aliased factor and optional ON condition
+// separate for analysis. The first and last ranges may be empty.
+priv fn val_oracle_join_to_one(mut p: ValParser, item: (Span, Span, Span) -> ()) fails { ValError } {
+    val_need(mut p, "JOIN")?
+    val_need(mut p, "TO")?
+    val_need(mut p, "ONE")?
+    val_need(mut p, "(")?
+    let first = true
+    loop {
+        let comma = !first && val_take(mut p, ",")
+        let spec = p.i
+        if !comma {
+            if val_take(mut p, "INNER") { val_need(mut p, "JOIN")? }
+            else if val_key(p) is "LEFT" | "OUTER" {
+                let _ = val_take(mut p, "LEFT")
+                val_need(mut p, "OUTER")?
+                val_need(mut p, "JOIN")?
+            } else if !first { fail val_expected(p, "a comma or a join type") }
+        }
+        let table = p.i
+        val_oracle_join_table(mut p)?
+        let condition = p.i
+        if val_take(mut p, "ON") { val_oracle_join_on(mut p)? }
+        item(Span { start: spec, end: table }, Span { start: table, end: condition },
+            Span { start: condition, end: p.i })
+        if val_take(mut p, ")") { return }
+        first = false
+    }
+}

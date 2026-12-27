@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "SQLite parenthesized CASE operands can continue with nested expressions" {
+    let sql = "SELECT CASE (a)*CASE WHEN b THEN 3 ELSE 0 END WHEN 4 THEN 4 ELSE 1 END FROM t"
+    check_val_accept(sql, "sqlite")
+    assert extract_tables(parse_sql_with_dialect(sql, "sqlite")?) == ["t"]
+    check_val_error("SELECT CASE (a)", "sqlite", "Expected: WHEN")
+    check_val_error("SELECT CASE(x,y)", "sqlite", "Expected: WHEN")
+}
+
+test "SQLite accepts grouped sources and attaches each comma constraint to its right operand" {
+    for sql in [
+        "SELECT * FROM (a) JOIN (main.b) AS x USING (id)",
+        "SELECT * FROM (json_each('[1, 2]')) AS it",
+        "SELECT * FROM a, b ON a.k = b.k, c USING (id)",
+        "SELECT * FROM (a, b USING (id)) LEFT JOIN c ON c.id = b.id",
+        "SELECT * FROM (SELECT 1 AS x), (SELECT 2 AS x) ON 1",
+    ] { check_val_accept(sql, "sqlite") }
+    check_val_error("SELECT * FROM a ON a.id = 1", "sqlite", "end of statement, found: ON")
+    check_val_error("SELECT * FROM a, b ON", "sqlite", "Expected: an expression")
+    check_val_error("SELECT * FROM a, b USING ()", "sqlite", "Expected: identifier")
+    check_val_error("SELECT * FROM a JOIN b USING (a.id)", "sqlite", "Expected: ), found: .")
+    check_val_error("SELECT * FROM a, b ON 1", "postgres", "end of statement, found: ON")
+}
+
+test "SQLite join attributes combine independently and reject conflicting or excess modifiers" {
+    for kind in ["LEFT RIGHT", "RIGHT LEFT", "OUTER LEFT NATURAL", "LEFT NATURAL", "INNER CROSS"] {
+        check_val_accept("SELECT * FROM a $kind JOIN b", "sqlite")
+    }
+    for kind in ["OUTER", "INNER LEFT", "LEFT CROSS", "OUTER NATURAL", "OUTER INNER"] {
+        check_val_error("SELECT * FROM a $kind JOIN b", "sqlite", "a valid SQLite join type")
+    }
+    check_val_error("SELECT * FROM a LEFT RIGHT INNER JOIN b", "sqlite", "a valid SQLite join type")
+    check_val_error("SELECT * FROM a LEFT RIGHT NATURAL OUTER JOIN b", "sqlite", "Expected: JOIN")
+    check_val_error("SELECT * FROM a LEFT NATURAL JOIN b USING (id)", "sqlite", "end of statement, found: USING")
+    check_val_error("SELECT * FROM a LEFT RIGHT JOIN b", "postgres", "expected OUTER, SEMI, ANTI or JOIN")
+}
+
+test "SQLite WINDOW names remain visible in query and completion scopes" {
+    check_val_accept("SELECT * FROM t4 window, t4", "sqlite")
+    let sql = "SELECT sum(window) OVER window window FROM window window window window AS (ORDER BY window)"
+    check_val_accept(sql, "sqlite")
+    assert extract_tables(parse_sql_with_dialect(sql, "sqlite")?) == ["window"]
+    let request = completion_test_request("SELECT * FROM window w, users window |")
+    request.dialect = "sqlite"
+    let result = completion_context(request)
+    assert result.clause == "from"
+    assert result.tables_in_scope.len() == 2
+    assert result.tables_in_scope[0].name == "window"
+    assert result.tables_in_scope[1].alias == .Some("window")
+    request = completion_test_request("SELECT sum(v) OVER w FROM t WINDOW w AS (|)")
+    request.dialect = "sqlite"
+    assert completion_context(request).clause == "window"
+}

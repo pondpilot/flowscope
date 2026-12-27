@@ -1,5 +1,28 @@
 namespace flowscope
 
+priv fn tmpl_mode_config(mode: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("mode", .Str(mode.clone()))
+    obj.finish()
+}
+
+priv fn tmpl_lint_jinja(config: std.json.Value) -> Option<view std.json.Value> {
+    let .Some(rules) = config.get_view("ruleConfigs") else { return .None }
+    let .Some(templater) = rules.get_view("templater") else { return .None }
+    templater.get_view("jinja")
+}
+
+// A Jinja section can supply context or macros without repeating the
+// templater name in core. Explicit modes, including raw, take precedence.
+priv fn tmpl_lint_templater(config: std.json.Value) -> str {
+    if config.get_view("enabled") is .Some(toggle) && toggle.as_bool() == .Some(false) { return "" }
+    let .Some(rules) = config.get_view("ruleConfigs") else { return "" }
+    if rules.get_view("core") is .Some(core) && core.get_view("templater") is .Some(mode) {
+        return mode.as_str() ?? ""
+    }
+    if tmpl_lint_jinja(config).is_some() { "jinja" } else { "" }
+}
+
 /// dbt model names come from the last path component, before dialect normalization.
 pub fn dbt_model_name(source_name: str) -> str {
     let start: u64 = 0

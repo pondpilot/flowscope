@@ -1,0 +1,237 @@
+namespace flowscope
+
+// Role names can themselves be privilege names. The delimiter following
+// the complete list distinguishes role membership from privileges ON ...
+priv fn val_click_principal_list(mut p: ValParser, current: bool, parameters: bool) fails { ValError } {
+    loop {
+        if current && val_pair(mut p, "CURRENT_USER", "(") {
+            val_need(mut p, ")")?
+        } else {
+            if !parameters && val_matches(p, "{") { fail val_expected(p, "identifier") }
+            val_clickhouse_account_name(mut p)?
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_click_principals(mut p: ValParser, current: bool, parameters: bool) fails { ValError } {
+    val_click_principal_list(mut p, current, parameters)?
+    if val_take(mut p, "EXCEPT") { val_click_principal_list(mut p, current, parameters)? }
+}
+
+// Whole-table grants may use a prefix wildcard on the final name or
+// on a database followed by .*. Column grants require a concrete table.
+priv fn val_click_scope(mut p: ValParser, columns: bool, prefixes: bool = true) fails { ValError } {
+    let wildcard = val_take(mut p, "*")
+    if !wildcard {
+        if val_kind(p, "string") { fail val_expected(p, "an object name") }
+        val_ident(mut p)?
+        wildcard = prefixes && val_take(mut p, "*")
+    }
+    if val_take(mut p, ".") {
+        if wildcard { val_need(mut p, "*")? }
+        else if val_take(mut p, "*") { wildcard = true }
+        else {
+            if val_kind(p, "string") { fail val_expected(p, "a table name") }
+            val_ident(mut p)?
+            wildcard = prefixes && val_take(mut p, "*")
+        }
+    }
+    if columns && wildcard { fail val_expected(p, "a concrete table for column privileges") }
+}
+
+priv fn val_click_system_right(name: str) -> bool {
+    name is "SYSTEM" | "SYSTEM SHUTDOWN" | "SYSTEM KILL" | "SYSTEM DROP DNS CACHE" |
+        "SYSTEM DROP CONNECTIONS CACHE" | "SYSTEM PREWARM MARK CACHE" | "SYSTEM DROP MARK CACHE" |
+        "SYSTEM DROP ICEBERG METADATA CACHE" | "SYSTEM DROP PAIMON METADATA CACHE" |
+        "SYSTEM DROP AVRO SCHEMA CACHE" | "SYSTEM DROP PARQUET METADATA CACHE" |
+        "SYSTEM DROP POINT IN POLYGON CACHE" | "SYSTEM PREWARM PRIMARY INDEX CACHE" |
+        "SYSTEM DROP PRIMARY INDEX CACHE" | "SYSTEM DROP STATISTICS CACHE" |
+        "SYSTEM DROP VECTOR SIMILARITY INDEX CACHE" | "SYSTEM DROP UNCOMPRESSED CACHE" |
+        "SYSTEM DROP MMAP CACHE" | "SYSTEM DROP QUERY CONDITION CACHE" | "SYSTEM DROP QUERY CACHE" |
+        "SYSTEM DROP AI CALL RESULT CACHE" | "SYSTEM DROP ENCRYPTION HEADERS CACHE" |
+        "SYSTEM DROP COMPILED EXPRESSION CACHE" | "SYSTEM DROP FILESYSTEM CACHE" |
+        "SYSTEM DROP DISTRIBUTED CACHE" | "SYSTEM SYNC FILESYSTEM CACHE" | "SYSTEM DROP PAGE CACHE" |
+        "SYSTEM DROP SCHEMA CACHE" | "SYSTEM DROP FORMAT SCHEMA CACHE" | "SYSTEM DROP S3 CLIENT CACHE" |
+        "SYSTEM DROP TIME SERIES CACHES" | "SYSTEM DROP CACHE" | "SYSTEM RELOAD CONFIG" |
+        "SYSTEM RELOAD USERS" | "SYSTEM RELOAD MODEL" | "SYSTEM RELOAD DICTIONARY" |
+        "SYSTEM RELOAD FUNCTION" | "SYSTEM RELOAD EMBEDDED DICTIONARIES" |
+        "SYSTEM RELOAD ASYNCHRONOUS METRICS" | "SYSTEM RECONNECT ZOOKEEPER" | "SYSTEM RELOAD" |
+        "SYSTEM RESTART DISK" | "SYSTEM WAIT BLOBS CLEANUP" | "SYSTEM MERGES" | "SYSTEM TTL MERGES" |
+        "SYSTEM FETCHES" | "SYSTEM MOVES" | "SYSTEM PULLING REPLICATION LOG" | "SYSTEM CLEANUP" |
+        "SYSTEM VIEWS" | "SYSTEM TEST VIEW" | "SYSTEM STREAMING ENGINES" | "SYSTEM BACKGROUND" |
+        "SYSTEM DISTRIBUTED SENDS" | "SYSTEM REPLICATED SENDS" | "SYSTEM SENDS" |
+        "SYSTEM REPLICATION QUEUES" | "SYSTEM VIRTUAL PARTS UPDATE" | "SYSTEM REDUCE BLOCKING PARTS" |
+        "SYSTEM DROP REPLICA" | "SYSTEM SYNC REPLICA" | "SYSTEM REPLICA READINESS" |
+        "SYSTEM RESTART REPLICA" | "SYSTEM RESTORE REPLICA" | "SYSTEM RESTORE DATABASE REPLICA" |
+        "SYSTEM WAIT LOADING PARTS" | "SYSTEM WAIT QUERY RUNNER" | "SYSTEM SYNC DATABASE REPLICA" |
+        "SYSTEM SYNC TRANSACTION LOG" | "SYSTEM SYNC FILE CACHE" | "SYSTEM FLUSH DISTRIBUTED" |
+        "SYSTEM FLUSH LOGS" | "SYSTEM FLUSH ASYNC INSERT QUEUE" | "SYSTEM FLUSH OBJECT STORAGE QUEUE" |
+        "SYSTEM FLUSH" | "SYSTEM THREAD FUZZER" | "SYSTEM UNFREEZE" | "SYSTEM UNLOCK SNAPSHOT" |
+        "SYSTEM FAILPOINT" | "SYSTEM MEMORY" | "SYSTEM LISTEN" | "SYSTEM JEMALLOC" |
+        "SYSTEM LOAD PRIMARY KEY" | "SYSTEM UNLOAD PRIMARY KEY" | "SYSTEM INSTRUMENT ADD" |
+        "SYSTEM INSTRUMENT REMOVE" | "SYSTEM RESET DDL WORKER" | "SYSTEM RESET FILELOG"
+}
+
+priv fn val_click_right_name(name: str) -> bool {
+    if name.starts_with("SYSTEM") { return val_click_system_right(name) }
+    name is "ALL" | "ALL PRIVILEGES" | "NONE" | "USAGE" | "SELECT" | "INSERT" | "UPDATE" |
+        "DELETE" | "ALTER" | "ALTER TABLE" | "ALTER DELETE" | "ALTER UPDATE" | "ALTER COLUMN" |
+        "ALTER ADD COLUMN" | "ALTER MODIFY COLUMN" | "ALTER DROP COLUMN" | "ALTER COMMENT COLUMN" |
+        "ALTER CLEAR COLUMN" | "ALTER RENAME COLUMN" | "ALTER MATERIALIZE COLUMN" |
+        "ALTER MODIFY COMMENT" | "ALTER MODIFY DATABASE COMMENT" | "ALTER ORDER BY" | "ALTER SAMPLE BY" |
+        "ALTER ADD INDEX" | "ALTER DROP INDEX" | "ALTER MATERIALIZE INDEX" | "ALTER CLEAR INDEX" |
+        "ALTER INDEX" | "ALTER STATISTICS" | "ALTER ADD STATISTICS" | "ALTER DROP STATISTICS" |
+        "ALTER MODIFY STATISTICS" | "ALTER MATERIALIZE STATISTICS" | "ALTER PROJECTION" |
+        "ALTER ADD PROJECTION" | "ALTER DROP PROJECTION" | "ALTER MODIFY PROJECTION" |
+        "ALTER CLEAR PROJECTION" | "ALTER MATERIALIZE PROJECTION" | "ALTER CONSTRAINT" |
+        "ALTER ADD CONSTRAINT" | "ALTER DROP CONSTRAINT" | "ALTER MODIFY CONSTRAINT" | "ALTER TTL" |
+        "ALTER MODIFY TTL" | "ALTER MATERIALIZE TTL" | "ALTER REWRITE PARTS" | "ALTER SETTINGS" |
+        "ALTER MOVE PARTITION" | "ALTER FETCH PARTITION" | "ALTER FREEZE PARTITION" |
+        "ALTER UNLOCK SNAPSHOT" | "ALTER EXECUTE" | "ALTER DATABASE SETTINGS" | "ALTER NAMED COLLECTION" |
+        "ALTER HANDLER" | "ALTER DATABASE" | "ALTER VIEW" | "ALTER VIEW MODIFY QUERY" |
+        "ALTER VIEW MODIFY REFRESH" | "ALTER VIEW MODIFY SQL SECURITY" | "CREATE" | "CREATE DATABASE" |
+        "CREATE TABLE" | "CREATE VIEW" | "CREATE DICTIONARY" | "CREATE TEMPORARY TABLE" |
+        "CREATE ARBITRARY TEMPORARY TABLE" | "CREATE TEMPORARY VIEW" | "CREATE FUNCTION" |
+        "CREATE WORKLOAD" | "CREATE RESOURCE" | "CREATE NAMED COLLECTION" | "CREATE HANDLER" |
+        "DROP" | "DROP DATABASE" | "DROP TABLE" | "DROP VIEW" | "DROP DICTIONARY" | "DROP FUNCTION" |
+        "DROP WORKLOAD" | "DROP RESOURCE" | "DROP NAMED COLLECTION" | "DROP HANDLER" | "UNDROP TABLE" |
+        "TRUNCATE" | "TRUNCATE TABLE" | "OPTIMIZE" | "OPTIMIZE TABLE" | "BACKUP" | "KILL QUERY" |
+        "KILL TRANSACTION" | "MOVE PARTITION BETWEEN SHARDS" | "CREATE USER" | "ALTER USER" |
+        "DROP USER" | "CREATE TOKEN" | "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "ROLE ADMIN" |
+        "CREATE ROW POLICY" | "ALTER ROW POLICY" | "DROP ROW POLICY" | "CREATE MASKING POLICY" |
+        "ALTER MASKING POLICY" | "DROP MASKING POLICY" | "CREATE QUOTA" | "ALTER QUOTA" | "DROP QUOTA" |
+        "CREATE SETTINGS PROFILE" | "ALTER SETTINGS PROFILE" | "DROP SETTINGS PROFILE" |
+        "ALLOW SQL SECURITY NONE" | "SHOW" | "SHOW USERS" | "SHOW ROLES" | "SHOW ROW POLICIES" |
+        "SHOW QUOTAS" | "SHOW SETTINGS PROFILES" | "SHOW MASKING POLICIES" | "SHOW ACCESS" |
+        "SHOW DATABASES" | "SHOW TABLES" | "SHOW COLUMNS" | "SHOW DICTIONARIES" | "SHOW FILESYSTEM CACHES" |
+        "IMPERSONATE" | "EXECUTE AS" | "ACCESS MANAGEMENT" | "SHOW NAMED COLLECTIONS" | "SHOW NAMED COLLECTIONS SECRETS" |
+        "NAMED COLLECTION USAGE" | "USE NAMED COLLECTION" | "NAMED COLLECTION CONTROL" | "SOURCE READ" | "SOURCE WRITE" |
+        "NAMED COLLECTION" | "NAMED COLLECTION ADMIN" | "SHOW HANDLERS" | "HANDLER ADMIN" |
+        "SHOW CONNECTIONS" | "SET DEFINER" | "TABLE ENGINE" | "CHECK" | "DICTGET" |
+        "DISPLAYSECRETSINSHOWANDSELECT" | "INHERIT TABLE SECRETS" | "ADDRESSTOLINE" |
+        "ADDRESSTOLINEWITHINLINES" | "ADDRESSTOSYMBOL" | "DEMANGLE" | "INTROSPECTION" |
+        "READ" | "WRITE" | "CLUSTER" | "FILE" | "URL" | "REMOTE" | "MONGO" | "REDIS" |
+        "MYSQL" | "POSTGRES" | "SQLITE" | "ODBC" | "JDBC" | "HDFS" | "S3" | "HIVE" |
+        "AZURE" | "KAFKA" | "NATS" | "RABBITMQ" | "PULSAR" | "YTSAURUS" | "ARROW FLIGHT" |
+        "BIGQUERY" | "ELASTICSEARCH" | "DISK" | "MSSQL" | "ORACLE" | "SOURCES" | "AI FUNCTIONS" |
+        "AICLASSIFY" | "AIEMBED" | "AIEXTRACT" | "AIFILTER" | "AIGENERATE" | "AIREDACT" |
+        "AISIMILARITY" | "AITRANSLATE"
+}
+
+@derive(Copy, Eq)
+priv enum ValClickRight { Object, Columns, Parameter, Source }
+
+priv fn val_click_right(mut p: ValParser) -> ValClickRight fails { ValError } {
+    let start = p.i
+    let name = ""
+    while val_kind(p, "word") && !(val_key(p) is "ON" | "TO" | "FROM") && p.i - start < 6 {
+        if p.i > start { name.push(" ") }
+        name.push(val_key(p))
+        p.i += 1
+    }
+    if !val_click_right_name(name) {
+        if val_at(p.t, start) == "ALTER" && p.i > start + 2 {
+            p.i -= 1
+            fail val_expected(p, "ALTER privilege")
+        }
+        p.i = start
+        fail val_expected(p, "a ClickHouse privilege")
+    }
+    if name is "READ" | "WRITE" | "SOURCE READ" | "SOURCE WRITE" { return .Source }
+    if name is "CREATE USER" | "ALTER USER" | "DROP USER" | "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" |
+        "IMPERSONATE" | "EXECUTE AS" | "TABLE ENGINE" | "CREATE NAMED COLLECTION" | "ALTER NAMED COLLECTION" |
+        "DROP NAMED COLLECTION" | "SHOW NAMED COLLECTIONS" | "SHOW NAMED COLLECTIONS SECRETS" |
+        "NAMED COLLECTION" | "NAMED COLLECTION USAGE" | "USE NAMED COLLECTION" |
+        "NAMED COLLECTION ADMIN" | "NAMED COLLECTION CONTROL" { return .Parameter }
+    if !val_take(mut p, "(") { return .Object }
+    val_clickhouse_ident(mut p)?
+    while val_take(mut p, ",") { val_clickhouse_ident(mut p)? }
+    val_need(mut p, ")")?
+    .Columns
+}
+
+// Source parameters are case-sensitive. An engine name can also be an
+// alias for a source, e.g. PostgreSQL for POSTGRES.
+priv fn val_click_source_name(name: str) -> bool {
+    name is "FILE" | "File" | "URL" | "REMOTE" | "Distributed" | "MONGO" | "MongoDB" | "REDIS" | "Redis" |
+        "MYSQL" | "MySQL" | "POSTGRES" | "PostgreSQL" | "SQLITE" | "SQLite" | "ODBC" | "JDBC" | "HDFS" | "S3" |
+        "HIVE" | "Hive" | "AZURE" | "AzureBlobStorage" | "KAFKA" | "Kafka" | "NATS" | "RABBITMQ" | "RabbitMQ" |
+        "PULSAR" | "Pulsar" | "YTSAURUS" | "YTsaurus" | "ARROW_FLIGHT" | "ArrowFlight" | "BIGQUERY" | "BigQuery" |
+        "ELASTICSEARCH" | "Elasticsearch" | "DISK" | "Disk" | "MSSQL" | "ORACLE" | "Oracle"
+}
+
+priv fn val_click_right_parameter(mut p: ValParser, source: bool) fails { ValError } {
+    if val_take(mut p, "*") {
+        if val_take(mut p, ".") { val_need(mut p, "*")? }
+        return
+    }
+    if source && val_ident_at(p) && !val_click_source_name(unquote(p.t[p.i].text)) {
+        fail val_expected(p, "a ClickHouse source name")
+    }
+    val_clickhouse_ident(mut p)?
+    if !val_take(mut p, "*") && val_take(mut p, "(") {
+        val_clickhouse_access_name(mut p, "a non-empty privilege filter")?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_click_rights(mut p: ValParser) fails { ValError } {
+    loop {
+        let source = false
+        let parameter = false
+        let object = false
+        let columns = false
+        loop {
+            match val_click_right(mut p)? {
+                .Source => source = true,
+                .Parameter => parameter = true,
+                .Object => object = true,
+                .Columns => columns = true,
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, "ON")?
+        if (source || parameter) && (object || columns) {
+            // A global grant can combine parameter and table privileges.
+            if columns || !val_triple(mut p, "*", ".", "*") { fail val_expected(p, "*.* for mixed privileges") }
+        } else if source || parameter { val_click_right_parameter(mut p, source)? }
+        else { val_click_scope(mut p, columns)? }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_click_grant(mut p: ValParser) fails { ValError } {
+    let revoke = val_matches(p, "REVOKE")
+    p.i += 1
+    let cluster = val_matches(p, "ON")
+    if cluster { val_click_cluster(mut p)? }
+    let grant = revoke && val_triple(mut p, "GRANT", "OPTION", "FOR")
+    let admin = revoke && !grant && val_triple(mut p, "ADMIN", "OPTION", "FOR")
+    let target: view str = if revoke { "FROM" } else { "TO" }
+    let roles = false
+    if !revoke && val_pair(mut p, "CURRENT", "GRANTS") {
+        if val_take(mut p, "(") {
+            val_click_rights(mut p)?
+            val_need(mut p, ")")?
+        } else {
+            val_need(mut p, "ON")?
+            val_click_scope(mut p, false)?
+        }
+    } else {
+        let start = p.i
+        roles = (try val_click_principals(mut p, false, true)).is_ok() &&
+            (val_key(p) == target || val_has_pair(p, "ON", "CLUSTER") && val_at(p.t, p.i + 3) == target)
+        if !roles { p.i = start; val_click_rights(mut p)? }
+    }
+    if grant && roles || admin && !roles { fail val_expected(p, "the matching role or privilege option") }
+    if !cluster && val_matches(p, "ON") { val_click_cluster(mut p)?; cluster = true }
+    val_need(mut p, target)?
+    val_click_principals(mut p, true, true)?
+    if !cluster && val_matches(p, "ON") { val_click_cluster(mut p)?; cluster = true }
+    if !revoke {
+        let _ = val_triple(mut p, "WITH", val_choice(roles, "ADMIN", "GRANT"), "OPTION")
+        let _ = val_triple(mut p, "WITH", "REPLACE", "OPTION")
+    }
+    if !cluster { val_click_cluster(mut p)? }
+}

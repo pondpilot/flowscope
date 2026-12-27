@@ -1,23 +1,52 @@
 namespace flowscope
 
+// FOR UPDATE / SHARE OF takes relation names, or columns for Oracle
+// and T-SQL cursors.
+// A following wait modifier, LIMIT or second FOR is outside the name list.
+priv fn al_rf_lock_targets(doc: LintInput, at: u64, end: u64) -> Option<Span> {
+    let t = doc.tokens
+    if at + 3 >= end || !t[at].word("FOR") ||
+        !(dialect_family(doc.dialect) is "postgres" | "redshift" | "mysql" | "oracle" | "db2" | "mssql") { return .None }
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at + 1 }
+    let _ = val_take(mut p, "NO")
+    let _ = val_take(mut p, "KEY")
+    if !(val_take(mut p, "UPDATE") || val_take(mut p, "SHARE")) || !val_take(mut p, "OF") { return .None }
+    let start = p.i
+    loop {
+        if (try val_name(mut p)).is_err() { return .None }
+        if !val_take(mut p, ",") { break }
+    }
+    .Some(Span { start, end: p.i })
+}
+
 // The first TABLE in INSERT OVERWRITE TABLE dst TABLE src is optional
-// target syntax. The second begins the source query. DIRECTORY exports
-// are a separate statement variant with no AL or AM visitor.
-priv fn lint_after_insert_target(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
-    let i = start + 1
-    if i < end && tokens[i].word("OR") { i += 2 }
-    if i < end && tokens[i].word("REPLACE") { i += 1 }
-    if i < end && (tokens[i].upper is "LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY") { i += 1 }
-    if i < end && tokens[i].word("IGNORE") { i += 1 }
-    if i < end && tokens[i].word("OVERWRITE") { i += 1 }
-    if i < end && tokens[i].word("INTO") { i += 1 }
-    if i < end && tokens[i].word("LOCAL") { i += 1 }
-    if i >= end || tokens[i].word("DIRECTORY") { return end }
-    if tokens[i].word("TABLE") { i += 1 }
+// target syntax. The second begins the source query. In SQLite and
+// DuckDB, LOCAL and DIRECTORY can instead name the target itself.
+priv fn lint_insert_target(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let first = if dialect_family(dialect) == "mssql" { lint_skip_top(tokens, start + 1, end) } else { start + 1 }
+    let p = ValParser { t: tokens.view_of()[..end], i: first, sql: "", dialect }
+    val_insert_prefix(mut p)
+    if !(dialect is "duckdb" | "sqlite") {
+        if val_insert_directory_start(p) { return end }
+        if val_insert_table_prefix(p) { p.i += 1 }
+    }
+    p.i
+}
+
+priv fn lint_after_insert_target(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "generic") -> u64 {
+    let i = lint_insert_target(tokens, start, end, dialect)
     if i >= end { return end }
     i = std.num.max(i + 1, qualified_end(tokens, i))
     if i < end && tokens[i].word("AS") { i += 2 }
     std.num.min(i, end)
+}
+
+priv fn lint_merge_target(tokens: Vec<Token>, first: u64, end: u64, dialect: str) -> u64 {
+    let i = if dialect_family(dialect) == "mssql" { lint_skip_top(tokens, first, end) } else { first }
+    if dialect_family(dialect) == "databricks" && i + 2 < end && tokens[i].word("WITH") &&
+        tokens[i + 1].word("SCHEMA") && tokens[i + 2].word("EVOLUTION") { i += 3 }
+    if i < end && tokens[i].word("INTO") { i += 1 }
+    i
 }
 
 // MERGE can be the query body of a derived table (notably with T-SQL
@@ -47,4 +76,215 @@ priv fn lint_query_argument(doc: LintInput, open: u64) -> bool {
     !(name.upper is "IN" | "EXISTS" | "ALL" | "ANY" | "SOME" | "NOT" | "AND" | "OR" |
         "SELECT" | "WHERE" | "JOIN" | "FROM" | "AS" | "ON" | "BY" | "HAVING" | "QUALIFY" |
         "CASE" | "WHEN" | "THEN" | "ELSE" | "DISTINCT" | "BETWEEN" | "LATERAL")
+}
+
+// REPLACE introduces DDL in some grammars and a row-producing
+// INSERT variant in others. Use the same distinction as the parser.
+priv fn lint_create_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    tokens[start].word("CREATE") || tokens[start].word("REPLACE") && start + 1 < end &&
+        val_replace_ddl(dialect, tokens[start + 1].upper)
+}
+
+// Skip the same modifiers and DEFINER clause as the parser. A role
+// or account called TABLE must not be confused with the object kind.
+priv fn lint_create_kind(doc: LintInput, start: u64, end: u64) -> u64 {
+    if !lint_create_start(doc.tokens, start, end, doc.dialect) || doc.dialect == "generic" { return start + 1 }
+    let p = ValParser { t: doc.tokens.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start + 1 }
+    if (try val_create_prefix(mut p)).is_err() { return start + 1 }
+    if doc.dialect == "snowflake" && val_take(mut p, "INTERACTIVE") {
+        let _ = val_take(mut p, "MATERIALIZED")
+    }
+    if dialect_family(doc.dialect) == "databricks" && val_take(mut p, "PRIVATE") {
+        let _ = val_take(mut p, "STREAMING")
+        let _ = val_take(mut p, "LIVE")
+        let _ = val_take(mut p, "MATERIALIZED")
+    }
+    p.i
+}
+
+priv fn lint_view_query(doc: LintInput, kind: u64, end: u64) -> Option<Span> {
+    let t = doc.tokens
+    let depth = t[kind].depth
+    let limit = end
+    // CHECK OPTION applies to the view, not the statement's WHERE clause.
+    if end >= kind + 4 && t[end - 1].word("OPTION") && t[end - 2].word("CHECK") {
+        let i = end - 3
+        if t[i].upper is "LOCAL" | "CASCADED" { i -= 1 }
+        if t[i].word("WITH") && t[i].depth == depth { limit = i }
+    }
+    if dialect_family(doc.dialect) == "postgres" && kind > 0 && t[kind - 1].word("MATERIALIZED") &&
+        limit >= kind + 4 && t[limit - 1].word("DATA") {
+        let before = if t[limit - 2].word("NO") { limit - 3 } else { limit - 2 }
+        if t[before].word("WITH") && t[before].depth == depth { limit = before }
+    }
+    for i in kind + 1..limit {
+        if i + 1 >= limit || t[i].depth != depth || !t[i].word("AS") { continue }
+        if al_query_start(t[i + 1], doc.dialect) || t[i + 1].text == "(" {
+            return .Some(Span { start: i + 1, end: limit })
+        }
+    }
+    .None
+}
+
+// Only expose complete statements, never a SELECT followed by more
+// commands in the same procedure batch. The grammar skips parameter
+// defaults and WITH EXECUTE AS clauses before the body.
+priv fn lint_mssql_procedure_query(doc: LintInput, kind: u64, limit: u64) -> Option<Span> {
+    let end = limit
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: kind + 1, lint_extensions: true }
+    if !(try val_mssql_procedure_header(mut p)).is_ok() { return .None }
+    if val_take(mut p, "BEGIN") {
+        if p.i >= end || !t[end - 1].word("END") { return .None }
+        end -= 1
+        if p.i < end && t[end - 1].text == ";" { end -= 1 }
+    }
+    if p.i >= end || !(t[p.i].upper is "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+        return .None
+    }
+    let first = p.i
+    p.t = t.view_of()[..end]
+    if !(try val_statement(mut p)).is_ok() || p.i != end { return .None }
+    .Some(Span { start: first, end })
+}
+
+// These statements expose a SELECT without starting with it. Return token
+// bounds for the query alone, excluding COPY options and DDL layout clauses.
+priv fn lint_embedded_query(doc: LintInput, start: u64, end: u64) -> Option<Span> {
+    if start + 1 >= end { return .None }
+    let tokens = doc.tokens
+    let dialect = doc.dialect
+    let head = tokens[start]
+    if dialect == "snowflake" && head.word("DEFINE") && tokens[start + 1].word("VIEW") {
+        return lint_view_query(doc, start + 1, end)
+    }
+    if (head.word("ALTER") || lint_create_start(tokens, start, end, dialect)) && dialect != "generic" {
+        let kind = lint_create_kind(doc, start, end)
+        if dialect == "flink" && head.word("ALTER") && am_pair(tokens, kind, end, "MATERIALIZED", "TABLE") {
+            return lint_view_query(doc, kind + 1, end)
+        }
+        if kind < end && (tokens[kind].word("VIEW") && dialect != "materialize" ||
+            (dialect is "ansi" | "bigquery" | "flink") && tokens[kind].word("MODEL") ||
+            dialect == "snowflake" && tokens[kind].word("CORTEX") && am_pair(tokens, kind + 1, end, "SEARCH", "SERVICE")) {
+            return lint_view_query(doc, kind, end)
+        }
+        if kind < end && dialect == "redshift" && tokens[kind].word("MODEL") {
+            // Training data can be a named relation, a string or a
+            // parenthesized query. TARGET and FUNCTION follow the query.
+            let from = rf_next_keyword(tokens, kind + 1, end, head.depth, "FROM")
+            if from + 2 < end && tokens[from + 1].text == "(" {
+                return .Some(Span { start: from + 2, end: rf_close(tokens, from + 1, end) })
+            }
+        }
+        if kind < end && dialect == "mssql" && (tokens[kind].upper is "PROC" | "PROCEDURE") {
+            return lint_mssql_procedure_query(doc, kind, end)
+        }
+    }
+    if lint_utility_query(doc, start, end) is .Some(body) { return .Some(body) }
+    if (dialect_family(dialect) is "postgres" | "duckdb") && head.word("COPY") && tokens[start + 1].text == "(" {
+        let close = std.num.min(matching_paren(tokens, start + 1), end)
+        if start + 2 < close && (al_query_start(tokens[start + 2], dialect) ||
+            lint_grouped_query(tokens, start + 2, close, dialect)) {
+            return .Some(Span { start: start + 2, end: close })
+        }
+    }
+    if dialect == "db2" && head.word("ALTER") && tokens[start + 1].word("TABLE") {
+        for i in start + 2..end {
+            if tokens[i].depth == head.depth && i + 4 < end && tokens[i].word("ADD") &&
+                tokens[i + 1].word("MATERIALIZED") && tokens[i + 2].word("QUERY") && tokens[i + 3].text == "(" {
+                return .Some(Span { start: i + 4, end: std.num.min(matching_paren(tokens, i + 3), end) })
+            }
+        }
+    }
+    if !head.word("CREATE") && !(dialect == "db2" && head.word("DECLARE") && tokens[start + 1].word("GLOBAL")) {
+        return .None
+    }
+    if !(dialect is "greenplum" | "db2" | "materialize" | "vertica") { return .None }
+    let target = false
+    for i in start + 1..end {
+        if tokens[i].depth != head.depth { continue }
+        // Materialize treats a materialized view body as opaque SQL.
+        // Ordinary views still expose the complete SELECT to every rule.
+        if dialect == "materialize" && tokens[i].word("VIEW") && tokens[i - 1].word("MATERIALIZED") {
+            return .Some(Span { start: end, end })
+        }
+        if tokens[i].word("TABLE") || dialect == "vertica" && tokens[i].word("PROJECTION") { target = true }
+        if !target && (tokens[i].upper is "FUNCTION" | "PROCEDURE" | "TRIGGER" | "VIEW") { return .None }
+        if !target || !tokens[i].word("AS") || i + 1 >= end { continue }
+        let source = i + 1
+        if dialect == "vertica" && tokens[source].word("AT") { source += 2 }
+        if source >= end { break }
+        if tokens[source].text == "(" {
+            let close = std.num.min(matching_paren(tokens, source), end)
+            if source + 1 >= close || !al_query_start(tokens[source + 1], dialect) { continue }
+            if close + 1 >= end || !lint_set_operator(tokens[close + 1]) {
+                return .Some(Span { start: source + 1, end: close })
+            }
+        } else if !al_query_start(tokens[source], dialect) { continue }
+        for k in source + 1..end {
+            if tokens[k].depth != head.depth || (tokens[k - 1].upper is "." | "AS") { continue }
+            // In an unparenthesized Vertica CTAS or projection, ORDER BY
+            // belongs to the physical layout, not the SELECT.
+            if dialect == "vertica" && tokens[k].word("ORDER") && k + 1 < end && tokens[k + 1].word("BY") {
+                return .Some(Span { start: source, end: k })
+            }
+            if dialect == "greenplum" && tokens[k].word("DISTRIBUTED") ||
+                dialect == "vertica" && (tokens[k].upper is "SEGMENTED" | "UNSEGMENTED" | "KSAFE") {
+                let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: k }
+                if val_reserved(p, true) { return .Some(Span { start: source, end: k }) }
+            }
+            if dialect == "db2" && tokens[k].word("WITH") && k + 1 < end &&
+                (tokens[k + 1].upper is "NO" | "DATA" | "REPLACE") {
+                return .Some(Span { start: source, end: k })
+            }
+        }
+        return .Some(Span { start: source, end })
+    }
+    .None
+}
+
+// A hypothetical projection declares a name and references a table.
+// Its body is a query or an INDEX expression, followed by optional settings.
+priv fn lint_hypothetical_projection(t: Vec<Token>, kind: u64, end: u64) -> Option<(u64, u64)> {
+    if kind + 1 >= end || !t[kind].word("HYPOTHETICAL") || !t[kind + 1].word("PROJECTION") { return .None }
+    let name = rf_exists_name(t, kind + 2, end)
+    if name + 2 >= end || !t[name].ident() || !t[name + 1].word("ON") || !t[name + 2].ident() { return .None }
+    .Some((name, std.num.min(qualified_end(t, name + 2), end)))
+}
+
+// Each ClickHouse PROJECTION owns its own SELECT. A table can declare
+// several of them alongside a normal CREATE TABLE ... AS source query.
+// Index projections and a column named "projection" have no query body.
+priv fn lint_clickhouse_queries(doc: LintInput, start: u64, end: u64) -> Vec<Span> {
+    let t = doc.tokens
+    if start + 1 >= end || !(t[start].upper is "CREATE" | "ALTER") { return [] }
+    let kind = lint_create_kind(doc, start, end)
+    if lint_hypothetical_projection(t, kind, end) is .Some((_, open)) &&
+        open + 1 < end && t[open].text == "(" && al_query_start(t[open + 1], doc.dialect) {
+        return [Span { start: open + 1, end: std.num.min(end, matching_paren(t, open)) }]
+    }
+    if kind >= end || !t[kind].word("TABLE") { return [] }
+    let alter = t[start].word("ALTER")
+    let depth = t[start].depth
+    let bodies: Vec<Span> = []
+    let i = kind + 1
+    while i + 2 < end {
+        let at = i
+        i += 1
+        if t[at].depth == depth && (t[at].upper is "AS" | "SELECT") { break }
+        if alter && t[at].depth == depth && t[at].word("MODIFY") && t[at + 1].word("QUERY") &&
+            al_query_start(t[at + 2], doc.dialect) {
+            bodies.push(Span { start: at + 2, end })
+            break
+        }
+        if !t[at].word("PROJECTION") { continue }
+        if alter {
+            if t[at].depth != depth || !(t[at - 1].upper is "ADD" | "MODIFY") { continue }
+        } else if t[at].depth != depth + 1 || !(t[at - 1].text is "(" | ",") { continue }
+        let name = rf_exists_name(t, i, end)
+        if name + 2 >= end || t[name + 1].text != "(" || !al_query_start(t[name + 2], doc.dialect) { continue }
+        i = std.num.min(end, matching_paren(t, name + 1))
+        bodies.push(Span { start: name + 2, end: i })
+    }
+    move bodies
 }

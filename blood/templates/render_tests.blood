@@ -76,7 +76,7 @@ test "Jinja syntax errors precede rendering and preserve the first failure" {
     assert tmpl_test_error("{% if false %}{{ x + }}{% endif %}", "dbt")? ==
         "Template error: template syntax error: syntax error: unexpected end of variable block (in sql:1)"
     assert tmpl_test_error("{% macro m() %}\n{{ 'oops", "jinja")? ==
-        "Template error: template syntax error: syntax error: unknown statement macro (in sql:1)"
+        "Template error: template syntax error: syntax error: unexpected end of string (in sql:2)"
     assert tmpl_test_error("x\n{# no end", "dbt")? ==
         "Template error: template syntax error: syntax error: unexpected end of comment (in sql:2)"
     assert tmpl_test_error("{% do bad!() %}", "dbt")? ==
@@ -322,11 +322,25 @@ test "template depth limits cover blocks, joined expression chains and recursive
 }
 
 test "open captures count towards the work budget before evaluating further statements" {
-    let body = tmpl_parse("{% set text %}{{ 'x' * 4096 }}{{ missing.field }}{% endset %}")?
+    let program = tmpl_parse("{% set text %}{{ 'x' * 4096 }}{{ missing.field }}{% endset %}")?
     let env = tmpl_env(.Null, false)?
     env.steps = TMPL_STEP_LIMIT - 100
     let out = ""
-    let result = try tmpl_block(mut env, body, .None, mut out)
+    let result = try tmpl_block(mut env, program.body, TmplContext { macros: program.macros }, mut out)
     assert result is .Err(error) && error.message.contains("template expansion limit exceeded")
     assert out.is_empty()
+}
+
+test "template loop jumps track emitted iterations and discard dbt retries and captures" {
+    let hidden = "{% set x %}{% for a in [1,2] %}ignored{% endfor %}{% endset %}"
+    let prefix = "$hidden{% for p in ['a', '', 'b', 'c'] if p != 'b' %}{{ p }}"
+    let source = "$prefix{% else %}none{% endfor %}{{ missing_function('z') }}"
+    let issues: Vec<Issue> = []
+    let mapping = TemplateSourceMap { track: true }
+    let sql = tmpl_render(source, tmpl_mode_config("dbt"), mut issues, mut mapping)
+    assert issues.is_empty() && sql == "acz"
+    assert mapping.loop_jumps == [(1u64, prefix.len() + "{% else %}none".len())]
+    let unmapped = TemplateSourceMap {}
+    assert tmpl_render(source, tmpl_mode_config("dbt"), mut issues, mut unmapped) == sql
+    assert unmapped.loop_jumps.is_empty()
 }

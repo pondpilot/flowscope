@@ -1,0 +1,211 @@
+namespace flowscope
+
+// Materialize inherits PostgreSQL's SQL grammar, but its resource commands
+// have unparsed option groups and payloads. Mark only the grammar's actual
+// keywords and object references. In particular, a secret can contain
+// arbitrary text which must never be read as an editable SQL expression.
+priv fn cp_materialize_statement(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let head = t[0].upper
+    if head == "CREATE" { return cp_materialize_create(t, mut words) }
+    if head is "ALTER" | "DROP" { return cp_materialize_change(t, mut words) }
+    if head == "SHOW" { return cp_materialize_show(t, mut words) }
+    if head == "COPY" { cp_materialize_copy(t, mut words); return true }
+    if head is "CLOSE" | "FETCH" {
+        let p = ValParser { t, i: 1, sql: "", dialect: "materialize" }
+        if head == "FETCH" {
+            let _ = val_take(mut p, "FORWARD")
+            if val_kind(p, "number") || val_key(p) == "ALL" { p.i += 1 }
+            if !val_take(mut p, "IN") { let _ = val_take(mut p, "FROM") }
+        }
+        cp_mark_words(t[..p.i], .Keyword, mut words)
+        let after = cp_object_name(t, p.i, .Identifier, mut words)
+        if val_at(t, after) == "WITH" {
+            words.insert(t[after].start, .Keyword)
+            cp_mark_words(t[after + 1..], .Protected, mut words)
+        }
+        return true
+    }
+    if head == "DECLARE" {
+        let i = cp_object_name(t, 1, .Identifier, mut words)
+        if val_at(t, i) != "CURSOR" { return false }
+        let start = if val_at(t, i + 1) == "WITHOUT" { i + 4 } else { i + 2 }
+        if start < t.len() && t[start - 1].word("FOR") {
+            words.insert(t[0].start, .Keyword)
+            cp_mark_words(t[i..start], .Keyword, mut words)
+            if t[start].word("SUBSCRIBE") { cp_mark_words(t[start..], .Protected, mut words); return true }
+            cp_query_names(t[start..], "materialize", mut words)
+        }
+    } else if head == "EXPLAIN" {
+        for i in 1..t.len() {
+            if t[i].upper is "SELECT" | "FROM" | "FOR" { break }
+            if t[i].word("WITH") && val_at(t, i + 1) == "(" {
+                cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Protected, mut words)
+                break
+            }
+        }
+    }
+    false
+}
+
+priv fn cp_materialize_show(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let kind = val_at(t, 1)
+    if !(kind is "CREATE" | "COLUMNS" | "CONNECTIONS" | "CLUSTERS" | "CLUSTER" | "DATABASES" |
+        "INDEXES" | "MATERIALIZED" | "SECRETS" | "SCHEMAS" | "SINKS" | "SOURCES" | "TABLES" |
+        "TYPES" | "VIEWS" | "OBJECTS") { return false }
+    let i: u64 = if kind == "CREATE" { 3 } else { 2 }
+    if val_at(t, i - 1) is "MATERIALIZED" | "CLUSTER" { i += 1 }
+    if i > t.len() { return false }
+    cp_mark_words(t[..i], .Keyword, mut words)
+    if !(val_at(t, i) is "FROM" | "IN" | "ON" | "WHERE" | "LIKE") {
+        i = cp_object_name(t, i, .Identifier, mut words)
+    }
+    while val_at(t, i) is "FROM" | "IN" | "ON" {
+        let start = if val_at(t, i) == "IN" && val_at(t, i + 1) == "CLUSTER" { i + 2 } else { i + 1 }
+        cp_mark_words(t[i..start], .Keyword, mut words)
+        i = cp_object_name(t, start, .Identifier, mut words)
+    }
+    if val_at(t, i) is "LIKE" | "WHERE" {
+        words.insert(t[i].start, .Keyword)
+        if t[i].word("WHERE") {
+            cp_expression_names(t, i + 1, t.len(), "materialize", mut words)
+            // At the start of a predicate, LIKE '...' parses as a typed
+            // literal. In an ordinary binary predicate LIKE is an operator.
+            if i + 2 < t.len() && t[i + 1].word("LIKE") && t[i + 2].kind == "string" {
+                words.insert(t[i + 1].start, .Type)
+            }
+        }
+    }
+    true
+}
+
+priv fn cp_materialize_copy(t: [Token], mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    let query = val_at(t, 1) == "("
+    let i = if query { 1 } else { cp_object_name(t, 1, .Identifier, mut words) }
+    if val_at(t, i) == "(" {
+        let end = cp_group_end(t, i)
+        if end <= i + 1 { return }
+        let body = t[i + 1..end - 1]
+        if query && val_at(body, 0) == "SUBSCRIBE" {
+            words.insert(body[0].start, .Keyword)
+            let _ = cp_object_name(body, 1, .Identifier, mut words)
+        } else if query && val_at(body, 0) != "VALUES" { cp_query_names(body, "materialize", mut words) }
+        else {
+            cp_mark_words(body, .Protected, mut words)
+            if query && !body.is_empty() { words.insert(body[0].start, .Keyword) }
+        }
+        i = end
+    }
+    while i < t.len() && t[i].kind == "word" { words.insert(t[i].start, .Keyword); i += 1 }
+    if val_at(t, i) == "(" { cp_mark_words(t[i..], .Protected, mut words) }
+}
+
+priv fn cp_materialize_change(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, sql: "", dialect: "materialize", i: 1 }
+    let drop = t[0].word("DROP")
+    let valid = if drop { try val_materialize_drop(mut p) } else { try val_materialize_alter(mut p) }
+    if !(valid is .Ok(true)) { return false }
+    let kind = val_at(t, 1)
+    p.i = if kind == "MATERIALIZED" || (kind == "CLUSTER" && val_at(t, 2) == "REPLICA") { 3 } else { 2 }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    cp_mark_words(t, .Keyword, mut words)
+    let after = cp_name_list(t, p.i, mut words)
+    if drop || after >= t.len() { return true }
+    if t[after].upper is "RENAME" | "OWNER" | "IN" {
+        let _ = cp_object_name(t, after + 2, .Identifier, mut words)
+    } else if kind == "SECRET" && t[after].word("AS") {
+        cp_mark_words(t[after + 1..], .Protected, mut words)
+    } else if (kind is "SINK" | "SOURCE") && t[after].word("SET") {
+        // Only validated instance-size enumerators are keywords, even
+        // when single-quoted. General string literals remain untouched.
+        let at = if val_at(t, after + 3) == "=" { after + 4 } else { after + 3 }
+        if at < t.len() && t[at].kind == "string" { words.insert(t[at].start, .Keyword) }
+    }
+    true
+}
+
+priv fn cp_materialize_create(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, sql: "", dialect: "materialize", i: 1 }
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    let default_index = val_key(p) == "DEFAULT" && val_next(p) == "INDEX"
+    if default_index { p.i += 1 }
+    let kind = val_key(p).to_owned()
+    if kind == "MATERIALIZED" && val_next(p) == "VIEW" { p.i += 2 }
+    else if kind is "SOURCE" | "SINK" | "CONNECTION" | "CLUSTER" | "SECRET" | "INDEX" | "TYPE" { p.i += 1 }
+    else { return false }
+    val_if_not_exists(mut p)
+    if p.i >= t.len() || !t[p.i].ident() { return false }
+    // SQLFluff's CREATE CLUSTER grammar takes one name before an
+    // optional REPLICAS list or free-form options. This includes the
+    // single word REPLICA in the CREATE CLUSTER REPLICA form.
+    let name_end = if default_index { p.i } else { cp_path_end(t, p.i) }
+    if kind == "TYPE" && !(val_at(t, name_end + 1) is "(" | "LIST" | "MAP") { return false }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    cp_mark_words(t[p.i..name_end], .Identifier, mut words)
+    cp_mark_words(t[name_end..], .Protected, mut words)
+    let i = name_end
+    if kind == "TYPE" {
+        words.insert(t[i].start, .Keyword)
+        let row = val_at(t, i + 1) == "("
+        if !row { words.insert(t[i + 1].start, .Keyword) }
+        let open = if row { i + 1 } else { i + 2 }
+        if val_at(t, open) != "(" { return true }
+        // A composite field is an object reference, not a column alias.
+        // LIST and MAP have option names followed by opaque values.
+        for field in open + 1..cp_group_end(t, open) {
+            if t[field].depth != t[open].depth + 1 || !(t[field - 1].text is "(" | ",") { continue }
+            let end = cp_object_name(t, field, .Identifier, mut words)
+            if row { let _ = cp_declared_type(t, end, "materialize", mut words) }
+        }
+        return true
+    }
+    if kind == "MATERIALIZED" && val_at(t, i) == "(" {
+        cp_columns(t, i, "materialize", true, mut words)
+        i = cp_group_end(t, i)
+    }
+    if val_at(t, i) == "IN" && val_at(t, i + 1) == "CLUSTER" {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        i = cp_object_name(t, i + 2, .Identifier, mut words)
+    }
+    if kind == "SOURCE" && val_at(t, i) == "(" {
+        cp_columns(t, i, "materialize", true, mut words)
+        i = cp_group_end(t, i)
+    }
+    if i >= t.len() { return true }
+    if kind is "SOURCE" | "SINK" { cp_materialize_stream(t, i, kind == "SINK", mut words) }
+    else if kind == "CONNECTION" {
+        while i < t.len() && t[i].kind == "word" { words.insert(t[i].start, .Keyword); i += 1 }
+    } else if kind == "INDEX" && t[i].word("ON") {
+        words.insert(t[i].start, .Keyword)
+        i = cp_object_name(t, i + 1, .Identifier, mut words)
+        if val_at(t, i) == "USING" { words.insert(t[i].start, .Keyword) }
+    } else if (kind == "CLUSTER" && t[i].word("REPLICAS")) || t[i].word("AS") {
+        words.insert(t[i].start, .Keyword)
+    }
+    true
+}
+
+// A sink exposes the upstream relation through INTO. A source exposes
+// its connector and connection name. Subsequent FORMAT payloads and
+// parenthesized options are opaque in the Materialize dialect.
+priv fn cp_materialize_stream(t: [Token], start: u64, sink: bool, mut words: Map<u64, CpWord>) {
+    if !t[start].word("FROM") { return }
+    words.insert(t[start].start, .Keyword)
+    if sink {
+        let after = cp_object_name(t, start + 1, .Identifier, mut words)
+        if val_at(t, after) == "INTO" { words.insert(t[after].start, .Keyword) }
+        return
+    }
+    let connector = val_at(t, start + 1)
+    let i = start + 1
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" || t[at].depth != t[start].depth { continue }
+        if connector == "WEBHOOK" && t[at].word("CHECK") { break }
+        words.insert(t[at].start, .Keyword)
+        if t[at].word("CONNECTION") { i = cp_object_name(t, i, .Identifier, mut words) }
+        else if connector == "KAFKA" && (t[at].upper is "FORMAT" | "INCLUDE") { break }
+        else if connector == "WEBHOOK" && (t[at].upper is "HEADER" | "HEADERS") { break }
+    }
+}

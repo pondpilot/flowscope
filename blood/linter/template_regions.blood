@@ -1,0 +1,197 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LintTemplateComment {
+    range: Span
+    protected: bool
+}
+
+priv struct LintBranchNoqa {
+    ranges: Vec<Span>
+    mask: LintNoqa
+}
+
+// A source visitor sees each line once even when rendering reorders
+// or repeats it. Keep physical ranges, never values produced by a tag.
+// An ambiguous quote boundary disables the source indentation fallback.
+priv struct LintTemplateRegions {
+    track: bool = false
+    ambiguous: bool = false
+    visible: Vec<Span> = []
+    comments: Vec<LintTemplateComment> = []
+    brackets: Map<u64, Option<LtBracketRole>> = []
+    // Attached edits have no diagnostic of their own. Consult the
+    // primary mask at each edit, then return it to normal reporting.
+    primary: LintNoqa = LintNoqa {}
+    masks: Vec<LintBranchNoqa> = []
+    quoted: Vec<Span> = []
+    multiline: Set<u64> = []
+    anchors: Map<u64, Span> = []
+}
+
+// Expand the two edges separately. A comment or quote can span
+// an erased tag, repeated text or an entire control block. Preserve
+// the first discontinuity for diagnostics without copying tag output.
+priv fn lint_source_region(mapping: TemplateSourceMap, span: Span, raw: str) -> Option<(Span, Option<u64>)> {
+    let .Some((first, end)) = lint_source_run(mapping, span) else { return .None }
+    let .Some(last) = lint_source_byte(mapping, span.end - 1, raw.len()) else { return .None }
+    if first.start >= last.end || last.end > raw.len() ||
+        !raw.is_char_boundary(first.start) || !raw.is_char_boundary(last.end) { return .None }
+    let cut: Option<u64> = if end < span.end { .Some(first.end) } else { .None }
+    .Some((Span { start: first.start, end: last.end }, cut))
+}
+
+// A quote or comment can open near the end of one loop iteration
+// and close near the start of the next. Its physical endpoints may
+// be reversed or miss literal content on either side of that jump.
+priv fn lint_opaque_region(mapping: TemplateSourceMap, span: Span, raw: str,
+                          mut regions: LintTemplateRegions) -> Option<(Span, Option<u64>)> {
+    let bounds = lint_source_region(mapping, span, raw)
+    if bounds.is_none() { regions.ambiguous = true }
+    let jumps = mapping.loop_jumps.view_of()
+    let jump = jumps.partition_point { item => item.0 <= span.start }
+    if bounds.is_some() && (jump == jumps.len() || jumps[jump].0 >= span.end) { return bounds }
+    let first = lint_literal_index(mapping, span.start)
+    for i in first..mapping.literals.len() {
+        let part = mapping.literals[i]
+        if part.rendered.start >= span.end { break }
+        let copy = Span { start: std.num.max(span.start, part.rendered.start),
+            end: std.num.min(span.end, part.rendered.end) }
+        let source = lint_source_span(part, copy)
+        if bounds is .Some(pair) && pair.0.start <= source.start && source.end <= pair.0.end { continue }
+        regions.ambiguous = true
+        regions.quoted.push(source)
+    }
+    bounds
+}
+
+priv fn lint_visible_regions(sql: str, dialect: str, raw: str, mapping: TemplateSourceMap,
+                             config: std.json.Value, mut regions: LintTemplateRegions,
+                             primary: Option<view Set<u64>> = .None) {
+    let start = regions.visible.len()
+    regions.track = true
+    for part in mapping.literals { regions.visible.push(lint_source_span(part, part.rendered)) }
+    for tag in mapping.tags {
+        if tag.copies > 0 { regions.visible.push(tag.source) }
+    }
+    // A print can generate either delimiter of a comment. Only the
+    // rendered lexer knows which apparent SQL is actually comment text.
+    if !lt_comment_markers(sql) { return }
+    let executable: Vec<Span> = []
+    let tokens = lint_source_stream(sql, dialect) { span => executable.push(span) }
+    // An alternate directive only controls the source that the primary
+    // missed. In particular, a disable switch cannot leak out of its arm.
+    if primary is .Some(active) {
+        let mask = lint_noqa_template(raw, tokens, mapping, config)
+        if !lint_noqa_empty(mask) {
+            let ranges: Vec<Span> = []
+            for i in start..regions.visible.len() {
+                let range = regions.visible[i]
+                if !active.contains(range.start) { ranges.push(range) }
+            }
+            lint_region_union(mut ranges)
+            regions.masks.push(LintBranchNoqa { ranges: move ranges, mask: move mask })
+        }
+    }
+    // A generated MySQL executable marker has no source token that the
+    // ordinary patch validator could use to protect its version and body.
+    // Keep the whole operand together, including any nested delimiters.
+    for span in executable {
+        let .Some((range, _)) = lint_opaque_region(mapping, span, raw, mut regions) else { continue }
+        regions.quoted.push(range)
+    }
+    for token in tokens {
+        if token.kind != "comment" || token.start == token.end { continue }
+        let .Some((range, cut)) = lint_opaque_region(mapping, token.span(), raw, mut regions) else { continue }
+        let protected = cut.is_some() || token.text.starts_with("/*+") || token.text.starts_with("/*!") ||
+            token.text.starts_with("/*M!") || token.text.starts_with("/*m!")
+        regions.comments.push(LintTemplateComment { range, protected })
+    }
+}
+
+// The margin before a control can be in a different branch than
+// its body. Only plan an edit if that side was reached as well.
+priv fn lint_region_visible(regions: LintTemplateRegions, at: u64) -> bool {
+    !regions.track || lint_region_contains(regions.visible, at)
+}
+
+priv fn lint_region_contains(ranges: [Span], at: u64) -> bool {
+    let i = ranges.partition_point { span => span.end <= at }
+    i < ranges.len() && ranges[i].start <= at
+}
+
+priv fn lint_region_suppressed(regions: LintTemplateRegions, at: u64, code: str) -> bool {
+    for entry in regions.masks {
+        if lint_region_contains(entry.ranges, at) && lint_noqa_suppressed(entry.mask, at, code) { return true }
+    }
+    false
+}
+
+// A print can open or close a quoted token. A subsequent source LF
+// then belongs to the value, even when the line contains only SQL text.
+// Protect the range if any valid occurrence saw it inside a quote.
+priv fn lint_quoted_regions(tokens: [Token], mapping: TemplateSourceMap, raw: str, mut regions: LintTemplateRegions) {
+    for token in tokens {
+        if !(token.kind is "string" | "quoted") || token.start >= token.end { continue }
+        if lint_literal_at(mapping, token.span()).is_some() { continue }
+        let .Some((range, cut)) = lint_opaque_region(mapping, token.span(), raw, mut regions) else { continue }
+        regions.quoted.push(range)
+        if cut is .Some(at) && at + 3 < range.end && raw.is_char_boundary(at) {
+            // An erased tag splits the quoted segment. The missing
+            // margin is reported at that tag, but edited before the value.
+            let close = indent_template_open(raw[at..range.end])
+            if !close.is_empty() {
+                let stop = lt_template_end(raw, at + 2, range.end, close)
+                regions.anchors.insert(range.start, Span { start: at, end: stop })
+            }
+        } else if cut.is_none() && lt_newline(token.text) { regions.multiline.insert(range.start) }
+    }
+}
+
+priv fn lint_region_union(mut ranges: Vec<Span>) {
+    if ranges.len() < 2 { return }
+    ranges.sort_by_key { span => span.start }
+    let last: u64 = 0
+    for i in 1..ranges.len() {
+        let span = ranges[i]
+        if span.start <= ranges[last].end {
+            ranges[last].end = std.num.max(ranges[last].end, span.end)
+        } else {
+            last += 1
+            ranges[last] = span
+        }
+    }
+    ranges.truncate(last + 1)
+}
+
+// A physical comment can repeat, cross a control or overlap a quoted
+// value in a different render. Keep the union opaque to the SQL visitor.
+// Only a stable boundary can supply a comment indentation edit.
+priv fn lint_merge_regions(raw: str, mut regions: LintTemplateRegions) {
+    lint_region_union(mut regions.visible)
+    lint_region_union(mut regions.quoted)
+    if regions.comments.is_empty() { return }
+    regions.comments.sort_by_key { entry => entry.range.start }
+    let last: u64 = 0
+    for i in 1..regions.comments.len() {
+        let next = regions.comments[i]
+        let prior = regions.comments[last]
+        if next.range.start < prior.range.end {
+            regions.comments[last].protected = prior.protected || next.protected || prior.range != next.range
+            regions.comments[last].range.end = std.num.max(prior.range.end, next.range.end)
+        } else {
+            last += 1
+            regions.comments[last] = next
+        }
+    }
+    regions.comments.truncate(last + 1)
+    let quote: u64 = 0
+    for entry in mut regions.comments {
+        while quote < regions.quoted.len() && regions.quoted[quote].end <= entry.range.start { quote += 1 }
+        if quote < regions.quoted.len() && regions.quoted[quote].start < entry.range.end { entry.protected = true }
+        if entry.protected || !lt_newline(raw[entry.range.start..entry.range.end]) { continue }
+        for tag in lt_template_spans(raw, entry.range.start, entry.range.end) {
+            if lt_newline(raw[tag.start..tag.end]) { entry.protected = true; break }
+        }
+    }
+}

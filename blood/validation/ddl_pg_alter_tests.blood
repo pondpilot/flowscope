@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "PostgreSQL ALTER INDEX uses a one-based signed int16 column position" {
+    check_val_accept("ALTER INDEX app.ix ALTER COLUMN 1 SET STATISTICS -1", "postgres")
+    check_val_accept("ALTER INDEX app.ix ALTER 0x7fff SET STATISTICS 100", "postgres")
+    check_val_accept("ALTER INDEX app.ix ALTER COLUMN 0b1 SET STATISTICS DEFAULT", "postgres")
+    check_val_accept("ALTER INDEX app.ix ALTER 0o7 SET STATISTICS 0x100", "postgres")
+    check_val_error("ALTER INDEX ix ALTER COLUMN 0 SET STATISTICS 100", "postgres", "from 1 to 32767, found: 0")
+    check_val_error("ALTER INDEX ix ALTER COLUMN 32_768 SET STATISTICS 100", "postgres", "from 1 to 32767, found: 32_768")
+    check_val_error("ALTER INDEX ix ALTER 1e2 SET STATISTICS 100", "postgres", "literal int, found: 1e2")
+}
+
+test "PostgreSQL constraint attributes distinguish creation and alteration" {
+    check_val_accept("ALTER TABLE app.t ADD CONSTRAINT fk FOREIGN KEY (x) REFERENCES app.a (x) DEFERRABLE INITIALLY DEFERRED NOT VALID", "postgres")
+    check_val_accept("ALTER TABLE app.t ALTER CONSTRAINT fk NOT DEFERRABLE INITIALLY IMMEDIATE", "postgres")
+    check_val_accept("ALTER TABLE app.t ALTER CONSTRAINT fk NOT ENFORCED", "postgres")
+    check_val_error("ALTER TABLE t ALTER CONSTRAINT fk NOT VALID", "postgres", "other than NOT VALID")
+    check_val_error("ALTER TABLE t ALTER CONSTRAINT NOT DEFERRABLE", "postgres", "identifier, found: NOT")
+    check_val_error("ALTER TABLE t ALTER CONSTRAINT fk NOT DEFERRABLE INITIALLY DEFERRED", "postgres", "DEFERRABLE with INITIALLY DEFERRED")
+    check_val_error("ALTER TABLE t ALTER CONSTRAINT fk INITIALLY DEFERRED NOT DEFERRABLE", "postgres", "DEFERRABLE with INITIALLY DEFERRED")
+    check_val_error("CREATE TABLE t (x int, UNIQUE (x) NOT DEFERRABLE INITIALLY DEFERRED)", "postgres", "DEFERRABLE with INITIALLY DEFERRED")
+}
+
+test "PostgreSQL exclusion terms support plain and wrapped qualified operators" {
+    check_val_accept("ALTER TABLE t ADD CONSTRAINT e EXCLUDE USING btree (x WITH app.=)", "postgres")
+    check_val_accept("ALTER TABLE t ADD CONSTRAINT e EXCLUDE USING btree (x WITH OPERATOR(pg_catalog.=))", "postgres")
+    check_val_error("ALTER TABLE t ADD EXCLUDE (x WITH app.)", "postgres", "operator name, found: )")
+    check_val_error("ALTER TABLE t ADD EXCLUDE (x WITH 'app'.=)", "postgres", "identifier, found:")
+    check_val_error("ALTER TABLE t ADD EXCLUDE (x WITH OPERATOR(pg_catalog.))", "postgres", "exclusion operator")
+}
+
+test "PostgreSQL extension members use object-specific signatures" {
+    check_utility("ALTER EXTENSION ext ADD TEXT SEARCH CONFIGURATION app.english", "postgres")?
+    check_utility("ALTER EXTENSION ext ADD OPERATOR CLASS app.int_ops USING btree", "postgres")?
+    check_utility("ALTER EXTENSION ext DROP OPERATOR FAMILY app.int_ops USING btree", "postgres")?
+    check_utility("ALTER EXTENSION ext ADD TRANSFORM FOR app.custom LANGUAGE plpython3u", "postgres")?
+    check_utility("ALTER EXTENSION ext DROP CAST (numeric AS money)", "postgres")?
+    check_utility("ALTER EXTENSION ext ADD FOREIGN DATA WRAPPER fdw", "postgres")?
+    check_utility("ALTER EXTENSION ext ADD MATERIALIZED VIEW app.v", "postgres")?
+    check_utility("ALTER EXTENSION ext ADD ROUTINE app.f(integer)", "postgres")?
+    check_val_error("ALTER EXTENSION ext ADD OPERATOR CLASS idx", "postgres", "USING, found: EOF")
+    check_val_error("ALTER EXTENSION ext DROP TRANSFORM FOR app.t", "postgres", "LANGUAGE, found: EOF")
+    check_val_error("ALTER EXTENSION ext ADD CAST (text, int)", "postgres", "AS, found: ,")
+    check_val_error("ALTER EXTENSION ext ADD ROUTINE f(x int DEFAULT 0)", "postgres", "a function signature without defaults")
+    check_val_error("ALTER EXTENSION ext ADD UNKNOWN x", "postgres", "extension member, found: UNKNOWN")
+}
+
+test "PostgreSQL event triggers drop as lists and ordinary triggers cannot duplicate events" {
+    check_utility("DROP EVENT TRIGGER IF EXISTS tr1, tr2 CASCADE", "postgres")?
+    check_val_accept("CREATE TRIGGER tr BEFORE INSERT OR UPDATE OF x, y ON t FOR EACH ROW EXECUTE FUNCTION f()", "postgres")
+    check_val_error("CREATE TRIGGER tr BEFORE UPDATE OR UPDATE OF x ON t EXECUTE FUNCTION f()", "postgres", "distinct trigger event, found: UPDATE")
+    check_val_error("CREATE TRIGGER tr AFTER INSERT OR DELETE OR INSERT ON t EXECUTE FUNCTION f()", "postgres", "distinct trigger event, found: INSERT")
+    check_val_error("DROP EVENT TRIGGER tr1,", "postgres", "identifier, found: EOF")
+}
+
+test "PostgreSQL role names distinguish reserved spellings from mixed-case identifiers" {
+    check_utility("CREATE ROLE \"Public\"", "postgres")?
+    check_utility("CREATE ROLE \"None\"", "postgres")?
+    check_val_accept("ALTER TABLE t OWNER TO CURRENT_ROLE", "postgres")
+    check_val_error("CREATE ROLE public", "postgres", "non-reserved role name")
+    check_val_error("CREATE ROLE \"public\"", "postgres", "non-reserved role name")
+    check_val_error("ALTER ROLE \"Public\" RENAME TO \"none\"", "postgres", "non-reserved role name")
+    check_val_error("ALTER USER NONE SET application_name TO 'x'", "postgres", "non-reserved role name")
+    check_val_error("CREATE SCHEMA accounts AUTHORIZATION NONE", "postgres", "non-reserved role name")
+    check_val_error("ALTER TABLE t OWNER TO USER", "postgres", "identifier, found: USER")
+    check_val_error("CREATE TABLE t() USING \"\"", "postgres", "identifier, found:")
+}

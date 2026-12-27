@@ -1,0 +1,136 @@
+namespace flowscope
+
+priv fn val_flink_property(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { val_comment_value(mut p)?; return }
+    val_name(mut p)?
+    while val_take(mut p, "-") { val_name(mut p)? }
+}
+
+priv fn val_flink_session(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    match p.t[start].upper {
+        "SET" | "RESET" => {
+            if val_key(p) is "" | ";" { return }
+            val_flink_property(mut p)?
+            if p.t[start].word("RESET") { return }
+            val_need(mut p, "=")?
+            if val_kind(p, "number") {
+                p.i += 1
+                if val_kind(p, "word") { p.i += 1 }
+            } else { val_flink_property(mut p)? }
+        },
+        "LOAD" | "UNLOAD" => {
+            val_need(mut p, "MODULE")?
+            val_ident(mut p)?
+            if p.t[start].word("LOAD") && val_take(mut p, "WITH") { val_flink_options(mut p)? }
+        },
+        "STOP" => {
+            val_need(mut p, "JOB")?
+            val_comment_value(mut p)?
+            let _ = val_pair(mut p, "WITH", "SAVEPOINT")
+            let _ = val_pair(mut p, "WITH", "DRAIN")
+        },
+        _ => {
+            val_need(mut p, "JAR")?
+            val_comment_value(mut p)?
+        },
+    }
+}
+
+// BEGIN STATEMENT SET; and EXECUTE STATEMENT SET BEGIN put their first
+// delimiter in different positions. Every insert needs its own terminator.
+priv fn val_flink_statement_set(mut p: ValParser, begin: bool) fails { ValError } {
+    val_need(mut p, "STATEMENT")?
+    val_need(mut p, "SET")?
+    val_need(mut p, val_choice(begin, ";", "BEGIN"))?
+    loop {
+        if !val_matches(p, "INSERT") { fail val_expected(p, "INSERT") }
+        val_dml(mut p)?
+        val_need(mut p, ";")?
+        if val_take(mut p, "END") { break }
+    }
+}
+
+priv fn val_flink_plan(mut p: ValParser) fails { ValError } {
+    let compile = val_matches(p, "COMPILE")
+    p.i += 1
+    if compile { let _ = val_pair(mut p, "AND", "EXECUTE") }
+    if compile || val_matches(p, "PLAN") {
+        val_need(mut p, "PLAN")?
+        val_comment_value(mut p)?
+        if !compile { return }
+        val_if_not_exists(mut p)
+        val_need(mut p, "FOR")?
+    }
+    if val_matches(p, "INSERT") { val_dml(mut p)? }
+    else { val_flink_statement_set(mut p, false)? }
+}
+
+priv fn val_flink_explain(mut p: ValParser) fails { ValError } {
+    let explain = val_matches(p, "EXPLAIN")
+    p.i += 1
+    if !explain {
+        if val_take(mut p, "JOB") { val_comment_value(mut p)?; return }
+        let catalog = val_take(mut p, "CATALOG")
+        if !catalog && (val_key(p) is "DATABASE" | "FUNCTION" | "MODEL" | "CONNECTION") { p.i += 1 }
+        let _ = val_take(mut p, "EXTENDED")
+        if catalog { val_ident(mut p)? } else { val_name(mut p)? }
+        return
+    }
+    let details = false
+    loop {
+        if !(val_key(p) is "ESTIMATED_COST" | "CHANGELOG_MODE" | "JSON_EXECUTION_PLAN" | "PLAN_ADVICE") {
+            if details { fail val_expected(p, "EXPLAIN detail") }
+            break
+        }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+        details = true
+    }
+    let _ = val_pair(mut p, "PLAN", "FOR")
+    if val_matches(p, "INSERT") { val_dml(mut p)? }
+    else if val_take(mut p, "EXECUTE") { val_flink_statement_set(mut p, false)? }
+    else { val_query(mut p)? }
+}
+
+priv fn val_flink_show(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "CURRENT") {
+        if !val_take(mut p, "DATABASE") { val_need(mut p, "CATALOG")? }
+        return
+    }
+    if val_take(mut p, "CREATE") {
+        if val_take(mut p, "CATALOG") { val_ident(mut p)?; return }
+        if val_pair(mut p, "OR", "ALTER") || val_matches(p, "MATERIALIZED") {
+            val_need(mut p, "MATERIALIZED")?
+            val_need(mut p, "TABLE")?
+        } else if val_key(p) is "TABLE" | "VIEW" | "MODEL" | "CONNECTION" { p.i += 1 }
+        else { fail val_expected(p, "SHOW CREATE object") }
+        val_name(mut p)?
+        return
+    }
+    if val_take(mut p, "FULL") { val_need(mut p, "MODULES")?; return }
+    if val_take(mut p, "MODULES") || val_take(mut p, "JARS") || val_take(mut p, "JOBS") { return }
+    if val_take(mut p, "PARTITIONS") {
+        val_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_spark_properties(mut p)? }
+        return
+    }
+    if !val_take(mut p, "CATALOGS") {
+        let columns = val_take(mut p, "COLUMNS")
+        if !columns {
+            if val_take(mut p, "USER") { val_need(mut p, "FUNCTIONS")? }
+            else if val_take(mut p, "MATERIALIZED") { val_need(mut p, "TABLES")? }
+            else if val_key(p) is "DATABASES" | "TABLES" | "VIEWS" | "PROCEDURES" | "MODELS" |
+                "CONNECTIONS" | "FUNCTIONS" { p.i += 1 }
+            else { fail val_expected(p, "SHOW object") }
+        }
+        if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_name(mut p)? }
+        else if columns { fail val_expected(p, "FROM or IN") }
+    }
+    if val_take(mut p, "NOT") || (val_key(p) is "LIKE" | "ILIKE") {
+        if !val_take(mut p, "LIKE") { val_need(mut p, "ILIKE")? }
+        val_comment_value(mut p)?
+    }
+}

@@ -1,0 +1,226 @@
+namespace flowscope
+
+// ALGORITHM and SQL SECURITY belong to views. A DEFINER alone can
+// also introduce an event, routine or trigger.
+priv fn val_mysql_view_prefix(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    let algorithm = val_matches(p, "ALGORITHM")
+    val_create_view_params(mut p)?
+    let security = p.i >= start + 3 && p.t[p.i - 3].word("SQL") && p.t[p.i - 2].word("SECURITY")
+    if (algorithm || security) && !val_matches(p, "VIEW") { fail val_expected(p, "VIEW") }
+}
+
+priv fn val_mysql_view(mut p: ValParser, create: bool) fails { ValError } {
+    if create && p.dialect == "mariadb" { val_if_not_exists(mut p) }
+    val_mysql_table_name(mut p)?
+    if val_take(mut p, "(") {
+        val_mysql_identifier(mut p)?
+        while val_take(mut p, ",") { val_mysql_identifier(mut p)? }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+    if val_take(mut p, "WITH") {
+        if !val_take(mut p, "LOCAL") { let _ = val_take(mut p, "CASCADED") }
+        val_need(mut p, "CHECK")?
+        val_need(mut p, "OPTION")?
+    }
+}
+
+priv fn val_mysql_create(mut p: ValParser) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    let replace = val_pair(mut p, "OR", "REPLACE")
+    if !maria && val_has_pair(p, "SPATIAL", "REFERENCE") {
+        p.i += 1
+        val_mysql_srs(mut p, false, replace)?
+        return
+    }
+    if !replace && val_mysql_storage(mut p, "CREATE")? { return }
+    let temporary = val_take(mut p, "TEMPORARY") || (p.lint_extensions && val_take(mut p, "TEMP"))
+    let prefix = p.i
+    if !temporary { val_mysql_view_prefix(mut p)? }
+    let definer = p.i > prefix
+    let aggregate = val_take(mut p, "AGGREGATE")
+    if aggregate && !val_matches(p, "FUNCTION") { fail val_expected(p, "FUNCTION") }
+    let object = val_key(p).to_owned()
+    if replace && !maria && object != "VIEW" && !(p.lint_extensions && object == "TABLE") {
+        fail val_expected(p, "VIEW or SPATIAL REFERENCE SYSTEM after CREATE OR REPLACE")
+    }
+    if temporary && object != "TABLE" && !(maria && object == "SEQUENCE") { fail val_expected(p, "TABLE") }
+    if definer && !(object is "VIEW" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT" | "PACKAGE") {
+        fail val_expected(p, "VIEW, routine, TRIGGER or EVENT")
+    }
+    let index = object is "UNIQUE" | "FULLTEXT" | "SPATIAL"
+    if index { p.i += 1 }
+    if replace && val_next_is(p, "IF") && !(p.lint_extensions &&
+        (val_key(p) is "TABLE" | "USER" | "INDEX" | "VIEW" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT")) {
+        fail val_error(p, "Cannot combine OR REPLACE with IF NOT EXISTS")
+    }
+    if index || val_matches(p, "INDEX") {
+        val_need(mut p, "INDEX")?
+        val_mysql_index(mut p, object)?
+    } else if val_take(mut p, "TABLE") { val_create_table(mut p)? }
+    else if val_take(mut p, "VIEW") { val_mysql_view(mut p, true)? }
+    else if val_take(mut p, "DATABASE") || val_take(mut p, "SCHEMA") { val_create_database(mut p)? }
+    else if val_take(mut p, "FUNCTION") { val_mysql_routine(mut p, true, definer, aggregate)? }
+    else if val_take(mut p, "TRIGGER") { val_mysql_trigger(mut p)? }
+    else if val_take(mut p, "USER") { val_create_user(mut p)? }
+    else if val_take(mut p, "ROLE") { val_create_role(mut p)? }
+    else if val_take(mut p, "SERVER") { val_mysql_server(mut p, true)? }
+    else if maria && val_take(mut p, "PACKAGE") { val_mariadb_package(mut p, replace)? }
+    else if maria && val_take(mut p, "SEQUENCE") { val_create_sequence(mut p)? }
+    else if !maria && val_take(mut p, "RESOURCE") { val_mysql_resource_group(mut p, "CREATE")? }
+    else if !val_vendor_routine(mut p)? { fail val_expected(p, "an object type after CREATE") }
+}
+
+// LIKE copies a table definition and terminates the statement. A group
+// starting with a query is instead the first CTAS operand. For both forms
+// keep the cursor at the same boundary in validation and classification.
+priv fn val_mysql_create_table(mut p: ValParser) -> bool fails { ValError } {
+    val_if_not_exists(mut p)
+    val_mysql_table_name(mut p)?
+    let body = p.i
+    let grouped = val_pair(mut p, "(", "LIKE")
+    if grouped || val_take(mut p, "LIKE") {
+        val_mysql_table_name(mut p)?
+        if grouped { val_need(mut p, ")")? }
+        return false
+    }
+    if val_matches(p, "(") {
+        if val_next(p) is "SELECT" | "TABLE" | "WITH" | "VALUES" | "(" { return true }
+        val_columns(mut p)?
+    }
+    let _ = val_mysql_layout(mut p, false)?
+    let duplicate = val_take(mut p, "IGNORE") || val_take(mut p, "REPLACE")
+    let explicit = val_take(mut p, "AS")
+    if val_matches(p, "VALUE") && p.dialect == "mariadb" {
+        // The server recognizes singular VALUE only before the first
+        // parenthesized list, including a column, partition or UNION list.
+        for i in body..p.i {
+            if p.t[i].text == "(" { fail val_expected(p, "VALUES") }
+        }
+        return true
+    }
+    duplicate || explicit || (val_key(p) is "SELECT" | "TABLE" | "WITH" | "VALUES" | "(")
+}
+
+priv fn val_mysql_trigger(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    let native = p.dialect is "mysql" | "mariadb"
+    if native { val_mysql_object_name(mut p)? }
+    else { val_name(mut p)? }
+    if !val_take(mut p, "BEFORE") { val_need(mut p, "AFTER")? }
+    loop {
+        if !val_take(mut p, "INSERT") && !val_take(mut p, "UPDATE") && !val_take(mut p, "DELETE") {
+            fail val_expected(p, "INSERT, UPDATE or DELETE")
+        }
+        if p.dialect != "mariadb" || !val_take(mut p, "OR") { break }
+    }
+    val_need(mut p, "ON")?
+    if native { val_mysql_table_name(mut p)? }
+    else { val_name(mut p)? }
+    val_need(mut p, "FOR")?
+    val_need(mut p, "EACH")?
+    val_need(mut p, "ROW")?
+    if val_take(mut p, "FOLLOWS") || val_take(mut p, "PRECEDES") {
+        if native { val_mysql_identifier(mut p)? }
+        else { val_ident(mut p)? }
+    }
+    if val_matches(p, "BEGIN") { val_body(mut p)? }
+    else { val_statement(mut p)? }
+}
+
+priv fn val_mysql_charset(mut p: ValParser) -> bool {
+    val_pair(mut p, "CHARACTER", "SET") || val_take(mut p, "CHARSET") ||
+        (val_in_family(p, "mysql") && val_pair(mut p, "CHAR", "SET"))
+}
+
+priv fn val_mysql_database_options(mut p: ValParser, alter: bool) fails { ValError } {
+    let start = p.i
+    let native = p.dialect is "mysql" | "mariadb"
+    let mysql = p.dialect != "mariadb" || p.lint_extensions
+    let read_only: u64 = 2
+    loop {
+        if alter && mysql && val_pair(mut p, "READ", "ONLY") {
+            val_mysql_equal(mut p)
+            if p.dialect == "mysql" {
+                let value = if val_take(mut p, "DEFAULT") { 0 } else { val_mysql_ulong(mut p, "0, 1 or DEFAULT")? }
+                if value > 1 { p.i -= 1; fail val_expected(p, "0, 1 or DEFAULT") }
+                if read_only != 2 && value != read_only { fail val_error(p, "Conflicting READ ONLY declarations") }
+                read_only = value
+            } else {
+                if !(val_key(p) is "0" | "1" | "DEFAULT") { fail val_expected(p, "0, 1 or DEFAULT") }
+                p.i += 1
+            }
+            continue
+        }
+        if p.dialect == "mariadb" && val_take(mut p, "COMMENT") {
+            val_mysql_equal(mut p)
+            val_ddl_quoted(mut p)?
+            continue
+        }
+        let marked = val_take(mut p, "DEFAULT")
+        if val_mysql_charset(mut p) || val_take(mut p, "COLLATE") {
+            val_mysql_equal(mut p)
+            if !native { val_ident(mut p)? }
+            else { val_mysql_charset_value(mut p, p.dialect == "mariadb")? }
+        } else if mysql && val_take(mut p, "ENCRYPTION") {
+            val_mysql_equal(mut p)
+            if !native { val_ddl_quoted(mut p)? }
+            else if !(upper(val_mysql_string_value(mut p)?) is "Y" | "N") {
+                p.i -= 1
+                fail val_expected(p, "'Y' or 'N'")
+            }
+        } else if marked { fail val_expected(p, "character set, collation or encryption") }
+        else { break }
+    }
+    if alter && p.i == start { fail val_expected(p, "database option") }
+}
+
+priv fn val_mysql_column_option(mut p: ValParser, generated: bool = false) -> bool fails { ValError } {
+    if val_take(mut p, "KEY") || val_take(mut p, "VISIBLE") { return true }
+    if p.dialect == "mysql" && val_pair(mut p, "NOT", "SECONDARY") { return true }
+    if p.dialect == "mysql" &&
+        (val_take(mut p, "ENGINE_ATTRIBUTE") || val_take(mut p, "SECONDARY_ENGINE_ATTRIBUTE")) {
+        val_mysql_engine_attribute(mut p)?
+        return true
+    }
+    if generated { return false }
+    if (p.dialect is "mysql" | "mariadb") && val_triple(mut p, "SERIAL", "DEFAULT", "VALUE") { return true }
+    if p.dialect == "mariadb" {
+        if val_pair(mut p, "AS", "ROW") {
+            if !val_take(mut p, "START") { val_need(mut p, "END")? }
+            return true
+        }
+        if val_triple(mut p, "WITH", "SYSTEM", "VERSIONING") || val_mariadb_compression(mut p)? ||
+            val_mariadb_engine_option(mut p)? { return true }
+    }
+    if val_take(mut p, "ENGINE_ATTRIBUTE") || val_take(mut p, "SECONDARY_ENGINE_ATTRIBUTE") {
+        val_mysql_equal(mut p)
+        val_ddl_quoted(mut p)?
+    } else if val_take(mut p, "COLUMN_FORMAT") {
+        if !val_take(mut p, "FIXED") && !val_take(mut p, "DYNAMIC") { val_need(mut p, "DEFAULT")? }
+    } else if val_take(mut p, "STORAGE") {
+        if !val_take(mut p, "DISK") && !(p.dialect == "mysql" && val_take(mut p, "DEFAULT")) {
+            val_need(mut p, "MEMORY")?
+        }
+    } else if p.dialect == "mariadb" && val_triple(mut p, "WITHOUT", "SYSTEM", "VERSIONING") {
+        return true
+    } else { return false }
+    true
+}
+
+priv fn val_maria_period(mut p: ValParser, drop: bool) fails { ValError } {
+    let conditional = val_matches(p, "IF")
+    if drop { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else { val_if_not_exists(mut p) }
+    val_need(mut p, "FOR")?
+    if conditional && val_matches(p, "SYSTEM_TIME") { fail val_expected(p, "an application-time period") }
+    if drop { val_mysql_label(mut p)?; return }
+    val_mysql_identifier(mut p)?
+    val_need(mut p, "(")?
+    val_mysql_identifier(mut p)?
+    val_need(mut p, ",")?
+    val_mysql_identifier(mut p)?
+    val_need(mut p, ")")?
+}

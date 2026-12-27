@@ -1,0 +1,123 @@
+namespace flowscope
+
+test "Server audit targets enforce per-target units and creation paths" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SERVER AUDIT a TO FILE (MAXSIZE=2 GB, FILEPATH=N'logs', MAX_ROLLOVER_FILES=UNLIMITED, RESERVE_DISK_SPACE=OFF)",
+            "CREATE SERVER AUDIT a TO URL (PATH='logs', RETENTION_DAYS=30) WITH (ON_FAILURE=FAIL_OPERATION,QUEUE_DELAY=0)",
+            "CREATE SERVER AUDIT a TO EXTERNAL_MONITOR WITH (OPERATOR_AUDIT=ON,AUDIT_GUID='{CA761232-ED42-11CE-BACD-00AA0057B223}')",
+            "ALTER SERVER AUDIT a TO FILE (MAX_FILES=5) WITH (STATE=OFF)",
+            "ALTER SERVER AUDIT a TO URL (RETENTION_DAYS=3)",
+            "ALTER SERVER AUDIT a MODIFY NAME=[x.y]",
+            "ALTER SERVER AUDIT a REMOVE WHERE",
+            "DROP SERVER AUDIT a",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE SERVER AUDIT a TO FILE (MAXSIZE=8 MB)",
+            "CREATE SERVER AUDIT a TO FILE (FILEPATH='logs', MAXSIZE=1 KB)",
+            "CREATE SERVER AUDIT a TO FILE (FILEPATH='logs', MAX_FILES=UNLIMITED)",
+            "CREATE SERVER AUDIT a TO URL (FILEPATH='logs')",
+            "CREATE SERVER AUDIT a TO URL (PATH='logs', RETENTION_DAYS=-1)",
+            "CREATE SERVER AUDIT a TO URL (PATH='logs', MAXSIZE=UNLIMITED)",
+            "CREATE SERVER AUDIT a TO APPLICATION_LOG WITH (STATE=ON)",
+            "CREATE SERVER AUDIT a TO SECURITY_LOG WITH (AUDIT_GUID='xyz')",
+            "ALTER SERVER AUDIT a",
+            "ALTER SERVER AUDIT a WITH (AUDIT_GUID='ca761232-ed42-11ce-bacd-00aa0057b223')",
+            "DROP SERVER AUDIT IF EXISTS a",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Audit specifications distinguish server groups, database actions and principals" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DATABASE AUDIT SPECIFICATION s FOR SERVER AUDIT a ADD (SELECT, REFERENCES ON OBJECT::dbo.t BY dbo, PUBLIC, NULL), ADD (DATABASE_CHANGE_GROUP) WITH (STATE=ON)",
+            "ALTER DATABASE AUDIT SPECIFICATION s ADD (EXECUTE ON SCHEMA::dbo BY [u]), DROP (RECEIVE ON db..q BY u)",
+            "CREATE SERVER AUDIT SPECIFICATION s FOR SERVER AUDIT a ADD (SERVER_STATE_CHANGE_GROUP)",
+            "ALTER SERVER AUDIT SPECIFICATION s WITH (STATE=OFF)",
+            "DROP DATABASE AUDIT SPECIFICATION [audit.spec]",
+            "DROP SERVER AUDIT SPECIFICATION s",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE DATABASE AUDIT SPECIFICATION s WITH (STATE=ON)",
+            "CREATE DATABASE AUDIT SPECIFICATION s FOR SERVER AUDIT a DROP (DATABASE_CHANGE_GROUP)",
+            "CREATE DATABASE AUDIT SPECIFICATION s FOR SERVER AUDIT a ADD (SERVER_STATE_CHANGE_GROUP)",
+            "ALTER SERVER AUDIT SPECIFICATION s ADD (SELECT ON t BY PUBLIC)",
+            "ALTER DATABASE AUDIT SPECIFICATION s ADD (SELECT ON t)",
+            "ALTER DATABASE AUDIT SPECIFICATION s ADD (UPDATE ON t(x) BY u)",
+            "ALTER SERVER AUDIT SPECIFICATION s ADD (DDL_TABLE_EVENTS)",
+            "ALTER SERVER AUDIT SPECIFICATION s WITH (STATE=ON, STATE=OFF)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Audit and event filters share grouped comparisons and qualified functions" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SERVER AUDIT a TO SECURITY_LOG WHERE NOT ([schema_name] = N'tmp' AND id >= -2.5) OR pkg.eq(db.dbo.k,(3))",
+            "ALTER SERVER AUDIT a WHERE database_name NOT LIKE 'x%' AND k !< 1",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (WHERE x<>3 AND a.f(x,1E2))",
+            "CREATE EVENT SESSION s ON DATABASE ADD EVENT [m].[a].[b] (SET x=(3), y=N'k' ACTION (pkg.a, pkg.b) WHERE NOT x=1)",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER SERVER AUDIT a WHERE x",
+            "ALTER SERVER AUDIT a WHERE x=other",
+            "ALTER SERVER AUDIT a WHERE foo(x,1)",
+            "ALTER SERVER AUDIT a WHERE a.foo(1,2)",
+            "ALTER SERVER AUDIT a WHERE a..b = 1",
+            "ALTER SERVER AUDIT a WHERE x=0x01",
+            "ALTER SERVER AUDIT a WHERE (x = 2 OR)",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT p.e (WHERE x=(SELECT 1))",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Extended events keep their target list separate from event operations" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT pkg.e (), ADD EVENT p.f ADD TARGET p.t (SET x=1), ADD TARGET p.u",
+            "ALTER EVENT SESSION s ON DATABASE DROP EVENT p.e, DROP EVENT p.f WITH (STARTUP_STATE=ON)",
+            "ALTER EVENT SESSION s ON SERVER ADD TARGET p.t (SET x=-1) WITH (MAX_MEMORY=4 MB)",
+            "ALTER EVENT SESSION s ON DATABASE WITH (MAX_DISPATCH_LATENCY=INFINITE)",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a..b",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b.c.d",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT p.e, ADD TARGET p.t",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT p.e ADD TARGET p.t ()",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT p.e ADD TARGET p.t (ACTION (p.a))",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT p.e WITH (MAX_MEMORY=0x01 KB)",
+            "ALTER EVENT SESSION s ON DATABASE DROP EVENT p.e, ADD EVENT p.f",
+            "ALTER EVENT SESSION s ON SERVER ADD EVENT p.e ADD TARGET p.t",
+            "ALTER EVENT SESSION s ON SERVER DROP TARGET p.t (SET x=1)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQL Server 2025 documents audit LIKE and extended event duration" {
+    for d in ["mssql", "fabric"] {
+        check_utility("CREATE SERVER AUDIT a TO APPLICATION_LOG WHERE x LIKE 'a%'", d)?
+        check_utility("CREATE EVENT SESSION s ON SERVER ADD EVENT pkg.e WITH (MAX_DURATION=1 DAYS)", d)?
+        check_utility("ALTER EVENT SESSION s ON SERVER WITH (MAX_DURATION=UNLIMITED)", d)?
+        assert (try parse_sql_with_dialect("ALTER EVENT SESSION s ON SERVER WITH (MAX_DURATION=2 YEARS)", d)).is_err()
+        assert (try parse_sql_with_dialect("ALTER SERVER AUDIT a WHERE x LIKE 1", d)).is_err()
+    }
+}
+
+test "SQLFluff recovers local event names and general expressions only in lint" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (WHERE x LIKE 'a%')",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (WHERE x IS NULL)",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (WHERE x=1+2)",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (SET x=1+2)",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT e",
+            "ALTER EVENT SESSION s ON SERVER DROP EVENT e",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (SET x=0x01)",
+            "CREATE EVENT SESSION s ON SERVER ADD EVENT a.b (ACTION (f))",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}

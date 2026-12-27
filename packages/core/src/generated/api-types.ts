@@ -77,18 +77,42 @@ export interface FileSource {
 export type Dialect =
   | 'generic'
   | 'ansi'
+  | 'athena'
   | 'bigquery'
   | 'clickhouse'
   | 'databricks'
+  | 'db2'
+  | 'doris'
+  | 'dremio'
+  | 'drill'
+  | 'druid'
   | 'duckdb'
+  | 'dune'
+  | 'exasol'
+  | 'fabric'
+  | 'flink'
+  | 'greenplum'
   | 'hive'
+  | 'impala'
+  | 'mariadb'
+  | 'materialize'
   | 'mssql'
   | 'mysql'
   | 'oracle'
   | 'postgres'
+  | 'presto'
   | 'redshift'
+  | 'risingwave'
+  | 'singlestore'
   | 'snowflake'
-  | 'sqlite';
+  | 'solr'
+  | 'soql'
+  | 'sparksql'
+  | 'sqlite'
+  | 'starrocks'
+  | 'teradata'
+  | 'trino'
+  | 'vertica';
 
 /**
  * Options controlling the analysis behavior.
@@ -122,7 +146,7 @@ export type GraphDetailLevel = 'script' | 'table' | 'column';
 /**
  * Configuration for the SQL linter.
  *
- * Controls which lint rules are enabled/disabled. By default, all rules are enabled.
+ * By default, linting includes all rules applicable to the selected dialect and configuration.
  */
 export interface LintConfig {
   /**
@@ -130,7 +154,11 @@ export interface LintConfig {
    */
   enabled?: boolean;
   /**
-   * List of rule codes to disable (e.g., ["LINT_AM_008"]).
+   * Limit linting and fixes to these rule codes, names, SQLFluff groups or glob patterns. Omit to include all applicable rules. An empty list includes none.
+   */
+  enabledRules?: string[];
+  /**
+   * Exclude matching rule selectors, taking precedence over enabledRules.
    */
   disabledRules?: string[];
   /**

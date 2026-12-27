@@ -1,17 +1,32 @@
 namespace flowscope
 
-priv fn cp_implicit_column(tokens: [Token], i: u64) -> bool {
-    if i == 0 { return false }
-    if i + 1 < tokens.len() {
-        match tokens[i + 1].upper {
-            "," | "FROM" | "INTO" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" |
-            "OFFSET" | "QUALIFY" | "WINDOW" | "UNION" | "EXCEPT" | "INTERSECT" | ")" | ";" => (),
-            _ => return false,
-        }
+priv fn cp_alias_end(tokens: [Token], i: u64, dialect: str) -> bool {
+    match val_at(tokens, i + 1) {
+        "" | "," | "FROM" | "INTO" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" |
+        "OFFSET" | "QUALIFY" | "WINDOW" | "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | ")" | ";" => true,
+        "FOR" => dialect_family(dialect) == "mssql",
+        "|>" => dialect == "bigquery",
+        "|" => dialect == "bigquery" && val_at(tokens, i + 2) == ">",
+        _ => false,
     }
+}
+
+priv fn cp_implicit_column(tokens: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || !cp_alias_end(tokens, i, dialect) { return false }
     let prev = tokens[i - 1]
+    if prev.upper is "RLIKE" | "REGEXP" { return false }
+    if dialect == "teradata" && (prev.upper is "EQ" | "NE" | "LT" | "LE" | "GT" | "GE") { return false }
+    if dialect == "sqlite" && (prev.upper is "GLOB" | "MATCH") { return false }
+    if prev.word("PRIOR") && cp_prior_operator(dialect) { return false }
+    if (dialect is "snowflake" | "oracle") && prev.word("CONNECT_BY_ROOT") && i >= 2 &&
+        (tokens[i - 2].upper is "SELECT" | "DISTINCT" | "ALL" | ",") { return false }
+    if prev.word("FROM") && i >= 2 && tokens[i - 2].word("DISTINCT") { return false }
+    if prev.word("FOR") && i >= 2 && tokens[i - 2].word("VALUE") { return false }
+    if dialect == "oracle" && (prev.upper is "OLD" | "NEW") && i >= 2 &&
+        (tokens[i - 2].upper is "RETURNING" | ",") { return false }
+    if dialect == "postgres" && cp_pg_after_operator(tokens, i) { return false }
     match prev.upper {
-        "SELECT" | "DISTINCT" | "ALL" | "TOP" | "AND" | "OR" | "IS" | "NOT" | "IN" | "LIKE" |
+        "SELECT" | "DISTINCT" | "ALL" | "AND" | "OR" | "IS" | "NOT" | "IN" | "LIKE" |
         "ILIKE" | "WHEN" | "THEN" | "ELSE" | "AS" | "AT" | "COLLATE" | "OVER" | "BY" => false,
         _ => prev.ident() || prev.kind == "string" || prev.kind == "number" || prev.text == ")" || prev.text == "]",
     }
@@ -23,12 +38,17 @@ priv fn cp_operand(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRole>
     if i == 0 { return false }
     let prev = tokens[i - 1]
     if clause == .Tables && cp_table_role(tokens, i) == .Name {
-        return !prev.word("LATERAL") && !tokens[i].word("LATERAL") &&
+        // A new SELECT argument can follow the preceding argument's
+        // FROM list. Its first projection is not a table alias.
+        if prev.text == "," && tokens[i].depth > 0 && tokens[i].word("SELECT") &&
+            !(val_at(tokens, i + 1) is "." | "," | ")") { return false }
+        return !prev.word("LATERAL") && !tokens[i].word("LATERAL") && roles[i - 1] != .TableAlias &&
             !(tokens[i].word("ONLY") && i + 1 < tokens.len() && tokens[i + 1].ident()) &&
             !(prev.text == "(" && (tokens[i].upper is "SELECT" | "FROM" | "WITH" | "VALUES"))
     }
     if clause != .Projection && clause != .Expression && clause != .Assignment && clause != .JoinOn { return false }
     match prev.upper {
+        "QUALIFY" if roles[i - 1] == .Reference => return false,
         "SELECT" if tokens[i].word("DISTINCT") || tokens[i].word("ALL") => return false,
         "," if tokens[i].word("END") || tokens[i].word("UNION") || tokens[i].word("NOT") => return false,
         "BY" if tokens[i].word("ALL") => return false,
@@ -44,10 +64,14 @@ priv fn cp_operand(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRole>
     }
 }
 
-priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
+priv fn cp_identifier_roles(source: [Token], dialect: str, context: Map<u64, CpWord> = []) -> Vec<CpRole> {
     let roles: Vec<CpRole> = Vec.filled(source.len(), .Skip)
     let first = source[0]
     let create = first.word("CREATE")
+    if first.word("COPY") && dialect_family(dialect) != "postgres" && dialect != "duckdb" {
+        cp_copy_roles(source, dialect, mut roles)
+        return roles
+    }
     if first.word("SHOW") && source.len() > 1 && source[1].word("TBLPROPERTIES") {
         for i in 2..source.len() {
             if source[i].ident() { roles[i] = .Name }
@@ -65,50 +89,57 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
     let command: u64 = 0
     let item_start = tokens.len()
     let enclosing: Vec<(CpClause, u64, u64)> = []
+    let subscripts = dialect_family(dialect) == "postgres" || dialect == "teradata"
     let cursor = start
     while cursor < tokens.len() {
         let i = cursor
         cursor += 1
         let token = tokens[i]
+        // PostgreSQL and Teradata subscript expressions use SQL
+        // references. Nested commas don't start a new projection item.
+        if subscripts && token.text == "[" {
+            enclosing.push((clause, item_start, command))
+            clause = .Nested
+            continue
+        }
         if token.text == "(" {
-            enclosing.push((clause, i, command))
-            if clause == .Ctes && cursor < tokens.len() && cp_dml(tokens[cursor].upper) {
+            enclosing.push((clause, item_start, command))
+            if (clause == .Ctes || (clause == .Tables && dialect_family(dialect) == "mssql")) &&
+                cursor < tokens.len() && cp_dml(tokens[cursor].upper) {
                 command = cursor
             }
-            clause = cp_in_parens(tokens, i, clause, roles, dialect)
+            let relation = clause == .Tables && cursor < tokens.len() &&
+                ((dialect_family(dialect) == "databricks" && (tokens[cursor].upper is "DESCRIBE" | "DESC")) ||
+                (dialect == "duckdb" && (tokens[cursor].upper is "DESCRIBE" | "SUMMARIZE" | "PIVOT" | "UNPIVOT")) ||
+                (dialect_family(dialect) == "postgres" && tokens[cursor].word("TABLE")))
+            let call = clause == .Tables && dialect_family(dialect) == "databricks" && i > 1 &&
+                (tokens[i - 1].upper is "FROM" | "JOIN") && cp_table_role(tokens, i - 1) == .Name
+            clause = if relation { .Expression } else if call { .Nested } else { cp_in_parens(tokens, i, clause, roles) }
             continue
         }
-        if token.text == ")" {
-            let (outer, open, head) = enclosing.pop() ?? (CpClause.Skip, i, 0)
+        if token.text == ")" || (subscripts && token.text == "]") {
+            let (outer, item, head) = enclosing.pop() ?? (CpClause.Skip, tokens.len(), 0)
             clause = outer
+            if clause == .Rows && !(val_at(tokens, cursor) == "," && val_at(tokens, cursor + 1) == "(") {
+                clause = .Tables
+            }
+            item_start = item
             command = head
-            if outer == .Tables && cp_wrapped_table(tokens, open, i) {
-                cp_drop_references(mut roles, open + 1, i)
-            } else if outer is .Projection | .Expression | .Assignment | .JoinOn | .Nested {
-                cp_group_roles(tokens, open, i, dialect, mut roles)
-            }
             continue
         }
-        if token.text == "," && clause == .JoinOn { clause = .Tables }
+        if token.text == "," && (clause is .JoinOn | .Lateral) { clause = .Tables }
         if token.text == "," && clause == .Projection { item_start = cursor }
-        if token.text == "," && clause == .Assignment && command > 0 {
-            cursor = cp_assignment_value(tokens, cursor)
-            continue
-        }
-        if token.text == "," && clause == .Nested && !enclosing.is_empty() {
-            let (outer, open, _) = enclosing[enclosing.len() - 1]
-            if open > 0 && (tokens[open - 1].word("SELECT") || tokens[open - 1].word("WHERE") || tokens[open - 1].text == "=" ||
-                (outer == .Projection && tokens[open - 1].text == ",")) {
-                cp_drop_references(mut roles, open + 1, i)
-                clause = .Skip
+        if !token.ident() {
+            if token.text == "|>" || (token.text == "|" && cursor < tokens.len() && tokens[cursor].text == ">") {
+                if token.text == "|" { cursor += 1 }
+                clause = if cursor < tokens.len() && tokens[cursor].word("AS") { .Tables } else { .Expression }
+                continue
             }
-        }
-        if !token.ident() && !(token.text == "->" && (dialect is "generic" | "duckdb" | "clickhouse" | "databricks")) {
             cursor = cp_symbol_end(tokens, i, dialect)
             continue
         }
-        if i == item_start && dialect == "mssql" && token.ident() && cp_assignment_alias(tokens, i) {
-            roles[i] = .ColumnAlias
+        if i == item_start && dialect == "mssql" && token.ident() && cp_assignment_alias(tokens, i, context) {
+            if !token.text.starts_with("@") { roles[i] = .ColumnAlias }
             cursor += 1
             continue
         }
@@ -119,7 +150,106 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
                 continue
             }
         }
-        let after_as = i > 0 && tokens[i - 1].word("AS")
+        let after_as = i > 0 && tokens[i - 1].word("AS") && !(roles[i - 1] is .TableAlias | .ColumnAlias) &&
+            context.lookup(tokens[i - 1].start) != .Some(CpWord.Protected) &&
+            !(clause == .Projection && item_start == i - 1 && dialect_family(dialect) == "mysql")
+        if (dialect is "sqlite" | "redshift") && clause == .Projection && i == item_start + 1 && !token.word("AS") &&
+            roles[i - 1] == .Reference && context.lookup(tokens[i - 1].start) == .Some(CpWord.Identifier) &&
+            cp_alias_end(tokens, i, dialect) && !cp_reserved_word(token.upper, dialect) &&
+            !val_reserved(ValParser { t: tokens, i, dialect, sql: "", lint_extensions: true }, false) {
+            roles[i] = .ColumnAlias
+            continue
+        }
+        if dialect == "snowflake" && clause == .Projection &&
+            context.lookup(token.start) == .Some(CpWord.ColumnAlias) {
+            roles[i] = .ColumnAlias
+            continue
+        }
+        if dialect == "sqlite" && clause == .Tables && i > 0 && tokens[i - 1].word("ONLY") &&
+            context.lookup(tokens[i - 1].start) == .Some(CpWord.Identifier) {
+            if cp_next_clause(tokens, i, clause, dialect, command) is .Some(next) { clause = next; continue }
+            if token.word("ON") { clause = .JoinOn; continue }
+        }
+        // A fallback identifier such as QUALIFY or OFFSET need not
+        // change the clause or terminate the projection before its alias.
+        if (dialect is "sqlite" | "redshift") && clause == .Projection && !after_as &&
+            (cp_syntax_word(tokens, i) || cp_keyword_at(tokens, i, dialect)) {
+            let word = context.lookup(token.start) ?? CpWord.Ordinary
+            if word is .Function | .Type { continue }
+            if word == .Identifier {
+                roles[i] = if cp_keyword_alias(tokens, i, item_start, clause, dialect) { .ColumnAlias } else { .Reference }
+                continue
+            }
+        }
+        // A MySQL projection can contain an unquoted clause word as a
+        // variable, function or alias. Keep the actual FROM clause visible
+        // so its table aliases still receive the right CP02 policy.
+        if clause == .Projection && dialect_family(dialect) == "mysql" {
+            match context.lookup(token.start) ?? CpWord.Ordinary {
+                .Function | .Protected => continue,
+                .ColumnAlias => { roles[i] = .ColumnAlias; continue },
+                .Identifier if dialect == "mariadb" && token.word("LATERAL") &&
+                    i > item_start && cp_implicit_column(tokens, i, dialect) => {
+                    roles[i] = .ColumnAlias
+                    continue
+                },
+                .Identifier if cp_syntax_word(tokens, i) || cp_keyword_at(tokens, i, dialect) => {
+                    roles[i] = .Reference
+                    continue
+                },
+                _ => (),
+            }
+        }
+        // Spark's comma LATERAL function uses the LATERAL VIEW grammar.
+        // The table name and output names are direct identifiers there.
+        if clause == .Tables && token.word("LATERAL") && dialect_family(dialect) == "databricks" &&
+            i > 0 && tokens[i - 1].text == "," && cursor < tokens.len() && tokens[cursor].ident() &&
+            !tokens[cursor].word("VIEW") {
+            clause = .Lateral
+            continue
+        }
+        // A multipart SQL Server name may omit a qualifier. Resume the
+        // name after the extra dot instead of starting an implicit alias.
+        if clause == .Tables && (dialect_family(dialect) == "mssql" || dialect == "ansi") &&
+            i > 0 && tokens[i - 1].text == "." {
+            cursor = cp_mark_path(tokens, i, clause, dialect, mut roles)
+            continue
+        }
+        if (dialect is "ansi" | "bigquery") && clause == .Tables && token.word("WITH") &&
+            val_at(tokens, cursor) == "OFFSET" {
+            cursor += 1
+            if val_at(tokens, cursor) == "AS" { cursor += 1 }
+            if cursor < tokens.len() && tokens[cursor].ident() && !cp_syntax_word(tokens, cursor) {
+                roles[cursor] = .TableAlias
+                cursor += 1
+            }
+            continue
+        }
+        if dialect == "redshift" {
+            // SUPER unnesting names the value and its ordinal directly.
+            if clause == .Tables && after_as && val_at(tokens, cursor) == "AT" && cursor + 1 < tokens.len() {
+                roles[i] = .Name
+                roles[cursor + 1] = .Name
+                cursor += 2
+                continue
+            }
+            if clause == .Tables && token.word("UNPIVOT") && cp_table_role(tokens, i) == .Name &&
+                cursor < tokens.len() && tokens[cursor].ident() {
+                cursor = cp_mark_path(tokens, cursor, clause, dialect, mut roles)
+                continue
+            }
+            if clause == .Projection && token.word("EXCLUDE") && cp_redshift_exclude(tokens, i) {
+                cursor = if tokens[cursor].text == "(" { cp_group_end(tokens, cursor) }
+                    else { cp_mark_path(tokens, cursor, .Expression, dialect, mut roles) }
+                continue
+            }
+            if clause == .Nested && token.word("AS") && val_at(tokens, cursor + 1) == ")" &&
+                cursor < tokens.len() && tokens[cursor].ident() {
+                roles[cursor] = .ColumnAlias
+                cursor += 1
+                continue
+            }
+        }
         if after_as && (clause == .Projection || clause == .Tables) {
             roles[i] = if clause == .Projection { .ColumnAlias } else { .TableAlias }
             continue
@@ -127,18 +257,91 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
         if after_as && clause == .Expression { continue }
         if clause == .Columns {
             if i > 0 && (tokens[i - 1].text == "(" || tokens[i - 1].text == ",") {
-                roles[i] = .ColumnAlias
+                roles[i] = .Name
             }
             continue
         }
+        if dialect == "exasol" && clause == .Tables && (token.upper is "REFERENCING" | "PREFERRING") {
+            clause = .Expression
+            continue
+        }
+        if dialect == "exasol" && token.word("VALUES") && val_at(tokens, cursor) == "BETWEEN" {
+            let p = ValParser { t: tokens, sql: "", i, dialect }
+            if (try val_factor(mut p)) is .Ok(info) {
+                if cp_factor_alias(tokens, info) is .Some(at) { roles[at] = .TableAlias }
+                cursor = p.i
+            }
+            clause = .Expression
+            continue
+        }
+        if dialect == "oracle" && token.word("MULTISET") && (val_at(tokens, cursor) is "EXCEPT" | "INTERSECT" | "UNION") {
+            cursor += 1
+            if val_at(tokens, cursor) is "ALL" | "DISTINCT" { cursor += 1 }
+            continue
+        }
+        if dialect == "oracle" && clause == .Tables && token.word("WITH") &&
+            (val_at(tokens, cursor) is "CHECK" | "READ") {
+            clause = .Skip
+            continue
+        }
+        if dialect == "oracle" && clause == .Tables && i > 0 && (tokens[i - 1].text is "&" | "&&") {
+            cursor = cp_mark_path(tokens, i, clause, dialect, mut roles)
+            continue
+        }
+        if dialect == "databricks" && clause == .Tables && token.word("STREAM") && cursor < tokens.len() &&
+            tokens[cursor].ident() && !cp_syntax_word(tokens, cursor) {
+            cursor = cp_mark_path(tokens, cursor, clause, dialect, mut roles)
+            continue
+        }
+        // In a VALUES relation each comma introduces another expression
+        // row. Only the alias following the final row belongs to FROM.
+        if clause == .Tables && token.word("VALUES") && i > 0 &&
+            (tokens[i - 1].upper is "FROM" | "JOIN" | "," | "LATERAL") &&
+            (val_at(tokens, cursor) == "(" || dialect_family(dialect) == "databricks" && val_at(tokens, cursor) != "AS") {
+            clause = if val_at(tokens, cursor) == "(" { .Rows } else { .Expression }
+            continue
+        }
+        if dialect_family(dialect) == "databricks" && i > 0 {
+            if clause == .Projection && cp_spark_math(tokens, i) && val_at(tokens, cursor) == "FROM" {
+                roles[i] = .Reference
+                continue
+            }
+            if clause == .Projection && token.word("FROM") && tokens[i - 1].text == "," {
+                clause = .Tables
+                continue
+            }
+            // A word used as a table name no longer opens a clause or
+            // introduces a collation. The following label belongs to it.
+            if clause == .Tables && !token.word("AS") && roles[i - 1] == .Name &&
+                (tokens[i - 1].upper is "FROM" | "JOIN" | "COLLATE" | "OVER") &&
+                !val_reserved(ValParser { t: tokens, i, sql: "", dialect, lint_extensions: true }, true) {
+                roles[i] = .TableAlias
+                continue
+            }
+        }
         if token.ident() && cp_operand(tokens, i, clause, roles) && (clause == .Tables || !cp_value_word(token.upper, dialect)) {
             cursor = cp_mark_path(tokens, i, clause, dialect, mut roles)
+            continue
+        }
+        if clause == .Projection && cp_page_label(token.upper) && cp_page_operand(tokens, i) &&
+            !cp_reserved_word(token.upper, dialect) {
+            cursor = cp_mark_path(tokens, i, clause, dialect, mut roles)
+            continue
+        }
+        if (dialect_family(dialect) == "databricks" || (dialect is "sqlite" | "redshift") || cp_page_label(token.upper)) &&
+            (i == 0 || roles[i - 1] != .TableAlias) &&
+            cp_keyword_alias(tokens, i, item_start, clause, dialect) {
+            roles[i] = if clause == .Tables { .TableAlias } else { .ColumnAlias }
             continue
         }
         if token.word("SELECT") {
             clause = .Projection
             cursor = cp_projection_start(tokens, cursor, dialect)
             item_start = cursor
+            continue
+        }
+        if i == 0 && token.word("FROM") && (dialect_family(dialect) is "databricks" | "hive") {
+            cp_relation_names(tokens, cursor, dialect, mut roles)
             continue
         }
         if token.word("WITH") && (i == 0 || tokens[i - 1].text == "(" ||
@@ -149,9 +352,10 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
         }
         // A FROM-first query can follow a DuckDB WITH list's final comma.
         // FROM in that position starts the query, not another declaration.
-        if token.word("FROM") && (dialect is "duckdb" | "generic" | "clickhouse") &&
+        if token.word("FROM") && (dialect is "duckdb" | "generic" | "clickhouse" | "bigquery") &&
             (i == start || clause == .Query || (clause == .Tables && i > 0 && tokens[i - 1].text == "(") ||
-            (clause == .Ctes && dialect == "duckdb" && i > 0 && tokens[i - 1].text == ",")) {
+            (clause == .Ctes && dialect == "duckdb" && i > 0 && tokens[i - 1].text == ",") ||
+            (clause == .Ctes && dialect == "bigquery" && i > 0 && tokens[i - 1].text == ")")) {
             clause = .Tables
             continue
         }
@@ -160,15 +364,38 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
             command = i
             clause = .Skip
         }
+        if i == command && cp_dml(token.upper) {
+            clause = .Skip
+            cursor = cp_dml_target(tokens, command, dialect, mut roles)
+            continue
+        }
+        if token.word("USING") && clause == .Skip && tokens[command].depth == token.depth &&
+            (tokens[command].upper is "MERGE" | "DELETE") {
+            // MySQL's DELETE USING clause sits outside its FROM list.
+            let alias: CpRole = if dialect_family(dialect) == "mysql" { .ColumnAlias }
+                else { cp_dml_alias_role(tokens, command, dialect) }
+            cp_relation_names(tokens, cursor, dialect, mut roles, alias)
+        }
+        if dialect == "vertica" && token.word("TIMESERIES") && val_at(tokens, cursor + 1) == "AS" {
+            // TIMESERIES follows the SELECT statement's FROM and WHERE.
+            // Only a surrounding derived table places it inside FROM.
+            let outer = enclosing.len()
+            roles[cursor] = .ColumnAlias
+            while outer > 0 {
+                outer -= 1
+                let (parent, _, _) = enclosing[outer]
+                if parent == .Projection { break }
+                if parent is .Tables | .JoinOn { roles[cursor] = .TableAlias; break }
+            }
+            cursor += 1
+            clause = .Expression
+            continue
+        }
         if clause == .Ctes {
-            if i > 0 && !token.word("RECURSIVE") && !first.word("MERGE") && !first.word("UPDATE") && !first.word("DELETE") &&
+            if i > 0 && !(token.word("RECURSIVE") && tokens[i - 1].word("WITH")) &&
+                !first.word("MERGE") && !first.word("UPDATE") && !first.word("DELETE") &&
                 (tokens[i - 1].word("WITH") || tokens[i - 1].word("RECURSIVE") || tokens[i - 1].text == ",") {
-                // The CTE visitor descends into grouped set operands and
-                // other CTEs, but stops at scalar and derived subqueries.
-                let direct = for (outer, _, _) in enclosing {
-                    if !(outer is .Ctes | .Query) { break false }
-                } else { true }
-                if direct { roles[i] = .TableAlias }
+                roles[i] = .CteName
             }
             continue
         }
@@ -177,7 +404,7 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
             continue
         }
         if clause is .Projection | .Expression | .Assignment | .Nested | .JoinOn {
-            let end = cp_opaque_end(tokens, i, dialect, mut roles)
+            let end = cp_special_operand_end(tokens, i, dialect, mut roles)
             if end > i {
                 cursor = end
                 continue
@@ -193,13 +420,56 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
             continue
         }
         if clause == .Tables || clause == .JoinOn {
+            // ALL can precede a join direction or follow it. Consume the
+            // complete modifier sequence before considering an alias.
+            if dialect == "clickhouse" {
+                let p = ValParser { t: tokens, sql: "", i, dialect, lint_extensions: true }
+                if (val_click_join(mut p) ?? .None).is_some() {
+                    cursor = p.i
+                    clause = .Tables
+                    continue
+                }
+            }
+            if dialect == "oracle" && token.word("AS") && val_at(tokens, cursor) == "OF" {
+                let p = ValParser { t: tokens, sql: "", i, dialect, lint_extensions: true }
+                if (try val_oracle_version(mut p)).is_ok() && p.i > i {
+                    cursor = p.i
+                    continue
+                }
+            }
+            if token.word("FOR") &&
+                (val_at(tokens, cursor) is "VERSION" | "TIMESTAMP" | "SYSTEM_TIME" | "SYSTEM_VERSION" | "SYSTEM") {
+                let p = ValParser { t: tokens, sql: "", i, dialect, lint_extensions: true }
+                if (try val_table_version(mut p)).is_ok() && p.i > i {
+                    cursor = p.i
+                    continue
+                }
+            }
+            if dialect_family(dialect) == "mssql" && token.word("WITH") && i > 0 && tokens[i - 1].text == ")" &&
+                cursor < tokens.len() && tokens[cursor].ident() {
+                cursor = cp_mark_path(tokens, cursor, clause, dialect, mut roles)
+                continue
+            }
+            if dialect == "sqlite" && token.word("INDEXED") && val_at(tokens, cursor) == "BY" && cursor + 1 < tokens.len() {
+                roles[cursor + 1] = .Name
+                cursor += 2
+                continue
+            }
             let modifier = cp_table_modifier_end(tokens, i)
             if modifier > i {
                 cursor = modifier
+                if dialect_family(dialect) == "mssql" && (token.upper is "PIVOT" | "UNPIVOT") {
+                    if val_at(tokens, cursor) == "AS" { cursor += 1 }
+                    if cursor < tokens.len() && tokens[cursor].ident() && !cp_syntax_word(tokens, cursor) {
+                        roles[cursor] = .Name
+                        cursor += 1
+                    }
+                }
                 continue
             }
             match token.upper {
-                "JOIN" | "STRAIGHT_JOIN" | "APPLY" => {
+                "JOIN" | "STRAIGHT_JOIN" | "APPLY" if !token.word("APPLY") ||
+                    (i > 0 && (tokens[i - 1].upper is "CROSS" | "OUTER")) => {
                     clause = .Tables
                     continue
                 },
@@ -215,7 +485,7 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
                     clause = .Skip
                     continue
                 },
-                "AT" | "BEFORE" | "PIVOT" | "UNPIVOT" | "TABLESAMPLE" | "SAMPLE" | "GLOBAL" | "ASOF" |
+                "AT" | "BEFORE" | "PIVOT" | "UNPIVOT" | "GLOBAL" | "ASOF" |
                 "WITH" | "ORDINALITY" | "ONLY" => continue,
                 _ => (),
             }
@@ -233,31 +503,59 @@ priv fn cp_identifier_roles(source: [Token], dialect: str) -> Vec<CpRole> {
                 continue
             }
             if cp_next_clause(tokens, i, clause, dialect, command) is .Some(next) {
+                if next == .Projection && token.word("RETURNING") {
+                    if dialect_family(dialect) == "postgres" && val_at(tokens, cursor) == "WITH" &&
+                        val_at(tokens, cursor + 1) == "(" {
+                        cursor = cp_group_end(tokens, cursor + 1)
+                    }
+                    item_start = cursor
+                }
                 clause = next
-                if clause == .Assignment && command > 0 { cursor = cp_assignment_value(tokens, cursor) }
                 continue
             }
         }
         if clause == .Skip || clause == .Query || clause == .Into { continue }
+        if token.word("TOP") && dialect_family(dialect) != "mssql" && dialect != "generic" {
+            if clause == .Projection && i != item_start && cp_implicit_column(tokens, i, dialect) {
+                roles[i] = .ColumnAlias
+            } else if clause == .Tables && cp_table_role(tokens, i) == .TableAlias {
+                roles[i] = .TableAlias
+            }
+            continue
+        }
         if cp_time_zone(tokens, i) {
             cursor = i + 4
             continue
         }
-        if i > 0 && (tokens[i - 1].word("COLLATE") || tokens[i - 1].word("OVER")) {
+        if i > 0 && roles[i - 1] != .Name && (tokens[i - 1].word("COLLATE") || tokens[i - 1].word("OVER")) {
             cursor = cp_path_end(tokens, i)
             if cursor < tokens.len() && tokens[cursor].text == "(" { cursor = cp_group_end(tokens, cursor) }
             continue
         }
-        // Discarded FILTER prefixes have already been removed from the
-        // semantic stream. A remaining FILTER at the end can be an alias.
-        if clause == .Projection && token.word("FILTER") && i != item_start && cp_implicit_column(tokens, i) {
+        // A FILTER at the end or a time unit following a value can be
+        // an alias. The interval visitor has priority on an actual unit.
+        if clause == .Projection && i != item_start && (token.word("FILTER") ||
+            (dialect == "snowflake" && token.word("CONNECT_BY_ROOT")) ||
+            (dialect != "generic" && cp_time_unit(token.upper))) && cp_implicit_column(tokens, i, dialect) {
             roles[i] = .ColumnAlias
             continue
         }
-        if cp_value_word(token.upper, dialect) || cp_syntax_word(tokens, i) { continue }
+        if cp_value_word(token.upper, dialect) || cp_syntax_word(tokens, i) {
+            if ((dialect == "mariadb" && token.word("LATERAL")) ||
+                (token.upper is "TRUE" | "FALSE" | "NULL" | "INTERVAL" | "ALL" | "DISTINCT" |
+                "ROW" | "ROWS" | "GROUPS" | "RANGE") ||
+                cp_bare_function(token.upper, dialect)) && !cp_reserved_word(token.upper, dialect) {
+                if clause == .Tables && cp_table_role(tokens, i) == .TableAlias { roles[i] = .TableAlias }
+                else if clause == .Projection && i != item_start && !(token.upper is "TRUE" | "FALSE" | "NULL") &&
+                    cp_implicit_column(tokens, i, dialect) {
+                    roles[i] = .ColumnAlias
+                }
+            }
+            continue
+        }
         if clause == .Tables && cp_table_role(tokens, i) == .TableAlias {
             roles[i] = .TableAlias
-        } else if clause == .Projection && i != item_start && cp_implicit_column(tokens, i) {
+        } else if clause == .Projection && i != item_start && cp_implicit_column(tokens, i, dialect) {
             roles[i] = .ColumnAlias
         } else {
             cursor = cp_mark_path(tokens, i, clause, dialect, mut roles)

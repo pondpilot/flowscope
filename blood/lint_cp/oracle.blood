@@ -1,0 +1,225 @@
+namespace flowscope
+
+// A table and its attached database link share a lexer token. Each part
+// has its own spelling and diagnostic anchor. Keep qualified calls whole.
+priv fn cp_oracle_names(t: [Token], roles: Vec<CpRole>) -> (Vec<Token>, Vec<CpRole>) {
+    let names: Vec<Token> = []
+    let expanded: Vec<CpRole> = []
+    for i in 0..t.len() {
+        let token = t[i]
+        let role = if i < roles.len() { roles[i] } else { CpRole.Skip }
+        let linked = token.kind == "word" && token.text.contains("@") && token.end == token.start + token.text.len()
+        if linked && val_at(t, i + 1) == "(" {
+            let first = i
+            while first >= 2 && t[first - 1].text == "." && t[first - 2].ident() { first -= 2 }
+            linked = first > 0 && t[first - 1].word("INTO")
+        }
+        if !linked {
+            names.push(token.clone())
+            expanded.push(role)
+            continue
+        }
+        let start: u64 = 0
+        while start < token.text.len() {
+            let end = token.text.find_from("@", start) ?? token.text.len()
+            if start < end {
+                let text = token.text[start..end].clone()
+                names.push(Token { text, upper: upper(text), kind: "word",
+                    start: token.start + start, end: token.start + end, depth: token.depth })
+                expanded.push(role)
+            }
+            start = end + 1
+        }
+    }
+    (move names, move expanded)
+}
+
+// Parameter names have a dedicated grammar role. PL/SQL record fields
+// share the same type syntax and have editable identifier names.
+priv fn cp_oracle_parameters(t: [Token], open: u64, mut words: Map<u64, CpWord>, record: bool = false) -> u64 {
+    if val_at(t, open) != "(" { return open }
+    let i = open + 1
+    let depth = t[open].depth
+    while i < t.len() {
+        if t[i].text == ")" && t[i].depth == depth { return i + 1 }
+        if t[i].depth == depth + 1 && (t[i].word("DEFAULT") ||
+            (record && t[i - 1].word("NOT") && t[i].word("NULL"))) { words.insert(t[i].start, .Keyword) }
+        if t[i].depth != depth + 1 || !(t[i - 1].text is "(" | ",") || !t[i].ident() {
+            i += 1
+            continue
+        }
+        words.insert(t[i].start, if record { .Identifier } else { .Protected })
+        i += 1
+        while val_at(t, i) is "IN" | "OUT" | "NOCOPY" {
+            words.insert(t[i].start, .Keyword)
+            i += 1
+        }
+        i = cp_declared_type(t, i, "oracle", mut words)
+    }
+    i
+}
+
+priv fn cp_oracle_declaration(t: [Token], kind: str, mut words: Map<u64, CpWord>) {
+    let trigger = kind == "TRIGGER"
+    let attributes = false
+    let signature = kind == "FUNCTION"
+    let header = !kind.is_empty() && !trigger
+    let declarations = false
+    let declaration_start = t.len()
+    let returning = false
+    let i: u64 = 0
+    if signature || kind == "PROCEDURE" { i = cp_oracle_parameters(t, i, mut words) }
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].text == ";" { returning = false }
+        if t[at].kind != "word" { continue }
+        let key = t[at].upper
+        let prev = if at == 0 { "" } else { t[at - 1].upper }
+        let next = val_at(t, i)
+        if prev == ":" {
+            if key is "OLD" | "NEW" | "PARENT" {
+                words.insert(t[at].start, .Keyword)
+                if next == "." { i = cp_object_name(t, i + 1, .Identifier, mut words) }
+            } else { i = cp_object_name(t, at, .Protected, mut words) }
+        } else if next == "." {
+            let end = cp_path_end(t, at)
+            cp_mark_words(t[at..end], if val_at(t, end) == "(" { .Protected } else { .Identifier }, mut words)
+            i = end
+        } else if prev == "." || (next == ":=" && key != "NULL") || next == "%" {
+            words.insert(t[at].start, .Identifier)
+        } else if prev == "%" && oracle_attribute_name(key) {
+            words.insert(t[at].start, .Keyword)
+        } else if key is "FUNCTION" | "PROCEDURE" {
+            words.insert(t[at].start, .Keyword)
+            signature = key == "FUNCTION"
+            header = true
+            i = cp_object_name(t, i, .Function, mut words)
+            i = cp_oracle_parameters(t, i, mut words)
+        } else if signature && key == "RETURN" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_declared_type(t, i, "oracle", mut words)
+            signature = false
+        } else if kind == "TYPE" && (key is "OBJECT" | "UNDER") && t[at].depth == 0 {
+            attributes = true
+            words.insert(t[at].start, .Keyword)
+            if key == "UNDER" { i = cp_object_name(t, i, .Identifier, mut words) }
+        } else if attributes && t[at].depth == 1 && (prev is "(" | ",") && !(key is "MEMBER" |
+            "STATIC" | "CONSTRUCTOR" | "NOT" | "OVERRIDING" | "FINAL" | "MAP" | "ORDER") {
+            words.insert(t[at].start, .Identifier)
+            i = cp_declared_type(t, i, "oracle", mut words)
+        } else if (key == "OF" && (prev is "TABLE" | ")")) || (key == "BY" && prev == "INDEX") {
+            words.insert(t[at].start, .Keyword)
+            if next == "(" { i += 1 }
+            i = cp_declared_type(t, i, "oracle", mut words)
+        } else if key == "BEGIN" || key == "END" {
+            words.insert(t[at].start, .Keyword)
+            declarations = false
+        } else if declarations && key == "TYPE" && val_at(t, i + 1) == "IS" {
+            words.insert(t[at].start, .Keyword)
+            words.insert(t[i].start, .Identifier)
+            words.insert(t[i + 1].start, .Keyword)
+            i += 2
+            if val_at(t, i) == "RECORD" {
+                words.insert(t[i].start, .Keyword)
+                i = cp_oracle_parameters(t, i + 1, mut words, true)
+            } else if val_at(t, i) == "REF" && val_at(t, i + 1) == "CURSOR" {
+                cp_mark_words(t[i..i + 2], .Keyword, mut words)
+                i += 2
+                if val_at(t, i) == "RETURN" {
+                    words.insert(t[i].start, .Keyword)
+                    i = cp_object_name(t, i + 1, .Identifier, mut words)
+                }
+            } else if val_at(t, i) == "VARRAY" {
+                words.insert(t[i].start, .Type)
+                i += 1
+            }
+        } else if declarations && key == "CURSOR" && next != "(" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+            i = cp_oracle_parameters(t, i, mut words)
+            i = cp_oracle_cursor_return(t, i, mut words)
+        } else if key == "DECLARE" && i + 1 < t.len() && t[i].ident() && t[i + 1].text == ":=" {
+            // Without a datatype this is parsed as an assignment with
+            // an object reference, not a declaration section.
+            words.insert(t[at].start, .Identifier)
+        } else if key == "DECLARE" || (key == "TRIGGER" && prev == "COMPOUND") ||
+            ((key is "AS" | "IS") && t[at].depth == 0 && header && !attributes) {
+            words.insert(t[at].start, .Keyword)
+            declarations = true
+            declaration_start = i
+            header = false
+        } else if declarations && (at == declaration_start || prev == ";") &&
+            !(key is "TYPE" | "PRAGMA" | "SELECT" | "WITH" | "END" | "BEFORE" | "AFTER" | "MEMBER" |
+                "STATIC" | "CONSTRUCTOR" | "OVERRIDING" | "LANGUAGE" | "TABLE" | "VARRAY" | "VARYING" | "ARRAY") {
+            words.insert(t[at].start, .Identifier)
+            if next == "CONSTANT" {
+                words.insert(t[i].start, .Keyword)
+                i += 1
+            }
+            i = cp_declared_type(t, i, "oracle", mut words)
+        } else if trigger && (key is "NEW" | "OLD" | "PARENT") && !(prev is "AS" | "ON" | "OF") {
+            words.insert(t[at].start, .Keyword)
+            if next == "AS" {
+                words.insert(t[i].start, .Keyword)
+                i += 1
+            }
+            if val_at(t, i) != "." { i = cp_object_name(t, i, .Identifier, mut words) }
+        } else if key == "INTO" || (key == "FROM" && i < t.len() && t[i].ident() &&
+            val_at(t, cp_path_end(t, i)) != "(") {
+            if key == "INTO" { returning = false }
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if key == "RETURNING" {
+            returning = true
+            words.insert(t[at].start, .Keyword)
+        } else if (key is "OPEN" | "CLOSE" | "FETCH") && !(next is "FIRST" | "NEXT") {
+            words.insert(t[at].start, .Keyword)
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if (key == "RETURN" && next != "(") || (key == "BY" && prev == "ACCESSIBLE") ||
+            (key == "NULL" && (prev == "LOOP" || (declarations && prev == "NOT"))) ||
+            (key == "NAME" && prev == "JAVA") || (key == "MOD" && next != "(") ||
+            (key == "OF" && (prev is "IS" | "NOT" | "INDICES" | "VALUES" | "UPDATE")) ||
+            (key == "EMPTY" && (prev is "IS" | "NOT")) ||
+            (key == "REPEAT" && prev == ",") || (key == "REVERSE" && prev == "IN") ||
+            (key == "MERGE" && next == "INTO") || (key == "MATCHED" && (prev is "WHEN" | "NOT")) ||
+            (returning && (key is "OLD" | "NEW") && (prev is "RETURNING" | ",")) ||
+            (key == "OUT" && (prev is "USING" | "IN" | ",")) ||
+            (key is "RAISE" | "OTHERS" | "COMMIT" | "RECORD" | "DEFAULT" | "FOR" | "LOOP" |
+                "WHILE" | "IF" | "ELSIF" | "EXIT" | "CONTINUE" | "EXECUTE" | "IMMEDIATE" | "BULK" |
+                "COLLECT" | "INDICES" | "EXCEPTIONS" | "SAVE" | "ROWNUM") {
+            words.insert(t[at].start, .Keyword)
+        } else if (prev == "WHEN" && next == "THEN" && !(key is "INSERTING" | "DELETING" | "UPDATING" |
+            "TRUE" | "FALSE" | "NULL")) || prev == "RAISE" || (cp_time_unit(key) && prev == "(" &&
+                next != "(" && !words.contains(t[at].start)) {
+            words.insert(t[at].start, .Identifier)
+        } else if (trigger && (key is "BEFORE" | "AFTER" | "EACH" | "FOR" | "INSTEAD" | "OF" |
+            "NESTED" | "REFERENCING" | "CROSSEDITION" | "FOLLOWS" | "PRECEDES" | "ENABLE" | "DISABLE" |
+            "INSERTING" | "UPDATING" | "DELETING" | "STATEMENT" | "COMPOUND")) ||
+            (key is "MEMBER" | "STATIC" | "MAP" | "OVERRIDING" | "INSTANTIABLE" | "FINAL" | "RELIES_ON" |
+                "PERSISTABLE" | "CONSTRUCTOR" | "VARRAY" | "VARYING" | "ARRAY" | "RESULT_CACHE" |
+                "PIPELINED" | "POLYMORPHIC" | "AGGREGATE" | "PARALLEL_ENABLE" | "DETERMINISTIC" |
+                "AUTHID" | "CURRENT_USER" | "DEFINER" | "ACCESSIBLE" | "PRAGMA" |
+                "EXCEPTION" | "FORALL" | "TYPE" | "INDEX" | "LANGUAGE" | "JAVA") {
+            words.insert(t[at].start, .Keyword)
+        } else if next != "(" && !words.contains(t[at].start) &&
+            !(key is "TRUE" | "FALSE" | "NULL") && !cp_keyword_at(t, at, "oracle") &&
+            !cp_syntax_word(t, at) && cp_oracle_operand(prev) {
+            words.insert(t[at].start, .Identifier)
+        }
+    }
+}
+
+// In procedural expressions the name of a variable can itself be a
+// keyword in another SQL context, e.g. FOR power IN ... or IF names IS NULL.
+priv fn cp_oracle_operand(prev: str) -> bool {
+    prev is "SELECT" | "BY" | "RETURN" | "RETURNING" | "FOR" | "WHEN" | "IF" | "ELSIF" | "WHILE" |
+        "REPEAT" | "WHERE" | "THEN" | "ELSE" | "END" | "AND" | "OR" | "AS" | "OLD" | "NEW" |
+        "," | "(" | ":=" | "=" | "<>" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "**" | "||"
+}
+
+priv fn cp_oracle_cursor_return(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    if val_at(t, start) != "RETURN" { return start }
+    words.insert(t[start].start, .Keyword)
+    cp_declared_type(t, start + 1, "oracle", mut words)
+}

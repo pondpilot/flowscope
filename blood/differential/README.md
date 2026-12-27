@@ -48,9 +48,12 @@ node blood/differential/run.mjs --sqlfluff "$SQLFLUFF_CHECKOUT" --sqlfluff-lint 
 
 Each `.sql` file under a supported `test/fixtures/dialects/<dialect>`
 directory supplies an analysis and a splitting request. The runner maps
-`tsql` to `mssql` and `sparksql` to `databricks`. It preserves complete files,
-including invalid statements, comments and line endings. Rust determines
-the expected diagnostics and recovery behavior. SQLFluff itself is never
+`tsql` to `mssql` and uses separate `sparksql` and `databricks` profiles.
+It preserves complete files, including invalid statements, comments and
+line endings. The frozen Rust package predates some profiles. Its unsupported
+dialect responses count as differences. Use the
+[SQLFluff comparison](../../docs/dialect-parity.md) to measure current
+coverage independently of the Rust reference. SQLFluff itself is never
 executed. The initial corpus used revision
 `985ad02cbc2a626d47efcf64f0c8573e75ce11e8`.
 

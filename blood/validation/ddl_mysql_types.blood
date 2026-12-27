@@ -1,0 +1,170 @@
+namespace flowscope
+
+// In MariaDB JSON_TABLE has a smaller set of field types, and SERIAL
+// is a column shorthand. A table's COLLATE is a column attribute and
+// can also follow other attributes such as NOT NULL.
+@derive(Copy, Eq)
+priv enum ValMysqlTypeContext { Column, Routine, JsonTable }
+
+// The scanner admits DECIMAL_NUM for a single display width. Precision
+// pairs instead consist of two NUM tokens, as do REAL(M,D) and DOUBLE(M,D).
+priv fn val_mysql_field_length(mut p: ValParser, scale: bool = false, pair: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    if pair || (scale && val_next_is(p, ",")) {
+        val_mysql_num(mut p)?
+        val_need(mut p, ",")?
+        val_mysql_num(mut p)?
+    } else {
+        if !val_kind(p, "number") { fail val_expected(p, "literal int") }
+        let raw = p.t[p.i].text
+        let end = lex_digits(raw, 0, 10, false)
+        if end < raw.len() && (raw.byte(end) != '.' || lex_digits(raw, end + 1, 10, false) != raw.len()) {
+            fail val_expected(p, "decimal length")
+        }
+        p.i += 1
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_field_sign(mut p: ValParser) {
+    if p.dialect == "mysql" {
+        while val_key(p) is "SIGNED" | "UNSIGNED" | "ZEROFILL" { p.i += 1 }
+    } else if val_take(mut p, "UNSIGNED") { let _ = val_take(mut p, "ZEROFILL") }
+    else if val_take(mut p, "ZEROFILL") { let _ = val_take(mut p, "UNSIGNED") }
+    else { let _ = val_take(mut p, "SIGNED") }
+}
+
+priv fn val_mysql_bit_literal(p: ValParser) -> bool {
+    if val_kind(p, "number") { return p.t[p.i].text.starts_with("0b") }
+    if !val_kind(p, "string") || !val_key(p).starts_with("B'") { return false }
+    let raw = p.t[p.i].text
+    raw.len() >= 3 && lex_digits(raw, 2, 2, false) == raw.len() - 1
+}
+
+priv fn val_mysql_enum_values(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if !val_plain_literal(p) && !val_mysql_hex_literal(p) && !val_mysql_bit_literal(p) {
+            fail val_expected(p, "a string, bit or hex literal")
+        }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mariadb_compression(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect != "mariadb" || !val_take(mut p, "COMPRESSED") { return false }
+    if val_take(mut p, "=") || val_take(mut p, ":=") { val_mysql_identifier(mut p)? }
+    true
+}
+
+priv fn val_mysql_text_modifiers(mut p: ValParser, national: bool, compressible: bool) fails { ValError } {
+    let compressed = compressible && val_mariadb_compression(mut p)?
+    if national { let _ = val_take(mut p, "BINARY"); return }
+    if !val_take(mut p, "BYTE") {
+        let binary = val_take(mut p, "BINARY")
+        if val_mysql_charset(mut p) {
+            val_mysql_charset_value(mut p)?
+        } else if !val_take(mut p, "ASCII") { let _ = val_take(mut p, "UNICODE") }
+        if !binary && !val_take(mut p, "BINARY") && p.dialect == "mariadb" &&
+            val_take(mut p, "COLLATE") { val_mysql_charset_value(mut p, true)? }
+    }
+    if compressible && !compressed { let _ = val_mariadb_compression(mut p)? }
+}
+
+priv fn val_mysql_char_type(mut p: ValParser, key: str, context: ValMysqlTypeContext) fails { ValError } {
+    let national = key is "NATIONAL" | "NCHAR" | "NVARCHAR"
+    let varying = key is "VARCHAR" | "VARCHARACTER" | "NVARCHAR"
+    if key == "NATIONAL" {
+        if val_take(mut p, "VARCHAR") || val_take(mut p, "VARCHARACTER") { varying = true }
+        else if !val_take(mut p, "CHARACTER") { val_need(mut p, "CHAR")? }
+    } else if key == "NCHAR" && (val_take(mut p, "VARCHAR") || val_take(mut p, "VARCHARACTER")) { varying = true }
+    if !varying { varying = val_take(mut p, "VARYING") }
+    // Keep SQLGlot's unbounded VARCHAR in CREATE TABLE. A varying
+    // routine parameter or JSON_TABLE field always needs a width.
+    if val_matches(p, "(") || varying && !(context == .Column && (key == "VARCHAR" || p.lint_extensions)) {
+        val_mysql_field_length(mut p)?
+    }
+    val_mysql_text_modifiers(mut p, national, varying)?
+}
+
+priv fn val_mysql_long_type(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "VARBINARY") { let _ = val_mariadb_compression(mut p)?; return }
+    if !val_next_is(p, "SET") && (val_take(mut p, "CHAR") || val_take(mut p, "CHARACTER")) {
+        val_need(mut p, "VARYING")?
+    } else if !val_take(mut p, "VARCHAR") { let _ = val_take(mut p, "VARCHARACTER") }
+    val_mysql_text_modifiers(mut p, false, true)?
+}
+
+priv fn val_mysql_field_type(mut p: ValParser, context: ValMysqlTypeContext) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    // MariaDB's qualified_field_type (e.g. oracle_schema.DATE) applies
+    // to table fields only. Schema lookup happens after parsing.
+    if maria && context == .Column && val_next_is(p, ".") {
+        val_mysql_identifier(mut p)?
+        p.i += 1
+    }
+    let key = val_key(p).to_owned()
+    if !val_kind(p, "word") && !(maria && val_kind(p, "quoted")) { fail val_expected(p, "a data type name") }
+    p.i += 1
+    match key {
+        "INT" | "INTEGER" | "INT1" | "INT2" | "INT3" | "INT4" | "INT8" | "TINYINT" | "SMALLINT" |
+        "MEDIUMINT" | "MIDDLEINT" | "BIGINT" | "YEAR" | "SQL_TSI_YEAR" | "REAL" | "DOUBLE" | "FLOAT8" |
+        "FLOAT" | "FLOAT4" | "DEC" | "DECIMAL" | "NUMERIC" | "FIXED" => {
+            if key is "DOUBLE" | "FLOAT8" { let _ = val_take(mut p, "PRECISION") }
+            if val_matches(p, "(") {
+                val_mysql_field_length(mut p, key is "DEC" | "DECIMAL" | "NUMERIC" | "FIXED" | "FLOAT" | "FLOAT4",
+                    key is "REAL" | "DOUBLE" | "FLOAT8")?
+            }
+            val_mysql_field_sign(mut p)
+        },
+        "BOOL" | "BOOLEAN" | "DATE" => (),
+        "BIT" | "BINARY" | "TIME" | "TIMESTAMP" | "DATETIME" => {
+            if val_matches(p, "(") {
+                if !maria && (key is "TIME" | "TIMESTAMP" | "DATETIME") {
+                    p.i += 1
+                    val_mysql_num(mut p)?
+                    val_need(mut p, ")")?
+                } else { val_mysql_field_length(mut p)? }
+            }
+        },
+        "CHAR" | "CHARACTER" | "NCHAR" | "NATIONAL" | "VARCHAR" | "VARCHARACTER" | "NVARCHAR" =>
+            val_mysql_char_type(mut p, key, context)?,
+        "LONG" => val_mysql_long_type(mut p)?,
+        "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+            if key == "TEXT" && val_matches(p, "(") { val_mysql_field_length(mut p)? }
+            val_mysql_text_modifiers(mut p, false, true)?
+        },
+        "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "VARBINARY" | "JSON" => {
+            if (key == "BLOB" && val_matches(p, "(")) ||
+                (key == "VARBINARY" && (!p.lint_extensions || context != .Column || val_matches(p, "("))) {
+                val_mysql_field_length(mut p)?
+            }
+            let _ = val_mariadb_compression(mut p)?
+        },
+        "SERIAL" if !maria || context == .Column => (),
+        "SET" | "ENUM" if !maria || context != .JsonTable => {
+            val_mysql_enum_values(mut p)?
+            val_mysql_text_modifiers(mut p, false, false)?
+        },
+        "GEOMETRY" | "GEOMETRYCOLLECTION" | "GEOMCOLLECTION" | "POINT" | "MULTIPOINT" |
+        "LINESTRING" | "MULTILINESTRING" | "POLYGON" | "MULTIPOLYGON" if !maria => (),
+        _ => {
+            p.i -= 1
+            // MariaDB resolves plugin types at schema lookup time. These
+            // names can carry precision and a spatial reference system.
+            if maria && context != .JsonTable &&
+                !(key is "ROW" | "TYPE" | "SERIAL" | "NUMBER" | "CLOB" | "VARCHAR2" | "SIGNED") &&
+                val_mysql_identifier_at(p) {
+                p.i += 1
+                if val_matches(p, "(") { val_mysql_field_length(mut p, true)? }
+                if val_take(mut p, "REF_SYSTEM_ID") {
+                    val_need(mut p, "=")?
+                    val_mysql_num(mut p)?
+                }
+            } else { fail val_expected(p, "a data type name") }
+        },
+    }
+    if !maria && context != .Column && val_take(mut p, "COLLATE") { val_mysql_charset_value(mut p)? }
+}

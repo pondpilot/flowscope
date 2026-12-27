@@ -1,0 +1,136 @@
+namespace flowscope
+
+priv fn cp_dialect_query(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let merge = t[0].word("MERGE")
+    if merge || t[0].word("UPDATE") || t[0].word("DELETE") { words.insert(t[0].start, .Keyword) }
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let prev = t[i - 1].upper
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key == "REPEATABLE" && prev == ")" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+        }
+        if (key == "CONNECT" && next == "BY") || (key == "START" && next == "WITH") ||
+            (key == "NOCYCLE" && prev == "BY" && i > 1 && t[i - 2].word("CONNECT")) ||
+            (key == "SIBLINGS" && prev == "ORDER" && next == "BY") ||
+            (key == "PRIOR" && next != "(") ||
+            (merge && ((key == "MATCHED" && (prev is "WHEN" | "NOT")) ||
+                (key == "VALUES" && prev == "INSERT") ||
+                (prev == "THEN" && (key is "INSERT" | "UPDATE" | "DELETE")))) ||
+            (key == "DEFAULT" && (prev is "(" | "," | "=" || next == "VALUES")) ||
+            (key == "BY" && (prev is "GROUP" | "PARTITION" | "ORDER")) ||
+            (key == "SETS" && prev == "GROUPING") {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+    if dialect == "oracle" { cp_oracle_query(t, mut words) }
+    else { cp_exasol_query(t, mut words) }
+}
+
+// A destination name and an entire bind path can occur in one INTO
+// list. Only the name belongs to the SQL identifier policy.
+priv fn cp_oracle_destinations(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect: "oracle", sql: "", lint_extensions: true }
+    if (try val_into_targets(mut p)).is_err() { return }
+    let bind = false
+    for i in start..p.i {
+        if i == start || t[i - 1].text == "," { bind = t[i].text == ":" }
+        if t[i].kind == "word" { words.insert(t[i].start, if bind { .Protected } else { .Identifier }) }
+    }
+}
+
+priv fn cp_oracle_query(t: [Token], mut words: Map<u64, CpWord>) {
+    let locking = false
+    let insert = t[0].word("INSERT")
+    let returning = false
+    for i in 1..t.len() {
+        if t[i].text == ")" { cp_query_suffix(t[..i], "oracle", mut words) }
+        if t[i].kind != "word" { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        // The legacy outer-join marker is attached to a column reference.
+        if next == "(" && val_at(t, i + 2) == "+" && val_at(t, i + 3) == ")" {
+            let first = i
+            while first >= 2 && t[first - 1].text == "." && t[first - 2].ident() { first -= 2 }
+            cp_mark_words(t[first..i + 1], .Identifier, mut words)
+            continue
+        }
+        if prev == "." { continue }
+        if key == "FOR" && next == "UPDATE" { locking = true }
+        if locking && (prev is "OF" | ",") {
+            let _ = cp_object_name(t, i, .Identifier, mut words)
+            continue
+        }
+        if key == "RETURNING" && cp_dml(t[0].upper) && t[i].depth == 0 { returning = true }
+        if key == "RETURNING" && !returning && t[i].depth == 0 && next != "(" { words.insert(t[i].start, .Identifier) }
+        if (key is "LEVEL" | "ROWNUM" | "CONNECT_BY_ROOT") && next == "(" {
+            words.insert(t[i].start, .Function)
+            continue
+        }
+        if t[0].word("MERGE") && key == "INSERT" && prev == "THEN" && next == "(" {
+            let _ = cp_name_list(t, i + 2, mut words)
+        }
+        if insert && key == "VALUES" && next == "(" { cp_oracle_rows(t, i + 1, mut words) }
+        if key == "INTO" {
+            if prev == "ERRORS" { let _ = cp_object_name(t, i + 1, .Identifier, mut words) }
+            else if insert && !returning && t[i].depth == 0 { cp_oracle_insert_target(t, i + 1, mut words) }
+            else { cp_oracle_destinations(t, i + 1, mut words) }
+            returning = false
+        }
+        if (key is "LEVEL" | "ROWNUM") || (key == "BULK" && next == "COLLECT") ||
+            (key == "COLLECT" && prev == "BULK") || (key == "RETURN" && cp_dml(t[0].upper)) ||
+            (insert && ((i == 1 && (key is "ALL" | "FIRST")) || (key == "WITH" && t[i].depth == 0))) ||
+            (key == "LOG" && next == "ERRORS") || (key == "ERRORS" && prev == "LOG") ||
+            (key == "REJECT" && next == "LIMIT") || (key == "UNLIMITED" && prev == "LIMIT") ||
+            (returning && (key is "OLD" | "NEW") && (prev is "RETURNING" | ",")) ||
+            (key == "EMPTY" && (prev is "IS" | "NOT")) ||
+            (locking && (key is "FOR" | "UPDATE" | "OF" | "NOWAIT" | "WAIT" | "SKIP" | "LOCKED")) {
+            words.insert(t[i].start, .Keyword)
+        } else if prev == "AS" && key == "OF" && (next is "SCN" | "TIMESTAMP") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            if i + 3 < t.len() && t[i + 2].kind == "word" && t[i + 3].text == "(" {
+                words.insert(t[i + 2].start, .Function)
+            }
+        } else if (prev is "FIRST" | "NEXT") && key == "PERCENT" {
+            // FETCH FIRST <expression> PERCENT ROWS permits a column named percent.
+            words.insert(t[i].start, .Identifier)
+        } else if key == "KEEP" && next == "(" && val_at(t, i + 2) == "DENSE_RANK" &&
+            (val_at(t, i + 3) is "FIRST" | "LAST") {
+            cp_mark_words(t[i..i + 4], .Keyword, mut words)
+        } else if key == "XMLATTRIBUTES" && next == "(" {
+            cp_expression_aliases(t, i + 2, "oracle", .ColumnAlias, mut words)
+        } else if key is "PIVOT" | "UNPIVOT" {
+            cp_oracle_pivot(t, i, mut words)
+        }
+    }
+    cp_query_suffix(t, "oracle", mut words)
+}
+
+priv fn cp_oracle_pivot(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let open = at + 1
+    if val_at(t, open) == "XML" { open += 1 }
+    if (val_at(t, open) is "INCLUDE" | "EXCLUDE") && val_at(t, open + 1) == "NULLS" { open += 2 }
+    if val_at(t, open) != "(" { return }
+    cp_mark_words(t[at..open], .Keyword, mut words)
+    let end = cp_group_end(t, open)
+    let depth = t[open].depth + 1
+    let pivot = t[at].word("PIVOT")
+    let values = false
+    for i in open + 1..end {
+        if t[i].word("FOR") && t[i].depth == depth {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if t[i].word("IN") && t[i].depth == depth && val_at(t, i + 1) == "(" {
+            values = val_at(t, i + 2) != "SELECT"
+        } else if t[i].word("ANY") && (t[i - 1].text is "(" | ",") {
+            words.insert(t[i].start, .Keyword)
+        } else if pivot && t[i].kind == "word" &&
+            ((t[i].depth == depth && (val_at(t, i + 1) is "," | "FOR")) ||
+            (values && t[i].depth == depth + 1 && (val_at(t, i + 1) is "," | ")"))) &&
+            (t[i - 1].word("AS") || t[i - 1].text == ")" || (t[i - 1].kind is "number" | "string")) {
+            words.insert(t[i].start, .TableAlias)
+        }
+    }
+}

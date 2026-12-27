@@ -1,0 +1,198 @@
+namespace flowscope
+
+// The extractor preserves MySQL object names with string-delimited
+// components, including multipart names and escaped quotes. Keep this
+// compatibility local to sources, outside ordinary identifiers.
+priv fn val_mysql_source_name(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mysql" && (val_plain_literal(p) || val_next_is(p, ".") && p.i + 2 < p.t.len() &&
+        p.t[p.i + 2].kind == "string" && (mysql_word_component(p.t[p.i]) || val_kind(p, "quoted"))) {
+        val_name(mut p)?
+        return
+    }
+    if !p.lint_extensions { val_mysql_table_name(mut p)?; return }
+    let qualified = p.dialect == "mariadb" && val_take(mut p, ".")
+    loop {
+        if val_mysql_lint_name(p) || val_matches(p, "DUAL") { p.i += 1 }
+        else { val_mysql_identifier(mut p, qualified)? }
+        if !val_take(mut p, ".") { break }
+        qualified = true
+    }
+}
+
+// MySQL and MariaDB 11.7+ let aliases rename derived output columns.
+// SQLFluff accepts an untyped list on other relations as well. The
+// span always includes the optional AS or MariaDB '=' introducer.
+priv fn val_mysql_factor_alias(mut p: ValParser, mut info: ValFactorInfo, required: bool = false) fails { ValError } {
+    let start = p.i
+    let explicit = val_take(mut p, "AS") || p.dialect == "mariadb" && val_take(mut p, "=")
+    if !explicit && p.lint_extensions && (val_has_pair(p, "FULL", "OUTER") ||
+        val_matches(p, "TABLESAMPLE") && (val_next(p) is "SYSTEM" | "BERNOULLI")) { return }
+    if required && p.dialect == "mysql" && val_matches(p, "LATERAL") {
+        fail val_expected(p, "a table alias")
+    }
+    val_mysql_alias_label(mut p, explicit, true)?
+    if start == p.i {
+        if required && !p.lint_extensions { fail val_expected(p, "a table alias") }
+        return
+    }
+    if (info.derived || p.lint_extensions) && val_take(mut p, "(") {
+        val_mysql_label(mut p)?
+        while val_take(mut p, ",") { val_mysql_label(mut p)? }
+        val_need(mut p, ")")?
+    }
+    info.alias = .Some(Span { start, end: p.i })
+}
+
+// An ODBC escape encloses one complete table reference. The outer
+// visitor sees the braces as a single factor and walks the inner join
+// separately, just as it does for a parenthesized join.
+priv fn val_mysql_odbc(mut p: ValParser, join_rhs: bool) fails { ValError } {
+    if p.dialect == "mariadb" {
+        if join_rhs { fail val_expected(p, "a table factor") }
+        val_mysql_label(mut p)?
+        if val_matches(p, "{") { fail val_expected(p, "a table reference") }
+    } else { val_need(mut p, "OJ")? }
+    let start = p.i
+    let inner = val_walk_joins(mut p, { _, _ => () })?
+    if !inner.joined && p.t[start].text == "{" { fail val_expected(p, "a joined table") }
+    val_need(mut p, "}")?
+}
+
+priv fn val_mysql_table_factor(mut p: ValParser, join_rhs: bool) -> ValFactorInfo fails { ValError } {
+    let info = ValFactorInfo {}
+    if val_take(mut p, "{") {
+        val_mysql_odbc(mut p, join_rhs)?
+        return info
+    }
+    if val_lateral_prefix(p.t, p.i, p.dialect) && (p.dialect == "mysql" || p.lint_extensions) {
+        p.i += 2
+        return val_derived_factor(mut p, true)?
+    }
+    if val_take(mut p, "(") {
+        info = val_nested_table(mut p)?
+        if p.lint_extensions && !info.derived && !info.joined { val_mysql_factor_alias(mut p, mut info)? }
+        return info
+    }
+    if p.lint_extensions && (val_key(p) is "VALUES" | "VALUE") &&
+        (val_next_is(p, "(") || val_next_is(p, "ROW") && val_at(p.t, p.i + 2) == "(") {
+        p.i += 1
+        val_mysql_rows(mut p, false, true)?
+        val_mysql_factor_alias(mut p, mut info)?
+        return info
+    }
+    if val_pair(mut p, "JSON_TABLE", "(") {
+        val_json_table(mut p)?
+        val_mysql_factor_alias(mut p, mut info, true)?
+        return info
+    }
+    val_table_name(mut p, true)?
+    if val_matches(p, "(") {
+        // Retain the alias diagnostic for malformed SQLFluff calls.
+        val_table_arguments(mut p, true)?
+        val_mysql_factor_alias(mut p, mut info)?
+        if !p.lint_extensions { fail val_expected(p, "a table name or JSON_TABLE source") }
+        return info
+    }
+    if val_take(mut p, "PARTITION") {
+        val_need(mut p, "(")?
+        // Keep the legacy empty PARTITION() form in MySQL FROM.
+        if p.dialect != "mysql" || !val_take(mut p, ")") {
+            val_mysql_label(mut p)?
+            while val_take(mut p, ",") { val_mysql_label(mut p)? }
+            val_need(mut p, ")")?
+        }
+    }
+    if p.dialect == "mariadb" { val_table_version(mut p)? }
+    val_mysql_factor_alias(mut p, mut info)?
+    if val_key(p) is "FORCE" | "IGNORE" | "USE" {
+        let start = p.i
+        if (try val_index_hints(mut p)).is_err() { p.i = start }
+    }
+    info
+}
+
+priv fn val_mysql_join(mut p: ValParser) -> Option<ValJoin> fails { ValError } {
+    let natural = val_take(mut p, "NATURAL")
+    if (!natural || p.dialect == "mariadb") && val_take(mut p, "STRAIGHT_JOIN") {
+        return .Some(if natural { .Unconstrained } else { .Ordinary })
+    }
+    if val_take(mut p, "LEFT") || val_take(mut p, "RIGHT") ||
+        !natural && p.lint_extensions && val_take(mut p, "FULL") {
+        let _ = val_take(mut p, "OUTER")
+    } else if val_matches(p, "INNER") || !natural && val_matches(p, "CROSS") { p.i += 1 }
+    else if !natural && !val_matches(p, "JOIN") { return .None }
+    val_need(mut p, "JOIN")?
+    .Some(if natural { .Unconstrained } else { .Ordinary })
+}
+
+// Conditions bind to the innermost pending join. INNER, CROSS and
+// STRAIGHT_JOIN can remain open, but an outer join needs its own
+// predicate. A MariaDB outer USING requires a single right factor.
+priv fn val_mysql_join_conditions(mut p: ValParser, mut owners: Vec<u64>, head: u64, join: ValJoin) fails { ValError } {
+    if join == .Ordinary { owners.push(head) }
+    while !owners.is_empty() {
+        let owner = owners[owners.len() - 1]
+        if p.dialect == "mariadb" && owner != head && (p.t[owner].upper is "LEFT" | "RIGHT") &&
+            val_matches(p, "USING") { fail val_expected(p, "ON after a nested join") }
+        let on = val_matches(p, "ON")
+        if !val_join_constraint(mut p)? { break }
+        owners.truncate(owners.len() - 1)
+        // Preserve the SQLGlot reading of LEFT JOIN b CROSS JOIN c
+        // ON ... where CROSS JOIN belongs to the right operand.
+        if p.dialect == "mysql" && on && p.t[owner].word("CROSS") &&
+            !(val_key(p) is "ON" | "USING") && !owners.is_empty() && p.t[owners[owners.len() - 1]].word("LEFT") {
+            owners.truncate(owners.len() - 1)
+        }
+    }
+}
+
+// A TIMESTAMP literal or TIMESTAMP(expr[, expr]) is a complete
+// history point. Otherwise TIMESTAMP and TRANSACTION are optional
+// units followed by a bit expression. This also applies to DELETE HISTORY.
+priv fn val_mariadb_history_point(mut p: ValParser) fails { ValError } {
+    let timestamp = !val_mysql_qualifier(p) && val_take(mut p, "TIMESTAMP")
+    if timestamp && val_plain_literal(p) { p.i += 1; return }
+    if !timestamp && !val_mysql_qualifier(p) { let _ = val_take(mut p, "TRANSACTION") }
+    let call = timestamp && val_take(mut p, "(")
+    if call || val_pair(mut p, "TIMESTAMP", "(") {
+        val_mariadb_history_expr(mut p, 0)?
+        if val_take(mut p, ",") { val_mariadb_history_expr(mut p, 0)? }
+        val_need(mut p, ")")?
+        if !call { let _ = val_infix(mut p, 20)? }
+        return
+    }
+    if !val_mysql_qualifier(p) && (val_key(p) is ":" | "NOT" | "AS" | "TO" | "AND" | "JOIN" | "ON" ||
+        val_reserved(p, false) || val_matches(p, "TIMESTAMP") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number") {
+        fail val_expected(p, "a time travel value")
+    }
+    val_mariadb_history_expr(mut p, 20)?
+}
+
+// A leading INTERVAL in a history point needs a date to add it to.
+// Check at the interval's depth so a following bound or an addition
+// outside its parentheses cannot supply the missing operand.
+priv fn val_mariadb_history_expr(mut p: ValParser, minimum: u64) fails { ValError } {
+    let start = p.i
+    val_subexpr(mut p, minimum)?
+    while start < p.i && (p.t[start].upper is "(" | "+" | "-" | "!" | "~") { start += 1 }
+    if start >= p.i || !p.t[start].word("INTERVAL") || mysql_qualifier_at(p.t, start) ||
+        val_mysql_interval_call(p.t[..p.i], start + 1) { return }
+    let depth = p.t[start].depth
+    for i in start + 1..p.i {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth == depth && val_mysql_interval_unit(p.t[i].upper) && val_at(p.t, i + 1) == "+" { return }
+    }
+    fail val_expected(p, "a date expression after the interval")
+}
+
+// SQLFluff permits a recursively grouped FROM expression. On the
+// right of a join only one wrapper can enclose the derived factor
+// itself. Further pairs must group a complete join.
+priv fn val_mysql_lint_derived_group(p: ValParser, first: u64) -> bool {
+    if !p.lint_extensions { return false }
+    let start = first
+    while start > 0 && p.t[start - 1].text == "(" { start -= 1 }
+    if start == 0 { return true }
+    if p.t[start - 1].word("STRAIGHT_JOIN") { return false }
+    !p.t[start - 1].word("JOIN") || first == start + 1 || !val_next_is(p, ")")
+}

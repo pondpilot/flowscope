@@ -1,0 +1,324 @@
+namespace flowscope
+
+test "ST rules visit parsed command queries and leave raw SQL alone" {
+    let config = fix_config(["LINT_ST_006"])
+    let select = "SELECT SUM(a), b FROM t GROUP BY b"
+    for (dialect, prefix, suffix) in [
+        ("postgres", "PREPARE p (int) AS ", ""),
+        ("postgres", "COPY (", ") TO STDOUT (FORMAT CSV)"),
+        ("duckdb", "CREATE TEMP MACRO m(i) AS TABLE ", ""),
+        ("duckdb", "CREATE FUNCTION m(i) AS TABLE ", ""),
+        ("duckdb", "DESCRIBE ", ""),
+        ("mssql", "CREATE OR ALTER FUNCTION dbo.f() RETURNS TABLE AS RETURN (", ")"),
+        ("bigquery", "EXPORT DATA OPTIONS(uri='gs://bucket/out',format='CSV') AS ", ""),
+        ("databricks", "CACHE LAZY TABLE c AS ", ""),
+        ("databricks", "INSERT OVERWRITE LOCAL DIRECTORY '/out' STORED AS ORC ", ""),
+    ] {
+        let sql = "$prefix$select$suffix"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: sql.find(" FROM")? })
+        let expected = sql.replace("SUM(a), b", "b, SUM(a)")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+    let raw = "SELECT DISTINCT(a), b, CASE WHEN x THEN y ELSE NULL END FROM t JOIN s USING(id)"
+    for (dialect, sql) in [
+        ("materialize", "DECLARE c CURSOR FOR SUBSCRIBE ($raw)"),
+        ("mysql", "PREPARE p FROM '$raw'"),
+        ("bigquery", "EXECUTE IMMEDIATE '$raw'"),
+    ] {
+        check_utility(sql, dialect)?
+        let opts = fix_config(["LINT_ST_001", "LINT_ST_006", "LINT_ST_007", "LINT_ST_008"])
+        for issue in lint_source(sql, dialect, opts, .None) {
+            assert issue.code == "UNSUPPORTED_SYNTAX" && issue.severity == "warning"
+        }
+        assert !fix_sql(sql, dialect, opts, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST05 keeps each CTE inside its owning query and preserves surrounding command syntax" {
+    let config = fix_config(["LINT_ST_005"])
+    let select = "SELECT t.id FROM t JOIN (SELECT id FROM s) b ON t.id=b.id"
+    let fixed = "WITH b AS (SELECT id FROM s)\nSELECT t.id FROM t JOIN b ON t.id=b.id"
+    let unsafe = FixOptions { include_unsafe: true }
+    for (dialect, prefix, suffix) in [
+        ("postgres", "PREPARE p AS ", ""),
+        ("postgres", "COPY (", ") TO STDOUT"),
+        ("postgres", "INSERT INTO dst VALUES((", "))"),
+        ("postgres", "CREATE FUNCTION f() RETURNS int LANGUAGE SQL RETURN (", ")"),
+        ("postgres", "CREATE VIEW v AS (", ")"),
+        ("bigquery", "FROM a |> JOIN (", ") q ON a.id=q.id"),
+    ] {
+        let sql = "$prefix$select$suffix"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let at = sql.find("(SELECT id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 1 })
+        let expected = "$prefix$fixed$suffix"
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert fix_sql(sql, dialect, config, unsafe).sql == expected
+        assert !fix_sql(expected, dialect, config, unsafe).changed
+    }
+    let two = "UPDATE dst SET a=($select) WHERE EXISTS ($select)"
+    assert lint_test_findings(two, "postgres", "LINT_ST_005")?.len() == 2
+    assert fix_sql(two, "postgres", config, unsafe).sql == "UPDATE dst SET a=($fixed) WHERE EXISTS ($fixed)"
+    let child = "PREPARE p AS SELECT a FROM dst WHERE EXISTS ($select)"
+    assert lint_test_findings(child, "postgres", "LINT_ST_005")?.is_empty()
+    let branch = "IF NOT EXISTS ($select) BEGIN INSERT INTO dest $select; END"
+    let issues = lint_test_findings(branch, "mssql", "LINT_ST_005")?
+    assert issues.len() == 2 && issues[0].autofix.is_none() && issues[1].autofix.is_some()
+    let inserted = fixed.replace("SELECT t.id", "INSERT INTO dest SELECT t.id")
+    assert fix_sql(branch, "mssql", config, unsafe).sql == "IF NOT EXISTS ($select) BEGIN $inserted; END"
+}
+
+test "DB2 materialized query lists retain the destination table's column positions" {
+    let head = "ALTER TABLE dst ADD MATERIALIZED QUERY ("
+    let tail = ") REFRESH DEFERRED"
+    let body = "SELECT MAX(t.id), s.id FROM t LEFT JOIN s ON s.id=t.id"
+    let sql = "$head$body$tail"
+    check_utility(sql, "db2")?
+    let config = fix_config(["LINT_ST_006", "LINT_ST_011"])
+    let issues = lint_source(sql, "db2", config, .None)
+    assert issues.len() == 1 && issues[0].code == "LINT_ST_006"
+    assert issues[0].span == .Some(Span { start: head.len(), end: sql.find(" FROM")? })
+    assert issues[0].autofix.is_none()
+    assert !fix_sql(sql, "db2", config, FixOptions { include_unsafe: true }).changed
+    let unused = sql.replace("s.id FROM", "t.id FROM")
+    assert lint_test_findings(unused, "db2", "LINT_ST_011")?.len() == 1
+    let ordered = "${head}SELECT SUM(a), b FROM t GROUP BY b ORDER BY a, b DESC$tail"
+    let order = lint_test_findings(ordered, "db2", "LINT_AM_003")?
+    assert order.len() == 1 && order[0].span == .Some(Span { start: ordered.find("ORDER BY")?, end: ordered.find(tail)? })
+}
+
+test "ST06 retains positional targets and keeps replacement tokens separate" {
+    let config = fix_config(["LINT_ST_006"])
+    let query = "SELECT SUM(a), b FROM t GROUP BY b"
+    for (dialect, sql) in [
+        ("flink", "EXECUTE STATEMENT SET BEGIN INSERT INTO dst $query; INSERT INTO dst2 SELECT 1; END"),
+        ("hive", "INSERT OVERWRITE DIRECTORY '/out' $query"),
+        ("databricks", "INSERT OVERWRITE TABLE dst $query"),
+        ("snowflake", "CREATE DYNAMIC TABLE d TARGET_LAG = '1 minute' WAREHOUSE = w AS $query"),
+    ] {
+        check_utility(sql, dialect)?
+        assert lint_test_findings(sql, dialect, "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, sql) in [
+        ("mysql", "REPLACE INTO dst(x, y) $query"),
+        ("bigquery", "FROM a |> UNION ALL ($query)"),
+        ("bigquery", "FROM a |> SELECT SUM(a), b |> ORDER BY 2"),
+    ] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    let distinct = "SELECT DISTINCT(a), b FROM t"
+    assert fix_sql(distinct, "postgres", config, FixOptions {}).sql == "SELECT DISTINCT b, (a) FROM t"
+    let pipeline = "$query |> UNION ALL ($query), ($query)"
+    let found = lint_test_findings(pipeline, "bigquery", "LINT_ST_006")?
+    assert found.len() == 3
+    for issue in found { assert issue.autofix.is_none() }
+    assert !fix_sql(pipeline, "bigquery", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "ST09 to ST11 stop at terminal table and view options" {
+    for (dialect, prefix, suffix) in [
+        ("postgres", "CREATE MATERIALIZED VIEW v AS", "WITH NO DATA"),
+        ("postgres", "CREATE VIEW v AS", "WITH LOCAL CHECK OPTION"),
+        ("mysql", "CREATE VIEW v AS", "WITH CHECK OPTION"),
+        ("trino", "CREATE TABLE dst AS", "WITH NO DATA"),
+        ("oracle", "CREATE OR REPLACE VIEW v AS", "WITH READ ONLY"),
+    ] {
+        let sql = "$prefix SELECT t.id FROM t LEFT JOIN s ON s.id=t.id $suffix"
+        let config = fix_config(["LINT_ST_009"])
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace("s.id=t.id", "t.id=s.id")
+        let where = sql.replace(suffix, "WHERE t.id=t.id $suffix")
+        let at = where.find("t.id=t.id")? + 4
+        let constant = lint_test_findings(where, dialect, "LINT_ST_010")?
+        assert constant.len() == 1 && constant[0].span == .Some(Span { start: at, end: at + 1 })
+        assert lint_test_findings(where, dialect, "LINT_ST_011")?.len() == 1
+    }
+}
+
+test "ST09 to ST11 stop at SELECT output and locking options" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, suffix) in [
+        ("mysql", "INTO @x"), ("mysql", "FOR UPDATE OF u"), ("mariadb", "LOCK IN SHARE MODE"),
+        ("postgres", "FOR NO KEY UPDATE OF t"), ("postgres", "FOR KEY SHARE"),
+        ("oracle", "FOR UPDATE OF u.k"), ("db2", "FOR READ ONLY"), ("db2", "WITH UR"),
+        ("clickhouse", "FORMAT TabSeparated"), ("clickhouse", "SETTINGS join_use_nulls=1"),
+        ("clickhouse", "INTO OUTFILE 'file' FORMAT CSV"),
+    ] {
+        let sql = "SELECT t.k FROM t LEFT JOIN u ON u.k=t.k $suffix"
+        let at = sql.find("u.k=t.k")?
+        let ordered = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        assert ordered.len() == 1 && ordered[0].span == .Some(Span { start: at, end: at + 3 })
+        let expected = sql.replace("u.k=t.k", "t.k=u.k")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+        let where = sql.replace(suffix, "WHERE t.k=t.k $suffix")
+        let eq = where.find("t.k=t.k")? + 3
+        let constant = lint_test_findings(where, dialect, "LINT_ST_010")?
+        assert constant.len() == 1 && constant[0].span == .Some(Span { start: eq, end: eq + 1 })
+        assert lint_test_findings(where, dialect, "LINT_ST_011")?.len() == 1
+    }
+    let sql = "SELECT t.format FROM t JOIN u ON u.settings=t.format"
+    assert fix_sql(sql, "clickhouse", config, FixOptions {}).sql == sql.replace("u.settings=t.format", "t.format=u.settings")
+}
+
+test "ST06 and ST11 distinguish DuckDB function arguments from an EXISTS query" {
+    let body = "SELECT SUM(a), s.id FROM t LEFT JOIN s ON s.id=t.id"
+    let arg = "SELECT ARRAY($body)"
+    let predicate = "SELECT 1 WHERE EXISTS ($body)"
+    assert lint_test_findings(arg, "duckdb", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings(arg, "duckdb", "LINT_ST_011")?.len() == 1
+    assert lint_test_findings(predicate, "duckdb", "LINT_ST_006")?.len() == 1
+    assert lint_test_findings(predicate, "duckdb", "LINT_ST_011")?.is_empty()
+}
+
+test "ST01 and ST02 edit command arguments without touching quoted SQL" {
+    let expr = "CASE WHEN k IS NULL THEN v ELSE k END"
+    let raw = "EXECUTE IMMEDIATE 'SELECT CASE WHEN a IS NULL THEN b ELSE a END'"
+    for (dialect, prefix, suffix) in [
+        ("postgres", "EXECUTE prepared(", ")"),
+        ("bigquery", "$raw USING ", " AS x"),
+        ("bigquery", "ASSERT ", ""),
+    ] {
+        let sql = "$prefix$expr$suffix"
+        let at = sql.find("k IS NULL")?
+        let found = lint_test_findings(sql, dialect, "LINT_ST_002")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + "k IS NULL".len() })
+        let config = fix_config(["LINT_ST_002"])
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == "${prefix}coalesce(k, v)$suffix"
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    let call = "CALL p(CASE WHEN ok THEN v ELSE NULL END)"
+    let found = lint_test_findings(call, "postgres", "LINT_ST_001")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: 7, end: call.len() - 1 })
+    let fixed = fix_sql(call, "postgres", fix_config(["LINT_ST_001"]), FixOptions {})
+    assert fixed.sql == "CALL p(CASE WHEN ok THEN v END)"
+}
+
+test "ST10 checks mutation inputs, assignments and command expressions exactly once" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("postgres", "UPDATE t SET x=x, y=a=a WHERE b=b RETURNING c=c", ["a=a", "b=b", "c=c"]),
+        ("postgres", "INSERT INTO t(x) VALUES (a=a) ON CONFLICT (x) DO UPDATE SET x=x, y=b=b WHERE k=k RETURNING z=z",
+            ["a=a", "b=b", "k=k", "z=z"]),
+        ("postgres", "MERGE INTO t USING s ON a=a WHEN MATCHED AND b=b THEN UPDATE SET x=x, y=c=c WHEN NOT MATCHED THEN INSERT(x) VALUES (d=d)",
+            ["a=a", "b=b", "c=c", "d=d"]),
+        ("postgres", "WITH q AS (VALUES (a=a)) SELECT * FROM q WHERE b=b", ["a=a", "b=b"]),
+        ("postgres", "CREATE INDEX ix ON t ((a=a)) WHERE b=b", ["a=a", "b=b"]),
+        ("postgres", "CREATE FUNCTION f() RETURNS bool LANGUAGE SQL RETURN a=a", ["a=a"]),
+        ("postgres", "CALL p(x => a=a)", ["a=a"]),
+        ("mysql", "UPDATE t JOIN u ON a=a SET t.x=t.x, t.y=b=b WHERE c=c", ["a=a", "b=b", "c=c"]),
+        ("sqlite", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE u SET x=x, y=b=b WHERE k=k; END", ["b=b", "k=k"]),
+        ("mssql", "IF a=a UPDATE t SET x=x WHERE b=b", ["a=a", "b=b"]),
+        ("mssql", "BEGIN SET @a = @a; WHILE b=b BREAK; END", ["b=b"]),
+        ("mssql", "SELECT @x=@x, @y=CASE WHEN b=b THEN 1 ELSE 0 END FROM t", ["b=b"]),
+        ("bigquery", "FROM t |> JOIN s ON a=a |> SET x=x, flag=b=b |> EXTEND k AS z, c=c AS v |> AGGREGATE COUNTIF(d=d) GROUP BY e=e",
+            ["a=a", "b=b", "c=c", "d=d", "e=e"]),
+    ]
+    for (dialect, sql, parts) in cases {
+        check_utility(sql, dialect)?
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        assert issues.len() == parts.len()
+        for i in 0..parts.len() {
+            let at = sql.find(parts[i])? + 1
+            assert issues[i].span == .Some(Span { start: at, end: at + 1 }) && issues[i].autofix.is_none()
+        }
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_010"]), FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, sql) in [
+        ("snowflake", "EXECUTE DBT PROJECT project ENV_VARS = ('key'='value')"),
+        ("postgres", "UPDATE t SET x=x, y=a=b WHERE k=1"),
+        ("postgres", "INSERT INTO t VALUES (1=1), (1=0), (a=b)"),
+        ("mssql", "EXEC p @x = @x, @other = @other"),
+        ("mssql", "EXEC p @x=@x, @flag=1"),
+        ("mssql", "SELECT @x = @x, x=x FROM t"),
+        ("bigquery", "EXECUTE IMMEDIATE 'SELECT a=a' USING x AS a"),
+    ] {
+        check_utility(sql, dialect)?
+        assert lint_test_findings(sql, dialect, "LINT_ST_010")?.is_empty()
+    }
+}
+
+test "ST10 separates MySQL setting names and assignment operators from their values" {
+    let config = fix_config(["LINT_ST_010"])
+    for (dialect, sql, part) in [
+        ("mysql", "SET @x = @x, @y = f(x)=f(x)", "=f(x)"),
+        ("mysql", "SET @@SESSION.sql_mode = CASE WHEN a=a THEN 1 ELSE 0 END", "=a THEN"),
+        ("mysql", "SET GLOBAL sql_mode = k=k", "=k"),
+        ("mysql", "SET PERSIST x = k=k", "=k"),
+        ("mysql", "CREATE PROCEDURE p() BEGIN SET @n=1=2; END", "=2"),
+        ("mysql", "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @n=CASE WHEN a=a THEN x ELSE NULL END", "=a THEN"),
+        ("mariadb", "SET @x = k=k", "=k"),
+        ("doris", "SET GLOBAL sql_mode = k=k", "=k"),
+        ("starrocks", "SET SESSION x = k=k", "=k"),
+    ] {
+        check_utility(sql, dialect)?
+        let at = sql.find(part)?
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_ST_010"
+        assert issues[0].span == .Some(Span { start: at, end: at + 1 }) && issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    let multiple = "SET @x := k=k, @y := k=k"
+    let hits = lint_source(multiple, "mysql", config, .None)
+    assert hits.len() == 2 && hits[0].span == .Some(Span { start: 11, end: 12 })
+    assert hits[1].span == .Some(Span { start: 22, end: 23 })
+    for sql in ["SET @x = @x, @z = f(1, 2)", "SET @x=1, @y=1=1", "SET @@SESSION.sql_mode = @@SESSION.sql_mode"] {
+        assert lint_source(sql, "mysql", config, .None).is_empty()
+    }
+}
+
+test "ST10 visits complete lint-only comparisons in assignments, VALUES, triggers and pipe stages" {
+    let cases: Vec<(str, str, Vec<u64>)> = [
+        ("bigquery", "ASSERT a=b=b AS \"bad\"", [11]),
+        ("bigquery", "SET x = a=b=b", [12]),
+        ("bigquery", "FROM t |> WHERE a=b=b |> SELECT x", [20]),
+        ("bigquery", "FROM t |> JOIN s ON a=b=b |> SET x=x, flag=b=c=c |> EXTEND k AS z, c=d=d AS v |> AGGREGATE COUNTIF(d=e=e) GROUP BY e=f=f",
+            [24, 47, 71, 103, 119]),
+        ("bigquery", "INSERT INTO t(x) VALUES (a=b=b)", [29]),
+        ("sqlite", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE u SET x=a::int=a::int WHERE id=id; END", [64, 80]),
+        ("sqlite", "UPDATE t SET x=x, y=a::int=a::int RETURNING a=a", [27, 46]),
+        ("sqlite", "INSERT INTO t (x) VALUES(a::int=a::int) ON CONFLICT DO UPDATE SET x=x WHERE id=id", [32, 79]),
+        ("trino", "INSERT INTO t (x) VALUES(a::int=a::int)", [32]),
+    ]
+    let config = fix_config(["LINT_ST_010"])
+    for (dialect, sql, columns) in cases {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let hits = lint_source(sql, dialect, config, .None)
+        assert hits.len() == columns.len()
+        for i in 0..columns.len() {
+            let at = columns[i] - 1
+            assert hits[i].code == "LINT_ST_010" && hits[i].span == .Some(Span { start: at, end: at + 1 })
+            assert hits[i].autofix.is_none()
+        }
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, sql) in [("bigquery", "SET x = a=b="), ("sqlite", "UPDATE t SET x=a::"),
+        ("trino", "INSERT INTO t VALUES(a::)")] {
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "ST10 distinguishes lists, window clauses, lambdas and path operators" {
+    for (dialect, sql, part) in [
+        ("postgres", "SELECT 1 FROM t WHERE id IN (a=a AND b=b, (c=c))", "c=c"),
+        ("postgres", "SELECT 1 FROM t WHERE id IN (a=a, CASE WHEN b=b THEN 1 ELSE 2 END)", "b=b"),
+        ("postgres", "SELECT row_number() OVER (PARTITION BY a=a ORDER BY b) FROM t", "a=a"),
+        ("postgres", "SELECT sum(n) OVER w FROM t WINDOW w AS (ORDER BY b=b ROWS UNBOUNDED PRECEDING)", "b=b"),
+        ("duckdb", "SELECT array_filter(xs, x -> x=x) FROM t", "x=x"),
+        ("trino", "SELECT filter(xs, x -> x=x) FROM t", "x=x"),
+        ("duckdb", "SELECT list_filter(xs, lambda x: x=x) FROM t", "x=x"),
+    ] {
+        let at = sql.find(part)? + 1
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    for dialect in ["duckdb", "postgres"] {
+        let sql = "SELECT payload -> x=x FROM t"
+        check_utility(sql, dialect)?
+        assert lint_test_findings(sql, dialect, "LINT_ST_010")?.is_empty()
+    }
+}

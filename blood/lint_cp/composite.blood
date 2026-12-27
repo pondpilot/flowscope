@@ -1,0 +1,144 @@
+namespace flowscope
+
+// Collection constructors introduce different segments by dialect. For
+// example, Spark's ARRAY is a keyword, while its MAP is a datatype.
+priv fn cp_type_constructor(key: str, dialect: str) -> CpWord {
+    if dialect == "athena" && key == "ROW" { return .Type }
+    if dialect == "starrocks" && (key is "MAP" | "STRUCT") { return .Type }
+    match dialect_family(dialect) {
+        "databricks" | "hive" if key is "STRUCT" | "ARRAY" => .Keyword,
+        "hive" if key == "ROW" => .Keyword,
+        "trino" | "snowflake" | "vertica" | "mysql" => .Keyword,
+        "duckdb" if key is "ARRAY" | "MAP" | "STRUCT" | "UNION" => .Keyword,
+        "flink" if key is "ROW" | "STRUCTURED" => .Keyword,
+        _ => .Type,
+    }
+}
+
+priv fn cp_type_parameter(key: str, dialect: str) -> bool {
+    if dialect is "bigquery" | "duckdb" | "starrocks" { return true }
+    key == "ROW" && dialect_family(dialect) == "trino" && dialect != "athena"
+}
+
+// An ordinary datatype permits raw parameters in a declaration and
+// expression arguments in a cast. A structured type instead parses each
+// element as another datatype. For example Snowflake has a structured
+// ARRAY and a two-argument VECTOR, but MAP uses ordinary parameters.
+priv fn cp_type_arguments(t: [Token], at: u64, dialect: str) -> bool {
+    match t[at].upper {
+        "MAP" => !(dialect_family(dialect) is "trino" | "duckdb" | "clickhouse" | "databricks" | "hive" | "flink") &&
+            !(dialect is "generic" | "materialize" | "dremio" | "doris" | "starrocks"),
+        "VECTOR" => dialect != "snowflake" || (at + 2 < t.len() && t[at + 2].kind == "number"),
+        "LIST" => dialect != "dremio",
+        "OBJECT" => dialect != "snowflake",
+        _ => false,
+    }
+}
+
+priv fn cp_cast_context(t: [Token], start: u64) -> bool {
+    start > 0 && (t[start - 1].text == "::" || (t[start - 1].word("AS") && t[start].depth > 0) ||
+        (start >= 2 && t[start - 2].text == "::" && t[start - 1].text == "!"))
+}
+
+priv fn cp_type_argument_role(t: [Token], at: u64, dialect: str, cast: bool) -> CpWord {
+    if t[at].word("MAX") {
+        if dialect_family(dialect) == "mssql" { return .Keyword }
+        if dialect == "redshift" { return .Protected }
+    }
+    if !cast && dialect_family(dialect) != "mssql" && dialect != "teradata" { return .Protected }
+    if val_at(t, at + 1) == "(" { .Function } else { .Identifier }
+}
+
+// The type parser has already validated the boundary and nesting. Track
+// just each enclosing constructor so commas in a MAP or DECIMAL can never
+// be confused with the start of a named field.
+priv fn cp_type_segments(t: [Token], start: u64, end: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let stack: Vec<u64> = []
+    let resume = start
+    let cast = cp_cast_context(t, start)
+    for i in start..end {
+        if i < resume { continue }
+        let key = t[i].upper
+        if key is "<" | "(" | "[" {
+            if i > start { stack.push(i - 1) }
+            continue
+        }
+        if key is ">" | ">>" | ">>>" | ")" | "]" {
+            stack.truncate(stack.len() - std.num.min(key.len(), stack.len()))
+            continue
+        }
+        if t[i].kind != "word" {
+            if dialect_family(dialect) == "mssql" && stack.is_empty() && val_at(t, i + 1) != "." &&
+                t[i].kind == "quoted" && cp_mssql_bracket_name(t[i].text) {
+                words.insert(t[i].start, .Type)
+            }
+            continue
+        }
+        let prev = if i > start { t[i - 1].upper } else { "" }
+        let next = if i + 1 < end { t[i + 1].upper } else { "" }
+        if dialect == "bigquery" && key == "OPTIONS" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            // A comparison inside an option value must not close a
+            // surrounding STRUCT, and the value uses expression grammar.
+            resume = cp_group_end(t, i + 1)
+            continue
+        }
+        if !stack.is_empty() && dialect_family(dialect) == "mssql" && t[stack[stack.len() - 1]].word("XML") {
+            words.insert(t[i].start, if key is "CONTENT" | "DOCUMENT" { .Keyword } else { .Identifier })
+            continue
+        }
+        if next == "." {
+            words.insert(t[i].start, .Protected)
+            continue
+        }
+        if next == "(" && cp_type_arguments(t, i, dialect) {
+            let after = cp_group_end(t, i + 1)
+            if after > i + 1 && after <= end {
+                words.insert(t[i].start, .Type)
+                for j in i + 2..after {
+                    if t[j].kind == "word" { words.insert(t[j].start, cp_type_argument_role(t, j, dialect, cast)) }
+                }
+                resume = after
+                continue
+            }
+        }
+        if !stack.is_empty() {
+            let parent = t[stack[stack.len() - 1]].upper
+            if dialect == "clickhouse" && parent == "JSON" && key == "SKIP" && (prev is "(" | ",") {
+                words.insert(t[i].start, .Keyword)
+                if next == "REGEXP" && i + 2 < end && t[i + 2].kind == "string" {
+                    words.insert(t[i + 1].start, .Keyword)
+                    resume = i + 2
+                }
+                continue
+            }
+            let fields = (parent is "STRUCT" | "STRUCTURED" | "ROW" | "OBJECT" | "UNION" | "RECORD") ||
+                (dialect == "bigquery" && parent == "TABLE")
+            if fields && (prev is "<" | "(" | ",") && (next == ":" || (i + 1 < end && t[i + 1].ident() &&
+                !(next is "PRECISION" | "VARYING" | "WITH" | "WITHOUT" | "NOT" | "COMMENT" | "COLLATE"))) {
+                words.insert(t[i].start, if cp_type_parameter(parent, dialect) { .Protected } else { .Identifier })
+                continue
+            }
+            if !fields && !(parent is "ARRAY" | "VECTOR" | "MAP" | "LIST" | "UNIONTYPE" | "MULTISET" | "RANGE") {
+                words.insert(t[i].start, cp_type_argument_role(t, i, dialect, cast))
+                continue
+            }
+            if (key is "NOT" | "NULL") && (dialect != "flink" || fields) {
+                words.insert(t[i].start, .Keyword)
+                continue
+            }
+        }
+        // DuckDB's STRUCT and MAP allow omitted schemas. ARRAY is a
+        // dimension suffix. An ordinary type followed by [] keeps CP05.
+        let role: CpWord = if (dialect == "clickhouse" && key == "TUPLE" && next == "(") ||
+            (dialect == "duckdb" && (key is "MAP" | "STRUCT") && prev != ".") ||
+            ((dialect_family(dialect) == "postgres" || dialect == "duckdb") && key == "ARRAY" && i > start) { .Keyword }
+        else if (key is "STRUCT" | "STRUCTURED" | "ARRAY" | "VECTOR" | "MAP" | "LIST" |
+            "ROW" | "OBJECT" | "UNIONTYPE" | "UNION") && (next is "(" | "<" | "[") {
+            cp_type_constructor(key, dialect)
+        } else if prev == "COLLATE" { .Identifier }
+        else if key is "COMMENT" | "COLLATE" { .Keyword }
+        else { .Type }
+        words.insert(t[i].start, role)
+    }
+}

@@ -1,0 +1,121 @@
+namespace flowscope
+
+test "DuckDB DROP names follow the target grammar" {
+    for (sql, kind) in [
+        ("DROP TABLE IF EXISTS db.main.t CASCADE", "DROP"),
+        ("DROP TABLE 'one table'", "DROP"),
+        ("DROP VIEW main.'vw' RESTRICT", "DROP"),
+        ("DROP INDEX s.select.i", "DROP"),
+        ("DROP SCHEMA main.E'quoted'", "DROP"),
+        ("DROP SEQUENCE catalog.\"select\".seq", "DROP"),
+        ("DROP TYPE left", "DROP"),
+        ("DROP TYPE int.foo", "DROP"),
+        ("DROP TYPE s.select.t", "DROP"),
+        ("DROP FUNCTION left", "DROP_FUNCTION"),
+        ("DROP MACRO struct", "DROP"),
+        ("DROP MACRO TABLE int.group", "DROP"),
+        ("DROP MACRO TABLE s.\"group\".left", "DROP"),
+        ("DROP FUNCTION IF EXISTS cascade RESTRICT", "DROP_FUNCTION"),
+        ("DROP TABLE IF EXISTS db.t,", "DROP"),
+        ("DROP INDEX restrict CASCADE", "DROP"),
+        ("DROP TRIGGER x ON s.'t'", "DROP_TRIGGER"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "DROP TABLE select",
+        "DROP TABLE left.x",
+        "DROP TABLE 's'.t",
+        "DROP TABLE x ON t",
+        "DROP TABLE x PURGE",
+        "DROP VIEW s.E'x'",
+        "DROP SEQUENCE main.left",
+        "DROP INDEX x.'y'",
+        "DROP TYPE int",
+        "DROP TYPE struct",
+        "DROP TYPE left.x",
+        "DROP MACRO time",
+        "DROP FUNCTION coalesce",
+        "DROP MACRO TABLE x.join.t",
+        "DROP TRIGGER left ON t",
+        "DROP TRIGGER x ON left.t",
+        "DROP SECRET left",
+        "DROP SECRET s FROM by",
+        "DROP SECRET main.s",
+        "DROP EXTENSION pg",
+        "DROP MATERIALIZED TABLE t",
+        "DROP TEMPORARY VIEW v",
+        "DROP PERSISTENT TYPE t",
+        "DROP TEMPORARY PERSISTENT INDEX x",
+        "DROP TABLE IF EXISTS",
+        "DROP TABLE x,,",
+        "DROP COLLATION a.b",
+        "DROP COLLATION left",
+        "DROP SCHEMA x E'bad'",
+        "DROP SEQUENCE x..y",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB names preserve qualified user types and distinguish named from positional fields" {
+    for (sql, kind) in [
+        ("CREATE TYPE id AS int8.foo", "CREATE_TYPE"),
+        ("CREATE TYPE id AS s.select", "CREATE_TYPE"),
+        ("CREATE TYPE id AS enum", "CREATE_TYPE"),
+        ("CREATE TYPE id AS SETOF SETOF s.t", "CREATE_TYPE"),
+        ("CREATE TABLE t(a main.int(2,3), b double.ty, c s.left.t, d \"int\".ty)", "CREATE_TABLE"),
+        ("CREATE TABLE t(a ROW(k INT, v TUPLE(INT, VARCHAR,)), b STRUCT(i INT), c UNION(i INT, j VARCHAR))", "CREATE_TABLE"),
+        ("SELECT CAST(x AS SETOF.SELECT), CAST(y AS left), x::s.ty, y::TIMESTAMPTZ.z FROM t", "SELECT"),
+        ("SELECT CAST(x AS TUPLE(MAP(INT,VARCHAR),STRUCT(a INT),))", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE TYPE id AS coalesce",
+        "CREATE TYPE id AS GENERATED",
+        "CREATE TYPE id AS int.ty",
+        "CREATE TYPE id AS left.ty",
+        "CREATE TYPE m AS STRUCT(left int)",
+        "CREATE TYPE m AS ROW(INT)",
+        "CREATE TYPE m AS TUPLE(i int)",
+        "CREATE TABLE t(a STRUCT('name' INT))",
+        "CREATE TABLE t(a VARIANT(INT))",
+        "CREATE TABLE t(a s.'t')",
+        "SELECT CAST(x AS ROW(a INT, VARCHAR))",
+        "SELECT CAST(x AS XMLTABLE)",
+        "SELECT CAST(x AS ARRAY<INT>)",
+        "CREATE TABLE t(x ARRAY<INT>[3])",
+        "SELECT ARRAY<ARRAY<INT>>[] 'abc' FROM t",
+        "SELECT x::UNION(select INT)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB parses complete DROP targets before reporting implementation limits" {
+    // DuckDB 2.0.1 reports Not implemented after recognizing these forms.
+    for sql in [
+        "DROP MACRO a, b", "DROP MACRO TABLE s.tm1, s.tm2", "DROP TYPE x, y,", "DROP SEQUENCE x, s.y RESTRICT",
+        "DROP MATERIALIZED VIEW IF EXISTS s.v", "DROP COLLATION IF EXISTS nocase",
+    ] { check_val_accept(sql, "duckdb") }
+    for sql in [
+        "DROP MACRO a,,b", "DROP SEQUENCE x, s.", "DROP MATERIALIZED VIEW IF EXISTS", "DROP COLLATION s.c",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB SQLFluff retry keeps unsupported object kinds out of native grammar" {
+    for sql in [
+        "CREATE MATERIALIZED VIEW v AS SELECT 1", "DROP USER u", "DROP ROLE r", "DROP DOMAIN x", "DROP POLICY p ON t",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        let _ = parse_sql_input(sql, "duckdb", true)?
+    }
+    for sql in [
+        "CREATE MATERIALIZED VIEW v AS", "DROP ROLE", "DROP POLICY p ON", "DROP STAGE x", "DROP STREAM s",
+        "DROP TEMPORARY ROLE r", "DROP PERSISTENT VIEW v",
+    ] { assert (try parse_sql_input(sql, "duckdb", true)).is_err() }
+    check_val_accept("CREATE MATERIALIZED VIEW v AS SELECT 1", "postgres")
+    check_val_accept("DROP ROLE r", "postgres")
+    check_val_accept("DROP TEMPORARY TABLE t", "mysql")
+}

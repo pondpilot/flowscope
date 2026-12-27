@@ -3,6 +3,7 @@ namespace flowscope_cli
 priv fn apply_fixes(args: Args, config: std.json.Value, mut sources: Vec<flowscope.FileSource>,
                     jobs: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     let opts = flowscope.FixOptions { include_unsafe: args.unsafe_fixes, legacy: args.legacy_ast_fixes }
+    let template = template_config(args)
     let applied: u64 = 0
     let modified: u64 = 0
     let comments: u64 = 0
@@ -12,7 +13,7 @@ priv fn apply_fixes(args: Args, config: std.json.Value, mut sources: Vec<flowsco
     while base < sources.len() {
         let count = if sources.len() - base < jobs { sources.len() - base } else { jobs }
         let fixes = std.tasks.run_workers<flowscope.FixResult>(count, |i: u64| -> flowscope.FixResult {
-            flowscope.fix_sql(sources[base + i].content, args.dialect, config, opts)
+            flowscope.fix_sql(sources[base + i].content, args.dialect, config, opts, template)
         })
         for i in 0..count {
             let fix = fixes[i]
@@ -96,7 +97,7 @@ priv fn run_lint(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             lint_report(source, issues, args.format == "table")
         })
         for report in batch {
-            if !report.violations.is_empty() { violations = true }
+            if lint_failure_count(report) > 0 { violations = true }
             results.push(report.clone())
         }
         base += count

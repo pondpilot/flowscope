@@ -1,0 +1,18 @@
+namespace flowscope
+
+test "lint visitors follow the declarations accepted by the T-SQL lint parser" {
+    let unused = "WITH RECURSIVE c(id) AS (SELECT id FROM src), extra AS (SELECT id FROM t) SELECT id FROM c"
+    let joined = "WITH RECURSIVE c AS (SELECT id FROM src s JOIN other o ON s.id=o.id) SELECT * FROM c UNION ALL SELECT 1,2"
+    for dialect in ["mssql", "fabric"] {
+        let unused_issues = lint_test_findings(unused, dialect, "LINT_ST_003")?
+        assert unused_issues.len() == 1 && unused_issues[0].span == .Some(Span { start: 46, end: 51 })
+        let aliases = lint_test_findings(joined, dialect, "LINT_AL_001")?
+        assert aliases.len() == 2
+        assert aliases[0].span == .Some(Span { start: 40, end: 41 })
+        assert aliases[1].span == .Some(Span { start: 53, end: 54 })
+        let refs = lint_test_findings(joined, dialect, "LINT_RF_002")?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: 28, end: 30 })
+        let arity = lint_test_findings(joined, dialect, "LINT_AM_007")?
+        assert arity.len() == 1 && arity[0].span == .Some(Span { start: 69, end: joined.len() })
+    }
+}

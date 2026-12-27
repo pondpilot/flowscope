@@ -27,6 +27,7 @@ priv struct IndentLine {
     marker: bool = false
     template_only: bool = false
     in_template: bool = false
+    inside_quote: bool = false
     prev: Option<u64> = .None
     next: Option<u64> = .None
     join_parent: Option<u64> = .None
@@ -63,7 +64,8 @@ priv fn indent_boundary(line: IndentLine) -> bool {
 
 priv fn indent_join_modifier(word: str) -> bool {
     match word {
-        "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "OUTER" | "NATURAL" => true,
+        "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "OUTER" | "NATURAL" | "ASOF" |
+            "SEMI" | "ANTI" | "HASH" | "LOOP" => true,
         _ => false,
     }
 }
@@ -162,23 +164,37 @@ priv fn indent_token_info(tokens: [Token], start: u64, end: u64) -> IndentTokens
     }
 }
 
-priv fn indent_scan(sql: str, span: Span, tokens: [Token], fallback: bool, options: IndentOptions) -> Vec<IndentLine> {
+priv fn indent_scan(sql: str, span: Span, tokens: [Token], fallback: bool, options: IndentOptions,
+                    dialect: str = "generic") -> Vec<IndentLine> {
     let lines: Vec<IndentLine> = []
     let cursor: u64 = 0
+    let complete = if fallback && !tokens.is_empty() && tokens[tokens.len() - 1].unterminated(dialect) {
+        tokens.len() - 1
+    } else { tokens.len() }
     let start = span.start
     let prev: Option<u64> = .None
     let join_parent: Option<u64> = .None
     while start < span.end {
         let end = std.text.find_byte_in(sql, start, span.end, '\n')
         let stop = if end < span.end && end > start && sql.byte(end - 1) == '\r' { end - 1 } else { end }
+        // A prefix inside a complete quoted token belongs to its value,
+        // even when an alias or comment follows the closing delimiter.
+        let quoted = cursor > 0 && cursor <= complete && tokens[cursor - 1].end > start &&
+            (tokens[cursor - 1].kind is "string" | "quoted")
         let line = indent_scan_line(sql, start, stop, options)
+        line.inside_quote = quoted
         let begin = cursor
         while cursor < tokens.len() && tokens[cursor].start < end { cursor += 1 }
         // A failed tokenizer leaves no trustworthy structural facts. Check
         // physical nonblank lines, including the tail of an unclosed literal.
-        line.tokens = if fallback {
+        line.tokens = if quoted { IndentTokens {} } else if fallback {
             IndentTokens { present: !line.text.is_empty(), offset: line.content }
         } else { indent_token_info(tokens, begin, cursor) }
+        // Executable comments contain significant tokens. A line
+        // opening one can itself be an indented projection target.
+        if line.comment && lex_mysql_marker(line.text, 0, dialect) && line.tokens.present && !line.tokens.comments_only {
+            line.comment = false
+        }
         line.prev = prev
         line.join_parent = join_parent
         if indent_join(line) || line.first == "USING" { join_parent = .Some(line.width) }

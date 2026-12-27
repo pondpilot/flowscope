@@ -1,0 +1,141 @@
+namespace flowscope
+
+priv fn val_mysql_principal(mut p: ValParser) fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb") && val_pair(mut p, "CURRENT_USER", "(") {
+        val_need(mut p, ")")?
+    } else { val_ddl_mysql_account(mut p)? }
+}
+
+priv fn val_mysql_principals(mut p: ValParser) fails { ValError } {
+    val_mysql_principal(mut p)?
+    while val_take(mut p, ",") { val_mysql_principal(mut p)? }
+}
+
+priv fn val_mysql_set_roles(mut p: ValParser, defaults: bool) fails { ValError } {
+    // Keep the existing SET ROLE ALL EXCEPT user@host extension, but
+    // MariaDB's SET DEFAULT ROLE takes a single role and optional FOR.
+    if p.dialect == "mariadb" && (defaults || !val_matches(p, "ALL") || !val_next_is(p, "EXCEPT")) {
+        if !val_take(mut p, "NONE") { val_mysql_role(mut p)? }
+        if defaults && val_take(mut p, "FOR") { val_mysql_principal(mut p)? }
+        return
+    }
+    if val_take(mut p, "ALL") {
+        if !defaults && val_take(mut p, "EXCEPT") {
+            if p.dialect == "mysql" { val_mysql_roles(mut p)? }
+            else { val_mysql_principals(mut p)? }
+        }
+    } else if !val_take(mut p, "NONE") && !(!defaults && val_take(mut p, "DEFAULT")) {
+        val_mysql_roles(mut p)?
+    }
+    if defaults {
+        val_need(mut p, "TO")?
+        val_mysql_principals(mut p)?
+    }
+}
+
+priv fn val_mysql_declaration(mut p: ValParser) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_declare_local(mut p)?; return }
+    if val_key(p) is "CONTINUE" | "EXIT" | "UNDO" {
+        val_script_handler(mut p)?
+        return
+    }
+    val_ident(mut p)?
+    if val_take(mut p, "CURSOR") {
+        val_need(mut p, "FOR")?
+        val_query(mut p)?
+    } else if val_take(mut p, "CONDITION") {
+        val_need(mut p, "FOR")?
+        if val_kind(p, "number") { val_uint(mut p)? } else { val_script_sqlstate(mut p)? }
+    } else {
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        val_mysql_routine_type(mut p)?
+        if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+    }
+}
+
+priv fn val_mysql_info_item(mut p: ValParser, read: bool) fails { ValError } {
+    match val_key(p) {
+        "CLASS_ORIGIN" | "SUBCLASS_ORIGIN" | "MESSAGE_TEXT" | "MYSQL_ERRNO" |
+        "CONSTRAINT_CATALOG" | "CONSTRAINT_SCHEMA" | "CONSTRAINT_NAME" | "CATALOG_NAME" |
+        "SCHEMA_NAME" | "TABLE_NAME" | "COLUMN_NAME" | "CURSOR_NAME" => p.i += 1,
+        "RETURNED_SQLSTATE" if read => p.i += 1,
+        "ROW_NUMBER" if p.dialect == "mariadb" => p.i += 1,
+        _ => fail val_expected(p, "condition information item"),
+    }
+}
+
+// Both SIGNAL item values and GET DIAGNOSTICS condition numbers use
+// signal_allowed_expr. A selector can be followed directly by @target.
+priv fn val_mysql_diagnostic_value(mut p: ValParser, selector: bool) fails { ValError } {
+    if val_key(p).starts_with("@@") { val_mysql_system_variable(mut p, false, selector)?; return }
+    if val_key(p).starts_with("@") { val_mysql_user_variable(mut p, true, selector)?; return }
+    if (val_key(p) is "DATE" | "TIME" | "TIMESTAMP") && p.i + 1 < p.t.len() &&
+        p.t[p.i + 1].kind == "string" {
+        p.i += 2
+        return
+    }
+    if !val_matches(p, ":") && !val_question_param(p) && val_take_value(mut p) {
+        if p.t[p.i - 1].upper.starts_with("N'") { val_concat_literals(mut p) }
+        return
+    }
+    if !val_take(mut p, "``") { val_mysql_dml_column(mut p)? }
+}
+
+priv fn val_mysql_signal(mut p: ValParser) fails { ValError } {
+    let resignal = val_matches(p, "RESIGNAL")
+    let mysql = p.dialect is "mysql" | "mariadb"
+    p.i += 1
+    if val_matches(p, "SQLSTATE") {
+        if mysql { val_mysql_sqlstate(mut p)? }
+        else { val_script_sqlstate(mut p)? }
+    } else if !val_matches(p, "SET") && (if mysql { val_mysql_label_at(p) } else { val_ident_at(p) }) {
+        val_ident(mut p)?
+    }
+    else if !resignal { fail val_expected(p, "condition name or SQLSTATE") }
+    if val_take(mut p, "SET") {
+        let seen = Set.new<str>()
+        loop {
+            if mysql && !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct condition information item") }
+            val_mysql_info_item(mut p, false)?
+            val_need(mut p, "=")?
+            if mysql { val_mysql_diagnostic_value(mut p, false)? }
+            else { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+priv fn val_mysql_diagnostic_assignments(mut p: ValParser, condition: bool) fails { ValError } {
+    loop {
+        if !(p.dialect is "mysql" | "mariadb") { val_ident(mut p)? }
+        else if val_key(p).starts_with("@") { val_mysql_user_variable(mut p, true)? }
+        else { val_mysql_label(mut p)? }
+        val_need(mut p, "=")?
+        if condition { val_mysql_info_item(mut p, true)? }
+        else if !val_take(mut p, "NUMBER") { val_need(mut p, "ROW_COUNT")? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mysql_diagnostics(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    // SQLFluff permits both assignment lists around CONDITION, including
+    // an empty list on either side. The native grammar requires one list.
+    let lint = p.lint_extensions && (p.dialect is "mysql" | "mariadb")
+    let paired = lint && val_pair(mut p, "CURRENT", "STACKED")
+    let modifier = !paired && (val_take(mut p, "CURRENT") || val_take(mut p, "STACKED"))
+    let combined = lint && !modifier
+    val_need(mut p, "DIAGNOSTICS")?
+    if !val_matches(p, "CONDITION") {
+        val_mysql_diagnostic_assignments(mut p, false)?
+        if !paired && (!combined || !val_matches(p, "CONDITION")) { return }
+    }
+    val_need(mut p, "CONDITION")?
+    if p.dialect is "mysql" | "mariadb" {
+        let abbreviated = combined && (val_kind(p, "number") || val_key(p).starts_with("@") || val_mysql_label_at(p))
+        val_mysql_diagnostic_value(mut p, true)?
+        if abbreviated && (val_key(p) is "" | ";") { return }
+    } else if val_kind(p, "number") { val_uint(mut p)? }
+    else { val_ident(mut p)? }
+    val_mysql_diagnostic_assignments(mut p, true)?
+}

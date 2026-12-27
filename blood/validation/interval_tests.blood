@@ -1,5 +1,82 @@
 namespace flowscope
 
+test "Snowflake interval type and literal qualifiers distinguish leading and fractional precision" {
+    check_val_accept("CREATE OR REPLACE TEMPORARY TABLE sample (id VARCHAR, duration INTERVAL YEAR(2) TO MONTH, timeout INTERVAL HOUR(2) TO SECOND(0))", "snowflake")
+    check_val_accept("SELECT (TO_TIMESTAMP('2025-10-05 01:02:03') - TO_TIMESTAMP('2025-09-15 11:36:22'))::INTERVAL DAY(2) TO SECOND(2)::VARCHAR AS elapsed", "snowflake")
+    for field in [
+        "YEAR", "YEAR(9) TO MONTH", "MONTH(2)", "DAY(2) TO HOUR", "DAY TO MINUTE",
+        "HOUR(3) TO MINUTE", "MINUTE TO SECOND(0)", "SECOND(1,9)", "SECOND(9)",
+    ] { check_val_accept("SELECT CAST(v AS INTERVAL $field) FROM t", "snowflake") }
+    check_val_accept("SELECT INTERVAL '3' DAYS, INTERVAL '1-08' YEARS(3) TO MONTHS, INTERVAL '1.2' SECONDS(2,1)", "snowflake")
+    check_val_accept("SELECT current_timestamp() + INTERVAL '1 hour, 2 minutes'", "snowflake")
+    for field in [
+        "YEAR TO DAY", "MONTH TO YEAR", "HOUR TO DAY", "DAY(0)", "SECOND(10)",
+        "DAY(1,2)", "DAY TO HOUR(1)", "DAY TO SECOND(10)", "SECOND(3,-1)", "YEAR(p)", "DAYS",
+    ] { check_val_error("SELECT CAST(v AS INTERVAL $field)", "snowflake", "sql parser error") }
+    check_val_error("SELECT INTERVAL '9' DAYS TO YEARS", "snowflake", "a valid trailing interval field")
+    check_val_error("SELECT INTERVAL '9' SECOND(0)", "snowflake", "an interval precision")
+}
+
+test "Snowflake distinguishes interval constants from session variables and identifiers" {
+    for value in [r"$v1", r"$1", "?", "1", "1 DAY", "1 + 1"] {
+        check_val_error("SELECT TO_DATE('2023-04-15') + INTERVAL $value", "snowflake", "a quoted Snowflake interval value")
+    }
+    check_val_accept(r"SELECT DATEADD(year, $v1, d), d + INTERVAL '1 year' FROM t", "snowflake")
+    check_val_accept(r"SELECT interval - $v1, interval(x), interval::INT FROM t", "snowflake")
+    check_val_accept("SELECT INTERVAL '-1' DAY, INTERVAL '2', INTERVAL '3 months, 1 day'", "snowflake")
+    check_val_accept("SELECT INTERVAL 1 DAY", "bigquery")
+}
+
+test "embedded interval units require a numeric magnitude for each field" {
+    for dialect in ["clickhouse", "presto", "databricks"] {
+        check_val_accept("SELECT INTERVAL '-1.5 HOURS'", dialect)
+        check_val_error("SELECT INTERVAL 'bogus DAY'", dialect, "INTERVAL requires a unit")
+        check_val_error("SELECT INTERVAL '1 DAY . HOURS'", dialect, "INTERVAL requires a unit")
+    }
+    check_val_accept("SELECT INTERVAL '1 YEAR 2 DAYS +3 HOURS'", "databricks")
+}
+
+test "DuckDB accepts long interval units and ranges on interval casts" {
+    check_val_accept("SELECT INTERVAL 3 DECADES AS d, INTERVAL 3 CENTURIES AS c, INTERVAL 3 MILLENNIA AS m, INTERVAL 3 QUARTERS AS q", "duckdb")
+    check_val_accept("SELECT EXTRACT(era FROM d), '5 days'::INTERVAL DAY TO SECOND FROM t", "duckdb")
+    check_val_error("SELECT INTERVAL '2 10' YEARS TO MONTHS", "duckdb", "a single unit")
+}
+
+test "DuckDB interval aliases leave the next expression or query clause intact" {
+    check_val_accept("SELECT floor(b/1000000) AS interval, count(*) AS frequency FROM t GROUP BY interval ORDER BY ALL", "duckdb")
+    check_val_accept("SELECT interval AS i, interval * 2, interval < 0, interval IS NULL FROM t ORDER BY interval DESC", "duckdb")
+    check_val_accept("SELECT interval", "duckdb")
+    check_val_error("SELECT interval + FROM t", "duckdb", "an expression, found: FROM")
+}
+
+test "PostgreSQL distinguishes an interval column from its cast and literal type" {
+    check_val_accept("SELECT interval, ts, date_bin(interval::interval, ts, origin) FROM t", "postgres")
+    check_val_accept("SELECT interval AS period, max(interval), interval + 1 FROM t GROUP BY interval ORDER BY interval", "postgres")
+    check_val_accept("SELECT interval '1 hour', interval(3) '4 seconds', interval IS NULL FROM t", "postgres")
+    check_val_error("SELECT interval + FROM t", "postgres", "an expression, found: FROM")
+    let t = lex("date_bin(interval::interval, ts, origin)", "postgres")
+    let refs = column_refs(t, 0, t.len(), "postgres")
+    assert refs.map { r => r.column.clone() } == ["interval", "ts", "origin"]
+}
+
+test "vendor interval units and type qualifiers preserve expression boundaries" {
+    check_val_accept("SELECT '1-2' YEAR TO MONTH, '3 04:05:06' DAY TO SECOND FROM t", "hive")
+    check_val_accept("SELECT INTERVAL '1-2' YEAR TO MONTH", "hive")
+    check_val_error("SELECT '1-2' YEAR TO SECOND", "hive", "Expected: MONTH, found: SECOND")
+    check_val_accept("SELECT (t.stop - t.start) DAY(9) TO SECOND(3), (t.stop - t.start) YEAR TO MONTH FROM t", "oracle")
+    check_val_error("SELECT (t.stop - t.start) DAY TO MONTH FROM t", "oracle", "one of HOUR or MINUTE or SECOND")
+    check_val_accept("SELECT CAST(ts AS DateTime64()) FROM t ORDER BY ts WITH FILL FROM now() - INTERVAL 1 HOUR TO now()", "clickhouse")
+    check_val_accept("SELECT ts + INTERVAL '1 DAY' + INTERVAL 2 YYYY FROM t", "clickhouse")
+    check_val_accept("SELECT DATE_ADD(ts, INTERVAL '1:2' MINUTE_SECOND) FROM t", "mysql")
+    check_val_accept("SELECT CAST(x AS INTERVAL DAY(2) TO SECOND(6)), CAST(ts AS TIMESTAMP WITH LOCAL TIME ZONE) FROM t", "oracle")
+    check_val_accept("SELECT CAST(x AS INTERVAL YEAR TO MONTH), CAST(y AS INTERVAL HOUR TO SECOND) FROM t", "databricks")
+    check_val_accept("SELECT CAST(x AS NUMBER DEFAULT 0 ON CONVERSION ERROR) FROM t", "oracle")
+    check_val_accept("SELECT ts + INTERVAL 23 HOUR 59 MINUTES 45 SECONDS FROM t", "sparksql")
+    check_val_error("SELECT INTERVAL 1 YEAR_MONTH", "clickhouse", "INTERVAL requires a unit")
+    check_val_error("SELECT CAST(x AS INTERVAL DAY(3) TO MONTH)", "oracle", "one of HOUR or MINUTE or SECOND")
+    check_val_error("SELECT CAST(x AS NUMBER DEFAULT 0 ON ERROR)", "oracle", "Expected: CONVERSION, found: ERROR")
+}
+
 test "an interval type may precede the literal value and its units" {
     for dialect in ["generic", "postgres"] {
         for sql in [
@@ -21,6 +98,9 @@ test "an interval type may precede the literal value and its units" {
 }
 
 test "interval qualifier requirements and identifier fallbacks follow the dialect" {
+    check_val_accept("SELECT LAST_VALUE(CASE WHEN interval <> 'foo' THEN interval END) IGNORE NULLS FROM t", "generic")
+    check_val_accept("SELECT interval >= n FROM t", "postgres")
+    check_val_error("SELECT interval <> FROM t", "generic", "an expression, found: FROM")
     check_val_accept("SELECT INTERVAL 1 + 2 DAY AS d", "mysql")
     check_val_error("SELECT INTERVAL '1'", "mysql", "INTERVAL requires a unit")
     check_val_accept("SELECT INTERVAL DAY TO SECOND(3) * 2 AS d", "duckdb")
@@ -33,4 +113,78 @@ test "interval qualifier requirements and identifier fallbacks follow the dialec
     for _ in 0..20 { sql.push("interval(") }
     sql.push("1")
     check_val_error(sql, "snowflake", "Expected: ), found: EOF")
+}
+
+test "Trino interval qualifiers validate field order, precision and datetime differences" {
+    check_val_accept("SELECT ((a-b)) DAY(1) FROM t", "trino")
+    check_val_error("SELECT ((a+b)) DAY(1) FROM t", "trino", "a parenthesized subtraction before an interval qualifier")
+    check_val_accept("SELECT INTERVAL -'1' YEAR, INTERVAL '1' DAY(2) TO SECOND(7), INTERVAL '1' SECOND(3,2)", "trino")
+    check_val_accept("SELECT CAST(x AS INTERVAL DAY(p) TO SECOND(6)), (a-b) HOUR(2) TO SECOND(5), (a+b) DAY FROM t", "trino")
+    check_val_error("SELECT (a+b) DAY(3) FROM t", "trino", "a parenthesized subtraction before an interval qualifier")
+    check_val_error("SELECT INTERVAL '1' DAY(2) TO SECOND(7,1)", "trino", "Expected: ), found: ,")
+    check_val_error("SELECT INTERVAL '1' MONTH TO DAY", "trino", "a valid trailing interval field, found: DAY")
+    check_val_error("SELECT INTERVAL '1' HOUR TO HOUR", "trino", "a valid trailing interval field, found: HOUR")
+    check_val_error("SELECT INTERVAL 1 DAY", "trino", "end of statement, found: 1")
+}
+
+test "Spark interval fields are either year-month or day-time" {
+    check_val_accept(r"SELECT INTERVAL '\t interval 1\tday - 3 HOURS', INTERVAL '1 YEAR 2 MONTHS'", "sparksql")
+    check_val_accept("SELECT INTERVAL 1 SECOND - 2 DAYS, INTERVAL '.123456789' SECOND, INTERVAL 1 WEEK 2 MICROSECONDS", "sparksql")
+    check_val_accept("SELECT interval, interval + 1 AS x, interval(a + 1) day FROM t", "sparksql")
+    for bad in ["bogus DAY", "1 DAY . HOURS", "-1.5 HOURS", "1 YEAR 2 DAYS +3 HOURS", "1 day -", "interval中文 1 day"] {
+        check_val_error("SELECT INTERVAL '$bad'", "sparksql", "INTERVAL requires a unit")
+    }
+    for bad in ["1 MONTH 2 WEEKS", "1.5 HOURS", "1 NANOSECOND", "106751991 DAY 4 HOURS 54.776 SECOND"] {
+        check_val_error("SELECT INTERVAL $bad", "sparksql", "a valid interval value")
+    }
+}
+
+test "Spark interval ranges validate delimiters, fields and signed limits" {
+    check_val_accept("SELECT INTERVAL -'178956970-8' YEAR TO MONTH, INTERVAL '178956970-7' YEAR TO MONTH", "sparksql")
+    check_val_accept("SELECT INTERVAL '106751991 04:00:54.775807' DAY TO SECOND, INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND", "sparksql")
+    check_val_accept("SELECT INTERVAL '-1 12:34' DAY TO MINUTE, INTERVAL '15:40' HOUR TO MINUTE, INTERVAL '40:32.89' MINUTE TO SECOND", "sparksql")
+    for bad in ["1 YEAR TO MONTH", "'1-12' YEAR TO MONTH", "'178956970-8' YEAR TO MONTH", "'1' YEAR TO SECOND",
+        "'1 24' DAY TO HOUR", "'1 02:03' DAY TO SECOND", "'1:60' MINUTE TO SECOND", "'00:00:00.' HOUR TO SECOND",
+        "'106751991 04:00:54.775808' DAY TO SECOND", "'1 02' HOUR TO MINUTE"] {
+        check_val_error("SELECT INTERVAL $bad", "sparksql", "a valid interval range")
+    }
+}
+
+test "ClickHouse compound intervals validate signed leading fields and subordinate field bounds" {
+    for value in [
+        "'-2-11' YEAR TO MONTH", "'+3 23' DAY TO HOUR", "'1 02:03' DD TO MI",
+        "'1 2:3:4' DAY TO SECOND", "'101:5' HOURS TO MINUTES", "'1:2:3' HH TO SS",
+        "'9223372036854775807:00059' MINUTE TO SECOND", "'1-02' SQL_TSI_YEAR TO MM"
+    ] { check_val_accept("SELECT INTERVAL $value", "clickhouse") }
+    for value in [
+        "'1-12' YEAR TO MONTH", "'1 24' DAY TO HOUR", "'1 1:60' DAY TO MINUTE",
+        "'1 1:00:60' DAY TO SECOND", "'-1:60' HOUR TO MINUTE", "'1:2:3.5' HOUR TO SECOND",
+        "'9223372036854775808:00' MINUTE TO SECOND", "'-9223372036854775808:00' MINUTE TO SECOND",
+        "'1 2' DAY TO MINUTE", "'1:2' HOUR TO DAY", "1 DAY TO HOUR", "'1 2' AS n DAY TO HOUR"
+    ] { check_val_error("SELECT INTERVAL $value", "clickhouse", "a valid compound interval") }
+}
+
+test "ClickHouse distinguishes a single interval unit from an alias and EXTRACT field" {
+    check_val_accept("SELECT INTERVAL x+y DAY, INTERVAL x AS n DAY, INTERVAL '1' alias DAY, interval AS n FROM t", "clickhouse")
+    check_val_accept("SELECT INTERVAL x AS y + z DAY, INTERVAL x FOR DAY, INTERVAL x AS LEFT DAY", "clickhouse")
+    check_val_accept(r"SELECT INTERVAL x {label:Identifier} DAY, INTERVAL 1 AS {name:Identifier} HOUR", "clickhouse")
+    for name in ["FROM", "ALL", "ANY", "LEFT"] {
+        check_val_error("SELECT INTERVAL 1 $name DAY", "clickhouse", "INTERVAL requires a unit")
+    }
+    check_val_accept("SELECT INTERVAL '1e2' DAY, INTERVAL '-1.5' HOUR, INTERVAL ' 1 ' MS, INTERVAL 1 DAY TO", "clickhouse")
+    check_val_accept("SELECT EXTRACT(EPOCH FROM d), EXTRACT(ISODOW FROM d), EXTRACT(TIMEZONE_HOUR FROM d) FROM t", "clickhouse")
+    check_val_error("SELECT INTERVAL '2024-01-01' DAY", "clickhouse", "a numeric interval value")
+    check_val_error("SELECT INTERVAL 1 EPOCH", "clickhouse", "INTERVAL requires a unit")
+}
+
+test "ClickHouse interval qualifiers inspect decoded single and compound values" {
+    for value in ["‘1’ DAY", "‘1 HOUR’", "‘1 year 2 months’", "‘-1 2:3’ DAY TO MINUTE",
+        r"$$1-2$$ YEAR TO MONTH", r"$unit$1 day$unit$", "x'31' DAY", "b'110001' DAY",
+        "x'312D32' YEAR TO MONTH", "x'3120444159'", r"'\x31' DAY", r"'1\x20DAY'"] {
+        check_val_accept("SELECT INTERVAL $value", "clickhouse")
+    }
+    for value in ["‘’ DAY", "‘你好’ DAY", r"‘\x31’ DAY", "x'FF' DAY", "b'0011001' DAY"] {
+        check_val_error("SELECT INTERVAL $value", "clickhouse", "a numeric interval value")
+    }
+    check_val_error("SELECT INTERVAL ‘1 24’ DAY TO HOUR", "clickhouse", "a valid compound interval")
 }

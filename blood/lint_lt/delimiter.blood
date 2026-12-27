@@ -1,0 +1,27 @@
+namespace flowscope
+
+// DELIMITER is one opaque lexer token. Measure only the separator
+// before its argument, leaving quotes and ignored trailing text alone.
+priv fn lt_delimiter_width(t: Token, dialect: str) -> u64 {
+    if !(dialect is "mysql" | "mariadb") || t.kind != "batch" { return 0 }
+    if t.text.starts_with(r"\d") && t.text.len() > 2 && lt_inline(t.text.byte(2)) { return 2 }
+    if t.text.len() > 9 && lt_inline(t.text.byte(9)) && std.text.eq_ignore_ascii_case(t.text[..9], "DELIMITER") {
+        return 9
+    }
+    0
+}
+
+// Layout changes inside a batch token must preserve the command spelling,
+// its nonempty argument and every byte after the argument. Both versions
+// require a horizontal separator so a different command cannot match.
+priv fn lt_same_delimiter(a: Token, b: Token, dialect: str) -> bool {
+    let width = lt_delimiter_width(a, dialect)
+    if width == 0 || lt_delimiter_width(b, dialect) != width || a.text[..width] != b.text[..width] {
+        return false
+    }
+    let first = lt_skip_inline(a.text, width)
+    let second = lt_skip_inline(b.text, width)
+    if first == a.text.len() || second == b.text.len() { return false }
+    let remainder = a.text[first..]
+    !lt_newline(remainder) && remainder == b.text[second..]
+}

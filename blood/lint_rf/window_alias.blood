@@ -1,0 +1,472 @@
+namespace flowscope
+
+// Quoted aliases compare only to quoted references, even when the dialect
+// folds both to the same spelling. A string used as an alias keeps its
+// value unless the dialect applies identifier casing to it as well.
+priv fn rf_window_key(t: Token, dialect: str) -> str {
+    if t.kind == "word" { return "u:${rf_key(t, dialect)}" }
+    let family = dialect_family(dialect)
+    if t.text.starts_with("'") && !(dialect is "sqlite" | "duckdb") {
+        if dialect == "snowflake" { return "q:${t.text}" }
+        return "q:${unquote(t.text)}"
+    }
+    if t.text.starts_with("\"") && (family is "databricks" | "hive" | "flink") { return "q:${unquote(t.text)}" }
+    // Exasol brackets escape keywords but do not mark quoted identifiers.
+    if dialect == "exasol" && t.text.starts_with("[") { return "u:${unquote(t.text)}" }
+    "q:${rf_key(t, dialect)}"
+}
+
+// A colon after a lower bound separates slice expressions. At the
+// beginning of an expression it can instead introduce a parameter.
+// Spark and Snowflake prefer a JSON path after a nonnumeric base.
+priv fn rf_window_colon(t: [Token], at: u64, dialect: str, brackets: [u64], cast_end: u64) -> bool {
+    if at == 0 || t[at].text != ":" { return false }
+    let before = t[at - 1]
+    let family = dialect_family(dialect)
+    if before.text == "[" {
+        return (family == "postgres" || dialect == "duckdb") && t[at].end < t[at + 1].start
+    }
+    if at != cast_end && lt_call_operand(t, at, dialect) { return false }
+    if before.kind == "string" && at > 1 && (t[at - 2].text is "{" | ",") { return true }
+    // Inside a call, a colon after an expression can separate two
+    // arguments or introduce a lambda body.
+    if brackets.is_empty() || t[brackets[brackets.len() - 1]].depth != t[at].depth {
+        return family is "postgres" | "redshift" | "duckdb" | "oracle" | "trino"
+    }
+    let open = brackets[brackets.len() - 1]
+    if !(family is "databricks" | "snowflake") { return true }
+    if open == 0 || t[open - 1].word("ARRAY") || lt_call_operand(t, open, dialect) { return false }
+    // Snowflake starts a new bound at a numeric step even after a
+    // path. Spark can use a number as a field name, so require a
+    // sequence of numeric bounds or a completed cast.
+    let bound = at
+    while bound >= open + 2 && t[bound - 1].kind == "number" {
+        if bound == open + 2 { return true }
+        if t[bound - 2].text != ":" { return false }
+        if family == "snowflake" { return !lt_call_operand(t, bound - 2, dialect) }
+        bound -= 2
+    }
+    family == "databricks" && bound == cast_end
+}
+
+// A window can itself occur in a sort or partition expression. Its
+// base name follows the function or its IGNORE/RESPECT NULLS modifier.
+priv fn rf_window_over(t: [Token], at: u64) -> bool {
+    at >= 2 && t[at - 1].word("OVER") && (t[at - 2].text == ")" || t[at - 2].word("NULLS"))
+}
+
+// A string in a partition expression is a literal. Some grammars parse the
+// same spelling as an identifier when it is the complete ORDER BY key.
+priv fn rf_window_column(t: Vec<Token>, i: u64, dialect: str, clause: RfWindowClause) -> bool {
+    let token = t[i]
+    let family = dialect_family(dialect)
+    if !token.ident() {
+        if !rf_alias_token(token) || !((family is "databricks" | "clickhouse" | "sqlite") ||
+            (family == "hive" && token.text.starts_with("\""))) { return false }
+    }
+    if rf_window_over(t.view_of(), i) || dialect == "bigquery" && token.text.contains(".") { return false }
+    if i > 0 && ((t[i - 1].text is "." | "::") ||
+        (t[i - 1].word("AS") && dialect != "databricks") || (t[i - 1].word("COLLATE") &&
+        family != "postgres" && !(dialect is "duckdb" | "redshift"))) { return false }
+    if i + 1 < t.len() && (t[i + 1].text is "." | "(" | "=>" | ":=") { return false }
+    let direct = clause == .Order || (clause == .Partition && family == "mssql")
+    let key = direct && i > 0 && i + 1 < t.len() && (t[i - 1].upper is "BY" | ",") &&
+        (t[i + 1].upper is "," | ")" | "ASC" | "DESC" | "NULLS" | "ROWS" | "RANGE" | "GROUPS" | "ORDER")
+    if token.kind == "word" {
+        // ORDER BY tries a standalone column before expressions. T-SQL
+        // does this for PARTITION BY too. Snowflake tries booleans first.
+        if key { return dialect != "snowflake" || !(token.upper is "TRUE" | "FALSE" | "ALL") }
+        if cp_bare_function(token.upper, dialect) || dialect == "vertica" && st_special_value(token, dialect) {
+            return false
+        }
+        if token.upper is "INTERVAL" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_TIME" { return true }
+        let operand = am_operand_position(t, i) && !(token.upper is "NOT" | "CASE" | "ALL" | "DISTINCT")
+        return !rf_syntax(t, i, dialect, operand)
+    }
+    if token.kind == "string" || dialect == "athena" || family == "hive" { return key }
+    true
+}
+
+// SQLFluff looks through function arguments, CTEs and VALUES for value
+// table functions. Only a SELECT hides its own function names. A sibling
+// argument or another arm of a set can still supply a standalone column.
+priv fn lint_value_table_function(t: Vec<Token>, source: StSource, dialect: str) -> bool {
+    let postgres = dialect_family(dialect) == "postgres" || (dialect is "duckdb" | "redshift")
+    if !postgres && dialect != "bigquery" { return false }
+    // A relation alias may be followed by its own column list, as in
+    // t AS generate_series(x). Keep the declaration outside the scan.
+    let end = if source.aliased && source.end > source.start { source.end - 1 } else { source.constraint }
+    let i = source.start
+    while i + 1 < end {
+        if i > source.start && t[i - 1].text != "." && (t[i].word("SELECT") ||
+            dialect == "duckdb" && t[i].word("FROM") && (t[i - 1].text is "(" | ",")) {
+            let depth = t[i].depth
+            let arg = st_argument_query_end(t, i, end, dialect)
+            let stop = if arg > i { arg } else { end }
+            i += 1
+            while i < stop && t[i].depth >= depth {
+                if t[i].depth == depth && lint_set_rhs(t, i, stop, dialect).is_some() { break }
+                i += 1
+            }
+            continue
+        }
+        if t[i + 1].text == "(" && (i == source.start || !(t[i - 1].upper is "." | "AS" | "::" | ")")) &&
+            (t[i].word("UNNEST") || (postgres && t[i].word("GENERATE_SERIES"))) { return true }
+        i += 1
+    }
+    false
+}
+
+// A bracketed FROM expression hides its elements. An alias on the
+// group or a JOIN after it can instead make it one visible table.
+// A standalone SELECT in brackets is itself a derived table, whereas
+// VALUES can also be a complete FROM expression inside those brackets.
+priv fn rf_window_group(t: Vec<Token>, source: StSource, tail: u64, dialect: str) -> bool {
+    let open = source.start
+    let close = source.close
+    if source.join || t[open].text != "(" || close <= open + 1 || close >= t.len() { return true }
+    let joined = source.limit < tail && t[source.limit].text != ","
+    let layers = st_outer_groups(t, open, close + 1)
+    let first = open + layers
+    let stop = close + 1 - layers
+    if first < stop && am_values_end(t, first, stop, dialect) is .Some(after) {
+        if after < stop && lint_set_rhs(t, after, stop, dialect).is_some() { return true }
+        let rows = al_rf_values_group(t, first, stop, dialect) || am_values_tail(t, first, stop, dialect)
+        if source.aliased { return dialect_family(dialect) != "mssql" || rows }
+        return joined && (rows || layers == 1 && !st_nested_from(dialect))
+    }
+    if source.derived { return true }
+    if source.aliased {
+        return dialect_family(dialect) != "mssql" || st_bracketed_table(t, open, close, dialect) ||
+            st_mssql_join_element(t, open, close, dialect)
+    }
+    joined && (st_bracketed_table(t, open, close, dialect) ||
+        al_from_group(t, open + 1, close, tail, dialect) != .None)
+}
+
+priv fn rf_window_tables(doc: LintInput, query: StSelect) -> bool {
+    let seen_table = false
+    for source in query.sources {
+        if source.nested || !rf_window_group(doc.tokens, source, query.tail, doc.dialect) ||
+            lint_value_table_function(doc.tokens, source, doc.dialect) { continue }
+        if seen_table { return true }
+        seen_table = true
+    }
+    false
+}
+
+// A label can name the projected value and each of its fields, as
+// in t.* AS r(x, y). The projection visitor has already separated
+// these lists from function arguments and wildcard modifiers.
+priv fn rf_window_outputs(doc: LintInput, item: StItem, mut aliases: Set<str>) {
+    let t = doc.tokens
+    let last = item.end - 1
+    for label in rf_nested_labels(t, item.expr_start, item.expr_end, doc.dialect) {
+        let _ = aliases.insert(rf_window_key(t[label.end - 1], doc.dialect))
+    }
+    if item.expr_start > item.start && tq_assignment_alias(doc, item.start, item.end) {
+        let _ = aliases.insert(rf_window_key(t[item.start], doc.dialect))
+    } else if lint_wildcard_target(t, item.start, item.end, doc.dialect) {
+        // Only DuckDB gives REPLACE and RENAME targets alias expressions.
+        if doc.dialect != "duckdb" { return }
+        let star = rf_projection_star(t, item.start, item.end, doc.dialect)
+        for field in rf_star_fields(t, star + 1, item.end, doc.dialect) {
+            if field.label is .Some(at) { let _ = aliases.insert(rf_window_key(t[at], doc.dialect)) }
+        }
+    } else if item.expr_end < last && t[last].text == ")" {
+        // Exasol's EMITS clause declares a typed schema.
+        if doc.dialect == "exasol" && t[item.expr_end].word("EMITS") { return }
+        let first = if t[item.expr_end].word("AS") { item.expr_end + 1 } else { item.expr_end }
+        // A PostgreSQL record declaration uses parameter names and
+        // types instead of field aliases. A schema qualifying a type
+        // is still an identifier within the alias expression.
+        let open = if t[first].text == "(" { first } else { first + 1 }
+        let record = rf_record_fields(t, open, item.end, doc.dialect)
+        for i in first..last {
+            if record && i > open && t[i + 1].text != "." { continue }
+            if rf_alias_token(t[i]) { let _ = aliases.insert(rf_window_key(t[i], doc.dialect)) }
+        }
+    } else if rf_alias_token(t[last]) && ((last > item.start && t[last - 1].word("AS")) ||
+        rf_implicit_alias(doc, item.start, last)) {
+        let _ = aliases.insert(rf_window_key(t[last], doc.dialect))
+    }
+}
+
+priv fn rf_window_alias(doc: LintInput, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    if !(t.any { token => token.word("OVER") || token.word("WINDOW") }) { return }
+    let ranges = lint_query_ranges(doc)
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index]
+        if lint_opaque_view(doc, start, end) { continue }
+        let scopes = st_scopes(t, start, end, doc.dialect)
+        for query in scopes.selects {
+            if query.sources.len() < 2 || !rf_window_tables(doc, query) { continue }
+            let aliases: Set<str> = []
+            for item in query.items { rf_window_outputs(doc, item, mut aliases) }
+            if !aliases.is_empty() { rf_find_windows(doc, query, index, aliases, mut issues) }
+        }
+    }
+}
+
+priv fn rf_find_windows(doc: LintInput, query: StSelect, index: u64, aliases: Set<str>, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    let named = false
+    let groups: Vec<u64> = []
+    let i = query.at + 1
+    while i < query.end {
+        let top = t[i].depth == t[query.at].depth
+        if top && t[i].word("WINDOW") { named = true }
+        if t[i].text == "(" && (t[i - 1].word("OVER") || (top && named && t[i - 1].word("AS"))) {
+            let close = matching_paren(t, i)
+            if close >= query.end { break }
+            if !rf_query_at(t, i + 1, close, doc.dialect) {
+                rf_window_clauses(doc, t, i + 1, close, 0, index, aliases, mut issues)
+            }
+            i = close + 1
+            continue
+        }
+        if t[i].text == "(" { groups.push(i) }
+        else if t[i].text == ")" { let _ = groups.try_pop() }
+        // A query can occupy any argument. Its windows use the inner
+        // aliases, but a sibling argument still belongs to this SELECT.
+        if !groups.is_empty() && (t[i].text is "(" | ",") {
+            let stop = rf_window_query_end(t, i + 1, query.end, groups[groups.len() - 1], doc.dialect)
+            if stop > i + 1 { i = stop; continue }
+        }
+        i += 1
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RfWindowClause { None, Order, Partition, Expression }
+
+// Window expressions use the dialect's type grammar. A name followed by
+// a value in a function can instead be two separate expressions.
+priv fn rf_window_literal_end(t: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if i + 1 >= end { return i }
+    let family = dialect_family(dialect)
+    if dialect == "generic" || family == "mysql" && t[i].word("BINARY") { return rf_literal_end(t, i, end, dialect) }
+    let key = t[i].upper
+    let next = t[i + 1]
+    if cp_date_constructor(key, next, dialect) || al_rf_literal_prefix(t[i], next, dialect) ||
+        al_rf_teradata_literal(t, i, dialect) || family == "mysql" && next.kind == "number" &&
+        (key is "DATE" | "TIME" | "TIMESTAMP") { return i + 2 }
+    // T-SQL parses typed constants in select items but only date and
+    // time constructors have that form in a window.
+    if family == "mssql" { return i }
+    // Standalone dialects without a SQLFluff grammar use the ANSI
+    // reference profile. Keep the original dialect for native syntax.
+    let profile = if rf_dialect_bit(dialect) == rf_dialect_bit("ansi") { "ansi" } else { dialect }
+    let typed = al_rf_typed_end(t, 0, i, end, profile)
+    if typed > i { return typed }
+    let quoted = al_rf_hive_literal(next, dialect) ||
+        next.text.starts_with("\"") && (family is "databricks" | "hive" | "bigquery")
+    // Leave compound types and constructor calls to the full type walker.
+    if !quoted && !fmt_typed_value(t, i + 1, end, dialect) { return rf_literal_end(t, i, end, dialect) }
+    if !al_rf_type_position(t, 0, i) { return i }
+    if quoted && (val_lint_literal_datatype(key, dialect, false) || (key is "ARRAY" | "STRUCT")) { return i + 2 }
+    if family == "trino" && (key == "MAP" || dialect == "trino" && key == "ROW") &&
+        (quoted || next.kind == "string" || next.kind == "number" || (next.upper is "TRUE" | "FALSE" | "NULL")) {
+        return i + 2
+    }
+    i
+}
+
+// Keep date parts and type declarations out of reference matching. In
+// INTERVAL day DAY the value can itself be a column, so only mark the unit.
+priv fn rf_window_syntax(
+    t: Vec<Token>, i: u64, end: u64, dialect: str, calls: Vec<CpCall>, mut words: Map<u64, CpWord>
+) -> u64 {
+    let token = t[i]
+    if token.word("INTERVAL") {
+        cp_interval(t.view_of()[..end], i, dialect, mut words)
+        return if words.contains(token.start) { i + 1 } else { i }
+    }
+    if !token.ident() { return i }
+    if cp_type_site(t.view_of(), i, dialect, false, calls) &&
+        !(dialect == "databricks" && t[i - 1].word("AS") && fmt_type_name(token.upper, dialect).is_empty()) {
+        // Spark and Trino recognize DOUBLE as a complete scalar type.
+        if token.word("DOUBLE") && (dialect_family(dialect) is "databricks" | "trino") { return i + 1 }
+        return fmt_type_end(t, i, end, dialect)
+    }
+    let literal = rf_window_literal_end(t, i, end, dialect)
+    if literal > i { return literal }
+    if !calls.is_empty() {
+        let call = calls[calls.len() - 1]
+        // The ANSI datetime grammar accepts a unit in any argument.
+        // Snowflake and BigQuery instead give it a specific position.
+        if call.date_argument > 0 && !(dialect is "bigquery" | "snowflake") { call.date_argument = call.argument }
+        cp_date_part(t.view_of(), i, call, dialect, mut words)
+    }
+    if words.contains(token.start) { i + 1 } else { i }
+}
+
+// Only the formal parameter list is a declaration. The lambda body is
+// still an expression. DuckDB and Trino also have a binary arrow, which
+// takes precedence in a single expression argument.
+priv fn rf_window_lambda(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) -> u64 {
+    let family = dialect_family(dialect)
+    if !(family is "duckdb" | "trino" | "snowflake") { return start }
+    if family == "duckdb" && t[start].word("LAMBDA") {
+        cp_duck_parameter(t, start, mut words)
+        return start
+    }
+    let arrow = if family == "snowflake" { val_snow_lambda_arrow(t, start) } else { val_identifier_lambda_arrow(t, start) }
+    if arrow >= t.len() { return start }
+    if family == "snowflake" || t[start - 1].text == "," ||
+        (family == "duckdb" && start >= 2 && t[start - 2].word("COLUMNS")) { return arrow + 1 }
+    for i in arrow + 1..t.len() {
+        if t[i].depth < t[arrow].depth { break }
+        if t[i].depth == t[arrow].depth && t[i].text == "," { return arrow + 1 }
+    }
+    start
+}
+
+// A scalar subquery owns all its projections until the closing bracket.
+// A bare SELECT argument may end earlier at a dialect-specific delimiter.
+priv fn rf_window_query_end(t: Vec<Token>, i: u64, end: u64, open: u64, dialect: str) -> u64 {
+    if !rf_query_at(t, i, end, dialect) { return i }
+    let query = ((t[i].upper is "SELECT" | "WITH") || dialect == "duckdb" && t[i].word("FROM")) &&
+        i + 1 < end && !(t[i + 1].text is "," | ")" | ".")
+    if !query || !st_argument_call(t.view_of(), open, dialect) {
+        if t[i - 1].text == "," { return i }
+        return std.num.min(matching_paren(t, open), end)
+    }
+    st_call_query_end(t, i, open, end, dialect)
+}
+
+priv fn rf_window_clauses(
+    doc: LintInput, t: Vec<Token>, start: u64, end: u64, offset: u64,
+    index: u64, aliases: Set<str>, mut issues: Vec<Issue>, initial: RfWindowClause = .None
+) {
+    let clause = initial
+    let calls: Vec<CpCall> = []
+    let parents: Vec<(RfWindowClause, u64)> = []
+    let brackets: Vec<u64> = []
+    let cast_end: u64 = 0
+    let resume = end
+    let words: Map<u64, CpWord> = []
+    let i = start
+    while i < end {
+        let token = t[i]
+        if token.text == "[" { brackets.push(i) }
+        if token.text == "]" && !brackets.is_empty() { brackets.truncate(brackets.len() - 1) }
+        // Nested projections are separate scopes. Their ORDER BY clauses
+        // still belong to the window. Resume exactly where the query ends.
+        if i == resume { clause = .Expression }
+        if clause != .None && !calls.is_empty() && (t[i - 1].text is "(" | ",") {
+            let stop = rf_window_query_end(t, i, end, calls[calls.len() - 1].open, doc.dialect)
+            if stop > i {
+                resume = stop
+                clause = .None
+            } else {
+                let body = rf_window_lambda(t.view_of()[..end], i, doc.dialect, mut words)
+                if body > i { i = body; continue }
+            }
+        }
+        // DuckDB can start a second query with FROM after an argument.
+        if doc.dialect == "duckdb" && token.word("FROM") && clause == .Expression &&
+            resume < i && !(t[i - 1].upper is "." | "DISTINCT") {
+            resume = val_lint_call_query_end(t.view_of(), i, end, doc.dialect)
+            clause = .None
+        }
+        if token.text == "(" {
+            calls.push(CpCall { open: i, date_argument: cp_date_argument(t.view_of(), i, doc.dialect) })
+            parents.push((clause, resume))
+            resume = end
+            if clause != .None { clause = if rf_window_over(t.view_of(), i) { .None } else { .Expression } }
+        } else if token.text == ")" && !calls.is_empty() {
+            clause = parents[parents.len() - 1].0
+            resume = parents[parents.len() - 1].1
+            parents.truncate(parents.len() - 1)
+            calls.truncate(calls.len() - 1)
+        } else if token.text == "," && !calls.is_empty() {
+            calls[calls.len() - 1].argument += 1
+        } else if (token.upper is "PARTITION" | "ORDER") && i + 1 < end && t[i + 1].word("BY") {
+            clause = if token.word("ORDER") { .Order } else { .Partition }
+            i += 2
+            continue
+        } else if (token.upper is "ROWS" | "RANGE" | "GROUPS") &&
+            (clause == .None || (clause is .Order | .Partition) && !am_operand_position(t, i)) {
+            // The frame lies outside this window's keys. Its offsets are
+            // still expressions of an enclosing key, unless a subquery
+            // separates the two windows.
+            if !calls.is_empty() && parents[parents.len() - 1].0 != .None &&
+                rf_window_over(t.view_of(), calls[calls.len() - 1].open) {
+                let close = rf_close(t, calls[calls.len() - 1].open, end)
+                for bound in rf_window_offsets(t, i, close, doc.dialect) {
+                    rf_window_clauses(doc, t, bound.start, bound.end, offset, index, aliases, mut issues, .Expression)
+                }
+                i = close
+                continue
+            }
+            clause = .None
+        } else if (clause is .Order | .Partition) && !am_operand_position(t, i) &&
+            (token.upper is "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "EXCEPT" | "INTERSECT") {
+            clause = .None
+        } else if clause != .None {
+            let stop = rf_window_syntax(t, i, end, doc.dialect, calls, mut words)
+            if stop > i {
+                if i > 0 && t[i - 1].text == "::" { cast_end = stop }
+                i = stop
+                continue
+            }
+            let parameter = i > 0 && lint_parameter_prefix(t.view_of(), i - 1, doc.dialect) &&
+                !rf_window_colon(t.view_of(), i - 1, doc.dialect, brackets.view_of(), cast_end)
+            if !parameter && rf_window_column(t, i, doc.dialect, clause) {
+                // The lexer keeps Redshift brackets together for t.[field].
+                // An unqualified bracket group here is an array expression.
+                if offset == 0 && doc.dialect == "redshift" && token.text.starts_with("[") && token.text.ends_with("]") {
+                    let inner = lex(token.text[1..token.text.len() - 1], doc.dialect)
+                    rf_window_clauses(doc, inner, 0, inner.len(), token.start + 1, index, aliases, mut issues, .Expression)
+                } else { rf_window_reference(doc, token, offset, index, aliases, mut issues) }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn rf_window_reference(doc: LintInput, token: Token, offset: u64, index: u64,
+                            aliases: Set<str>, mut issues: Vec<Issue>) {
+    if !aliases.contains(rf_window_key(token, doc.dialect)) { return }
+    let span = Span { start: offset + token.start, end: offset + token.end }
+    if lint_ignored_anchor(doc, span) { return }
+    let reference = rf_label(token.text)
+    issues.push(Issue {
+        severity: "warning", code: "LINT_RF_007", statement_index: .Some(index), span: .Some(span),
+        message: "Reference $reference in window clause matches a select alias but resolves to a table column. Qualify it with its table.",
+    })
+}
+
+// SQLFluff prints identifiers with Python repr() after normalizing source
+// newlines. Keep the actual SQL and the byte offsets of the reference intact.
+priv fn rf_label(raw: str) -> str {
+    let quote = if raw.contains("'") && !raw.contains("\"") { "\"" } else { "'" }
+    let label = quote.clone()
+    let controls: buf<regex.Chars> = std.buf.new()
+    let cr = false
+    for c in raw.chars() {
+        if c == '\n' && cr { cr = false; continue }
+        cr = c == '\r'
+        if c == '\\' || c == quote.byte(0).to_u32() {
+            label.push("\\")
+            label.push_char(c)
+        } else if c is '\n' | '\r' { label.push("\\n") }
+        else if c == '\t' { label.push("\\t") }
+        else if c < 32 || (c >= 127 && c <= 160) || c == 173 {
+            label.push("\\x")
+            label.push_hex_u64(c.to_u64(), 2)
+        } else if c > 255 && !std.text.is_alphanumeric(c) {
+            // Unicode separators and category C are non-printing. Load
+            // the category table only for names containing such candidates.
+            if controls.len() == 0 { controls = regex.ucd.general_ranges("C") }
+            if std.text.is_whitespace(c) || debug_unicode_in(controls.view_of(), c) {
+                label.push(if c <= 65535 { "\\u" } else { "\\U" })
+                label.push_hex_u64(c.to_u64(), if c <= 65535 { 4 } else { 8 })
+            } else { label.push_char(c) }
+        } else { label.push_char(c) }
+    }
+    label.push(quote)
+    move label
+}

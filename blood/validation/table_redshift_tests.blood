@@ -1,0 +1,141 @@
+namespace flowscope
+
+test "Redshift Iceberg AS OF TIMESTAMP precedes the alias and belongs to one read" {
+    for point in ["'2026-11-01 09:00:00 UTC'", "'now'", "(CURRENT_TIMESTAMP - INTERVAL '1 day')",
+        "(DATEADD(hour, -6, SYSDATE))", "(CONVERT_TIMEZONE('UTC', SYSDATE))", "(CAST('2020-12-01' AS TIMESTAMP))",
+        "(DATE '2026-01-01')", "('2025-08-02'::timestamp)", "(DATE_TRUNC('day', CURRENT_TIMESTAMP))"] {
+        let sql = "SELECT o.id FROM iceberg.orders AS OF TIMESTAMP $point AS o JOIN src s ON o.id=s.id"
+        check_val_accept(sql, "redshift")
+    }
+    check_val_accept("SELECT * FROM orders * AS o", "redshift")
+    check_val_accept("SELECT * FROM t AS OF TIMESTAMP 'today' a JOIN t AS OF TIMESTAMP 'yesterday' b ON a.k=b.k", "redshift")
+    check_val_accept("WITH h AS (SELECT * FROM orders AS OF TIMESTAMP 'today') SELECT * FROM h", "redshift")
+    let sql = "AS OF TIMESTAMP (DATEADD(hour, -6, SYSDATE)) AS o"
+    let tokens = lex(sql, "redshift")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "redshift" }
+    let point = val_redshift_time(mut p)?
+    assert tokens[point.start].word("DATEADD") && tokens[point.end - 1].text == ")"
+    assert p.i == point.end + 1 && val_key(p) == "AS"
+}
+
+test "Redshift time travel rejects incomplete snapshots and row-dependent expressions" {
+    for value in ["", "12", "''", "'09:00:00'", "SYSDATE", "()", "(SELECT ts FROM t)", "((SELECT ts FROM t))",
+        "(ts)", "(o.created_at)", "(DATEADD(day, offset_days, SYSDATE))", "(MAX(SYSDATE))", "(RANDOM())",
+        "(GETDATE())", "(COALESCE(SYSDATE, CURRENT_DATE))", "(CASE WHEN true THEN SYSDATE END)", r"($1)",
+        "(%s)", "(:p)", "(SYSDATE, CURRENT_DATE)", "(SYSDATE +)", "'today' AS OF TIMESTAMP 'yesterday'"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t AS OF TIMESTAMP $value", "redshift")).is_err()
+    }
+    for sql in ["SELECT * FROM t AS OF VERSION 1", "SELECT * FROM t a AS OF TIMESTAMP 'today'",
+        "SELECT * FROM (SELECT * FROM t) AS OF TIMESTAMP 'now'", "SELECT * FROM t * AS OF TIMESTAMP 'today'",
+        "UPDATE t AS OF TIMESTAMP 'now' SET k=1", "DELETE FROM t AS OF TIMESTAMP 'now' WHERE k=1",
+        "INSERT INTO t AS OF TIMESTAMP 'now' VALUES(1)", "DROP TABLE t AS OF TIMESTAMP 'yesterday'"] {
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+    }
+}
+
+test "Redshift UNNEST has one SUPER input, a value and an optional offset label" {
+    for source in ["o.products", "o.items[0].products", "o.arr[o.idx+1].\"Items\""] {
+        for tail in ["up(product)", "AS up(product)", "WITH OFFSET AS up(product)", "WITH OFFSET up(product, idx)"] {
+            let item = "UNNEST($source) $tail"
+            check_val_accept("SELECT up.* FROM orders o, $item", "redshift")
+            check_val_accept("SELECT * FROM orders o LEFT JOIN $item ON up.product=o.id", "redshift")
+        }
+    }
+    let sql = "UNNEST(o.items) WITH OFFSET AS up(product,idx) WHERE true"
+    let tokens = lex(sql, "redshift")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "redshift" }
+    let info = val_redshift_unnest(mut p)?
+    let .Some(alias) = info.alias else { assert false; return }
+    assert tokens[alias.start].word("AS") && alias.end == p.i && val_key(p) == "WHERE"
+    for source in ["", "1", "*", "NULL", "o.arr + 1", "o.*", "o.arr, o.items", "o.arr[]", "(SELECT 1 FROM t)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM orders o, UNNEST($source) AS up(v)", "redshift")).is_err()
+    }
+    for tail in ["", "AS up", "up()", "AS up(v,idx)", "WITH ORDINALITY AS up(v,idx)", "WITH OFFSET",
+        "WITH OFFSET AS up", "WITH OFFSET AS up(,idx)", "WITH OFFSET AS up(v,)", "WITH OFFSET AS up(v,idx,x)",
+        "WITH OFFSET AS up(v,idx) AT i", "AS up(v) WITH OFFSET"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM orders o, UNNEST(o.arr) $tail", "redshift")).is_err()
+    }
+    let lint = "SELECT * FROM orders o, UNNEST(o.arr, o.items) up"
+    assert !fix_errors(lint_source(lint, "redshift", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+}
+
+test "Redshift PartiQL AT labels apply to grouped paths and object unpivoting" {
+    for path in ["o.items", "(o.items[0].products)", "o.items[o.idx].products"] {
+        check_val_accept("SELECT v, idx FROM orders o, $path AS v AT idx", "redshift")
+        check_val_accept("SELECT val, attr FROM orders o, UNPIVOT $path AS val AT attr", "redshift")
+    }
+    let sql = "UNPIVOT (o.products) AS val AT attr, val.child AS part"
+    let tokens = lex(sql, "redshift")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "redshift" }
+    let info = val_factor(mut p)?
+    let .Some(alias) = info.alias else { assert false; return }
+    assert info.wrapped && tokens[alias.start].word("AS") && tokens[alias.end - 1].text == "val"
+    assert tokens[alias.end].word("AT") && val_key(p) == ","
+    for tail in ["(o.items) AS v AT", "o.items AS v AT 1", "UNPIVOT o.items AS val AT", "UNPIVOT (a,b) AS val AT attr",
+        "(SELECT 1) AS v AT i", "(a JOIN b ON a.k=b.k) AS v AT i"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM orders o, $tail", "redshift")).is_err()
+    }
+}
+
+test "Redshift historical reads stay separate from writes and persisted view queries" {
+    let source = "s.hist AS OF TIMESTAMP '2026-02-01' h"
+    for sql in [
+        "DELETE orders WHERE id=1", "DELETE FROM s.orders AS o USING $source WHERE o.id=h.id",
+        "UPDATE s.orders o SET v=h.v FROM $source WHERE o.id=h.id", "UPDATE t AS set SET k=1",
+        "MERGE INTO s.orders o USING $source ON o.id=h.id WHEN MATCHED THEN DELETE",
+        "MERGE INTO s.orders USING $source ON orders.id=h.id REMOVE DUPLICATES",
+        "INSERT INTO s.orders SELECT * FROM $source", "CREATE TABLE t AS SELECT * FROM $source",
+        "CREATE VIEW v AS SELECT 'AS OF TIMESTAMP' AS txt, a AS \"AS OF TIMESTAMP\" FROM t AS of_col",
+        "CREATE VIEW v AS SELECT * FROM t; SELECT * FROM $source",
+    ] { check_val_accept(sql, "redshift") }
+    for sql in [
+        "DELETE s.orders USING other WHERE orders.id=other.id", "DELETE FROM $source",
+        "UPDATE $source SET k=1", "MERGE INTO $source USING s ON s.id=h.id WHEN MATCHED THEN DELETE",
+        "CREATE VIEW v AS SELECT * FROM $source", "CREATE MATERIALIZED VIEW v AS SELECT * FROM $source",
+        "CREATE VIEW v AS WITH a AS (SELECT * FROM $source) SELECT * FROM a WITH NO SCHEMA BINDING",
+        "CREATE VIEW v AS SELECT (SELECT max(k) FROM $source) AS k",
+    ] { assert (try parse_sql_with_dialect(sql, "redshift")).is_err() }
+}
+
+test "Redshift and Snowflake accept one PIVOT aggregate and one UNPIVOT output pair" {
+    for dialect in ["redshift", "snowflake"] {
+        for measure in ["SUM(v) total", "MAX(v)", "COUNT(*) AS n", "COUNT(DISTINCT v) n", "MIN(t.x)", "AVG(v)"] {
+            check_val_accept("SELECT * FROM s t PIVOT ($measure FOR k IN ('x' AS x, 'y' AS y)) p", dialect)
+        }
+        let source = "(SELECT a,b FROM t) s UNPIVOT INCLUDE NULLS (v FOR k IN (a aa, b AS bb)) u"
+        check_val_accept("SELECT * FROM $source JOIN c ON c.k=u.k", dialect)
+        for body in ["PIVOT (SUM(v)+1 FOR k IN (1))", "PIVOT (MAX(v), MIN(v) FOR k IN (1))",
+            "PIVOT (value FOR k IN (1))", "PIVOT (COUNT(*) OVER () FOR k IN (1))", "PIVOT (AVG(*) FOR k IN (1))",
+            "PIVOT (SUM(v,v) FOR k IN (1))", "PIVOT (SUM(v) FOR k+1 IN (1))", "PIVOT (COUNT(*) FOR (k,l) IN (1))",
+            "UNPIVOT ((v,w) FOR k IN ((a,b)))", "UNPIVOT (v FOR k IN (a+1,b))", "UNPIVOT (v FOR k IN (a AS))"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM src $body", dialect)).is_err()
+        }
+    }
+}
+
+test "Redshift limits PIVOT values to constants without restricting aggregate subqueries" {
+    let start = "SELECT * FROM s PIVOT (SUM(v) FOR k IN"
+    for values in ["1 AS one, NULL AS unknown_value", "1+2, abs(-1)", "CAST(1 AS INT), '2'::int",
+        "date '2026-01-01' AS d", "CASE WHEN 1=1 THEN 2 ELSE 3 END AS x"] {
+        check_val_accept("$start ($values)) p", "redshift")
+    }
+    check_val_accept("SELECT * FROM s PIVOT (SUM((SELECT MAX(x) FROM t)) AS total FOR k IN (1,2))", "redshift")
+    for values in ["x", "t.x", "LOWER(t.x)", "ANY", "SELECT k FROM x", "(SELECT 1)", "COUNT(*)", "(1,2)"] {
+        assert (try parse_sql_with_dialect("$start ($values)) p", "redshift")).is_err()
+    }
+    assert (try parse_sql_with_dialect("$start (1,2)) p UNPIVOT (v FOR k IN (a,b)) u", "redshift")).is_err()
+}
+
+test "SQLFluff maps labels only on the parenthesized Redshift object source" {
+    let config = fix_config(["LINT_LT_001"])
+    for alias in ["AS v(name)", "v(id, name)", "AS v(a,b,c)"] {
+        let sql = "SELECT v.id FROM orders AS o, UNPIVOT (o.arr[ix + 1].items[0].props) $alias"
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+        assert !fix_errors(lint_source(sql, "redshift", config, .None), "PARSE_ERROR")
+    }
+    for source in ["o.arr AS v(name)", "(o.arr) AS v(name) AT i", "(o.arr) AS v()", "(o.arr) AS v(a,)",
+        "(o.arr) AS v(1)", "(o.arr) AS v(a+1)"] {
+        let sql = "SELECT v.* FROM orders o, UNPIVOT $source"
+        assert fix_errors(lint_source(sql, "redshift", config, .None), "PARSE_ERROR")
+    }
+}

@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { cases } from './differential/cases.mjs';
-import { analyze_sql_json, initSync } from '../packages/core/wasm/flowscope_wasm.js';
+import {
+  analyze_sql_json,
+  completion_items_json,
+  initSync,
+  split_statements_json,
+} from '../packages/core/wasm/flowscope_wasm.js';
 
 // Use the schema validator declared by the package consuming these results.
 const require = createRequire(new URL('../packages/core/package.json', import.meta.url));
@@ -22,6 +27,29 @@ test('Blood accepts the public request contract and returns schema-valid results
   initSync({
     module: readFileSync(new URL('../packages/core/wasm/flowscope_wasm_bg.wasm', import.meta.url)),
   });
+
+  for (const dialect of AnalyzeRequest.definitions.Dialect.enum) {
+    const sql = 'SELECT customer_id FROM orders';
+    const request = { dialect, sql, options: { lint: { enabledRules: ['L009'] } } };
+    assert.ok(validateRequest(request), `${dialect} ${ajv.errorsText(validateRequest.errors)}`);
+    const result = JSON.parse(analyze_sql_json(JSON.stringify(request)));
+    assert.ok(validate(result), `${dialect} ${ajv.errorsText(validate.errors)}`);
+    assert.equal(result.summary.statementCount, 1, dialect);
+    assert.deepEqual(
+      result.issues.map((issue) => issue.code),
+      ['LINT_LT_012'],
+      dialect
+    );
+    const split = JSON.parse(split_statements_json(JSON.stringify({ dialect, sql: sql + ';' })));
+    assert.deepEqual(split.statements, [{ start: 0, end: sql.length }], dialect);
+    const completion = JSON.parse(
+      completion_items_json(JSON.stringify({ dialect, sql: 'SEL', cursorOffset: 3 }))
+    );
+    assert.ok(
+      completion.items.some((item) => item.label.toUpperCase() === 'SELECT'),
+      dialect
+    );
+  }
 
   const invalid = new Set([
     'analyze/invalid/malformed',

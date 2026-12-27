@@ -31,7 +31,10 @@ export function get_version() {
 export function initSync(input) {
   const module = input.module ?? input;
   const compiled = module instanceof WebAssembly.Module ? module : new WebAssembly.Module(module);
-  const instance = new WebAssembly.Instance(compiled);
+  return activate(new WebAssembly.Instance(compiled));
+}
+
+function activate(instance) {
   const api = instance.exports;
   api.__wasm_call_ctors?.();
   if (
@@ -66,12 +69,27 @@ export default async function init(input = new URL('./flowscope_wasm_bg.wasm', i
   ) {
     source = await fetch(source);
   }
+  if (attempt !== generation) throw new Error('FlowScope WASM initialization superseded');
+  // Browsers limit synchronous compilation on the main thread. Stream from
+  // correctly configured servers and keep byte loading for other MIME types.
+  let result;
   if (typeof Response !== 'undefined' && source instanceof Response) {
     if (!source.ok) throw new Error(`Unable to load FlowScope WASM (HTTP ${source.status})`);
-    source = await source.arrayBuffer();
+    if (
+      WebAssembly.instantiateStreaming &&
+      source.headers.get('content-type') === 'application/wasm'
+    ) {
+      result = await WebAssembly.instantiateStreaming(source);
+    } else {
+      result = await WebAssembly.instantiate(await source.arrayBuffer());
+    }
+  } else {
+    result = await WebAssembly.instantiate(source);
   }
   if (attempt !== generation) throw new Error('FlowScope WASM initialization superseded');
-  return initSync({ module: source });
+  // instantiate(module) yields an Instance, while byte and streaming
+  // overloads return both the compiled module and its instance.
+  return activate(result.instance ?? result);
 }
 
 function alloc(size) {

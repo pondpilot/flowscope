@@ -1,0 +1,84 @@
+namespace flowscope
+
+// Access objects spell OR REPLACE after the object type. The remaining
+// CREATE statements allow distinct prefixes and existence clauses.
+priv fn val_clickhouse_create(mut p: ValParser) fails { ValError } {
+    let replace = p.t[p.i - 1].word("REPLACE") || val_pair(mut p, "OR", "REPLACE")
+    if !replace && val_clickhouse_access(mut p, "CREATE")? { return }
+    if replace && (val_key(p) is "ROLE" | "USER" | "ROW" | "POLICY" | "MASKING" | "PROFILE" | "SETTINGS" | "QUOTA") {
+        fail val_expected(p, "OR REPLACE after the access object type")
+    }
+    let temporary = val_take(mut p, "TEMPORARY")
+    if temporary && !val_matches(p, "TABLE") && (replace || !val_matches(p, "VIEW")) {
+        fail val_expected(p, if replace { "TABLE after REPLACE TEMPORARY" } else { "TABLE or VIEW after TEMPORARY" })
+    }
+    if val_take(mut p, "DICTIONARY") { val_clickhouse_dictionary(mut p)?; return }
+    let materialized = val_take(mut p, "MATERIALIZED")
+    if materialized && !val_matches(p, "VIEW") { fail val_expected(p, "VIEW") }
+    if replace && val_next_is(p, "IF") && val_at(p.t, p.i + 2) == "NOT" &&
+        !(p.lint_extensions && !materialized && val_matches(p, "VIEW")) {
+        fail val_expected(p, "an object name without IF NOT EXISTS")
+    }
+    if val_take(mut p, "TABLE") { let _ = val_clickhouse_table(mut p)? }
+    else if val_take(mut p, "VIEW") { val_clickhouse_view(mut p, materialized)? }
+    else if val_take(mut p, "FUNCTION") { val_clickhouse_function(mut p)? }
+    else if val_pair(mut p, "NAMED", "COLLECTION") { val_clickhouse_collection(mut p, false, replace)? }
+    else if val_take(mut p, "WORKLOAD") {
+        val_clickhouse_entity_name(mut p, !replace)?
+        val_clickhouse_workload(mut p)?
+    } else if val_take(mut p, "RESOURCE") {
+        val_clickhouse_entity_name(mut p, !replace)?
+        val_clickhouse_resource(mut p)?
+    } else if replace { fail val_expected(p, "a replaceable ClickHouse object type") }
+    else if val_take(mut p, "HANDLER") { val_clickhouse_handler(mut p, false)? }
+    else if val_take(mut p, "DATABASE") {
+        let _ = val_clickhouse_object(mut p, false, true)?
+        val_clickhouse_layout(mut p, true)?
+    } else if (val_key(p) is "INDEX" | "HYPOTHETICAL") || (val_next_is(p, "INDEX") && val_take(mut p, "UNIQUE")) {
+        val_clickhouse_index_ddl(mut p, true)?
+    } else { fail val_expected(p, "a ClickHouse object type or TEMPORARY") }
+}
+
+priv fn val_clickhouse_drop(mut p: ValParser) fails { ValError } {
+    if val_clickhouse_access(mut p, "DROP")? { return }
+    if p.lint_extensions && val_clickhouse_lint_profile(mut p)? { return }
+    if val_pair(mut p, "ALL", "HYPOTHETICAL") {
+        if !val_take(mut p, "PROJECTIONS") { val_need(mut p, "INDEXES")? }
+    } else if val_key(p) is "INDEX" | "HYPOTHETICAL" {
+        val_clickhouse_index_ddl(mut p, false)?
+    } else if val_pair(mut p, "NAMED", "COLLECTION") || val_take(mut p, "HANDLER") ||
+        val_take(mut p, "WORKLOAD") || val_take(mut p, "RESOURCE") || val_take(mut p, "FUNCTION") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_clickhouse_ident(mut p)?
+        val_click_cluster(mut p)?
+    } else {
+        let temporary = val_take(mut p, "TEMPORARY")
+        if !(val_key(p) is "TABLE" | "VIEW" | "DICTIONARY") && (temporary || !val_matches(p, "DATABASE")) {
+            fail val_expected(p, "a ClickHouse object type after DROP")
+        }
+        val_clickhouse_drop_table(mut p)?
+    }
+}
+
+// CREATE INDEX compatibility syntax differs from inline INDEX declarations.
+// It accepts an order list, or a single unparenthesized expression, and
+// permits omitting TYPE. Hypothetical objects are local to the session.
+priv fn val_clickhouse_index_ddl(mut p: ValParser, create: bool) fails { ValError } {
+    let hypothetical = val_take(mut p, "HYPOTHETICAL")
+    let projection = hypothetical && val_take(mut p, "PROJECTION")
+    if !projection { val_need(mut p, "INDEX")? }
+    if create { val_if_not_exists(mut p) }
+    else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_clickhouse_ident(mut p)?
+    val_need(mut p, "ON")?
+    val_click_table(mut p)?
+    if !hypothetical { val_click_cluster(mut p)? }
+    if !create { return }
+    if projection { val_clickhouse_projection(mut p)?; return }
+    if val_take(mut p, "(") {
+        val_order_terms(mut p, false)?
+        val_need(mut p, ")")?
+    } else { val_expr(mut p)? }
+    if val_take(mut p, "TYPE") { val_clickhouse_call(mut p)? }
+    if val_take(mut p, "GRANULARITY") { val_uint(mut p)? }
+}

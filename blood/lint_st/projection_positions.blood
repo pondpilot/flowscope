@@ -1,0 +1,160 @@
+namespace flowscope
+
+// TABLE has no SELECT token. Its output and set membership still matter
+// when a CTE supplies the rows of a larger query.
+priv fn st_table_projections(doc: LintInput, start: u64, end: u64, scopes: StScopes) -> Vec<StSelect> {
+    let t = doc.tokens
+    let tables: Vec<StSelect> = []
+    if scopes.ctes.is_empty() { return [] }
+    for (scope, name) in scopes.table_operands {
+        let at = if name > start + 1 && t[name - 1].word("ONLY") { name - 2 } else { name - 1 }
+        if !t[at].word("TABLE") { continue }
+        tables.push(st_implicit_projection(t, start, at, scope, name + 1, end, doc.dialect))
+    }
+    move tables
+}
+
+// An ordinal, a tuple comparison or a destination column list can bind
+// columns from another query through one or more wildcards. The lint
+// remains useful, but moving those targets can change rows or assignments.
+// Edges link a query to the openings of its input queries, and each
+// opening to its output SELECT. No recursion is needed for WITH RECURSIVE.
+priv fn st_positional_outputs(
+    doc: LintInput, start: u64, end: u64, scopes: StScopes,
+    declarations: Map<str, Vec<StCte>>, bound: Set<u64>, tables: Vec<StSelect>
+) -> Set<u64> {
+    let t = doc.tokens
+    let dependencies: Map<u64, Vec<u64>> = Map.new()
+    let pending: Vec<u64> = []
+    // Only the source output is assigned to the target. A named list
+    // between the INSERT and a wildcard input breaks that dependency.
+    for source in scopes.insert_sources {
+        if source.start >= start + 2 && am_pair(t, source.start - 2, source.start, "BY", "NAME") { continue }
+        let scalars: Vec<Span> = []
+        let (at, _) = query_with_items(t, source.start, source.end, doc.dialect, mut scalars, true)
+        pending.push(at)
+    }
+    for query in tables {
+        let .Some(cte) = st_cte_reference(t, query.tail - 1, declarations) else { continue }
+        dependencies.push_entry(query.at, cte.open)
+        let positional = st_query_consumer(doc, start, end, query, mut dependencies)
+        if positional || query.in_set || bound.contains(query.scope) ||
+            st_numeric_references(t, query, doc.dialect) { pending.push(query.at) }
+    }
+    // An ordinal in a nested SELECT also inhibits fixes to its parents.
+    // Track that separately so it does not block an unrelated sibling.
+    let parents: Vec<u64> = []
+    let next = end
+    let i = scopes.selects.len()
+    while i > 0 {
+        i -= 1
+        let query = scopes.selects[i]
+        if query.leading_from is .Some(from) { dependencies.push_entry(from, query.at) }
+        let ordinal = st_numeric_references(t, query, doc.dialect)
+        if ordinal { next = query.at }
+        else if next < (query.argument_end ?? query.end) { parents.push(query.at) }
+        let variables = query.projection_end < query.from_at && doc.dialect != "postgres" &&
+            (t[query.projection_end].upper is "INTO" | "BULK") ||
+            st_trailing_output(t, query.tail, query.end, doc.dialect)
+        let positional = st_query_consumer(doc, start, end, query, mut dependencies)
+        if ordinal || positional || variables || query.in_set || bound.contains(query.scope) ||
+            st_pipe_positions(doc, start, end, query) { pending.push(query.at) }
+        st_forwarded_columns(doc, query, declarations, mut pending, mut dependencies)
+    }
+    let protected = st_dependency_closure(move pending, dependencies)
+    for at in parents { let _ = protected.insert(at) }
+    move protected
+}
+
+// MySQL can assign SELECT targets after FROM, paging and locks. As
+// with a leading INTO, preserve the column order through wildcard inputs.
+priv fn st_trailing_output(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end || !(dialect_family(dialect) == "mysql" || dialect == "clickhouse") { return false }
+    for i in start..end {
+        if t[i].depth < t[start].depth || t[i].text == ";" { break }
+        if t[i].depth == t[start].depth && t[i].word("INTO") && st_select_tail(t, i, end, dialect) { return true }
+    }
+    false
+}
+
+// Parentheses around an entire query preserve the output's positions.
+// Also catch an ORDER BY attached outside the final pair.
+priv fn st_query_consumer(
+    doc: LintInput, start: u64, end: u64, query: StSelect, mut dependencies: Map<u64, Vec<u64>>
+) -> bool {
+    let t = doc.tokens
+    let open = query.scope
+    if t[open].text != "(" { return false }
+    let close = query.end
+    loop {
+        dependencies.push_entry(open, query.at)
+        if open == start || close + 1 >= end || t[open - 1].text != "(" || t[close].text != ")" ||
+            t[close + 1].text != ")" { break }
+        open -= 1
+        close += 1
+    }
+    if lint_db2_materialized_query(doc, open) { return true }
+    if open > start && (st_comparison_op(t[open - 1]) || t[open - 1].word("IN") ||
+        (open >= start + 2 && (t[open - 1].upper is "ANY" | "SOME" | "ALL") && st_comparison_op(t[open - 2])) ||
+        open >= start + 2 && am_pair(t, open - 2, open, "DISTINCT", "FROM")) { return true }
+    let after = close + 1
+    if after >= end || t[close].text != ")" { return false }
+    if st_comparison_op(t[after]) || t[after].word("IN") || am_pair(t, after, end, "NOT", "IN") ||
+        st_distinct_rhs(t, after, end) != after { return true }
+    if (t[after].upper is "INTO" | "ORDER" | "LIMIT" | "FOR" | "LOCK") &&
+        st_trailing_output(t, after, end, doc.dialect) { return true }
+    let order = am_order_start(doc, after, end)
+    order < end && st_positional_list(t, order, am_order_end(doc, order, end), false, doc.dialect)
+}
+
+// A COLUMNS expansion survives casts, arithmetic and ordinary function
+// calls. A scalar subquery, in contrast, has its own input columns.
+priv fn st_expands_columns(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if !(dialect is "duckdb" | "clickhouse") { return false }
+    let i = start
+    while i + 1 < end {
+        if t[i].text == "(" && st_query_start(t, i + 1, end, dialect) {
+            i = matching_paren(t, i) + 1
+            continue
+        }
+        if t[i + 1].text == "(" && t[i].ident() && (i == start || t[i - 1].text != ".") &&
+            std.text.eq_ignore_ascii_case(unquote(t[i].text), "columns") { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn st_forwarded_columns(
+    doc: LintInput, query: StSelect, declarations: Map<str, Vec<StCte>>,
+    mut pending: Vec<u64>, mut dependencies: Map<u64, Vec<u64>>
+) {
+    if query.sources.is_empty() { return }
+    let t = doc.tokens
+    let all = t[query.at].word("FROM")
+    let qualifiers: Set<str> = []
+    for item in query.items {
+        if st_expands_columns(t, item.expr_start, item.expr_end, doc.dialect) {
+            all = true
+            break
+        }
+        // A native engine may still expand a separated star or a
+        // whole-row expression classified outside the wildcard band.
+        if item.band != 0 && !al_wildcard(t, item.expr_start, item.expr_end, doc.dialect) { continue }
+        let at = item.expr_start
+        if t[at].text == "*" { all = true; break }
+        let path = st_reference_end(t, at, item.expr_end, doc.dialect)
+        if path <= at || path + 1 >= item.expr_end || t[path + 1].text != "*" { all = true; break }
+        let _ = qualifiers.insert(st_key(t[path - 1]))
+    }
+    for source in query.sources {
+        let columns = source.end < source.constraint && t[source.end].text == "("
+        if !columns && !all && !qualifiers.contains(upper(source.name)) && !(source.nested && !qualifiers.is_empty()) {
+            continue
+        }
+        let target = if t[source.start].text == "(" { source.start }
+            else if !source.table.is_empty() && st_cte_reference(t, source.start, declarations) is .Some(cte) { cte.open }
+            else { continue }
+        if columns { pending.push(target) }
+        else { dependencies.push_entry(query.at, target) }
+    }
+}

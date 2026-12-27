@@ -1,0 +1,58 @@
+namespace flowscope
+
+test "PostgreSQL requires a table definition, typed source, partition bound or AS query" {
+    check_val_accept("CREATE TABLE empty ()", "postgres")
+    check_val_accept("CREATE TABLE copy (LIKE src INCLUDING ALL)", "postgres")
+    check_val_accept("CREATE TABLE typed OF public.point2d", "postgres")
+    check_val_accept("CREATE TABLE typed OF public.point2d (x WITH OPTIONS NOT NULL)", "postgres")
+    check_val_accept("CREATE TABLE child PARTITION OF parent FOR VALUES FROM (0) TO (10)", "postgres")
+    check_val_accept("CREATE TABLE IF NOT EXISTS snapshot AS TABLE src WITH NO DATA", "postgres")
+    check_val_accept("CREATE TEMP TABLE projected (a) USING heap ON COMMIT DROP AS SELECT x FROM src", "postgres")
+    check_val_error("CREATE TABLE a", "postgres", "a table definition or AS, found: EOF")
+    check_val_error("CREATE TABLE IF NOT EXISTS t", "postgres", "a table definition or AS, found: EOF")
+    check_val_error("CREATE UNLOGGED TABLE t USING heap", "postgres", "a table definition or AS, found: EOF")
+    check_val_error("CREATE TABLE dst LIKE src", "postgres", "a table definition or AS, found: LIKE")
+    check_val_error("CREATE TABLE 'dst' (a INT)", "postgres", "identifier, found: 'dst'")
+    check_val_error("CREATE TABLE t OF shape ()", "postgres", "column name or constraint definition, found: )")
+    check_val_error("CREATE TABLE t (x) PARTITION BY RANGE (x) AS SELECT x FROM src", "postgres", "AS after the table name or aliases")
+    check_val_error("CREATE TABLE t (x) INHERITS (foo) AS SELECT x FROM src", "postgres", "AS after the table name or aliases")
+    check_val_error("CREATE TABLE t (SELECT) AS SELECT 1", "postgres", "identifier, found: SELECT")
+    check_val_error("CREATE TABLE t (x INT) STRICT", "postgres", "end of statement, found: STRICT")
+}
+
+test "PostgreSQL storage parameters accept keywords, types and operators as individual values" {
+    check_val_accept("CREATE VIEW v WITH (opt1, ns.opt2=5, opt3='str', opt7=ASC) AS SELECT 1", "postgres")
+    check_val_accept("CREATE MATERIALIZED VIEW mv WITH (left.right, sort=DESC) AS SELECT 1", "postgres")
+    check_val_accept("ALTER TABLE foo ALTER COLUMN baz SET (opt7=ASC, scale=-1.5, enabled=ON)", "postgres")
+    check_val_accept("CREATE TABLE t (k int) WITH (typ=decimal(5,2), ref=SETOF t.k%TYPE, cmp=OPERATOR(pg_catalog.>), none=NONE)", "postgres")
+    check_val_error("CREATE TABLE t (k int) WITH (opt=)", "postgres", "a storage parameter value, found: )")
+    check_val_error("CREATE TABLE t (k int) WITH (opt=1+2)", "postgres", "Expected: ), found: +")
+    check_val_error("ALTER TABLE t SET (opt=ASC DESC)", "postgres", "Expected: ), found: DESC")
+    check_val_error("ALTER TABLE t SET (x.y.z=4)", "postgres", "Expected: ), found: .")
+    check_val_error("CREATE VIEW v WITH ('flag'=ON) AS SELECT 1", "postgres", "identifier, found: 'flag'")
+}
+
+test "PostgreSQL schema elements share one statement and may use forward references" {
+    check_val_accept("CREATE SCHEMA accounts AUTHORIZATION CURRENT_USER CREATE UNIQUE INDEX ix ON ledger (id) CREATE VIEW totals AS SELECT id FROM ledger CREATE TABLE ledger (id int PRIMARY KEY) GRANT SELECT ON totals TO PUBLIC", "postgres")
+    check_val_accept("CREATE SCHEMA AUTHORIZATION CURRENT_ROLE CREATE SEQUENCE s START WITH 1 CREATE TABLE t (id int DEFAULT nextval('s')) CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION notify()", "postgres")
+    check_val_accept("CREATE SCHEMA app CREATE TABLE p (id int) PARTITION BY RANGE (id) CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (5) CREATE VIEW v AS SELECT * FROM p GRANT SELECT, UPDATE (id) ON p TO a, b WITH GRANT OPTION", "postgres")
+    check_val_accept("CREATE SCHEMA IF NOT EXISTS AUTHORIZATION SESSION_USER", "postgres")
+    check_val_error("CREATE SCHEMA IF NOT EXISTS s CREATE TABLE x (a int)", "postgres", "end of CREATE SCHEMA IF NOT EXISTS")
+    check_val_error("CREATE SCHEMA AUTHORIZATION CREATE TABLE t (x int)", "postgres", "identifier, found: CREATE")
+    check_val_error("CREATE SCHEMA x CREATE TABLE t AS SELECT 1", "postgres", "a table definition, found: AS")
+    check_val_error("CREATE SCHEMA x CREATE TABLE t CREATE SEQUENCE s", "postgres", "a table definition, found: CREATE")
+    check_val_error("CREATE SCHEMA x CREATE SCHEMA y", "postgres", "a CREATE SCHEMA element, found: SCHEMA")
+    check_val_error("CREATE SCHEMA x CREATE TABLE t (a int) GRANT SELECT TO reader", "postgres", "ON, found: TO")
+    check_val_error("CREATE SCHEMA x CREATE VIEW v AS SELECT id FROM t CREATE INDEX i ON t ()", "postgres", "identifier, found: )")
+    check_val_error("CREATE SCHEMA s CREATE TABLE t (x int)", "mysql", "end of statement, found: CREATE")
+}
+
+test "PostgreSQL ordinary and recursive views require plain column aliases" {
+    check_val_accept("CREATE OR REPLACE VIEW public.v (\"select\") WITH (security_invoker) AS SELECT a FROM t WITH CASCADED CHECK OPTION", "postgres")
+    check_val_accept("CREATE MATERIALIZED VIEW IF NOT EXISTS app.mv (n) AS SELECT count(*) FROM t WITH NO DATA", "postgres")
+    check_val_error("CREATE VIEW IF NOT EXISTS v AS SELECT 1", "postgres", "AS, found: NOT")
+    check_val_error("CREATE VIEW v () AS SELECT 1", "postgres", "identifier, found: )")
+    check_val_error("CREATE VIEW v (x DEFAULT 1) AS SELECT 1", "postgres", "Expected: ), found: DEFAULT")
+    check_val_error("CREATE RECURSIVE VIEW v AS SELECT 1", "postgres", "Expected: (, found: AS")
+    check_val_error("CREATE RECURSIVE VIEW v(id) AS SELECT 1 WITH CHECK OPTION", "postgres", "end of statement, found: WITH")
+}

@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "BigQuery lint distinguishes consecutive utility statements from query tails" {
+    let load = "LOAD DATA INTO ds.t FROM FILES(format='CSV')"
+    for sql in [
+        "$load\n-- next file\n$load", "$load\nSELECT 1", "DECLARE x INT64 SET x=1",
+        "CREATE TABLE t(x INT64)\nCREATE TABLE u(y STRING)", "DROP TABLE t DROP TABLE u",
+    ] {
+        assert (try parse_sql_input(sql, "bigquery", false)).is_err()
+        let statements = parse_sql_input(sql, "bigquery", true)?
+        assert statements.len() == 2
+        let gap = sql[statements[0].span.end..statements[1].span.start]
+        assert gap == " " || gap == "\n"
+        assert statements[1].span.end == sql.len()
+    }
+    for sql in [
+        "$load\nLOAD DATA INTO", "$load\nLOAD DATA INTO t FROM FILES(",
+        "LOAD DATA INTO t\n$load", "SELECT 1\nSELECT 2", "SELECT * FROM t\n$load",
+        "CREATE TABLE t AS SELECT 1\nSELECT 2", "SET x = 1 END",
+    ] { assert (try parse_sql_input(sql, "bigquery", true)).is_err() }
+    let fixed = fix_sql("$load\nSELECT COUNT(1) FROM ds.t", "bigquery", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert fixed.sql == "$load\nSELECT COUNT(*) FROM ds.t"
+}
+
+test "Snowflake lint distinguishes RESULTSET declarations and repeated function expressions" {
+    for sql in [
+        "DECLARE res RESULTSET DEFAULT;", "DECLARE res RESULTSET := ASYNC",
+        "SELECT DATEADD(MS, PARSE_JSON($1):event_time '1970-01-01')",
+        "SELECT f(a 'b', c + d 'e')", "SELECT f(obj.field another_field)",
+    ] {
+        assert (try parse_sql_input(sql, "snowflake", false)).is_err()
+        assert parse_sql_input(sql, "snowflake", true)?.len() == 1
+    }
+    for sql in [
+        "DECLARE x NUMBER DEFAULT;", "LET x RESULTSET DEFAULT;", "DECLARE x RESULTSET := ASYNC (",
+        "SELECT f(a WHERE b)", "SELECT f(a 'b' +)", "SELECT f(a 'b',)", "SELECT f(a 'b'",
+    ] { assert (try parse_sql_input(sql, "snowflake", true)).is_err() }
+    let sql = "DECLARE res RESULTSET DEFAULT; SELECT COUNT(1), f(obj:field 'x') FROM tbl"
+    let fixed = fix_sql(sql, "snowflake", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert fixed.sql == "DECLARE res RESULTSET DEFAULT; SELECT COUNT(*), f(obj:field 'x') FROM tbl"
+}

@@ -1,0 +1,103 @@
+namespace flowscope
+
+// Count before allocating. Advancing past either integer bound also passes
+// the exclusive stop, even when the distance does not fit in an i64.
+priv fn tmpl_range(mut env: TmplEnv, args: Vec<u64>, line: u64) -> u64 fails { TmplError } {
+    if args.is_empty() || args.len() > 3 { fail tmpl_invalid(line, "range() expects 1 to 3 arguments") }
+    let bounds: [i64; 3] = [0, 0, 1]
+    for i in 0..args.len() {
+        let value = env.values[args[i]]
+        if tmpl_is_float(value) { fail tmpl_invalid(line, "range() expects integers") }
+        let .Some(n) = tmpl_as_int(value) else { fail tmpl_invalid(line, "range() expects integers") }
+        if args.len() == 1 { bounds[1] = n } else { bounds[i] = n }
+    }
+    let start = bounds[0]
+    let stop = bounds[1]
+    let step = bounds[2]
+    if step == 0 { fail tmpl_invalid(line, "range() step cannot be zero") }
+    let n = start
+    let count: u64 = 0
+    while (step > 0 && n < stop) || (step < 0 && n > stop) {
+        count += 1
+        if count + env.values.len() >= TMPL_ITEM_LIMIT { fail tmpl_limit(line) }
+        if (step > 0 && n > std.i64.MAX - step) || (step < 0 && n < std.i64.MIN - step) { break }
+        n += step
+    }
+    tmpl_spend(mut env, count)?
+    let items = Vec.with_capacity<u64>(count)
+    n = start
+    for i in 0..count {
+        if i > 0 { n += step }
+        items.push(tmpl_number(mut env, "$n")?)
+    }
+    tmpl_list(mut env, move items)?
+}
+
+// Jinja resolves a dotted attribute one key at a time. Parse the path
+// once, including list indexes, then use the normal template data access.
+priv fn tmpl_join_path(mut env: TmplEnv, attribute: u64, line: u64) -> Vec<u64> fails { TmplError } {
+    if attribute == TMPL_NONE { return [] }
+    if env.values[attribute].kind != "string" {
+        if tmpl_as_int(env.values[attribute]).is_some() { return [attribute] }
+        fail tmpl_invalid(line, "join attribute must be a name or index")
+    }
+    let text = env.values[attribute].text.clone()
+    let keys: Vec<u64> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        if keys.len() >= 100 { fail tmpl_limit(line) }
+        let end = std.bytes.find_byte(text, start, text.len(), '.')
+        let part = text[start..end]
+        let index: Option<u64> = try std.num.parse_u64(part)
+        if index is .Some(n) && !part.is_empty() && std.text.is_ascii_digit(part.byte(0)) {
+            keys.push(tmpl_number(mut env, "$n")?)
+        } else { keys.push(tmpl_string(mut env, part.clone())?) }
+        start = end + 1
+    }
+    move keys
+}
+
+priv fn tmpl_join_filter(mut env: TmplEnv, id: u64, args: Vec<u64>, kwargs: bool,
+                         line: u64) -> u64 fails { TmplError } {
+    let count = if kwargs { args.len() - 1 } else { args.len() }
+    if count > 2 { fail tmpl_error(line, "too many arguments") }
+    let separator: Option<u64> = if count > 0 { .Some(args[0]) } else { .None }
+    let attribute: Option<u64> = if count > 1 { .Some(args[1]) } else { .None }
+    if kwargs {
+        for field in env.values[args[count]].fields {
+            match env.values[field.key].text {
+                "d" if separator.is_none() => separator = .Some(field.value)
+                "attribute" if attribute.is_none() => attribute = .Some(field.value)
+                "d" | "attribute" => fail tmpl_invalid(line, "multiple values for join argument")
+                _ => fail tmpl_invalid(line, "unexpected join argument")
+            }
+        }
+    }
+    tmpl_join(mut env, id, separator, false, line, attribute ?? TMPL_NONE)?
+}
+
+// The Jinja filter stringifies its items. The string method accepts only
+// strings. Both use the renderer's normal iteration and output budgets.
+priv fn tmpl_join(mut env: TmplEnv, id: u64, separator: Option<u64>, strings: bool,
+                  line: u64, attribute: u64 = TMPL_NONE) -> u64 fails { TmplError } {
+    let keys = tmpl_join_path(mut env, attribute, line)?
+    let items = tmpl_iter(mut env, id, line)?
+    let delimiter = if separator is .Some(key) {
+        if key == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+        tmpl_display(mut env, key)?
+    } else { "" }
+    let text = ""
+    for i in 0..items.len() {
+        if i > 0 { tmpl_append(mut text, delimiter, line)? }
+        let item = items[i]
+        for key in keys {
+            tmpl_spend(mut env, 1 + env.values[key].text.len() / 32)?
+            item = tmpl_item(mut env, item, key, line)?
+        }
+        if item == TMPL_UNDEFINED && !env.dbt { fail tmpl_undefined(env, line) }
+        if strings && env.values[item].kind != "string" { fail tmpl_invalid(line, "join() expects strings") }
+        tmpl_write(mut env, item, mut text, 0)?
+    }
+    tmpl_spend(mut env, text.len() / 32)?
+    tmpl_string(mut env, move text)?
+}

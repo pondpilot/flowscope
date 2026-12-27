@@ -14,10 +14,11 @@ pub struct Registry {
     priv ddl_seeded: Set<str> = Set.new()
     priv imported: Set<str> = Set.new()
     priv tables: Map<str, ResolvedSchemaTable> = Map.new()
+    priv duck_fields: Map<str, DuckCatalogFields> = []
 }
 
 priv fn schema_optional_name(reg: Registry, name: Option<str>) -> Option<str> {
-    if name is .Some(part) { return .Some(normalize_identifier(reg, part)) }
+    if name is .Some(part) { return .Some(schema_table_part(reg, part)) }
     .None
 }
 
@@ -36,7 +37,7 @@ pub fn schema_new(input: Option<SchemaMetadata>, dialect: str, mut issues: Vec<I
         for hint in path {
             let entry = SchemaNamespaceHint {
                 catalog: schema_optional_name(reg, hint.catalog)
-                schema: normalize_identifier(reg, hint.schema)
+                schema: schema_table_part(reg, hint.schema)
             }
             reg.search_path.push(entry)
         }
@@ -50,6 +51,7 @@ pub fn schema_new(input: Option<SchemaMetadata>, dialect: str, mut issues: Vec<I
         let key = schema_table_key(reg, table)
         let _ = reg.known_tables.insert(key.clone())
         let _ = reg.imported.insert(key.clone())
+        schema_index_duck_fields(mut reg, key, table.columns)
         reg.tables.insert(key, ResolvedSchemaTable {
             catalog: table.catalog.clone()
             schema: table.schema.clone()
@@ -137,11 +139,11 @@ pub fn schema_register_as(mut reg: Registry, table: ResolvedSchemaTable, seed: b
     }
     if !reg.allow_implied || table.columns.is_empty() { return }
 
-    let parts = split_qualified_identifiers(key)
+    let parts = schema_table_parts(reg, key)
     let count = parts.len()
     let entry = ResolvedSchemaTable {
-        catalog: if count == 3 { .Some(parts[0].clone()) } else { .None }
-        schema: if count == 2 || count == 3 { .Some(parts[count - 2].clone()) } else { .None }
+        catalog: if count == 3 && !parts[0].is_empty() { .Some(parts[0].clone()) } else { .None }
+        schema: if (count == 2 || count == 3) && !parts[count - 2].is_empty() { .Some(parts[count - 2].clone()) } else { .None }
         name: if count == 0 { key.clone() } else { parts[count - 1].clone() }
         columns: table.columns.clone()
         source_statement_index: table.source_statement_index
@@ -149,11 +151,13 @@ pub fn schema_register_as(mut reg: Registry, table: ResolvedSchemaTable, seed: b
         temporary: if table.temporary is .Some(true) { .Some(true) } else { .None }
         constraints: table.constraints.clone()
     }
+    schema_index_duck_fields(mut reg, key, entry.columns)
     reg.tables.insert(key, entry)
 }
 
 pub fn schema_remove(mut reg: Registry, canonical: str) {
     if reg.imported.contains(canonical) { return }
+    let _ = reg.duck_fields.remove(canonical)
     let _ = reg.tables.remove(canonical)
     let _ = reg.known_tables.remove(canonical)
     let _ = reg.forward_declared.remove(canonical)

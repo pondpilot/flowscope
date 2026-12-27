@@ -1,0 +1,116 @@
+namespace flowscope
+
+priv fn val_snow_show_grants(mut p: ValParser) fails { ValError } {
+    let future = val_take(mut p, "FUTURE")
+    val_need(mut p, "GRANTS")?
+    if val_take(mut p, "IN") {
+        if !val_take(mut p, "SCHEMA") { val_need(mut p, "DATABASE")? }
+        val_name(mut p)?
+    } else if !future && val_take(mut p, "ON") {
+        if val_take(mut p, "ACCOUNT") { return }
+        if val_take(mut p, "PROCEDURE") || val_take(mut p, "FUNCTION") {
+            val_name(mut p)?
+            val_grant_signature(mut p)?
+            return
+        }
+        let start = p.i
+        val_privilege_target_type(mut p)
+        if start == p.i && !val_snow_object_reference_kind(mut p) { fail val_expected(p, "grant object type") }
+        val_name(mut p)?
+    } else {
+        let to = val_take(mut p, "TO")
+        if !to && (future || !val_take(mut p, "OF")) {
+            if future { fail val_expected(p, "IN or TO") }
+            return
+        }
+        if !val_pair(mut p, "DATABASE", "ROLE") && !val_pair(mut p, "APPLICATION", "ROLE") &&
+            !val_take(mut p, "ROLE") && !val_take(mut p, "SHARE") &&
+            !(to && (val_take(mut p, "USER") || val_take(mut p, "APPLICATION"))) {
+            fail val_expected(p, "grant recipient type")
+        }
+        val_name(mut p)?
+    }
+}
+
+priv fn val_snow_show_collection(mut p: ValParser) fails { ValError } {
+    if val_snow_privilege_collection(mut p) { return }
+    if val_key(p) is "ACCOUNTS" | "APPLICATIONS" | "COLUMNS" | "CONNECTIONS" | "DATABASES" |
+        "DEPLOYMENTS" | "FUNCTIONS" | "IMAGES" | "INDEXES" | "INTEGRATIONS" | "LOCKS" | "OBJECTS" |
+        "PARAMETERS" | "PROCEDURES" | "REGIONS" | "ROLES" | "SEQUENCES" | "SERVICES" | "SHARES" |
+        "STREAMLITS" | "TABLES" | "TRANSACTIONS" | "USERS" | "VARIABLES" | "VIEWS" | "WORKSPACES" {
+        p.i += 1
+        return
+    }
+    if val_triple(mut p, "CORTEX", "SEARCH", "SERVICES") || val_triple(mut p, "DATA", "METRIC", "FUNCTIONS") ||
+        val_triple(mut p, "EXTERNAL", "ACCESS", "INTEGRATIONS") || val_triple(mut p, "ROW", "ACCESS", "POLICIES") ||
+        val_triple(mut p, "STORAGE", "LIFECYCLE", "POLICIES") { return }
+    let valid = match val_next(p) {
+        "ACCOUNTS" => val_key(p) is "GLOBAL" | "MANAGED" | "REPLICATION",
+        "BRANCHES" | "TAGS" => val_matches(p, "GIT"),
+        "DATABASES" => val_matches(p, "REPLICATION"),
+        "DIMENSIONS" | "FACTS" | "METRICS" => val_matches(p, "SEMANTIC"),
+        "FUNCTIONS" => val_key(p) is "USER" | "EXTERNAL",
+        "GROUPS" => val_key(p) is "REPLICATION" | "FAILOVER",
+        "INTEGRATIONS" => val_key(p) is "API" | "CATALOG" | "NOTIFICATION" | "SECURITY" | "STORAGE",
+        "KEYS" => val_key(p) is "IMPORTED" | "PRIMARY" | "UNIQUE",
+        "MONITORS" => val_matches(p, "RESOURCE"),
+        "PACKAGES" => val_matches(p, "APPLICATION"),
+        "POLICIES" => val_key(p) is "AGGREGATION" | "AUTHENTICATION" | "JOIN" | "NETWORK" |
+            "PACKAGES" | "PASSWORD" | "PRIVACY" | "PROJECTION" | "SESSION",
+        "POOLS" => val_matches(p, "COMPUTE"),
+        "PROJECTS" => val_key(p) is "DCM" | "DBT",
+        "ROLES" => val_key(p) is "APPLICATION" | "DATABASE",
+        "RULES" => val_matches(p, "NETWORK"),
+        "SERVERS" => val_matches(p, "MCP"),
+        "TABLES" => val_key(p) is "EXTERNAL" | "EVENT",
+        "VIEWS" => val_matches(p, "MATERIALIZED"),
+        "VOLUMES" => val_matches(p, "EXTERNAL"),
+        _ => false,
+    }
+    if !valid { fail val_expected(p, "Snowflake SHOW object type") }
+    p.i += 2
+}
+
+priv fn val_snow_show_scope(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ACCOUNT") || val_take(mut p, "SESSION") { return }
+    if val_take(mut p, "APPLICATION") {
+        let _ = val_take(mut p, "PACKAGE")
+    } else if val_key(p) is "DATABASE" | "SCHEMA" | "SHARE" | "ROLE" | "TABLE" | "TASK" |
+        "USER" | "WAREHOUSE" | "VIEW" | "WORKSPACE" {
+        // IN DATABASE and IN SCHEMA can refer to the current database or
+        // schema. Do not consume a subsequent pagination clause as a name.
+        p.i += 1
+        if val_key(p) is ";" | "" | "LIMIT" | "STARTS" | "WITH" | "FOR" { return }
+    } else {
+        let _ = val_take(mut p, "CLASS") || val_pair(mut p, "GIT", "REPOSITORY") ||
+            val_pair(mut p, "IMAGE", "REPOSITORY") || val_pair(mut p, "DBT", "PROJECT") ||
+            val_pair(mut p, "DCM", "PROJECT")
+    }
+    if val_key(p) is "LIMIT" | "STARTS" | "WITH" | "FOR" { fail val_expected(p, "scope name") }
+    val_name(mut p)?
+}
+
+priv fn val_snow_show_limit(mut p: ValParser) fails { ValError } {
+    val_uint(mut p)?
+    if val_take(mut p, "FROM") { val_comment_value(mut p)? }
+}
+
+priv fn val_snow_show(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "TERSE")
+    if val_key(p) is "FUTURE" | "GRANTS" { val_snow_show_grants(mut p)?; return }
+    let first = p.i
+    val_snow_show_collection(mut p)?
+    if val_at(p.t, first) is "DATABASES" | "SCHEMAS" | "TABLES" { let _ = val_take(mut p, "HISTORY") }
+    if val_take(mut p, "LIKE") { val_comment_value(mut p)? }
+    // Policy listings can paginate before the scope instead of after it.
+    let early_limit = val_take(mut p, "LIMIT")
+    if early_limit { val_snow_show_limit(mut p)? }
+    if val_take(mut p, "IN") { val_snow_show_scope(mut p)? }
+    else if val_at(p.t, first) == "SESSION" && val_take(mut p, "ON") { val_need(mut p, "USER")?; val_name(mut p)? }
+    if val_at(p.t, first) == "SEMANTIC" && val_take(mut p, "FOR") { val_need(mut p, "METRIC")?; val_name(mut p)? }
+    if val_take(mut p, "STARTS") { val_need(mut p, "WITH")?; val_comment_value(mut p)? }
+    if val_pair(mut p, "WITH", "PRIMARY") { val_name(mut p)? }
+    if !early_limit && val_take(mut p, "LIMIT") { val_snow_show_limit(mut p)? }
+    if val_pair(mut p, "WITH", "PRIVILEGES") { val_privilege_list(mut p)? }
+}

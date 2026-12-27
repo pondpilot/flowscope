@@ -1,0 +1,118 @@
+namespace flowscope
+
+// PostgreSQL reserves these keywords at the start of an object name.
+// A quoted identifier or the label following a dot can use any keyword.
+// Option names (e.g. a text search parser's END function) are labels too.
+priv fn val_pg_reserved(p: ValParser) -> bool {
+    val_kind(p, "word") && pg_reserved_word(val_key(p))
+}
+
+priv fn pg_reserved_word(key: str) -> bool {
+    key is
+        "ALL" | "ANALYSE" | "ANALYZE" | "AND" | "ANY" | "ARRAY" | "AS" | "ASC" | "ASYMMETRIC" |
+        "BOTH" | "CASE" | "CAST" | "CHECK" | "COLLATE" | "COLUMN" | "CONSTRAINT" | "CREATE" |
+        "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_ROLE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" |
+        "CURRENT_USER" | "DEFAULT" | "DEFERRABLE" | "DESC" | "DISTINCT" | "DO" | "ELSE" | "END" |
+        "EXCEPT" | "FALSE" | "FETCH" | "FOR" | "FOREIGN" | "FROM" | "GRANT" | "GROUP" | "HAVING" |
+        "IN" | "INITIALLY" | "INTERSECT" | "INTO" | "LATERAL" | "LEADING" | "LIMIT" | "LOCALTIME" |
+        "LOCALTIMESTAMP" | "NOT" | "NULL" | "OFFSET" | "ON" | "ONLY" | "OR" | "ORDER" | "PLACING" |
+        "PRIMARY" | "REFERENCES" | "RETURNING" | "SELECT" | "SESSION_USER" | "SOME" | "SYMMETRIC" |
+        "SYSTEM_USER" | "TABLE" | "THEN" | "TO" | "TRAILING" | "TRUE" | "UNION" | "UNIQUE" | "USER" |
+        "USING" | "VARIADIC" | "WHEN" | "WHERE" | "WINDOW" | "WITH"
+}
+
+priv fn val_pg_ident(mut p: ValParser, label: bool = false) fails { ValError } {
+    if val_kind(p, "string") || (!label && val_pg_reserved(p)) ||
+        (p.dialect == "postgres" && val_kind(p, "quoted") && p.t[p.i].text == "\"\"") {
+        fail val_expected(p, "identifier")
+    }
+    val_ident(mut p)?
+}
+
+priv fn val_pg_name(mut p: ValParser, label: bool = false) fails { ValError } {
+    val_pg_ident(mut p, label)?
+    while val_take(mut p, ".") { val_pg_ident(mut p, true)? }
+}
+
+// PostgreSQL uses ColId for ordinary DDL names. Roles and functions have
+// separate keyword rules. An attribute after a dot may use any keyword.
+priv fn val_ddl_ident(mut p: ValParser) fails { ValError } {
+    if p.dialect == "postgres" { val_pg_colid(mut p)? }
+    else if p.dialect == "bigquery" { val_bigquery_identifier(mut p)? }
+    else { val_ident(mut p)? }
+}
+
+priv fn val_ddl_name(mut p: ValParser, relation: bool = false) fails { ValError } {
+    if p.dialect != "postgres" {
+        if relation { val_table_name(mut p)? }
+        else { val_name(mut p)? }
+        return
+    }
+    val_pg_colid(mut p)?
+    let parts: u64 = 1
+    while val_take(mut p, ".") {
+        if relation && parts == 3 { fail val_expected(p, "at most three relation name components") }
+        val_pg_ident(mut p, true)?
+        parts += 1
+    }
+}
+
+// An explicit descendant marker follows a plain relation name. ONLY
+// accepts either a name or a parenthesized name, with no trailing star.
+priv fn val_pg_ddl_relation(mut p: ValParser) fails { ValError } {
+    let only = val_take(mut p, "ONLY")
+    let grouped = only && val_take(mut p, "(")
+    val_ddl_name(mut p, true)?
+    if grouped { val_need(mut p, ")")? }
+    if !only { let _ = val_take(mut p, "*") }
+}
+
+// The PostgreSQL family shares reserved words. Other family members
+// permit additional function keywords where PostgreSQL requires ColId.
+priv fn val_pg_object(mut p: ValParser, qualified: bool = true) fails { ValError } {
+    if p.dialect == "postgres" {
+        if qualified { val_ddl_name(mut p)? }
+        else { val_pg_colid(mut p)? }
+    } else if qualified { val_pg_name(mut p)? }
+    else { val_pg_ident(mut p)? }
+}
+
+priv fn val_pg_names(mut p: ValParser, qualified: bool = true) fails { ValError } {
+    val_pg_object(mut p, qualified)?
+    while val_take(mut p, ",") { val_pg_object(mut p, qualified)? }
+}
+
+priv fn val_pg_column_names(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_pg_names(mut p, false)?
+    val_need(mut p, ")")?
+}
+
+// PUBLIC denotes all roles. NONE cannot name a role. The lower-case
+// spelling remains reserved even in quotes, while "Public" is an identifier.
+priv fn val_pg_role_id(mut p: ValParser, allow_public: bool = false) fails { ValError } {
+    if p.dialect == "postgres" && p.i < p.t.len() {
+        if val_matches(p, "NONE") || p.t[p.i].text == "\"none\"" ||
+            (!allow_public && (val_matches(p, "PUBLIC") || p.t[p.i].text == "\"public\"")) {
+            fail val_expected(p, "a non-reserved role name")
+        }
+    }
+    val_pg_ident(mut p)?
+}
+
+// Role specifications are also used as owners. CREATE and RENAME instead
+// require an actual identifier, so that e.g. CURRENT_USER stays special.
+priv fn val_pg_role_spec(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" { p.i += 1 }
+    else { val_pg_role_id(mut p, true)? }
+}
+
+priv fn val_pg_role_specs(mut p: ValParser) fails { ValError } {
+    val_pg_role_spec(mut p)?
+    while val_take(mut p, ",") { val_pg_role_spec(mut p)? }
+}
+
+priv fn val_pg_string(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "string") { fail val_expected(p, "string literal") }
+    val_value(mut p)?
+}

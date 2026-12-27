@@ -1,0 +1,78 @@
+namespace flowscope
+
+test "Snowflake data metrics define named table parameters but reference only their types" {
+    check_utility("CREATE SECURE DATA METRIC FUNCTION f(a TABLE(x NUMBER, y DATE), b TABLE(k DATE)) RETURNS NUMBER NOT NULL LANGUAGE SQL AS 'SELECT 1'", "snowflake")?
+    check_utility("ALTER FUNCTION f(TABLE(NUMBER, DATE), TABLE(DATE)) SET COMMENT = 'updated'", "snowflake")?
+    check_utility("DROP FUNCTION f(TABLE(NUMBER, NUMBER))", "snowflake")?
+    check_utility("ALTER PROCEDURE p(n FLOAT) SET COMMENT = 'name and type'", "snowflake")?
+    check_val_error("CREATE DATA METRIC FUNCTION f(a TABLE(NUMBER, DATE)) RETURNS NUMBER AS 'SELECT 1'", "snowflake", "data type name, found: ,")
+    check_val_error("DROP FUNCTION f(TABLE(x NUMBER))", "snowflake", "Expected: ), found: NUMBER")
+    check_val_error("ALTER FUNCTION f(TABLE(NUMBER,)) SET COMMENT = 'x'", "snowflake", "data type name, found: )")
+}
+
+test "Snowflake external functions distinguish headers, secret references and context names" {
+    check_utility("CREATE OR ALTER EXTERNAL FUNCTION f(x INT) RETURNS VARIANT STRICT IMMUTABLE API_INTEGRATION = api HEADERS = ('a' = 'b') CONTEXT_HEADERS = (CURRENT_ROLE) MAX_BATCH_ROWS = 50 AS 'https://example.com'", "snowflake")?
+    check_utility("ALTER FUNCTION f(INT) SET REQUEST_TRANSLATOR = app.transform, COMPRESSION = GZIP", "snowflake")?
+    check_utility("ALTER PROCEDURE p() SET TAG env = 'dev', SECRETS = ('ref' = db.s.secret)", "snowflake")?
+    check_val_error("CREATE EXTERNAL FUNCTION f() RETURNS STRING AS 'url'", "snowflake", "API_INTEGRATION, found: AS")
+    check_val_error("ALTER FUNCTION f() SET HEADERS = ('x' = key)", "snowflake", "string literal, found: key")
+    check_val_error("ALTER PROCEDURE p() SET SECRETS = ('x' = )", "snowflake", "identifier, found: )")
+    check_val_error("ALTER PROCEDURE p() SET MAX_BATCH_ROWS = 1", "snowflake", "Snowflake object property")
+}
+
+test "Snowflake projects and notebooks keep stage locations and version options separate" {
+    check_utility("CREATE DBT PROJECT p FROM @db.s.stage DEFAULT_TARGET = prod DBT_VERSION = 1.8", "snowflake")?
+    check_utility("ALTER DBT PROJECT IF EXISTS p ADD VERSION FROM @stage GIT_BRANCH = 'main'", "snowflake")?
+    check_utility("CREATE DCM PROJECT p LOG_LEVEL = WARN COMMENT = 'test'", "snowflake")?
+    check_utility("CREATE NOTEBOOK nb MAIN_FILE = 'x.ipynb' FROM '@db.s.stage' QUERY_WAREHOUSE = wh", "snowflake")?
+    check_utility("ALTER NOTEBOOK nb SET IDLE_AUTO_SHUTDOWN_TIME_SECONDS = 3600 SECRETS = ('key' = app.secret)", "snowflake")?
+    check_utility("CREATE MCP SERVER srv FROM SPECIFICATION 'tools: []'", "snowflake")?
+    check_utility("CREATE IMAGE REPOSITORY images ENCRYPTION = (TYPE = 'SNOWFLAKE_FULL')", "snowflake")?
+    check_val_error("ALTER DBT PROJECT p ADD VERSION FROM", "snowflake", "string literal, found: EOF")
+    check_val_error("CREATE DCM PROJECT p LOG_LEVEL = BOGUS", "snowflake", "log level, found: BOGUS")
+    check_val_error("CREATE NOTEBOOK nb FROM '@stage' FROM '@second'", "snowflake", "distinct notebook option")
+    check_val_error("CREATE MCP SERVER s FROM SPECIFICATION", "snowflake", "string literal, found: EOF")
+}
+
+test "Snowflake account policies, monitor triggers and Cortex service queries validate operands" {
+    check_utility("ALTER ACCOUNT SET SESSION POLICY db.s.idle", "snowflake")?
+    check_utility("ALTER ACCOUNT SET TIMEZONE = 'UTC', EVENT_TABLE = logs.public.events", "snowflake")?
+    check_utility("CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = 10 START_TIMESTAMP = IMMEDIATELY TRIGGERS ON 80 PERCENT DO NOTIFY ON 100 PERCENT DO SUSPEND", "snowflake")?
+    check_utility("CREATE CORTEX SEARCH SERVICE s ON body ATTRIBUTES id WAREHOUSE = wh TARGET_LAG = '1 hour' AS SELECT id, body FROM docs", "snowflake")?
+    check_utility("ALTER CORTEX SEARCH SERVICE s ADD SCORING PROFILE p '{}'", "snowflake")?
+    check_val_error("ALTER ACCOUNT SET SESSION POLICY", "snowflake", "identifier, found: EOF")
+    check_val_error("ALTER RESOURCE MONITOR m SET TRIGGERS ON 100 PERCENT DO", "snowflake", "monitor trigger action, found: EOF")
+    check_val_error("CREATE CORTEX SEARCH SERVICE s ON body WAREHOUSE = wh AS SELECT body FROM t", "snowflake", "WAREHOUSE and TARGET_LAG")
+    check_val_error("CREATE CORTEX SEARCH SERVICE s ON body WAREHOUSE = wh TARGET_LAG = '1 hour' AS SELECT body FROM", "snowflake", "found: EOF")
+}
+
+test "Snowflake secret types restrict values and bind syntax" {
+    check_utility("CREATE SECRET s TYPE = PASSWORD USERNAME = :name PASSWORD = :value", "snowflake")?
+    check_utility("CREATE SECRET s TYPE = OAUTH2 API_AUTHENTICATION = db.s.integration OAUTH_SCOPES = ('read', 'write')", "snowflake")?
+    check_utility("ALTER SECRET IF EXISTS s SET SECRET_STRING = :value", "snowflake")?
+    check_val_error("CREATE SECRET s TYPE = PASSWORD USERNAME = 'name'", "snowflake", "USERNAME and PASSWORD")
+    check_val_error("CREATE SECRET s TYPE = GENERIC_STRING ALGORITHM = GENERIC", "snowflake", "SECRET_STRING, found: ALGORITHM")
+    check_val_error("ALTER SECRET s SET USERNAME = : name", "snowflake", "placeholder, found:")
+    check_val_error("ALTER SECRET s SET PASSWORD = :value PASSWORD = :value", "snowflake", "distinct secret option")
+}
+
+test "Snowflake external integrations and REST catalogs check provider specific options" {
+    check_utility("CREATE EXTERNAL ACCESS INTEGRATION ext ALLOWED_NETWORK_RULES = (db.s.r) ALLOWED_AUTHENTICATION_SECRETS = ALL ENABLED = FALSE", "snowflake")?
+    check_utility("ALTER EXTERNAL ACCESS INTEGRATION ext UNSET ALLOWED_AUTHENTICATION_SECRETS, COMMENT, TAG owner", "snowflake")?
+    check_utility("CREATE API INTEGRATION api API_PROVIDER = aws_api_gateway API_AWS_ROLE_ARN = 'role' API_ALLOWED_PREFIXES = ('https://example.com') ENABLED = TRUE", "snowflake")?
+    check_utility("CREATE NOTIFICATION INTEGRATION queue TYPE = QUEUE DIRECTION = OUTBOUND NOTIFICATION_PROVIDER = GCP_PUBSUB GCP_PUBSUB_TOPIC_NAME = 'topic' ENABLED = TRUE", "snowflake")?
+    check_utility("CREATE CATALOG INTEGRATION ice CATALOG_SOURCE = ICEBERG_REST TABLE_FORMAT = ICEBERG REST_CONFIG = (CATALOG_URI = 'url') REST_AUTHENTICATION = (TYPE = BEARER BEARER_TOKEN = 'value') ENABLED = TRUE", "snowflake")?
+    check_val_error("CREATE EXTERNAL ACCESS INTEGRATION ext ENABLED = TRUE", "snowflake", "ALLOWED_NETWORK_RULES, found: EOF")
+    check_val_error("CREATE EXTERNAL ACCESS INTEGRATION ext ALLOWED_NETWORK_RULES = (db.s.r,) ENABLED = TRUE", "snowflake", "identifier, found: )")
+    check_val_error("CREATE API INTEGRATION api API_PROVIDER = NOPE", "snowflake", "API provider, found: NOPE")
+    check_val_error("CREATE NOTIFICATION INTEGRATION q TYPE = QUEUE DIRECTION = BOTH", "snowflake", "OUTBOUND, found: BOTH")
+    check_val_error("CREATE CATALOG INTEGRATION ice CATALOG_SOURCE = POLARIS REST_AUTHENTICATION = (TYPE = BEARER OAUTH_CLIENT_ID = 'id')", "snowflake", "REST authentication option")
+}
+
+test "Snowflake volumes validate nested storage and encryption groups" {
+    check_utility("CREATE EXTERNAL VOLUME v STORAGE_LOCATIONS = ((NAME = 'one' STORAGE_PROVIDER = 'GCS' STORAGE_BASE_URL = 'gcs://bucket/' ENCRYPTION = (TYPE = 'GCS_SSE_KMS' KMS_KEY_ID = 'id'))) ALLOW_WRITES = FALSE", "snowflake")?
+    check_utility("ALTER EXTERNAL VOLUME v REMOVE STORAGE_LOCATION 'one'", "snowflake")?
+    check_val_error("CREATE EXTERNAL VOLUME v STORAGE_LOCATIONS = ()", "snowflake", "Expected: (, found: )")
+    check_val_error("ALTER EXTERNAL VOLUME v ADD STORAGE_LOCATION = (NAME = 'one' STORAGE_PROVIDER = 'GCS')", "snowflake", "STORAGE_PROVIDER and STORAGE_BASE_URL")
+    check_val_error("ALTER EXTERNAL VOLUME v ADD STORAGE_LOCATION = (NAME = 'one' ENCRYPTION = (TYPE = 'bad'))", "snowflake", "volume encryption type")
+}

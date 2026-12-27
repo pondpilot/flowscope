@@ -1,0 +1,95 @@
+namespace flowscope
+
+priv fn tmpl_parameter_test(style: str, sql: str) -> str fails { TmplError, std.json.Bad } {
+    let opts = "{\"param_style\":\"$style\",\"n\":\"value\",\"env\":\"dev\",\"1\":\"first\",\"2\":\"second\"}"
+    let config = std.json.Value.parse("{\"ruleConfigs\":{\"templater\":{\"placeholder\":$opts}}}")?
+    let mapping = TemplateSourceMap { track: true }
+    tmpl_substitute(sql, "placeholder", config, mut mapping)?
+}
+
+test "placeholder styles preserve quoted names, cast operators and escaped prefixes" {
+    assert tmpl_parameter_test("colon", r":n::text :other col:n \:n :é")? == r"value::text other col:n \:n é"
+    assert tmpl_parameter_test("colon_optional_quotes", r#":"n" :'n' :n"#)? == r#""value" 'value' value"#
+    assert tmpl_parameter_test("colon_nospaces", "col:n::text")? == "colvalue::text"
+    assert tmpl_parameter_test("numeric_colon", ":1 :n :2 :١")? == "first :n second ١"
+    assert tmpl_parameter_test("dollar", r"$n ${n} $other ${missing} col$n")? == r"value value other missing col$n"
+    assert tmpl_parameter_test("numeric_dollar", r"$1 ${2} $name")? == r"first second $name"
+    assert tmpl_parameter_test("dollar_surround", r"$n$ $name-2$ $missing")? == r"value name-2 $missing"
+    assert tmpl_parameter_test("ampersand", "&n &{n} &&n &{n &n}")? == "value value &&n value value"
+    assert tmpl_parameter_test("flyway_var", r"${env}_users ${flyway:database} ${n} ${é}")? ==
+        r"dev_users flyway:database ${n} ${é}"
+    assert tmpl_parameter_test("databricks", r"$n ${n} {{ n }} ${dotted.name} ${}")? == "value value value dotted.name first"
+    assert tmpl_parameter_test("question_mark", "? + ? + ?")? == "first + second + 3"
+    assert tmpl_parameter_test("percent", "%s + %s + %s")? == "first + second + 3"
+    assert tmpl_parameter_test("pyformat", "%(n)s + %(missing)s")? == "value + missing"
+}
+
+test "Python-style fields are simple scalar substitutions and escaped braces are literal" {
+    let options = r#"{"ruleConfigs":{"templater":{"python":{"context":{
+        "name":"users","count":3,"ok":true,"missing":null,"dotted.name":"x"
+    }}}}}"#
+    let config = std.json.Value.parse(options)?
+    let mapping = TemplateSourceMap { track: true }
+    let sql = "SELECT '{{raw}}', {count}, {ok}, {missing}, {dotted.name} FROM {name}"
+    assert tmpl_substitute(sql, "python", config, mut mapping)? == "SELECT '{raw}', 3, True, None, x FROM users"
+    for unsupported in ["{unknown}", "{name!r}", "{count:10}", "{name[0]}", "{", "}", "{name.upper()}", "{}"] {
+        assert (try tmpl_substitute(unsupported, "python", config, mut mapping)).is_err()
+    }
+}
+
+test "parameter errors block fixes and fail before unbounded output" {
+    let sql = "SELECT COUNT(1) FROM :n"
+    let bad = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"templater":"placeholder"},
+        "templater":{"placeholder":{"param_regex":"anything"}}}}"#)?
+    assert fix_errors(lint_source(sql, "ansi", bad, .None), "TEMPLATE_ERROR")
+    assert !fix_sql(sql, "ansi", bad, FixOptions { include_unsafe: true }).changed
+    let payload = "x".repeat(65536)
+    let config = std.json.Value.parse("{\"ruleConfigs\":{\"templater\":{\"placeholder\":{\"param_style\":\"colon\",\"n\":\"$payload\"}}}}")?
+    let map = TemplateSourceMap { track: true }
+    let result = try tmpl_substitute(":n ".repeat(200), "placeholder", config, mut map)
+    assert result is .Err(e) && e.message.contains("template expansion limit exceeded")
+}
+
+test "placeholder and Python lint project later edits without modifying substitutions" {
+    let placeholder = r#"{"core":{"templater":"placeholder"},"templater":{"placeholder":{
+        "param_style":"colon","expr":"COUNT(1)","label":"λ"
+    }}}"#
+    let python = r#"{"core":{"templater":"python"},"templater":{"python":{"context":{
+        "expr":"COUNT(1)","label":"λ"
+    }}}}"#
+    for (options, prefix) in [(placeholder, "SELECT ':label', :expr, "), (python, "SELECT '{label}', {expr}, ")] {
+        let config = lint_test_selection("LINT_CV_004", options)?
+        let sql = "${prefix}COUNT(1) FROM users"
+        let expected = "${prefix}COUNT(*) FROM users"
+        let issues = lint_source(sql, "ansi", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_004"
+        let span = issues[0].span ?? Span { start: 0, end: 0 }
+        assert span.start == prefix.len() && sql[span.start..span.end] == "COUNT(1)"
+        assert issues[0].autofix is .Some(patch) && patch.edits.len() == 1 &&
+            patch.edits[0].span == Span { start: prefix.len() + "COUNT(".len(), end: span.end - 1 } &&
+            patch.edits[0].replacement == "*"
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "placeholder names are protected even when all statements fail to parse" {
+    let rules = r#"{"core":{"templater":"placeholder"},
+        "templater":{"placeholder":{"param_style":"colon","MiXeD":"col"}},
+        "CP02":{"extended_capitalisation_policy":"upper"}}"#
+    let config = lint_test_selection("LINT_CP_002", rules)?
+    let sql = "SELECT :MiXeD, lowercol FROM"
+    let issues = lint_source(sql, "ansi", config, .None)
+    assert fix_errors(issues, "PARSE_ERROR")
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == "SELECT :MiXeD, LOWERCOL FROM"
+}
+
+test "explicit raw and disabled lint both bypass parameter templating" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"templater":"python"},
+        "templater":{"python":{"context":{}}}}}"#)?
+    let sql = "SELECT '{unknown}'"
+    assert fix_errors(lint_source(sql, "ansi", config, .None), "TEMPLATE_ERROR")
+    assert !fix_errors(lint_source(sql, "ansi", config, .Some(tmpl_mode_config("raw"))), "TEMPLATE_ERROR")
+    let disabled = std.json.Value.parse(r#"{"enabled":false,"ruleConfigs":{"core":{"templater":"python"}}}"#)?
+    assert lint_source(sql, "ansi", disabled, .None).is_empty()
+}

@@ -1,0 +1,480 @@
+namespace flowscope
+
+test "T-SQL comparison symbols may be separated by whitespace" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("SELECT CASE WHEN 1 > = 1 AND 1 <\t= 2 THEN 1 WHEN 1 <  > 2 THEN 2 END", dialect)
+        check_val_accept("SELECT c FROM t WHERE a !< b AND a !\n< b AND a ! = 1 AND c ! > d AND x !> y", dialect)
+        check_val_error("SELECT 1 ! >", dialect, "an expression, found: EOF")
+        check_val_error("SELECT 1 > <", dialect, "an expression, found: <")
+    }
+    check_val_error("SELECT 1 > = 1", "generic", "an expression, found: =")
+}
+
+test "DuckDB and PostgreSQL comparisons require grouping at the same precedence" {
+    for dialect in ["duckdb", "postgres"] {
+        for expr in ["1 = 1 = 1", "1 < 2 < 3", "a >= b + 1 <> c", "a <> b IN (1, 2) = c",
+            "a IS DISTINCT FROM b IS NOT DISTINCT FROM c", "a IS NOT DISTINCT FROM b = c IS DISTINCT FROM d"] {
+            check_val_error("SELECT $expr", dialect, "Chained comparisons")
+        }
+        check_val_accept("SELECT 1 < 2 AND 2 < 3, (1 = 2) = FALSE, 1 = (2 = 3), x IS NULL = FALSE FROM t", dialect)
+        check_val_accept("SELECT a IS DISTINCT FROM b AND c IS NOT DISTINCT FROM d, a = b IS DISTINCT FROM c = d FROM t", dialect)
+        check_val_accept("SELECT 1 = ANY(SELECT 2) = FALSE, (1 IS DISTINCT FROM 2) IS DISTINCT FROM 3", dialect)
+    }
+    check_val_error("SELECT f(x = 1 == 2)", "duckdb", "Chained comparisons")
+    check_val_accept("SELECT f(x := 1 = 2), 1 = 2 = ANY([true]), 1 IS DISTINCT FROM 2 IS TRUE", "duckdb")
+    check_val_accept("SELECT 1 == 2 = 3", "postgres")
+    check_val_accept("SELECT 1 = 2 = 3", "generic")
+}
+
+test "PostgreSQL groups range and pattern predicates separately from comparisons" {
+    for expr in ["x LIKE y ILIKE z", "x NOT SIMILAR TO y NOT IN (1)", "x NOT BETWEEN a AND b LIKE c",
+        "x LIKE y ESCAPE '!' BETWEEN a AND b", "x LIKE y ~ z NOT LIKE w", "x ILIKE y LIKE ANY(pats)",
+        "f(x LIKE y IN (SELECT id FROM u))", "x BETWEEN a AND b BETWEEN c AND d"] {
+        check_val_error("SELECT $expr FROM t", "postgres", "Chained predicates")
+    }
+    for expr in ["(x LIKE y) IN (TRUE)", "x LIKE (y ILIKE z)", "x IN (1) NOT BETWEEN a AND b",
+        "x LIKE ANY(pats) LIKE z", "x NOT ILIKE SOME(SELECT pat FROM u) IN (TRUE)",
+        "x LIKE y = a LIKE b", "x LIKE y AND a NOT ILIKE b", "x ILIKE pat ESCAPE chr(esc)",
+        "x SIMILAR TO pat ESCAPE t.esc"] {
+        check_val_accept("SELECT $expr FROM t", "postgres")
+    }
+    check_val_error("SELECT x LIKE ANY(pats) ESCAPE '!'", "postgres", "ESCAPE")
+    assert expr_test_refs("x ILIKE pat ESCAPE chr(t.esc)", "postgres") == ["x", "pat", "t.esc"]
+    assert expr_test_refs("x SIMILAR TO pat ESCAPE t.esc", "postgres") == ["x", "pat", "t.esc"]
+}
+
+test "DuckDB permits repeated membership before a single range or pattern predicate" {
+    check_val_accept("SELECT 1 IN (1) NOT IN (FALSE) BETWEEN FALSE AND TRUE, a IN xs LIKE 'a' FROM t", "duckdb")
+    for op in ["~", "~*", "~~", "~~*"] {
+        check_val_accept("SELECT x NOT $op y, x !$op y FROM t", "duckdb")
+        check_val_error("SELECT x NOT !$op y FROM t", "duckdb", "already negated")
+    }
+    check_val_accept("SELECT (1 BETWEEN 0 AND 2) IN (TRUE), x LIKE (y IN flags), a IS DISTINCT FROM b LIKE 'x' FROM t", "duckdb")
+    for expr in ["1 BETWEEN 0 AND 2 IN (TRUE)", "'1' LIKE '1' IN (TRUE)", "1 IN (1) LIKE 'true' ESCAPE '' IN (TRUE)",
+        "x NOT ILIKE y NOT BETWEEN a AND b", "a IS NULL NOT IN (FALSE)", "x ~ p LIKE y"] {
+        check_val_error("SELECT $expr", "duckdb", "Chained predicates")
+    }
+}
+
+test "Spark BETWEEN includes comparisons on both sides of AND" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT FALSE BETWEEN 1 = 2 AND 1 < 3", dialect)
+        check_val_accept("SELECT x NOT BETWEEN a = b AND c < d AND enabled FROM t", dialect)
+        check_val_accept("SELECT EXTRACT(DOW_ISO FROM CAST('2024-06-16' AS DATE))", dialect)
+        check_val_error("SELECT x BETWEEN a = b", dialect, "AND, found: EOF")
+        check_val_error("SELECT x BETWEEN a = b AND c <", dialect, "an expression, found: EOF")
+    }
+}
+
+test "ClickHouse conditional expressions are right associative and require both branches" {
+    check_val_accept("SELECT a ? b ? c + 1 : d : e ? f : g FROM t", "clickhouse")
+    check_val_accept("SELECT date?1:0, amount?fee:discount FROM t", "clickhouse")
+    check_val_accept("SELECT CAST(a AND b > 1 ? upper(c) : lower(d) AS String) AS x FROM t", "clickhouse")
+    check_val_error("SELECT a ? b", "clickhouse", "Expected: :, found: EOF")
+    check_val_error("SELECT a ? b :", "clickhouse", "Expected: an expression, found: EOF")
+    check_val_error("SELECT a ? b : c", "mysql", "end of statement, found: ?")
+}
+
+test "ClickHouse tuple ordinals and JSON subcolumns keep their access chains" {
+    check_val_accept("SELECT tuple(1, 2) AS x, x.1, x.1.1.2, (x.1).2, y[1].2, f(z).2 FROM t", "clickhouse")
+    check_val_accept("SELECT (1,2).-1, ().-2, t.items.-1, x.+i, x.(1 AS a), (t.*).(2 AS a) FROM t", "clickhouse")
+    check_val_error("SELECT x.-", "clickhouse", "an expression, found: EOF")
+    check_val_error("SELECT x.-1.y", "clickhouse", "an expression")
+    check_val_accept("SELECT t.data.^nested, t.data.^nested.twice, obj.a.:Int64, obj.a.:\"Array(JSON)\".x FROM t", "clickhouse")
+    check_val_accept("SELECT data.^ FROM t", "clickhouse")
+    check_val_error("SELECT data.^", "clickhouse", "a JSON subcolumn, found: EOF")
+    check_val_error("SELECT data.^, other FROM t", "clickhouse", "a JSON subcolumn, found: ,")
+    check_val_error("SELECT data.:", "clickhouse", "a JSON subcolumn, found: EOF")
+    check_val_error("SELECT data.^nested FROM t", "postgres", "an identifier or a '*' after '.'")
+}
+
+test "membership accepts literal collections and named sets in supported dialects" {
+    check_val_accept("SELECT * FROM src WHERE id GLOBAL NOT IN tuple(1, 2) AND code IN [3, 4]", "clickhouse")
+    check_val_accept("SELECT * FROM src WHERE id GLOBAL IN (SELECT id FROM keep) AND code IN db.codes", "clickhouse")
+    check_val_accept("SELECT a IN flags, 'key' IN MAP {'key': 1}, b NOT IN t.values FROM t", "duckdb")
+    check_val_accept("SELECT id IN valid_ids FROM t", "sqlite")
+    check_val_accept(r"SELECT * FROM ${hivevar:schema}.${hivevar:tbl} WHERE year BETWEEN ${datafilter} AND col1 IN ${list}", "hive")
+    check_val_accept(r"SELECT item NOT IN ${items} AS missing FROM t", "sparksql")
+    check_val_error(r"SELECT item IN ${}", "hive", "Expected: (, found: ")
+    check_val_error("SELECT item IN items", "hive", "Expected: (, found: items")
+    check_val_error("SELECT a GLOBAL IN", "clickhouse", "found: EOF")
+    check_val_error("SELECT a IN [1, 2]", "postgres", "Expected: (, found: [")
+    check_val_error("SELECT a IN FROM t", "duckdb", "Expected: (, found: FROM")
+}
+
+test "DuckDB comprehensions admit a list of bindings and support positional references" {
+    check_val_accept("SELECT [a FOR a, b, c IN [1, 2, 3]], #01, 1 IN (), 2 NOT IN (), () FROM t", "duckdb")
+    check_val_error("SELECT #0 FROM t", "duckdb", "a positive column position")
+    check_val_accept("SELECT [lower(x) FOR x IN strings IF len(x) > 0] FROM t", "duckdb")
+    check_val_accept("SELECT [x + i FOR x, i IN [4, 5, 6] IF i < 3]", "duckdb")
+    check_val_accept("SELECT #1, @(-4)!, 'abc' ^@ 'a', [1,2] && [2,3], a[2:-:-2] FROM t", "duckdb")
+    check_val_accept("SELECT [x FOR x, IN xs]", "duckdb")
+    check_val_error("SELECT [x FOR x IN xs IF ]", "duckdb", "Expected: an expression, found: ]")
+    check_val_error("SELECT [x FOR x IN xs]", "bigquery", "Expected: ], found: FOR")
+    check_val_error("SELECT #name", "duckdb", "Expected: literal int, found: name")
+}
+
+test "DuckDB colons delimit aliases, maps, slices and lambdas" {
+    check_val_accept("SELECT result: list_transform(xs[i:j], lambda x: x + 1), MAP {k:v}, DATE :day FROM t", "duckdb")
+    check_val_error("SELECT '2024-01-01'::DATE:VARCHAR", "duckdb", "end of statement, found: :")
+    check_val_error("SELECT list_transform([1], lambda x: 1 : hello)", "duckdb", "Expected: ), found: :")
+    check_val_error("SELECT f(a:b)", "duckdb", "Expected: ), found: :")
+    check_val_accept("SELECT obj:key FROM t", "snowflake")
+}
+
+test "DuckDB methods, date offsets and pattern escape expressions" {
+    check_val_accept("SELECT added.substr(5), 'abc'.trim().upper(), (1.5).abs(), x.lower().trim() FROM t", "duckdb")
+    check_val_accept("SELECT list_transform(['A'], lambda x: x.lower().trim())", "duckdb")
+    check_val_accept("SELECT 1 BETWEEN ASYMMETRIC 0 AND 2, x ILIKE pat ESCAPE esc, x LIKE pat ESCAPE chr(0) FROM t", "duckdb")
+    check_val_accept("SELECT sum(x) OVER (ORDER BY d RANGE BETWEEN '1 year'::interval PRECEDING AND CURRENT ROW) FROM t", "duckdb")
+    check_val_error("SELECT 1.5.abs()", "duckdb", "a parenthesized numeric receiver")
+    check_val_error("SELECT s SIMILAR TO p ESCAPE e FROM t", "duckdb", "SIMILAR TO does not accept ESCAPE")
+}
+
+test "dialect predicates distinguish pattern operators and postfix null checks" {
+    check_val_accept("SELECT 1 FROM t WHERE x IS ? AND y IS NOT :bool", "generic")
+    check_val_error("SELECT x IS : FROM t", "generic", "NORMALIZED FROM after IS")
+    check_val_error("SELECT x IS ? FROM t", "postgres", "NORMALIZED FROM after IS")
+    check_val_accept("SELECT a overlaps, b FROM t", "bigquery")
+    check_val_accept("SELECT a overlaps", "bigquery")
+    check_val_error("SELECT a OVERLAPS", "postgres", "an expression, found: EOF")
+    check_val_accept("SELECT c1 & c2, c3 | c4, c5 ^ c6, c7 << c8, c9 >> c10 FROM t", "ansi")
+    check_val_error("SELECT a <<", "ansi", "an expression, found: EOF")
+    check_val_accept("SELECT {'a': 1}FROM t", "ansi")
+    check_val_error("SELECT {'a':}FROM t", "ansi", "an expression, found: }")
+    check_val_accept("SELECT a ISNULL, b NOTNULL, a IS NOT date(b) FROM t WHERE label NOT GLOB 'x*'", "sqlite")
+    for dialect in ["generic", "postgres", "ansi", "dremio"] {
+        check_val_accept("SELECT * FROM t WHERE x NOT BETWEEN SYMMETRIC low AND high OR y BETWEEN ASYMMETRIC a AND b", dialect)
+        check_val_error("SELECT a BETWEEN SYMMETRIC 1 AND", dialect, "an expression, found: EOF")
+    }
+    check_val_accept("SELECT x BETWEEN symmetric AND asymmetric, y BETWEEN symmetric.lo AND hi FROM t", "generic")
+    check_val_accept("SELECT a SOUNDS LIKE b, !flag FROM t", "mysql")
+    check_val_accept("SELECT x DIV y FROM t WHERE x IREGEXP 'abc'", "hive")
+    check_val_error("SELECT a GLOB", "sqlite", "an expression, found: EOF")
+    check_val_error("SELECT a SOUNDS LIKE b", "postgres", "end of statement, found: LIKE")
+}
+
+test "Databricks variant access and try casts keep path and type boundaries" {
+    check_val_accept("SELECT payload:item[*].price, payload:['name'], payload:`zip code` FROM t", "databricks")
+    check_val_accept("SELECT payload:items[*].price?::ARRAY<DECIMAL(10,2)> AS prices FROM t", "databricks")
+    check_val_error("SELECT payload:item[*", "databricks", "Expected: ], found: EOF")
+    check_val_error("SELECT payload?::", "databricks", "a data type name, found: EOF")
+    check_val_error("SELECT payload?::INT", "sparksql", "end of statement, found: ?")
+}
+
+test "Doris search operators distinguish patterns, analyzer names and projection aliases" {
+    check_val_accept("SELECT c match_any FROM t WHERE c NOT MATCH_ALL 'word' USING ANALYZER 'standard'", "doris")
+    check_val_accept("SELECT c match_any", "doris")
+    check_val_accept("SELECT * FROM t WHERE NOT c MATCH_ANY 'a' AND d MATCH_PHRASE_PREFIX 'b' OR c MATCH_REGEXP 'x'", "doris")
+    check_val_error("SELECT * FROM t WHERE c MATCH_ANY 'x' USING ANALYZER", "doris", "Expected: identifier, found: EOF")
+    check_val_error("SELECT * FROM t WHERE c MATCH_ANY 'x'", "mysql", "end of statement, found: MATCH_ANY")
+}
+
+test "Exasol IF expressions and binary REGEXP_LIKE retain complete operands" {
+    check_val_accept("SELECT IF age < 18 THEN 'minor' ELSE 'adult' ENDIF AS category FROM persons", "exasol")
+    check_val_accept("SELECT IF (a ^= b) THEN IF x THEN y ELSE z ENDIF ELSE 0 ENDIF FROM t", "exasol")
+    check_val_accept("SELECT IF(a, b, c), x REGEXP_LIKE pat, x NOT REGEXP_LIKE 'abc' FROM t", "exasol")
+    check_val_error("SELECT IF x THEN y ELSE z", "exasol", "Expected: ENDIF, found: EOF")
+    check_val_error("SELECT IF x THEN ELSE z ENDIF", "exasol", "an expression, found: ELSE")
+    check_val_error("SELECT a NOT REGEXP_LIKE", "exasol", "an expression, found: EOF")
+    check_val_error("SELECT a REGEXP_LIKE 'abc'", "mysql", "end of statement, found: 'abc'")
+}
+
+test "labeled durations and arithmetic operators respect dialect boundaries" {
+    check_val_accept("SELECT * FROM t WHERE dt BETWEEN CURRENT_DATE - (DAYS(CURRENT_DATE) - 1) DAYS - 180 DAYS AND CURRENT_DATE", "db2")
+    check_val_accept("SELECT value MOD 2, @@global.time_zone FROM t", "mysql")
+    check_val_accept("SELECT current_date - 6 MONTHS AS cutoff", "db2")
+    check_val_accept("SELECT value MOD 2 FROM t", "exasol")
+    check_val_error("SELECT * FROM t WHERE dt > CURRENT_DATE - 2 DAYS", "postgres", "end of statement, found: DAYS")
+    check_val_error("SELECT * FROM t WHERE value MOD", "mysql", "an expression, found: EOF")
+}
+
+test "Vertica casts and functions recognize parameters separately from operands" {
+    check_val_accept("SELECT t.x::!FLOAT, t.y ::! VARCHAR(512), total ISNULL, total NOTNULL FROM t", "vertica")
+    check_val_accept("SELECT LISTAGG(city USING PARAMETERS separator=' | ', max_length=128) WITHIN GROUP (ORDER BY city) FROM t", "vertica")
+    check_val_accept("SELECT EXTRACT(TIME ZONE FROM ts) FROM t", "vertica")
+    check_val_error("SELECT value :: !FLOAT FROM t", "vertica", "a data type name, found: !")
+    check_val_error("SELECT value::!FLOAT FROM t", "postgres", "a data type name, found: !")
+    check_val_error("SELECT f(x USING PARAMETERS a=)", "vertica", "an expression, found: )")
+    check_val_error("SELECT f(x USING PARAMETERS a=1)", "postgres", "Expected: ), found: USING")
+}
+
+test "Oracle object type predicates, infix MOD and cursor expressions" {
+    check_val_accept("SELECT obj IS OF (emp_t), obj IS NOT OF TYPE (ONLY hr.mgr_t, worker_t) FROM items", "oracle")
+    check_val_accept("SELECT (x + y) ** 3 MOD 10, CURSOR (SELECT e.name FROM employees e WHERE e.dept = d.id) names FROM dept d", "oracle")
+    check_val_error("SELECT obj IS OF (ONLY )", "oracle", "Expected: identifier, found: )")
+    check_val_error("SELECT CURSOR(SELECT 1 FROM )", "oracle", "found: )")
+    check_val_error("SELECT obj IS OF (emp_t)", "mysql", "NORMALIZED FROM after IS")
+}
+
+test "Oracle multiset and membership predicates require a complete operand" {
+    check_val_accept("SELECT x MULTISET UNION ALL y, x MULTISET EXCEPT DISTINCT y, x MULTISET INTERSECT y FROM t", "oracle")
+    check_val_accept("SELECT MULTISET(SELECT x FROM t), x IS NOT EMPTY, x IS A SET, x NOT MEMBER OF y, x SUBMULTISET OF y FROM t", "oracle")
+    check_val_accept("SELECT &name, &&cached, &1 FROM t WHERE x ! = y AND z ^ = w AND v > = 2", "oracle")
+    check_val_error("SELECT x MULTISET UNION", "oracle", "an expression, found: EOF")
+    check_val_error("SELECT x NOT MEMBER OF", "oracle", "an expression, found: EOF")
+    check_val_error("SELECT x IS A NUMBER", "oracle", "Expected: SET, found: NUMBER")
+    check_val_error("SELECT & name", "oracle", "a substitution variable, found: name")
+}
+
+test "SingleStore paths distinguish JSON keys and casts from column references" {
+    check_val_accept(r"SELECT j::k, j::$name, j::%cost, j::?exists, j::2 FROM t", "singlestore")
+    check_val_accept("SELECT name :> LONGTEXT COLLATE 'utf8mb4_bin', price !:> DECIMAL(9, 2) FROM t", "singlestore")
+    check_val_accept("SELECT TO_JSON(ROW(1, 2) :> RECORD(a INT, b INT))", "singlestore")
+    check_val_error("SELECT j::% FROM", "singlestore", "a JSON path key, found: FROM")
+    check_val_error("SELECT j::%", "singlestore", "identifier, found: EOF")
+    check_val_error("SELECT a !:>", "singlestore", "a data type name, found: EOF")
+    check_val_error("SELECT a :> INT", "mysql", "variant object key name")
+}
+
+test "generic coalescing binds below arithmetic and requires two expressions" {
+    check_val_accept("SELECT a, b ?? c ?? 'No Data', ? ?? d, n + 1 ?? 0 FROM t", "generic")
+    check_val_accept("SELECT NUMRANGE(1, 2) -|- NUMRANGE(2, 3)", "generic")
+    check_val_error("SELECT ??", "generic", "an expression")
+    check_val_error("SELECT a ??", "generic", "an expression, found: EOF")
+    check_val_error("SELECT x ?? FROM t", "generic", "an expression, found: FROM")
+    check_val_error("SELECT x -|- FROM t", "generic", "an expression, found: FROM")
+    check_val_accept("SELECT x GLOB pat, y NOT GLOB pat FROM t", "duckdb")
+    check_val_error("SELECT x GLOB", "duckdb", "an expression, found: EOF")
+}
+
+test "Snowflake pipe queries terminate expressions while ordinary extraction stays infix" {
+    for sql in ["x ->> SELECT id FROM t", "x ->> WITH t AS (SELECT 1) SELECT * FROM t"] {
+        let tokens = lex(sql, "snowflake")
+        let p = ValParser { t: tokens.view_of(), dialect: "snowflake", sql }
+        assert (try val_expr(mut p)).is_ok() && p.i == 1
+    }
+    check_val_accept("SELECT doc ->> 'name' FROM t", "snowflake")
+    check_val_accept("SELECT doc ->> 'name' FROM t", "postgres")
+}
+
+test "Trino simple CASE permits a predicate with an implicit left operand" {
+    check_val_accept("SELECT CASE x WHEN BETWEEN a AND b THEN y WHEN IS NOT NULL THEN z END", "trino")
+    check_val_accept("SELECT CASE x WHEN > ALL (VALUES 1,2) THEN a WHEN IN (SELECT y FROM q) THEN b END FROM t", "trino")
+    check_val_accept("SELECT CASE x WHEN NOT LIKE 'a%' ESCAPE esc THEN y WHEN > 1 THEN z END FROM t", "trino")
+    check_val_error("SELECT CASE WHEN > 1 THEN 42 END", "trino", "an expression, found: >")
+    check_val_error("SELECT CASE x WHEN > 1 AND y THEN 2 END", "trino", "Expected: THEN, found: AND")
+    check_val_error("SELECT CASE x WHEN > 1 THEN 2 END", "postgres", "an expression, found: >")
+}
+
+test "Trino MATCH and UNIQUE predicates require a query in their dedicated forms" {
+    check_val_accept("SELECT a MATCH UNIQUE FULL (SELECT k FROM t), k MATCH PARTIAL (VALUES 1,2)", "trino")
+    check_val_accept("SELECT UNIQUE (SELECT x FROM q), UNIQUE(1), (VALUES 1), t.ts AT LOCAL FROM t", "trino")
+    check_val_accept("SELECT x BETWEEN SYMMETRIC 1 AND 3, name LIKE pattern ESCAPE esc FROM t", "trino")
+    check_val_error("SELECT a MATCH UNIQUE FULL (1)", "trino", "subquery in the query body, found: 1")
+    check_val_error("SELECT a MATCH FULL UNIQUE (SELECT k FROM t)", "trino", "Expected: (, found: UNIQUE")
+}
+
+test "Trino arithmetic, comparisons and predicates have distinct operand grammars" {
+    check_val_accept("SELECT NOT x = 1, (x IS NULL) + 1, x = ANY (SELECT y FROM q), x = ALL(1,2), x > SOME FROM t", "trino")
+    check_val_accept("SELECT x AT TIME ZONE 'UTC', x AT TIME ZONE INTERVAL '1' HOUR FROM t", "trino")
+    check_val_error("SELECT x IS NULL + y", "trino", "Chained predicates")
+    check_val_error("SELECT x = y = z", "trino", "Chained predicates")
+    check_val_error("SELECT x = NOT y", "trino", "a value expression, found: NOT")
+    check_val_error("SELECT x AT TIME ZONE y", "trino", "a string literal, found: y")
+    check_val_error("SELECT x AT TIME ZONE INTERVAL '1'", "trino", "an interval qualifier")
+    check_val_error("SELECT x IN UNNEST(items)", "trino", "Expected: (, found: UNNEST")
+    for op in ["==", ":=", "~", "^", "|", "&", "#>", "->>"] {
+        check_val_error("SELECT x $op y", "trino", "end of statement")
+    }
+    check_val_error("SELECT ~x", "trino", "an expression, found: ~")
+}
+
+test "Trino lambdas bind identifiers and static methods require a qualified receiver" {
+    check_val_accept("SELECT transform(arr, x -> x + y), (x,y) -> x + y, () -> 1 FROM t", "trino")
+    check_val_accept("SELECT app.my_type::select(t.v), app.my_type::lookup(k => t.key)[1] FROM t", "trino")
+    check_val_error("SELECT (x + y) -> value", "trino", "end of statement, found: ->")
+    check_val_error("SELECT (x)::method()", "trino", "end of statement, found: ::")
+    check_val_error("SELECT x::int", "trino", "Expected: (, found: EOF")
+    check_val_error("SELECT x::method(*)", "trino", "an expression, found: *")
+}
+
+test "Spark shifts and stars remain expression operands" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT -1>>>2, CAST(x AS ARRAY<ARRAY<ARRAY<INT>>>) FROM t", dialect)
+        check_val_error("SELECT v >> > 2 FROM t", dialect, "an expression, found: >")
+        check_val_accept("SELECT coalesce(t.* EXCEPT (x.y, z)), t.v IN (1, * EXCEPT (x), 2) FROM t", dialect)
+        check_val_accept("SELECT * + 1, 2 + t.*, t.x NOT IN (t.*) FROM t", dialect)
+        check_val_error("SELECT coalesce(t.* EXCEPT ()) FROM t", dialect, "identifier, found: )")
+    }
+}
+
+test "Spark stars allow literal and parameterized IDENTIFIER qualifiers" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT IDENTIFIER('p').* FROM src AS p(x,y)", dialect)
+        check_val_accept("SELECT IDENTIFIER(:schema '.' :t).*, p.IDENTIFIER(?).* FROM src p", dialect)
+        check_val_accept("SELECT COUNT(IDENTIFIER('p').*), IDENTIFIER('p').field.* EXCEPT (x) FROM src p", dialect)
+        for expr in ["f('p')", "IDENTIFIER('p')()", "IDENTIFIER(concat('a','b'))", "(p)", "(IDENTIFIER('p'))"] {
+            check_val_error("SELECT $expr.* FROM src p", dialect, "found: .")
+        }
+    }
+}
+
+test "Spark and ClickHouse require IS in a NOT NULL predicate" {
+    for dialect in ["sparksql", "clickhouse"] {
+        check_val_accept("SELECT 1 IS NOT NULL", dialect)
+        check_val_error("SELECT 1 NOT NULL", dialect, "end of statement, found: NULL")
+    }
+}
+
+test "SQLite and ANSI disambiguate identifiers on the right of comparison operators" {
+    for dialect in ["sqlite", "ansi"] {
+        for name in ["any", "some"] {
+            check_val_accept("SELECT t.id FROM t JOIN u AS $name ON t.id = $name.id", dialect)
+            check_val_accept("SELECT x = $name, x + $name, x LIKE $name, x NOT LIKE $name.pattern FROM t", dialect)
+        }
+    }
+    check_val_accept("SELECT t.id FROM t JOIN u AS all ON t.id = all.id WHERE t.id <> all", "ansi")
+    check_val_accept("SELECT x = ANY(SELECT id FROM t), y < ALL(SELECT n FROM u)", "ansi")
+    check_val_error("SELECT x = ANY()", "ansi", "an expression, found: )")
+    check_val_error("SELECT x + SOME(1)", "ansi", "as comparison operator, found: +")
+    check_val_error("SELECT x = ANY.id", "postgres", "Expected: (, found: .")
+    check_val_accept("SELECT x = any(), x = some(a,b), x LIKE any(z), x > some((SELECT v FROM u)) FROM t", "sqlite")
+    for expr in ["all", "all.id", "all(1)", "any(SELECT id FROM t)", "some(SELECT id FROM t)"] {
+        check_val_error("SELECT x = $expr", "sqlite", "an expression, found:")
+    }
+}
+
+test "ClickHouse tuple, array and star expressions retain their distinct suffixes" {
+    check_val_accept("SELECT (), (1,), (1 AS n, 2 AS m,), [1 AS n, 2 AS m], a[1 AS n] FROM t", "clickhouse")
+    check_val_accept("SELECT x IN (), x IN (1 AS n,), x + * AS y, t.*[1], t.*.x FROM t", "clickhouse")
+    check_val_accept("SELECT [1,2]::Array(Int8)[1], t.x DIV t.y MOD 2, t.ts AT LOCAL FROM t", "clickhouse")
+    for quantifier in ["ALL", "ANY", "SOME"] {
+        check_val_accept("SELECT t.x == $quantifier (SELECT y FROM u) FROM t", "clickhouse")
+    }
+    check_val_error("SELECT t.* AS x FROM t", "clickhouse", "end of statement, found: AS")
+    check_val_error("SELECT [1,]", "clickhouse", "an expression, found: ]")
+    check_val_error("SELECT tuple(1,)", "clickhouse", "an expression, found: )")
+    check_val_error("SELECT x[:1]", "clickhouse", "an array index, found: :")
+}
+
+test "ClickHouse JSON paths accept identifier parameters and stop at computed values" {
+    check_val_accept("SELECT t.payload.@name.^nested.:String, payload.arr[].@name FROM t", "clickhouse")
+    check_val_accept(r"SELECT t.{x:Identifier}.@field, t.{x:String}, {p:Identifier}.@name, {n:Array(Int32)} FROM t", "clickhouse")
+    for expr in ["f(x)", "(json)", "json[1]", r"{a:String}", r"json.{a:String}", r"{a:identifier}"] {
+        check_val_error("SELECT $expr.@name", "clickhouse", "an identifier before a JSON subcolumn")
+    }
+    check_val_accept(r"SELECT j.{p:Identifier}[].b, j.{q:Identifier}[][].b FROM t", "clickhouse")
+    for path in ["json.@a[]", "json.1[]", r"{p:Identifier}[]", r"j.{p:String}[]", r"j.{p:identifier}[]"] {
+        check_val_error("SELECT $path", "clickhouse", "an expression, found: ]")
+    }
+}
+
+test "ClickHouse reserves IN PARTITION while allowing quoted and qualified membership operands" {
+    for rhs in ["`partition`", "(partition)", "t.partition", "partition_1"] {
+        check_val_accept("SELECT x IN $rhs FROM t", "clickhouse")
+    }
+    check_val_accept("SELECT x NOT IN partition, x GLOBAL IN partition, x GLOBAL NOT IN partition FROM t", "clickhouse")
+    for rhs in ["partition", "partition(y)", "PARTITION (1,2)"] {
+        assert (try parse_sql_with_dialect("SELECT x IN $rhs FROM t", "clickhouse")).is_err()
+    }
+    let sql = "v=1 IN PARTITION 0 WHERE n=1"
+    let t = lex(sql, "clickhouse")
+    let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+    val_assignments(mut p)?
+    assert val_key(p) == "IN" && val_next(p) == "PARTITION"
+}
+
+test "ClickHouse column expressions reject standalone expansions while allowing star operands" {
+    for declaration in ["ad DEFAULT *", "ad INT DEFAULT *", "ad DEFAULT * NOT NULL", "ad DEFAULT t.* NOT NULL"] {
+        check_val_error("CREATE TEMPORARY TABLE test ($declaration)", "clickhouse", "a scalar column expression")
+    }
+    for clause in ["DEFAULT", "ALIAS", "MATERIALIZED", "EPHEMERAL"] {
+        for expr in ["(t.*)", "* EXCEPT (a)", "COLUMNS('a')"] {
+            check_val_error("CREATE TABLE t (x UInt8 $clause $expr)", "clickhouse", "a scalar column expression")
+        }
+        for expr in ["count(*)", "(a + t.*)", "a * b", "*[1]"] {
+            check_val_accept("CREATE TABLE t (x UInt8 $clause $expr)", "clickhouse")
+        }
+    }
+    check_val_error("ALTER TABLE t MODIFY COLUMN x UInt8 DEFAULT t.*", "clickhouse", "a scalar column expression")
+    check_val_accept("ALTER TABLE t MODIFY COLUMN x UInt8 DEFAULT count(*)", "clickhouse")
+}
+
+test "ClickHouse separates static function names and wildcard matchers from ordinary expressions" {
+    for expr in [r"{f:Identifier}.g(x)", r"{f:Identifier}.x.g(y)", r"db.{f:Identifier}.g(x)",
+        r"{f:Identifier}.x.@name(y)", "f(x).g(y)", "x[1].g(y)", "(x).g(y)"] {
+        check_val_error("SELECT $expr", "clickhouse", "a static function name")
+    }
+    check_val_accept(r#"SELECT {db:Identifier}.t.COLUMNS(x), t.{name:"String"}, {value:`String`} FROM t"#, "clickhouse")
+    check_val_accept("SELECT db.t.f(x), f(x).COLUMNS(x), t.a[].g(x) FROM t", "clickhouse")
+    for expr in ["* LIKE 'x'", "t.* ILIKE 'y'", "COLUMNS('x')", "COLUMNS(x,y)", "t.COLUMNS(x)",
+        "* REPLACE t.x AS x", "* APPLY x -> x.y", "* APPLY x -> x[i]"] {
+        check_val_error("SELECT $expr AS n FROM t", "clickhouse", "end of statement, found: AS")
+    }
+    for expr in ["* NOT LIKE x", "* APPLY f.a", "* APPLY (f)[1]", "* EXCEPT t.x", "COLUMNS(1)", "COLUMNS()",
+        "COLUMNS(x+y)", "t.columns(a)", "COLUMNS(x) + 1", "* APPLY (x -> x.y)[1]", r#""COLUMNS"(x)"#] {
+        check_val_accept("SELECT $expr AS n FROM t", "clickhouse")
+    }
+}
+
+test "ClickHouse aliases distinguish quoted names from string values" {
+    for alias in [r#""ANY""#, "`ALL`", "“x”"] {
+        check_val_accept("SELECT x $alias FROM t $alias", "clickhouse")
+    }
+    for alias in ["'x'", "‘x’", "x'61'"] {
+        check_val_error("SELECT 1 AS $alias", "clickhouse", "an identifier after AS")
+        check_val_error("SELECT * FROM t AS $alias", "clickhouse", "an identifier after AS")
+    }
+}
+
+test "ClickHouse distinguishes tuple selectors from fractions across whitespace and comments" {
+    for expr in ["(.3)", "a + .3", "t .2", "t /* gap */ .3", "(x) .2", "a[1] .2", "x ._foo", "t.1 .2"] {
+        check_val_accept("SELECT $expr FROM t", "clickhouse")
+    }
+    for expr in [".3", "/* comment */ .3", "x BETWEEN .06 AND .123", "x AND .2", "x DIV .2"] {
+        assert (try parse_sql_with_dialect("SELECT $expr", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse parameter syntax leaves JSON selectors, system variables and conditionals intact" {
+    check_val_accept(r"SELECT x.@field, x.:UInt64, @@v, x.-@@v, x ? {n:UInt8} : 0 FROM t", "clickhouse")
+    for expr in ["@a", ":a", "?", "f(?)", "x IN :a", "(x) . ?", "x.-?", "x.+@a", "x.(:a)", "x ? ? : y", "~x"] {
+        assert (try parse_sql_with_dialect("SELECT $expr FROM t", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse operands distinguish patterns, labels and order collations" {
+    check_val_accept("SELECT x REGEXP 'abc', x NOT SIMILAR TO 'a' FROM t ORDER BY x DESC COLLATE 'en'", "clickhouse")
+    check_val_accept("SELECT x RLIKE, x MATCH, x COLLATE, x XOR, x MEMBER, x OVERLAPS, x OPERATOR FROM t", "clickhouse")
+    check_val_accept("SELECT x ~ y, x !~ y, x ~* y, x !~* y, f | g FROM t", "clickhouse")
+    for op in ["&", "^", "XOR", "OVERLAPS", "~~", "!~~*", "@>", "<@", "->>"] {
+        assert (try parse_sql_with_dialect("SELECT x $op y FROM t", "clickhouse")).is_err()
+    }
+    check_val_accept("SELECT a IN FROM t", "clickhouse")
+    for expr in ["x NOT REGEXP 'abc'", "x RLIKE 'abc'", "x MATCH 'abc'", "x COLLATE 'en'"] {
+        assert (try parse_sql_with_dialect("SELECT $expr", "clickhouse")).is_err()
+    }
+}
+
+test "Spark markers are a single question mark or a colon followed by an identifier" {
+    check_val_accept("SELECT ?, ?1x, ? AS v, : /* gap */ amount, : `a b`, :1x, :SELECT FROM t", "sparksql")
+    check_val_accept("SELECT f(: x, :x.y), q.IDENTIFIER(: fn)(: arg), IDENTIFIER(: name) FROM t", "sparksql")
+    check_val_accept(r"SELECT ${hivevar:cost} + ? FROM t", "sparksql")
+    for marker in ["1", " 1", "1e3", "'x'", "?", ""] {
+        check_val_error("SELECT :$marker", "sparksql", "a parameter name")
+    }
+    check_val_error("SELECT ?1", "sparksql", "end of statement, found: 1")
+    check_val_error("SELECT @x", "sparksql", "an expression, found: @")
+    for literal in [r"$1", r"$name", r"$$body$$", "N'text'"] {
+        check_val_error("SELECT $literal", "sparksql", "a Spark literal")
+    }
+    check_val_accept(r"SELECT ?1, :1, @x, $name, N'text'", "databricks")
+    check_val_accept(r"CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE PYTHON AS $$return x + 1$$", "sparksql")
+}
+
+test "Spark dot access requires an identifier even after a digit-leading name" {
+    check_val_accept("SELECT n.23x, a.1abc, n.0x3, n.`2`, n.23f_, n.2e3x FROM t", "sparksql")
+    check_val_accept("SELECT f(x).2foo, (a x, b y).1abc, t.arr[0].2id, n .23x FROM t", "sparksql")
+    check_val_accept("SELECT 1.2foo, 1.2.3x, .23f, 1.23f, 1.2e3, 1.2D", "sparksql")
+    check_val_accept("SELECT x.2x(1), 1._x, true.*, null.a.* FROM t", "sparksql")
+    check_val_accept("SELECT ALL.2, DISTINCT.2x FROM t", "sparksql")
+    check_val_accept("SELECT INT.2x, STRUCT.2x FROM t", "sparksql")
+    for expr in ["a.2", "0x3.2", "n.23f", "`k`.2", "n.2e3", "n.2BD", "INT.2", "STRUCT.2", "INT.2f", "STRUCT.2e3"] {
+        check_val_error("SELECT $expr", "sparksql", "end of statement, found: .")
+    }
+    for expr in ["a. 2", "n.'2'", "n.?", "n.2x.2y"] {
+        check_val_error("SELECT $expr", "sparksql", "a field name")
+    }
+    check_val_accept("SELECT n.23f, n.2, n.2id FROM t", "databricks")
+}

@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "AL leaves scalar VALUE inputs intact and recognizes explicit table aliases" {
+    let forced = r#"{"AL07":{"force_enable":true}}"#
+    for (dialect, word) in [("oracle", "VALUE"), ("oracle", "VALUES"), ("athena", "VALUES"), ("exasol", "VALUES")] {
+        for value in ["x", "\"x\""] {
+            let sql = "SELECT * FROM $word $value"
+            assert lint_test_findings(sql, dialect, "LINT_AL_001")?.is_empty()
+            assert lint_test_findings(sql, dialect, "LINT_AL_005")?.is_empty()
+            assert lint_test_findings(sql, dialect, "LINT_AL_007", forced)?.is_empty()
+        }
+    }
+    let table = "SELECT * FROM value AS x"
+    assert lint_test_findings(table, "oracle", "LINT_AL_005")?.len() == 1
+    assert lint_test_findings("SELECT * FROM value x", "postgres", "LINT_AL_005")?.len() == 1
+}
+
+test "AL visits grouped joins starting with inline rows" {
+    for dialect in ["postgres", "sqlite", "oracle"] {
+        let sql = "SELECT * FROM (VALUES (1) AS z(k) JOIN (SELECT k FROM q) x ON x.k=z.k)"
+        let tokens = lex(sql, dialect)
+        let .Some(factor) = al_factor(tokens, 3, tokens.len(), dialect) else { fail NotFound {} }
+        assert factor.kind == .Nested
+        let single = lex("(VALUES (1)) v", dialect)
+        let .Some(rows) = al_factor(single, 0, single.len(), dialect) else { fail NotFound {} }
+        assert rows.kind == .Values
+    }
+}
+
+test "AL treats empty MySQL VALUE calls as functions and retains row constructors" {
+    for dialect in ["mysql", "mariadb"] {
+        for word in ["VALUE", "VALUES"] {
+            let call = lex("$word() z", dialect)
+            assert al_rf_inline_values(call, 0, call.len(), dialect).is_none()
+            let .Some(source) = al_factor(call, 0, call.len(), dialect) else { fail NotFound {} }
+            assert source.kind == .Call && source.alias == .Some(3)
+            let rows = lex("$word ROW(1) z", dialect)
+            assert al_rf_inline_values(rows, 0, rows.len(), dialect) == .Some(5)
+        }
+    }
+}
+
+test "Spark inline rows recognize unreserved join words in the lint grammar" {
+    for dialect in ["sparksql", "databricks"] {
+        for word in ["LEFT", "RIGHT"] {
+            let t = lex("VALUES $word JOIN b ON 1=1", dialect)
+            assert al_rf_inline_values(t, 0, t.len(), dialect) == .Some(2)
+            assert al_rf_inline_values(t, 0, 2, dialect) == .Some(2)
+        }
+        let full = lex("VALUES FULL JOIN b ON 1=1", dialect)
+        assert al_rf_inline_values(full, 0, full.len(), dialect).is_none()
+        let db = lex("VALUES ROW", dialect)
+        assert al_rf_inline_values(db, 0, db.len(), dialect) == .Some(2)
+    }
+}
+
+test "AL05 preserves direct VALUES aliases in SQL Server and Fabric" {
+    for dialect in ["mssql", "fabric"] {
+        for word in ["VALUE", "VALUES"] {
+            let sql = "SELECT * FROM ($word (1)) v"
+            let t = lex(sql, dialect)
+            let .Some(source) = al_factor(t, 3, t.len(), dialect) else { fail NotFound {} }
+            assert source.kind == .Values && source.alias == .Some(t.len() - 1)
+            assert lint_test_findings(sql, dialect, "LINT_AL_005")?.is_empty()
+        }
+    }
+}

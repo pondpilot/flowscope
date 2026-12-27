@@ -1,0 +1,267 @@
+namespace flowscope
+
+priv fn val_oracle_variable(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    // SQLFluff also treats an assignment in a DECLARE section as a variable.
+    if p.lint_extensions && val_take(mut p, ":=") { return val_expr(mut p)? }
+    let _ = val_take(mut p, "CONSTANT")
+    val_oracle_pl_type(mut p)?
+    let _ = val_pair(mut p, "NOT", "NULL")
+    if val_take(mut p, ":=") || val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+}
+
+priv fn val_oracle_local_type(mut p: ValParser) fails { ValError } {
+    val_ident(mut p)?
+    val_need(mut p, "IS")?
+    if val_take(mut p, "RECORD") {
+        val_need(mut p, "(")?
+        val_oracle_variable(mut p)?
+        while val_take(mut p, ",") { val_oracle_variable(mut p)? }
+        val_need(mut p, ")")?
+    } else if val_pair(mut p, "REF", "CURSOR") {
+        if val_take(mut p, "RETURN") { val_oracle_pl_type(mut p)? }
+    } else {
+        let table = val_take(mut p, "TABLE")
+        if !table {
+            if !val_pair(mut p, "VARYING", "ARRAY") { val_need(mut p, "VARRAY")? }
+            val_need(mut p, "(")?
+            val_uint(mut p)?
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "OF")?
+        val_oracle_pl_type(mut p)?
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if table && val_pair(mut p, "INDEX", "BY") { val_oracle_pl_type(mut p)? }
+    }
+}
+
+priv fn val_oracle_local_routine(mut p: ValParser) fails { ValError } {
+    // A declaration does not execute the routine's cursor statements.
+    let ranges = std.mem.take(mut p.oracle_open_ranges)
+    defer { p.oracle_open_ranges = move ranges }
+    val_enter(mut p)?
+    let function = val_matches(p, "FUNCTION")
+    p.i += 1
+    val_oracle_routine_header(mut p, function)?
+    // A local signature may be a forward declaration. An external routine
+    // has a call specification in place of the usual declaration block.
+    if !(val_key(p) is ";" | "") {
+        if !val_take(mut p, "IS") { val_need(mut p, "AS")? }
+        if val_pair(mut p, "LANGUAGE", "JAVA") {
+            val_need(mut p, "NAME")?
+            val_comment_value(mut p)?
+        } else { val_oracle_block(mut p)? }
+    }
+    p.level -= 1
+}
+
+// Return false for a forward declaration. A definition leaves the
+// cursor at the first query token, which may still be incomplete in an editor.
+priv fn val_oracle_cursor_header(mut p: ValParser) -> bool fails { ValError } {
+    val_ident(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            val_ident(mut p)?
+            let _ = val_take(mut p, "IN")
+            val_oracle_pl_type(mut p)?
+            if val_take(mut p, ":=") || val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    let declared = val_take(mut p, "RETURN")
+    if declared { val_oracle_pl_type(mut p)? }
+    if declared && val_matches(p, ";") { return false }
+    val_need(mut p, "IS")?
+    true
+}
+
+priv fn val_oracle_declaration(mut p: ValParser) fails { ValError } {
+    let first = p.i
+    let query: Option<Span> = .None
+    if val_take(mut p, "TYPE") {
+        val_oracle_local_type(mut p)?
+    } else if val_take(mut p, "CURSOR") {
+        if val_oracle_cursor_header(mut p)? {
+            let start = p.i
+            val_query(mut p, .ReadOnly)?
+            query = .Some(Span { start, end: p.i })
+        }
+    } else if val_key(p) is "FUNCTION" | "PROCEDURE" {
+        val_oracle_local_routine(mut p)?
+    } else if val_take(mut p, "PRAGMA") {
+        val_ident(mut p)?
+        if val_matches(p, "(") { val_arguments(mut p)? }
+    } else {
+        val_oracle_variable(mut p)?
+    }
+    val_need(mut p, ";")?
+    if p.oracle_open_ranges.is_some() && !p.oracle_cursor_scopes.is_empty() && !p.t[first].word("PRAGMA") {
+        // A nearer variable or forward declaration also hides an outer cursor.
+        let name = if p.t[first].upper is "TYPE" | "CURSOR" | "FUNCTION" | "PROCEDURE" { first + 1 } else { first }
+        let depth = p.oracle_cursor_scopes.len() - 1
+        p.oracle_cursor_scopes[depth].insert(val_oracle_cursor_key(p.t[name]), move query)
+    }
+}
+
+// DECLARE introduces an anonymous block. Named routines begin the same
+// declaration section immediately after IS or AS, without DECLARE.
+priv fn val_oracle_block(mut p: ValParser) fails { ValError } {
+    let depth = p.oracle_cursor_scopes.len()
+    defer { p.oracle_cursor_scopes.truncate(depth) }
+    if val_take(mut p, "DECLARE") && p.oracle_open_ranges.is_some() { p.oracle_cursor_scopes.push(Map.new()) }
+    while p.i < p.t.len() && !val_matches(p, "BEGIN") { val_oracle_declaration(mut p)? }
+    val_need(mut p, "BEGIN")?
+    val_begin_block(mut p)?
+    if val_ident_at(p) && (val_next(p) is ";" | "") { val_ident(mut p)? }
+}
+
+// Collection indexing and procedure arguments have identical syntax until
+// the assignment operator. A bare procedure name is legal inside PL/SQL.
+priv fn val_oracle_call_or_assignment(mut p: ValParser) fails { ValError } {
+    let bind = val_take(mut p, ":")
+    let first = p.i
+    let called = false
+    loop {
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "identifier") }
+        p.i += 1
+        if val_matches(p, "(") {
+            val_arguments(mut p)?
+            called = true
+        }
+        if !val_take(mut p, ".") { break }
+    }
+    if val_take(mut p, ":=") { val_expr(mut p)? }
+    else if bind || (!called && (p.level == 1 || (p.i == first + 1 && completion_keyword(val_at(p.t, first))))) {
+        fail val_expected(p, ":=")
+    }
+}
+
+priv fn val_oracle_forall(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_ident(mut p)?
+    val_need(mut p, "IN")?
+    if val_pair(mut p, "INDICES", "OF") {
+        val_name(mut p)?
+        if val_take(mut p, "BETWEEN") {
+            val_subexpr(mut p, 10)?
+            val_need(mut p, "AND")?
+            val_expr(mut p)?
+        }
+    } else if val_pair(mut p, "VALUES", "OF") {
+        val_name(mut p)?
+    } else {
+        val_expr(mut p)?
+        val_need(mut p, "..")?
+        val_expr(mut p)?
+    }
+    let _ = val_pair(mut p, "SAVE", "EXCEPTIONS")
+    if !(val_key(p) is "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "EXECUTE") {
+        fail val_expected(p, "DML statement after FORALL")
+    }
+    val_statement(mut p)?
+}
+
+priv fn val_oracle_into(mut p: ValParser) fails { ValError } {
+    let _ = val_pair(mut p, "BULK", "COLLECT")
+    val_need(mut p, "INTO")?
+    loop {
+        let _ = val_take(mut p, ":")
+        val_name(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_oracle_dynamic_sql(mut p: ValParser) fails { ValError } {
+    val_expr(mut p)?
+    if val_key(p) is "INTO" | "BULK" { val_oracle_into(mut p)? }
+    if val_take(mut p, "USING") {
+        loop {
+            let _ = val_take(mut p, "IN")
+            let _ = val_take(mut p, "OUT")
+            val_expr(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "RETURNING") || val_take(mut p, "RETURN") { val_oracle_into(mut p)? }
+}
+
+priv fn val_oracle_cursor_key(token: Token) -> str {
+    if token.kind == "quoted" { unquote(token.text) } else { token.upper.clone() }
+}
+
+// A host cursor is one adjacent bind name and requires OPEN FOR.
+// A cursor declared in PL/SQL can instead have a qualified name.
+priv fn val_oracle_open_name(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, ":") { val_name(mut p)?; return false }
+    if p.i >= p.t.len() || p.t[p.i - 1].end != p.t[p.i].start ||
+        !(p.t[p.i].kind is "word" | "quoted") || val_kind(p, "word") && p.t[p.i].text.contains("@") {
+        fail val_expected(p, "a host cursor variable")
+    }
+    p.i += 1
+    true
+}
+
+// A package cursor cannot refer to a local declaration with the same
+// final component. Dynamic OPEN FOR expressions remain opaque.
+priv fn val_oracle_open(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let cursor = p.i
+    let host = val_oracle_open_name(mut p)?
+    if host && !val_matches(p, "FOR") { fail val_expected(p, "FOR") }
+    let local = !host && p.i == cursor + 1
+    let query: Option<Span> = .None
+    if val_matches(p, "(") { val_arguments(mut p)? }
+    else if val_take(mut p, "FOR") {
+        if !val_query_start(p) { val_oracle_dynamic_sql(mut p)?; return }
+        let start = p.i
+        val_query(mut p, .ReadOnly)?
+        query = .Some(Span { start, end: p.i })
+    }
+    if p.oracle_open_ranges.is_none() { return }
+    if query.is_none() && local {
+        let key = val_oracle_cursor_key(p.t[cursor])
+        let depth = p.oracle_cursor_scopes.len()
+        while depth > 0 {
+            depth -= 1
+            if p.oracle_cursor_scopes[depth].lookup(key) is .Some(declared) {
+                query = declared
+                break
+            }
+        }
+    }
+    if query is .Some(source) && std.mem.take(mut p.oracle_open_ranges) is .Some(ranges) {
+        ranges.push((source, p.oracle_conditional))
+        p.oracle_open_ranges = .Some(move ranges)
+    }
+}
+
+// Only statement containers can execute a nested OPEN. In particular,
+// the contents of CREATE PROCEDURE and CREATE TRIGGER are definitions.
+priv fn val_oracle_open_head(head: view str) -> bool {
+    head is "OPEN" | "DECLARE" | "BEGIN" | "CASE" | "IF" | "FOR" | "WHILE" | "LOOP"
+}
+
+priv fn val_oracle_open_statement(mut p: ValParser, conditional: bool) fails { ValError } {
+    if !val_oracle_open_head(val_key(p)) {
+        let ranges = std.mem.take(mut p.oracle_open_ranges)
+        val_statement(mut p)?
+        p.oracle_open_ranges = move ranges
+        return
+    }
+    let outer = p.oracle_conditional
+    p.oracle_conditional = outer || conditional
+    val_statement(mut p)?
+    p.oracle_conditional = outer
+}
+
+// Recover query ranges only from a complete, validated anonymous block
+// or standalone OPEN. The boolean describes the enclosing control flow.
+priv fn val_oracle_opens(t: [Token]) -> Vec<(Span, bool)> {
+    if !val_oracle_open_head(val_at(t, 0)) || !(t.any { token => token.word("OPEN") }) { return [] }
+    let p = ValParser { t, sql: "", dialect: "oracle", oracle_open_ranges: .Some([]) }
+    if (try val_statement(mut p)).is_err() { return [] }
+    let _ = val_take(mut p, ";")
+    if p.i != t.len() { return [] }
+    std.mem.take(mut p.oracle_open_ranges) ?? []
+}

@@ -1,0 +1,119 @@
+namespace flowscope
+
+// Trino's row expansion ends in .* AS (names). The validator has
+// already consumed the alias list as part of this wildcard projection.
+priv fn projection_row_dot(t: Vec<Token>, item: ProjectionItem, dialect: str) -> Option<u64> {
+    if dialect_family(dialect) != "trino" || item.end < item.start + 7 ||
+        t[item.end - 1].text != ")" { return .None }
+    for i in item.start + 1..item.end - 5 {
+        if t[i].depth == t[item.start].depth && t[i].text == "." && t[i + 1].text == "*" &&
+            t[i + 2].word("AS") && t[i + 3].text == "(" && matching_paren(t, i + 3) == item.end - 1 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ROW(a, b) and (a, b) expose their fields by position. Extra grouping
+// parentheses do not turn a scalar subquery into a tuple of SELECT items.
+priv fn projection_row_fields(t: Vec<Token>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let a = start
+    let b = end
+    while a + 2 < b {
+        let row = t[a].word("ROW")
+        if row { a += 1 }
+        if t[a].text != "(" || matching_paren(t, a) != b - 1 { break }
+        a += 1
+        b -= 1
+        if !row && (t[a].upper is "SELECT" | "WITH" | "TABLE" | "VALUES") { break }
+        let fields = dml_list(t, a, b)
+        if row || fields.len() > 1 { return fields }
+    }
+    []
+}
+
+// A table qualifier names the whole row. Only a declared schema or a
+// complete subquery projection gives its field order.
+priv fn projection_table_fields(ctx: Context, relation: Relation) -> Vec<ColumnSchema> {
+    let fields: Vec<ColumnSchema> = []
+    if relation.exposed is .Some(exposed) {
+        for column in exposed { fields.push(ColumnSchema { name: column.name.clone(), data_type: column.data_type.clone() }) }
+    } else if relation.kind == "cte" {
+        if !(ctx.wildcards.any { star => star.target_id == relation.id }) {
+            for c in relation.columns { fields.push(ColumnSchema { name: c.name.clone(), data_type: c.data_type.clone() }) }
+        }
+    } else if (schema_is_imported(ctx.reg, relation.canonical) || schema_is_ddl_seeded(ctx.reg, relation.canonical)) &&
+        schema_lookup(ctx.reg, relation.canonical) is .Some(table) {
+        fields = move table.columns
+    }
+    fields
+}
+
+// Without known fields retain the alias list with one approximate row
+// dependency per output.
+priv fn projection_table_row(mut ctx: Context, t: Vec<Token>, relation: Relation, names: Vec<str>,
+                             target: Option<str>, selected: Set<str>) -> Vec<OutputColumn> {
+    let columns: Vec<OutputColumn> = []
+    let fields = projection_table_fields(ctx, relation)
+    let known = fields.len() == names.len()
+    if !known { wildcard_unknown(mut ctx, t, relation, .None) }
+    for i in 0..names.len() {
+        let name = normalize_identifier(ctx.reg, names[i])
+        if !selected.is_empty() && !selected.contains(name) { continue }
+        if known {
+            let refs: Vec<ColumnRef> = [rel_column_ref(relation, fields[i].name)]
+            let data_type = fields[i].data_type.clone().map { move ty => normalize_schema_type(ty) }
+            if add_output(mut ctx, target, name, refs, .None, data_type, .None, false) is .Some(column) {
+                columns.push(move column)
+            }
+        } else {
+            let node_id = column_output_node(mut ctx, target, name, .None, .None, .None)
+            column_flow(mut ctx, relation.id, node_id, .None, true)
+            columns.push(OutputColumn { name, node_id })
+        }
+    }
+    columns
+}
+
+priv fn projection_row(mut ctx: Context, t: Vec<Token>, item: ProjectionItem, dot: u64,
+                       groups: Set<str>, target: Option<str>, selected: Set<str>) -> Vec<OutputColumn> {
+    let columns: Vec<OutputColumn> = []
+    let fields = projection_row_fields(t, item.start, dot)
+    let aliases = dml_list(t, dot + 4, item.end - 1)
+    if !fields.is_empty() && fields.len() == aliases.len() {
+        for i in 0..fields.len() {
+            let (start, end) = fields[i]
+            let field = ProjectionItem { start, end, alias: .Some(aliases[i].0) }
+            let local: Map<str, Vec<ColumnRef>> = Map.new()
+            if projection_column(mut ctx, t, field, i, target, groups, mut local, false, selected) is .Some(col) {
+                columns.push(move col)
+            }
+        }
+        return columns
+    }
+    let names = rel_alias_columns(t, dot + 3, item.end, ctx.reg.dialect)
+    if qualified_end(t, item.start) == dot &&
+        wildcard_qualifier(t, item.start, dot + 2, ctx.reg.dialect) is .Some(q) &&
+        column_qualified(ctx, q) is .Bound(owner) && owner.position.is_some() &&
+        column_bound_relation(ctx, owner) is .Some(relation) {
+        let input = relation.to_owned()
+        return projection_table_row(mut ctx, t, input, names, target, selected)
+    }
+    // A row-valued expression can depend on its receiver, subscripts,
+    // or nested queries. Resolve them once and never treat the labels as
+    // source columns or copy the type of the entire row to each field.
+    let sources = rel_expansion_sources(mut ctx, t, item.start, dot, false)
+    if names.len() > 65536 / (1 + sources.len()) {
+        rel_best_effort_issue(mut ctx, "Row expansion")
+        return columns
+    }
+    let expression: Option<str> = .Some(format_sql(t, item.start, dot, ctx.reg.dialect))
+    let aggregation = detect_aggregation(t, item.start, dot, ctx.reg.dialect)
+    for name in names {
+        if !selected.is_empty() && !selected.contains(normalize_identifier(ctx.reg, name)) { continue }
+        if add_output(mut ctx, target, name, sources, expression, .None, aggregation, false) is .Some(col) {
+            columns.push(move col)
+        }
+    }
+    columns
+}

@@ -1,0 +1,158 @@
+namespace flowscope
+
+// The SET grammar recognizes scalar literals, their parenthesized lists
+// and a few bare functions. An arbitrary expression is still raw text.
+priv fn lt_spark_literal(t: [Token], dialect: str) -> bool {
+    if t.len() == 1 && (t[0].upper is "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_USER") { return true }
+    let p = ValParser { t, i: 0, sql: "", dialect }
+    let list = val_take(mut p, "(")
+    loop {
+        if (val_key(p) is "-" | "+") && p.i + 1 < t.len() && t[p.i + 1].kind == "number" { p.i += 1 }
+        if !val_take_value(mut p) { return false }
+        if !list || !val_take(mut p, ",") { break }
+    }
+    (!list || val_take(mut p, ")")) && p.i == t.len()
+}
+
+// Unparsed punctuation has lexical segment names, even where a SQL
+// expression would have a comparison or arithmetic operator instead.
+priv fn lt_spark_raw_name(token: Token) -> Option<str> {
+    match token.text {
+        "/" => .Some("divide"),
+        "-" => .Some("minus"),
+        "+" => .Some("plus"),
+        "*" => .Some("star"),
+        "%" => .Some("percent"),
+        "=" => .Some("equals"),
+        ">" => .Some("greater than"),
+        "<" => .Some("less than"),
+        ":" => .Some("colon"),
+        "," => .Some("comma"),
+        "." => .Some("dot"),
+        "?" => .Some("question"),
+        "~" => .Some("like operator"),
+        "!" => .Some("not"),
+        "|" => .Some("vertical bar"),
+        "&" => .Some("ampersand"),
+        "^" => .Some("caret"),
+        _ if token.kind == "word" => .Some("word"),
+        _ if token.kind == "quoted" => .Some("back quote"),
+        _ => .None,
+    }
+}
+
+priv fn lt_spark_raw_space(a: Token, b: Token) -> LtSpace {
+    if a.text == "." || b.text == "." { return .Join }
+    if (a.text is "(" | "[") || (b.text is ")" | "]" | "," | ":") { return .Tight }
+    if a.text == "@" && b.ident() && a.end == b.start { return .Tight }
+    .Single
+}
+
+priv fn lt_spark_name(text: str, path: bool) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(path && (c is '-' | '_')) { return false }
+    }
+    !text.is_empty()
+}
+
+// A Spark file literal starts with a scheme and at least two path
+// separators. It ends in a lowercase extension or a query/port suffix.
+// A URI with no such suffix still has ordinary lexical diagnostics.
+priv fn lt_spark_file(t: [Token], first: u64, end: u64) -> (u64, u64) {
+    if first + 3 >= end { return (0, 0) }
+    for start in first..end - 3 {
+        if t[start + 1].text != ":" || t[start].end != t[start + 1].start ||
+            !lt_spark_name(t[start].text, false) { continue }
+        let separators: u64 = 0
+        let query = false
+        let suffix: u64 = 0
+        let valid: u64 = 0
+        for i in start + 2..end {
+            if t[i - 1].end != t[i].start { break }
+            let part = t[i].text
+            if part is "/" | "\\" {
+                if query { break }
+                separators += 1
+                suffix = 0
+            } else if part is ":" | "?" | "=" | "&" {
+                if separators < 2 { break }
+                query = true
+            } else if part == "." { suffix = 1 }
+            else {
+                if !lt_spark_name(part, true) { break }
+                if suffix > 0 {
+                    suffix = 2
+                    for c in part.chars() {
+                        if c < 'a' || c > 'z' { suffix = 0; break }
+                    }
+                }
+            }
+            if separators >= 2 && (query || suffix == 2) { valid = i + 1 }
+        }
+        if valid != 0 { return (start, valid) }
+    }
+    (0, 0)
+}
+
+// A terminal path glob can look like an unfinished block comment.
+// Rescan only its suffix, once, without ever reaching a later statement.
+priv fn lt_spark_parts(text: str) -> Vec<Token> {
+    let parts = lex_with_comments(text, "databricks")
+    if parts.is_empty() { return parts }
+    let last = parts[parts.len() - 1]
+    if last.kind == "comment" && last.unterminated("databricks") &&
+        (last.text.len() == 2 || !lex_ascii_space(last.text.byte(2))) {
+        let offset = last.start + 1
+        let depth = last.depth
+        let _ = parts.try_pop()
+        parts.push(Token { kind: "operator", text: "/", upper: "/", start: offset - 1, end: offset, depth })
+        let tail = lex_with_comments(text[offset..], "databricks")
+        for part in mut tail {
+            part.start += offset
+            part.end += offset
+            part.depth += depth
+        }
+        parts.append_move(move tail)
+    }
+    move parts
+}
+
+// Spark consumes a standalone SET value as raw text, even if it looks
+// like a function call or a tuple. SQLFluff still diagnoses the inner
+// spacing. Expose those pieces only to LT01, in original byte positions.
+priv fn lt_spark_spacing(doc: LintInput, mut issues: Vec<Issue>) {
+    let source = doc.clone()
+    let raw: Vec<Span> = []
+    for token in move std.mem.take(mut source.tokens) {
+        if token.kind == "config_value" {
+            raw.push(token.span())
+            if !lt_template(token.text) {
+                // Use the shared expression dialect so a leading SET in
+                // the payload cannot open a second configuration value.
+                let parts = lt_spark_parts(token.text)
+                let valid = !lex_failed(parts, "databricks")
+                parts.retain { part => part.kind != "comment" }
+                if valid && !parts.is_empty() && !(parts.any { part => part.kind == "batch" }) {
+                    for part in mut parts {
+                        part.start += token.start
+                        part.end += token.start
+                    }
+                    source.tokens.append_move(move parts)
+                    continue
+                }
+            }
+        }
+        source.tokens.push(move token)
+    }
+    let first = issues.len()
+    lt_spacing_document(source, lt_statements(source), mut issues)
+    // Withhold the whole patch if any dependent edit would rewrite a
+    // value. Spacing around '=' and before the terminator remains safe.
+    for i in first..issues.len() {
+        if issues[i].autofix is .Some(fix) && (fix.edits.any { edit =>
+            let at = raw.view_of().partition_point { span => span.end <= edit.span.start }
+            at < raw.len() && raw[at].start < edit.span.end
+        }) { issues[i].autofix = .None }
+    }
+}

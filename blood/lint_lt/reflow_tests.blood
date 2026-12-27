@@ -1,0 +1,630 @@
+namespace flowscope
+
+priv fn lt_check_reflow(sql: str, fixed: str, dialect: str, config: std.json.Value, code: str) {
+    let issues = lt_test_rule(sql, dialect, config, code)
+    assert !issues.is_empty()
+    assert lt_fixed(sql, issues) == fixed
+    assert lt_test_rule(fixed, dialect, config, code).is_empty()
+}
+
+test "LT03 positions comparison, assignment and arithmetic operators independently" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"binary_operator":{"line_position":"trailing:strict"},"assignment_operator":{"line_position":"leading:attached"}}}}}"#)?
+    lt_check_reflow("SELECT x + y FROM t WHERE x\n    = 1",
+        "SELECT x +\ny FROM t WHERE x\n    = 1", "ansi", config, "LINT_LT_003")
+    lt_check_reflow("total\n  :=\n  value", "total\n  := value", "oracle", config, "LINT_LT_003")
+    assert lt_test_rule("SELECT -4, t.*\nFROM t", "ansi", config, "LINT_LT_003").is_empty()
+    assert lt_test_rule("SELECT 2\n||\n'λ'", "ansi", .Null, "LINT_LT_003").is_empty()
+}
+
+test "LT03 preserves whitespace inside compound operators and avoids template moves" {
+    lt_check_reflow("SELECT a MULTISET  UNION ALL\n    b FROM t",
+        "SELECT a\n    MULTISET  UNION ALL b FROM t", "oracle", .Null, "LINT_LT_003")
+    lt_check_reflow("FROM t /* note */ |> WHERE ok\r\n|>\r\nSELECT id",
+        "FROM t /* note */\r\n|> WHERE ok\r\n|> SELECT id", "bigquery", .Null, "LINT_LT_003")
+    let sql = "SELECT id FROM t WHERE id =\n    {{ lookup() }}"
+    let issues = lt_test_rule(sql, "ansi", .Null, "LINT_LT_003")
+    assert !issues.is_empty() && lt_fixed(sql, issues) == sql
+}
+
+test "LT04 preserves blank separators and does not hoist a comma across a template loop" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout.commas":{"line_position":"leading:align-following"}}}"#)?
+    lt_check_reflow("SELECT x,\r\n\r\n  y", "SELECT x\r\n\r\n  , y", "ansi", config, "LINT_LT_004")
+    let sql = "SELECT id\n{% for x in columns %}\n    , {{ x }}\n{% endfor %}\nFROM t"
+    assert lt_fixed(sql, lt_test_rule(sql, "ansi", .Null, "LINT_LT_004")) == sql
+}
+
+test "LT05 wraps lists and boolean groups without splitting operands" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":20},"indentation":{"list_wrapping":"fill"}}}"#)?
+    lt_check_reflow("SELECT x\nFROM t\nGROUP BY alpha, beta, gamma, delta",
+        "SELECT x\nFROM t\nGROUP BY\n    alpha, beta,\n    gamma, delta", "ansi", config, "LINT_LT_005")
+    lt_check_reflow("SELECT x\nFROM t\nWHERE a = 1 AND b = 2 OR c = 3",
+        "SELECT x\nFROM t\nWHERE\n    a = 1 AND b = 2\n    OR c = 3", "ansi", config, "LINT_LT_005")
+}
+
+test "LT05 protects literal contents, noqa directives and template internals" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"max_line_length":22}}}"#)?
+    for sql in [
+        "SELECT\n    'left FROM table WHERE x, y'\nFROM foo",
+        "SELECT foo FROM t -- noqa: LT01",
+        "SELECT a FROM t -- text{% if flag %} note{% endif %}",
+        "SELECT\n    {{ render(['a', 'bb', 'cc', 'dd']) }}",
+        "SELECT\n    /* x\n    a, b FROM something WHERE y\n    */ 1"
+    ] {
+        let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_005")
+        assert !issues.is_empty()
+        assert lt_fixed(sql, issues) == sql
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+    let literal = "'x, y FROM t WHERE id = 1 '".repeat(25)
+    let sql = "SELECT\n    $literal"
+    assert lt_fixed(sql, lt_test_rule(sql, "ansi", cfg, "LINT_LT_005")) == sql
+}
+
+test "LT08 and LT11 preserve comment attachment and nested query indentation" {
+    lt_check_reflow("WITH a AS (SELECT 1) /* note */\nSELECT * FROM a",
+        "WITH a AS (SELECT 1) /* note */\n\nSELECT * FROM a", "ansi", .Null, "LINT_LT_008")
+    lt_check_reflow("SELECT * FROM (\n  SELECT 1 INTERSECT DISTINCT SELECT 2\n) q",
+        "SELECT * FROM (\n  SELECT 1\n  INTERSECT DISTINCT\n  SELECT 2\n) q", "bigquery", .Null, "LINT_LT_011")
+    assert lt_test_rule("SELECT * EXCEPT (id) FROM t", "bigquery", .Null, "LINT_LT_011").is_empty()
+}
+
+test "LT09 changes only missing breaks when indentation is disabled" {
+    let config = std.json.Value.parse(r#"{"disabledRules":["LT02"],"ruleConfigs":{"LT09":{"single_target_policy":"new_line"}}}"#)?
+    lt_check_reflow("SELECT DISTINCT x\nFROM t", "SELECT DISTINCT\nx\nFROM t", "ansi", config, "LINT_LT_009")
+    lt_check_reflow("SELECT a, b,\n  c FROM t", "SELECT\na,\nb,\n  c\nFROM t", "ansi", config, "LINT_LT_009")
+    lt_check_reflow("SELECT TOP 5\n    id -- note\nFROM t", "SELECT TOP 5 id\n    -- note\nFROM t",
+        "snowflake", .Null, "LINT_LT_009")
+    let comment = "SELECT ALL -- header\n    id\nFROM t"
+    let issues = lt_test_rule(comment, "ansi", .Null, "LINT_LT_009")
+    assert !issues.is_empty() && lt_fixed(comment, issues) == comment
+}
+
+test "LT10 retains the break before a target when moving a modifier" {
+    lt_check_reflow("SELECT\n  DISTINCT x,\n  y FROM t", "SELECT DISTINCT\n  x,\n  y FROM t",
+        "ansi", .Null, "LINT_LT_010")
+}
+
+test "LT15 counts blank lines outside comments and caps the minimum at the maximum" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout.newlines":{"minimum_empty_lines_between_statements":5,"maximum_empty_lines_between_statements":2}}}"#)?
+    lt_check_reflow("SELECT 'é'; SELECT 2;", "SELECT 'é';\n\n\nSELECT 2;", "ansi", config, "LINT_LT_015")
+    lt_check_reflow("SELECT 1;\r\n/* x\r\n\r\ny */\r\nSELECT 2;",
+        "SELECT 1;\r\n/* x\r\n\r\ny */\r\n\r\n\r\nSELECT 2;", "ansi", config, "LINT_LT_015")
+    assert lt_test_rule("SELECT 1;\n  \n-- a\n\nSELECT 2;", "ansi", config, "LINT_LT_015").is_empty()
+    assert lt_test_rule("SELECT 1;\nGO\nSELECT 2;", "mssql", config, "LINT_LT_015").is_empty()
+    assert lt_test_rule("SELECT 1;\n/\nSELECT 2;", "oracle", config, "LINT_LT_015").is_empty()
+    assert lt_test_rule("SELECT 1;\nSELECT 2;", "ansi", .Null, "LINT_LT_015").is_empty()
+}
+
+test "LT15 separates CTE boundaries and batch limits from statement contents" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT15":{"maximum_empty_lines_inside_statements":0,"maximum_empty_lines_between_batches":1}}}"#)?
+    lt_check_reflow("WITH a AS (SELECT 1\n\nFROM t)\n\nSELECT * FROM a",
+        "WITH a AS (SELECT 1\nFROM t)\n\nSELECT * FROM a", "ansi", config, "LINT_LT_015")
+    lt_check_reflow("SELECT 1;\nGO\n\n\nSELECT 2;", "SELECT 1;\nGO\n\nSELECT 2;", "mssql", config, "LINT_LT_015")
+}
+
+test "LT01 scopes alias alignment to a query and measures the normalized expression" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_expression":{"spacing_before":"align","align_within":"select_clause","align_scope":"bracketed"}}}}}"#)?
+    lt_check_reflow("SELECT\n    \"α\"   first_value,\n    (a +   b) AS total\nFROM t   AS names",
+        "SELECT\n    \"α\"     first_value,\n    (a + b) AS total\nFROM t AS names", "ansi", cfg, "LINT_LT_001")
+    lt_check_reflow("SELECT\n    a AS x,\n    (SELECT b AS y) AS z",
+        "SELECT\n    a               AS x,\n    (SELECT b AS y) AS z", "ansi", cfg, "LINT_LT_001")
+    for sql in [
+        "SELECT a AS x, long_name AS y FROM t",
+        "SELECT\n    cast(a AS integer),\n    ' AS ' AS literal\nFROM t",
+        "SELECT\n    a AS x,\n    -- some really long comment AS note\n    b AS y\nFROM t"
+    ] { assert lt_test_rule(sql, "ansi", cfg, "LINT_LT_001").is_empty() }
+}
+
+test "LT01 aligns tab stops and leaves template expressions intact" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indent_unit":"tab","tab_space_size":2},"layout.keyword_newline":{"alias_expression":{"spacing_before":"align","align_within":"select_clause"}}}}"#)?
+    lt_check_reflow("SELECT\n\ta AS x,\n\tlong AS y", "SELECT\n\ta\t\t\tAS x,\n\tlong\tAS y",
+        "ansi", cfg, "LINT_LT_001")
+    let templated = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_expression":{"spacing_before":"align:alias_expression:select_clause:bracketed:templated"}}}}}"#)?
+    lt_check_reflow("SELECT\n    {{ 'abc' }} AS value,\n    x AS code",
+        "SELECT\n    {{ 'abc' }} AS value,\n    x   AS code", "ansi", templated, "LINT_LT_001")
+}
+
+test "LT01 computes successive constraint columns and respects alias operator scope" {
+    let table = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"data_type":{"spacing_before":"align","align_within":"create_table_statement"},"column_constraint_segment":{"spacing_before":"align","align_within":"create_table_statement"}}}}}"#)?
+    lt_check_reflow("CREATE TABLE ids (\n    k INT NOT NULL PRIMARY KEY,\n    name VARCHAR(25) NOT NULL UNIQUE\n)",
+        "CREATE TABLE ids (\n    k    INT         NOT NULL PRIMARY KEY,\n    name VARCHAR(25) NOT NULL UNIQUE\n)",
+        "ansi", table, "LINT_LT_001")
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_operator":{"spacing_before":"align","align_within":"select_clause"}}}}}"#)?
+    lt_check_reflow("SELECT\n    a = x,\n    long = y,\n    b really_long_alias\nFROM t\nWHERE x = 2",
+        "SELECT\n    a    = x,\n    long = y,\n    b really_long_alias\nFROM t\nWHERE x = 2",
+        "mssql", cfg, "LINT_LT_001")
+}
+
+test "LT01 keeps repeated prefix operators distinct and preserves dialect punctuation" {
+    lt_check_reflow("SELECT 1 * - - 5, 8 | ~ ~ 2", "SELECT 1 * - -5, 8 | ~ ~2", "postgres", .Null, "LINT_LT_001")
+    lt_check_reflow("CREATE TABLE t (id int [], words text[][])", "CREATE TABLE t (id int[], words text[][])",
+        "postgres", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT seq.NEXTVAL INTO:NEW.id FROM DUAL", "SELECT seq.NEXTVAL INTO :NEW.id FROM DUAL",
+        "oracle", .Null, "LINT_LT_001")
+    assert lt_test_rule("SELECT &column FROM &table_name", "oracle", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("SELECT * FROM (VALUES (1)) AS t\r\n(a)", "mssql", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("SELECT [1, 2, 3] AS values_list", "duckdb", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT05 leaves COMMENT literals intact even when the column name already overflows" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"ignore_comment_clauses":true,"max_line_length":24}}}"#)?
+    let sql = "CREATE TABLE data (\n    excessively_long_field_name BOOLEAN COMMENT 'a, b, FROM table, WHERE x AND y',\n    i INT\n)"
+    let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_005")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    assert lt_fixed(sql, issues) == sql
+}
+
+test "LT01 checks ordinary statements once and preserves the correct statement index" {
+    for dialect in ["generic", "ansi", "postgres"] {
+        let sql = "SELECT  1; SELECT  2; SELECT  3;"
+        let gaps = lt_test_rule(sql, dialect, .Null, "LINT_LT_001")
+        assert gaps.len() == 3
+        for i in 0..gaps.len() {
+            assert gaps[i].statement_index == .Some(i)
+            assert gaps[i].span == .Some(Span { start: 6 + i * 11, end: 8 + i * 11 })
+        }
+        assert lt_fixed(sql, gaps) == "SELECT 1; SELECT 2; SELECT 3;"
+    }
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_expression":{"spacing_before":"align","align_within":"select_clause"}}}}}"#)?
+    lt_check_reflow("SELECT 1;  \r\nSELECT\n    a AS x,\n    long_name AS y\nFROM t",
+        "SELECT 1;\r\nSELECT\n    a         AS x,\n    long_name AS y\nFROM t", "ansi", config, "LINT_LT_001")
+    lt_check_reflow("SELECT 1;SELECT 2;", "SELECT 1; SELECT 2;", "ansi", .Null, "LINT_LT_001")
+}
+
+test "LT01 distinguishes multiplication from stars and preserves quoted template delimiters" {
+    lt_check_reflow("SELECT a*b, x/(- 2), count(*), t.* FROM t", "SELECT a * b, x / (-2), count(*), t.* FROM t",
+        "ansi", .Null, "LINT_LT_001")
+    let templated = "SELECT {{ f('}}',  \n    'x',  {'a': 1}) }} AS id,  n"
+    lt_check_reflow(templated, "SELECT {{ f('}}',  \n    'x',  {'a': 1}) }} AS id, n", "ansi", .Null, "LINT_LT_001")
+    let tags = lt_template_spans(templated, 0, templated.len())
+    assert tags.len() == 1 && tags[0].end == templated.find(" AS id")?
+}
+
+test "LT04 groups each comma move on the source line that owns it" {
+    let sql = "SELECT a\n, b\n, c FROM t"
+    let issues = lt_test_rule(sql, "ansi", .Null, "LINT_LT_004")
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 9, end: 10 })
+    assert issues[1].span == .Some(Span { start: 13, end: 14 })
+    assert lt_fixed(sql, issues) == "SELECT a,\nb,\nc FROM t"
+    assert lt_test_rule("SELECT a ,b FROM t", "ansi", .Null, "LINT_LT_004").is_empty()
+}
+
+test "LT05 keeps fixes line-local and excludes Jinja macro definitions" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"max_line_length":18}}}"#)?
+    let sql = "SELECT value FROM source;\nSELECT total FROM details;"
+    let issues = lt_test_rule(sql, "ansi", config, "LINT_LT_005")
+    assert issues.len() == 2
+    assert lt_fixed(sql, issues.slice(1, 2)) == "SELECT value FROM source;\nSELECT total\nFROM details;"
+    let macro = "{% macro f() %}\nSELECT value FROM source WHERE flag = TRUE\n{% endmacro %}\nSELECT 1"
+    assert lt_test_rule(macro, "ansi", config, "LINT_LT_005").is_empty()
+}
+
+test "LT06 reports each function gap and preserves comments within a call" {
+    let sql = "SELECT f /* keep */ (1), g (2)"
+    let issues = lt_test_rule(sql, "ansi", .Null, "LINT_LT_006")
+    assert issues.len() == 2 && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: 8, end: 9 })
+    assert issues[1].span == .Some(Span { start: 26, end: 27 })
+    assert issues[1].autofix is .Some(patch) && patch.edits[0].span == Span { start: 26, end: 27 }
+    assert lt_fixed(sql, issues) == "SELECT f /* keep */ (1), g(2)"
+    lt_check_reflow("SELECT f (x), g (y)", "SELECT f(x), g(y)", "ansi", .Null, "LINT_LT_006")
+}
+
+test "LT07 to LT12 preserve CRLF around comments, CTEs and set operators" {
+    lt_check_reflow("WITH q AS (\r\n    SELECT 1) SELECT * FROM q",
+        "WITH q AS (\r\n    SELECT 1\r\n) SELECT * FROM q", "ansi", .Null, "LINT_LT_007")
+    lt_check_reflow("WITH q AS (SELECT 1)\r\nSELECT * FROM q",
+        "WITH q AS (SELECT 1)\r\n\r\nSELECT * FROM q", "ansi", .Null, "LINT_LT_008")
+    let pg = "WITH RECURSIVE q (n) AS (\n    VALUES (1)\n)\nCYCLE n SET seen USING path\nSELECT * FROM q"
+    assert lt_test_rule(pg, "postgres", .Null, "LINT_LT_008").is_empty()
+    lt_check_reflow("SELECT\r\n    -- note\r\n    DISTINCT x FROM t",
+        "SELECT DISTINCT\r\n    -- note\r\n    x FROM t", "ansi", .Null, "LINT_LT_010")
+    lt_check_reflow("SELECT 1 UNION ALL\r\nSELECT 2 INTERSECT SELECT 3",
+        "SELECT 1\r\nUNION ALL\r\nSELECT 2\r\nINTERSECT\r\nSELECT 3", "ansi", .Null, "LINT_LT_011")
+    lt_check_reflow("SELECT 1\r\nFROM t\r\n\r\n", "SELECT 1\r\nFROM t\r\n", "ansi", .Null, "LINT_LT_012")
+}
+
+test "LT14 defaults to leading WHERE, GROUP BY, HAVING and ORDER BY across query scopes" {
+    lt_check_reflow("SELECT id FROM t WHERE id > 0 GROUP BY id HAVING id > 2 ORDER BY id LIMIT 5",
+        "SELECT id FROM t\nWHERE id > 0\nGROUP BY id\nHAVING id > 2\nORDER BY id LIMIT 5", "ansi", .Null, "LINT_LT_014")
+    lt_check_reflow("SELECT * FROM (SELECT id FROM t WHERE x ORDER BY id) q WHERE y",
+        "SELECT * FROM (SELECT id FROM t\nWHERE x\nORDER BY id) q\nWHERE y", "ansi", .Null, "LINT_LT_014")
+    for sql in [
+        "SELECT sum(x) FILTER (WHERE x > 0) FROM t",
+        "SELECT sum(x) OVER (PARTITION BY x ORDER BY y) FROM t",
+        "SELECT string_agg(x ORDER BY y) FROM t",
+        "SELECT x FROM t -- note\r\nWHERE x"
+    ] { assert lt_test_rule(sql, "ansi", .Null, "LINT_LT_014").is_empty() }
+    assert lt_test_rule("FROM t\n|> WHERE x\n|> ORDER BY k", "bigquery", .Null, "LINT_LT_014").is_empty()
+}
+
+test "LT03 and LT14 distinguish generated whitespace from literal source breaks" {
+    let jinja = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    let layout = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"join_clause":{"keyword_line_position":"alone"}}}}}"#)?
+    for (raw, expected) in [
+        ("SELECT x = {{ '\\n 1' }}", 0u64),
+        ("SELECT x =\n    {{ '\\n 1' }}", 1u64),
+        ("SELECT * FROM t\n{{ 'LEFT\\n' }} JOIN u ON t.x = u.x", 0u64),
+    ] {
+        let map = TemplateSourceMap { track: true }
+        let errors: Vec<Issue> = []
+        let sql = tmpl_render(raw, jinja, mut errors, mut map)
+        assert errors.is_empty()
+        let doc = LintInput { sql: sql.clone(), dialect: "ansi", tokens: lex(sql, "ansi"), config: layout.clone(),
+            spans: statement_spans(sql, "ansi"), is_templated: true, source_map: map }
+        let findings: Vec<Issue> = []
+        lint_lt(doc, mut findings)
+        findings.retain { issue => issue.code is "LINT_LT_003" | "LINT_LT_014" }
+        assert findings.len() == expected
+        for issue in findings { assert issue.autofix.is_none() }
+    }
+}
+
+test "LT15 handles T-SQL batch counts and only removes excess literal newlines" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"LT15":{"maximum_empty_lines_between_batches":0,"minimum_empty_lines_between_statements":2}}}"#)?
+    lt_check_reflow("SELECT 1;\nGO 3 -- repeat\n\n\nSELECT 2;", "SELECT 1;\nGO 3 -- repeat\nSELECT 2;",
+        "mssql", config, "LINT_LT_015")
+    assert lt_test_rule("SELECT 'GO 2';\n\n\nSELECT 3;", "mssql", config, "LINT_LT_015").is_empty()
+}
+
+test "LT01 spaces clauses and relation lists without splitting function calls" {
+    lt_check_reflow("SELECT * EXCEPT(x) REPLACE(UPPER(y) AS y) FROM t",
+        "SELECT * EXCEPT (x) REPLACE (UPPER(y) AS y) FROM t", "bigquery", .Null, "LINT_LT_001")
+    lt_check_reflow("REPLACE INTO db.t(id) VALUES (1)",
+        "REPLACE INTO db.t (id) VALUES (1)", "mysql", .Null, "LINT_LT_001")
+    lt_check_reflow("MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT(id) VALUES (s.id)",
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+        "oracle", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT * FROM t JOIN LATERAL(SELECT 1) x ON true GROUP BY GROUPING SETS((a), (b))",
+        "SELECT * FROM t JOIN LATERAL (SELECT 1) x ON true GROUP BY GROUPING SETS ((a), (b))",
+        "postgres", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT * FROM t AT(OFFSET => -5) GROUP BY ROLLUP(a, b)",
+        "SELECT * FROM t AT (OFFSET => -5) GROUP BY ROLLUP (a, b)", "snowflake", .Null, "LINT_LT_001")
+    assert lt_test_rule("INSERT INTO db.t SELECT CURRENT_DATE(), FILTER(x, i -> i > 1) FROM src",
+        "snowflake", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("SELECT REPLACE(email, '@', '') FROM t", "bigquery", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 distinguishes PostgreSQL array slices and psql variables" {
+    lt_check_reflow("SELECT xs[ - 2 : - 1 ], a[1+2 : 3*4] FROM t WHERE k =    :key",
+        "SELECT xs[-2:-1], a[1 + 2:3 * 4] FROM t WHERE k = :key", "postgres", .Null, "LINT_LT_001")
+    assert lt_test_rule("SELECT a[-1], a[:2], a[4:] FROM t WHERE status = :'name'",
+        "postgres", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT04 moves only comma trivia on lines that also contain block comments" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout.commas":{"line_position":"leading"}}}"#)?
+    lt_check_reflow("SELECT a, -- λ\n    /* keep */ b FROM t",
+        "SELECT a -- λ\n    /* keep */ , b FROM t", "ansi", config, "LINT_LT_004")
+    lt_check_reflow("SELECT a\n/* keep */ , /* also */ b FROM t",
+        "SELECT a,\n/* keep */ /* also */ b FROM t", "ansi", .Null, "LINT_LT_004")
+}
+
+test "LT07 and LT08 follow nested WITH declarations and preserve inline comments" {
+    lt_check_reflow("CREATE VIEW v AS WITH a AS (WITH b AS (SELECT 1) SELECT * FROM b) SELECT * FROM a",
+        "CREATE VIEW v AS WITH a AS (WITH b AS (SELECT 1)\n\nSELECT * FROM b)\n\nSELECT * FROM a",
+        "ansi", .Null, "LINT_LT_008")
+    lt_check_reflow("INSERT INTO dst (id)\nWITH a AS (SELECT 1), -- first\n  b AS (SELECT 2)\nSELECT * FROM b",
+        "INSERT INTO dst (id)\nWITH a AS (SELECT 1), -- first\n\n  b AS (SELECT 2)\n\nSELECT * FROM b",
+        "oracle", .Null, "LINT_LT_008")
+    lt_check_reflow("WITH f AS (SELECT 1) /* note */ SELECT * FROM f",
+        "WITH f AS (SELECT 1) /* note */\n\nSELECT * FROM f", "ansi", .Null, "LINT_LT_008")
+    lt_check_reflow("WITH a AS (\nSELECT 1), b AS (\nSELECT 2) SELECT * FROM b",
+        "WITH a AS (\nSELECT 1\n), b AS (\nSELECT 2\n) SELECT * FROM b", "ansi", .Null, "LINT_LT_007")
+    assert lt_test_rule("SELECT * FROM UNNEST(items) AS x WITH OFFSET AS i",
+        "bigquery", .Null, "LINT_LT_008").is_empty()
+}
+
+test "LT01 anchors inline-only spacing at each physical newline and indentation token" {
+    let sql = "WITH a AS\r\n\r\n  (SELECT 1) SELECT * FROM a"
+    let gaps = lt_test_rule(sql, "ansi", .Null, "LINT_LT_001")
+    assert gaps.len() == 3
+    assert gaps[0].span == .Some(Span { start: 9, end: 11 })
+    assert gaps[1].span == .Some(Span { start: 11, end: 13 })
+    assert gaps[2].span == .Some(Span { start: 13, end: 15 })
+    assert lt_fixed(sql, gaps) == "WITH a AS (SELECT 1) SELECT * FROM a"
+    lt_check_reflow("WITH a AS\n(SELECT 1) SELECT * FROM a",
+        "WITH a AS (SELECT 1) SELECT * FROM a", "ansi", .Null, "LINT_LT_001")
+}
+
+test "LT05 wraps MERGE actions, assignments and windows at their own boundaries" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":60}}}"#)?
+    lt_check_reflow("MERGE INTO dest d USING src s ON (s.id = d.id)\nWHEN NOT MATCHED THEN INSERT (user_id, latest_update) VALUES (s.user_id, s.latest_update);",
+        "MERGE INTO dest d USING src s ON (s.id = d.id)\nWHEN NOT MATCHED THEN\n    INSERT (user_id, latest_update) VALUES\n        (s.user_id, s.latest_update);",
+        "oracle", cfg, "LINT_LT_005")
+    lt_check_reflow("SELECT\n    ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at) AS event_number\nFROM events",
+        "SELECT\n    ROW_NUMBER()\n        OVER (PARTITION BY user_id ORDER BY created_at)\n        AS event_number\nFROM events", "oracle", cfg, "LINT_LT_005")
+    let narrow = std.json.Value.parse(r#"{"enabledRules":["LT05"],"ruleConfigs":{"core":{"max_line_length":48}}}"#)?
+    lt_check_reflow("UPDATE sales s\nSET s.currency = (SELECT r.currency FROM rates r WHERE r.country = s.country);",
+        "UPDATE sales s\nSET\n    s.currency\n    = (\n        SELECT r.currency\n        FROM rates r\n        WHERE r.country = s.country\n    );",
+        "oracle", narrow, "LINT_LT_005")
+    let window = "SELECT sum(x) OVER (PARTITION BY y ORDER BY z ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS n\nFROM t"
+    let fixed = "SELECT\n    sum(x)\n        OVER (\n            PARTITION BY y\n            ORDER BY\n                z\n            ROWS BETWEEN 2 PRECEDING AND CURRENT ROW\n        )\n        AS n\nFROM t"
+    lt_check_reflow(window, fixed, "ansi", cfg, "LINT_LT_005")
+    assert lt_test_rule(fixed, "ansi", cfg, "LINT_LT_002").is_empty()
+}
+
+test "LT06 and LT09 do not reverse keyword spacing or multiline wildcard indentation" {
+    let sql = "INSERT INTO t SELECT x FROM s ON DUPLICATE KEY UPDATE a = VALUES (a)"
+    assert lt_test_rule(sql, "mysql", .Null, "LINT_LT_006").is_empty()
+    assert lt_test_rule(sql, "mysql", .Null, "LINT_LT_001").is_empty()
+    let wildcard = "SELECT\n    * EXCEPT (id)\n    REPLACE (1 AS n)\nFROM t"
+    assert lt_test_rule(wildcard, "bigquery", .Null, "LINT_LT_009").is_empty()
+    assert lt_test_rule(wildcard, "bigquery", .Null, "LINT_LT_002").is_empty()
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indent_unit":"tab","tab_space_size":2}}}"#)?
+    lt_check_reflow("SELECT a, b FROM t", "SELECT\n\ta,\n\tb\nFROM t", "ansi", cfg, "LINT_LT_009")
+}
+
+test "LT08 needs a following query even when the declaration is complete" {
+    for sql in ["WITH q AS (SELECT 1)", "WITH q AS (SELECT 1),", "WITH q AS (SELECT 1);"] {
+        assert lt_test_rule(sql, "ansi", .Null, "LINT_LT_008").is_empty()
+    }
+}
+
+test "LT08 keeps comment groups together and treats a comma alone as a separator" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT08"]}"#)?
+    for (dialect, marker) in [
+        ("ansi", "--"), ("snowflake", "//"), ("clickhouse", "//"),
+        ("bigquery", "#"), ("mysql", "#")
+    ] {
+        for nl in ["\n", "\r\n"] {
+            let head = "WITH a AS (SELECT 1)"
+            let note = "  $marker note"
+            let rest = "  b AS (SELECT 2)$nl${nl}SELECT * FROM b"
+            for (source, fixed) in [
+                ("$head,$nl$note$nl$rest", "$head,$nl$nl$note$nl$rest"),
+                ("$head,$note$nl$note$nl$rest", "$head,$note$nl$note$nl$nl$rest"),
+                ("$head$nl$note$nl,$rest", "$head$nl$nl$note$nl,$rest")
+            ] {
+                assert fix_sql(source, dialect, cfg, FixOptions {}).sql == fixed
+                assert lint_source(fixed, dialect, cfg, .None).is_empty()
+            }
+            let floating = "$head$note$nl   ,$nl$rest"
+            assert lint_source(floating, dialect, cfg, .None).is_empty()
+            assert !fix_sql(floating, dialect, cfg, FixOptions {}).changed
+        }
+    }
+}
+
+test "LT08 can move a following clause without inserting a break into a block comment" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT08"]}"#)?
+    for (before, after) in [
+        (" /* one\n   two */ ", " /* one\n   two */\n\n"),
+        (" /* one\n   two */\n   ", " /* one\n   two */\n\n   "),
+        ("\n   /* next */ ", "\n\n   /* next */\n"),
+        ("\n   /* first */\n   /* last */\n", "\n\n   /* first */\n   /* last */\n"),
+        (" /* one /* inner */\n   two */\n", " /* one /* inner */\n   two */\n\n")
+    ] {
+        let sql = "WITH a AS (SELECT 1)${before}SELECT * FROM a"
+        let fixed = "WITH a AS (SELECT 1)${after}SELECT * FROM a"
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "postgres", cfg, options).sql == fixed
+            assert !fix_sql(fixed, "postgres", cfg, options).changed
+        }
+        assert lint_source(fixed, "postgres", cfg, .None).is_empty()
+    }
+}
+
+test "LT05 never treats hyphens or slashes in a table path as operators" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":32}}}"#)?
+    let sql = "SELECT x FROM my-project.my_dataset.my_long_table_name WHERE id > 0"
+    let fixed = "SELECT x\nFROM\n    my-project.my_dataset.my_long_table_name\nWHERE id > 0"
+    assert lt_fixed(sql, lt_test_rule(sql, "bigquery", cfg, "LINT_LT_005")) == fixed
+    for (dialect, text) in [
+        ("bigquery", fixed),
+        ("snowflake", "COPY INTO t FROM @db.stage/my-folder/my-long-name.csv"),
+        ("snowflake", "COPY INTO t\nFROM @db.stage/my-folder/my-long-name.csv"),
+        ("snowflake", "SELECT $1\nFROM\n    @stage/path-with-a-long-name/names.csv")
+    ] {
+        let issues = lt_test_rule(text, dialect, cfg, "LINT_LT_005")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    lt_check_reflow("SELECT a - b FROM my-project.dataset.t, other-project.dataset.t WHERE x > 0",
+        "SELECT a - b\nFROM my-project.dataset.t,\n    other-project.dataset.t\nWHERE x > 0",
+        "bigquery", cfg, "LINT_LT_005")
+}
+
+test "LT01 and LT05 keep CTE names, column lists and materialization modifiers together" {
+    lt_check_reflow("WITH a AS (SELECT 1),\nb\n    AS (SELECT 2) SELECT * FROM b",
+        "WITH a AS (SELECT 1),\nb AS (SELECT 2) SELECT * FROM b", "ansi", .Null, "LINT_LT_001")
+    lt_check_reflow("WITH q(x, y)\n AS NOT MATERIALIZED\n (SELECT 1, 2) SELECT * FROM q",
+        "WITH q (x, y) AS NOT MATERIALIZED (SELECT 1, 2) SELECT * FROM q", "postgres", .Null, "LINT_LT_001")
+    assert lt_test_rule("WITH a -- keep\nAS (SELECT 1) SELECT * FROM a", "ansi", .Null, "LINT_LT_001").is_empty()
+    assert lt_test_rule("CREATE VIEW v\nAS (SELECT 1)", "postgres", .Null, "LINT_LT_001").is_empty()
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":42}}}"#)?
+    lt_check_reflow("WITH a (id, name) AS (SELECT id, name FROM t)\nSELECT * FROM a",
+        "WITH a (id, name) AS (\n    SELECT id, name FROM t\n)\nSELECT * FROM a", "postgres", cfg, "LINT_LT_005")
+}
+
+test "LT01 reports the surrounding syntax without quoting identifier and literal values" {
+    let issues = lt_test_rule("SELECT a ,1+  2, 'secret'+3", "ansi", .Null, "LINT_LT_001")
+    assert issues.len() == 6
+    assert issues[0].message == "Unexpected whitespace before comma ','."
+    assert issues[1].message == "Expected single whitespace between comma ',' and numeric literal."
+    assert issues[3].message == "Expected only single space before numeric literal. Found '  '."
+    assert issues[4].message == "Expected single whitespace between quoted literal and binary operator '+'."
+    for issue in issues { assert !issue.message.contains("secret") }
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_expression":{"spacing_before":"align","align_within":"select_clause"}}}}}"#)?
+    let aligned = lt_test_rule("SELECT\n    x AS a,\n    longer AS b", "ansi", config, "LINT_LT_001")
+    assert aligned.len() == 1
+    assert aligned[0].message == "'alias_expression' elements are expected to be aligned. Found incorrect whitespace before 'AS' keyword: ' '."
+}
+
+test "LT03 and LT14 describe the affected operator or clause and the requested position" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"assignment_operator":{"line_position":"leading:attached"},"orderby_clause":{"keyword_line_position":"alone"}}}}}"#)?
+    let op = lt_test_rule("counter\n    :=\n    value", "oracle", config, "LINT_LT_003")
+    assert op.len() == 1 && op[0].message ==
+        "Found standalone assignment operator ':='. Expected leading and attached to the following token."
+    let clauses = lt_test_rule("SELECT id FROM t ORDER BY id", "ansi", config, "LINT_LT_014")
+    assert clauses.len() == 1 && clauses[0].message ==
+        "The 'ORDER' keyword should always have a line break both before and after."
+}
+
+test "LT05 accounts for selected indentation and keyword fixes in correlated assignments" {
+    let filter = std.json.Value.parse(r#"{"enabledRules":["LT02","LT05","LT14"],"ruleConfigs":{"core":{"max_line_length":50}}}"#)?
+    let sql = "UPDATE tgt t\nSET t.name = (SELECT s.name FROM source_table s WHERE s.id = t.id);"
+    let result = fix_sql(sql, "oracle", filter, FixOptions {})
+    assert result.sql == "UPDATE tgt t\nSET\n    t.name = (\n        SELECT s.name FROM source_table s\n        WHERE s.id = t.id\n    );"
+    assert !fix_sql(result.sql, "oracle", filter, FixOptions {}).changed
+    let vertical = "UPDATE tgt t\nSET\n    t.name = (SELECT s.name FROM source_table s WHERE s.id = t.id);"
+    let fixed = fix_sql(vertical, "oracle", filter, FixOptions {})
+    assert fixed.sql == "UPDATE tgt t\nSET\n    t.name\n    = (\n        SELECT s.name FROM source_table s\n        WHERE s.id = t.id\n    );"
+    assert !fix_sql(fixed.sql, "oracle", filter, FixOptions {}).changed
+}
+
+test "LT01 diagnoses original column positions and fixes the resulting alignment together" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"alias_expression":{"spacing_before":"align","align_within":"select_clause"}}}}}"#)?
+    let sql = "SELECT\n    a +   b AS total,\n    c       AS subtotal,\n    d       AS count_col\nFROM t"
+    let fixed = "SELECT\n    a + b AS total,\n    c     AS subtotal,\n    d     AS count_col\nFROM t"
+    let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_001")
+    assert issues.len() == 1
+    let .Some(patch) = issues[0].autofix else { assert false }
+    assert patch.edits.len() == 3 && lt_fixed(sql, issues) == fixed
+    assert lt_test_rule(fixed, "ansi", cfg, "LINT_LT_001").is_empty()
+    let protected = sql.replace("subtotal,", "subtotal, -- noqa: LT01")
+    let adjusted = lt_fixed(protected, lt_test_rule(protected, "ansi", cfg, "LINT_LT_001"))
+    assert adjusted.contains("c       AS subtotal, -- noqa: LT01")
+    assert adjusted.contains("d     AS count_col")
+    let slash = protected.replace("-- noqa", "// noqa")
+    for dialect in ["snowflake", "clickhouse", "dremio"] {
+        let aligned = lt_fixed(slash, lt_test_rule(slash, dialect, cfg, "LINT_LT_001"))
+        assert aligned == "SELECT\n    a + b AS total,\n    c       AS subtotal, // noqa: LT01\n    d     AS count_col\nFROM t"
+        let other = slash.replace("noqa: LT01", "noqa: LT02")
+        assert lt_fixed(other, lt_test_rule(other, dialect, cfg, "LINT_LT_001")) ==
+            fixed.replace("subtotal,", "subtotal, // noqa: LT02")
+    }
+}
+
+test "LT01 keeps table constraint diagnostics separate from configured operator alignment" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{"binary_operator":{"spacing_before":"align","align_within":"select_clause"},"column_constraint_segment":{"spacing_before":"align","align_within":"create_table_statement"}}}}}"#)?
+    let sql = "CREATE TABLE t (\n    a    varchar(25) not null,\n    de int not null unique,\n    e varchar(5) not null primary key\n)"
+    let fixed = "CREATE TABLE t (\n    a varchar(25) not null,\n    de int        not null unique,\n    e varchar(5)  not null primary key\n)"
+    let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_001")
+    assert issues.len() == 4 && issues[0].message.contains("data type identifier")
+    assert issues[2].message.starts_with("'column_constraint_segment'")
+    assert issues[2].message.contains("'unique' keyword") && issues[2].autofix.is_none()
+    assert lt_fixed(sql, issues) == fixed && lt_test_rule(fixed, "ansi", cfg, "LINT_LT_001").is_empty()
+}
+
+test "LT05 wraps window contents independently of the presence of an alias" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"core":{"max_line_length":30}}}"#)?
+    lt_check_reflow("SELECT\n    ROW_NUMBER() OVER (PARTITION BY id ORDER BY dt) rn\nFROM t",
+        "SELECT\n    ROW_NUMBER()\n        OVER (\n            PARTITION BY id\n            ORDER BY dt\n        )\n        rn\nFROM t",
+        "ansi", cfg, "LINT_LT_005")
+    lt_check_reflow("SELECT\n    SUM(amount) OVER (PARTITION BY cust)\nFROM t",
+        "SELECT\n    SUM(amount)\n        OVER (\n            PARTITION BY cust\n        )\nFROM t", "ansi", cfg, "LINT_LT_005")
+}
+
+test "LT05 and LT02 wrap complete CASE branches without splitting the result alias" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT02","LT05","LT14"],"ruleConfigs":{"core":{"max_line_length":30}}}"#)?
+    let sql = "SELECT\n    CASE WHEN score >= 1 THEN long_name WHEN score = 0 THEN short_name ELSE longer_name END AS result,\n    x\nFROM tab"
+    let fixed = "SELECT\n    CASE\n        WHEN\n            score >= 1\n            THEN long_name\n        WHEN\n            score = 0\n            THEN short_name\n        ELSE longer_name\n    END AS result,\n    x\nFROM tab"
+    assert fix_sql(sql, "ansi", cfg, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "ansi", cfg, FixOptions {}).changed
+}
+
+test "LT05 separates a JOIN target and accounts for the selected ON indentation" {
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT05"],"ruleConfigs":{"core":{"max_line_length":48}}}"#)?
+    let together = std.json.Value.parse(r#"{"enabledRules":["LT02","LT05"],"ruleConfigs":{"core":{"max_line_length":48}}}"#)?
+    let sql = "SELECT *\nFROM accounts a\nLEFT JOIN orders sales ON a.id = sales.account_id AND sales.category IS NULL"
+    lt_check_reflow(sql, "SELECT *\nFROM accounts a\nLEFT JOIN\n    orders sales\nON\n    a.id = sales.account_id\n    AND sales.category IS NULL",
+        "ansi", only, "LINT_LT_005")
+    let fixed = "SELECT *\nFROM accounts a\nLEFT JOIN\n    orders sales\n    ON\n        a.id = sales.account_id\n        AND sales.category IS NULL"
+    assert fix_sql(sql, "ansi", together, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "ansi", together, FixOptions {}).changed
+}
+
+test "LT01 and LT03 distinguish bare functions, keywords and compound operators" {
+    let issues = lt_test_rule("SELECT id,CASE WHEN active THEN 1 END,NULL,SYSDATE FROM t", "oracle", .Null, "LINT_LT_001")
+    assert issues.len() == 3 && issues[0].message.ends_with("'CASE' keyword.")
+    assert issues[1].message.ends_with("'NULL' keyword.") && issues[2].message.ends_with("bare function.")
+    let sql = "SELECT a ||\n    b FROM t"
+    let ops = lt_test_rule(sql, "oracle", .Null, "LINT_LT_003")
+    assert ops.len() == 1 && ops[0].message == "Found trailing binary operator. Expected only leading near line breaks."
+    assert lt_fixed(sql, ops) == "SELECT a\n    || b FROM t"
+}
+
+
+test "LT05 distinguishes multiline literal continuations from long leading lines" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"LT05":{"max_line_length":22}}}"#)?
+    for sql in [
+        "SELECT 'start\n    a, b FROM something WHERE y\nend'",
+        "SELECT 'start\n    a, b FROM something WHERE y\nend' AS long_alias FROM tab"
+    ] {
+        let issues = lt_test_rule(sql, "ansi", cfg, "LINT_LT_005")
+        assert issues.is_empty() && lt_fixed(sql, issues) == sql
+    }
+    let leading = "SELECT 'a b c d e f g h i j k l m n o p q r s\na\nb' AS x"
+    let issues = lt_test_rule(leading, "ansi", cfg, "LINT_LT_005")
+    assert issues.len() == 1 && issues[0].message == "Line is too long (45 > 22)."
+    assert lt_fixed(leading, issues).contains("'a b c d e f g h i j k l m n o p q r s\na\nb'")
+}
+
+test "LT07 and LT08 separate recursive key declarations but leave pipe stages intact" {
+    let pipe = "SELECT 1 |> WITH t AS (\nSELECT 1 AS num) |> SELECT *"
+    for code in ["LINT_LT_007", "LINT_LT_008"] {
+        assert lt_test_rule(pipe, "bigquery", .Null, code).is_empty()
+    }
+    lt_check_reflow("WITH RECURSIVE t(a, b) USING KEY (a) AS (SELECT 1, 2) SELECT * FROM t",
+        "WITH RECURSIVE t(a, b) USING KEY (a)\n\nAS (SELECT 1, 2)\n\nSELECT * FROM t", "duckdb", .Null, "LINT_LT_008")
+}
+
+test "LT01 and LT08 preserve the DuckDB key separator across successive fixes" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT08"]}"#)?
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let disabled = std.json.Value.parse(r#"{"disabledRules":["LT08"]}"#)?
+    let spacing = [only, disabled]
+    let head = "WITH RECURSIVE t (a, b) USING KEY (a, max(b))"
+    for nl in ["\n", "\r\n"] {
+        let blank = nl.repeat(2)
+        let query = "AS ($nl    SELECT 1, 2$nl)"
+        let source = "$head $query SELECT * FROM t"
+        let fixed = "$head$blank$query${blank}SELECT * FROM t"
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(source, "duckdb", both, options).sql == fixed
+            assert !fix_sql(fixed, "duckdb", both, options).changed
+        }
+        assert lint_source(fixed, "duckdb", both, .None).is_empty()
+        for cfg in spacing {
+            lt_check_reflow(fixed, "$head $query${blank}SELECT * FROM t", "duckdb", cfg, "LINT_LT_001")
+        }
+    }
+    let note = "WITH RECURSIVE t (a) USING KEY (a) /*key*/ AS (SELECT 1) SELECT * FROM t"
+    assert fix_sql(note, "duckdb", both, FixOptions {}).sql ==
+        "WITH RECURSIVE t (a) USING KEY (a) /*key*/\n\nAS (SELECT 1)\n\nSELECT * FROM t"
+    lt_check_reflow("WITH t (a)\n\nAS (SELECT 1)\n\nSELECT * FROM t",
+        "WITH t (a) AS (SELECT 1)\n\nSELECT * FROM t", "duckdb", both, "LINT_LT_001")
+}
+
+test "LT01 keeps a compact DuckDB key header inline without suppressing LT08" {
+    let both = std.json.Value.parse(r#"{"enabledRules":["LT01","LT08"]}"#)?
+    let only = std.json.Value.parse(r#"{"enabledRules":["LT08"]}"#)?
+    let allow = std.json.Value.parse(r#"{"enabledRules":["LT01","LT08"],
+        "ruleConfigs":{"layout":{"type":{"common_table_expression":{"spacing_within":"single"}}}}}"#)?
+    let controls = [only, allow]
+    for nl in ["\n", "\r\n"] {
+        let head = "WITH RECURSIVE t (a, b) USING KEY (a)"
+        let query = "AS (SELECT 1, 2)"
+        let next = "SELECT * FROM t$nl"
+        let joined = "$head $query$nl$nl$next"
+        let split = "$head$nl$nl$query$nl$nl$next"
+        let issues = lint_source(joined, "duckdb", both, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_LT_008" && issues[0].autofix.is_none()
+        let gaps = lt_test_rule(split, "duckdb", both, "LINT_LT_001")
+        assert gaps.len() == 3 && lt_fixed(split, gaps) == joined
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            for input in ["$head $query $next", "$head$nl$query$nl$next", split.clone()] {
+                assert fix_sql(input, "duckdb", both, options).sql == joined
+            }
+            assert !fix_sql(joined, "duckdb", both, options).changed
+            for cfg in controls {
+                assert fix_sql(joined, "duckdb", cfg, options).sql == split
+                assert !fix_sql(split, "duckdb", cfg, options).changed
+            }
+        }
+    }
+}

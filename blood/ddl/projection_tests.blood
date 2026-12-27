@@ -1,5 +1,565 @@
 namespace flowscope
 
+test "DuckDB CTAS layout options and WITH NO DATA leave sources and aliases intact" {
+    let sql = "CREATE TABLE dst(k) PARTITIONED BY (k) SORTED BY (k) WITH (location='folder') AS SELECT i FROM src UNION ALL SELECT j FROM other WITH NO DATA"
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == ["dst","src","other"]
+    let ctx = ddl_test_context("duckdb", .None)
+    analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    let table = schema_lookup(ctx.reg, "dst") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [ColumnSchema { name: "k" }]
+    let id = column_id(.Some(node_id("table", "dst")), "i")
+    assert ctx.node_index.lookup(id) is .Some(i) && ctx.nodes[i].label == "k"
+    for (source, column) in [("src", "i"), ("other", "j")] {
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", source)), column), id))
+    }
+}
+
+test "positional view and CTAS operands contribute to a single declared layout" {
+    for dialect in ["duckdb", "postgres"] {
+        for (keyword, kind, label) in [("VIEW dst(n)", "view", "n"), ("TABLE dst", "table", "i")] {
+            let sql = "CREATE $keyword AS SELECT i FROM src UNION ALL SELECT j FROM other"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert extract_tables(parsed) == ["dst","src","other"]
+            let ctx = ddl_test_context(dialect, .None)
+            analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+            let table = schema_lookup(ctx.reg, "dst") ?? ResolvedSchemaTable { name: "" }
+            assert table.columns.map { field => field.name.clone() } == [label.clone()]
+            let owner = node_id(kind, "dst")
+            let id = column_id(.Some(owner.clone()), "i")
+            assert ctx.node_index.lookup(id) is .Some(i) && ctx.nodes[i].label == label
+            assert !ctx.node_index.contains(column_id(.Some(owner.clone()), "j"))
+            for (relation, field) in [("src", "i"), ("other", "j")] {
+                let source = column_id(.Some(node_id("table", relation)), field)
+                assert ctx.edge_ids.contains(edge_id(source, id))
+            }
+            let batch = "$sql; SELECT * FROM dst"
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: batch }, 0)
+            assert !result.summary.has_errors && !result.nodes.any { n => n.id == column_id(.Some(output_id(1)), "j") }
+            assert result.nodes.any { n => n.id == column_id(.Some(output_id(1)), label) }
+        }
+    }
+}
+
+test "explicit view and CTAS names keep duplicate source positions and graph IDs distinct" {
+    let body = "SELECT a.i,b.j AS i FROM src a CROSS JOIN other b"
+    for dialect in ["postgres", "duckdb"] {
+        for (kind, owner) in [("VIEW", "view"), ("TABLE", "table")] {
+            for (list, last) in [("(x,y)", "y"), ("(x)", "i")] {
+                let sql = "CREATE $kind v$list AS $body UNION ALL SELECT p,q FROM pair; SELECT * FROM v"
+                let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+                assert !result.summary.has_errors
+                let parent = node_id(owner, "v")
+                let ids: Set<str> = []
+                let edges: Set<str> = []
+                for node in result.nodes { assert ids.insert(node.id.clone()) }
+                let fields: Vec<str> = []
+                for edge in result.edges {
+                    assert ids.contains(edge.source) && ids.contains(edge.target) && edges.insert(edge.id.clone())
+                    if edge.source == parent && edge.edge_type == "ownership" && edge.statement_ids.contains(0) {
+                        fields.push(edge.target.clone())
+                    }
+                }
+                assert fields.len() == 2 && fields[0] == column_id(.Some(parent), "i") && fields[0] != fields[1]
+                let paths: Vec<(u64, str, str, str)> = [(0, "x", "src.i", "pair.p"), (1, last.clone(), "other.j", "pair.q")]
+                for (i, name, src, pair) in paths {
+                    assert result.nodes.any { n => n.id == fields[i] && n.label == name }
+                    assert ids.contains(column_id(.Some(output_id(1)), name))
+                    for field in [src.clone(), pair.clone()] {
+                        let source = node_id("column", field)
+                        assert result.edges.any { edge => edge.source == source && edge.target == fields[i] }
+                        assert !result.edges.any { edge => edge.source == source && edge.target == fields[1 - i] }
+                    }
+                }
+            }
+        }
+        // Without a list, retain the original name-based projection.
+        let result = analyze_at(AnalyzeRequest { sql: "CREATE VIEW v AS $body", dialect: dialect.clone() }, 0)
+        let owner = node_id("view", "v")
+        let fields = result.edges.filter { e => e.source == owner && e.edge_type == "ownership" }
+        assert fields.len() == 1 && fields[0].target == column_id(.Some(owner), "i")
+        for field in ["src.i", "other.j"] {
+            assert result.edges.any { e => e.source == node_id("column", field) && e.target == fields[0].target }
+        }
+    }
+}
+
+test "recursive view operands expose one declared column to downstream queries" {
+    for (dialect, prefix) in [("postgres", "RECURSIVE"), ("duckdb", "SECURE RECURSIVE")] {
+        let sql = "CREATE $prefix VIEW v(n) AS SELECT i FROM src UNION ALL SELECT n+1 FROM v WHERE n<3"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert parsed[0].kind == "CREATE_VIEW" && extract_tables(parsed) == ["v","src","v"]
+        let ctx = ddl_test_context(dialect, .None)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.map { field => field.name.clone() } == ["n"]
+        let owner = node_id("view", "v")
+        let output = column_id(.Some(owner.clone()), "i")
+        assert ctx.node_index.lookup(output) is .Some(i) && ctx.nodes[i].label == "n"
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), "i"), output))
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: "$sql; SELECT * FROM v" }, 0)
+        assert !result.summary.has_errors && result.nodes.any { n => n.id == column_id(.Some(output_id(1)), "n") }
+        assert !result.nodes.any { n => n.id == column_id(.Some(output_id(1)), "col_0") }
+    }
+}
+
+test "multi-column set operands preserve projection order through a parenthesized view" {
+    for dialect in ["duckdb", "postgres"] {
+        let sql = "CREATE VIEW v(one,two) AS ((SELECT a,b FROM src) UNION ALL (SELECT y,x FROM other)) ORDER BY a LIMIT 1"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        let ctx = ddl_test_context(dialect, .None)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.map { field => field.name.clone() } == ["one","two"]
+        let owner = node_id("view", "v")
+        for (input, output, other) in [("y", "a", "b"), ("x", "b", "a")] {
+            let source = column_id(.Some(node_id("table", "other")), input)
+            assert ctx.edge_ids.contains(edge_id(source, column_id(.Some(owner.clone()), output)))
+            assert !ctx.edge_ids.contains(edge_id(source, column_id(.Some(owner.clone()), other)))
+        }
+    }
+}
+
+test "PostgreSQL and DuckDB preserve unnamed trailing fields after partial DDL column lists" {
+    for dialect in ["postgres", "duckdb"] {
+        for kind in ["VIEW", "TABLE"] {
+            for query in [
+                "SELECT i, i+1 AS y FROM src",
+                "WITH input AS (SELECT i FROM src) SELECT i, i+1 AS y FROM input",
+                "(SELECT i, i+1 AS y FROM src UNION ALL SELECT j, j+1 AS z FROM other) ORDER BY i LIMIT 1",
+            ] {
+                let sql = "CREATE $kind v(prefix) AS $query; SELECT * FROM v"
+                let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql }, 0)
+                assert !result.summary.has_errors
+                let owner = output_id(1)
+                for name in ["prefix", "y"] {
+                    assert result.nodes.any { n => n.id == column_id(.Some(owner.clone()), name) }
+                }
+                assert !result.nodes.any { n => n.id == column_id(.Some(owner.clone()), "i") }
+            }
+        }
+        let sql = "CREATE VIEW v(prefix) AS SELECT *, i, j FROM unknown_input"
+        let ctx = ddl_test_context(dialect, .None)
+        analyze_ddl(mut ctx, parse_sql_with_dialect(sql, dialect)?[0].tokens, "CREATE_VIEW")
+        let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+        assert !table.columns.any { field => field.name == "prefix" }
+        assert ctx.issues.any { issue => issue.code == "APPROXIMATE_LINEAGE" }
+    }
+}
+
+test "scalar subqueries and derived inputs keep their own projection width in positional DDL" {
+    for dialect in ["postgres", "duckdb"] {
+        let sql = "CREATE VIEW v(k, amount) AS SELECT a, b FROM src UNION ALL SELECT q.c, (SELECT x FROM rates) FROM (SELECT c FROM amounts) q"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["v","src","amounts"]
+        let ctx = ddl_test_context(dialect, .None)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.map { field => field.name.clone() } == ["k","amount"]
+        let owner = node_id("view", "v")
+        for (table, field, dest) in [("amounts", "c", "a"), ("rates", "x", "b")] {
+            let source = column_id(.Some(node_id("table", table)), field)
+            let output = column_id(.Some(owner.clone()), dest)
+            assert ctx.edges.any { first => first.source == source &&
+                ctx.edge_ids.contains(edge_id(first.target, output)) }
+        }
+    }
+}
+
+test "nested positional sets share one view layout across both grouped operands" {
+    let left = "(SELECT a,b FROM src UNION ALL SELECT c,d FROM second_src)"
+    let right = "((SELECT f,e FROM third_src INTERSECT (SELECT h,g FROM fourth_src)) ORDER BY f LIMIT 2)"
+    for dialect in ["postgres", "duckdb"] {
+        let sql = "CREATE VIEW v(k,amount) AS $left UNION ALL $right"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["v","src","second_src","third_src","fourth_src"]
+        let ctx = ddl_test_context(dialect, .None)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.map { field => field.name.clone() } == ["k","amount"]
+        let owner = node_id("view", "v")
+        for (name, key, amount) in [("src", "a", "b"), ("second_src", "c", "d"),
+            ("third_src", "f", "e"), ("fourth_src", "h", "g")] {
+            let source = node_id("table", name)
+            let first = column_id(.Some(source.clone()), key)
+            let second = column_id(.Some(source), amount)
+            let a = column_id(.Some(owner.clone()), "a")
+            let b = column_id(.Some(owner.clone()), "b")
+            assert ctx.edge_ids.contains(edge_id(first, a)) && ctx.edge_ids.contains(edge_id(second, b))
+            assert !ctx.edge_ids.contains(edge_id(first, b)) && !ctx.edge_ids.contains(edge_id(second, a))
+        }
+    }
+}
+
+test "view predicates retain their dependencies without adding fields" {
+    for dialect in ["postgres", "duckdb"] {
+        let base = "SELECT i FROM src WHERE EXISTS (SELECT mask_id FROM masks)"
+        for body in [base.clone(), "$base UNION ALL SELECT j FROM other", "SELECT j FROM other UNION ALL $base"] {
+            let sql = "CREATE VIEW v(k) AS $body"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert !extract_tables(parsed).contains("masks")
+            let ctx = ddl_test_context(dialect, .None)
+            analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+            let table = schema_lookup(ctx.reg, "v") ?? ResolvedSchemaTable { name: "" }
+            assert table.columns.map { field => field.name.clone() } == ["k"]
+            let owner = node_id("view", "v")
+            assert ctx.edges.any { e => e.source == node_id("table", "masks") &&
+                ctx.edge_ids.contains(edge_id(e.target, owner)) }
+            assert ctx.projection.is_none()
+        }
+    }
+}
+
+test "positional DDL alignment excludes BY NAME and unknown wildcard layouts" {
+    let ctx = ddl_test_context("duckdb", .None)
+    let sql = "CREATE TABLE dst AS SELECT i FROM src UNION ALL BY NAME SELECT j FROM other"
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    let table = schema_lookup(ctx.reg, "dst") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.map { field => field.name.clone() } == ["i","j"]
+    let source = column_id(.Some(node_id("table", "other")), "j")
+    let owner = node_id("table", "dst")
+    assert ctx.edge_ids.contains(edge_id(source, column_id(.Some(owner.clone()), "j")))
+    assert !ctx.edge_ids.contains(edge_id(source, column_id(.Some(owner.clone()), "i")))
+    let nested = "CREATE VIEW v AS SELECT i,i2 FROM src UNION ALL (SELECT j FROM other UNION ALL BY NAME SELECT k FROM third)"
+    let result = analyze_at(AnalyzeRequest { dialect: "duckdb", sql: nested }, 0)
+    assert !result.summary.has_errors
+    let input = node_id("column", "third.k")
+    let output = column_id(.Some(node_id("view", "v")), "k")
+    assert result.edges.any { edge => edge.source == input && edge.target == output }
+    for name in ["i","i2"] {
+        assert !result.edges.any { edge => edge.source == input &&
+            edge.target == column_id(.Some(node_id("view", "v")), name) }
+    }
+    for dialect in ["postgres", "duckdb"] {
+        let query = "CREATE VIEW v AS SELECT i FROM src UNION ALL SELECT * FROM unknown_input"
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: query }, 0)
+        assert !result.summary.has_errors && result.issues.any { issue => issue.code == "APPROXIMATE_LINEAGE" }
+        assert result.edges.any { edge => edge.source == node_id("table", "unknown_input") &&
+            edge.target == node_id("view", "v") }
+        assert !result.nodes.any { n => n.qualified_name == .Some("unknown_input.i") }
+    }
+}
+
+test "T-SQL CREATE SCHEMA batches retain the view source and its declared columns" {
+    let sql = "CREATE SCHEMA sales AUTHORIZATION dbo CREATE TABLE sales.src(id INT PRIMARY KEY, amount INT) CREATE VIEW sales.v AS SELECT id FROM sales.src GRANT SELECT ON sales.v TO r"
+    for dialect in ["mssql", "fabric"] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["sales.v", "sales.src"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.statements.len() == 4
+        let table = node_id("table", "sales.src")
+        let view_id = node_id("view", "sales.v")
+        assert result.edges.any { edge => edge.source == table && edge.target == view_id && edge.edge_type == "data_flow" }
+        let source = node_id("column", "sales.src.id")
+        let projected = column_id(.Some(view_id.clone()), "id")
+        assert result.edges.any { edge => edge.source == source && edge.target == projected }
+        let unused = node_id("column", "sales.src.amount")
+        assert result.nodes.any { n => n.id == unused }
+        assert !(result.edges.any { edge => edge.source == unused && edge.target == projected })
+    }
+}
+
+test "Fabric clones use documented source columns and omit the point in time from extraction" {
+    let sql = "CREATE TABLE db..[copy] AS CLONE OF db..[src] AT N'2026-05-14T11:00:00'"
+    let parsed = parse_sql_with_dialect(sql, "fabric")?
+    assert parsed[0].kind == "CREATE_TABLE" && extract_tables(parsed) == ["db..[copy]", "db..[src]"]
+    let columns: Vec<ColumnSchema> = [
+        ColumnSchema { name: "id", data_type: .Some("INT"), is_primary_key: .Some(true) },
+        ColumnSchema { name: "label", data_type: .Some("VARCHAR(20)") },
+    ]
+    let ctx = ddl_test_context("fabric", .Some(SchemaMetadata {
+        default_schema: .Some("dbo"),
+        tables: [SchemaTable { name: "db.dbo.src", columns: columns.clone() }]
+    }))
+    precollect_ddl(mut ctx, parsed[0].tokens, "CREATE_TABLE")
+    analyze_ddl(mut ctx, parsed[0].tokens, "CREATE_TABLE")
+    assert ctx.tracker.produced.contains("db..copy")
+    assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["db.dbo.src"]
+    assert schema_lookup(ctx.reg, "db..copy") is .Some(table) && table.columns == columns
+    let source = node_id("table", "db.dbo.src")
+    let dest = node_id("table", "db..copy")
+    assert ctx.edge_ids.contains(edge_id(source, dest))
+    for field in columns {
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), field.name),
+            column_id(.Some(dest.clone()), field.name)))
+    }
+    for (name, id) in [("src", source), ("copy", dest)] {
+        assert ctx.nodes.any { n => n.id == id && n.name_spans.len() == 1 &&
+            sql[n.name_spans[0].start..n.name_spans[0].end] == name }
+    }
+    assert ctx.issues.is_empty()
+}
+
+test "Fabric clone reads an unknown table once without manufacturing a layout" {
+    for (destination, source) in [("dst", "missing"), ("..dst", ".dbo.src"), ("db..dst", "db..src")] {
+        let sql = "CREATE TABLE $destination AS CLONE OF $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "fabric")?) == [destination.clone(), source.clone()]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "fabric" }, 0)
+        assert !result.summary.has_errors && result.nodes.len() == 2
+        assert !result.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+        assert result.nodes.all { n => n.node_type == "table" }
+        assert result.edges.any { e => e.source == node_id("table", source) && e.target == node_id("table", destination) }
+    }
+    assert extract_tables(parse_sql_with_dialect("CREATE TABLE dst (id INT)", "fabric")?).is_empty()
+}
+
+test "Fabric clone preserves a preceding DDL schema for downstream stars" {
+    let sql = "CREATE TABLE src (id INT NOT NULL, label VARCHAR(20), CONSTRAINT pk PRIMARY KEY NONCLUSTERED (id) NOT ENFORCED); CREATE TABLE dst AS CLONE OF src; SELECT * FROM dst"
+    let parsed = parse_sql_with_dialect(sql, "fabric")?
+    let ctx = ddl_test_context("fabric", .None)
+    for i in 0..2 { precollect_ddl(mut ctx, parsed[i].tokens, "CREATE_TABLE") }
+    for i in 0..2 { analyze_ddl(mut ctx, parsed[i].tokens, "CREATE_TABLE") }
+    let source = schema_lookup(ctx.reg, "src") ?? ResolvedSchemaTable { name: "" }
+    let copy = schema_lookup(ctx.reg, "dst") ?? ResolvedSchemaTable { name: "" }
+    assert copy.columns.len() == 2 && copy.columns == source.columns
+    assert copy.constraints == source.constraints && !copy.constraints.is_empty()
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "fabric" }, 0)
+    assert !result.summary.has_errors && !result.issues.any { i => i.code == "APPROXIMATE_LINEAGE" }
+    for name in ["id", "label"] {
+        assert result.nodes.any { n => n.id == column_id(.Some(output_id(2)), name) }
+    }
+}
+
+test "MySQL and MariaDB implicit CTAS locate the query after options and duplicate handling" {
+    for dialect in ["mysql", "mariadb"] {
+        for suffix in ["SELECT a FROM src", "(SELECT a FROM src)", "IGNORE SELECT a FROM src",
+            "REPLACE AS SELECT a FROM src", "ENGINE=InnoDB COMMENT='SELECT hidden' SELECT a FROM src",
+            "WITH q AS (SELECT a FROM src) SELECT a FROM q"] {
+            let sql = "CREATE TABLE dst $suffix"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert parsed[0].kind == "CREATE_TABLE_AS"
+            let expected = if suffix.starts_with("WITH") { "q" } else { "src" }
+            assert extract_tables(parsed) == ["dst", expected.clone()]
+            let ctx = ddl_test_context(dialect, .None)
+            precollect_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+            analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+            assert ctx.tracker.produced.contains("dst")
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+            let table = schema_lookup(ctx.reg, "dst") ?? ResolvedSchemaTable { name: "" }
+            assert table.columns.map { c => c.name.clone() } == ["a"]
+        }
+        let like = parse_sql_with_dialect("CREATE TABLE dst LIKE src", dialect)?
+        assert like[0].kind == "CREATE_TABLE" && extract_tables(like).is_empty()
+    }
+}
+
+test "MySQL TABLE and MariaDB VALUE inputs do not become spurious CTAS sources" {
+    for (dialect, query) in [
+        ("mysql", "TABLE src"), ("mysql", "VALUES ROW(1) UNION ALL SELECT a FROM src"),
+        ("mariadb", "VALUE (1) UNION ALL SELECT a FROM src"),
+        ("mariadb", "VALUES (1) UNION ALL SELECT a FROM src"),
+        ("mariadb", "SELECT a FROM src WITH SYSTEM VERSIONING"),
+    ] {
+        let sql = "CREATE TABLE dst $query"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == ["dst","src"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql, schema: .Some(rel_alias_schema()) }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 2
+        assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+    }
+}
+
+test "Spark CTAS and view definitions resolve literal identifiers without splitting quoted names" {
+    for dialect in ["databricks", "sparksql"] {
+        for (kind, keyword) in [("CREATE_TABLE_AS", "TABLE"), ("CREATE_VIEW", "VIEW")] {
+            let target = "warehouse.`a.b`.`out``put`"
+            let sql = "CREATE $keyword IDENTIFIER('$target') AS SELECT id FROM IDENTIFIER('db.src')"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert parsed[0].kind == kind
+            assert extract_tables(parsed) == [target.clone(), "db.src"]
+            let ctx = ddl_test_context(dialect, .None)
+            precollect_ddl(mut ctx, parsed[0].tokens, kind)
+            analyze_ddl(mut ctx, parsed[0].tokens, kind)
+            assert ctx.tracker.produced.contains(target)
+            assert ctx.tracker.consumed.map { item => item.canonical.clone() } == ["db.src"]
+            let table = schema_lookup(ctx.reg, target) ?? ResolvedSchemaTable { name: "" }
+            assert table.catalog == .Some("warehouse") && table.schema == .Some("`a.b`")
+            assert table.name == "`out``put`" && table.columns.len() == 1 && table.columns[0].name == "id"
+            let owner = node_id(if keyword == "VIEW" { "view" } else { "table" }, target)
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "db.src"), owner))
+            let projection = "SELECT q.id FROM $target AS q"
+            let _ = query_test_sql(mut ctx, projection)
+            assert ctx.tracker.consumed.any { item => item.canonical == target }
+        }
+    }
+}
+
+test "Spark computed CTAS names leave real query inputs visible and never seed a placeholder schema" {
+    for keyword in ["TABLE", "VIEW"] {
+        let sql = "CREATE $keyword IDENTIFIER(:dest) AS SELECT id FROM src"
+        let parsed = parse_sql_with_dialect(sql, "databricks")?
+        assert extract_tables(parsed) == ["src"]
+        let ctx = ddl_test_context("databricks", .None)
+        precollect_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        assert ctx.tracker.produced.is_empty() && !schema_is_known(ctx.reg, "identifier")
+        assert ctx.tracker.consumed.map { item => item.canonical.clone() } == ["src"]
+        assert !(ctx.nodes.any { n => n.label == "IDENTIFIER" })
+    }
+}
+
+test "Spark implicit CTAS retains the query after the complete provider and option list" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("TABLE src", ["dest", "src"]), ("FROM src SELECT id", ["dest", "src"]),
+        ("WITH c AS (SELECT id FROM src) SELECT id FROM c", ["dest", "c"]),
+        ("(SELECT id FROM src)", ["dest", "src"]), ("VALUES (1)", ["dest"]), ("(VALUES (1))", ["dest"]),
+    ]
+    for (body, inputs) in cases {
+        let sql = "CREATE TABLE dest USING parquet OPTIONS('note' 'SELECT x FROM ghost') $body"
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == inputs
+        let t = parsed[0].tokens
+        let target = ddl_target(t, parsed[0].kind, "sparksql").get()?
+        let span = ddl_projection_range(t, target, false, "sparksql")
+        assert sql[t[span.start].start..t[span.end - 1].end] == body
+        let ctx = ddl_test_context("sparksql", .None)
+        analyze_ddl(mut ctx, t, parsed[0].kind)
+        assert ctx.tracker.produced.contains("dest")
+        if inputs.len() == 1 { assert ctx.tracker.consumed.is_empty() }
+        else {
+            assert ctx.tracker.consumed.map { item => item.canonical.clone() } == ["src"]
+            let source = if inputs[1] == "c" { scoped_id("cte", ctx.index, "c") } else { node_id("table", "src") }
+            assert ctx.edge_ids.contains(edge_id(source, node_id("table", "dest")))
+        }
+    }
+    let sql = "CREATE TABLE IDENTIFIER(:target) WITH c AS (SELECT id FROM src) SELECT id FROM c"
+    let parsed = parse_sql_with_dialect(sql, "sparksql")?
+    assert extract_tables(parsed) == ["c"]
+    let ctx = ddl_test_context("sparksql", .None)
+    analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.map { item => item.canonical.clone() } == ["src"]
+}
+
+test "untyped CTAS columns rename the schema and output labels while preserving source edges" {
+    for (dialect, sql) in [
+        ("mssql", "CREATE EXTERNAL TABLE dbo.out (id) WITH (LOCATION=N'/files/', DATA_SOURCE=ext) AS SELECT user_id FROM dbo.users"),
+        ("postgres", "CREATE TABLE dbo.out (id) AS SELECT user_id FROM dbo.users"),
+        ("duckdb", "CREATE TABLE dbo.out (id) AS SELECT user_id FROM dbo.users"),
+        ("redshift", "CREATE TABLE dbo.out (id) AS SELECT user_id FROM dbo.users"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == ["dbo.out", "dbo.users"]
+        let ctx = ddl_test_context(dialect, .None)
+        precollect_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+        let table = schema_lookup(ctx.reg, "dbo.out") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.len() == 1 && table.columns[0].name == "id"
+        let source = column_id(.Some(node_id("table", "dbo.users")), "user_id")
+        let output = column_id(.Some(node_id("table", "dbo.out")), "user_id")
+        assert ctx.node_index.lookup(output) is .Some(i) && ctx.nodes[i].label == "id"
+        assert ctx.edge_ids.contains(edge_id(source, output))
+    }
+    let different = "CREATE TABLE t (x,y) AS SELECT 1 AS original"
+    let ctx = ddl_test_context("postgres", .None)
+    analyze_ddl(mut ctx, lex(different, "postgres"), "CREATE_TABLE_AS")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.len() == 1 && table.columns[0].name == "original"
+}
+
+test "PostgreSQL prepared CTAS exposes the written table but no invented source" {
+    for dialect in ["postgres", "greenplum"] {
+        for prepared in ["func", "func(1)", "func(1) WITH NO DATA"] {
+            let sql = "CREATE TABLE s.t1 AS EXECUTE $prepared"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == ["s.t1"]
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql }, 0)
+            assert !result.summary.has_errors && result.summary.table_count == 1
+            assert result.nodes.any { n => n.node_type == "table" && n.qualified_name == .Some("s.t1") }
+            assert !(result.nodes.any { n => n.label == "func" })
+        }
+    }
+    assert (try parse_sql_with_dialect("CREATE TABLE t1 AS EXECUTE func()", "postgres")).is_err()
+}
+
+test "implicit and grouped CTAS queries retain the actual relation and its projected fields" {
+    for (dialect, sql) in [
+        ("mariadb", "CREATE OR REPLACE TABLE dest SELECT id FROM src"),
+        ("sparksql", "CREATE TABLE dest SELECT id FROM src"),
+        ("databricks", "CREATE TABLE dest (SELECT id FROM src)"),
+        ("doris", "CREATE TABLE dest SELECT id FROM src"),
+        ("starrocks", "CREATE TABLE dest SELECT id FROM src"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert parsed[0].kind == "CREATE_TABLE_AS" && extract_tables(parsed) == ["dest", "src"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        let source = node_id("column", "src.id")
+        let output = column_id(.Some(node_id("table", "dest")), "id")
+        assert !result.summary.has_errors && result.edges.any { e => e.source == source && e.target == output }
+    }
+    let with_cte = "CREATE TABLE dest (WITH x AS (SELECT id FROM src) SELECT id FROM x)"
+    let result = analyze_at(AnalyzeRequest { sql: with_cte, dialect: "sparksql" }, 0)
+    assert result.nodes.any { n => n.qualified_name == .Some("src") }
+}
+
+test "view locks and table storage suffixes do not name inputs or alter projected fields" {
+    for sql in [
+        "CREATE VIEW v AS LOCKING ROW FOR ACCESS SELECT id FROM sales",
+        "REPLACE VIEW v AS LOCKING TABLE guard FOR READ SELECT id FROM sales",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "teradata")?
+        assert extract_tables(parsed) == ["v", "sales"]
+        let result = analyze_at(AnalyzeRequest { dialect: "teradata", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 2
+        assert result.nodes.filter { n => n.node_type == "table" }.map { n => n.label.clone() } == ["sales"]
+        let output = column_id(.Some(node_id("view", "v")), "id")
+        assert result.edges.any { e => e.source == node_id("column", "sales.id") && e.target == output }
+    }
+    for sql in [
+        "CREATE TABLE dest AS SELECT 1 AS id WITH NO DATA",
+        "CREATE MATERIALIZED VIEW dest AS SELECT 1 AS id WITH DATA",
+    ] {
+        let result = analyze_at(AnalyzeRequest { dialect: "postgres", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors
+        assert result.nodes.any { n => n.node_type == "column" && n.label == "id" && n.expression == .Some("1") }
+    }
+}
+
+test "ClickHouse materialized views produce their TO table and connect projected columns" {
+    let sql = "CREATE MATERIALIZED VIEW mv ON CLUSTER 'prod' TO db.sink (id UInt8) AS SELECT id FROM src"
+    let parsed = parse_sql_with_dialect(sql, "clickhouse")?
+    assert extract_tables(parsed) == ["mv", "db.sink", "src"]
+    let ctx = ddl_test_context("clickhouse", .None)
+    analyze_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    assert ctx.tracker.produced.contains("mv") && ctx.tracker.produced.contains("db.sink")
+    assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "src"
+    let source = node_id("table", "src")
+    let view_id = node_id("view", "mv")
+    let target = node_id("table", "db.sink")
+    assert ctx.edge_ids.contains(edge_id(source, view_id)) && ctx.edge_ids.contains(edge_id(view_id, target))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(view_id), "id"), column_id(.Some(target), "id")))
+    let engine = "CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() ORDER BY () POPULATE AS SELECT * FROM src"
+    assert extract_tables(parse_sql_with_dialect(engine, "clickhouse")?) == ["mv", "src"]
+    let refresh = "CREATE MATERIALIZED VIEW mv ON CLUSTER 'prod' REFRESH EVERY 1 DAY DEPENDS ON db.other SETTINGS refresh_retries=5 APPEND TO db.sink AS SELECT id FROM src"
+    let scheduled = parse_sql_with_dialect(refresh, "clickhouse")?
+    assert extract_tables(scheduled) == ["mv", "db.sink", "src"]
+    let run = ddl_test_context("clickhouse", .None)
+    analyze_ddl(mut run, scheduled[0].tokens, scheduled[0].kind)
+    assert run.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+    assert run.edge_ids.contains(edge_id(node_id("view", "mv"), node_id("table", "db.sink")))
+}
+
+test "leading WITH exposes its CTEs to CREATE TABLE AS with a second WITH list" {
+    let outer = "WITH cte1 AS (SELECT b FROM y) CREATE TABLE db.s AS"
+    let sql = "$outer WITH cte2 AS (SELECT b FROM cte1) SELECT * FROM cte2"
+    assert extract_tables(parse_sql(sql)?) == ["db.s", "cte2"]
+    assert extract_tables(parse_sql("$outer (SELECT * FROM cte1)")?) == ["db.s", "cte1"]
+    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql }, 0)
+    assert !result.summary.has_errors && !(result.nodes.any { n => n.node_type == "output" })
+    let first = scoped_id("cte", 0, "cte1")
+    let second = scoped_id("cte", 0, "cte2")
+    let dest = node_id("table", "db.s")
+    assert result.edges.any { e => e.source == node_id("table", "y") && e.target == first }
+    assert result.edges.any { e => e.source == first && e.target == second }
+    assert result.edges.any { e => e.source == second && e.target == dest }
+    assert result.edges.any { e => e.source == column_id(.Some(second.clone()), "b") &&
+        e.target == column_id(.Some(dest.clone()), "b") }
+    let ordinary = analyze_at(AnalyzeRequest {
+        dialect: "generic", sql: "WITH x AS (SELECT b FROM y) SELECT b AS create FROM x"
+    }, 0)
+    assert !ordinary.summary.has_errors && (ordinary.nodes.any { n => n.node_type == "output" })
+}
+
 test "CTAS uses the projected layout, preserving target types and query edges" {
     let ctx = ddl_test_context("postgres", .Some(SchemaMetadata {
         tables: [SchemaTable {

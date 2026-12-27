@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "ClickHouse EXPLAIN leaves the cursor on the statement after mode and settings" {
+    for sql in [
+        "EXPLAIN SELECT 1", "EXPLAIN AST SELECT * FROM x",
+        "EXPLAIN SYNTAX run_query_tree_passes=1 SELECT number FROM numbers(3)",
+        "EXPLAIN QUERY TREE run_passes=1, dump_passes=0 SELECT * FROM db.src",
+        "EXPLAIN PLAN indexes=1, actions=1 SELECT * FROM hits WHERE id = 3",
+        "EXPLAIN PIPELINE graph=1, compact=0 WITH q AS (SELECT 1) SELECT * FROM q",
+        "EXPLAIN ESTIMATE SELECT * FROM src", "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN WHATIF indexes='[1]' SELECT * FROM db.t",
+        "EXPLAIN actions=1, header=0 SELECT 1 UNION ALL SELECT 2 FORMAT TSV",
+    ] {
+        let t = lex(sql, "clickhouse")
+        let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+        let _ = val_click_explain_head(mut p)?
+        assert val_key(p) is "SELECT" | "WITH"
+        check_utility(sql, "clickhouse")?
+    }
+    check_utility("EXPLAIN CURRENT TRANSACTION FORMAT TabSeparated; EXPLAIN AST (EXPLAIN PLAN SELECT 1)", "clickhouse")?
+    check_utility("EXPLAIN CREATE TABLE t (id Int32) ENGINE=Memory; EXPLAIN INSERT INTO dst SELECT * FROM src", "clickhouse")?
+    check_utility("EXPLAIN AST SHOW TABLES; EXPLAIN AST DROP TABLE db.t; EXPLAIN SYSTEM FLUSH LOGS", "clickhouse")?
+    check_val_error("EXPLAIN", "clickhouse", "a query for EXPLAIN, found: EOF")
+    check_val_error("EXPLAIN AST", "clickhouse", "an SQL statement, found: EOF")
+    check_val_error("EXPLAIN QUERY TREE INSERT INTO dst SELECT 1", "clickhouse", "a query for EXPLAIN")
+    check_val_error("EXPLAIN PLAN DROP TABLE t", "clickhouse", "a query for EXPLAIN")
+    check_val_error("EXPLAIN CURRENT TRANSACTION SELECT 1", "clickhouse", "end of statement, found: SELECT")
+    check_val_error("EXPLAIN SELECT 1 FORMAT JSON FORMAT TSV", "clickhouse", "end of statement, found: FORMAT")
+}
+
+test "ClickHouse EXPLAIN AST accepts an inner statement with independent output options" {
+    for sql in [
+        "EXPLAIN AST ((SELECT 1) SETTINGS x=1) FORMAT TSV",
+        "EXPLAIN AST (SELECT 1 FORMAT TSV) SETTINGS x=1",
+        "EXPLAIN AST (SELECT 1 INTO OUTFILE 'out.tsv') FORMAT TSV",
+        "EXPLAIN AST (EXPLAIN SELECT 1 FORMAT Null) FORMAT JSON",
+        "EXPLAIN AST (SELECT 1) UNION ALL (SELECT 2) FORMAT TSV",
+        "EXPLAIN AST SELECT 1 FORMAT TSV FORMAT Null",
+    ] { check_utility(sql, "clickhouse")? }
+    for invalid in [
+        "EXPLAIN AST ((SELECT 1) ORDER BY 1)", "EXPLAIN (SELECT 1 FORMAT TSV)",
+        "SELECT * FROM ((SELECT 1) SETTINGS x=1)", "EXPLAIN AST () FORMAT TSV",
+    ] { assert (try check_utility(invalid, "clickhouse")).is_err() }
+}
+
+test "ClickHouse EXPLAIN validates literal, map and parameter settings" {
+    for sql in [
+        "EXPLAIN x.y=1, y=-1, z=true SELECT 1", "EXPLAIN PLAN indexes=DEFAULT SELECT 1",
+        "EXPLAIN x={n:UInt64} SELECT 1", "EXPLAIN param_value=a.b SELECT 1",
+        "EXPLAIN x=map('a','b'), y={'k':'v'} SELECT 1",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("EXPLAIN PLAN indexes SELECT 1", "clickhouse", "a query for EXPLAIN")
+    check_val_error("EXPLAIN x= SELECT 1", "clickhouse", "a setting value")
+    check_val_error("EXPLAIN x=on SELECT 1", "clickhouse", "a setting value")
+    check_val_error("EXPLAIN x=1 + 2 SELECT 1", "clickhouse", "a query for EXPLAIN")
+    check_val_error("EXPLAIN x=1, SELECT 1", "clickhouse", "=, found: 1")
+    check_val_error("EXPLAIN x=map('k') SELECT 1", "clickhouse", ",, found: )")
+    check_val_error("EXPLAIN x={'k':1} SELECT 1", "clickhouse", "a string literal, found: 1")
+}
+
+test "ClickHouse table overrides take one table function and typed layout clauses" {
+    check_utility("EXPLAIN TABLE OVERRIDE mysql('h','db','t','u','p') COLUMNS (id UInt64) PARTITION BY id ORDER BY id", "clickhouse")?
+    check_utility("EXPLAIN TABLE OVERRIDE f() PARTITION BY id COLUMNS (id UInt32) SAMPLE BY id", "clickhouse")?
+    check_val_error("EXPLAIN TABLE OVERRIDE t", "clickhouse", "(, found: EOF")
+    check_val_error("EXPLAIN TABLE OVERRIDE f() COLUMNS ()", "clickhouse", "non-empty override columns")
+    check_val_error("EXPLAIN TABLE OVERRIDE f() UNIQUE KEY id", "clickhouse", "end of statement, found: UNIQUE")
+    check_val_error("EXPLAIN TABLE OVERRIDE f() ENGINE=Memory", "clickhouse", "end of statement, found: ENGINE")
+    check_val_error("EXPLAIN TABLE OVERRIDE f() ORDER BY id ORDER BY key", "clickhouse", "end of statement, found: ORDER")
+}

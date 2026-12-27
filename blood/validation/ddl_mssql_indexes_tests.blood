@@ -1,0 +1,91 @@
+namespace flowscope
+
+test "Named SQL Server indexes retain CREATE_INDEX metadata and dialect gates" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE PRIMARY XML INDEX px ON dbo.docs(body) WITH (XML_COMPRESSION = ON)",
+            "CREATE XML INDEX path_ix ON docs(body) USING XML INDEX px FOR PATH",
+            "CREATE XML INDEX title_ix ON docs(body) USING XML INDEX px FOR (title)",
+            "CREATE SELECTIVE XML INDEX sx ON docs(body) WITH XMLNAMESPACES ('urn:test' AS ns) FOR (title = '/ns:doc/title' AS XQUERY 'xs:string' MAXLENGTH(32) SINGLETON, rank = '/rank' AS SQL INT)",
+            "CREATE SPATIAL INDEX sx ON maps(g) USING GEOMETRY_GRID WITH (BOUNDING_BOX = (XMIN=-10.5, YMIN=0, XMAX=10, YMAX=14), GRIDS = (LEVEL_1=HIGH, LEVEL_3=MEDIUM), CELLS_PER_OBJECT=8192, MAXDOP=2) ON [PRIMARY]",
+            "CREATE SPATIAL INDEX auto_ix ON maps(g) USING GEOGRAPHY_AUTO_GRID WITH (GRIDS=(HIGH,LOW), CELLS_PER_OBJECT=1)",
+        ] {
+            let rows = parse_sql_with_dialect(sql, d)?
+            assert rows.len() == 1 && rows[0].kind == "CREATE_INDEX"
+            assert rows[0].span == Span { start: 0, end: sql.len() }
+            assert val_statement_type(lex(sql, "postgres"), "postgres") == "UNKNOWN"
+        }
+        check_val_accept("ALTER INDEX sx ON docs FOR (ADD n='/count' AS SQL int SINGLETON, REMOVE title)", d)
+        let fulltext = parse_sql_with_dialect("CREATE FULLTEXT INDEX ON t KEY INDEX i", d)?
+        assert fulltext.len() == 1 && fulltext[0].kind == "UNKNOWN"
+    }
+    for sql in [
+        "CREATE JSON INDEX j ON docs(payload) FOR ('$.a', '$.b') WITH (OPTIMIZE_FOR_ARRAY_SEARCH = ON)",
+        "CREATE VECTOR INDEX v ON docs(embedding) WITH (METRIC='cosine', TYPE='diskann') ON ps(x)",
+    ] {
+        let rows = parse_sql_with_dialect(sql, "mssql")?
+        assert rows.len() == 1 && rows[0].kind == "CREATE_INDEX"
+        assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+        assert val_statement_type(lex(sql, "fabric"), "fabric") == "UNKNOWN"
+    }
+}
+
+test "XML path declarations and spatial index coordinates have fixed shapes" {
+    for sql in [
+        "CREATE PRIMARY XML INDEX i ON t(a,b)",
+        "CREATE XML INDEX i ON t(x)",
+        "CREATE XML INDEX i ON t(x) USING XML INDEX px FOR SIZE",
+        "CREATE SELECTIVE XML INDEX i ON t(x) FOR (a='/n' AS XQUERY)",
+        "CREATE SELECTIVE XML INDEX i ON t(x) FOR (a='/n' AS SQL)",
+        "ALTER INDEX i ON t FOR (a='/n')",
+        "ALTER INDEX i ON t FOR (REMOVE a, ADD b=)",
+        "CREATE SPATIAL INDEX i ON t(g) USING GEOGRAPHY_GRID WITH (BOUNDING_BOX=(0,0,1,1))",
+        "CREATE SPATIAL INDEX i ON t(g) WITH (BOUNDING_BOX=(0,0,1))",
+        "CREATE SPATIAL INDEX i ON t(g) WITH (BOUNDING_BOX=(XMIN=0, XMAX=1, YMIN=0, YMIN=2))",
+        "CREATE SPATIAL INDEX i ON t(g) WITH (GRIDS=(LEVEL_5=HIGH))",
+        "CREATE SPATIAL INDEX i ON t(g) WITH (MAXDOP=1, CELLS_PER_OBJECT=2)",
+        "CREATE SPATIAL INDEX i ON t(g) WITH (CELLS_PER_OBJECT=8193)",
+        "CREATE JSON INDEX i ON t(doc) FOR (1)",
+        "CREATE VECTOR INDEX i ON t(v) WITH (METRIC='manhattan')",
+        "CREATE VECTOR INDEX i ON t(v) WITH (TYPE='ivfflat')",
+    ] { assert (try parse_sql_with_dialect(sql, "mssql")).is_err() }
+}
+
+test "SQL Server index options depend on the index owner and operation" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "ALTER TABLE t ADD CONSTRAINT uq UNIQUE(k) WITH (ONLINE=ON, MAXDOP=2, RESUMABLE=ON)",
+            "ALTER TABLE t ADD x int UNIQUE WITH (MAX_DURATION=1 MINUTES, ONLINE=ON)",
+            "CREATE TABLE t (k INT INDEX ix NONCLUSTERED(k) INCLUDE(v), v INT)",
+            "CREATE TABLE t (k INT INDEX ix WITH (PAD_INDEX=ON) ON fg FILESTREAM_ON fs)",
+            "CREATE TYPE dbo.ids AS TABLE (k INT UNIQUE WITH (IGNORE_DUP_KEY=ON))",
+            "CREATE INDEX i ON t(k) WITH FILLFACTOR=100, PAD_INDEX, DROP_EXISTING",
+            "CREATE INDEX i ON t(k) WITH (IGNORE_DUP_KEY=ON(SUPPRESS_MESSAGES=OFF), MAXDOP=32767)",
+            "CREATE CLUSTERED COLUMNSTORE INDEX i ON t WITH (ORDER(k), COMPRESSION_DELAY=10080 MINUTES)",
+            "ALTER INDEX i ON t REBUILD PARTITION=@n+1 WITH (ONLINE=ON, MAXDOP=2)",
+            "ALTER INDEX i ON t RESUME WITH (MAX_DURATION=2 MINUTES, WAIT_AT_LOW_PRIORITY(MAX_DURATION=0,ABORT_AFTER_WAIT=NONE))",
+            "ALTER INDEX i ON t SET (ALLOW_ROW_LOCKS=OFF, COMPRESSION_DELAY=3 MINUTE)",
+            "DROP INDEX i ON t WITH (MOVE TO ps(k), ONLINE=ON, MAXDOP=2), dbo.t.j",
+        ] { check_val_accept(sql, d) }
+        for sql in [
+            "CREATE TABLE t (k INT UNIQUE WITH (ONLINE=ON))",
+            "CREATE TABLE t (k INT INDEX ix INCLUDE(v), v INT)",
+            r"CREATE TABLE t (k INT INDEX ix ($node_id))",
+            "ALTER TABLE t ADD UNIQUE(k) WITH (BUCKET_COUNT=1)",
+            "CREATE TYPE t AS TABLE (k INT, UNIQUE(k) WITH (PAD_INDEX=ON))",
+            "CREATE INDEX i ON t(k) WITH (FILLFACTOR=101)",
+            "CREATE INDEX i ON t(k) WITH (MAXDOP=32768)",
+            "CREATE INDEX i ON t(k) WITH (IGNORE_DUP_KEY=OFF(SUPPRESS_MESSAGES=ON))",
+            "CREATE INDEX i ON t(k) WITH (DATA_COMPRESSION=COLUMNSTORE)",
+            "CREATE NONCLUSTERED COLUMNSTORE INDEX i ON t(k) WITH (ORDER(k))",
+            "ALTER INDEX i ON t REBUILD PARTITION=1 WITH (FILLFACTOR=60)",
+            "ALTER INDEX i ON t REORGANIZE WITH (MAXDOP=2)",
+            "ALTER INDEX i ON t SET (COMPRESSION_DELAY=10081)",
+            "ALTER INDEX i ON t RESUME WITH (WAIT_AT_LOW_PRIORITY(MAX_DURATION=0,ABORT_AFTER_WAIT=SELF))",
+            "DROP INDEX i ON t WITH (MAXDOP=2, MAXDOP=1)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+        let sql = "CREATE UNIQUE INDEX ix ON t(k) WITH DATA_COMPRESSION=ROW ON PARTITIONS (2, 4, 6 TO 8)"
+        assert (try parse_sql_with_dialect(sql, d)).is_err()
+        let _ = parse_sql_input(sql, d, true)?
+    }
+}

@@ -1,0 +1,103 @@
+namespace flowscope
+
+// Doris and StarRocks use the same distribution and partition clauses.
+// A hash key is a name list while a partition key can be an expression.
+priv fn cp_olap_layout(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    for i in 2..t.len() {
+        if t[i].depth != t[0].depth { continue }
+        if t[i].upper is "SELECT" | "WITH" { break }
+        if !t[i - 1].word("BY") { continue }
+        if t[i - 2].word("DISTRIBUTED") && t[i].word("HASH") && val_at(t, i + 1) == "(" {
+            cp_mark_words(t[i - 2..i + 1], .Keyword, mut words)
+            let _ = cp_name_list(t, i + 2, mut words)
+        } else if t[i - 2].word("PARTITION") {
+            // A partition expression may be a call without enclosing
+            // parentheses. RANGE and LIST introduce a key list instead.
+            if !(t[i].upper is "RANGE" | "LIST") && t[i].ident() && val_at(t, i + 1) == "(" {
+                let end = cp_group_end(t, i + 1)
+                if end > i + 1 { cp_ddl_expression(t, i, end, dialect, mut words) }
+                continue
+            }
+            let open = if t[i].upper is "RANGE" | "LIST" { i + 1 } else { i }
+            if val_at(t, open) != "(" { continue }
+            cp_mark_words(t[i - 2..open], .Keyword, mut words)
+            let end = cp_group_end(t, open)
+            if end <= open { continue }
+            cp_ddl_expression(t, open + 1, end, dialect, mut words)
+            if t[i].word("RANGE") && val_at(t, end) == "(" {
+                let stop = cp_group_end(t, end)
+                for k in end + 1..stop {
+                    if t[k].depth == t[end].depth + 1 && (t[k].upper is "START" | "END" | "EVERY") &&
+                        val_at(t, k + 1) == "(" { words.insert(t[k].start, .Keyword) }
+                }
+            }
+        }
+    }
+}
+
+// INSERT labels precede the optional destination columns. Parentheses
+// here do not turn the label into a function call.
+priv fn cp_olap_insert(t: [Token], mut words: Map<u64, CpWord>) {
+    let i: u64 = 1
+    if val_at(t, i) is "INTO" | "OVERWRITE" { i += 1 }
+    if val_at(t, i) == "TABLE" { i += 1 }
+    cp_mark_words(t[..i], .Keyword, mut words)
+    i = cp_object_name(t, i, .Identifier, mut words)
+    if val_at(t, i) == "PARTITION" && val_at(t, i + 1) == "(" {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_name_list(t, i + 2, mut words)
+        i = cp_group_end(t, i + 1)
+    }
+    if val_at(t, i) == "WITH" && val_at(t, i + 1) == "LABEL" {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        i = cp_object_name(t, i + 2, .Identifier, mut words)
+    }
+    if val_at(t, i) == "(" && !(val_at(t, i + 1) is "SELECT" | "WITH") {
+        let _ = cp_name_list(t, i + 1, mut words)
+    }
+}
+
+priv fn cp_olap_load(t: [Token], dialect: str, routine: bool, mut words: Map<u64, CpWord>) {
+    let start: u64 = if routine { 3 } else { 2 }
+    cp_mark_words(t[..start], .Keyword, mut words)
+    let i = cp_object_name(t, start, .Identifier, mut words)
+    if routine && val_at(t, i) == "ON" {
+        words.insert(t[i].start, .Keyword)
+        i = cp_object_name(t, i + 1, .Identifier, mut words)
+    }
+    let depth: u64 = if routine { 0 } else { 1 }
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].depth != depth { continue }
+        if t[at].word("TABLE") && t[at - 1].word("INTO") {
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if t[at].text == "(" && t[at - 1].upper != "INFILE" {
+            let end = cp_group_end(t, at)
+            if end <= at { break }
+            if t[at - 1].upper is "COLUMNS" | "SET" {
+                cp_ddl_expression(t, i, end, dialect, mut words)
+            } else if !routine && !t[at - 1].word("PROPERTIES") {
+                let _ = cp_name_list(t, i, mut words)
+            }
+            i = end
+        } else if t[at].word("WHERE") {
+            let p = ValParser { t, i, sql: "", dialect }
+            if (try val_expr(mut p)).is_ok() {
+                cp_ddl_expression(t, i, p.i, dialect, mut words)
+                i = p.i
+            }
+        }
+    }
+}
+
+priv fn cp_olap_statement(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    if head == "INSERT" { cp_olap_insert(t, mut words) }
+    if head == "LOAD" && val_at(t, 1) == "LABEL" { cp_olap_load(t, dialect, false, mut words) }
+    if head == "CREATE" && val_at(t, 1) == "ROUTINE" && val_at(t, 2) == "LOAD" {
+        cp_olap_load(t, dialect, true, mut words)
+        return
+    }
+    if head is "CREATE" | "ALTER" { cp_olap_layout(t, dialect, mut words) }
+}

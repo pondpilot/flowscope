@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "rule filters preserve Unicode categories, scripts and escaped metacharacters" {
+    for (pattern, yes, no) in [
+        (r"^\p{Letter}+$", "é語", "a1"),
+        (r"^\p{Greek}+$", "π", "́"),
+        (r"^\w+$", "á‍", "½"),
+        (r"^\W+$", "½", "‍"),
+        (r"^[\w.]+$", ".नाम", "½"),
+        (r"^\v$", "\x0b", "\n"),
+        (r"^\\w$", r"\w", "a"),
+        (r"^\\v$", r"\v", "\x0b"),
+    ] {
+        let re = compile_filter(pattern)?
+        assert re.is_match(yes) && !re.is_match(no)
+    }
+}
+
+test "SQLFluff convention and reference filters use the raw token and honor lookaround" {
+    let config = r#"{"CV09":{"blocked_regex":["[","^old_(?!safe)","^tmp_\\p{Letter}+$"]}}"#
+    let issues = lint_test_findings("SELECT old_code, old_safe, tmp_π, tmp_6 FROM t", "postgres", "LINT_CV_009", config)?
+    assert issues.len() == 2
+    assert issues[0].message == "Use of blocked regex 'old_code'."
+    assert issues[1].message == "Use of blocked regex 'tmp_π'."
+    let rf = rf_filter(std.json.Value.parse(r#"{"ignore_words_regex":"^name(?=_ok)"}"#)?, false, false)
+    assert rf_ignored(rf, "name_ok") && !rf_ignored(rf, "name_bad")
+    assert cp_ignore_regex("(?=name)").is_none()
+}
+
+test "DuckDB column selectors use ASCII shorthand classes with Unicode literal matches" {
+    let cases: Vec<(str, Vec<str>)> = [
+        (r"^\w+$", ["π", "១"]), (r"^\d+$", ["a", "π", "១"]),
+        (r"^[[:alpha:]]+$", ["π", "4", "១"]), (r"^[[:^word:]]+$", ["a", "4"]),
+        (r"^[[:alpha:]\d]+$", ["π", "១"]),
+        (r"^\p{L}+$", ["4", "១"]), (r"^\p{Greek}+$", ["a", "4", "១"]),
+    ]
+    for (pattern, passthrough) in cases {
+        let ctx = query_test_context("duckdb")
+        let schema = SchemaMetadata { tables: [SchemaTable { name: "sales", columns: [
+            ColumnSchema { name: "a" }, ColumnSchema { name: "π" },
+            ColumnSchema { name: "4" }, ColumnSchema { name: "១" },
+        ] }] }
+        ctx.reg = schema_new(.Some(schema), "duckdb", mut ctx.issues)
+        let fields = query_test_sql(mut ctx, "UNPIVOT sales ON COLUMNS('$pattern') INTO NAME n VALUE v")
+        assert ctx.issues.is_empty()
+        let names = fields.map { c => c.name.clone() }
+        assert names.len() == passthrough.len() + 2
+        for i in 0..passthrough.len() { assert names[i] == passthrough[i] }
+    }
+}
