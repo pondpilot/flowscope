@@ -52,6 +52,8 @@ try {
       '--enable-mutable-globals',
       '--enable-nontrapping-float-to-int',
       '-Oz',
+      // Reuse repeated constants in large grammar functions across LLVM versions.
+      '--const-hoisting',
       '--optimize-stack-ir',
       '--merge-similar-functions',
       '--reorder-functions',
