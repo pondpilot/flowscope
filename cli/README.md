@@ -123,6 +123,9 @@ flowscope --lint --no-respect-gitignore ./queries
 # Apply supported auto-fixes, then report remaining violations
 flowscope --lint --fix queries/*.sql
 
+# On slow storage, sync each affected directory once per batch
+flowscope --lint --fix --batch-directory-sync --jobs 8 ./queries
+
 # Include unsafe patch fixes
 flowscope --lint --fix --unsafe-fixes queries/*.sql
 
@@ -161,6 +164,20 @@ table as a CTE requires `--unsafe-fixes`. Review the diff before committing.
 object of per-rule options and shared sections such as `core`, `indentation`,
 `layout` and `templater`. Use `--template jinja` or `--template dbt` with
 `--template-var name=value` to pass template variables.
+
+For independent files, the CLI writes and syncs temporary files in parallel,
+then replaces the originals in sorted path order. The default waits for the
+parent directory to sync after **each replacement**. On filesystems with
+expensive directory syncs, `--batch-directory-sync` lets the CLI replace up
+to `--jobs` files (at most 32) before syncing each affected directory once.
+Every changed file still gets its own data sync.
+
+Each replacement is atomic. A multi-file fix can finish partway through.
+With batching, a directory sync failure can leave the whole batch replaced,
+and a crash can lose more recent renames. The CLI stops on an error and
+still attempts to sync all directories it has changed. An abrupt termination
+may leave temporary files next to the originals. Use `--jobs 1` to process
+one file at a time.
 
 Use `--fix-only` with `--lint --fix` to skip reporting and print fixed stdin
 to stdout (or `-o`). This makes it easy to preview a change.

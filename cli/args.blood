@@ -29,6 +29,8 @@ priv struct Args {
     priv fix: bool
     @cli.Command(require: "fix", help: "Skip post-fix lint reporting")
     priv fix_only: bool
+    @cli.Command(require: "fix", help: "Sync each directory once per fix batch instead of after every rename")
+    priv batch_directory_sync: bool
     @cli.Command(require: "fix", help: "Allow unsafe lint fixes")
     priv unsafe_fixes: bool
     @cli.Command(require: "fix", help: "Enable additional structural rewrites")
@@ -89,6 +91,9 @@ test "argument parsing keeps repeated variables, file positions and comma-separa
     assert args.compact
     assert (try cli.parse<Args>(["--fix"])).is_err()
     assert (try cli.parse<Args>(["--lint", "--unsafe-fixes"])).is_err()
+    assert (try cli.parse<Args>(["--lint", "--batch-directory-sync"])).is_err()
+    assert !cli.parse<Args>(["--lint", "--fix"])?.batch_directory_sync
+    assert cli.parse<Args>(["--lint", "--fix", "--batch-directory-sync"])?.batch_directory_sync
     assert usage_error(cli.parse<Args>(["--lint", "--jobs", "0"])?).is_some()
     assert usage_error(cli.parse<Args>(["--template", "raw"])?).is_none()
     assert usage_error(cli.parse<Args>(["--template", "invalid"])?).is_some()

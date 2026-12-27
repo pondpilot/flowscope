@@ -32,6 +32,7 @@ priv struct Workload {
     priv pending: LintGroup = LintGroup {}
     priv mode: str = "raw"
     priv lint_only: bool = false
+    priv recovered: bool = false
 }
 
 // A document is a contiguous run of statements with the same source name
@@ -424,6 +425,7 @@ priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: A
         if mapping.tags.is_empty() && !comment { return }
     }
     let (statements, recovered) = parse_document(sql, request.dialect, name, mut work.issues, work.lint_only)
+    work.recovered = work.recovered || recovered
     if statements.is_empty() {
         // A skipped block may emit no SQL. Preserve source tag locations
         // and protect parameter names even if every statement fails parsing.
@@ -489,14 +491,28 @@ priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: A
     }
 }
 
+priv struct LintPass {
+    issues: Vec<Issue>
+    raw_spans: Vec<Span> = []
+    active_template: Option<std.json.Value> = .None
+}
+
 // Finish at the same diagnostics boundary on both strict and retry passes.
 // Expanding lineage for repeated SELECT l.*, r.* joins can double the
 // number of output columns at each level of an otherwise small input.
-priv fn lint_workload(request: AnalyzeRequest, extensions: bool) -> Vec<Issue> {
-    if check_input_size(request) is .Some(issue) { return [issue] }
+priv fn lint_workload(request: AnalyzeRequest, extensions: bool) -> LintPass {
+    if check_input_size(request) is .Some(issue) { return LintPass { issues: [issue] } }
     let work = prepare_workload(request, request.options ?? AnalysisOptions {}, extensions)
+    // Raw lint consumes the source and its statement spans. Keep those spans
+    // for the fixer's final comparison only after a complete native parse.
+    let spans: Vec<Span> = []
+    if !extensions && work.mode == "raw" && !work.recovered && work.issues.is_empty() && request.files.is_none() {
+        for stmt in work.statements {
+            if stmt.meta.span is .Some(span) { spans.push(span) }
+        }
+    }
     work.issues.append_move(move work.lint)
-    move work.issues
+    LintPass { issues: move work.issues, raw_spans: move spans }
 }
 
 priv fn prepare_workload(request: AnalyzeRequest, configured: AnalysisOptions, lint_only: bool = false) -> Workload {

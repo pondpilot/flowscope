@@ -292,7 +292,7 @@ test "LT12 reaches a Jinja comment-only source without exposing raw or failed te
             FileSource { name: "main.sql", content: "SELECT 1;\r\n" }
         ])
     }
-    let combined = lint_workload(request, true)
+    let combined = lint_workload(request, true).issues
     assert combined.len() == 2
     assert combined[0].code == "TEMPLATE_ERROR" && combined[0].source_name == .Some("first.sql")
     assert combined[1].code == "LINT_LT_012"

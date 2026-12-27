@@ -22,8 +22,8 @@ priv fn display_rule(code: str) -> str {
     "${key[5..7]}${key[digits..11]}"
 }
 
-priv fn lint_report(source: flowscope.FileSource, issues: Vec<flowscope.Issue>, table: bool) -> FileReport {
-    let report = FileReport { file: source.name.clone() }
+priv fn lint_report(name: str, sql: str, issues: Vec<flowscope.Issue>, table: bool) -> FileReport {
+    let report = FileReport { file: name.clone() }
     let offsets: Vec<(u64, u64)> = []
     for issue in issues {
         if !issue.code.starts_with("LINT_") && issue.code != "NOQA" && issue.severity != "error" { continue }
@@ -41,11 +41,11 @@ priv fn lint_report(source: flowscope.FileSource, issues: Vec<flowscope.Issue>, 
     let line: u64 = 1
     let col: u64 = 1
     for (offset, i) in offsets {
-        while at < offset && at < source.content.len() {
-            let b = source.content.byte(at)
+        while at < offset && at < sql.len() {
+            let b = sql.byte(at)
             if b is '\r' | '\n' {
                 // CRLF counts once, even when neighboring lines end in CR or LF alone.
-                if b != '\n' || at == 0 || source.content.byte(at - 1) != '\r' { line += 1 }
+                if b != '\n' || at == 0 || sql.byte(at - 1) != '\r' { line += 1 }
                 col = 1
             } else if b & 192 != 128 { col += 1 }
             at += 1

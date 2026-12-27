@@ -218,6 +218,24 @@ rewrites such as [RIGHT JOIN conversion](../blood/fixes/joins.blood) and
 nested CASE simplification. The implementation uses validated token ranges.
 Always review structural changes for intended semantics.
 
+### Reporting and saving fixes
+
+The CLI asks [the fixer](../blood/fixes/engine.blood) for the final SQL
+and its remaining findings in one call. A pass that already used standalone
+lint can return those findings directly. After a strict parse, the fixer
+checks that the lint grammar accepts the same raw statement spans without
+recovery. Otherwise it lints the final text again. Restoring a checkpoint
+also requires a fresh pass. The checks that validate candidate edits apply
+in both reporting modes.
+
+[File replacement](../cli/fix_files.blood) stages independent regular files
+in parallel. Aliases, shared file identities and uncertain targets use serial
+saves. Before each staged rename the CLI rechecks the resolved path, file
+identity, permissions and original bytes. That check and the rename are
+separate operations. Concurrent writers still need external coordination.
+See the [CLI guide](../cli/README.md#lint-and-auto-fix) for sync options and
+partial failure behavior.
+
 ## Verification
 
 Use `just test-blood -k 'lint'` for focused checks, `just test-cli` for file

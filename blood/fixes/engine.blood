@@ -6,6 +6,7 @@ priv struct FixState {
     total: u64 = 0
     errors: u64 = 0
     native_errors: u64 = 0
+    raw_spans: Vec<Span> = []
     // Keep the effective Jinja or dbt configuration across a layout trial.
     active_template: Option<std.json.Value> = .None
 }
@@ -28,58 +29,56 @@ pub fn lint_source(sql: str, dialect: str, config: std.json.Value, template: Opt
 
 priv fn fix_lint(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
                  retry: bool, lint_only: bool) -> Vec<Issue> {
-    let (issues, _) = fix_lint_context(sql, dialect, config, template, retry, lint_only)
-    move issues
+    fix_lint_context(sql, dialect, config, template, retry, lint_only).issues
 }
 
 priv fn fix_lint_context(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
-                         retry: bool, lint_only: bool) -> (Vec<Issue>, Option<std.json.Value>) {
+                         retry: bool, lint_only: bool) -> LintPass {
     // An empty file is a valid lint input. The analysis API distinguishes
     // an omitted request body from an explicitly supplied source file.
     if sql.len() <= MAX_SOURCE_BYTES && sql.trim_view().is_empty() {
-        return (lint_document(sql, dialect, config, [], 0, .None), .None)
+        return LintPass { issues: lint_document(sql, dialect, config, [], 0, .None) }
     }
     let request = AnalyzeRequest {
         sql: sql.clone(), dialect: dialect.clone(), template_config: template.clone(),
         options: .Some(AnalysisOptions { lint: .Some(config.clone()) })
     }
-    let issues = lint_workload(request, lint_only)
-    if retry && template.is_none() && fix_has_templates(sql) && fix_errors(issues, "PARSE_ERROR") &&
+    let pass = lint_workload(request, lint_only)
+    if retry && template.is_none() && fix_has_templates(sql) && fix_errors(pass.issues, "PARSE_ERROR") &&
         !(tmpl_lint_templater(config) is "raw" | "jinja" | "placeholder" | "python") {
         request.template_config = .Some(tmpl_mode_config("jinja"))
-        issues = lint_workload(request, lint_only)
-        if fix_errors(issues, "TEMPLATE_ERROR") {
+        pass = lint_workload(request, lint_only)
+        if fix_errors(pass.issues, "TEMPLATE_ERROR") {
             request.template_config = .Some(tmpl_mode_config("dbt"))
-            issues = lint_workload(request, lint_only)
+            pass = lint_workload(request, lint_only)
         }
     }
     // Use the mode that produced these findings, including automatic
     // retries. An explicit raw templater always means literal SQL.
-    let active: Option<std.json.Value> = if fix_has_templates(sql) {
+    pass.active_template = if fix_has_templates(sql) {
         if request.template_config is .Some(value) {
             if value.get_view("mode") is .Some(mode) && (mode.as_str() is .Some("jinja") | .Some("dbt")) {
                 move request.template_config
             } else { .None }
         } else if tmpl_lint_templater(config) == "jinja" { .Some(tmpl_mode_config("jinja")) } else { .None }
     } else { .None }
-    (move issues, move active)
+    pass
 }
 
 priv fn fix_state(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>) -> FixState {
     // Only fall back to lint extensions when the native grammar needs
     // them. A fix must not introduce a dialect error hidden by that retry.
     let strict = val_lint_extensions(dialect)
-    let (issues, active) = fix_lint_context(sql, dialect, config, template, true, !strict)
-    let state = FixState { issues: move issues, active_template: move active }
+    let pass = fix_lint_context(sql, dialect, config, template, true, !strict)
+    let native_errors: u64 = 0
     if strict {
-        for issue in state.issues {
-            if issue.code is "PARSE_ERROR" | "TEMPLATE_ERROR" { state.native_errors += 1 }
+        for issue in pass.issues {
+            if issue.code is "PARSE_ERROR" | "TEMPLATE_ERROR" { native_errors += 1 }
         }
-        if state.native_errors > 0 {
-            let (retried, mode) = fix_lint_context(sql, dialect, config, template, true, true)
-            state.issues = move retried
-            state.active_template = move mode
-        }
+        if native_errors > 0 { pass = fix_lint_context(sql, dialect, config, template, true, true) }
+    }
+    let state = FixState {
+        issues: move pass.issues, active_template: move pass.active_template, raw_spans: move pass.raw_spans, native_errors
     }
     for issue in state.issues {
         if issue.severity == "error" { state.errors += 1 }
@@ -264,12 +263,45 @@ priv fn fix_step(mut report: FixResult, dialect: str, config: std.json.Value, te
 /// between individually valid layout rules.
 pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
                template: Option<std.json.Value> = .None) -> FixResult {
+    let (report, _) = fix_passes(sql, dialect, config, options, template)
+    move report
+}
+
+// An extension retry already used the standalone lint path. For a successful
+// strict parse, verify that lint sees exactly the same document boundaries.
+// Lexer differences (e.g. digit-leading names) can otherwise change findings.
+priv fn fix_matches_lint(state: FixState, sql: str, dialect: str) -> bool {
+    if !val_lint_extensions(dialect) || state.native_errors > 0 { return true }
+    if state.raw_spans.is_empty() { return false }
+    let errors: Vec<Issue> = []
+    let (parsed, recovered) = parse_document(sql, dialect, .None, mut errors, true)
+    if recovered || !errors.is_empty() || parsed.len() != state.raw_spans.len() { return false }
+    for i in 0..parsed.len() {
+        if parsed[i].span != state.raw_spans[i] { return false }
+    }
+    true
+}
+
+/// Return the same findings as lint_source on the final SQL, retaining
+/// strict validation of every proposed edit.
+pub fn fix_and_lint(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
+                    template: Option<std.json.Value> = .None) -> (FixResult, Vec<Issue>) {
+    let (report, final) = fix_passes(sql, dialect, config, options, template)
+    if final is .Some(state) && fix_matches_lint(state, report.sql, dialect) {
+        return (move report, move state.issues)
+    }
+    let issues = lint_source(report.sql, dialect, config, template)
+    (move report, move issues)
+}
+
+priv fn fix_passes(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
+                   template: Option<std.json.Value>) -> (FixResult, Option<FixState>) {
     let report = FixResult { sql: sql.clone() }
     let deadline = std.perf.now_ns() + 30000000000
     let history = FixHistory {}
     history.seen.insert(sql.clone())
     let state = fix_state(sql, dialect, config, template)
-    if fix_errors(state.issues, "TEMPLATE_ERROR") { return report }
+    if fix_errors(state.issues, "TEMPLATE_ERROR") { return (move report, .None) }
     let options_by_rule = config.get("ruleConfigs") ?? .Null
     let core = options_by_rule.get("core") ?? .Null
     // SQLFluff's limit includes the final pass verifying stability. Retain
@@ -302,12 +334,15 @@ pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptio
             break
         }
         pass += 1
-        if pass == limit { return FixResult { sql: sql.clone(), skipped_due_to_regression: true } }
+        if pass == limit { return (FixResult { sql: sql.clone(), skipped_due_to_regression: true }, .None) }
     }
-    if history.checkpoint is .Some(saved) {
-        report = saved
+    // A restored checkpoint has a different source than the last pass.
+    if move history.checkpoint is .Some(saved) {
+        report = move saved
         report.skipped_due_to_regression = !report.changed && !report.skipped_due_to_comments
+        if report.changed { report.skipped_due_to_comments = false }
+        return (move report, .None)
     }
     if report.changed { report.skipped_due_to_comments = false }
-    report
+    (move report, .Some(move state))
 }

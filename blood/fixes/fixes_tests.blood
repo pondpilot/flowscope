@@ -551,3 +551,41 @@ test "nested layout fixes validate a line break and its new indentation together
     let rolled_back = fix_sql(update, "ansi", limit, FixOptions {})
     assert rolled_back.sql == update && !rolled_back.changed && rolled_back.skipped_due_to_regression
 }
+
+test "post-fix diagnostics follow the final text, lint grammar and effective templater" {
+    let config = std.json.Value.parse(r#"{"enabled":true}"#)?
+    for (dialect, sql) in [
+        ("postgres", "SELECT COUNT(1) FROM t\n"),
+        ("postgres", "SELECT t.*=1 FROM t\n"),
+        ("postgres", "SELECT  'π' AS name\r\nSELECT  FROM t"),
+        ("postgres", "SELECT  1 -- noqa: LT01\n"),
+        ("postgres", "SELECT  {{ 1 + 1 }} AS n\n"),
+        ("postgres", ""),
+        ("generic", "SELECT 1; SELECT COUNT(1) FROM t"),
+        ("mysql", "SELECT 2e2f FROM t\n"),
+        ("mysql", "/*!50000 SELECT 1\n"),
+        ("bigquery", "SELECT 1 SELECT 2\n"),
+        ("sqlite", "SELECT 1::INT\n"),
+        ("duckdb", "SELECT 0x42, t.* FROM t\n")
+    ] {
+        for template in [Option<std.json.Value>.None, .Some(tmpl_mode_config("raw"))] {
+            let (report, final) = fix_and_lint(sql, dialect, config, FixOptions {}, template)
+            assert final == lint_source(report.sql, dialect, config, template)
+            assert report.sql == fix_sql(sql, dialect, config, FixOptions {}, template).sql
+        }
+    }
+    for sql in ["SELECT {{ x }} FROM t", "{% if missing %}SELECT COUNT(1){% else %}SELECT 1{% endif %}", "select * from {{"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+        let (report, final) = fix_and_lint(sql, "postgres", config, FixOptions {}, template)
+        assert final == lint_source(report.sql, "postgres", config, template)
+    }
+}
+
+test "post-fix diagnostics use the original source after a runaway rollback" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CV04"],"ruleConfigs":{"core":{"runaway_limit":1}}}"#)?
+    let sql = "SELECT COUNT(1) AS n\n"
+    let (report, final) = fix_and_lint(sql, "postgres", config, FixOptions {})
+    assert !report.changed && report.skipped_due_to_regression && report.sql == sql
+    assert final == lint_source(sql, "postgres", config, .None)
+    assert final.len() == 1 && final[0].code == "LINT_CV_004"
+}
