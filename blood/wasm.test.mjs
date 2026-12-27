@@ -15,6 +15,7 @@ import init, {
   analyze_and_export_sql,
   cleanup,
   get_version,
+  analysis_buffer_size,
   analyze_sql,
   analyze_sql_json,
   completion_context_json,
@@ -100,6 +101,84 @@ test('request errors are structured and do not poison subsequent calls', () => {
   );
   assert.equal(recovered.statements.length, 2);
   assert.equal(recovered.issues[0].code, 'PARSE_ERROR');
+});
+
+test('analysis buffers scale with projects and columns, with bounded speculation', () => {
+  const project = { files: Array(98).fill({ content: 'SELECT 1' }) };
+  assert.equal(analysis_buffer_size(140000, project), 2800000);
+  assert.equal(analysis_buffer_size(140000, JSON.stringify(project)), 2800000);
+  const wide = { schema: { tables: [{ columns: Array(1024).fill({}) }] } };
+  assert.equal(analysis_buffer_size(80000, wide), 1024 * 1024);
+  assert.equal(analysis_buffer_size(300000, { files: Array(200) }), 4 * 1024 * 1024);
+  assert.equal(analysis_buffer_size(6000000, project), 6000000);
+  assert.equal(analysis_buffer_size(300000, { sql: '/* long comment */' }), 512 * 1024);
+  assert.equal(analysis_buffer_size(300000, '{'), 512 * 1024);
+  assert.equal(analysis_buffer_size(120, {}), 65536);
+});
+
+test('failed speculative allocations fall back, retry exactly and free both buffers', async (t) => {
+  const memory = new WebAssembly.Memory({ initial: 32 });
+  const allocations = [];
+  const frees = [];
+  const calls = [];
+  const exports = {
+    memory,
+    blood_alloc(size) {
+      allocations.push(size);
+      if (size > 1000000) return 0;
+      return allocations.length === 1 ? 16 : 200000;
+    },
+    blood_free(ptr, size) {
+      frees.push([ptr, size]);
+    },
+    flowscope_request(op, now, input, length, output, capacity) {
+      calls.push([now, capacity]);
+      return 700000n;
+    },
+    flowscope_export() {
+      throw new Error('unexpected export');
+    },
+  };
+  t.mock.method(WebAssembly, 'instantiate', async () => ({ instance: { exports } }));
+  t.after(cleanup);
+  await init(bytes);
+  const json = JSON.stringify({ files: Array(80).fill({ content: 'x'.repeat(1000) }) });
+  assert.equal(analyze_sql_json(json).length, 700000);
+  assert.deepEqual(allocations, [json.length, json.length * 20, json.length, 700000]);
+  assert.deepEqual(calls, [
+    [calls[0][0], json.length],
+    [calls[0][0], 700000],
+  ]);
+  assert.deepEqual(frees, [
+    [200000, json.length],
+    [200000, 700000],
+    [16, json.length],
+  ]);
+});
+
+test('only expanding exports reserve more than the input length', async (t) => {
+  const sizes = [];
+  const exports = {
+    memory: new WebAssembly.Memory({ initial: 8 }),
+    blood_alloc: () => 16,
+    blood_free() {},
+    flowscope_request() {
+      throw new Error('unexpected analysis');
+    },
+    flowscope_export(op, now, input, length, output, capacity) {
+      sizes.push(capacity);
+      return 1n;
+    },
+  };
+  t.mock.method(WebAssembly, 'instantiate', async () => ({ instance: { exports } }));
+  t.after(cleanup);
+  await init(bytes);
+  const json = ' '.repeat(100000);
+  export_json(json, { compact: true });
+  export_json(json);
+  export_to_duckdb_sql(json);
+  export_mermaid(json);
+  assert.deepEqual(sizes, [100000, 200000, 225000, 100000]);
 });
 
 test('responses larger than the first buffer survive retries and memory growth', () => {

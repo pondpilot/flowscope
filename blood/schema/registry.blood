@@ -14,7 +14,7 @@ pub struct Registry {
     priv ddl_seeded: Set<str> = Set.new()
     priv imported: Set<str> = Set.new()
     priv tables: Map<str, ResolvedSchemaTable> = Map.new()
-    priv duck_fields: Map<str, DuckCatalogFields> = []
+    priv field_indexes: Map<str, CatalogFields> = []
 }
 
 priv fn schema_optional_name(reg: Registry, name: Option<str>) -> Option<str> {
@@ -51,7 +51,7 @@ pub fn schema_new(input: Option<SchemaMetadata>, dialect: str, mut issues: Vec<I
         let key = schema_table_key(reg, table)
         let _ = reg.known_tables.insert(key.clone())
         let _ = reg.imported.insert(key.clone())
-        schema_index_duck_fields(mut reg, key, table.columns)
+        schema_index_fields(mut reg, key, table.columns)
         reg.tables.insert(key, ResolvedSchemaTable {
             catalog: table.catalog.clone()
             schema: table.schema.clone()
@@ -151,13 +151,13 @@ pub fn schema_register_as(mut reg: Registry, table: ResolvedSchemaTable, seed: b
         temporary: if table.temporary is .Some(true) { .Some(true) } else { .None }
         constraints: table.constraints.clone()
     }
-    schema_index_duck_fields(mut reg, key, entry.columns)
+    schema_index_fields(mut reg, key, entry.columns)
     reg.tables.insert(key, entry)
 }
 
 pub fn schema_remove(mut reg: Registry, canonical: str) {
     if reg.imported.contains(canonical) { return }
-    let _ = reg.duck_fields.remove(canonical)
+    let _ = reg.field_indexes.remove(canonical)
     let _ = reg.tables.remove(canonical)
     let _ = reg.known_tables.remove(canonical)
     let _ = reg.forward_declared.remove(canonical)

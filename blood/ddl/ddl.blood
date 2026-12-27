@@ -96,7 +96,7 @@ priv fn ddl_clone_inputs(mut ctx: Context, t: Vec<Token>, target: DdlTarget, sou
     // Attach only columns that exist on both sides.
     let binding = ColumnBinding { canonical: key }
     for column in dest.columns {
-        let .Some(i) = schema_column_index(ctx.reg, original.columns, column.name) else { continue }
+        let .Some(i) = schema_column_index(ctx.reg, original.columns, column.name, binding.canonical) else { continue }
         let input = column_add_source(mut ctx, binding, ColumnRef { column: original.columns[i].name.clone() })
         column_flow(mut ctx, input, column_id(.Some(owner.clone()), column.name), .None, false)
     }

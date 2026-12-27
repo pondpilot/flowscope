@@ -80,7 +80,7 @@ priv fn column_source_ids(ctx: Context, owner: ColumnBinding, qualifier: Option<
 priv fn column_add_source(mut ctx: Context, owner: ColumnBinding, reference: ColumnRef) -> str {
     let normalized = normalize_identifier(ctx.reg, reference.column)
     let declared: Option<str> = .None
-    if ctx.reg.duck_fields.get_view(owner.canonical) is .Some(fields) && fields.collisions.contains(normalized) {
+    if ctx.reg.field_indexes.get_view(owner.canonical) is .Some(fields) && fields.duck_collisions.contains(normalized) {
         normalized = rel_field_key(ctx.reg, reference.column)
         // The flattened graph keys physical columns by qualified name.
         // Its spelling must also be independent of reference order.

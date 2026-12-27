@@ -299,7 +299,7 @@ priv fn column_candidate(ctx: Context, relation: Relation, normalized: str, has_
         if (projected.columns.any { output => output.name == normalized }) { return true }
     } else if (relation.columns.any { output => output.name == normalized }) { return true }
     if relation.kind != "cte" && ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
-        if ctx.reg.duck_fields.get_view(relation.canonical) is .Some(fields) { return fields.positions.contains(normalized) }
+        if ctx.reg.field_indexes.get_view(relation.canonical) is .Some(fields) { return fields.positions.contains(normalized) }
         for column in table.columns {
             if normalize_identifier(ctx.reg, column.name) == normalized { return true }
         }
