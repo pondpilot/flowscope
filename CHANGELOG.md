@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added [repeatable PostgreSQL benchmarks](blood/benchmark/sql/README.md) for FlowScope, SQLGlot and SQLFluff with a saved report, README chart and comparisons between runs.
+- Added [`--batch-directory-sync`](cli/README.md#lint-and-auto-fix) to sync each affected directory once per fix batch. Per-file directory sync remains the default.
 - Added 24 [SQL dialects](docs/dialect-coverage.md) across the CLI, web editor and analysis API, including Trino, Spark SQL, DB2, MariaDB and Fabric.
 - Added nine [lint rules](docs/linter-architecture.md), including BigQuery, Oracle, PostgreSQL and SQL Server checks. Select rules with `--rules` or `enabledRules`, including SQLFluff groups, aliases and globs.
 - Added [optional comparisons](docs/dialect-parity.md) for SQLGlot parsing and completions, SQLFluff diagnostics and repeated file fixes.
@@ -18,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reduced single-file lint startup and reused compatible final diagnostics when reporting fixes. Multi-file fixes now prepare independent files concurrently and replace them in input order.
+- Indexed declared columns on wide tables and reduced repeat WebAssembly calls for large projects and exports.
 - Expanded dialect-aware parsing, statement splitting and completion for queries, DDL, scripts and incomplete SQL. Completions use the visible CTEs, aliases, schema columns and dialect functions at the cursor.
 - Expanded function completions with dialect-specific argument order, native ClickHouse spelling and table functions such as Snowflake `GENERATOR` and Databricks `READ_FILES`. The [editor comparison](docs/dialect-parity.md#editor-completion) can replay calls in place.
 - Added [function suggestions](docs/dialect-coverage.md#editor-completion) in column definitions, variable assignments, historical queries and row counts. Completing a call keeps its existing arguments.

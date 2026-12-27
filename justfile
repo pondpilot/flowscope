@@ -192,6 +192,22 @@ parity-blood-wasm *ARGS: build-wasm
 bench-blood *ARGS: build-wasm build-blood-lib
     node blood/benchmark/run.mjs "$@"
 
+# Measure the release engine, CLI and WASM against the same PostgreSQL inputs.
+[positional-arguments]
+bench-sql *ARGS: build-cli
+    uv run --no-project --python 3.13 python blood/benchmark/sql/run.py "$@"
+
+[positional-arguments]
+bench-compare old new:
+    uv run --no-project --python 3.13 python blood/benchmark/sql/report.py compare "$@"
+
+# Regenerate the README chart from the versioned benchmark report.
+bench-chart:
+    uv run --no-project --python 3.13 python blood/benchmark/sql/report.py chart
+
+test-bench-sql:
+    uv run --no-project --python 3.13 python blood/benchmark/sql/test_report.py
+
 # Compare the native parser with the SQLGlot and SQLFluff fixture trees.
 [positional-arguments]
 dialect-parity *ARGS: build-blood

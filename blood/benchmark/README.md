@@ -1,5 +1,8 @@
 # Blood and Rust performance
 
+For SQLGlot and SQLFluff comparisons, the CLI save benchmark and saved
+run comparisons, see the [PostgreSQL benchmark](sql/README.md).
+
 Run from the repository root with Node 22.18+ for the TypeScript demo data,
 the [Blood toolchain](../README.md#build-and-run) and Rust. On Linux, the
 full benchmark builds the native libraries, links the driver and uses the
@@ -53,8 +56,8 @@ timed 24 paired rounds with alternating order. Browser timings include
 JSON conversion and exclude page rendering, schema preparation and the
 app's analysis cache.
 
-Both Blood WASM results exceed 2.2 MB, so the [adapter](../../packages/core/wasm/flowscope_wasm.js)
-repeats the analysis after its 512 KiB first allocation. In a separate
+Both Blood WASM results exceeded 2.2 MB, so the adapter used in this run
+repeated the analysis after its 512 KiB first allocation. In a separate
 24-round experiment, raising only that cap to 3 MiB reduced the unlinted
 median from 117.66 to 64.34 ms with the same output. Native calls reuse
 the buffer sized during warmup.
@@ -113,11 +116,13 @@ matched in Node and 155 in the native comparison. See [the compatibility
 record](../PARITY.md). The production Blood module was 6,664,638 bytes
 (2,097,145 gzip) and the Rust module was 9,044,893 bytes (2,825,022 gzip).
 
-The [production adapter](../../packages/core/wasm/flowscope_wasm.js) scales
-the initial analysis output buffer with the input size, with a 64 KiB floor
-and up to 512 KiB of speculative space. It always allows at least the input
-size. It retries larger responses at their exact size. The E-commerce queries
-fit on the first pass in this run. Splitting remained slower in Node WASM.
+The E-commerce queries fit on the first pass in this run. Splitting remained
+slower in Node WASM. The [current adapter](../../packages/core/wasm/flowscope_wasm.js)
+always reserves at least 64 KiB or the input size, whichever is larger.
+For large inputs it uses file and declared column counts to estimate space
+up to 4 MiB for analysis, and input size to estimate up to 8 MiB for DuckDB
+SQL and JSON exports. If the estimate fails to allocate, it falls back to
+the minimum. Larger responses retry at the exact size with the same timestamp.
 
 ## Earlier browser and native measurements on 2026-12-26 UTC
 
