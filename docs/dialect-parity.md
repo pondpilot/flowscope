@@ -8,8 +8,8 @@ still produce different diagnostics, edits or lineage.
 ## Results on the pinned inputs
 
 The baseline uses FlowScope revision `4bf4a7c1`. The current results are from
-FlowScope revision `aa9bf92f` with the same comparison inputs. Counts include every eligible input, including those for which
-the earlier engine lacked a dialect. The two statement sets overlap.
+FlowScope revision `aa9bf92f` with the same comparison inputs. Counts include
+every eligible input, including those for which the earlier engine lacked a dialect. The two statement sets overlap.
 
 | Check | Baseline | Current | Inputs |
 | --- | ---: | ---: | ---: |
@@ -43,7 +43,8 @@ unfixable were unchanged.
 
 The current parser replay accepted 30,516 of 30,891 eligible SQLGlot and SQLFluff
 inputs, including 17,570 of 17,802 individual SQLFluff statements. It matched
-4,122 of 4,185 direct table lists. It rejected all 456 malformed controls. Both remaining
+4,122 of 4,185 direct table lists. It rejected all 456 malformed controls. Both
+remaining
 negative examples use Teradata hexadecimal character literals. Some new
 rejections are deliberate. For example, a SQL Server `QUALIFY` clause and a
 PostgreSQL statement with conflicting volatility options should not pass a
