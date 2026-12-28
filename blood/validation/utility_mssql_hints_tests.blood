@@ -6,7 +6,7 @@ test "SQL Server query hints bind the source before the optional table hints" {
             "TABLE HINT(t)", "TABLE HINT(.dbo.t, NOLOCK XLOCK)", "TABLE HINT(...[select], SNAPSHOT)",
             "TABLE HINT(db..t, INDEX (i1, i2) FORCESEEK), TABLE HINT(#other), RECOMPILE",
             "TABLE HINT(t, FORCESEEK (ix(a,b)), SPATIAL_WINDOW_MAX_CELLS = 42)",
-            "TABLE HINT([db].[s].[t], INDEX = ix, FORCESCAN), MAXDOP 2"
+            "TABLE HINT([db].[s].[t], INDEX = (ix), FORCESCAN), MAXDOP 2"
         ] { check_val_accept("SELECT * FROM t OPTION ($hint)", dialect) }
         for hint in [
             "TABLE HINT", "TABLE HINT()", "TABLE HINT(....x)", "TABLE HINT(db.)", "TABLE HINT(t AS a)",

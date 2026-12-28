@@ -66,7 +66,8 @@ priv fn val_mssql_table_hint(mut p: ValParser) fails { ValError } {
         p.i += 1
     } else if val_take(mut p, "INDEX") {
         if val_take(mut p, "=") {
-            let grouped = p.lint_extensions && val_take(mut p, "(")
+            let grouped = val_take(mut p, "(")
+            if !grouped && !p.lint_extensions { fail val_expected(p, "(") }
             val_mssql_hint_index(mut p)?
             if grouped { val_need(mut p, ")")? }
         } else {
