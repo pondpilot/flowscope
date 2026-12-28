@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-28
+
+FlowScope now uses one Blood engine across the CLI, browser and npm package
+([#77](https://github.com/pondpilot/flowscope/pull/77)). It supports 38 SQL
+dialects and 81 lint rules ([#78](https://github.com/pondpilot/flowscope/pull/78)).
+If you installed the CLI with Cargo, switch to a [prebuilt archive](cli/README.md#prebuilt-binaries).
+
 ### Added
 
 - Added [repeatable PostgreSQL benchmarks](blood/benchmark/sql/README.md) for FlowScope, SQLGlot and SQLFluff with a saved report, README chart and comparisons between runs.
