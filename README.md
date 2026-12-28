@@ -240,7 +240,7 @@ can leave more files replaced. These timings depend on storage and system load.
 | --- | ---: | ---: |
 | SQLGlot and SQLFluff parser corpus accepted | 30,516 / 30,891 | **98.79%** |
 | SQLGlot direct table lists, including order and duplicates | 4,122 / 4,185 | **98.49%** |
-| SQLFluff statements accepted by the parser | 17,571 / 17,802 | **98.70%** |
+| SQLFluff statements accepted by the parser | 17,570 / 17,802 | **98.70%** |
 | SQLFluff diagnostics on isolated rule cases | 3,144 / 3,144 | **100%** |
 | SQLFluff diagnostics on whole files | 2,671 / 2,699 | **98.96%** |
 | SQLFluff output with FlowScope's safe fixes | 2,575 / 2,699 | **95.41%** |

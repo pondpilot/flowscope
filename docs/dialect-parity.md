@@ -42,7 +42,7 @@ comment inside a `CASE` expression in ST02. All 437 cases marked
 unfixable were unchanged.
 
 The current parser replay accepted 30,516 of 30,891 eligible SQLGlot and SQLFluff
-inputs, including 17,571 of 17,802 individual SQLFluff statements. It matched
+inputs, including 17,570 of 17,802 individual SQLFluff statements. It matched
 4,122 of 4,185 direct table lists. It rejected all 456 malformed controls. Both remaining
 negative examples use Teradata hexadecimal character literals. Some
 new rejections are deliberate. For example, a SQL Server `QUALIFY` clause
