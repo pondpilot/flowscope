@@ -274,6 +274,13 @@ priv fn val_special_invocation(mut p: ValParser, name: u64) -> bool fails { ValE
             if !p.lint_extensions || !val_lint_call_pair(mut p, true)? { val_expr(mut p)? }
             val_need(mut p, "AS")?
             val_cast_target(mut p)?
+            // PostgreSQL permits a collation on the cast target, as in
+            // CAST(value AS TEXT COLLATE "de_DE"). Keep it attached to
+            // the type before the closing delimiter so ordinary call
+            // arguments cannot consume COLLATE as an expression.
+            if p.dialect == "postgres" && val_take(mut p, "COLLATE") {
+                val_collation_name(mut p)?
+            }
             val_need(mut p, ")")?
             return false
         },
