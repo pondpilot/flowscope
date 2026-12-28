@@ -1,0 +1,58 @@
+name: Deploy production Pages site
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build and deploy production Pages site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: pages-preview
+      url: https://flowscope-app.pages.dev/
+    env:
+      BLOOD_JOBS: 4
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - uses: taiki-e/install-action@eaf2f5d8c222536e2dcd3c9c17a3c4e65f09380b # just
+      - name: Install the pinned compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld
+          node scripts/install-blood.mjs
+      - name: Build the production web app
+        run: |
+          just install
+          git diff --exit-code -- package.lock yarn.lock
+          just build-app
+      - name: Install Wrangler outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir pages-cli
+          yarn --cwd pages-cli add --ignore-scripts --non-interactive --exact wrangler@4.177.0
+      - name: Check the production Pages project
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" +            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/flowscope-app" |
+            jq -e '.success and .result.name == "flowscope-app" and .result.production_branch == "master"' > /dev/null
+      - name: Deploy production Pages site
+        working-directory: ${{ runner.temp }}/pages-cli
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          node_modules/.bin/wrangler pages deploy "$GITHUB_WORKSPACE/app/dist" +            --project-name flowscope-app +            --branch master +            --commit-hash "$GITHUB_SHA" +            --commit-dirty=false
