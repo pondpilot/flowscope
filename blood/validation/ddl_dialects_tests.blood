@@ -80,7 +80,9 @@ test "PostgreSQL key lists contain column names and a final optional WITHOUT OVE
     check_val_error("ALTER TABLE t ADD PRIMARY KEY (i DESC)", "postgres", "Expected: ), found: DESC")
     check_val_error("CREATE INDEX i ON t (d WITHOUT OVERLAPS)", "postgres", "Expected: ), found: WITHOUT")
     check_val_accept("ALTER TABLE t DETACH PARTITION app.p CONCURRENTLY", "postgres")
+    check_val_accept("ALTER TABLE t DETACH PARTITION app.p FINALIZE", "postgres")
     check_val_accept("ALTER TABLE t DETACH PARTITION \"concurrently\" FINALIZE", "postgres")
+    check_val_error("ALTER TABLE t DETACH PARTITION app.p CONCURRENTLY FINALIZE", "postgres", "end of statement, found: FINALIZE")
     check_val_error("ALTER TABLE t DETACH PARTITION CONCURRENTLY", "postgres", "partition name, found: CONCURRENTLY")
 }
 
