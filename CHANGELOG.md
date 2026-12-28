@@ -27,6 +27,9 @@ If you installed the CLI with Cargo, switch to a [prebuilt archive](cli/README.m
 
 ### Changed
 
+- Tightened dialect-native parsing for MariaDB database options, inline checks,
+  visible columns, index tails and `ALTER CHECK`, SQL Server filegroups and
+  table-variable constraints, and Spark `COMMENT`/`PARTITIONED BY` placement.
 - Reduced single-file lint startup and reused compatible final diagnostics when reporting fixes. Multi-file fixes now prepare independent files concurrently and replace them in input order.
 - Indexed declared columns on wide tables and reduced repeat WebAssembly calls for large projects and exports.
 - Expanded dialect-aware parsing, statement splitting and completion for queries, DDL, scripts and incomplete SQL. Completions use the visible CTEs, aliases, schema columns and dialect functions at the cursor.

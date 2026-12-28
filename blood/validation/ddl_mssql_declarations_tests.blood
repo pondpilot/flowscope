@@ -7,6 +7,7 @@ test "SQL Server checks constraints in the containing table declaration" {
             "ALTER TABLE t ADD x INT DEFAULT 1 WITH VALUES NOT NULL",
             "CREATE TYPE ids AS TABLE (x INT, CHECK(x > 0), INDEX i(x) WITH (PAD_INDEX=ON))",
             "DECLARE @t TABLE (x INT UNIQUE WITH (PAD_INDEX=ON))",
+            "DECLARE @X TABLE (Id INT NOT NULL, CONSTRAINT PK_Id PRIMARY KEY (Id))",
             "CREATE EXTERNAL TABLE t (k INT NOT NULL, v CHAR(5) COLLATE lang NULL) WITH (DATA_SOURCE=d)",
         ] { check_utility(sql, d)? }
         for sql in [

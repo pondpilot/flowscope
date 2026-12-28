@@ -138,7 +138,10 @@ priv fn val_mysql_charset(mut p: ValParser) -> bool {
 priv fn val_mysql_database_options(mut p: ValParser, alter: bool) fails { ValError } {
     let start = p.i
     let native = p.dialect is "mysql" | "mariadb"
-    let mysql = p.dialect != "mariadb" || p.lint_extensions
+    // MariaDB supports the same database READ ONLY and DEFAULT ENCRYPTION
+    // clauses in its native grammar. Keep the value rules shared with MySQL
+    // while retaining MariaDB's 0/1/DEFAULT branch below.
+    let mysql = true
     let read_only: u64 = 2
     loop {
         if alter && mysql && val_pair(mut p, "READ", "ONLY") {

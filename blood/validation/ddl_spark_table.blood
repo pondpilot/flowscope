@@ -152,7 +152,10 @@ priv fn val_spark_sql_table(mut p: ValParser, prefix: str, conditional: bool) ->
     let row = ""
     let format = ""
     loop {
-        if !provider && (start == p.i || like) && val_take(mut p, "USING") {
+        // Spark SQL permits COMMENT and PARTITIONED BY before the provider
+        // clause. Keep OPTIONS/TBLPROPERTIES followed by USING invalid,
+        // since those clauses are terminal in Spark's table grammar.
+        if !provider && (start == p.i || like || comment || partitioned) && val_take(mut p, "USING") {
             if strict && (!row.is_empty() || !format.is_empty()) { fail val_expected(p, "a table without Hive storage") }
             provider = true
             val_spark_static_name(mut p)?
