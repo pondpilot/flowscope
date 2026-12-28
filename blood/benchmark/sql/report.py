@@ -155,8 +155,14 @@ def markdown(data):
     checks = data["checks"]
     versions = data["versions"]
     workload = data["workload"]
+    host = data["host"]
+    cpu = host["cpu"].partition(" w/ ")[0]
+    storage = f" on {host['filesystem']}" if "filesystem" in host else ""
+    alt = []
     rows = []
-    for op, title, _, _ in TASKS:
+    for op, title, other, label in TASKS:
+        speedup = times[f"{other}.{op}"] / times[f"flowscope.{op}"]
+        alt.append(f"{title} {speedup:.1f}× faster than {label}.")
         values = [
             duration(times[key]) if (key := f"{engine}.{op}") in times else "—"
             for engine in ENGINES
@@ -164,17 +170,18 @@ def markdown(data):
         rows.append("| " + " | ".join([title, *values]) + " |")
     return f"""<picture>
   <source media="(max-width: 600px)" srcset="blood/benchmark/sql/performance-mobile.svg">
-  <img src="blood/benchmark/sql/performance.svg" width="840" alt="Median parse, lineage, lint and fix times for FlowScope, SQLGlot C and SQLFluff with its Rust parser. Full timings below.">
+  <img src="blood/benchmark/sql/performance.svg" width="840" alt="FlowScope speedups. {" ".join(alt)} Full timings below.">
 </picture>
 
-Median of **{data["rounds"]} in-memory runs** on {workload["files"]} PostgreSQL files ({checks["statements"]} statements).
-Lineage uses the {workload["views"]} Marketplace views independently. Each pair has its own time scale.
-The chart compares native FlowScope with SQLGlot {versions["sqlglot"]} using its C extension
-and SQLFluff {versions["sqlfluff"]} using its Rust parser.
+These are medians from **{data["rounds"]} in-memory runs** on {workload["files"]} PostgreSQL files ({checks["statements"]} statements).
+Parse and lineage compare native FlowScope with SQLGlot {versions["sqlglot"]} using its C extension.
+Lint and auto-fix compare it with SQLFluff {versions["sqlfluff"]} using its Rust parser.
+Each pair has its own time scale.
 
-FlowScope and SQLFluff matched on all {checks["findings"]} findings and produced byte-identical output for all {workload["files"]} files.
-FlowScope and SQLGlot agreed on the source columns for **{checks["matching_sources"] / checks["outputs"]:.2%}**
-of outputs ({checks["matching_sources"]:,}/{checks["outputs"]:,}). They handle window partition and ordering keys differently.
+FlowScope and SQLFluff matched on all {checks["findings"]} findings and produced byte-identical fixes across {workload["files"]} files.
+Analyzing the {workload["views"]} Marketplace views individually, FlowScope and SQLGlot agreed on the source columns
+for **{checks["matching_sources"] / checks["outputs"]:.2%}** of outputs ({checks["matching_sources"]:,}/{checks["outputs"]:,}).
+They handle window partition and ordering keys differently.
 
 <details>
 <summary>All timings, including the standard Python packages</summary>
@@ -183,10 +190,10 @@ of outputs ({checks["matching_sources"]:,}/{checks["outputs"]:,}). They handle w
 | --- | ---: | ---: | ---: | ---: | ---: |
 {chr(10).join(rows)}
 
-Measured on {data["host"]["os"]} with {data["host"]["cpu"]} after one warmup.
-Timing excludes startup, file I/O and verification. The parsers build different structures.
+The benchmark ran on {host["os"]} ({cpu}, CPython {versions["python"]}) after one warmup per operation.
+Library timings exclude startup, file I/O and verification. The parsers build different structures.
 
-**Writing fixes to disk.** With {workload["jobs"]} jobs, the FlowScope CLI replaced {checks["changed"]} files and
+**Writing fixes to disk.** With {workload["jobs"]} jobs{storage}, the FlowScope CLI replaced {checks["changed"]} files and
 reported {checks["remaining"]} remaining findings in **{duration(times["cli.fix"])}** by default and
 **{duration(times["cli.fix-batch"])}** with [`--batch-directory-sync`](cli/README.md#lint-and-auto-fix).
 Both modes sync every changed file. Batching delays directory syncs, so a failure

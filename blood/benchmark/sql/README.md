@@ -83,9 +83,12 @@ particularly sensitive to concurrent writes and sync latency.
 To refresh the published numbers, run the full accelerated comparison from a
 clean commit, inspect its results, and copy the reviewed JSON to
 [baseline.json](baseline.json). Then run the following commands. The previous
-baseline remains available in Git.
+baseline remains available in Git. You can use a tag or commit in place of `HEAD`
+in the first command to compare against an older run.
 
 ```sh
+git show HEAD:blood/benchmark/sql/baseline.json > "$out/prior.json"
+just bench-compare "$out/prior.json" blood/benchmark/sql/baseline.json
 ./node_modules/.bin/prettier --write blood/benchmark/sql/baseline.json
 just bench-chart
 just test-bench-sql

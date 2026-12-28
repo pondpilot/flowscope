@@ -166,8 +166,9 @@ object of per-rule options and shared sections such as `core`, `indentation`,
 `--template-var name=value` to pass template variables.
 
 For independent files, the CLI writes and syncs temporary files in parallel,
-then replaces the originals in sorted path order. The default waits for the
-parent directory to sync after **each replacement**. On filesystems with
+then replaces the originals in sorted path order. Where the OS and filesystem
+support directory syncs, the default waits for the parent directory to sync
+after **each replacement**. On filesystems with
 expensive directory syncs, `--batch-directory-sync` lets the CLI replace up
 to `--jobs` files (at most 32) before syncing each affected directory once.
 Every changed file still gets its own data sync.

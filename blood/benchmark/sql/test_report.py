@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from xml.etree import ElementTree
 
-from report import TASKS, chart, compare, load, medians
+from report import HERE, TASKS, chart, compare, load, markdown, medians
 from run import diagnostics
 
 
@@ -66,6 +66,16 @@ class Reports(unittest.TestCase):
             self.assertEqual(svg.count("10.0×"), 4)
             self.assertEqual(svg.count(">1.00 ms<"), 4)
             self.assertEqual(svg.count('width="35.60"'), 4)
+
+    def test_recorded_charts_and_timing_table_match_samples(self):
+        data = load(HERE / "baseline.json")
+        for mobile, name in [
+            (False, "performance.svg"),
+            (True, "performance-mobile.svg"),
+        ]:
+            self.assertEqual((HERE / name).read_text(), chart(data, mobile=mobile))
+        intro = (HERE.parents[2] / "README.md").read_text()
+        self.assertIn(markdown(data), intro)
 
     def test_columns_are_unicode_positions_and_findings_keep_duplicates(self):
         issue = {"code": "LINT_AL_001", "message": "alias", "span": {"start": 7}}
