@@ -30,6 +30,13 @@ test "Named SQL Server indexes retain CREATE_INDEX metadata and dialect gates" {
     }
 }
 
+test "SQL Server columnstore and variable initializers keep native forms" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("CREATE COLUMNSTORE INDEX index_name ON foo.bar", dialect)
+        check_utility("DECLARE @X int = (select col from src where id = 1)", dialect)?
+    }
+}
+
 test "XML path declarations and spatial index coordinates have fixed shapes" {
     for sql in [
         "CREATE PRIMARY XML INDEX i ON t(a,b)",

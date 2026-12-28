@@ -313,6 +313,7 @@ priv fn val_special_prefix(mut p: ValParser) -> bool fails { ValError } {
     match val_key(p) {
         "(" => {
             p.i += 1
+            let grouped_body = p.i
             if (p.dialect is "duckdb" | "clickhouse") && val_matches(p, ")") {
                 p.i += 1
                 return true
@@ -320,12 +321,11 @@ priv fn val_special_prefix(mut p: ValParser) -> bool fails { ValError } {
             if !((p.dialect is "mysql" | "mariadb") && val_mysql_qualifier(p)) &&
                 (val_matches(p, "SELECT") || val_scalar_relation(p.t, p.i, p.dialect) || (val_matches(p, "WITH") &&
                 !(p.dialect == "bigquery" && val_next_is(p, "(")))) {
-                let body = p.i
                 val_query(mut p)?
                 // PARTITION BY (a, b) wraps a list rather than a scalar.
-                if p.lint_extensions && p.dialect == "duckdb" && (p.t[body].upper is "FROM" | "SELECT" | "WITH") &&
-                    !(body >= 3 && p.t[body - 2].word("BY") && p.t[body - 3].word("PARTITION")) &&
-                    val_lint_call_query_end(p.t, body, p.i, p.dialect, .Scalar) < p.i {
+                if p.lint_extensions && p.dialect == "duckdb" && (p.t[grouped_body].upper is "FROM" | "SELECT" | "WITH") &&
+                    !(grouped_body >= 3 && p.t[grouped_body - 2].word("BY") && p.t[grouped_body - 3].word("PARTITION")) &&
+                    val_lint_call_query_end(p.t, grouped_body, p.i, p.dialect, .Scalar) < p.i {
                     fail val_expected(p, "a single scalar subquery target")
                 }
             } else if p.dialect == "sparksql" { val_spark_fields(mut p, true)? }
@@ -334,6 +334,18 @@ priv fn val_special_prefix(mut p: ValParser) -> bool fails { ValError } {
                 val_aliased_arguments(mut p, p.dialect == "clickhouse")?
             } else { val_expr_list(mut p)? }
             val_need(mut p, ")")?
+            // A window function may be wrapped in an extra pair of
+            // parentheses, for example `(LEAD(x)) OVER (...)`. The
+            // ordinary call suffix consumes OVER while it is still inside
+            // the call's own parentheses, so the outer grouped prefix must
+            // attach this suffix after its closing delimiter. Keep this
+            // narrow to a grouped call shape so `(x) OVER (...)` remains
+            // invalid in dialects that do not permit arbitrary expressions
+            // as window functions.
+            if grouped_body + 1 < p.t.len() && p.t[grouped_body].ident() && p.t[grouped_body + 1].text == "(" &&
+                val_take(mut p, "OVER") {
+                val_window(mut p)?
+            }
             if p.dialect == "oracle" && (val_key(p) is "DAY" | "YEAR") && (val_next(p) is "(" | "TO") {
                 val_interval_options(mut p)?
             }

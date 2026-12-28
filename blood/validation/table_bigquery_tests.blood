@@ -30,6 +30,9 @@ test "BigQuery identifier paths and mutation targets have distinct dash rules" {
         p.i = 0
         assert ((try val_bigquery_path(mut p, .Table)).is_ok() && p.i == tokens.len()) == table
     }
+    for sql in ["SELECT * FROM p.ds.t-1", "SELECT * FROM p.ds.t-2x"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
 }
 
 test "BigQuery values and parameters cannot replace table names or aliases" {

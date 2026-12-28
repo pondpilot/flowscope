@@ -71,7 +71,8 @@ priv fn val_mysql_field_attribute(mut p: ValParser, kind: ValMysqlField) -> bool
         if val_mariadb_engine_option(mut p)? || val_triple(mut p, "WITH", "SYSTEM", "VERSIONING") ||
             val_triple(mut p, "WITHOUT", "SYSTEM", "VERSIONING") { return true }
         if kind == .Serial { return false }
-        if p.lint_extensions && val_take(mut p, "VISIBLE") { return true }
+        // MariaDB accepts both explicit visibility spellings on columns.
+        if val_take(mut p, "VISIBLE") { return true }
     } else {
         if val_key(p) is "CONSTRAINT" | "CHECK" {
             if val_take(mut p, "CONSTRAINT") && !val_matches(p, "CHECK") { val_mysql_identifier(mut p)? }
@@ -127,7 +128,9 @@ priv fn val_mysql_field(mut p: ValParser, change: bool = false) fails { ValError
     if change || maria && (kind == .Row || kind == .Generated) { return }
     if maria && val_take(mut p, "CONSTRAINT") {
         if !(val_key(p) is "REFERENCES" | "CHECK") { val_mysql_identifier(mut p)? }
-        if p.lint_extensions && val_take(mut p, "CHECK") { val_mysql_check(mut p)?; return }
+        // MariaDB permits a named inline CHECK constraint in strict SQL,
+        // alongside the existing REFERENCES form.
+        if val_take(mut p, "CHECK") { val_mysql_check(mut p)?; return }
         val_need(mut p, "REFERENCES")?
     } else if !val_take(mut p, "REFERENCES") { return }
     val_references(mut p)?

@@ -62,7 +62,9 @@ priv fn val_mssql_storage_name(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_mssql_placement(mut p: ValParser) fails { ValError } {
-    val_mssql_storage_name(mut p)?
+    // PRIMARY is the built-in filegroup name and is reserved in T-SQL, so it
+    // cannot pass through the ordinary source-identifier parser.
+    if !val_take(mut p, "PRIMARY") { val_mssql_storage_name(mut p)? }
     if val_matches(p, "(") { val_mssql_name_list(mut p)? }
 }
 
@@ -84,7 +86,8 @@ priv fn val_mssql_period(mut p: ValParser, drop: bool) fails { ValError } {
 
 priv fn val_mssql_constraint(mut p: ValParser, context: ValMssqlIndex) -> bool fails { ValError } {
     let table = context is .Constraint | .Add
-    let named = table && val_take(mut p, "CONSTRAINT")
+    let variable = context == .Variable
+    let named = (table || variable) && val_take(mut p, "CONSTRAINT")
     if named { val_mssql_source_ident(mut p)? }
     if !named && val_has_pair(p, "PERIOD", "FOR") {
         p.i += 1

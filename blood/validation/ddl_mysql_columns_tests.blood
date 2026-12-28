@@ -82,9 +82,5 @@ test "MariaDB field attributes distinguish generated, period and serial columns"
     ] {
         assert (try parse_sql_input("CREATE TABLE t (x $field)", "mariadb", true)).is_err()
     }
-    for field in ["INT VISIBLE", "INT CONSTRAINT ck CHECK (x > 0)"] {
-        let sql = "CREATE TABLE t (x $field)"
-        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
-        let _ = parse_sql_input(sql, "mariadb", true)?
-    }
+    check_val_accept("CREATE TABLE t (x INT CONSTRAINT ck CHECK (x > 0), y INT VISIBLE)", "mariadb")
 }

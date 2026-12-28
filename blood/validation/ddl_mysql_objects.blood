@@ -129,8 +129,8 @@ priv fn val_mysql_srs(mut p: ValParser, drop: bool, replace: bool = false) fails
 priv fn val_mysql_index_tail(mut p: ValParser, drop: bool) fails { ValError } {
     if drop && p.dialect == "mariadb" {
         if val_key(p) is "WAIT" | "NOWAIT" { val_mariadb_lock_wait(mut p)?; return }
-        // SQLFluff permits a single LOCK or ALGORITHM clause on DROP INDEX.
-        if !p.lint_extensions || !(val_key(p) is "LOCK" | "ALGORITHM") { return }
+        // MariaDB permits a single LOCK or ALGORITHM clause on DROP INDEX.
+        if !(val_key(p) is "LOCK" | "ALGORITHM") { return }
         if val_matches(p, "ALGORITHM") {
             let value = if val_next(p) is "=" | ":=" { val_at(p.t, p.i + 2) } else { val_next(p) }
             if !(value is "DEFAULT" | "COPY" | "INPLACE") { fail val_expected(p, "DEFAULT, COPY or INPLACE") }

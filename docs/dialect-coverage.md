@@ -27,6 +27,14 @@ functions and lint rules. For example, SQL Server uses a standalone
 `GO` to end a batch. A PostgreSQL `COPY ... FROM STDIN` command can
 contain data lines that look like SQL.
 
+The profiles keep vendor-specific clause ordering where it affects parsing.
+MariaDB accepts native database `READ ONLY` and `DEFAULT ENCRYPTION` options,
+named inline `CHECK` constraints, explicit column visibility and `DROP INDEX`
+algorithm or lock clauses. SQL Server accepts the `PRIMARY` filegroup and
+named constraints in table variables. Spark SQL accepts `COMMENT` and
+`PARTITIONED BY` before a `USING` provider while keeping terminal table options
+in their native order.
+
 ### PostgreSQL query sources
 
 PostgreSQL accepts data-changing statements in a `WITH` item or a

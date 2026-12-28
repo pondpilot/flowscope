@@ -110,7 +110,11 @@ priv fn val_spark_layout(mut p: ValParser, kind: ValSparkLayout, temporary: bool
             val_matches(p, "WITH") && (temporary || val_next_is(p, "(")) || temporary && val_matches(p, "TBLPROPERTIES")) {
             break
         }
-        if spark && !source && (p.dialect != "sparksql" || start == p.i) && val_take(mut p, "USING") {
+        // Spark SQL permits COMMENT and PARTITIONED BY before the provider
+        // clause. Keep OPTIONS/TBLPROPERTIES followed by USING invalid,
+        // because those clauses are terminal in Spark's table grammar.
+        if spark && !source && (p.dialect != "sparksql" || start == p.i || comment || partitioned) &&
+            val_take(mut p, "USING") {
             source = true
             if p.dialect == "sparksql" { val_spark_static_name(mut p)? }
             else { val_name(mut p)? }

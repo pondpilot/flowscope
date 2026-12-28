@@ -88,7 +88,7 @@ priv fn val_mssql_column(mut p: ValParser, context: ValMssqlIndex) -> ValMssqlPe
             if context == .Add { let _ = val_pair(mut p, "WITH", "VALUES") }
         } else if !computed && val_take(mut p, "NULL") { continue }
         else if (!computed || persisted) && val_pair(mut p, "NOT", "NULL") { continue }
-        else if !named && p.lint_extensions && val_has_pair(p, "NOT", "FOR") {
+        else if !named && table && (p.dialect == "mssql" || p.lint_extensions) && val_has_pair(p, "NOT", "FOR") {
             val_mssql_no_replication(mut p)?
         } else if !val_mssql_column_constraint(mut p, context, computed && !persisted)? {
             if named { fail val_expected(p, "a column constraint") }

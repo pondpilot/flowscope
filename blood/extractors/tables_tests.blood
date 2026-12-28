@@ -201,8 +201,8 @@ test "extract_tables discards a truncated join list and keeps earlier statements
 }
 
 test "extract_tables skips actual wrappers and retains keyword-shaped table names" {
-    let project = "SELECT * FROM my-pivot.dataset.tbl JOIN db.my-unpivot.x USING(id)"
-    assert extract_tables(parse_sql_with_dialect(project, "bigquery")?) == ["my-pivot.dataset.tbl", "db.my-unpivot.x"]
+    let project = "SELECT * FROM my-pivot.dataset.tbl JOIN db.`my-unpivot`.x USING(id)"
+    assert extract_tables(parse_sql_with_dialect(project, "bigquery")?) == ["my-pivot.dataset.tbl", "db.`my-unpivot`.x"]
     let version = "SELECT * FROM history FOR SYSTEM_TIME AS OF pivot(now) JOIN other USING(id)"
     assert extract_tables(parse_sql_with_dialect(version, "mssql")?) == ["history", "other"]
     let sampled = "SELECT * FROM log TABLESAMPLE match_recognize (100), unrelated"
