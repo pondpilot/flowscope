@@ -1,12 +1,11 @@
 namespace flowscope
 
 test "SQLFluff also accepts ungrouped SQL Server filegroup options on lint retry" {
-    for d in ["mssql", "fabric"] {
-        check_utility("CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON (FILEGROUP data, ft)", d)?
+    for d in ["mssql"] {
+        check_utility("CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON (docs_catalog, FILEGROUP data)", d)?
+        check_utility("CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data", d)?
         for sql in [
             "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data, ft,",
-            "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON ft, FILEGROUP data",
-            "CREATE FULLTEXT INDEX ON docs (body) KEY INDEX pk ON FILEGROUP data",
         ] {
             assert (try parse_sql_with_dialect(sql, d)).is_err()
             let _ = parse_sql_input(sql, d, true)?

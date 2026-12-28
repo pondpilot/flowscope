@@ -40,17 +40,25 @@ priv fn val_mssql_create_fulltext_index(mut p: ValParser) fails { ValError } {
     val_need(mut p, "INDEX")?
     val_mssql_source_ident(mut p, "identifier")?
     if val_take(mut p, "ON") {
-        // Only a catalog can stand alone. SQLFluff also parses a
-        // filegroup or a complete ungrouped pair with a trailing comma.
         let grouped = val_take(mut p, "(")
-        let multiple = grouped || p.lint_extensions
-        let filegroup = multiple && val_matches(p, "FILEGROUP") && !(val_next(p) is "," | ")" | "WITH" | "")
-        if filegroup { p.i += 1 }
-        val_mssql_source_ident(mut p, "identifier")?
-        if multiple && val_take(mut p, ",") {
-            if !filegroup { val_need(mut p, "FILEGROUP")? }
+        if val_take(mut p, "FILEGROUP") {
             val_mssql_source_ident(mut p, "identifier")?
-            if !grouped { let _ = val_take(mut p, ",") }
+            if grouped && val_take(mut p, ",") {
+                val_mssql_source_ident(mut p, "identifier")?
+            } else if !grouped && p.lint_extensions && val_take(mut p, ",") {
+                val_mssql_source_ident(mut p, "identifier")?
+                let _ = val_take(mut p, ",")
+            }
+        } else {
+            val_mssql_source_ident(mut p, "identifier")?
+            if grouped && val_take(mut p, ",") {
+                val_need(mut p, "FILEGROUP")?
+                val_mssql_source_ident(mut p, "identifier")?
+            } else if !grouped && p.lint_extensions && val_take(mut p, ",") {
+                val_need(mut p, "FILEGROUP")?
+                val_mssql_source_ident(mut p, "identifier")?
+                let _ = val_take(mut p, ",")
+            }
         }
         if grouped { val_need(mut p, ")")? }
     }
