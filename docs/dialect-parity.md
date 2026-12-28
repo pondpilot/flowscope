@@ -15,7 +15,7 @@ the earlier engine lacked a dialect. The two statement sets overlap.
 | --- | ---: | ---: | ---: |
 | Accepted SQLGlot examples and SQLFluff files | 21,346 | 30,516 | 30,891 |
 | Rejected negative examples | 244 | 650 | 652 |
-| Accepted individual SQLFluff statements | 6,118 | 17,571 | 17,802 |
+| Accepted individual SQLFluff statements | 6,118 | 17,570 | 17,802 |
 | Exact direct table lists | 2,999 | 4,122 | 4,185 |
 | Exact isolated SQLFluff diagnostics | 1,158 | 3,144 | 3,144 |
 | Exact whole-file diagnostics | 88 | 2,671 | 2,699 |
@@ -44,13 +44,14 @@ unfixable were unchanged.
 The current parser replay accepted 30,516 of 30,891 eligible SQLGlot and SQLFluff
 inputs, including 17,570 of 17,802 individual SQLFluff statements. It matched
 4,122 of 4,185 direct table lists. It rejected all 456 malformed controls. Both remaining
-negative examples use Teradata hexadecimal character literals. Some
-new rejections are deliberate. For example, a SQL Server `QUALIFY` clause
-and a PostgreSQL statement with conflicting volatility options should
-not pass a strict syntax check. The comparison still reports the remaining lost parses against the baseline and
-exits with a nonzero status in comparison mode. The direct table comparison also counts naming differences such
-as SQL Server `#temp` versus `temp`. In the generic dialect, table
-extraction skips pivot wrappers while lineage reads the underlying source.
+negative examples use Teradata hexadecimal character literals. Some new
+rejections are deliberate. For example, a SQL Server `QUALIFY` clause and a
+PostgreSQL statement with conflicting volatility options should not pass a
+strict syntax check. The comparison still reports the remaining lost parses
+against the baseline and exits with a nonzero status in comparison mode. The
+direct table comparison also counts naming differences such as SQL Server
+`#temp` versus `temp`. In the generic dialect, table extraction skips pivot
+wrappers while lineage reads the underlying source.
 
 The editor matched all 17,875 eligible identifier edits. It matched
 48,653 of 48,671 clause positions with the full word and the same count
