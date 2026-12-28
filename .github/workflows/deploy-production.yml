@@ -47,7 +47,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" +            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/flowscope-app" |
+          curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/flowscope-app" |
             jq -e '.success and .result.name == "flowscope-app" and .result.production_branch == "master"' > /dev/null
       - name: Deploy production Pages site
         working-directory: ${{ runner.temp }}/pages-cli
@@ -55,4 +56,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          node_modules/.bin/wrangler pages deploy "$GITHUB_WORKSPACE/app/dist" +            --project-name flowscope-app +            --branch master +            --commit-hash "$GITHUB_SHA" +            --commit-dirty=false
+          node_modules/.bin/wrangler pages deploy "$GITHUB_WORKSPACE/app/dist" \
+            --project-name flowscope-app \
+            --branch master \
+            --commit-hash "$GITHUB_SHA" \
+            --commit-dirty=false
