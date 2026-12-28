@@ -156,7 +156,7 @@ priv fn val_pg_table_action(mut p: ValParser) -> bool fails { ValError } {
     } else if val_pair(mut p, "DETACH", "PARTITION") {
         if val_matches(p, "CONCURRENTLY") { fail val_expected(p, "partition name") }
         val_pg_object(mut p)?
-        if !val_take(mut p, "CONCURRENTLY") || p.dialect == "postgres" || p.lint_extensions {
+        if !val_take(mut p, "CONCURRENTLY") || p.lint_extensions {
             let _ = val_take(mut p, "FINALIZE")
         }
     } else if val_pair(mut p, "ALTER", "CONSTRAINT") {
