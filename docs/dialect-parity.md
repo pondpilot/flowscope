@@ -8,7 +8,7 @@ still produce different diagnostics, edits or lineage.
 ## Results on the pinned inputs
 
 The baseline uses FlowScope revision `4bf4a7c1`. The current results are from
-FlowScope revision `5ee84ba3` with the same comparison inputs. Counts include every eligible input, including those for which
+FlowScope revision `aa9bf92f` with the same comparison inputs. Counts include every eligible input, including those for which
 the earlier engine lacked a dialect. The two statement sets overlap.
 
 | Check | Baseline | Current | Inputs |
