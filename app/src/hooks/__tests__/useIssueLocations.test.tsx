@@ -4,12 +4,19 @@ import { describe, expect, it } from 'vitest';
 import { useIssueLocations } from '../useIssueLocations';
 
 describe('useIssueLocations', () => {
-  const files = [{ name: 'query.sql', path: 'sql/query.sql', content: 'SELECT\n  name\nFROM users' }];
+  const files = [
+    { name: 'query.sql', path: 'sql/query.sql', content: 'SELECT\n  name\nFROM users' },
+  ];
   const statements = [{ sourceName: 'query.sql', span: { start: 0, end: 25 } }];
 
   it('indexes files and resolves issue and statement locations', () => {
     const { result } = renderHook(() => useIssueLocations(files, statements));
-    const issue = { severity: 'error', code: 'PARSE_ERROR', message: 'bad', span: { start: 9, end: 13 } } as const;
+    const issue = {
+      severity: 'error',
+      code: 'PARSE_ERROR',
+      message: 'bad',
+      span: { start: 9, end: 13 },
+    } as const;
     const statementIssue = {
       severity: 'warning',
       code: 'UNKNOWN_TABLE',

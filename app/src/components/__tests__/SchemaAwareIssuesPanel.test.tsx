@@ -45,7 +45,9 @@ vi.mock('@/hooks', () => ({
   useIssueLocations: () => ({
     getIssueSourceName: (issue: { sourceName?: string }) => issue.sourceName,
     getIssueSpan: (issue: { span?: { start: number; end: number } }) => issue.span,
-    getIssueLocationsMap: (issues: Array<{ sourceName?: string; span?: { start: number; end: number } }>) =>
+    getIssueLocationsMap: (
+      issues: Array<{ sourceName?: string; span?: { start: number; end: number } }>
+    ) =>
       new Map(
         issues.map((issue) => [
           issue,
@@ -60,7 +62,13 @@ vi.mock('@/hooks', () => ({
 }));
 
 vi.mock('@/components/IssuesFilterBar', () => ({
-  IssuesFilterBar: ({ counts, onOpenSchemaEditor }: { counts: { all: number }; onOpenSchemaEditor: () => void }) => (
+  IssuesFilterBar: ({
+    counts,
+    onOpenSchemaEditor,
+  }: {
+    counts: { all: number };
+    onOpenSchemaEditor: () => void;
+  }) => (
     <div data-testid="filter-bar">
       <span>All {counts.all}</span>
       <button onClick={onOpenSchemaEditor}>Open schema</button>
@@ -72,7 +80,15 @@ vi.mock('react-window', async () => {
   const React = await vi.importActual<typeof import('react')>('react');
   return {
     useDynamicRowHeight: () => 112,
-    List: ({ rowCount, rowComponent: Row, rowProps }: { rowCount: number; rowComponent: React.ComponentType<any>; rowProps: Record<string, unknown> }) =>
+    List: ({
+      rowCount,
+      rowComponent: Row,
+      rowProps,
+    }: {
+      rowCount: number;
+      rowComponent: React.ComponentType<any>;
+      rowProps: Record<string, unknown>;
+    }) =>
       React.createElement(
         'div',
         { 'data-testid': 'issue-list' },
@@ -81,7 +97,11 @@ vi.mock('react-window', async () => {
             key: index,
             index,
             style: {},
-            ariaAttributes: { role: 'listitem', 'aria-posinset': index + 1, 'aria-setsize': rowCount },
+            ariaAttributes: {
+              role: 'listitem',
+              'aria-posinset': index + 1,
+              'aria-setsize': rowCount,
+            },
             ...rowProps,
           })
         )
@@ -105,11 +125,15 @@ describe('SchemaAwareIssuesPanel', () => {
   });
 
   it('shows the empty states before and after analysis', () => {
-    const { rerender } = render(<SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />);
+    const { rerender } = render(
+      <SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />
+    );
     expect(screen.getByText('No data available')).toBeInTheDocument();
 
     mocks.lineageResult = { issues: [], statements: [] };
-    rerender(<SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />);
+    rerender(
+      <SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />
+    );
     expect(screen.getByText('Analysis completed without issues')).toBeInTheDocument();
   });
 
@@ -117,13 +141,28 @@ describe('SchemaAwareIssuesPanel', () => {
     mocks.lineageResult = {
       issues: [
         { severity: 'info', code: 'LINT_STYLE', message: 'Style issue' },
-        { severity: 'warning', code: 'UNKNOWN_TABLE', message: 'Unknown table', sourceName: 'query.sql', span: { start: 14, end: 19 }, statementIndex: 0 },
-        { severity: 'error', code: 'PARSE_ERROR', message: 'Parse issue', sourceName: 'query.sql', span: { start: 0, end: 6 } },
+        {
+          severity: 'warning',
+          code: 'UNKNOWN_TABLE',
+          message: 'Unknown table',
+          sourceName: 'query.sql',
+          span: { start: 14, end: 19 },
+          statementIndex: 0,
+        },
+        {
+          severity: 'error',
+          code: 'PARSE_ERROR',
+          message: 'Parse issue',
+          sourceName: 'query.sql',
+          span: { start: 0, end: 6 },
+        },
       ],
       statements: [],
     };
 
-    render(<SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />);
+    render(
+      <SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />
+    );
     expect(screen.getByTestId('filter-bar')).toHaveTextContent('All 3');
     expect(screen.getAllByRole('listitem')).toHaveLength(3);
     expect(screen.getByText('Schema')).toBeInTheDocument();
@@ -146,7 +185,9 @@ describe('SchemaAwareIssuesPanel', () => {
       statements: [],
     };
 
-    render(<SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />);
+    render(
+      <SchemaAwareIssuesPanel projectId="project" onOpenSchemaEditor={mocks.onOpenSchemaEditor} />
+    );
     expect(screen.getByText('No issues match the current filters')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Open schema' }));
     expect(mocks.onOpenSchemaEditor).toHaveBeenCalledTimes(1);
