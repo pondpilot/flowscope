@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      tarball: ${{ steps.version.outputs.tarball }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,6 +37,8 @@ jobs:
             test "$GITHUB_REF" = "refs/tags/v$version"
           fi
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          # Without ./ npm treats the two path components as a GitHub repository.
+          echo "tarball=./npm/pondpilot-flowscope-core-$version.tgz" >> "$GITHUB_OUTPUT"
 
   verify:
     permissions:
@@ -45,10 +48,21 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   checksums:
-    name: Verify and aggregate CLI archives
+    name: Verify npm tarball and aggregate CLI archives
     needs: [version, verify]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: flowscope-core
+          path: npm
+      - name: Rehearse publication of the tested tarball
+        env:
+          TARBALL: ${{ needs.version.outputs.tarball }}
+        run: npm publish "$TARBALL" --access public --dry-run --offline --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
           pattern: cli-binary-*
@@ -101,13 +115,14 @@ jobs:
       - name: Publish the tested tarball with npm trusted publishing
         env:
           TAG: ${{ needs.version.outputs.tag }}
+          TARBALL: ${{ needs.version.outputs.tarball }}
           NODE_AUTH_TOKEN: ''
         run: |
           version="${TAG#v}"
           if npm view "@pondpilot/flowscope-core@$version" version >/dev/null 2>&1; then
             echo "Already published @pondpilot/flowscope-core@$version"
           else
-            npm publish "npm/pondpilot-flowscope-core-$version.tgz" --access public --provenance
+            npm publish "$TARBALL" --access public --provenance
           fi
       - name: Attest CLI release assets
         uses: actions/attest-build-provenance@v4
