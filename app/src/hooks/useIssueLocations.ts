@@ -1,6 +1,6 @@
 import { useMemo, useCallback } from 'react';
 import type { Issue, StatementMeta } from '@pondpilot/flowscope-core';
-import { byteOffsetToLineColumn } from '@/lib/utils';
+import { createSourcePositionIndex, type SourcePositionIndex } from '@/lib/utils';
 
 export interface FileInfo {
   name: string;
@@ -28,6 +28,21 @@ export function useIssueLocations(files: FileInfo[], statements: StatementMeta[]
       map.set(file.name, file);
       if (file.path && file.path !== file.name) {
         map.set(file.path, file);
+      }
+    }
+    return map;
+  }, [files]);
+
+  // Build one UTF-8 source index per file revision. Resolving an issue then
+  // becomes a pair of binary searches instead of re-encoding and rescanning
+  // the entire source file for every row in the Issues panel.
+  const sourcePositionMap = useMemo(() => {
+    const map = new Map<string, SourcePositionIndex>();
+    for (const file of files) {
+      const index = createSourcePositionIndex(file.content);
+      map.set(file.name, index);
+      if (file.path && file.path !== file.name) {
+        map.set(file.path, index);
       }
     }
     return map;
@@ -70,10 +85,13 @@ export function useIssueLocations(files: FileInfo[], statements: StatementMeta[]
       const file = fileMap.get(sourceName);
       if (!file || file.content === undefined) return null;
 
-      const { line, column } = byteOffsetToLineColumn(file.content, span.start);
+      const sourceIndex = sourcePositionMap.get(sourceName);
+      if (!sourceIndex) return null;
+
+      const { line, column } = sourceIndex.lineColumn(span.start);
       return `${line}:${column}`;
     },
-    [fileMap, getIssueSpan]
+    [fileMap, getIssueSpan, sourcePositionMap]
   );
 
   // Pre-compute locations for a list of issues (memoized per-issue computation)
