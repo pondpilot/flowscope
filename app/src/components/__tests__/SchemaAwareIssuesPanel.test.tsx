@@ -86,7 +86,7 @@ vi.mock('react-window', async () => {
       rowProps,
     }: {
       rowCount: number;
-      rowComponent: React.ComponentType<any>;
+      rowComponent: React.ComponentType<Record<string, unknown>>;
       rowProps: Record<string, unknown>;
     }) =>
       React.createElement(
